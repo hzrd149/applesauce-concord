@@ -1,0 +1,47 @@
+{
+  "imports": {
+    "@applesauce/concord": "../src/index.ts",
+    "@applesauce/concord/helpers": "../src/helpers/index.ts",
+    "@applesauce/concord/operations": "../src/operations/index.ts",
+    "@applesauce/concord/factories": "../src/factories/index.ts",
+    "@applesauce/concord/casts": "../src/casts/index.ts",
+    "@applesauce/concord/models": "../src/models/index.ts",
+    "@applesauce/concord/client": "../src/client/index.ts",
+    "react": "npm:react@^19.2.8",
+    "react-dom": "npm:react-dom@^19.2.8",
+    "react-dom/client": "npm:react-dom@^19.2.8/client",
+    "vite": "npm:vite@^8.2.2",
+    "@vitejs/plugin-react": "npm:@vitejs/plugin-react@^6.1.1",
+    "@deno/vite-plugin": "npm:@deno/vite-plugin@^2.0.3",
+    "react-router": "npm:react-router@^7.15.1",
+    "applesauce-react/": "npm:/applesauce-react@^6.0.0/",
+    "applesauce-accounts": "npm:applesauce-accounts@^6.2.0",
+    "applesauce-accounts/": "npm:/applesauce-accounts@^6.2.0/",
+    "tailwindcss": "npm:tailwindcss@^4.1.18",
+    "@tailwindcss/vite": "npm:@tailwindcss/vite@^4.1.18",
+    "daisyui": "npm:daisyui@^5.5.14",
+    "@types/react": "npm:@types/react@^19.2.0",
+    "@types/react-dom": "npm:@types/react-dom@^19.2.0"
+  },
+  // Examples need JSX and inferred declarations. Root checking still enforces
+  // isolated declarations for published src/ files.
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    "jsxImportSourceTypes": "@types/react",
+    "isolatedDeclarations": false
+  },
+  "lint": {
+    "rules": {
+      // Preserve upstream example markup; published src/ keeps both rules enabled.
+      "exclude": ["jsx-button-has-type", "no-window"]
+    }
+  },
+  "tasks": {
+    // Native config loading limits writes to Vite's node_modules cache.
+    // Vite enumerates process.env, requiring unrestricted environment access.
+    "dev": "deno run --allow-read=..,../../applesauce --allow-write=../node_modules --allow-net=localhost,127.0.0.1,0.0.0.0,[::] --allow-env --allow-sys=hostname,cpus,uid,gid,networkInterfaces,osRelease,homedir --allow-ffi=../node_modules vite --configLoader native",
+    // Type-checks the shell and the ports; run it as `deno task --cwd examples check`.
+    "check": "deno check src/"
+  }
+}

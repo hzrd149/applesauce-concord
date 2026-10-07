@@ -1,0 +1,39 @@
+/**
+ * Concord pure protocol core (CORD-02..06): key derivations, permission math,
+ * control/guestbook folds, the community-list CRDT, the rekey codec, and the
+ * edition/genesis builders. All framework-agnostic — no EventStore, no relay,
+ * no client state.
+ *
+ * Decoders here never throw: a wire parser returns a discriminated result so one
+ * malformed event can never abort a fold, and the folds themselves are total.
+ *
+ * @example
+ * ```ts
+ * import { deriveConcordKeys } from "@applesauce/concord/helpers";
+ * ```
+ *
+ * @module
+ */
+
+export * from "./stream.ts";
+export * from "./crypto.ts";
+export * from "./gift-wrap.ts";
+export * from "./caps.ts";
+export * from "./permissions.ts";
+export * from "./control.ts";
+export * from "./guestbook.ts";
+export * from "./community-list.ts";
+export * from "./invite-list.ts";
+export * from "./rekey.ts";
+export * from "./community.ts";
+export * from "./keys.ts";
+export * from "./editions.ts";
+export * from "./chat.ts";
+export * from "./edit.ts";
+export * from "./webxdc.ts";
+export * from "./typing.ts";
+export * from "./voice.ts";
+export * from "./imeta.ts";
+export * from "./invite-bundle.ts";
+export * from "./direct-invite.ts";
+export * from "./relays.ts";

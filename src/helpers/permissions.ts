@@ -1,0 +1,113 @@
+// CORD-04 permission / roster resolution.
+
+import { hexToBytes } from "@noble/hashes/utils.js";
+import { grantLocator } from "./crypto.ts";
+import { PERM } from "../types.ts";
+import type { CommunityState, PermName, Role } from "../types.ts";
+
+/** Parse a role's permission bits from their decimal string form, defaulting to
+ *  no bits when the value is unparseable — a malformed role confers nothing
+ *  rather than failing the fold. */
+export function parsePermissions(value: string): bigint {
+  try {
+    return BigInt(value);
+  } catch {
+    return 0n;
+  }
+}
+
+/** Whether `perms` holds EVERY bit in `perm`, so it is safe to pass a multi-bit
+ *  mask and get an all-of (never an any-of) answer. */
+export function hasPerm(perms: bigint, perm: bigint): boolean {
+  return (perms & perm) === perm;
+}
+
+/** The names of every permission bit set in `perms` (CORD-04 §3) — for display;
+ *  authority checks use {@link hasPerm} against the bits themselves. */
+export function permNames(perms: bigint): PermName[] {
+  return (Object.keys(PERM) as PermName[]).filter((k) => hasPerm(perms, PERM[k]));
+}
+
+/** A member's resolved standing in the roster. */
+export interface Standing {
+  /** union of all role permission bits */
+  permissions: bigint;
+  /** lowest (highest-authority) position among held roles; owner is 0 */
+  position: number;
+  /** True only for the community owner, whose authority is proven by the
+   *  community_id itself (CORD-02) rather than by any role. */
+  isOwner: boolean;
+  /** The ids of the roles granted to this member. */
+  roleIds: string[];
+}
+
+const ROLELESS_POSITION = 0xffffffff;
+
+/**
+ * Resolve a member's standing from the folded roster.
+ * The owner (proven by community_id, CORD-02) is position 0 and holds every bit.
+ */
+export function resolveStanding(
+  member: string,
+  owner: string,
+  roles: Map<string, Role>,
+  grants: Map<string, string[]>,
+): Standing {
+  if (member === owner) {
+    let all = 0n;
+    for (const p of Object.values(PERM)) all |= p;
+    return { permissions: all, position: 0, isOwner: true, roleIds: [] };
+  }
+  const roleIds = grants.get(member) ?? [];
+  let permissions = 0n;
+  let position = ROLELESS_POSITION;
+  for (const id of roleIds) {
+    const role = roles.get(id);
+    if (!role || role.deleted) continue; // a deleted role confers nothing
+    permissions |= parsePermissions(role.permissions);
+    if (role.position < position) position = role.position;
+  }
+  return { permissions, position, isOwner: false, roleIds };
+}
+
+/** Actor may act on target: holds the bit AND strictly outranks the target. */
+export function canActOn(actor: Standing, target: Standing, required: bigint): boolean {
+  if (actor.isOwner) return true;
+  if (!hasPerm(actor.permissions, required)) return false;
+  return actor.position < target.position;
+}
+
+/**
+ * Who may rotate a community's root (CORD-06): the owner, or any member holding
+ * the BAN bit. Authority is the roster, never key possession — a removed member
+ * still holding the prior root can forge a perfect rotation. Returns a predicate
+ * so both the initiate path (refound) and the read path (checkRekey) test the
+ * same rule against the same folded state.
+ */
+export function refoundAuthority(state: CommunityState): (rotator: string) => boolean {
+  const owner = state.material.owner;
+  const rolesMap = new Map<string, Role>(state.roles.map((r) => [r.role_id, r]));
+  return (rotator) =>
+    rotator === owner || hasPerm(resolveStanding(rotator, owner, rolesMap, state.grants).permissions, PERM.BAN);
+}
+
+/**
+ * Verify a rotation's Grant citation and current roster permission (CORD-04).
+ * Owners are exempt; other rotators must cite their {@link grantLocator} and
+ * still hold `requiredPerm`. Does not re-fetch the cited edition's version/hash.
+ * Gates both adoption and removal, independently of rank and authority checks.
+ */
+export function vacVerifier(
+  state: CommunityState,
+  requiredPerm: bigint,
+): (rotator: string, vac: [string, string, string] | undefined) => boolean {
+  const owner = state.material.owner;
+  const communityId = hexToBytes(state.material.community_id);
+  const rolesMap = new Map<string, Role>(state.roles.map((r) => [r.role_id, r]));
+  return (rotator, vac) => {
+    if (rotator === owner) return true;
+    if (!vac) return false;
+    if (vac[0] !== grantLocator(communityId, rotator)) return false;
+    return hasPerm(resolveStanding(rotator, owner, rolesMap, state.grants).permissions, requiredPerm);
+  };
+}
