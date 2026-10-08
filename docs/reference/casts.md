@@ -10,38 +10,46 @@ adds the `concordCommunityList$` and `concordInviteList$` getters to `User`. See
 
 ## Overview
 
-| Cast                   | Wraps                                  | Unlock with                                            | Reached from                                   |
-| ---------------------- | -------------------------------------- | ------------------------------------------------------ | ---------------------------------------------- |
-| `ConcordCommunityList` | Kind 13302 replaceable, self-encrypted | `unlock(signer)`: user's NIP-44 signer                 | `user.concordCommunityList$`                   |
-| `ConcordInviteList`    | Kind 13303 replaceable, self-encrypted | `unlock(signer)`: user's NIP-44 signer                 | `user.concordInviteList$`                      |
-| `ConcordInviteBundle`  | Kind 33301 addressable bundle          | `unlock(token)`: the link's 16-byte token, synchronous | its naddr, or `ConcordInviteList.bundles$`     |
-| `ConcordDirectInvite`  | An already-unwrapped kind 3313 rumor   | Unwrap the 1059 first (`unlockDirectInvite`)           | `castEvent(rumor, ConcordDirectInvite, store)` |
+- `ConcordCommunityList`
+  - Wraps: kind 13302 replaceable, self-encrypted.
+  - Unlock with: `unlock(signer)`, the user's NIP-44 signer.
+  - Reached from: `user.concordCommunityList$`.
+- `ConcordInviteList`
+  - Wraps: kind 13303 replaceable, self-encrypted.
+  - Unlock with: `unlock(signer)`, the user's NIP-44 signer.
+  - Reached from: `user.concordInviteList$`.
+- `ConcordInviteBundle`
+  - Wraps: kind 33301 addressable bundle.
+  - Unlock with: `unlock(token)`, the link's 16-byte token (synchronous).
+  - Reached from: its naddr, or `ConcordInviteList.bundles$`.
+- `ConcordDirectInvite`
+  - Wraps: an already-unwrapped kind 3313 rumor.
+  - Unlock with: unwrap the 1059 first (`unlockDirectInvite`).
+  - Reached from: `castEvent(rumor, ConcordDirectInvite, store)`.
 
 The constructors throw when given the wrong kind. Build casts with applesauce's `castEvent` / `castEventStream` rather
 than `new`.
 
 ## `ConcordCommunityList`
 
-| Member                                            | Type                                    | Notes                                                  |
-| ------------------------------------------------- | --------------------------------------- | ------------------------------------------------------ |
-| `unlocked`                                        | `boolean`                               | Plaintext cached on the event.                         |
-| `communities`                                     | `CommunityListCommunity[] \| undefined` | Every entry (the wire key is `entries`).               |
-| `tombstones`                                      | `CommunityTombstone[] \| undefined`     | Leaves. Not terminal: a later join resurrects.         |
-| `liveCommunities`                                 | `CommunityListCommunity[] \| undefined` | Deduplicated live memberships.                         |
-| `communities$`, `liveCommunities$`, `tombstones$` | `ChainableObservable<... \| undefined>` | Emit `undefined` until unlocked, then again on unlock. |
-| `unlock(signer)`                                  | `Promise<ParsedCommunityList>`          | `signer: HiddenContentSigner` (NIP-44 to self).        |
+- `unlocked` (`boolean`): plaintext cached on the event.
+- `communities` (`CommunityListCommunity[] | undefined`): every entry (the wire key is `entries`).
+- `tombstones` (`CommunityTombstone[] | undefined`): leaves. Not terminal: a later join resurrects.
+- `liveCommunities` (`CommunityListCommunity[] | undefined`): deduplicated live memberships.
+- `communities$`, `liveCommunities$`, `tombstones$` (`ChainableObservable<... | undefined>`): emit `undefined` until
+  unlocked, then again on unlock.
+- `unlock(signer)` (`Promise<ParsedCommunityList>`): `signer: HiddenContentSigner` (NIP-44 to self).
 
 ## `ConcordInviteList`
 
-| Member                                    | Type                                                   | Notes                                                                                                                                        |
-| ----------------------------------------- | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `unlocked`                                | `boolean`                                              |                                                                                                                                              |
-| `invites`                                 | `InviteListInvite[] \| undefined`                      | Every minted link (wire key `entries`).                                                                                                      |
-| `tombstones`                              | `InviteListTombstone[] \| undefined`                   | Revocations. Terminal.                                                                                                                       |
-| `liveInvites`                             | `InviteListInvite[] \| undefined`                      | Minted and not revoked.                                                                                                                      |
-| `invites$`, `liveInvites$`, `tombstones$` | `ChainableObservable<... \| undefined>`                |                                                                                                                                              |
-| `bundles$`                                | `ChainableObservable<InviteWithBundle[] \| undefined>` | Each invite with its `ConcordInviteBundle` from the store (or loaded through the store's loader). `bundle` stays `undefined` until it loads. |
-| `unlock(signer)`                          | `Promise<ParsedInviteList>`                            |                                                                                                                                              |
+- `unlocked` (`boolean`)
+- `invites` (`InviteListInvite[] | undefined`): every minted link (wire key `entries`).
+- `tombstones` (`InviteListTombstone[] | undefined`): revocations. Terminal.
+- `liveInvites` (`InviteListInvite[] | undefined`): minted and not revoked.
+- `invites$`, `liveInvites$`, `tombstones$` (`ChainableObservable<... | undefined>`)
+- `bundles$` (`ChainableObservable<InviteWithBundle[] | undefined>`): each invite with its `ConcordInviteBundle` from
+  the store (or loaded through the store's loader). `bundle` stays `undefined` until it loads.
+- `unlock(signer)` (`Promise<ParsedInviteList>`)
 
 `InviteWithBundle` is `{ invite: InviteListInvite; bundle: ConcordInviteBundle | undefined }`.
 
@@ -49,30 +57,28 @@ than `new`.
 
 Authored by a throwaway `link_signer` and decrypted with the token from the link fragment, never with a user signer.
 
-| Member                      | Type                        | Notes                                                                                 |
-| --------------------------- | --------------------------- | ------------------------------------------------------------------------------------- |
-| `vsk`                       | `number`                    | 6 live, 9 revoked. Absent reads as 6, unparseable as 9.                               |
-| `revoked` / `live`          | `boolean`                   | `live` is `!revoked`.                                                                 |
-| `pointer`                   | `AddressPointer`            | Kind 33301, `link_signer`, `d` = `""`.                                                |
-| `address`                   | `string`                    | naddr of the pointer.                                                                 |
-| `link(base, token, relays)` | `string`                    | Rebuild the shareable link.                                                           |
-| `unlocked`                  | `boolean`                   |                                                                                       |
-| `bundle` / `bundle$`        | `InviteBundle \| undefined` | Decrypted contents. **Not validated**: run `validateInviteBundle` before trusting it. |
-| `unlock(token)`             | `InviteBundle`              | Synchronous. Throws on a wrong token. Returns the cached value when already unlocked. |
+- `vsk` (`number`): 6 live, 9 revoked. Absent reads as 6, unparseable as 9.
+- `revoked` / `live` (`boolean`): `live` is `!revoked`.
+- `pointer` (`AddressPointer`): kind 33301, `link_signer`, `d` = `""`.
+- `address` (`string`): naddr of the pointer.
+- `link(base, token, relays)` (`string`): rebuild the shareable link.
+- `unlocked` (`boolean`)
+- `bundle` / `bundle$` (`InviteBundle | undefined`): decrypted contents. **Not validated**: run `validateInviteBundle`
+  before trusting it.
+- `unlock(token)` (`InviteBundle`): synchronous. Throws on a wrong token. Returns the cached value when already
+  unlocked.
 
 ## `ConcordDirectInvite`
 
 A cast over the inner kind 3313 rumor of a Direct Invite. Unwrap the NIP-59 envelope first, then cast the rumor.
 
-| Member          | Type                        | Notes                                                                                    |
-| --------------- | --------------------------- | ---------------------------------------------------------------------------------------- |
-| `rumor`         | `DirectInviteRumor`         | Alias of `event`.                                                                        |
-| `inviter`       | `string`                    | Seal author's pubkey (author binding enforced by the unwrap). Use `author` for a `User`. |
-| `bundle`        | `InviteBundle \| undefined` | Validated, self-certified bundle (memoized).                                             |
-| `valid`         | `boolean`                   | Bundle passed validation.                                                                |
-| `communityId`   | `string \| undefined`       |                                                                                          |
-| `expiresAt`     | `number \| undefined`       | Unix seconds.                                                                            |
-| `expired(now?)` | `boolean`                   | `now` in Unix seconds. `false` when no expiry is set.                                    |
+- `rumor` (`DirectInviteRumor`): alias of `event`.
+- `inviter` (`string`): seal author's pubkey (author binding enforced by the unwrap). Use `author` for a `User`.
+- `bundle` (`InviteBundle | undefined`): validated, self-certified bundle (memoized).
+- `valid` (`boolean`): bundle passed validation.
+- `communityId` (`string | undefined`)
+- `expiresAt` (`number | undefined`): Unix seconds.
+- `expired(now?)` (`boolean`): `now` in Unix seconds. `false` when no expiry is set.
 
 ```ts
 import { castEvent } from "applesauce-core/casts";

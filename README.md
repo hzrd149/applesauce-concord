@@ -47,15 +47,14 @@ Call `client.stop()` to pause syncing and `client.dispose()` to release all subs
 
 ## Entrypoints
 
-| Import                           | Contents                                                                                             |
-| -------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `@applesauce/concord`            | `ConcordClient`, protocol types, and every layer below as a namespace (`Helpers`, `Operations`, ...) |
-| `@applesauce/concord/client`     | The reactive engine: multi-community sync, admin actions, invites                                    |
-| `@applesauce/concord/models`     | RxJS models that fold plane rumor stores into community state                                        |
-| `@applesauce/concord/casts`      | `EventCast` accessors for the Community List, Invite List and invite bundles                         |
-| `@applesauce/concord/factories`  | Event factories for each plane and document type                                                     |
-| `@applesauce/concord/operations` | Composable `EventOperation`s, including the seal/wrap envelope                                       |
-| `@applesauce/concord/helpers`    | Pure protocol code: key derivation, permissions, folds, invite bundles                               |
+- `@applesauce/concord`: `ConcordClient`, protocol types, and every layer below as a namespace (`Helpers`, `Operations`,
+  ...)
+- `@applesauce/concord/client`: the reactive engine: multi-community sync, admin actions, invites
+- `@applesauce/concord/models`: RxJS models that fold plane rumor stores into community state
+- `@applesauce/concord/casts`: `EventCast` accessors for the Community List, Invite List and invite bundles
+- `@applesauce/concord/factories`: event factories for each plane and document type
+- `@applesauce/concord/operations`: composable `EventOperation`s, including the seal/wrap envelope
+- `@applesauce/concord/helpers`: pure protocol code: key derivation, permissions, folds, invite bundles
 
 There are no deep imports; use these barrels. The root and `/client` entrypoints pull in `applesauce-relay`,
 `applesauce-signers` and `applesauce-loaders`. If you only need the protocol layer, import the other barrels directly.

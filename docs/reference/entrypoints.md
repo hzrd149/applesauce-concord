@@ -5,15 +5,48 @@ public paths.
 
 ## The seven specifiers
 
-| Specifier                        | Contains                                                                                                                                                                                          | Runtime dependencies beyond `applesauce-core`/`applesauce-common`/`rxjs`/noble |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| `@applesauce/concord`            | Layer namespaces (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`), protocol types and constants (`PERM`, `VSK`, `ADMIN_PERMS`, `JoinMaterial`, ...), everything from `/client`, `logger` | `applesauce-signers`, `applesauce-loaders`                                     |
-| `@applesauce/concord/client`     | `ConcordClient`, `ConcordCommunity`, `ConcordPrivateChannel`, admin and invite engines, `InviteWatcher`, `StreamSigners`, the `Storage` namespace, sync primitives                                | `applesauce-signers`, `applesauce-loaders`                                     |
-| `@applesauce/concord/models`     | RxJS `Model`s that fold plane `RumorStore`s into community state ([models](./models))                                                                                                             | none                                                                           |
-| `@applesauce/concord/casts`      | `EventCast` classes for the Community List, Invite List, invite bundle and Direct Invite ([casts](./casts))                                                                                       | none                                                                           |
-| `@applesauce/concord/factories`  | `EventFactory` subclasses per plane and document ([operations and factories](./operations-factories))                                                                                             | none                                                                           |
-| `@applesauce/concord/operations` | Composable `EventOperation`s, including the seal/wrap envelope ([operations and factories](./operations-factories))                                                                               | none                                                                           |
-| `@applesauce/concord/helpers`    | Pure protocol code: key derivation, crypto, folds, permissions, invite codecs ([helpers](./helpers))                                                                                              | none                                                                           |
+Each specifier below lists its extra runtime dependencies, beyond `applesauce-core`, `applesauce-common`, `rxjs` and the
+noble libraries.
+
+### `@applesauce/concord`
+
+Layer namespaces (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`), protocol types and constants (`PERM`, `VSK`,
+`ADMIN_PERMS`, `JoinMaterial`, ...), everything from `/client`, and `logger`.
+
+Extra runtime dependencies: `applesauce-signers`, `applesauce-loaders`.
+
+### `@applesauce/concord/client`
+
+`ConcordClient`, `ConcordCommunity`, `ConcordPrivateChannel`, admin and invite engines, `InviteWatcher`,
+`StreamSigners`, the `Storage` namespace, and sync primitives.
+
+Extra runtime dependencies: `applesauce-signers`, `applesauce-loaders`.
+
+### `@applesauce/concord/models`
+
+RxJS `Model`s that fold plane `RumorStore`s into community state ([models](./models)). Extra runtime dependencies: none.
+
+### `@applesauce/concord/casts`
+
+`EventCast` classes for the Community List, Invite List, invite bundle and Direct Invite ([casts](./casts)). Extra
+runtime dependencies: none.
+
+### `@applesauce/concord/factories`
+
+`EventFactory` subclasses per plane and document ([operations and factories](./operations-factories)). Extra runtime
+dependencies: none.
+
+### `@applesauce/concord/operations`
+
+Composable `EventOperation`s, including the seal/wrap envelope ([operations and factories](./operations-factories)).
+Extra runtime dependencies: none.
+
+### `@applesauce/concord/helpers`
+
+Pure protocol code: key derivation, crypto, folds, permissions, invite codecs ([helpers](./helpers)). Extra runtime
+dependencies: none.
+
+### Pure barrels and the client
 
 The `/client` option types also reference `applesauce-relay` (you pass a `RelayPool`), so an app using the client
 installs it as well. The five pure barrels never touch the network. Use them on their own when you want the protocol
@@ -75,10 +108,8 @@ setHiddenContentEncryptionMethod(INVITE_LIST_KIND, "nip44");
 Importing `@applesauce/concord/casts` (or the root, which imports it) also imports `applesauce-common/casts` and defines
 two getters on applesauce-core's `User.prototype`:
 
-| Getter                  | Emits                                                                                  |
-| ----------------------- | -------------------------------------------------------------------------------------- |
-| `concordCommunityList$` | `ConcordCommunityList \| undefined`: the user's kind 13302 event, loaded from outboxes |
-| `concordInviteList$`    | `ConcordInviteList \| undefined`: the user's kind 13303 event, loaded from outboxes    |
+- `concordCommunityList$`: emits `ConcordCommunityList | undefined`, the user's kind 13302 event, loaded from outboxes.
+- `concordInviteList$`: emits `ConcordInviteList | undefined`, the user's kind 13303 event, loaded from outboxes.
 
 The getters are registered only if they are not already defined, so the import is idempotent.
 

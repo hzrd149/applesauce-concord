@@ -18,17 +18,16 @@ on its own.
 `PERM` (exported from `@applesauce/concord`) is a `bigint` bitmask. A role's `permissions` field is the decimal string
 of an OR of these bits.
 
-| Bit                | Value     | Allows                                                                                 |
-| ------------------ | --------- | -------------------------------------------------------------------------------------- |
-| `MANAGE_ROLES`     | `1n << 0` | Create, edit and delete roles, and grant them to members                               |
-| `MANAGE_CHANNELS`  | `1n << 1` | Create and delete channels; rotate private-channel keys; hand out private-channel keys |
-| `MANAGE_METADATA`  | `1n << 2` | Edit name, description, icon, banner and relay list                                    |
-| `KICK`             | `1n << 3` | Remove a member (they can rejoin with a fresh invite)                                  |
-| `BAN`              | `1n << 4` | Add/remove members on the banlist; run a Refounding                                    |
-| `MANAGE_MESSAGES`  | `1n << 5` | Delete other members' messages                                                         |
-| `CREATE_INVITE`    | `1n << 6` | Mint invite links (only registries from holders of this bit count toward "public")     |
-| `VIEW_AUDIT_LOG`   | `1n << 8` | Read the audit log of authority actions                                                |
-| `MENTION_EVERYONE` | `1n << 9` | Use `@everyone` / `@here`                                                              |
+- **`MANAGE_ROLES`** (`1n << 0`): create, edit and delete roles, and grant them to members.
+- **`MANAGE_CHANNELS`** (`1n << 1`): create and delete channels; rotate private-channel keys; hand out private-channel
+  keys.
+- **`MANAGE_METADATA`** (`1n << 2`): edit name, description, icon, banner and relay list.
+- **`KICK`** (`1n << 3`): remove a member (they can rejoin with a fresh invite).
+- **`BAN`** (`1n << 4`): add/remove members on the banlist; run a Refounding.
+- **`MANAGE_MESSAGES`** (`1n << 5`): delete other members' messages.
+- **`CREATE_INVITE`** (`1n << 6`): mint invite links (only registries from holders of this bit count toward "public").
+- **`VIEW_AUDIT_LOG`** (`1n << 8`): read the audit log of authority actions.
+- **`MENTION_EVERYONE`** (`1n << 9`): use `@everyone` / `@here`.
 
 Bit 7 is reserved by the spec and intentionally skipped. `ADMIN_PERMS` is the OR of all nine bits, a convenient "admin"
 role mask. Helpers in `@applesauce/concord/helpers`:
@@ -103,13 +102,12 @@ JSON. The fold is total: it drops anything unauthorized or malformed and keeps t
 `ConcordCommunity` exposes snapshot and reactive forms of the same checks. Use the snapshot form in event handlers and
 the `$` form in render paths, so a role change re-renders the gated control.
 
-| Method                         | Returns                | Meaning                                                             |
-| ------------------------------ | ---------------------- | ------------------------------------------------------------------- |
-| `standingOf(member)`           | `Standing`             | A member's resolved bits, position, `isOwner`, `roleIds`            |
-| `standing$(member)`            | `Observable<Standing>` | Same, re-emitted when roles or grants change                        |
-| `canDo(perm, targetPosition?)` | `boolean`              | You hold `perm` and strictly outrank `targetPosition`               |
-| `can$(perm, targetPosition?)`  | `Observable<boolean>`  | Reactive `canDo`                                                    |
-| `canModerate$(member, perm)`   | `Observable<boolean>`  | You hold `perm`, strictly outrank `member`, and `member` is not you |
+- `standingOf(member)` (returns `Standing`): a member's resolved bits, position, `isOwner`, `roleIds`.
+- `standing$(member)` (returns `Observable<Standing>`): same, re-emitted when roles or grants change.
+- `canDo(perm, targetPosition?)` (returns `boolean`): you hold `perm` and strictly outrank `targetPosition`.
+- `can$(perm, targetPosition?)` (returns `Observable<boolean>`): reactive `canDo`.
+- `canModerate$(member, perm)` (returns `Observable<boolean>`): you hold `perm`, strictly outrank `member`, and `member`
+  is not you.
 
 `targetPosition` defaults to the roleless position `0xffffffff`, so `canDo(perm)` means "I hold this bit". The owner
 always passes. `community.admin.hasPerm(member, perm, targetPosition?)` runs the same check for any member.
@@ -141,15 +139,14 @@ console.log(standing.isOwner, standing.position, permNames(standing.permissions)
 
 All of these are observables on `ConcordCommunity`, derived from the folded `state$`:
 
-| Observable     | Type                                         | Notes                                                                                 |
-| -------------- | -------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `roles$`       | `Observable<Role[]>`                         | Sorted by position (most senior first). Includes deleted roles                        |
-| `grants$`      | `Observable<Map<string, string[]>>`          | member pubkey to role ids                                                             |
-| `banlist$`     | `Observable<Set<string>>`                    | Banned pubkeys                                                                        |
-| `members$`     | `Observable<Set<string>>`                    | Present members: guestbook joins/leaves/kicks, plus anyone seen posting, minus banned |
-| `inviteLinks$` | `Observable<Set<string>>`                    | Live invite-link signer pubkeys; non-empty means the community is public              |
-| `metadata$`    | `Observable<CommunityMetadata \| undefined>` | Name, description, relays, icon, banner                                               |
-| `channels$`    | `Observable<ChannelView[]>`                  | Live channels plus a local `accessible` flag                                          |
+- `roles$` (`Observable<Role[]>`): sorted by position (most senior first). Includes deleted roles.
+- `grants$` (`Observable<Map<string, string[]>>`): member pubkey to role ids.
+- `banlist$` (`Observable<Set<string>>`): banned pubkeys.
+- `members$` (`Observable<Set<string>>`): present members: guestbook joins/leaves/kicks, plus anyone seen posting, minus
+  banned.
+- `inviteLinks$` (`Observable<Set<string>>`): live invite-link signer pubkeys; non-empty means the community is public.
+- `metadata$` (`Observable<CommunityMetadata | undefined>`): name, description, relays, icon, banner.
+- `channels$` (`Observable<ChannelView[]>`): live channels plus a local `accessible` flag.
 
 ```ts
 import { combineLatest } from "rxjs";
@@ -176,11 +173,12 @@ as flat aliases (`community.createChannel`, `community.ban`, ...) that delegate 
 
 ### Metadata
 
-| Method                                        | Required bit      | Notes                                                                                                                       |
-| --------------------------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `editMetadata(patch)`                         | `MANAGE_METADATA` | Merges `patch` over current metadata; unknown fields survive. Throws if the merged name or description exceeds its byte cap |
-| `setCommunityImage("icon" \| "banner", file)` | `MANAGE_METADATA` | Encrypts and uploads via the configured uploader. Throws if none is configured                                              |
-| `removeCommunityImage("icon" \| "banner")`    | `MANAGE_METADATA` | Drops the pointer only; the blob is not deleted from its host                                                               |
+- `editMetadata(patch)` (requires `MANAGE_METADATA`): merges `patch` over current metadata; unknown fields survive.
+  Throws if the merged name or description exceeds its byte cap.
+- `setCommunityImage("icon" | "banner", file)` (requires `MANAGE_METADATA`): encrypts and uploads via the configured
+  uploader. Throws if none is configured.
+- `removeCommunityImage("icon" | "banner")` (requires `MANAGE_METADATA`): drops the pointer only; the blob is not
+  deleted from its host.
 
 ```ts
 import type { ConcordCommunity } from "@applesauce/concord/client";
@@ -196,12 +194,14 @@ Put non-standard metadata under `custom`. CORD-02 §6 reserves every other top-l
 
 ### Channels
 
-| Method                                         | Required bit      | Notes                                                                                                           |
-| ---------------------------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------- |
-| `createChannel(name, { private? })`            | `MANAGE_CHANNELS` | Returns the new `channel_id`. `private` defaults to `false`. A private channel mints and persists its key first |
-| `deleteChannel(channelId)`                     | `MANAGE_CHANNELS` | Terminal: the id is never reused. No-op if the channel is unknown                                               |
-| `grantChannelAccess(channels, member)`         | `MANAGE_CHANNELS` | Sends the current key(s) of private channel(s) you hold as a Direct Invite                                      |
-| `rotateChannel(channelId, { keep, exclude? })` | `MANAGE_CHANNELS` | See [Rotating a channel key](#rotating-a-channel-key)                                                           |
+- `createChannel(name, { private? })` (requires `MANAGE_CHANNELS`): returns the new `channel_id`. `private` defaults to
+  `false`. A private channel mints and persists its key first.
+- `deleteChannel(channelId)` (requires `MANAGE_CHANNELS`): terminal; the id is never reused. No-op if the channel is
+  unknown.
+- `grantChannelAccess(channels, member)` (requires `MANAGE_CHANNELS`): sends the current key(s) of private channel(s)
+  you hold as a Direct Invite.
+- `rotateChannel(channelId, { keep, exclude? })` (requires `MANAGE_CHANNELS`): see
+  [Rotating a channel key](#rotating-a-channel-key).
 
 There is no `editChannel` (rename) method on the admin surface. Channel editions are versioned like any other entity,
 but this library only writes creation and deletion.
@@ -227,12 +227,14 @@ covered in [Invites](./invites).
 
 ### Roles and grants
 
-| Method                                            | Required bit   | Notes                                                                                                                   |
-| ------------------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `createRole(name, position, permissions, scope?)` | `MANAGE_ROLES` | Returns the new `role_id`. `permissions` is a `bigint`; `scope` defaults to `{ kind: "server" }`; `color` is set to `0` |
-| `editRole(roleId, patch)`                         | `MANAGE_ROLES` | Merges `patch`; keeps the id. Throws `"role not found"` for an unknown role                                             |
-| `deleteRole(roleId)`                              | `MANAGE_ROLES` | Flags it `deleted`. Grants are untouched. Undo with `editRole(id, { deleted: false })`                                  |
-| `grantRoles(member, roleIds)`                     | `MANAGE_ROLES` | **Replaces** the member's entire role set. `[]` revokes everything                                                      |
+- `createRole(name, position, permissions, scope?)` (requires `MANAGE_ROLES`): returns the new `role_id`. `permissions`
+  is a `bigint`; `scope` defaults to `{ kind: "server" }`; `color` is set to `0`.
+- `editRole(roleId, patch)` (requires `MANAGE_ROLES`): merges `patch`; keeps the id. Throws `"role not found"` for an
+  unknown role.
+- `deleteRole(roleId)` (requires `MANAGE_ROLES`): flags it `deleted`. Grants are untouched. Undo with
+  `editRole(id, { deleted: false })`.
+- `grantRoles(member, roleIds)` (requires `MANAGE_ROLES`): **replaces** the member's entire role set. `[]` revokes
+  everything.
 
 ```ts
 import { ADMIN_PERMS, PERM } from "@applesauce/concord";
@@ -270,11 +272,12 @@ ignores it.
 
 ### Kicking, banning and leaving
 
-| Method          | Required bit + rank    | Effect                                                                                                               |
-| --------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `kick(member)`  | `KICK`, outrank target | Revokes all their roles (Grant with `[]`), then publishes a Kick to the guestbook. They may rejoin with a new invite |
-| `ban(member)`   | `BAN`, outrank target  | Adds them to the banlist, then revokes all their roles. Banned members are removed from `members$`                   |
-| `unban(member)` | `BAN` (fold-checked)   | Removes them from the banlist. Roles stripped by `ban` are **not** restored                                          |
+- `kick(member)` (requires `KICK` and outranking the target): revokes all their roles (Grant with `[]`), then publishes
+  a Kick to the guestbook. They may rejoin with a new invite.
+- `ban(member)` (requires `BAN` and outranking the target): adds them to the banlist, then revokes all their roles.
+  Banned members are removed from `members$`.
+- `unban(member)` (requires `BAN`, fold-checked): removes them from the banlist. Roles stripped by `ban` are **not**
+  restored.
 
 `kick` and `ban` throw before publishing if you lack the bit or do not strictly outrank the target.
 
@@ -433,14 +436,13 @@ Reading a rotation never throws: a candidate rekey that cannot be adopted is rep
 `ConcordCommunity` emits a `RotationDiagnostic` for every root or private-channel rotation candidate that was **not**
 adopted:
 
-| Field         | Meaning                                                                                                                                                                                                    |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scopeId`     | The community id for a root rotation, or the channel id for a channel rekey                                                                                                                                |
-| `candidateId` | The candidate rotation's id                                                                                                                                                                                |
-| `status`      | `"parked"` (may resolve when more events arrive) or `"rejected"` (final)                                                                                                                                   |
-| `reason`      | `malformed`, `incomplete`, `inconsistent`, `continuity-gap`, `continuity-fork`, `citation-missing`, `citation-mismatch`, `unauthorized`, `owner-citation`, `decrypt-failed`, or `reconciliation-exhausted` |
-| `attempt`     | Refetch attempts so far, while the engine is re-fetching to complete a parked candidate                                                                                                                    |
-| `cause`       | The underlying error, if any (never contains key material)                                                                                                                                                 |
+- `scopeId`: the community id for a root rotation, or the channel id for a channel rekey.
+- `candidateId`: the candidate rotation's id.
+- `status`: `"parked"` (may resolve when more events arrive) or `"rejected"` (final).
+- `reason`: `malformed`, `incomplete`, `inconsistent`, `continuity-gap`, `continuity-fork`, `citation-missing`,
+  `citation-mismatch`, `unauthorized`, `owner-citation`, `decrypt-failed`, or `reconciliation-exhausted`.
+- `attempt`: refetch attempts so far, while the engine is re-fetching to complete a parked candidate.
+- `cause`: the underlying error, if any (never contains key material).
 
 Parked candidates with a recoverable reason are re-fetched a bounded number of times. When that budget runs out, a
 `"rejected"` diagnostic with reason `reconciliation-exhausted` is emitted. An `unauthorized` rejection means the rotator

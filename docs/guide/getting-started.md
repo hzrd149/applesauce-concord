@@ -21,12 +21,10 @@ npx jsr add @applesauce/concord
 Concord is built on the applesauce v7 packages. JSR installs them for you as dependencies, but your app constructs the
 objects it hands to the client, so add the ones you use directly:
 
-| Package              | You need it for                                                            |
-| -------------------- | -------------------------------------------------------------------------- |
-| `applesauce-core`    | `EventStore` (the shared wrap-level store)                                 |
-| `applesauce-relay`   | `RelayPool` (every subscription and publish)                               |
-| `applesauce-signers` | A signer: `PrivateKeySigner`, `ExtensionSigner`, `NostrConnectSigner`, ... |
-| `rxjs`               | Subscribing to and composing the client's observables                      |
+- `applesauce-core`: `EventStore` (the shared wrap-level store).
+- `applesauce-relay`: `RelayPool` (every subscription and publish).
+- `applesauce-signers`: a signer, such as `PrivateKeySigner`, `ExtensionSigner`, `NostrConnectSigner`, ...
+- `rxjs`: subscribing to and composing the client's observables.
 
 `applesauce-common` and `applesauce-loaders` are used internally and don't need to be imported by most apps.
 

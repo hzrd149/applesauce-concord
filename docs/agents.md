@@ -54,15 +54,13 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
 
 ## Where to look
 
-| Task                                         | Page                                                         |
-| -------------------------------------------- | ------------------------------------------------------------ |
-| First working client                         | [Getting started](./guide/getting-started)                   |
-| Planes, epochs, envelope, roles              | [Core concepts](./guide/concepts)                            |
-| Client options and lifecycle                 | [The client](./guide/client)                                 |
-| Sending and rendering messages               | [Channels and messages](./guide/messaging)                   |
-| Invite links and direct invites              | [Invites](./guide/invites)                                   |
-| Roles, bans, key rotation, refounding        | [Administration](./guide/admin)                              |
-| Persistence and media upload                 | [Storage and media](./guide/storage)                         |
-| Event kind numbers                           | [Event kinds](./reference/kinds)                             |
-| Low-level codecs, folds and envelope helpers | [Helpers](./reference/helpers)                               |
-| Building rumors by hand                      | [Operations and factories](./reference/operations-factories) |
+- [Getting started](./guide/getting-started): first working client.
+- [Core concepts](./guide/concepts): planes, epochs, envelope, roles.
+- [The client](./guide/client): client options and lifecycle.
+- [Channels and messages](./guide/messaging): sending and rendering messages.
+- [Invites](./guide/invites): invite links and direct invites.
+- [Administration](./guide/admin): roles, bans, key rotation, refounding.
+- [Storage and media](./guide/storage): persistence and media upload.
+- [Event kinds](./reference/kinds): event kind numbers.
+- [Helpers](./reference/helpers): low-level codecs, folds and envelope helpers.
+- [Operations and factories](./reference/operations-factories): building rumors by hand.

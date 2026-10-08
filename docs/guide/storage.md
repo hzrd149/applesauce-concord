@@ -21,14 +21,13 @@ interfaces below, which are exported from `@applesauce/concord` and `@applesauce
 
 `Storage` is exported from both `@applesauce/concord` and `@applesauce/concord/client`:
 
-| Export                                                                                                                           | What it is                                                                               |
-| -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `memoryStorage()`                                                                                                                | An in-memory `ConcordStorage`, lost on reload. Good for tests and throwaway sessions.    |
-| `defaultStorage()`                                                                                                               | Wraps `globalThis.localStorage` if it exists, otherwise falls back to `memoryStorage()`. |
-| `PendingRefoundingStore`                                                                                                         | Self-encrypted, durable record of an in-progress Refounding. Used internally.            |
-| `MAX_CHANNEL_CACHE`                                                                                                              | `300`. A suggested limit on cached rumors per channel. The engine does not enforce it.   |
-| `CachedEntry`, `CachePlane`                                                                                                      | Types describing a decoded-rumor cache entry. The engine does not use them.              |
-| `ConcordStorage`, `ConcordStoreFactory`, `ConcordRumorStore`, `ConcordUploader`, `ConcordUploadOptions`, `ConcordUploadProgress` | The interfaces covered below.                                                            |
+- `memoryStorage()`: an in-memory `ConcordStorage`, lost on reload. Good for tests and throwaway sessions.
+- `defaultStorage()`: wraps `globalThis.localStorage` if it exists, otherwise falls back to `memoryStorage()`.
+- `PendingRefoundingStore`: self-encrypted, durable record of an in-progress Refounding. Used internally.
+- `MAX_CHANNEL_CACHE`: `300`. A suggested limit on cached rumors per channel. The engine does not enforce it.
+- `CachedEntry`, `CachePlane`: types describing a decoded-rumor cache entry. The engine does not use them.
+- `ConcordStorage`, `ConcordStoreFactory`, `ConcordRumorStore`, `ConcordUploader`, `ConcordUploadOptions`,
+  `ConcordUploadProgress`: the interfaces covered below.
 
 **Default:** if you omit `storage`, the client uses `defaultStorage()`. In a browser, that means **plaintext
 `localStorage`**. Pass your own storage explicitly. See [What is sensitive](#what-is-sensitive) below.
@@ -48,12 +47,14 @@ SQLite, the OS keychain, or a file.
 
 ### What the client writes
 
-| Key                                         | Written by            | Contents                                                                                                                                 |
-| ------------------------------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `<pubkey>` (the user's raw hex pubkey)      | `ConcordClient`       | JSON mirror of the Community List: `{ entries, tombstones, ... }`. Each entry holds the full `JoinMaterial`. **Plaintext key material.** |
-| `concord:direct-invites:<pubkey>:cursor`    | Direct-invite watcher | Unix-seconds cursor for the inbox fetch.                                                                                                 |
-| `concord:direct-invites:<pubkey>:dismissed` | Direct-invite watcher | Ids of invites the user dismissed locally.                                                                                               |
-| `concord:pending-refounding:v1:<sha256>`    | `ConcordCommunity`    | An in-progress Refounding, including the next epoch's keys. **NIP-44 self-encrypted** with the user's signer.                            |
+- `<pubkey>` (the user's raw hex pubkey), written by `ConcordClient`: JSON mirror of the Community List:
+  `{ entries, tombstones, ... }`. Each entry holds the full `JoinMaterial`. **Plaintext key material.**
+- `concord:direct-invites:<pubkey>:cursor`, written by the direct-invite watcher: Unix-seconds cursor for the inbox
+  fetch.
+- `concord:direct-invites:<pubkey>:dismissed`, written by the direct-invite watcher: ids of invites the user dismissed
+  locally.
+- `concord:pending-refounding:v1:<sha256>`, written by `ConcordCommunity`: an in-progress Refounding, including the next
+  epoch's keys. **NIP-44 self-encrypted** with the user's signer.
 
 How the client uses these:
 
@@ -150,13 +151,11 @@ memory, so history is synced again from relays after every reload.
 
 The `planeKey` values are:
 
-| `planeKey`          | Contents                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------- |
-| `control`           | Control-plane editions (metadata, channels, roles, grants, banlist, invite registry). |
-| `guestbook@<epoch>` | Joins, leaves, kicks and snapshots for one root epoch.                                |
-| `channel:<id>`      | One channel's chat (public or private). Returned by `community.channelStore(id)`.     |
-| `dissolved`         | The owner's Dissolution tombstone, if any.                                            |
-| `rekey`             | Root rekey events, used to follow Refoundings.                                        |
+- `control`: control-plane editions (metadata, channels, roles, grants, banlist, invite registry).
+- `guestbook@<epoch>`: joins, leaves, kicks and snapshots for one root epoch.
+- `channel:<id>`: one channel's chat (public or private). Returned by `community.channelStore(id)`.
+- `dissolved`: the owner's Dissolution tombstone, if any.
+- `rekey`: root rekey events, used to follow Refoundings.
 
 To keep history across reloads, return an `AsyncRumorStore` backed by an `IAsyncEventDatabase<Rumor>` from
 applesauce-core:

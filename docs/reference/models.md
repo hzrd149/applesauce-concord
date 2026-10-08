@@ -47,30 +47,51 @@ Run the model on the **control** store. Pass the other stores as arguments.
 
 ## Model reference
 
-| Model                                                       | Run on          | Emits                 | Description                                                                                                                                    |
-| ----------------------------------------------------------- | --------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ConcordCommunityStateModel(material, stores?, nowMs?)`     | control store   | `CommunityState`      | Control fold plus memberlist. `stores: ConcordCommunityStores` = `{ guestbook?, observed? }`. Emits again when any input store changes.        |
-| `ConcordControlModel(material)`                             | control store   | `CommunityState`      | `foldControl` over every kind 3308 rumor. `members` is empty and `dissolved` is `false`.                                                       |
-| `ConcordChannelsModel(material)`                            | control store   | `ChannelMetadata[]`   | `state.channels` from the control fold, deleted channels included (check `deleted`).                                                           |
-| `ConcordRolesModel(material)`                               | control store   | `Role[]`              | `state.roles`, sorted by position.                                                                                                             |
-| `ConcordBanlistModel(material)`                             | control store   | `Set<string>`         | `state.banlist`.                                                                                                                               |
-| `ConcordMembersModel(material, control, observed?, nowMs?)` | guestbook store | `Set<string>`         | `foldMembers` over kinds 3306/3309/3312, using a fixed `control: CommunityState` snapshot and `observed` map. Not reactive to control changes. |
-| `ConcordObservedAuthorsModel()`                             | any store       | `Map<string, number>` | Latest ms timestamp per author. Ignores ephemeral kinds (20000-29999).                                                                         |
+### `ConcordCommunityStateModel(material, stores?, nowMs?)`
 
-`ConcordCommunityStores`:
+Run on the control store; emits `CommunityState`. The control fold plus the memberlist. `stores` is a
+`ConcordCommunityStores` (`{ guestbook?, observed? }`, see below). Emits again when any input store changes.
 
-| Field       | Type                                      | Use                                                                                         |
-| ----------- | ----------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `guestbook` | `RumorStore \| AsyncRumorStore`           | Current-epoch Guestbook. Its authors also count as observed activity.                       |
-| `observed`  | `Iterable<RumorStore \| AsyncRumorStore>` | Stores whose authors count as present, normally the channel stores. Control is not counted. |
+### `ConcordControlModel(material)`
+
+Run on the control store; emits `CommunityState`. `foldControl` over every kind 3308 rumor. `members` is empty and
+`dissolved` is `false`.
+
+### `ConcordChannelsModel(material)`
+
+Run on the control store; emits `ChannelMetadata[]`. `state.channels` from the control fold, deleted channels included
+(check `deleted`).
+
+### `ConcordRolesModel(material)`
+
+Run on the control store; emits `Role[]`. `state.roles`, sorted by position.
+
+### `ConcordBanlistModel(material)`
+
+Run on the control store; emits `Set<string>`. `state.banlist`.
+
+### `ConcordMembersModel(material, control, observed?, nowMs?)`
+
+Run on the guestbook store; emits `Set<string>`. `foldMembers` over kinds 3306/3309/3312, using a fixed
+`control: CommunityState` snapshot and `observed` map. Not reactive to control changes.
+
+### `ConcordObservedAuthorsModel()`
+
+Run on any store; emits `Map<string, number>`. Latest ms timestamp per author. Ignores ephemeral kinds (20000-29999).
+
+### `ConcordCommunityStores`
+
+- `guestbook` (`RumorStore | AsyncRumorStore`, optional): current-epoch Guestbook. Its authors also count as observed
+  activity.
+- `observed` (`Iterable<RumorStore | AsyncRumorStore>`, optional): stores whose authors count as present, normally the
+  channel stores. Control is not counted.
 
 ## Utilities
 
-| Export                                             | Description                                                                                                              |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `decodedFromRumor(rumor, sealKind?): DecodedEvent` | Wrap a stored rumor in the `DecodedEvent` shape the folds take. `author` = `rumor.pubkey`. `sealKind` defaults to 20013. |
-| `observedAuthors(rumors): Map<string, number>`     | Latest `rumorMs` per author.                                                                                             |
-| `mergeObserved(maps): Map<string, number>`         | Merge several observed maps, keeping each author's latest time.                                                          |
+- `decodedFromRumor(rumor, sealKind?): DecodedEvent`: wrap a stored rumor in the `DecodedEvent` shape the folds take.
+  `author` = `rumor.pubkey`. `sealKind` defaults to 20013.
+- `observedAuthors(rumors): Map<string, number>`: latest `rumorMs` per author.
+- `mergeObserved(maps): Map<string, number>`: merge several observed maps, keeping each author's latest time.
 
 ## Things to know
 

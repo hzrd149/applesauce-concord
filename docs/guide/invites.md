@@ -13,15 +13,15 @@ All client APIs below come from `@applesauce/concord/client`; helpers from `@app
 Both delivery methods hand over the same document, an `InviteBundle`. It extends `JoinMaterial` with presentation
 fields:
 
-| Field                                       | Meaning                                                                                             |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `community_id`, `owner`, `owner_salt`       | Community identity. `community_id` must equal `sha256(owner \|\| owner_salt)` (the owner proof).    |
-| `community_root`, `root_epoch`, `refounder` | The **current** epoch's root key only. `held_roots` is never sent, so joiners get no older history. |
-| `channels`                                  | Keys for the private channels the invite explicitly grants (empty unless you pass `channels`).      |
-| `relays`                                    | The community's relay set (capped at 5 on validation).                                              |
-| `name`, `icon`                              | Preview data rendered before joining.                                                               |
-| `creator_npub`, `label`                     | Attribution echoed in the joiner's guestbook Join.                                                  |
-| `expires_at`                                | Optional expiry in **Unix seconds**. Joining is refused after it.                                   |
+- `community_id`, `owner`, `owner_salt`: community identity. `community_id` must equal `sha256(owner || owner_salt)`
+  (the owner proof).
+- `community_root`, `root_epoch`, `refounder`: the **current** epoch's root key only. `held_roots` is never sent, so
+  joiners get no older history.
+- `channels`: keys for the private channels the invite explicitly grants (empty unless you pass `channels`).
+- `relays`: the community's relay set (capped at 5 on validation).
+- `name`, `icon`: preview data rendered before joining.
+- `creator_npub`, `label`: attribution echoed in the joiner's guestbook Join.
+- `expires_at`: optional expiry in **Unix seconds**. Joining is refused after it.
 
 Anyone holding the bundle can read the community at its current epoch, so treat invite URLs and Direct Invites as
 secrets.
@@ -43,13 +43,13 @@ https://chat.example.com/invite/naddr1...#<fragment>
 
 Codec helpers, all from `@applesauce/concord/helpers`:
 
-| Helper                                                   | Purpose                                                                                    |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `parseInviteLink(url)`                                   | Returns `{ linkSigner, token, bootstrapRelays }`. Throws on a malformed URL.               |
-| `buildInviteLink(base, linkSignerPubkey, token, relays)` | Builds `$base/invite/<naddr>#<fragment>` (trailing `/` on `base` is stripped).             |
-| `encodeFragment(token, relays)` / `decodeFragment(frag)` | Raw fragment codec. Decoding rejects any other version and any token that is not 16 bytes. |
-| `isSafeInviteRelayURL(url)`                              | The gate applied to every relay taken from a link or bundle: `wss://` only, no `ws://`.    |
-| `newInviteToken()`                                       | 16 random bytes.                                                                           |
+- `parseInviteLink(url)`: returns `{ linkSigner, token, bootstrapRelays }`. Throws on a malformed URL.
+- `buildInviteLink(base, linkSignerPubkey, token, relays)`: builds `$base/invite/<naddr>#<fragment>` (trailing `/` on
+  `base` is stripped).
+- `encodeFragment(token, relays)` / `decodeFragment(frag)`: raw fragment codec. Decoding rejects any other version and
+  any token that is not 16 bytes.
+- `isSafeInviteRelayURL(url)`: the gate applied to every relay taken from a link or bundle: `wss://` only, no `ws://`.
+- `newInviteToken()`: 16 random bytes.
 
 `parseInviteLink` throws `"invite link missing fragment"`, `"invalid invite naddr"`,
 `"unsupported invite fragment version"` or `"invite fragment truncated: ..."`. Relays that fail `isSafeInviteRelayURL`
@@ -87,12 +87,12 @@ link in `client.invites`.
 
 ### `CreateInviteOptions`
 
-| Option      | Type       | Required | Description                                                                                                        |
-| ----------- | ---------- | -------- | ------------------------------------------------------------------------------------------------------------------ |
-| `base`      | `string`   | yes      | Base URL the link is built on, e.g. your web app origin.                                                           |
-| `label`     | `string`   | no       | Your note for the link. Stored in your Invite List and also carried in the bundle's `label` (joiners can read it). |
-| `expiresAt` | `number`   | no       | Expiry in **Unix seconds** (not milliseconds). Becomes the bundle's `expires_at`.                                  |
-| `channels`  | `string[]` | no       | Private channel ids to grant. Each must be a channel you hold a key for, or minting throws.                        |
+- `base` (`string`, required): base URL the link is built on, e.g. your web app origin.
+- `label` (`string`, optional): your note for the link. Stored in your Invite List and also carried in the bundle's
+  `label` (joiners can read it).
+- `expiresAt` (`number`, optional): expiry in **Unix seconds** (not milliseconds). Becomes the bundle's `expires_at`.
+- `channels` (`string[]`, optional): private channel ids to grant. Each must be a channel you hold a key for, or minting
+  throws.
 
 ### What minting does
 
@@ -148,20 +148,19 @@ community.inviteLinks$.subscribe((links) => console.log(links.size > 0 ? "Public
 
 `ConcordInviteManager` members:
 
-| Member                                        | Description                                                                                         |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `entries$`                                    | Every known link, revoked included.                                                                 |
-| `live$`                                       | Links without a tombstone. **Expiry is not applied**, so expired links still appear here.           |
-| `revoked$`                                    | Tombstoned links.                                                                                   |
-| `event$`                                      | The `ConcordInviteList` cast (also `client.inviteList$`).                                           |
-| `dirty$`                                      | `true` while local changes are unpublished.                                                         |
-| `diagnostics$`                                | `InviteListDiagnostic` for each malformed entry that was skipped (`field`, `reason`, `entryIndex`). |
-| `get(token)`                                  | Look up one link by token.                                                                          |
-| `forCommunity(communityId)`                   | All links for one community.                                                                        |
-| `create(communityId, opts)`                   | Mint and record (requires membership).                                                              |
-| `revoke(tokenOrLink)`                         | Revoke and tombstone (works after leaving, see below).                                              |
-| `unlock()` / `refresh()`                      | Decrypt the held list / re-fetch it from relays.                                                    |
-| `record(link)` / `tombstone(link)` / `save()` | Low-level list edits. `save()` publishes only when the plaintext changed.                           |
+- `entries$`: every known link, revoked included.
+- `live$`: links without a tombstone. **Expiry is not applied**, so expired links still appear here.
+- `revoked$`: tombstoned links.
+- `event$`: the `ConcordInviteList` cast (also `client.inviteList$`).
+- `dirty$`: `true` while local changes are unpublished.
+- `diagnostics$`: `InviteListDiagnostic` for each malformed entry that was skipped (`field`, `reason`, `entryIndex`).
+- `get(token)`: look up one link by token.
+- `forCommunity(communityId)`: all links for one community.
+- `create(communityId, opts)`: mint and record (requires membership).
+- `revoke(tokenOrLink)`: revoke and tombstone (works after leaving, see below).
+- `unlock()` / `refresh()`: decrypt the held list / re-fetch it from relays.
+- `record(link)` / `tombstone(link)` / `save()`: low-level list edits. `save()` publishes only when the plaintext
+  changed.
 
 Each `ConcordInviteLink` has `token`, `signerSk`, `signerPubkey`, `communityId`, `url`, `label?`, `channels?`,
 `createdAt` and `expiresAt?` (both Unix seconds), and `revoked`. `token` and `signerSk` are secrets: never publish them.
@@ -363,18 +362,18 @@ watcher.invites$.subscribe(async (invites) => {
 
 `InviteWatcher` surface:
 
-| Member                                                   | Description                                                                             |
-| -------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `pending$` / `pendingCount$`                             | Locked, undismissed Direct Invite wraps.                                                |
-| `invites$`                                               | Decrypted, valid `ConcordDirectInvite`s, minus dismissed and expired ones.              |
-| `allInvites$`                                            | Every decrypted valid invite, including dismissed and expired ones.                     |
-| `wraps$`, `dismissed$`, `relays$`, `status$`             | Raw wraps, dismissed wrap ids, inbox relays in use, and progress text (`""` when idle). |
-| `readPending()`                                          | Decrypt every pending wrap. Returns the newly unlocked invites.                         |
-| `decrypt(wrapOrId)` / `decryptAll()`                     | Decrypt one wrap / every wrap including dismissed ones.                                 |
-| `lock(wrapOrId)`                                         | Drop the plaintext, moving the wrap back to `pending$`.                                 |
-| `dismiss` / `restore` / `clearDismissed` / `isDismissed` | Local, persisted hiding (via `ConcordStorage`). Nothing is deleted from relays.         |
-| `refresh()`, `ingest(event)`, `ingestMany(events)`       | Re-fetch history / feed wraps from another source.                                      |
-| `start()` / `stop()` / `dispose()`                       | Lifecycle. `stop()` pauses; `dispose()` is final.                                       |
+- `pending$` / `pendingCount$`: locked, undismissed Direct Invite wraps.
+- `invites$`: decrypted, valid `ConcordDirectInvite`s, minus dismissed and expired ones.
+- `allInvites$`: every decrypted valid invite, including dismissed and expired ones.
+- `wraps$`, `dismissed$`, `relays$`, `status$`: raw wraps, dismissed wrap ids, inbox relays in use, and progress text
+  (`""` when idle).
+- `readPending()`: decrypt every pending wrap. Returns the newly unlocked invites.
+- `decrypt(wrapOrId)` / `decryptAll()`: decrypt one wrap / every wrap including dismissed ones.
+- `lock(wrapOrId)`: drop the plaintext, moving the wrap back to `pending$`.
+- `dismiss` / `restore` / `clearDismissed` / `isDismissed`: local, persisted hiding (via `ConcordStorage`). Nothing is
+  deleted from relays.
+- `refresh()`, `ingest(event)`, `ingestMany(events)`: re-fetch history / feed wraps from another source.
+- `start()` / `stop()` / `dispose()`: lifecycle. `stop()` pauses; `dispose()` is final.
 
 A standalone `new InviteWatcher({ signer, pool, ... })` is also available. Its options include `inboxRelays` (to
 override discovery), `relays` (fallbacks), `scanUntagged` (also scan every `#p=me` wrap for invites sent without the `k`
@@ -399,10 +398,13 @@ the community (`receiveChannelKeys`) and the private channels start syncing.
 
 `ConcordClientOptions.autoUnlock` (default `false`) is the single switch for signer decryption of user-owned data:
 
-| `autoUnlock` | Invite List (`client.invites`)                   | Direct Invites (`InviteWatcher`)                                                       |
-| ------------ | ------------------------------------------------ | -------------------------------------------------------------------------------------- |
-| `false`      | Stays locked until `client.invites.unlock()`.    | Wraps are fetched but stay in `pending$` until `readPending()` / `decrypt()`.          |
-| `true`       | Decrypted as it arrives (one attempt per event). | Decrypted on arrival (`autoDecrypt`), so channel grants apply without any user action. |
+- **`autoUnlock: false`**
+  - Invite List (`client.invites`): stays locked until `client.invites.unlock()`.
+  - Direct Invites (`InviteWatcher`): wraps are fetched but stay in `pending$` until `readPending()` / `decrypt()`.
+- **`autoUnlock: true`**
+  - Invite List (`client.invites`): decrypted as it arrives (one attempt per event).
+  - Direct Invites (`InviteWatcher`): decrypted on arrival (`autoDecrypt`), so channel grants apply without any user
+    action.
 
 With `autoUnlock: false`, channel grants for communities you are already in only take effect after the app unlocks the
 pending wraps. Call `readPending()` at a sensible moment, such as when the user opens the app or the inbox.

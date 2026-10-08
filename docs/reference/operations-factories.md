@@ -7,23 +7,33 @@ event.
 
 ## Two kinds of output
 
-| Output                         | Built by                                                                                                                                                      | Signed by                                                                                                               |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Plane rumors (inside the wrap) | `EditionFactory`, `DissolutionFactory`, `JoinLeaveFactory`, `KickFactory`, `SnapshotFactory`, `EditFactory`, applesauce-common factories plus `bindToChannel` | Never signed directly. Seal with the author's key and wrap with the plane's stream key (`giftWrap` or `wrapForTarget`). |
-| Documents outside the wrap     | `CommunityListFactory` (13302), `InviteListFactory` (13303), `InviteBundleFactory` (33301), `DirectInviteFactory` (1059)                                      | Ordinary signed events: the user's signer, or the throwaway `link_signer` key for bundles.                              |
+### Plane rumors (inside the wrap)
+
+- Built by: `EditionFactory`, `DissolutionFactory`, `JoinLeaveFactory`, `KickFactory`, `SnapshotFactory`, `EditFactory`,
+  applesauce-common factories plus `bindToChannel`.
+- Signed by: never signed directly. Seal with the author's key and wrap with the plane's stream key (`giftWrap` or
+  `wrapForTarget`).
+
+### Documents outside the wrap
+
+- Built by: `CommunityListFactory` (13302), `InviteListFactory` (13303), `InviteBundleFactory` (33301),
+  `DirectInviteFactory` (1059).
+- Signed by: ordinary signed events, using the user's signer, or the throwaway `link_signer` key for bundles.
 
 ## The envelope
 
 A durable plane event is: kind 1059 wrap (signed by the plane's derived stream key, NIP-44 under `convKey`, decoy `p`
 tag) around a seal (signed by the author's real key) around an unsigned rumor.
 
-| Operation                                                      | Step                                                                                                                                                 |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `toRumor(signer?)`                                             | Template to unsigned rumor (pubkey + id). Re-exported from applesauce-common's `GiftWrap.toRumor`.                                                   |
-| `sealRumor(convKey, signer?, opts?: SealOptions)`              | Rumor to seal. Default encrypted (kind 20013). `{ plaintext: true }` gives kind 20014, which survives a re-wrap. Throws without a signer.            |
-| `wrapSeal(streamSk, convKey, opts?: WrapOptions)`              | Seal to wrap. `ephemeral` gives kind 21059. `created_at` overrides the time. `ephemeralSk` fixes the decoy `p` key so you can delete the wrap later. |
-| `giftWrap(streamSk, convKey, signer?, opts?: GiftWrapOptions)` | `toRumor`, then `sealRumor`, then `wrapSeal` in one operation. `GiftWrapOptions` = `plaintext` + `ephemeral`.                                        |
-| `rewrapSeal(seal, targetStreamSk, targetConvKey): NostrEvent`  | Re-wrap an existing plaintext seal into another plane without re-signing (Refounding compaction). Throws for an encrypted seal.                      |
+- `toRumor(signer?)`: template to unsigned rumor (pubkey + id). Re-exported from applesauce-common's `GiftWrap.toRumor`.
+- `sealRumor(convKey, signer?, opts?: SealOptions)`: rumor to seal. Default encrypted (kind 20013).
+  `{ plaintext: true }` gives kind 20014, which survives a re-wrap. Throws without a signer.
+- `wrapSeal(streamSk, convKey, opts?: WrapOptions)`: seal to wrap. `ephemeral` gives kind 21059. `created_at` overrides
+  the time. `ephemeralSk` fixes the decoy `p` key so you can delete the wrap later.
+- `giftWrap(streamSk, convKey, signer?, opts?: GiftWrapOptions)`: `toRumor`, then `sealRumor`, then `wrapSeal` in one
+  operation. `GiftWrapOptions` = `plaintext` + `ephemeral`.
+- `rewrapSeal(seal, targetStreamSk, targetConvKey): NostrEvent`: re-wrap an existing plaintext seal into another plane
+  without re-signing (Refounding compaction). Throws for an encrypted seal.
 
 Seal choice per plane: Control and Dissolved use plaintext seals. Guestbook, channels and rekey addresses use encrypted
 seals. The `wrapForTarget` helper ([helpers](./helpers#keys-and-derivation)) resolves the plane key and runs the same
@@ -81,67 +91,82 @@ The client's admin API handles versions, `prevHash` and `vac` for you. See [the 
 
 ### Chat Plane
 
-| Operation                                            | Effect                                                                                                           |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `bindToChannel(channelId, epoch, ms?)`               | `includeChannelBinding` plus `includeMs`. Keeps the draft's kind, so any factory's output can be bound.          |
-| `includeChannelBinding(channelId, epoch)`            | Sets the `["channel", id]` and `["epoch", n]` tags.                                                              |
-| `includeMs(ms?)`                                     | Sets the `["ms", 0..999]` tag and `created_at` from a single clock read (defaults to `Date.now()`).              |
-| `includeMediaEncryption(entries: MediaEncryption[])` | Adds `encryption-algorithm`, `decryption-key` and `decryption-nonce` to existing `imeta` tags, matched by `url`. |
-| `includeEditTarget(id)`                              | Adds the `e` tag for an edit.                                                                                    |
+- `bindToChannel(channelId, epoch, ms?)`: `includeChannelBinding` plus `includeMs`. Keeps the draft's kind, so any
+  factory's output can be bound.
+- `includeChannelBinding(channelId, epoch)`: sets the `["channel", id]` and `["epoch", n]` tags.
+- `includeMs(ms?)`: sets the `["ms", 0..999]` tag and `created_at` from a single clock read (defaults to `Date.now()`).
+- `includeMediaEncryption(entries: MediaEncryption[])`: adds `encryption-algorithm`, `decryption-key` and
+  `decryption-nonce` to existing `imeta` tags, matched by `url`.
+- `includeEditTarget(id)`: adds the `e` tag for an edit.
 
 ### Guestbook Plane
 
-| Operation                                                          | Effect                                                                           |
-| ------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
-| `setJoinLeave(verb: JoinLeaveVerb)`                                | Sets `content` to `"join"` or `"leave"`.                                         |
-| `includeInviteAttribution(creator, label)`                         | Adds the `["invite", creator, label]` tag to a join.                             |
-| `includeKickTarget(member, vac?)`                                  | Adds the `p` target and, for non-owners, the `vac` Grant citation.               |
-| `includeSnapshotChunk(members, snapshotIdHex, index, count, time)` | Fills one snapshot chunk (`snap` tag, member JSON, shared `{ created_at, ms }`). |
+- `setJoinLeave(verb: JoinLeaveVerb)`: sets `content` to `"join"` or `"leave"`.
+- `includeInviteAttribution(creator, label)`: adds the `["invite", creator, label]` tag to a join.
+- `includeKickTarget(member, vac?)`: adds the `p` target and, for non-owners, the `vac` Grant citation.
+- `includeSnapshotChunk(members, snapshotIdHex, index, count, time)`: fills one snapshot chunk (`snap` tag, member JSON,
+  shared `{ created_at, ms }`).
 
 ### Control Plane
 
-| Operation               | Effect                                                                       |
-| ----------------------- | ---------------------------------------------------------------------------- |
-| `includeEdition(input)` | Sets `content` and the `vsk`, `eid`, `ev`, `ep` (if `prevHash`), `vac` tags. |
-| `setDissolution()`      | Dissolution tombstone: `vsk` 10, zero `eid`, empty content.                  |
+- `includeEdition(input)`: sets `content` and the `vsk`, `eid`, `ev`, `ep` (if `prevHash`), `vac` tags.
+- `setDissolution()`: dissolution tombstone: `vsk` 10, zero `eid`, empty content.
 
 ### Rekey
 
-| Operation                                              | Effect                                                 |
-| ------------------------------------------------------ | ------------------------------------------------------ |
-| `includeRekeyChunk(rotation, blobs, index, count, ms)` | Fills one kind 3303 chunk. Used by `buildRekeyRumors`. |
+- `includeRekeyChunk(rotation, blobs, index, count, ms)`: fills one kind 3303 chunk. Used by `buildRekeyRumors`.
 
 ### Invites and lists
 
-| Operation                                                                                  | Effect                                                                                         |
-| ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `setInviteBundle(bundle, token)`                                                           | Encrypts the bundle under the token; sets `d` = `""` and `vsk` 6.                              |
-| `setRevocation()`                                                                          | Empty content, `d` = `""`, `vsk` 9.                                                            |
-| `setDirectInviteBundle(bundle)`                                                            | Stamps a kind 3313 rumor with the bundle JSON.                                                 |
-| `wrapDirectInvite(recipient, opts?: DirectInviteWrapOptions)`                              | NIP-59 seal to a 1059 wrap with `p` and `["k", "3313"]` tags, optional NIP-40 `expiration`.    |
-| `directInvite(bundle, recipient, signer?, opts?)`                                          | Full pipeline: rumor 3313, NIP-59 seal (kind 13), Direct Invite wrap.                          |
-| `modifyCommunityList(apply: CommunityListOperation, signer?)`                              | Decrypt the list, apply, re-encrypt to self.                                                   |
-| `joinCommunity(community)` / `leaveCommunity(id, removedAt)` / `refreshCommunity(current)` | `CommunityListOperation`s: merge in a membership, add a tombstone, replace `current` in place. |
-| `modifyInviteList(apply: InviteListOperation, signer?)`                                    | Decrypt the list, apply, re-encrypt to self.                                                   |
-| `mintInvite(invite)` / `revokeInvite(token, communityId)`                                  | `InviteListOperation`s: add an entry (first seen wins), add a terminal tombstone.              |
+- `setInviteBundle(bundle, token)`: encrypts the bundle under the token; sets `d` = `""` and `vsk` 6.
+- `setRevocation()`: empty content, `d` = `""`, `vsk` 9.
+- `setDirectInviteBundle(bundle)`: stamps a kind 3313 rumor with the bundle JSON.
+- `wrapDirectInvite(recipient, opts?: DirectInviteWrapOptions)`: NIP-59 seal to a 1059 wrap with `p` and `["k", "3313"]`
+  tags, optional NIP-40 `expiration`.
+- `directInvite(bundle, recipient, signer?, opts?)`: full pipeline: rumor 3313, NIP-59 seal (kind 13), Direct Invite
+  wrap.
+- `modifyCommunityList(apply: CommunityListOperation, signer?)`: decrypt the list, apply, re-encrypt to self.
+- `joinCommunity(community)` / `leaveCommunity(id, removedAt)` / `refreshCommunity(current)`: `CommunityListOperation`s
+  that merge in a membership, add a tombstone, and replace `current` in place, respectively.
+- `modifyInviteList(apply: InviteListOperation, signer?)`: decrypt the list, apply, re-encrypt to self.
+- `mintInvite(invite)` / `revokeInvite(token, communityId)`: `InviteListOperation`s that add an entry (first seen wins)
+  and add a terminal tombstone, respectively.
 
 Types: `SealOptions`, `WrapOptions`, `GiftWrapOptions`, `DirectInviteWrapOptions` (`created_at?`, `expiration?`),
 `MediaEncryption`, `CommunityListOperation`, `InviteListOperation`.
 
 ## Factories
 
-| Factory                | Kind  | Statics                                                                             | Instance helpers                                                         |
-| ---------------------- | ----- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `EditionFactory`       | 3308  | `create(input: EditionInput)`                                                       | `edition(input)`                                                         |
-| `DissolutionFactory`   | 3308  | `create()`                                                                          | `dissolution()`                                                          |
-| `JoinLeaveFactory`     | 3306  | `create(verb, opts?: JoinLeaveOptions)` (`ms?`, `invite?: { creator, label? }`)     | `verb(v)`, `ms(ms?)`, `invite(creator, label?)`                          |
-| `KickFactory`          | 3309  | `create(member, vac?, ms?)`                                                         | `ms(ms?)`, `target(member, vac?)`                                        |
-| `SnapshotFactory`      | 3312  | `create(members, snapshotIdHex, index, count, time)`                                | `chunk(...)`                                                             |
-| `EditFactory`          | 3302  | `create(targetId, newText)`                                                         | `target(id)`                                                             |
-| `InviteBundleFactory`  | 33301 | `create(bundle, token)`, `revoke()`, `modify(event)`                                | `bundle(bundle, token)`, `revoke()`                                      |
-| `CommunityListFactory` | 13302 | `create()`, `modify(event)`                                                         | `join(c)`, `leave(id, removedAt?)`, `refresh(current)`, `pipe(...ops)`   |
-| `InviteListFactory`    | 13303 | `create()`, `modify(event)`                                                         | `mintInvite(invite)`, `revokeInvite(token, communityId)`, `pipe(...ops)` |
-| `DirectInviteFactory`  | 1059  | `create(bundle, recipient, signer, opts?)`: returns `Promise<signed wrap>` directly | none                                                                     |
+- `EditionFactory` (kind 3308)
+  - Statics: `create(input: EditionInput)`
+  - Instance helpers: `edition(input)`
+- `DissolutionFactory` (kind 3308)
+  - Statics: `create()`
+  - Instance helpers: `dissolution()`
+- `JoinLeaveFactory` (kind 3306)
+  - Statics: `create(verb, opts?: JoinLeaveOptions)` (`ms?`, `invite?: { creator, label? }`)
+  - Instance helpers: `verb(v)`, `ms(ms?)`, `invite(creator, label?)`
+- `KickFactory` (kind 3309)
+  - Statics: `create(member, vac?, ms?)`
+  - Instance helpers: `ms(ms?)`, `target(member, vac?)`
+- `SnapshotFactory` (kind 3312)
+  - Statics: `create(members, snapshotIdHex, index, count, time)`
+  - Instance helpers: `chunk(...)`
+- `EditFactory` (kind 3302)
+  - Statics: `create(targetId, newText)`
+  - Instance helpers: `target(id)`
+- `InviteBundleFactory` (kind 33301)
+  - Statics: `create(bundle, token)`, `revoke()`, `modify(event)`
+  - Instance helpers: `bundle(bundle, token)`, `revoke()`
+- `CommunityListFactory` (kind 13302)
+  - Statics: `create()`, `modify(event)`
+  - Instance helpers: `join(c)`, `leave(id, removedAt?)`, `refresh(current)`, `pipe(...ops)`
+- `InviteListFactory` (kind 13303)
+  - Statics: `create()`, `modify(event)`
+  - Instance helpers: `mintInvite(invite)`, `revokeInvite(token, communityId)`, `pipe(...ops)`
+- `DirectInviteFactory` (kind 1059)
+  - Statics: `create(bundle, recipient, signer, opts?)`, which returns `Promise<signed wrap>` directly
+  - Instance helpers: none
 
 `buildSnapshotFactories(members, snapshotIdHex, nowMs)` chunks a memberlist into `SnapshotFactory`s (400 per chunk) that
 share one timestamp.

@@ -12,13 +12,11 @@ All examples assume a running `community` from [`client.joinByLink`, `client.get
 `community.channels$` emits the community's live channels. Deleted channels never appear. Each entry is a `ChannelView`,
 which is the folded `ChannelMetadata` plus one client-local flag:
 
-| Field        | Type                       | Meaning                                                                        |
-| ------------ | -------------------------- | ------------------------------------------------------------------------------ |
-| `channel_id` | `string`                   | Stable id. Pass it to every send method and to `channelStore()`.               |
-| `name`       | `string`                   | Display name.                                                                  |
-| `private`    | `boolean`                  | Private channels have their own key. Only members who hold that key can read.  |
-| `custom`     | `Record<string, unknown>?` | Client-defined extensions.                                                     |
-| `accessible` | `boolean`                  | `true` for every public channel, and for a private channel you hold a key for. |
+- `channel_id` (`string`): stable id. Pass it to every send method and to `channelStore()`.
+- `name` (`string`): display name.
+- `private` (`boolean`): private channels have their own key. Only members who hold that key can read.
+- `custom` (`Record<string, unknown>?`): client-defined extensions.
+- `accessible` (`boolean`): `true` for every public channel, and for a private channel you hold a key for.
 
 `accessible` is never part of the folded control state. It is computed from your local key material, so it changes as
 soon as a key arrives or is dropped, even if no control event changed.
@@ -70,16 +68,17 @@ store API: `timeline(filters)`, `model(...)`, `getTimeline(...)` and so on.
 
 The library does not include a chat fold, so you choose which kinds to render:
 
-| Kind    | Constant (`/helpers`) | Sent by                       | Meaning                                                       |
-| ------- | --------------------- | ----------------------------- | ------------------------------------------------------------- |
-| `9`     | none                  | `sendMessage`                 | Chat message (NIP-C7). An inline reply carries a `q` tag.     |
-| `11`    | none                  | `sendThread`                  | Forum thread root (NIP-7D).                                   |
-| `1111`  | none                  | `replyToThread`               | Threaded reply / comment (NIP-22).                            |
-| `7`     | none                  | `react`                       | Reaction (NIP-25).                                            |
-| `3302`  | `EDIT_KIND`           | `editMessage`                 | Replacement text for one of the author's own messages.        |
-| `5`     | none                  | `deleteMessage`               | Delete request (NIP-09 shape), with an `e` tag and a `k` tag. |
-| `3310`  | `WEBXDC_KIND`         | `sendEvent`                   | WebXDC peer signal. The payload is opaque.                    |
-| `23311` | `TYPING_KIND`         | `sendEvent(..., {ephemeral})` | Typing indicator. Ephemeral, so relays never store it.        |
+- **Kind `9`** (sent by `sendMessage`): chat message (NIP-C7). An inline reply carries a `q` tag.
+- **Kind `11`** (sent by `sendThread`): forum thread root (NIP-7D).
+- **Kind `1111`** (sent by `replyToThread`): threaded reply / comment (NIP-22).
+- **Kind `7`** (sent by `react`): reaction (NIP-25).
+- **Kind `3302`** (`EDIT_KIND`, sent by `editMessage`): replacement text for one of the author's own messages.
+- **Kind `5`** (sent by `deleteMessage`): delete request (NIP-09 shape), with an `e` tag and a `k` tag.
+- **Kind `3310`** (`WEBXDC_KIND`, sent by `sendEvent`): WebXDC peer signal. The payload is opaque.
+- **Kind `23311`** (`TYPING_KIND`, sent by `sendEvent(..., {ephemeral})`): typing indicator. Ephemeral, so relays never
+  store it.
+
+Constants in parentheses are exported from `/helpers`; the other kinds have no constant.
 
 See [Kinds](../reference/kinds) for the full table.
 
@@ -212,15 +211,15 @@ Every send method:
 
 Only `sendEvent` returns the new rumor id. All the other send methods resolve to `void`.
 
-| Method                                                              | Publishes                                                       |
-| ------------------------------------------------------------------- | --------------------------------------------------------------- |
-| `sendMessage(channelId, text, replyTo?, files?, emojis?, options?)` | kind 9, plus attachments (see below)                            |
-| `sendThread(channelId, title, body = "")`                           | kind 11 thread root                                             |
-| `replyToThread(channelId, parent: Rumor, body)`                     | kind 1111 comment on `parent` (a thread root, message or reply) |
-| `react(channelId, target: Rumor, reaction: string \| Emoji)`        | kind 7. `Emoji` is applesauce's `{ shortcode, url }`            |
-| `editMessage(channelId, targetId: string, text)`                    | kind 3302 edit of your own message                              |
-| `deleteMessage(channelId, target: Rumor)`                           | kind 5 delete request with a `k` tag set to `target.kind`       |
-| `sendEvent(channelId, template, opts?) => Promise<string>`          | any event template or factory promise                           |
+- `sendMessage(channelId, text, replyTo?, files?, emojis?, options?)`: publishes kind 9, plus attachments (see below).
+- `sendThread(channelId, title, body = "")`: publishes a kind 11 thread root.
+- `replyToThread(channelId, parent: Rumor, body)`: publishes a kind 1111 comment on `parent` (a thread root, message or
+  reply).
+- `react(channelId, target: Rumor, reaction: string | Emoji)`: publishes kind 7. `Emoji` is applesauce's
+  `{ shortcode, url }`.
+- `editMessage(channelId, targetId: string, text)`: publishes a kind 3302 edit of your own message.
+- `deleteMessage(channelId, target: Rumor)`: publishes a kind 5 delete request with a `k` tag set to `target.kind`.
+- `sendEvent(channelId, template, opts?) => Promise<string>`: publishes any event template or factory promise.
 
 ### `sendMessage`
 

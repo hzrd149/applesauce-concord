@@ -15,20 +15,27 @@ signer.
 
 `new ConcordClient(options: ConcordClientOptions)`. The constructor does no network or storage I/O.
 
-| Option                  | Type                               | Default                          | Purpose                                                                                                                         |
-| ----------------------- | ---------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `signer`                | `ISigner`                          | required                         | The user's signer. Needs NIP-44 to save the Community List and follow Refoundings.                                              |
-| `pool`                  | `RelayPool`                        | required                         | Every subscription and publish goes through it.                                                                                 |
-| `eventStore`            | `EventStore`                       | `new EventStore()`               | Shared wrap-level store: deduplicates kind 1059 wraps, holds the 13302/13303 lists, local NIP-77 store.                         |
-| `storage`               | `ConcordStorage`                   | `Storage.defaultStorage()`       | Async key/value store for the membership mirror and pending Refoundings. Wraps `localStorage` when available, otherwise memory. |
-| `uploader`              | `ConcordUploader`                  | none                             | Encrypts and uploads media. Required for file attachments and community icons/banners.                                          |
-| `storeFactory`          | `ConcordStoreFactory`              | in-memory `RumorStore` per plane | `(communityId, planeKey) => RumorStore \| AsyncRumorStore`. Return a persistent store to cache decrypted rumors.                |
-| `relays`                | `string[]`                         | built-in stock relays            | Fallback relays for communities that define none and for the user's lists. An empty array also falls back.                      |
-| `extraRelays`           | `string[] \| Observable<string[]>` | none                             | Extra transport targets added to every request and publish. Never written into protocol state.                                  |
-| `autoUnlock`            | `boolean`                          | `false`                          | Decrypt the user's lists and incoming Direct Invites automatically with the signer.                                             |
-| `autoSaveCommunityList` | `boolean`                          | `false`                          | Republish the Community List after sync-time changes (debounced).                                                               |
-| `watchDirectInvites`    | `boolean`                          | `true`                           | Start the Direct Invite inbox watcher during `start()`.                                                                         |
-| `logger`                | `Debugger`                         | the `applesauce:concord` logger  | Debug logger. Sub-namespaces such as `:invite`, `:publish` and `:community:<id>` extend from it.                                |
+- `signer` (`ISigner`, required): the user's signer. Needs NIP-44 to save the Community List and follow Refoundings.
+- `pool` (`RelayPool`, required): every subscription and publish goes through it.
+- `eventStore` (`EventStore`, default `new EventStore()`): shared wrap-level store: deduplicates kind 1059 wraps, holds
+  the 13302/13303 lists, local NIP-77 store.
+- `storage` (`ConcordStorage`, default `Storage.defaultStorage()`): async key/value store for the membership mirror and
+  pending Refoundings. Wraps `localStorage` when available, otherwise memory.
+- `uploader` (`ConcordUploader`, default none): encrypts and uploads media. Required for file attachments and community
+  icons/banners.
+- `storeFactory` (`ConcordStoreFactory`, default an in-memory `RumorStore` per plane):
+  `(communityId, planeKey) => RumorStore | AsyncRumorStore`. Return a persistent store to cache decrypted rumors.
+- `relays` (`string[]`, default built-in stock relays): fallback relays for communities that define none and for the
+  user's lists. An empty array also falls back.
+- `extraRelays` (`string[] | Observable<string[]>`, default none): extra transport targets added to every request and
+  publish. Never written into protocol state.
+- `autoUnlock` (`boolean`, default `false`): decrypt the user's lists and incoming Direct Invites automatically with the
+  signer.
+- `autoSaveCommunityList` (`boolean`, default `false`): republish the Community List after sync-time changes
+  (debounced).
+- `watchDirectInvites` (`boolean`, default `true`): start the Direct Invite inbox watcher during `start()`.
+- `logger` (`Debugger`, default the `applesauce:concord` logger): debug logger. Sub-namespaces such as `:invite`,
+  `:publish` and `:community:<id>` extend from it.
 
 `Storage`, `ConcordStorage`, `ConcordStoreFactory` and `ConcordUploader` are covered in [Storage](./storage).
 
@@ -95,28 +102,33 @@ Every engine subscribes on its own, so use a hot source such as a `BehaviorSubje
 
 ## Status and lifecycle
 
-| Member      | Description                                                                                                                                                                                                                                                           |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `start()`   | Resolves the user's pubkey and restores memberships from the local mirror, so they work offline. Then it fetches and reconciles the relay copy of the Community List, starts the invite manager and, if enabled, the Direct Invite watcher and auto-save. Idempotent. |
-| `stop()`    | Pauses. Disposes every community engine and the invite watcher, then resets `communities$` and `phase$` to `"idle"`. `start()` restarts from the mirror.                                                                                                              |
-| `dispose()` | `stop()` plus releasing every `extraRelays` subscription. The client **cannot** be restarted afterwards.                                                                                                                                                              |
-| `pubkey`    | The user's hex pubkey. **Throws before `start()`.**                                                                                                                                                                                                                   |
-| `signer`    | The signer passed in, shared with every engine.                                                                                                                                                                                                                       |
+- `start()`: resolves the user's pubkey and restores memberships from the local mirror, so they work offline. Then it
+  fetches and reconciles the relay copy of the Community List, starts the invite manager and, if enabled, the Direct
+  Invite watcher and auto-save. Idempotent.
+- `stop()`: pauses. Disposes every community engine and the invite watcher, then resets `communities$` and `phase$` to
+  `"idle"`. `start()` restarts from the mirror.
+- `dispose()`: `stop()` plus releasing every `extraRelays` subscription. The client **cannot** be restarted afterwards.
+- `pubkey`: the user's hex pubkey. **Throws before `start()`.**
+- `signer`: the signer passed in, shared with every engine.
 
 Methods that publish (`createNewCommunity`, `joinByLink`, `joinByBundle`, `leave`) need the pubkey, so call them only
 after `start()` resolves.
 
 ### Observables
 
-| Observable             | Type                                               | Emits                                                                                              |
-| ---------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `communities$`         | `BehaviorSubject<CommunityState[]>`                | The folded state of every running community whenever any of them changes.                          |
-| `phase$`               | `BehaviorSubject<"idle" \| "starting" \| "ready">` | Client lifecycle.                                                                                  |
-| `status$`              | `Observable<ConcordClientStatus>`                  | `{ phase, communities, syncing, live, connected }`, aggregated across every community engine.      |
-| `communityListDirty$`  | `BehaviorSubject<boolean>`                         | `true` when the in-memory Community List differs from the last published copy.                     |
-| `communityList$`       | `Observable<ConcordCommunityList \| undefined>`    | The user's kind 13302 cast. Safe to subscribe to before `start()` (emits `undefined` until ready). |
-| `inviteList$`          | `Observable<ConcordInviteList \| undefined>`       | The user's kind 13303 cast (same as `client.invites.event$`).                                      |
-| `directInviteWatcher$` | `BehaviorSubject<InviteWatcher \| undefined>`      | The Direct Invite watcher once started, for example to show `pendingCount$` as a badge.            |
+- `communities$` (`BehaviorSubject<CommunityState[]>`): the folded state of every running community whenever any of them
+  changes.
+- `phase$` (`BehaviorSubject<"idle" | "starting" | "ready">`): client lifecycle.
+- `status$` (`Observable<ConcordClientStatus>`): `{ phase, communities, syncing, live, connected }`, aggregated across
+  every community engine.
+- `communityListDirty$` (`BehaviorSubject<boolean>`): `true` when the in-memory Community List differs from the last
+  published copy.
+- `communityList$` (`Observable<ConcordCommunityList | undefined>`): the user's kind 13302 cast. Safe to subscribe to
+  before `start()` (emits `undefined` until ready).
+- `inviteList$` (`Observable<ConcordInviteList | undefined>`): the user's kind 13303 cast (same as
+  `client.invites.event$`).
+- `directInviteWatcher$` (`BehaviorSubject<InviteWatcher | undefined>`): the Direct Invite watcher once started, for
+  example to show `pendingCount$` as a badge.
 
 `communities$` emits plain `CommunityState` snapshots, not engines. To get the engine, look it up by id:
 
@@ -134,15 +146,19 @@ client.communities$.subscribe((states) => {
 
 ## Managing memberships
 
-| Method                                          | Returns                         | Notes                                                                                                                                                           |
-| ----------------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `getCommunity(cid)`                             | `ConcordCommunity \| undefined` | The running engine for a community id.                                                                                                                          |
-| `createNewCommunity(name, description, relays)` | `Promise<ConcordCommunity>`     | Mints the keys and publishes genesis (metadata plus a public `#general` channel) and your Join, then publishes the list. `relays: []` uses the client's relays. |
-| `joinByLink(url)`                               | `Promise<ConcordCommunity>`     | Fetches the newest bundle at the link's coordinate, refuses revoked, expired or unverifiable bundles, then joins.                                               |
-| `joinByBundle(bundle)`                          | `Promise<ConcordCommunity>`     | Validates a bundle (for example from a Direct Invite) and joins.                                                                                                |
-| `leave(cid)`                                    | `Promise<void>`                 | Publishes your Leave, disposes the engine, tombstones the membership and publishes the list. A no-op for unknown ids.                                           |
-| `saveCommunityList()`                           | `Promise<void>`                 | Encrypts, signs and publishes kind 13302 when its content differs from the last known relay copy, then clears `communityListDirty$`.                            |
-| `startDirectInviteWatcher()`                    | `void`                          | Starts the Direct Invite watcher if `watchDirectInvites` was off.                                                                                               |
+- `getCommunity(cid)` (returns `ConcordCommunity | undefined`): the running engine for a community id.
+- `createNewCommunity(name, description, relays)` (returns `Promise<ConcordCommunity>`): mints the keys and publishes
+  genesis (metadata plus a public `#general` channel) and your Join, then publishes the list. `relays: []` uses the
+  client's relays.
+- `joinByLink(url)` (returns `Promise<ConcordCommunity>`): fetches the newest bundle at the link's coordinate, refuses
+  revoked, expired or unverifiable bundles, then joins.
+- `joinByBundle(bundle)` (returns `Promise<ConcordCommunity>`): validates a bundle (for example from a Direct Invite)
+  and joins.
+- `leave(cid)` (returns `Promise<void>`): publishes your Leave, disposes the engine, tombstones the membership and
+  publishes the list. A no-op for unknown ids.
+- `saveCommunityList()` (returns `Promise<void>`): encrypts, signs and publishes kind 13302 when its content differs
+  from the last known relay copy, then clears `communityListDirty$`.
+- `startDirectInviteWatcher()` (returns `void`): starts the Direct Invite watcher if `watchDirectInvites` was off.
 
 Behavior worth knowing:
 
@@ -179,35 +195,38 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 
 ### Reading community state
 
-| Member             | Type                                         | Description                                                                                                          |
-| ------------------ | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `state$`           | `BehaviorSubject<CommunityState>`            | The whole folded state. Prefer the granular streams below, which emit only when their slice changes.                 |
-| `metadata$`        | `Observable<CommunityMetadata \| undefined>` | Name, description, relays, icon, banner, `custom`.                                                                   |
-| `channels$`        | `Observable<ChannelView[]>`                  | Live (non-deleted) channels with a client-side `accessible` flag: `false` for a private channel you hold no key for. |
-| `roles$`           | `Observable<Role[]>`                         | Roles, highest authority first.                                                                                      |
-| `grants$`          | `Observable<Map<string, string[]>>`          | Member pubkey to role ids.                                                                                           |
-| `banlist$`         | `Observable<Set<string>>`                    | Banned pubkeys.                                                                                                      |
-| `members$`         | `Observable<Set<string>>`                    | The complete member list (guestbook plus observed authors, minus banned).                                            |
-| `inviteLinks$`     | `Observable<Set<string>>`                    | Live invite-link coordinates. Non-empty means the community is Public (CORD-05 §5).                                  |
-| `dissolved$`       | `Observable<boolean>`                        | Whether the owner has dissolved the community.                                                                       |
-| `material`         | `JoinMaterial`                               | Current key material. It is replaced on each Refounding, so read it fresh each time.                                 |
-| `communityId`      | `string`                                     | Stable id that survives Refoundings.                                                                                 |
-| `controlStore`     | `RumorStore \| AsyncRumorStore`              | Control-plane rumors, e.g. `.timeline([{ kinds: [3308] }])`.                                                         |
-| `guestbookStore`   | `RumorStore \| AsyncRumorStore`              | Current-epoch guestbook rumors (Join, Leave, Kick, Snapshot).                                                        |
-| `channelStore(id)` | `RumorStore \| AsyncRumorStore`              | One channel's decrypted rumors. Query it with any applesauce filter or model.                                        |
+- `state$` (`BehaviorSubject<CommunityState>`): the whole folded state. Prefer the granular streams below, which emit
+  only when their slice changes.
+- `metadata$` (`Observable<CommunityMetadata | undefined>`): name, description, relays, icon, banner, `custom`.
+- `channels$` (`Observable<ChannelView[]>`): live (non-deleted) channels with a client-side `accessible` flag: `false`
+  for a private channel you hold no key for.
+- `roles$` (`Observable<Role[]>`): roles, highest authority first.
+- `grants$` (`Observable<Map<string, string[]>>`): member pubkey to role ids.
+- `banlist$` (`Observable<Set<string>>`): banned pubkeys.
+- `members$` (`Observable<Set<string>>`): the complete member list (guestbook plus observed authors, minus banned).
+- `inviteLinks$` (`Observable<Set<string>>`): live invite-link coordinates. Non-empty means the community is Public
+  (CORD-05 §5).
+- `dissolved$` (`Observable<boolean>`): whether the owner has dissolved the community.
+- `material` (`JoinMaterial`): current key material. It is replaced on each Refounding, so read it fresh each time.
+- `communityId` (`string`): stable id that survives Refoundings.
+- `controlStore` (`RumorStore | AsyncRumorStore`): control-plane rumors, e.g. `.timeline([{ kinds: [3308] }])`.
+- `guestbookStore` (`RumorStore | AsyncRumorStore`): current-epoch guestbook rumors (Join, Leave, Kick, Snapshot).
+- `channelStore(id)` (`RumorStore | AsyncRumorStore`): one channel's decrypted rumors. Query it with any applesauce
+  filter or model.
 
 Stores hold decrypted, verified **rumors**: unsigned inner events whose `pubkey` is the real author.
 
 ### Status
 
-| Member                 | Type                                 | Description                                                                                          |
-| ---------------------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------- |
-| `phase$`               | `BehaviorSubject<ConcordSyncPhase>`  | `"idle"` → `"syncing"` → `"live"`, or `"removed"` (a Refounding excluded you) or `"error"`.          |
-| `epoch$`               | `BehaviorSubject<number>`            | Current root epoch. Increases with each adopted Refounding.                                          |
-| `error$`               | `BehaviorSubject<string \| null>`    | The last fatal sync or rotation error.                                                               |
-| `connected$`           | `Observable<boolean>`                | Whether any community relay (or extra relay) has an open socket.                                     |
-| `status$`              | `Observable<ConcordCommunityStatus>` | `{ phase, epoch, connected, error }`. `phase` becomes `"dissolved"` once the community is dissolved. |
-| `rotationDiagnostics$` | `Observable<RotationDiagnostic>`     | Why a candidate rekey was parked or rejected, for this community and its private channels.           |
+- `phase$` (`BehaviorSubject<ConcordSyncPhase>`): `"idle"` → `"syncing"` → `"live"`, or `"removed"` (a Refounding
+  excluded you) or `"error"`.
+- `epoch$` (`BehaviorSubject<number>`): current root epoch. Increases with each adopted Refounding.
+- `error$` (`BehaviorSubject<string | null>`): the last fatal sync or rotation error.
+- `connected$` (`Observable<boolean>`): whether any community relay (or extra relay) has an open socket.
+- `status$` (`Observable<ConcordCommunityStatus>`): `{ phase, epoch, connected, error }`. `phase` becomes `"dissolved"`
+  once the community is dissolved.
+- `rotationDiagnostics$` (`Observable<RotationDiagnostic>`): why a candidate rekey was parked or rejected, for this
+  community and its private channels.
 
 When a Refounding removes you, the engine switches to `"removed"`, disposes itself, and the client tombstones the
 membership and marks the list dirty.
@@ -228,11 +247,12 @@ The engine also publishes. Each action is covered in detail on its own page:
 
 Snapshot checks are for event handlers, and the reactive forms are for rendering:
 
-| Snapshot                       | Reactive                      | Answers                                                               |
-| ------------------------------ | ----------------------------- | --------------------------------------------------------------------- |
-| `standingOf(member)`           | `standing$(member)`           | `{ isOwner, position, permissions, roleIds }`                         |
-| `canDo(perm, targetPosition?)` | `can$(perm, targetPosition?)` | Do I hold `perm` and strictly outrank `targetPosition`?               |
-|                                | `canModerate$(member, perm)`  | Can I act on `member` with `perm`? Includes the rank and self checks. |
+- **Standing:** `standingOf(member)` (snapshot) / `standing$(member)` (reactive) answer
+  `{ isOwner, position, permissions, roleIds }`.
+- **Permission:** `canDo(perm, targetPosition?)` (snapshot) / `can$(perm, targetPosition?)` (reactive) answer "do I hold
+  `perm` and strictly outrank `targetPosition`?"
+- **Moderation:** `canModerate$(member, perm)` (reactive only) answers "can I act on `member` with `perm`?" It includes
+  the rank and self checks.
 
 ```ts
 import { PERM } from "@applesauce/concord";
