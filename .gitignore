@@ -5,3 +5,7 @@ examples/.vite
 
 # GSD research tool cache
 .planning/research/.cache/
+
+# VitePress docs
+docs/.vitepress/cache/
+docs/.vitepress/dist/

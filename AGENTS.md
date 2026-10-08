@@ -25,6 +25,8 @@
   I/O rather than broadening permissions or disabling sanitizers.
 - Examples are a separate Deno workspace: `deno task --cwd examples check`; root `deno task check` does not cover them.
   Start with `deno task dev`; preserve the scoped Vite permissions and native config loader in `examples/deno.json`.
+- `docs/` is a VitePress workspace (`deno task docs:dev`, `deno task docs:build`). Update the matching guide or
+  reference page when public API or behavior changes; the build fails on dead links.
 
 ## Layer boundaries and public surface
 

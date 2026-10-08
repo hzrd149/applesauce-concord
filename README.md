@@ -86,6 +86,11 @@ declare module "applesauce-core/casts" {
 }
 ```
 
+## Documentation
+
+Guides and API reference live in [`docs/`](./docs), a VitePress site. Run it locally with `deno task docs:dev`. The
+build also emits `llms.txt` and `llms-full.txt` for AI agents.
+
 ## Examples
 
 The [`examples/`](./examples) app covers community lists, direct invites, invite links, admin management, rumor stores
