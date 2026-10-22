@@ -5,7 +5,6 @@
 // installed declarations exposes them to lint without relocating local source.
 
 import { dirname, fromFileUrl, isAbsolute, join, relative, resolve, toFileUrl } from "@std/path";
-import { stripJsonComments } from "./release-readiness.ts";
 import {
   assertByteIdentity,
   assertCompleteGraph,
@@ -20,6 +19,70 @@ import {
   scanDeclarationImports,
 } from "./doc-lint-graph.ts";
 import type { DeclarationEdge, DeclarationFileSystem, NativeResult, PackageManifest } from "./doc-lint-graph.ts";
+
+/**
+ * Removes `//` line comments and block comments from JSONC text, leaving string literals
+ * untouched so a `//` inside a value (an `npm:` specifier, a URL) survives. `deno.json` is
+ * JSONC and `JSON.parse` rejects it outright, so stripping first is what makes the
+ * structural check below possible without adding a JSONC dependency.
+ */
+function stripJsonComments(text: string): string {
+  let out = "";
+  let inString = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    const next = text[i + 1];
+
+    if (inLineComment) {
+      // Keep the newline so line structure (and any error offsets) survive stripping.
+      if (char === "\n") {
+        inLineComment = false;
+        out += char;
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (char === "*" && next === "/") i++, (inBlockComment = false);
+      continue;
+    }
+
+    if (inString) {
+      out += char;
+      // A backslash escapes the next character, including an escaped quote.
+      if (char === "\\") {
+        out += next ?? "";
+        i++;
+        continue;
+      }
+      if (char === '"') inString = false;
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+      out += char;
+      continue;
+    }
+    if (char === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+
+    out += char;
+  }
+
+  return out;
+}
 
 interface NativeDependency {
   specifier: string;

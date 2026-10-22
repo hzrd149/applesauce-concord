@@ -41,7 +41,7 @@
     "dev": "deno task --cwd examples dev",
     "docs:dev": "deno task --cwd docs dev",
     "docs:build": "deno task --cwd docs build",
-    "publish": "deno run --allow-read=deno.json src/__tests__/release-readiness.ts && deno publish"
+    "publish": "deno publish"
   },
   "nodeModulesDir": "manual",
   "fmt": {

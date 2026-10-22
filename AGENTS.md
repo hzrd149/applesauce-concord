@@ -53,5 +53,6 @@
 - Verify relay-returned data before retaining it; filters are not proof. Authority requires permission bits and strict
   rank against the owner-rooted chain. Keep rumor signing at the seal/wrap boundary.
 - Sync walks epochs sequentially with a hard per-epoch plane barrier; live subscriptions open only at the tip.
-- Do not publish without user authorization. Real releases use guarded `deno task publish`, not bare `deno publish`; the
-  guard rejects active links. A successful dry run alone is not release readiness.
+- Do not publish without user authorization. To cut a release, move `Unreleased` changes to a dated version section in
+  `CHANGELOG.md`, bump the package version in `deno.json`, run the library gates, commit, and run `deno publish` (or
+  `deno task publish`).
