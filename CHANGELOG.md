@@ -35,6 +35,9 @@
 
 ### Fixed (patch)
 
+- Observed-author and community state models now update activity incrementally and skip membership notifications for
+  ordinary messages from members who are already present.
+
 - Community and private-channel receive paths and historical sync now reuse authenticated decodes for identical wire
   bytes, reducing repeated signature checks and decryption.
 

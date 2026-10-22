@@ -2,7 +2,10 @@
 
 `@applesauce/concord/models` contains applesauce `Model`s that fold plane rumor stores into community state. A model is
 a function from a store to an `Observable`. Models do no network I/O. You (or the client engine) decode wraps and add
-the rumors to one store per plane. The models handle the folding.
+the rumors to one store per plane. The models handle the folding. Observed-author models update activity incrementally
+and ignore ephemeral events; removing the newest retained event restores that author's previous activity time. Community
+state avoids duplicate notifications when newer activity leaves membership unchanged, while control and guestbook
+changes still recompute membership.
 
 ## Inputs: one `RumorStore` per plane
 

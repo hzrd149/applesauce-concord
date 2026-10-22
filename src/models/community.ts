@@ -1,7 +1,7 @@
 import type { AsyncRumorStore, RumorStore } from "applesauce-core";
 import type { Model } from "applesauce-core/event-store";
 import type { Rumor } from "applesauce-core/helpers/event";
-import { combineLatest, map, Observable } from "rxjs";
+import { combineLatest, distinctUntilChanged, map, Observable, of } from "rxjs";
 
 import { foldMembers, JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "../helpers/guestbook.ts";
 import { resolveStanding, vacVerifier } from "../helpers/permissions.ts";
@@ -38,6 +38,7 @@ export function ConcordCommunityStateModel(
       new Observable<Rumor[]>((sub) => {
         sub.next([]);
       });
+    const decodedGuestbook$ = guestbook$.pipe(map((rumors) => rumors.map((rumor) => decodedFromRumor(rumor))));
     // Control is NOT counted as observed activity here (D-02/T-06-03): the control
     // store remains the fold host (`controlStore.model(...)` above) but its authors
     // no longer auto-count as "present" — narrowing observation is fail-safe (it can
@@ -47,18 +48,40 @@ export function ConcordCommunityStateModel(
     const observedStores = [stores.guestbook, ...(stores.observed ?? [])].filter((
       s,
     ): s is RumorStore | AsyncRumorStore => !!s);
-    const observed$ = combineLatest(observedStores.map((store) => store.model(ConcordObservedAuthorsModel))).pipe(
-      map(mergeObserved),
-    );
+    const observed$ = observedStores.length
+      ? combineLatest(observedStores.map((store) => store.model(ConcordObservedAuthorsModel))).pipe(map(mergeObserved))
+      : of(new Map<string, number>());
+    let previous: {
+      control: CommunityState;
+      guestbook: ReturnType<typeof decodedFromRumor>[];
+      observed: Map<string, number>;
+      state: CommunityState;
+    } | undefined;
 
-    return combineLatest([control$, guestbook$, observed$]).pipe(
+    return combineLatest([control$, decodedGuestbook$, observed$]).pipe(
       map(([control, guestbook, observed]) => {
+        // CORD-02 §5: newer activity cannot remove an already-present author.
+        // Refold whenever authority/Guestbook changes, an author disappears, or a
+        // previously absent author might cross their latest departure time.
+        if (previous && previous.control === control && previous.guestbook === guestbook) {
+          const changed = new Set([...previous.observed.keys(), ...observed.keys()]);
+          const needsFold = [...changed].some((author) => {
+            const before = previous!.observed.get(author);
+            const after = observed.get(author);
+            return before !== after && (after === undefined || (before !== undefined && after < before) ||
+              (!previous!.state.members.has(author) && (author === material.owner || !control.banlist.has(author))));
+          });
+          if (!needsFold) {
+            previous.observed = observed;
+            return previous.state;
+          }
+        }
         const roles = new Map<string, Role>(control.roles.map((role) => [role.role_id, role]));
         const standing = (member: string) => resolveStanding(member, material.owner, roles, control.grants);
-        return {
+        const state = {
           ...control,
           members: foldMembers(
-            guestbook.map((rumor) => decodedFromRumor(rumor)),
+            guestbook,
             observed,
             control.banlist,
             standing,
@@ -67,7 +90,10 @@ export function ConcordCommunityStateModel(
             vacVerifier(control, PERM.KICK),
           ),
         };
+        previous = { control, guestbook, observed, state };
+        return state;
       }),
+      distinctUntilChanged(),
     );
   };
 }

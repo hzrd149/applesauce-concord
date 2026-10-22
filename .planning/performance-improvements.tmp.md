@@ -23,3 +23,11 @@ Audit date: 2026-10-22. Implement the three high-priority items first; keep prot
 - Update consumer documentation and Unreleased patch notes for visible improvements.
 - Commit significant completed changes, staging only task-owned files.
 - Known audit limitations: examples workspace missing; full test suite previously blocked by missing src/__tests__/log-format.ts.
+
+## Implementation progress
+
+- Archived derivations implemented and regression-tested; warm 10-channel derivation measured 0.023 ms with one held root and 0.022 ms with five held roots.
+- Operation-scoped receive reuse implemented with exact wire/plane matching, bounded retention, private cached evidence, and mutation/signature-count regressions; local comparison measured 5.462 ms before and 2.758 ms after.
+- Incremental observation implemented with replacement/removal handling, claims cleanup, async initialization buffering, and a mixed-event oracle test; community folding reuses decoded guestbook inputs and skips unchanged membership notifications on newer activity.
+- Focused community/private-channel/model/receive integration run passed 21 tests and 91 steps; lint, formatting, production entrypoint type-check and documentation build passed.
+- Root check and full test discovery remain blocked by existing missing log-format.ts imports; the broader run excluding those three affected files passed 166 tests and 583 steps with normal permissions and sanitizers.
