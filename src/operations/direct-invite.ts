@@ -18,6 +18,7 @@ import { unixNow } from "applesauce-core/helpers/time";
 
 import { DIRECT_INVITE_INDEX, DIRECT_INVITE_KIND } from "../helpers/direct-invite.ts";
 import { GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
+import { buildInviteBundle } from "../helpers/invite-bundle.ts";
 import type { InviteBundle } from "../types.ts";
 
 /** Options for {@link wrapDirectInvite} and the composed {@link directInvite} pipeline. */
@@ -35,7 +36,15 @@ function randomNow(): number {
 
 /** Stamp a blank draft into a kind 3313 Direct Invite rumor carrying the §1 bundle JSON. */
 export function setDirectInviteBundle(bundle: InviteBundle): EventOperation {
-  return async (draft) => ({ ...draft, kind: DIRECT_INVITE_KIND, content: JSON.stringify(bundle), tags: [] });
+  return async (draft) => ({
+    ...draft,
+    kind: DIRECT_INVITE_KIND,
+    // CORD-05 §§1,6: never serialize runtime staff fields into ordinary recipient plaintext.
+    content: JSON.stringify(
+      buildInviteBundle(bundle, { ...bundle, channels: bundle.channels.map((channel) => channel.id) }),
+    ),
+    tags: [],
+  });
 }
 
 /**

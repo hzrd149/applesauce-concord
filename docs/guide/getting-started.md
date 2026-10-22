@@ -75,9 +75,9 @@ const community = await client.createNewCommunity(
 );
 ```
 
-This mints the community's keys and publishes its genesis (metadata plus one public `#general` channel). It also
-publishes your Join and saves the updated Community List. The returned value is a `ConcordCommunity`, the per-community
-engine.
+This mints independent community read and staff control signing roots and publishes its genesis (metadata plus one
+public `#general` channel). It also publishes your Join and saves the updated Community List. The returned value is a
+`ConcordCommunity`, the per-community engine.
 
 ## Or join one
 
@@ -88,6 +88,17 @@ const community = await client.joinByLink("https://example.com/invite/naddr1...#
 `joinByLink` fetches the invite bundle and verifies the owner. It refuses expired or revoked links, then joins: it
 publishes your Join and saves your Community List. To accept a Direct Invite instead, use `client.joinByBundle(bundle)`.
 See [Invites](./invites).
+
+Ordinary invites carry the split `control_pk` read address and exclude `control_root`. Members can start, sync, read
+control state and send channel messages without a control signer. An administrative control write still needs both
+current authority and held signing capability; otherwise it refuses before signing with
+`control signing capability unavailable`. A validated staff Grant delivery can enable those writes after durable
+persistence. See [control capabilities](./client#control-capabilities), [promotion](./admin#grants) and
+[private device storage](./storage).
+
+Legacy control epochs remain readable. Fresh base Refounding, including a legacy upgrade, mints independent split roots
+and requires held current signing capability and current authority. Preparation aborts if those captured facts change
+during signer or storage awaits; independent channel rotation remains supported.
 
 ## Send and read messages
 

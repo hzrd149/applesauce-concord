@@ -9,6 +9,7 @@ import { channelKeyFor, createCommunity } from "../community.ts";
 import { CHANNEL_KEY_STRIPPED_FIELDS, CHANNEL_METADATA_FOLD_RULES, foldControl } from "../control.ts";
 import { banlistLocator, grantLocator, inviteLinksLocator } from "../crypto.ts";
 import { resolveStanding } from "../permissions.ts";
+
 import type { Role } from "../../types.ts";
 import { decoded } from "./test-utils.ts";
 import { CORD_ROUND_TRIP_SENTENCE } from "../../__tests__/cord-wire-fixtures.ts";
@@ -187,6 +188,16 @@ describe("control fold", () => {
       eid: banlistLocator(cidBytes),
       version: 1,
       content: JSON.stringify([genesis.material.owner, seniorMember, bystander]),
+      vac: [
+        grantLocator(cidBytes, juniorMember),
+        "1",
+        computeEditionHash({
+          vsk: VSK.GRANT,
+          eid: grantLocator(cidBytes, juniorMember),
+          version: 1,
+          content: JSON.stringify({ member: juniorMember, role_ids: [juniorRoleId] }),
+        }),
+      ],
     });
     events.push(decoded(banlist, juniorMember, 3_000));
 
@@ -461,6 +472,16 @@ describe("control fold", () => {
           version: 2,
           prevHash: seniorPrevHash,
           content: JSON.stringify({ member: seniorMember, role_ids: [] }),
+          vac: [
+            juniorEid,
+            "1",
+            computeEditionHash({
+              vsk: VSK.GRANT,
+              eid: juniorEid,
+              version: 1,
+              content: JSON.stringify({ member: juniorMember, role_ids: [juniorRoleId] }),
+            }),
+          ],
         }),
         juniorMember,
         3_000,
@@ -528,6 +549,7 @@ describe("control fold", () => {
           version: 2,
           prevHash,
           content: JSON.stringify({ member: juniorMember, role_ids: [] }),
+          vac: [juniorEid, "1", prevHash],
         }),
         juniorMember,
         3_000,
@@ -614,6 +636,16 @@ describe("control fold", () => {
           eid: newEid,
           version: 1,
           content: JSON.stringify({ member: newMember, role_ids: [lowRoleId] }),
+          vac: [
+            juniorEid,
+            "1",
+            computeEditionHash({
+              vsk: VSK.GRANT,
+              eid: juniorEid,
+              version: 1,
+              content: JSON.stringify({ member: juniorMember, role_ids: [juniorRoleId] }),
+            }),
+          ],
         }),
         juniorMember,
         3_000,

@@ -834,7 +834,7 @@ describe("getInviteBundleVsk / isInviteBundleRevoked (INVITE-01/D-04)", () => {
 describe("expires_at unit (INVITE-04/D-05, seconds round-trip)", () => {
   it("round-trips expires_at as SECONDS (10-digit magnitude), not ms (13-digit)", () => {
     // Expiry uses seconds per CORD-05 §4's example, despite §1's "unix ms"
-    // annotation. The spec contradiction is documented in UPSTREAM-NOTES.md.
+    // annotation. The invite guide documents the Unix-seconds convention.
     const secondsExpiry = 1722400000; // hand-derived from CORD-05 §4's own example value
     const bundle = {
       ...validOwnerFields,

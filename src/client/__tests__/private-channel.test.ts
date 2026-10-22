@@ -13,12 +13,14 @@ import { normalizeURL } from "applesauce-core/helpers";
 import { kinds, type NostrEvent } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore, RumorStore } from "applesauce-core";
+
 import { ChatMessageFactory } from "applesauce-common/factories";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { PublishResponse, Relay, RelayPool } from "applesauce-relay";
 
 import { createCommunity } from "../../helpers/community.ts";
 import { buildChannelRekey, deriveChannelKeys, rollForwardChannel } from "../../helpers/keys.ts";
+
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import { giftWrap } from "../../operations/gift-wrap.ts";
 import { bindToChannel, includeMediaEncryption } from "../../operations/channel.ts";

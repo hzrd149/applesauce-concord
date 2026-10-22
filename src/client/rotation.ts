@@ -5,8 +5,12 @@ import { isStrictlyLowerKey } from "../helpers/rekey.ts";
 /** Why a candidate was not adopted: either a {@link RekeyCandidateDiagnostic} reason
  *  passed straight through from the fold, or this coordinator's own
  *  `"reconciliation-exhausted"`, raised once bounded refetching gives up on a
- *  candidate that stayed reconcilable but never became complete. */
-export type RotationDiagnosticReason = RekeyCandidateDiagnostic["reason"] | "reconciliation-exhausted";
+ *  candidate that stayed reconcilable but never became complete, or
+ *  `"transition-failed"` when local durable adoption fails and remains retryable. */
+export type RotationDiagnosticReason =
+  | RekeyCandidateDiagnostic["reason"]
+  | "reconciliation-exhausted"
+  | "transition-failed";
 
 /** One non-adoption decision, emitted on {@link RotationCoordinator.diagnostics$}.
  *  Rotation reads are total, so an unusable candidate is reported here instead of
@@ -35,7 +39,8 @@ export interface RotationCoordinatorOptions<T> {
   scopeId: string;
   read: () => Promise<RotationOutcome<T>>;
   keyOf: (next: T) => Uint8Array;
-  adopt: (next: T) => void | Promise<void>;
+  /** False cancels an obsolete completion without settling its candidate. */
+  adopt: (next: T) => void | boolean | Promise<void | boolean>;
   remove: () => void | Promise<void>;
   fetch?: () => void | Promise<void>;
   onFatal: (cause: unknown) => void;
@@ -65,6 +70,8 @@ export class RotationCoordinator<T> {
   private readonly latches = new Map<number, Uint8Array>();
   private readonly fetches = new Map<string, { attempts: number; started: number; running: boolean }>();
   private readonly exhausted = new Set<string>();
+  private readonly reportedConflicts = new Set<string>();
+  private queued = false;
   private disposed = false;
   readonly diagnostics$: Observable<RotationDiagnostic>;
   private readonly diagnostics: Subject<RotationDiagnostic>;
@@ -75,16 +82,25 @@ export class RotationCoordinator<T> {
   }
 
   notify(): void {
-    this.serial = this.serial.then(() => this.evaluate()).catch((cause) => this.opts.onFatal(cause));
+    if (this.disposed || this.queued) return;
+    this.queued = true;
+    this.serial = this.serial.then(() => {
+      this.queued = false;
+      return this.evaluate();
+    }).catch((cause) => this.opts.onFatal(cause));
   }
 
   /** Resolves after all evaluations currently queued on the serialized fold lane. */
   async idle(): Promise<void> {
-    await this.serial;
+    let pending: Promise<void>;
+    do {
+      pending = this.serial;
+      await pending;
+    } while (pending !== this.serial);
   }
 
   latch(epoch: number, key: Uint8Array): void {
-    this.latches.set(epoch, key);
+    if (shouldAdoptRotation(this.latches.get(epoch), key)) this.latches.set(epoch, key);
   }
 
   dispose(): void {
@@ -95,7 +111,15 @@ export class RotationCoordinator<T> {
   private async evaluate(): Promise<void> {
     if (this.disposed) return;
     const outcome = await this.opts.read();
+    if (this.disposed) return;
     for (const diagnostic of outcome.diagnostics ?? []) {
+      // Accepted D-13: parked pair conflicts keep evidence and held reads without
+      // flooding diagnostics on every store/authority notification.
+      if (diagnostic.reason === "paired-control-conflict") {
+        if (this.reportedConflicts.has(diagnostic.candidateId)) continue;
+        if (this.reportedConflicts.size >= 128) continue;
+        this.reportedConflicts.add(diagnostic.candidateId);
+      }
       this.diagnostics.next({ scopeId: this.opts.scopeId, ...diagnostic });
       if (diagnostic.status === "parked" && RECONCILABLE.has(diagnostic.reason)) this.reconcile(diagnostic);
     }
@@ -104,10 +128,11 @@ export class RotationCoordinator<T> {
     const candidate = this.opts.keyOf(outcome.next);
     const latched = this.latches.get(outcome.epoch);
     if (!shouldAdoptRotation(latched, candidate)) return;
-    await this.opts.adopt(outcome.next);
+    const committed = await this.opts.adopt(outcome.next);
+    if (this.disposed || committed === false) return;
     // A failed transition did not settle the candidate. Keep the prior latch so
     // the exact same lower sibling remains retryable after local recovery.
-    this.latches.set(outcome.epoch, candidate);
+    this.latch(outcome.epoch, candidate);
   }
 
   private reconcile(diagnostic: RekeyCandidateDiagnostic): void {
@@ -138,8 +163,11 @@ export class RotationCoordinator<T> {
     state.attempts++;
     this.fetches.set(id, state);
     void Promise.resolve(this.opts.fetch())
-      .then(() => this.notify())
+      .then(() => {
+        if (!this.disposed) this.notify();
+      })
       .catch((cause) => {
+        if (this.disposed) return;
         this.diagnostics.next({
           scopeId: this.opts.scopeId,
           candidateId: diagnostic.candidateId,

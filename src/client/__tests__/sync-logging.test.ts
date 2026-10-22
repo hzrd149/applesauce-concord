@@ -13,7 +13,7 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
 
 import { StreamSigners } from "../auth.ts";
-import { createCommunity } from "../../helpers/community.ts";
+import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
 import { deriveConcordKeys } from "../../helpers/keys.ts";
 import { sealRumor, toRumor, wrapSeal } from "../../operations/gift-wrap.ts";
 import { GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
@@ -77,7 +77,7 @@ describe("syncEpoch decode-boundary logging — D-05/D-06/D-07 litmus (D-11/TEST
     const self = new PrivateKeySigner(generateSecretKey());
     const selfPub = await self.getPublicKey();
 
-    const genesis = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
     const material = genesis.material;
 
     const pool = servingPool([]); // the relay serves nothing — a genuine "no events" sync
@@ -122,7 +122,7 @@ describe("syncEpoch decode-boundary logging — D-05/D-06/D-07 litmus (D-11/TEST
     const self = new PrivateKeySigner(generateSecretKey());
     const selfPub = await self.getPublicKey();
 
-    const genesis = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
     const material = genesis.material;
     const keys = deriveConcordKeys(material, []);
 
@@ -144,7 +144,7 @@ describe("syncEpoch decode-boundary logging — D-05/D-06/D-07 litmus (D-11/TEST
         created_at: Math.floor(Date.now() / 1000),
       });
       const seal = await sealRumor(keys.control.convKey, owner)(rumor);
-      const wrap = await wrapSeal(keys.control.sk, wrongConvKey)(seal);
+      const wrap = await wrapSeal(keys.control.signing!.sk, wrongConvKey)(seal);
       undecryptable.push(wrap);
     }
     expect(undecryptable).toHaveLength(N);

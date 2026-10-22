@@ -151,19 +151,19 @@ export function tagValues(tags: readonly (readonly string[])[], name: string): s
   return tags.filter((tag) => tag[0] === name).map((tag) => tag[1]!);
 }
 
-// Spec-side caps and sections from github.com/concord-protocol/concord@main.
+// Spec-side caps and sections from the pinned normative revision.
 // Keep independent of implementation constants; fixture tests verify cap
 // literals against their verbatim source sentences.
 
 export const CORD_SECTIONS_SOURCE = {
   repo: "github.com/concord-protocol/concord",
-  branch: "main",
+  revision: "173e97041f0689c9c75e72d7489c5c1d6320478c",
   files: "01.md through 07.md (the repo does not use a `CORD-NN.md` naming convention)",
 };
 
 /**
  * Every CORD-01..07 section identifier, transcribed from the live repo's
- * actual `##`/`###` headers. CORD-01 uses named, unnumbered sections; every
+ * pinned `##`/`###` headers. CORD-01 uses named, unnumbered sections; every
  * other document numbers its sections, plus CORD-02's two lettered
  * appendices. `citationsOutsideRegistry` below accepts both shapes.
  */
@@ -173,12 +173,13 @@ export const CORD_SECTIONS: Record<string, readonly string[]> = {
     "Encrypted vs plaintext seals",
     "Encoding",
     "Binding",
+    "Write-Restricted Streams",
     "Deletions",
     "Removing Participants",
   ],
   "CORD-02": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "Appendix A", "Appendix B"],
   "CORD-03": ["1", "2", "3"],
-  "CORD-04": ["1", "2", "3", "4", "5", "6"],
+  "CORD-04": ["1", "2", "3", "4", "5", "6", "7"],
   "CORD-05": ["1", "2", "3", "4", "5", "6"],
   "CORD-06": ["1", "2", "3"],
   "CORD-07": ["1", "2", "3", "4", "5", "6", "7"],

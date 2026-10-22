@@ -264,7 +264,15 @@ export function buildInviteBundle(material: JoinMaterial, opts: BuildInviteBundl
       name: channel.name,
       // Carry prior channel keys so a joiner decodes messages under earlier channel
       // epochs (a channel that was rekeyed before they joined — CORD-06).
-      ...(channel.held ? { held: channel.held } : {}),
+      ...(channel.held
+        ? {
+          held: channel.held.map((entry) => ({
+            epoch: entry.epoch,
+            key: entry.key,
+            ...(entry.refounder !== undefined ? { refounder: entry.refounder } : {}),
+          })),
+        }
+        : {}),
     };
   });
 
@@ -273,6 +281,7 @@ export function buildInviteBundle(material: JoinMaterial, opts: BuildInviteBundl
     owner: material.owner,
     owner_salt: material.owner_salt,
     community_root: material.community_root,
+    ...(material.control_pk !== undefined ? { control_pk: material.control_pk } : {}),
     root_epoch: material.root_epoch,
     refounder: material.refounder,
     channels,
@@ -297,7 +306,7 @@ export function buildInviteBundle(material: JoinMaterial, opts: BuildInviteBundl
  * (`invite-bundle-schema.test.ts`) is built to fail on.
  */
 export type BundleFieldRule =
-  | { kind: "hex-key"; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" }
+  | { kind: "hex-key"; canonical?: boolean; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" }
   | { kind: "bounded-text"; max: number; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" | "empty-string" }
   | { kind: "safe-integer"; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" }
   | { kind: "relay-list"; countCap: number; urlMax: number; onInvalid: "reject"; onAbsent: "reject" }
@@ -396,6 +405,8 @@ export const INVITE_BUNDLE_FIELD_RULES: ExhaustiveBundleRules<InviteBundle> = {
   owner: { kind: "hex-key", onInvalid: "reject", onAbsent: "reject" },
   owner_salt: { kind: "hex-key", onInvalid: "reject", onAbsent: "reject" },
   community_root: { kind: "hex-key", onInvalid: "reject", onAbsent: "reject" },
+  // CORD-02 §5 / CORD-05 §1: ordinary bundles carry the read address, never its staff root.
+  control_pk: { kind: "hex-key", canonical: true, onInvalid: "reject", onAbsent: "omit" },
   root_epoch: { kind: "safe-integer", onInvalid: "reject", onAbsent: "reject" },
   // Unchanged allocation bound: a non-array or over-count array rejects the
   // whole bundle; a malformed individual entry is dropped (channel-list's own
@@ -506,7 +517,9 @@ type FieldOutcome = { outcome: "value"; value: unknown } | { outcome: "omit" } |
 function checkKind(rule: BundleFieldRule, raw: unknown): { valid: true; value: unknown } | { valid: false } {
   switch (rule.kind) {
     case "hex-key":
-      return typeof raw === "string" && isHexKey(raw) ? { valid: true, value: raw } : { valid: false };
+      return typeof raw === "string" && (rule.canonical ? /^[0-9a-f]{64}$/.test(raw) : isHexKey(raw))
+        ? { valid: true, value: raw }
+        : { valid: false };
     case "bounded-text":
       return typeof raw === "string" && raw.length <= rule.max ? { valid: true, value: raw } : { valid: false };
     case "safe-integer":
@@ -643,7 +656,10 @@ export function validateInviteBundle(bundle: InviteBundle | undefined): InviteBu
  *  bundle event sits on a public relay, so this is what makes it openable only
  *  by someone holding the link fragment (CORD-05 §1). */
 export function encryptBundle(bundle: InviteBundle, token: Uint8Array): string {
-  return nip44.encrypt(JSON.stringify(bundle), inviteBundleKey(token));
+  // CORD-05 §§1,6: the producer boundary must strip runtime staff fields,
+  // including nested history, even when JoinMaterial structurally satisfies InviteBundle.
+  const safe = buildInviteBundle(bundle, { ...bundle, channels: bundle.channels.map((channel) => channel.id) });
+  return nip44.encrypt(JSON.stringify(safe), inviteBundleKey(token));
 }
 
 /** Decrypt a bundle with the link's unlock token. The result is UNBOUNDED

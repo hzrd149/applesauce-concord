@@ -8,7 +8,8 @@ import { PERM } from "../types.ts";
 import type { CommunityState, JoinMaterial, Role } from "../types.ts";
 import { decodedFromRumor } from "./utils.ts";
 
-/** Fold a Guestbook Plane RumorStore into the current complete member set. */
+/** Fold a Guestbook Plane RumorStore against the supplied control snapshot.
+ * For continuous control/bans/citation updates, use ConcordCommunityStateModel. */
 export function ConcordMembersModel(
   material: JoinMaterial,
   control: CommunityState,

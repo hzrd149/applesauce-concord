@@ -3,19 +3,21 @@
  * @tags concord, encryption, crypto, epochs, rekey, relays, nip-42
  * @related concord/rumor-stores, concord/community-list
  */
-import type { NostrEvent } from "applesauce-core/helpers/event";
+import { type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import {
+  buildChain,
   type CommunityState,
   type DecodedEvent,
+  decodeReceivedWrap,
   Helpers,
   type InviteBundle,
   type JoinMaterial,
   type Role,
   StreamSigners,
+  verifyReceiveEnvelope,
 } from "@applesauce/concord";
 
 const {
-  decodeWrap,
   decryptBundle,
   deriveConcordKeys,
   foldControl,
@@ -27,11 +29,15 @@ const {
   isValidInviteBundle,
   parseInviteLink,
   readRekey,
+  currentBaseRekeys,
   refoundAuthority,
   resolveStanding,
   STOCK_RELAYS,
   verifyOwner,
+  validateInviteBundle,
+  vacVerifier,
 } = Helpers;
+import { type ControlVerification, PERM } from "@applesauce/concord";
 
 type ConcordKeys = Helpers.ConcordKeys;
 import { use$ } from "applesauce-react/hooks";
@@ -39,7 +45,7 @@ import { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { npubEncode } from "applesauce-core/helpers/pointers";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { firstValueFrom, takeUntil, timer, toArray } from "rxjs";
+import { filter, firstValueFrom, takeUntil, timer, toArray } from "rxjs";
 
 import { pubkey$, signer$ } from "../session.ts";
 
@@ -78,29 +84,8 @@ type LoadResult = { snapshot: EpochSnapshot; adoptedMaterial?: JoinMaterial };
 
 // ---- the walk (functional, over the exported crypto core) ------------------
 
-/**
- * The ordered chain of epochs the invite grants: every prior root retained in
- * `held_roots` plus the current one. `rollForward` prepends
- * `{epoch: prevEpoch, key: prevRoot}` on each Refounding, so this yields epoch
- * 0..current. Reconstructing a held epoch needs only its root — no signer.
- */
-function buildChain(material: JoinMaterial): JoinMaterial[] {
-  const roots = [...(material.held_roots ?? []), { epoch: material.root_epoch, key: material.community_root }].sort(
-    (a, b) => a.epoch - b.epoch,
-  );
-  const seen = new Set<number>();
-  const uniq = roots.filter((r) => (seen.has(r.epoch) ? false : (seen.add(r.epoch), true)));
-  return uniq.map((r) => ({
-    ...material,
-    community_root: r.key,
-    root_epoch: r.epoch,
-    // Only roots strictly older than this epoch were "held" at it (cosmetic count).
-    held_roots: uniq
-      .filter((o) => o.epoch < r.epoch)
-      .map((o) => ({ epoch: o.epoch, key: o.key }))
-      .reverse(),
-  }));
-}
+/** Keep authenticated control history and verified floors across historical epochs. */
+type WalkHistory = { control: Map<string, DecodedEvent>; verification?: ControlVerification };
 
 function relaysFor(material: JoinMaterial): string[] {
   return material.relays.length ? material.relays : STOCK_RELAYS;
@@ -112,10 +97,14 @@ async function fetchWraps(signers: StreamSigners, relays: string[], authors: str
   return firstValueFrom(
     pool
       .request(relays, [{ kinds: [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], authors }], {
-        waitForAuth: authors,
+        waitForAuth: authors.filter((pk) => signers.get(pk) !== undefined),
         onAuthRequired: signers.onAuthRequired,
       })
-      .pipe(takeUntil(timer(10_000)), toArray()),
+      .pipe(
+        filter((event) => authors.includes(event.pubkey) && verifyReceiveEnvelope(event)),
+        takeUntil(timer(10_000)),
+        toArray(),
+      ),
   ).catch(() => [] as NostrEvent[]);
 }
 
@@ -134,12 +123,18 @@ async function loadEpoch(
   relays: string[],
   chainHasNext: boolean,
   signers: StreamSigners,
+  history: WalkHistory,
 ): Promise<LoadResult> {
   // 1. Derive with no channels yet; register the core planes. Registration no longer
   //    triggers anything — the handler fires reactively when a relay actually refuses
   //    a request (D-01), so registration and the auth attempt are decoupled by design.
   let keys = deriveConcordKeys(epochMaterial, [], prior);
-  signers.register([keys.control, keys.guestbook, keys.dissolved, keys.nextBaseRekey.key]);
+  signers.register([
+    ...(keys.control.signing ? [keys.control.signing] : []),
+    keys.guestbook,
+    keys.dissolved,
+    keys.nextBaseRekey.key,
+  ]);
 
   // 2. Fetch control / guestbook / dissolved / next-rekey wraps and bucket by plane.
   const authorsA = [keys.control.pk, keys.guestbook.pk, keys.dissolved.pk, keys.nextBaseRekey.key.pk];
@@ -150,17 +145,20 @@ async function loadEpoch(
   for (const ev of await fetchWraps(signers, relays, authorsA)) {
     const info = keys.planes.get(ev.pubkey);
     if (!info) continue;
-    const d = decodeWrap(ev, info.convKey);
+    const d = decodeReceivedWrap(ev, info);
     if (!d) continue;
-    if (info.type === "control") control.push(d);
-    else if (info.type === "guestbook") guestbook.push(d);
+    if (info.type === "control") {
+      control.push(d);
+      history.control.set(d.author + ":" + d.rumor.id, d);
+    } else if (info.type === "guestbook") guestbook.push(d);
     else if (info.type === "dissolved") dissolved.push(d);
     else if (info.type === "rekey") rekey.push(d);
   }
 
   // 3. Fold the control plane → channels/roles/grants, then re-derive to reveal the
   //    channel addresses (public roll every epoch; private reuse material.channels).
-  const state0 = foldControl(control, epochMaterial);
+  const state0 = foldControl([...history.control.values()], epochMaterial, history.verification);
+  history.verification = state0.controlVerification;
   keys = deriveConcordKeys(epochMaterial, state0.channels, prior);
   signers.register([...keys.channels.values()]);
   const channelDecoded: DecodedEvent[] = [];
@@ -173,8 +171,13 @@ async function loadEpoch(
   ) {
     const info = keys.planes.get(ev.pubkey);
     if (!info || info.type !== "channel") continue;
-    const d = decodeWrap(ev, info.convKey);
-    if (d) channelDecoded.push(d);
+    const d = decodeReceivedWrap(ev, info);
+    if (
+      d && info.channelId &&
+      Helpers.checkChatBinding(d.rumor.tags, info.channelId, info.epoch ?? epochMaterial.root_epoch)
+    ) {
+      channelDecoded.push(d);
+    }
   }
 
   // 4. Members = folded Guestbook ∪ everyone observed publishing, minus the Banlist.
@@ -190,6 +193,7 @@ async function loadEpoch(
     (m) => resolveStanding(m, epochMaterial.owner, rolesMap, state0.grants),
     Date.now(),
     epochMaterial.refounder,
+    vacVerifier(state0, PERM.KICK),
   );
   const state: CommunityState = { ...state0, members };
 
@@ -206,10 +210,22 @@ async function loadEpoch(
   } else if (!signer.nip44) {
     transition = "cannot-follow";
   } else {
-    const outcome = await readRekey(keys, rekey, refoundAuthority(state), self, signer, state.channels);
+    const candidates = currentBaseRekeys(epochMaterial, rekey);
+    const outcome = candidates.length === 0 ? { kind: "none" as const } : await readRekey(
+      keys,
+      candidates,
+      refoundAuthority(state),
+      self,
+      signer,
+      state.channels,
+      refoundAuthority(state, PERM.BAN, self),
+      vacVerifier(state, PERM.BAN),
+    );
     if (outcome.kind === "adopt") {
       transition = "adopt";
       rotator = outcome.rotator;
+      // Carry the complete epoch-local pair and prior read history together.
+      // A member result intentionally has no control_root; never copy one from the prior epoch.
       adoptedMaterial = outcome.next.material;
     } else if (outcome.kind === "removed") {
       // A complete, authorized Refounding to the next epoch handed us no key. The
@@ -258,16 +274,18 @@ async function resolveInvite(url: string): Promise<JoinMaterial> {
   ).catch(() => [] as NostrEvent[]);
   // Newest link-signer edition first, then check revocation on it (CORD-05 §2); never pre-drop vsk 9.
   const live = events
-    .filter((e) => isValidInviteBundle(e) && e.pubkey === parsed.linkSigner)
+    .filter((e) => isValidInviteBundle(e) && e.pubkey === parsed.linkSigner && verifyWrappedEvent(structuredClone(e)))
     .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1))[0];
   if (!live || isInviteBundleRevoked(live)) throw new Error("invite bundle not found or revoked");
-  const bundle: InviteBundle = decryptBundle(live.content, parsed.token);
+  const bundle: InviteBundle | undefined = validateInviteBundle(decryptBundle(live.content, parsed.token));
+  if (!bundle) throw new Error("invalid invite bundle");
   const material: JoinMaterial = {
     community_id: bundle.community_id,
     owner: bundle.owner,
     owner_salt: bundle.owner_salt,
     community_root: bundle.community_root,
     root_epoch: bundle.root_epoch,
+    ...(bundle.control_pk !== undefined ? { control_pk: bundle.control_pk } : {}),
     channels: bundle.channels ?? [],
     relays: bundle.relays ?? relays,
     name: bundle.name,
@@ -433,6 +451,7 @@ function Walker({
   // A fresh holder per material: a walk repointed at a different invite/community must
   // start from an empty holder rather than accumulating the previous community's keys.
   const signers = useMemo(() => new StreamSigners(), [material]);
+  const history = useMemo<WalkHistory>(() => ({ control: new Map() }), [material]);
 
   // Advance one epoch: load chain[snaps.length], append it, extend/stop the walk.
   async function advance() {
@@ -441,7 +460,16 @@ function Walker({
     setBusy(true);
     setError(null);
     try {
-      const res = await loadEpoch(chain[i], snaps[i - 1]?.keys, self, signer, relays, i + 1 < chain.length, signers);
+      const res = await loadEpoch(
+        chain[i],
+        snaps[i - 1]?.keys,
+        self,
+        signer,
+        relays,
+        i + 1 < chain.length,
+        signers,
+        history,
+      );
       if (!aliveRef.current) return;
       setSnaps((prev) => [...prev, res.snapshot]);
       if (res.adoptedMaterial) setChain((prev) => [...prev, res.adoptedMaterial!]);

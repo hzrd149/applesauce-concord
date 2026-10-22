@@ -54,18 +54,35 @@ SQLite, the OS keychain, or a file.
 - `concord:direct-invites:<pubkey>:dismissed`, written by the direct-invite watcher: ids of invites the user dismissed
   locally.
 - `concord:pending-refounding:v1:<sha256>`, written by `ConcordCommunity`: an in-progress Refounding, including the next
-  epoch's keys. **NIP-44 self-encrypted** with the user's signer.
+  epoch's keys and captured current authority/material, recipient classification and exclusion/channel scope. **NIP-44
+  self-encrypted** with the user's signer. Preparation is checked before/after self-encryption and writes; a write that
+  completes after invalidation is retained as explicitly blocked work. Initiation is serialized so a concurrent
+  different keep list cannot overwrite a pending signed operation.
 
 How the client uses these:
 
 - **Membership mirror.** On `start()`, the client loads the mirror first, so joined communities resume instantly and
   offline. It then merges the copy fetched from relays using the Community List CRDT, which means a stale mirror cannot
   override a leave recorded on another device. The mirror is rewritten on every join, leave, key delivery, channel
-  rotation and Refounding, and those writes are serialized.
+  rotation and Refounding. Membership mutations and mirror writes share one serialized lane, so a delayed device
+  restoration cannot erase a concurrent leave tombstone, new join or involuntary removal.
 - **Direct-invite keys.** The prefix can be overridden with the `cursorKey` option on a standalone `InviteWatcher`.
 - **Pending Refounding.** This record lets an interrupted Refounding resume after a reload. Its key is a hash of
   `pubkey:communityId`, so neither value appears in the key. The record requires a NIP-44-capable signer. See
-  [Admin](./admin).
+  [Admin](./admin). Its durable stages are `prepared`, `root-confirmed`, `mandatory-confirmed`, `adopted`, and
+  `snapshot-attempted`. Signed event bytes, complete next material, normalized protocol relay membership, and partial
+  acknowledgements survive reload. The loader authenticates envelopes and key bindings, reconstructs derived maps, and
+  downgrades unsupported stage claims before recovery. Older version-1 records preserve original signed bytes, including
+  historical legacy control descriptors; a missing relay set is recovered from consistent recorded evidence or durably
+  captured before the first resumed batch. Crash recovery requires durable storage and an awaited material persistence
+  callback for a standalone community. A displaced local Refounding authenticates the committed lower winning pair
+  before preparing channel-only repairs. Each repair preserves the original branch channel secret and its own
+  membership, binds signed bytes to the winning root and independent channel predecessor, and records `prepared`,
+  `confirmed`, then `adopted`. One common protocol majority covers the repair set before its material commit. Current
+  authority, disposal or a changed winning coordinate blocks stale work visibly. Completed losing operations remain
+  self-encrypted under `concord:pending-refounding:v1:<account-community-hash>:recovered:<rotation-id>`;
+  `PendingRefoundingStore.archive()` returns this history key, which an explicitly keyed store can reopen. The active
+  pending slot is cleared afterwards.
 
 Because the mirror's key is just the bare pubkey, give Concord its own storage namespace, for example a dedicated
 IndexedDB object store or a key prefix. Otherwise the mirror can collide with other app data.
@@ -77,9 +94,12 @@ The membership mirror contains, for every community you belong to:
 - `community_root`: lets anyone decrypt every public channel and the control and guestbook planes for that epoch,
 - `channels[].key` (and `held`): the keys for each private channel you hold, including keys for older epochs,
 - `held_roots`: community roots from earlier epochs.
+- `control_pk`: each split epoch's public Control Plane address, with `control_root` only when this device holds that
+  epoch's staff signing capability. Retained roots can carry their own held public coordinate and staff root.
 
 Treat this value like a password store. Anyone who reads it can read the community and also impersonate the community's
-stream keys on relays. Your own identity is still safe, because sealing always uses your signer. Recommendations:
+held stream keys on relays. A split member's read material does not provide the control signing secret. Your own
+identity is still safe, because sealing always uses your signer. Recommendations:
 
 - In browsers, avoid plain `localStorage` for real users. Encrypt values at rest (see below), or keep them in a store
   your app already protects.
@@ -87,6 +107,120 @@ stream keys on relays. Your own identity is still safe, because sealing always u
 - On logout, remove the `<pubkey>` key and the `concord:` keys for that user.
 
 The relay copy of the Community List is always NIP-44-encrypted to yourself, so only the local mirror is plaintext.
+
+### Material commit contract
+
+The owning `ConcordClient` supplies an awaited material callback that writes the complete selected Community List mirror
+through its serialized storage lane. Root adoption and staff restoration await this local write before changing engine
+keys, folded material, epoch or live authentication coordinates. Relay Community List publication can follow later; it
+is not the local commit barrier.
+
+A standalone `ConcordCommunity` exposes the optional callback
+`onMaterialChange?: (material: JoinMaterial) => void | Promise<void>`. To provide crash recovery, return a promise that
+resolves only after the complete supplied material is durably stored, and use durable `ConcordStorage` for pending
+operations. A callback that returns before storage finishes, an omitted callback, or `memoryStorage()` supplies no
+durable recovery guarantee. Current verified staff authority cannot replace a missing held signing root; reads continue,
+and valid own-Grant delivery or matching private-list restoration can recover signing after persistence.
+
+Never save only `community_root`: the selected control coordinate, optional held secret, channels, winning/losing
+history and candidate provenance belong to the same commit. Startup and live readers preserve their old pair during a
+blocked or failed save. Startup failure permits explicit `start()` retry; live failure permits a later candidate
+notification to retry. The engine rechecks signed evidence, current authority and lifecycle after awaits, reconciles
+concurrent channel changes, and restores held durable material if an accepted save becomes obsolete before exposure.
+Disposal still completes that compensating storage write while cancelling new key exposure and network work. Standalone
+callbacks must allow this cleanup to finish; the owning client keeps it in its document lane, rejects writes from
+retired engines after removal or replacement, and reads restart material only after pending cleanup completes.
+
+Persist `community_root`, `root_epoch`, `control_pk`, optional held `control_root`, `prev_root`, private `channels` and
+every `held_roots` entry together. Retained entries carry their own epoch/root/control pair, `refounder`, `prev_root`,
+`candidate_id` and exact `vac` where present. Preserve absent optional provenance on older records; do not invent it or
+move a staff root to another coordinate. The encrypted list's `seed`/`current` selection and owning-current preservation
+are described below and in
+[pinned CORD-02 §8](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/02.md).
+
+Pending stage writes are also barriers: save `root-confirmed` successfully before compaction, then require one common
+protocol-relay majority across all mandatory signed artifacts before complete material adoption. On reload, retry the
+authenticated original signatures, timestamps, ciphertexts and seals; fresh signing would create a different operation.
+Genuine historical 72-byte pending base operations keep their signed bytes, while every fresh base operation emits
+104-byte member / 136-byte staff split material. Independent channel payloads remain 72 bytes.
+
+The checked-in signed peer tests use finite injected transport and deferred in-memory storage to demonstrate ordering,
+rejection and retry. They do not establish production disk durability or relay availability. A production adapter must
+make a successful write survive the failures your application promises to recover from, round-trip the complete value,
+and propagate a failed commit. Encrypting a value at rest does not add durability to the underlying adapter.
+
+### Device capabilities
+
+The private Community List persists `seed`, `current` and retained epoch material with exactly the capabilities held:
+members keep read roots and split `control_pk` addresses; staff also keep validated `control_root` values. Legacy
+material without split fields keeps its historical read/signing derivation. Do not build a private vault through
+`buildInviteBundle`: ordinary invite projection deliberately strips staff roots.
+
+Same-epoch device merges preserve a valid held staff root only when community identity, owner proof, community read
+root, epoch and `control_pk` all match. They validate that the root derives the held public address; a conflicting or
+malformed root cannot supply a signing capability. Both merge orders, local refreshes and matching `seed`/`current`
+snapshots preserve valid capability enrichment. Existing canonical selection and leave tombstones still apply. Archived
+legacy and split pairs are unioned at their complete epoch/read-root/public-key coordinates. Validated staff roots stay
+with their own pair; candidate identifiers, predecessor roots and exact Grant citations survive encrypted device reload
+as evidence, without becoming canonical authority. The seed remains the original backfill anchor.
+
+The owning client preserves its durable selected pair when a stale device sends a different same-epoch pair at the same
+continuity coordinate. The engine selects protocol corrections; canonical JSON ordering only merges device documents.
+Same-read-root control conflicts retain the held pair and evidence and cannot enrich it with a staff secret. A selected
+strictly lower unambiguous correction survives subsequent stale merges and reload. Local and remote material writes
+share the durable lane; failed or delayed writes expose no staged replacement.
+
+Matching staff capability restored while startup backfill is running survives installation of the selected tip. For the
+same exact coordinate, channel grants, rotations and deliberate local channel leaves made during backfill or a pending
+material save also survive tip installation. The complete selected material is saved before the engine changes its
+public keys, folded material, epoch or live authentication coordinates. Private-channel streams start after the complete
+tip barrier; an old walk snapshot cannot restore a channel key that the holder deliberately dropped.
+
+Live readers keep the canonical predecessor's rekey address alongside the tip. A late same-epoch sibling can therefore
+correct the held root only downward, carrying its own control pair and retaining displaced read history. Equal-read-root
+conflicts preserve the held pair, stores and current reads, retain authenticated evidence and emit bounded diagnostics.
+A later strictly lower unambiguous pair can still recover automatically.
+
+Before adoption, a conflicting lowest-root class parks rather than falling through to a higher unambiguous root. This is
+the accepted defensive D-13 policy, not a control-public-key or secret comparator supplied by CORD-06. Already-held
+pairs, stores and reads remain usable, and conflicting material cannot enrich a held pair with a staff secret.
+
+A fresh tip remains the initial read anchor when predecessor secrets are absent, even after parked future pairs are
+persisted and reloaded. Those evidence records do not become established history or bypass continuity between held
+anchors. Startup syncs the held tip's compaction, Guestbook and public channels before live; an empty walk fails.
+
+A rejected live material save preserves the active pair and its live reads. The engine reports a bounded
+`"transition-failed"` rotation diagnostic with the original failure in `cause`; a later rekey notification can retry the
+same candidate. A failed startup save leaves the engine in `"error"`; call `start()` again after storage recovers.
+Signed sibling evidence, current authority and local channel changes are checked again after an awaited save, so an
+obsolete completion cannot replace newer material. If storage accepted a candidate before new signed evidence retired
+it, the same lane saves the still-held material before reevaluation, keeping durable reload aligned with active keys.
+Startup applies the same guard to every selected hop, including earlier staff rotations below an owner-authored tip. A
+revocation or changed signed candidate evidence during storage restores the held complete material and reruns startup
+from that held coordinate before opening live subscriptions. Repeated invalidation eventually reports a retryable
+startup error. Disposal cancels pending sync transports immediately and prevents a delayed save from opening streams or
+adopting keys.
+
+When a device receives valid own-Grant delivery or merges a restored staff root, the client persists replacement
+material before adopting it in the existing engine. Its stores and engine references survive; the newly held signer is
+registered for authentication and `materialChanged$` emits. Persistence failure leaves the active keys unchanged. If a
+private-channel grant changes held material during restoration, restoration rebuilds and persists the latest snapshot
+before adopting the root, preserving both capabilities. Possession alone grants no permission: each write still needs
+current verified authority. See [Staff signing capability](./admin#staff-signing-capability) for recovery by Grant
+reissue.
+
+Community List saves serialize publication separately from document and mirror writes. A membership or capability change
+retires an older draft even if its remote signer is still waiting, so a completed leave cannot be superseded by that
+draft. Saves recheck the document and lifecycle after encryption and signing; outstanding changes remain dirty until a
+current snapshot is published. Stopping the client retires its pending list drafts.
+
+A selected remote Community List must finish decryption, document merge and engine/mirror reconciliation before a newer
+list can be published. A save requested while that edition is locked or still merging returns with changes dirty and
+retries after successful reconciliation, preserving remote staff roots and leave tombstones alongside local changes.
+With `autoUnlock: false`, the application still calls the selected cast's `unlock(signer)`; saving does not prompt an
+automatic unlock. A failed automatic decryption is logged and leaves the selected edition and dirty state intact. The
+application can retry its unlock after correcting the failure. An explicit leave after `stop()` still publishes its
+tombstone when the selected document was already reconciled.
 
 ### Custom storage: encrypt at rest
 
@@ -187,10 +321,50 @@ Things to know:
 - **Nothing is trimmed automatically.** `MAX_CHANNEL_CACHE` is only a suggestion. Your database is responsible for any
   limit or eviction. Typing indicators (kind `23311`) are also stored, so drop them from a persistent store if you do
   not want them kept (see [Messaging](./messaging#typing-indicators)).
-- **Deletes are persisted like any other rumor.** The store's delete handling (author-scoped kind `5`) still applies
-  after a reload.
+- **Client channel ingestion retains deletion requests and originals.** Authenticated kind `5` inputs reach the database
+  without invoking the upstream store's destructive delete manager. `channelTimeline` and private `timeline` remove
+  currently banned authors from every requested kind. Consumers then recompute author/moderator deletion effects from
+  those filtered inputs and current authority; see [Applying deletes](./messaging#applying-deletes). Calling raw
+  `store.add(delete)` yourself still invokes the upstream delete manager and can permanently discard originals.
 - `community.dispose()` calls `dispose()` on every store it created. It does not delete any data.
+
+Deletion inputs enter memory and emit an insertion only after their database write succeeds. A transient failure can be
+retried by replaying the same authenticated input; concurrent duplicates share persistence and preserve canonical
+identity and metadata merging.
+
 - `community.leaveChannel(id)` drops the channel's key, but leaves its store and cached history in place.
+
+### Control history and verification
+
+Complete retained authenticated control histories reconstruct verified heads, exact historical Grant evidence and
+accepted removal floors. Preserve that history across root epochs and reloads. Evicting it can remove the predecessor or
+Grant pin an apparently current edition needs; a relay may also have pruned those events.
+
+If you truncate the control cache, save the latest `community.state$.value.controlVerification` alongside it and pass
+the restored value to a standalone `ConcordCommunity` through `controlVerification`. The same optional input is accepted
+by `ConcordControlModel`, community-model options and `foldControl` as `previous`. Direct `syncEpoch`/`syncEpochs`
+callers carry both `controlVerification` and authenticated `controlHistory` from their previous result into the next
+call. The client retains these values during its sequential epoch walk and keeps the hard per-epoch plane barrier.
+
+Verification contains `Map` and `Set` values; your persistence adapter must round-trip them explicitly. Plain
+`JSON.stringify`/`JSON.parse` does not restore them. Restore only evidence you previously verified for this same
+community; these inputs are trusted continuity, not a parser for relay-supplied snapshots. `ConcordStorage` does not
+automatically serialize this optional verification object.
+
+During a gap, a tracking model keeps its last verified head for display and suspends enforcement for that entity.
+Completing the exact chain restores eligibility without downgrading its floor. A fresh joiner may bootstrap an
+authorized compacted head, while a compacted staff head without its exact historical Grant pin stays parked. Bounded
+refetches cannot recover evidence absent from every relay. Current snapshot Roles/Grants alone cannot replace verified
+continuity.
+
+Keep the original authenticated plaintext seals, or their original wraps and keys, when your client may compact the
+Control Plane after a reload. Persisting only rumor JSON loses that signed envelope. Refounding recovers only matching
+selected unsuspended identities and fails before publication when an original selected seal is unavailable.
+
+Raw `channelStore` and private `store` access remain diagnostic APIs. They include retained banned authors and deletion
+requests. Render through the filtered timeline APIs and recompute cached message, edit, reaction and delete effects on
+each ban/authority update. A filter cannot restore inputs your own database has already evicted or destructively
+deleted.
 
 ## Media uploads
 

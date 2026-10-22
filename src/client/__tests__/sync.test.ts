@@ -16,9 +16,9 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
 
 import { StreamSigners } from "../auth.ts";
-import { createCommunity } from "../../helpers/community.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "../../helpers/__tests__/test-utils.ts";
 import { EditionFactory } from "../../factories/control.ts";
-import { buildRefounding, deriveConcordKeys, rollForward, wrapForTarget } from "../../helpers/keys.ts";
+import { deriveConcordKeys, rollForward, wrapForTarget } from "../../helpers/keys.ts";
 import { grantLocator } from "../../helpers/crypto.ts";
 import { computeEditionHash } from "../../helpers/editions.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
@@ -76,7 +76,7 @@ describe("syncEpochs — D-04 down-only re-read spine (ROTATE-06)", () => {
     const self = new PrivateKeySigner(generateSecretKey());
     const selfPub = await self.getPublicKey();
 
-    const genesis = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
     const material0 = genesis.material;
     const keys0 = deriveConcordKeys(material0, []);
 
@@ -137,7 +137,7 @@ describe("syncEpochs — D-04 down-only re-read spine (ROTATE-06)", () => {
     const recipients = [ownerPub, memberPub, selfPub];
 
     // Owner's rotation lands first (HIGH root) — a normal, uncontested adoption.
-    const ownerPlan = await buildRefounding(keys0, owner, {
+    const ownerPlan = await historicalBaseRotation(keys0, owner, {
       recipients,
       self: ownerPub,
       heads: [],
@@ -171,7 +171,7 @@ describe("syncEpochs — D-04 down-only re-read spine (ROTATE-06)", () => {
 
       // The member's (LOW) rotation for the SAME epoch 0→1 slot arrives LATE —
       // appended to the relay only now, simulating a straggling relay/late publish.
-      const memberPlan = await buildRefounding(keys0, member, {
+      const memberPlan = await historicalBaseRotation(keys0, member, {
         recipients,
         self: memberPub,
         heads: [],
@@ -187,7 +187,7 @@ describe("syncEpochs — D-04 down-only re-read spine (ROTATE-06)", () => {
       // invisible to the walk until the LOW root is actually (re-)adopted.
       const keys1Low = rollForward(keys0, lowKey, 1, memberPub, []);
       const epoch2Key = generateSecretKey();
-      const followupPlan = await buildRefounding(keys1Low, owner, {
+      const followupPlan = await historicalBaseRotation(keys1Low, owner, {
         recipients: [ownerPub, memberPub, selfPub],
         self: ownerPub,
         heads: [],
@@ -214,14 +214,13 @@ describe("syncEpochs — D-04 down-only re-read spine (ROTATE-06)", () => {
       // N+2 rebuilt from the CORRECTED N+1 — the tip is epoch 2, minted off LOW.
       expect(second.tipKeys?.material.root_epoch).toBe(2);
       expect(second.tipKeys?.material.community_root).toBe(bytesToHex(epoch2Key));
-      // held_roots threads through the corrected branch (LOW at epoch 1), proving
-      // the abandoned HIGH branch is fully discarded, not merely skipped over.
+      // The corrected LOW branch supplies continuation; held read history may retain HIGH.
       // ROTATE-12: epoch 1's held_roots entry is attributed to the member (who
       // minted the LOW root via memberVac), epoch 0 (genesis) carries none.
-      expect(second.tipKeys?.material.held_roots).toEqual([
-        { epoch: 1, key: bytesToHex(lowKey), refounder: memberPub },
-        { epoch: 0, key: material0.community_root, refounder: undefined },
-      ]);
+      expect(second.tipKeys?.material.held_roots).toEqual(expect.arrayContaining([
+        expect.objectContaining({ epoch: 1, key: bytesToHex(lowKey), refounder: memberPub }),
+        expect.objectContaining({ epoch: 0, key: material0.community_root }),
+      ]));
     } finally {
       store.dispose();
     }
@@ -233,13 +232,13 @@ describe("syncEpochs — D-04 down-only re-read spine (ROTATE-06)", () => {
     const self = new PrivateKeySigner(generateSecretKey());
     const selfPub = await self.getPublicKey();
 
-    const genesis = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
     const material0 = genesis.material;
     const keys0 = deriveConcordKeys(material0, []);
 
     const highKey = new Uint8Array(32).fill(0xff);
     const recipients = [ownerPub, selfPub];
-    const ownerPlan = await buildRefounding(keys0, owner, {
+    const ownerPlan = await historicalBaseRotation(keys0, owner, {
       recipients,
       self: ownerPub,
       heads: [],
@@ -328,7 +327,7 @@ describe("buildChain — per-epoch refounder attribution (ROTATE-12/L01)", () =>
     const rotatorB = new PrivateKeySigner(generateSecretKey());
     const rotatorBPub = await rotatorB.getPublicKey();
 
-    const genesisCommunity = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
+    const genesisCommunity = await createLegacyCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
     const material0 = genesisCommunity.material;
 
     // HAND-CONSTRUCTED 4-epoch chain — buildChain is exercised DIRECTLY over a

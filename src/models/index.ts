@@ -17,6 +17,7 @@
  * @module
  */
 
+export * from "./chat.ts";
 export * from "./community.ts";
 export * from "./control.ts";
 export * from "./members.ts";

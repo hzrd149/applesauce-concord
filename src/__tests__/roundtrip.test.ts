@@ -17,6 +17,7 @@ import { foldMembers } from "../helpers/guestbook.ts";
 import { resolveStanding } from "../helpers/permissions.ts";
 import { giftWrap, sealRumor, toRumor, wrapSeal } from "../operations/gift-wrap.ts";
 import { decodeWrap } from "../helpers/gift-wrap.ts";
+
 import { ChatMessageFactory } from "applesauce-common/factories";
 import { bindToChannel } from "../operations/channel.ts";
 import {
@@ -55,7 +56,7 @@ describe("concord envelope round-trip", () => {
     // 2. Publish genesis control editions (plaintext seal) and round-trip decode.
     const controlDecoded: DecodedEvent[] = [];
     for (const rumor of genesis.controlRumors) {
-      const wrap = await giftWrap(keys.control.sk, keys.control.convKey, owner, { plaintext: true })(
+      const wrap = await giftWrap(keys.control.signing!.sk, keys.control.convKey, owner, { plaintext: true })(
         asEventTemplate(rumor),
       );
       expect(wrap.kind).toBe(1059);
@@ -113,6 +114,7 @@ describe("concord envelope round-trip", () => {
       owner: ownerPub,
       owner_salt: genesis.material.owner_salt,
       community_root: genesis.material.community_root,
+      control_pk: genesis.material.control_pk,
       root_epoch: 0,
       channels: [],
       relays: ["wss://jskitty.com/nostr"],

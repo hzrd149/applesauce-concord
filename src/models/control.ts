@@ -1,22 +1,28 @@
 import type { Model } from "applesauce-core/event-store";
 import type { Rumor } from "applesauce-core/helpers/event";
-import { map } from "rxjs";
+import { map, scan } from "rxjs";
 
 import { CONTROL_KIND, foldControl } from "../helpers/control.ts";
 import { PLAINTEXT_SEAL_KIND } from "../helpers/gift-wrap.ts";
-import type { CommunityState, JoinMaterial } from "../types.ts";
+import type { CommunityState, ControlVerification, JoinMaterial } from "../types.ts";
 import { decodedFromRumor } from "./utils.ts";
 
-/** Fold a Control Plane RumorStore into Concord community state. */
-export function ConcordControlModel(material: JoinMaterial): Model<CommunityState, Rumor> {
+/** Fold a Control Plane store, retaining verified floors across emissions.
+ * @param material Community identity and key material.
+ * @param previous Same-community continuity restored after cache truncation.
+ */
+export function ConcordControlModel(
+  material: JoinMaterial,
+  previous?: ControlVerification,
+): Model<CommunityState, Rumor> {
   return (store) =>
     store.timeline([{ kinds: [CONTROL_KIND] }]).pipe(
-      map((rumors) =>
+      scan((state, rumors) =>
         foldControl(
           rumors.map((rumor) => decodedFromRumor(rumor, PLAINTEXT_SEAL_KIND)),
           material,
-        )
-      ),
+          state.controlVerification,
+        ), foldControl([], material, previous)),
     );
 }
 

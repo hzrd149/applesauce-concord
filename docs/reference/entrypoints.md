@@ -3,6 +3,9 @@
 `@applesauce/concord` publishes seven import specifiers. Each one is a barrel for a single layer. There are no other
 public paths.
 
+These imports expose the six reviewed remediation behaviors and the supported consumer layers. They do not imply full
+coverage of the current upstream CORD specifications, Community List fragmentation, or every reserved kind.
+
 ## The seven specifiers
 
 Each specifier below lists its extra runtime dependencies, beyond `applesauce-core`, `applesauce-common`, `rxjs` and the
@@ -18,7 +21,12 @@ Extra runtime dependencies: `applesauce-signers`, `applesauce-loaders`.
 ### `@applesauce/concord/client`
 
 `ConcordClient`, `ConcordCommunity`, `ConcordPrivateChannel`, admin and invite engines, `InviteWatcher`,
-`StreamSigners`, the `Storage` namespace, and sync primitives.
+`StreamSigners`, the `Storage` namespace, sync primitives and verified receive boundaries (`decodeReceivedWrap`,
+`verifyReceiveEnvelope`). `buildChain` reconstructs epoch-local material for legacy and split history; `syncAuthors`
+guards retention through NIP-77 and paged REQ. Manual `SyncContext` callers can provide `onCancel(cancel)`, returning
+listener cleanup, to close pending transports immediately; contexts using only `alive` retain cooperative polling.
+Community engines register immediate cancellation automatically. See
+[manual consumers](../guide/client#relay-authentication).
 
 Extra runtime dependencies: `applesauce-signers`, `applesauce-loaders`.
 
@@ -45,6 +53,24 @@ Extra runtime dependencies: none.
 
 Pure protocol code: key derivation, crypto, folds, permissions, invite codecs ([helpers](./helpers)). Extra runtime
 dependencies: none.
+
+The explicit `ControlKey`, `ControlKeyMaterial`, `GroupKey`, `ConcordKeys` and `CommunityKeys` types live here. Control
+descriptors have `pk`, read `convKey` and optional held `signing`; `controlKeyFor`, `controlSignerGroupKey`,
+`deriveKeys` and `deriveConcordKeys` expose the split contract. `planeKeyFor`/`wrapForTarget` reject missing control
+signing capability before signer I/O. Types can also be referenced through the root `Helpers` namespace without adding
+any public path.
+
+Base transitions use `encodeBaseWrappedKey`, `decodeBaseWrappedKey`, `currentBaseRekeys`, `readRekey`, `rollForward` and
+`buildRefounding` from this barrel. `BaseRekeyMaterial`, `RekeyOutcome` and `RefoundingPlan` describe complete delivered
+material and prepared artifacts. `JoinMaterial` and `HeldRootEntry` remain root protocol types;
+`PendingRefoundingRecord` and `PendingRefoundingStage` are client types, also available through the root. Use these
+existing barrels rather than deep imports. See [rekey contracts](./helpers#rekey-and-refounding-cord-06) and
+[durable material commits](../guide/storage#material-commit-contract).
+
+`buildRefounding` requires the current verified `CommunityState` in its options. Fresh base writes mint independent read
+and control roots and deliver 104-byte member or 136-byte currently authorized staff records. Historical 72-byte base
+reads and genuine saved legacy operations remain supported; retry republishes the original signed artifacts. Including
+someone in a keep list does not grant staff authority or a control signing secret.
 
 ### Pure barrels and the client
 
@@ -117,8 +143,13 @@ JSR does not allow ambient module augmentation in published packages, so these g
 automatically. Cast to the exported interfaces:
 
 ```ts
+import "@applesauce/concord/casts";
 import { castUser } from "applesauce-core/casts";
+import type { EventStore } from "applesauce-core";
 import type { ConcordCommunityListUser, ConcordInviteListUser } from "@applesauce/concord/casts";
+
+declare const pubkey: string;
+declare const eventStore: EventStore;
 
 const user = castUser(pubkey, eventStore);
 const communityList$ = (user as ConcordCommunityListUser).concordCommunityList$;
@@ -128,6 +159,7 @@ const inviteList$ = (user as ConcordInviteListUser).concordInviteList$;
 Or declare the augmentation once in your own app code (allowed outside JSR-published packages):
 
 ```ts
+import "@applesauce/concord/casts";
 import type { ChainableObservable } from "applesauce-core/observable";
 import type { ConcordCommunityList, ConcordInviteList } from "@applesauce/concord/casts";
 

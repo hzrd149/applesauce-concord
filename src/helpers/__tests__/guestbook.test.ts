@@ -224,7 +224,7 @@ describe("AUTH-08 Kick vac gate", () => {
     expect(members.has(victim)).toBe(true); // dropped despite a structurally valid vac
   });
 
-  it("non-vacuity: with verifyVac omitted, the same demoted-actor Kick succeeds (reproduces the pre-AUTH-08 gap)", () => {
+  it("fails closed for a non-owner Kick when the exact-evidence verifier is omitted", () => {
     const members = foldMembers(
       [join(victim, 500), kick([expectedEid, "1", "22".repeat(32)], 1_000)],
       new Map(),
@@ -233,7 +233,7 @@ describe("AUTH-08 Kick vac gate", () => {
       10_000,
       // verifyVac intentionally omitted.
     );
-    expect(members.has(victim)).toBe(false);
+    expect(members.has(victim)).toBe(true);
   });
 
   it("honors an owner Kick with vac omitted", () => {

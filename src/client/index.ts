@@ -33,6 +33,8 @@ export type {
   ConcordUploadProgress,
 } from "./storage.ts";
 export * from "./sync.ts";
+/** Verified receive boundaries for manual consumers before retaining wire events or decoded rumors. */
+export { decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
 export * from "./channel-sync.ts";
 export * from "./invite-watcher.ts";
 export * from "./invite-manager.ts";

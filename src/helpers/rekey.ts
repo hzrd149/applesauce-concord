@@ -6,17 +6,16 @@
 // every current holder can find it, and a removed member finding no blob for
 // their locator across ALL chunks of a COMPLETE rotation knows they're out.
 //
-// The wrapped plaintext is fixed-width — scope_id[32] || epoch_be[8] ||
-// new_key[32] — NIP-44-encrypted under the Rotator<->recipient pairwise key
-// (one ECDH either side can compute, so a NIP-46 bunker opens its blob with a
-// single nip44_decrypt). The 72 bytes ride as standard base64 inside the NIP-44
-// plaintext, because signer nip44 interfaces carry strings. Mirrors armada
-// concord-v2/lib/rekey.ts byte-for-byte (interop-verified in scripts/interop.ts).
+// CORD-06 §1: scope_id[32] || epoch_be[8] || new_key[32] is the
+// 72-byte channel/legacy prefix. Split base forms append control_pk[32]
+// and optionally the staff control_root[32]. The complete fixed-width record
+// rides as standard base64 inside pairwise NIP-44, whose signer API uses strings.
 
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { schnorr } from "@noble/curves/secp256k1.js";
 import { blankEventTemplate } from "applesauce-core/factories";
 import type { EventTemplate } from "applesauce-core/helpers/event";
-import { epochKeyCommitment, recipientLocator } from "./crypto.ts";
+import { controlSignerGroupKey, epochKeyCommitment, recipientLocator } from "./crypto.ts";
 import { includeRekeyChunk } from "../operations/rekey.ts";
 import type { DecodedEvent } from "../types.ts";
 
@@ -32,6 +31,12 @@ export const ROOT_SCOPE_HEX: string = "0".repeat(64);
 
 const HEX64 = /^[0-9a-f]{64}$/i;
 const DEC = /^\d+$/;
+// A diagnostic sample bound, not a protocol limit on complete rotations.
+const MISSING_INDEX_DIAGNOSTIC_LIMIT = 128;
+
+function validChunk(index: number, count: number): boolean {
+  return Number.isSafeInteger(index) && Number.isSafeInteger(count) && index >= 1 && count >= 1 && index <= count;
+}
 
 /** A rotation's scope: one Private Channel, or the community_root (a Refounding). */
 export type RekeyScope = { kind: "channel"; channelId: Uint8Array } | { kind: "root" };
@@ -64,7 +69,91 @@ export function decodeWrappedKey(plain: Uint8Array, expectedScopeId: Uint8Array,
   return plain.slice(40, 72);
 }
 
-/** Encode bytes as STANDARD base64 — the form the 72-byte wrapped key rides in
+/** One complete base capability record, validated at its community/epoch (CORD-06 §1–3; CORD-02 §5). */
+export type BaseRekeyMaterial =
+  | {
+    /** Historical pre-split form. */
+    form: "legacy";
+    /** Next member read root. */
+    community_root: Uint8Array;
+    /** Legacy epochs have no independent control address. */
+    control_pk?: never;
+    /** Legacy epochs have no independent staff root. */
+    control_root?: never;
+  }
+  | {
+    /** Split member form with read access only. */
+    form: "member";
+    /** Next member read root. */
+    community_root: Uint8Array;
+    /** Valid next x-only control address. */
+    control_pk: Uint8Array;
+    /** Members receive no staff root. */
+    control_root?: never;
+  }
+  | {
+    /** Split staff form with a matching signing root. */
+    form: "staff";
+    /** Next member read root. */
+    community_root: Uint8Array;
+    /** Valid next x-only control address. */
+    control_pk: Uint8Array;
+    /** Staff root validated against the address, community and epoch. */
+    control_root: Uint8Array;
+  };
+
+function validateBaseEpoch(epoch: bigint): void {
+  if (epoch < 0n || epoch > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("base epoch must be a safe nonnegative integer");
+  }
+}
+
+function validateControlPoint(pk: Uint8Array): void {
+  if (pk.length !== 32) throw new Error("control public key must be 32 bytes");
+  schnorr.utils.lift_x(BigInt("0x" + bytesToHex(pk)));
+}
+
+/** Emit only the 104-byte member or 136-byte staff base form (CORD-06 §1–3); historical 72-byte bases are read-only. */
+export function encodeBaseWrappedKey(
+  newEpoch: bigint,
+  newRoot: Uint8Array,
+  controlPk: Uint8Array,
+  controlRoot?: Uint8Array,
+): Uint8Array {
+  validateBaseEpoch(newEpoch);
+  if (newRoot.length !== 32 || (controlRoot !== undefined && controlRoot.length !== 32)) {
+    throw new Error("base roots must be 32 bytes");
+  }
+  validateControlPoint(controlPk);
+  const out = new Uint8Array(controlRoot === undefined ? 104 : 136);
+  out.set(encodeWrappedKey(ZERO32, newEpoch, newRoot));
+  out.set(controlPk, 72);
+  if (controlRoot !== undefined) out.set(controlRoot, 104);
+  return out;
+}
+
+/** Validate a historical 72-byte or split 104/136-byte base record before adoption (CORD-06 §1–3; CORD-02 §5). */
+export function decodeBaseWrappedKey(
+  plain: Uint8Array,
+  expectedEpoch: bigint,
+  communityId: Uint8Array,
+): BaseRekeyMaterial {
+  validateBaseEpoch(expectedEpoch);
+  if (communityId.length !== 32) throw new Error("community identity must be 32 bytes");
+  if (plain.length !== 72 && plain.length !== 104 && plain.length !== 136) throw new Error("invalid base blob width");
+  const community_root = decodeWrappedKey(plain.subarray(0, 72), ZERO32, expectedEpoch);
+  if (plain.length === 72) return { form: "legacy", community_root };
+  const control_pk = plain.slice(72, 104);
+  validateControlPoint(control_pk);
+  if (plain.length === 104) return { form: "member", community_root, control_pk };
+  const control_root = plain.slice(104, 136);
+  if (controlSignerGroupKey(control_root, communityId, Number(expectedEpoch)).pk !== bytesToHex(control_pk)) {
+    throw new Error("base control pair mismatch");
+  }
+  return { form: "staff", community_root, control_pk, control_root };
+}
+
+/** Encode bytes as STANDARD base64 — the form a wrapped key rides in
  *  inside the NIP-44 plaintext, because signer `nip44` interfaces carry strings
  *  rather than bytes. Not url-safe: the value never appears in a URL. */
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -84,7 +173,7 @@ export function base64ToBytes(s: string): Uint8Array {
 export interface RekeyBlob {
   /** Where its recipient finds it (hex of {@link recipientLocator}). */
   locator: string;
-  /** NIP-44 ciphertext under the Rotator<->recipient pairwise key (base64(72 bytes) inside). */
+  /** NIP-44 ciphertext under the Rotator<->recipient pairwise key (base64 of the scoped record inside). */
   wrapped: string;
 }
 
@@ -197,13 +286,10 @@ export function parseRekeyResult(d: DecodedEvent): ParsedRekeyResult {
   if (!prevCommit || !HEX64.test(prevCommit)) return { kind: "malformed", reason: "prev-commit" };
   const chunkIndex = chunk ? Number(chunk[1]) : 1;
   const chunkCount = chunk ? Number(chunk[2]) : 1;
-  if (
-    !Number.isInteger(chunkIndex) ||
-    !Number.isInteger(chunkCount) ||
-    chunkIndex < 1 ||
-    chunkCount < 1 ||
-    chunkIndex > chunkCount
-  ) {
+  if (chunk && (!DEC.test(chunk[1] ?? "") || !DEC.test(chunk[2] ?? ""))) {
+    return { kind: "malformed", reason: "chunk" };
+  }
+  if (!validChunk(chunkIndex, chunkCount)) {
     return { kind: "malformed", reason: "chunk" };
   }
   let blobs: RekeyBlob[];
@@ -282,11 +368,12 @@ export interface RekeyRotationSet {
    * instead of trusting whichever chunk arrived first (ROTATE-10/11).
    */
   consistent: boolean;
-  /** Exact absent indexes for a consistent partial set. */
+  /** The first at most 128 absent indexes for a consistent partial set. This
+   * diagnostic sample never determines completeness or limits valid group size. */
   missingIndexes: number[];
   /** Bounded fields that disagree across chunks; safe for diagnostics. */
   inconsistencies: RekeyInconsistencyReason[];
-  /** True only when the set is `consistent` AND no chunk is missing. A missing
+  /** True only when the set is `consistent` AND all distinct indexes are held. A missing
    *  chunk is never a removal (CORD-06 §2). */
   complete: boolean;
 }
@@ -309,6 +396,9 @@ export function groupRotations(parsed: ParsedRekey[]): RekeyRotationSet[] {
   const vacs = new Map<string, Set<string>>();
   const generations = new Map<string, Set<number>>();
   for (const p of [...parsed].sort((a, b) => a.wrapId.localeCompare(b.wrapId))) {
+    // Exported callers may bypass the parser. Ignore malformed numeric metadata
+    // before it can affect a bucket's count, completeness or diagnostics.
+    if (!validChunk(p.chunkIndex, p.chunkCount)) continue;
     const key = `${p.rotator}:${p.scopeIdHex}:${p.newEpoch}:${p.prevCommit}`;
     let set = byKey.get(key);
     if (!set) {
@@ -353,12 +443,21 @@ export function groupRotations(parsed: ParsedRekey[]): RekeyRotationSet[] {
     if (generations.get(key)!.size !== 1) reasons.push("generation");
     set.inconsistencies = reasons;
     set.consistent = reasons.length === 0;
-    set.chunkCount = Math.max(...chunkCounts.get(key)!);
-    set.prevEpoch = [...prevEpochs.get(key)!].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))[0];
-    set.missingIndexes = set.consistent
-      ? Array.from({ length: set.chunkCount }, (_, i) => i + 1).filter((i) => !set.chunks.has(i))
-      : [];
-    set.complete = set.consistent && set.missingIndexes.length === 0;
+    for (const count of chunkCounts.get(key)!) set.chunkCount = Math.max(set.chunkCount, count);
+    for (const epoch of prevEpochs.get(key)!) if (epoch < set.prevEpoch) set.prevEpoch = epoch;
+    // CORD-06 §2: validated indexes in [1,n] and a consistent n make distinct
+    // cardinality sufficient to prove that ALL chunks are held. Work/storage
+    // must scale with observed events, never the untrusted claimed count.
+    set.complete = set.consistent && set.chunks.size === set.chunkCount;
+    if (set.consistent && !set.complete) {
+      for (
+        let index = 1;
+        index <= set.chunkCount && set.missingIndexes.length < MISSING_INDEX_DIAGNOSTIC_LIMIT;
+        index++
+      ) {
+        if (!set.chunks.has(index)) set.missingIndexes.push(index);
+      }
+    }
   }
   return [...byKey.values()];
 }

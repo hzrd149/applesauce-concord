@@ -5,6 +5,7 @@
 // held-epoch retention so prior-epoch messages stay decodable.
 
 import { describe, it } from "@std/testing/bdd";
+import { foldControl } from "../control.ts";
 import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
@@ -45,11 +46,13 @@ function decodeChannelRekey(material: JoinMaterial, channel: ChannelKey, wraps: 
   return out;
 }
 
-async function genesis() {
+async function genesis(legacyBase = false) {
   const owner = new PrivateKeySigner(generateSecretKey());
   const ownerPub = await owner.getPublicKey();
   const g = await createCommunity({ ownerPubkey: ownerPub, name: "Test", relays: ["wss://x"] });
-  return { owner, ownerPub, material: g.material };
+  // Only the 72-byte bundled base fixture selects historical coordinates.
+  const { control_pk: _pk, control_root: _root, ...legacy } = g.material;
+  return { owner, ownerPub, material: legacyBase ? legacy : g.material };
 }
 
 describe("channel-scoped rekey", () => {
@@ -172,7 +175,7 @@ describe("channel-scoped rekey", () => {
   });
 
   it("a Refounding bundles a channel Rekey sealed under the prior root (§94)", async () => {
-    const { owner, ownerPub, material } = await genesis();
+    const { owner, ownerPub, material } = await genesis(true);
     const kept = await member();
     const dropped = await member();
     const channel = privateChannel();
@@ -180,6 +183,7 @@ describe("channel-scoped rekey", () => {
     // Owner refounds — keeping `kept`, excluding `dropped` — and bundles a rekey
     // for the private channel, delivered to the keep set.
     const plan = await buildRefounding(deriveConcordKeys(material, []), owner, {
+      state: foldControl([], material),
       recipients: [ownerPub, kept.pub],
       self: ownerPub,
       heads: [],

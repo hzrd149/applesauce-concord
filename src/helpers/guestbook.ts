@@ -7,7 +7,7 @@
 
 import { PERM } from "../types.ts";
 import type { DecodedEvent } from "../types.ts";
-import { hasPerm } from "./permissions.ts";
+import { canActOn } from "./permissions.ts";
 import type { Standing } from "./permissions.ts";
 import { hasMalformedMs } from "./stream.ts";
 
@@ -50,7 +50,10 @@ interface Coalesced {
  *   D-12, AUTH-08): a non-owner Kick must cite the Grant it acts under,
  *   structurally resolving to `grantLocator` AND still holding `PERM.KICK` in
  *   the CURRENT folded Roster. Additive to (never a replacement for) the
- *   rank-vs-victim check below (D-05). When omitted, behavior is unchanged.
+ *   rank-vs-victim check below. When omitted, non-owner Kicks fail closed;
+ *   owner Kicks remain intrinsically authorized (CORD-04 §§1, 5).
+ *   The predicate receives the Kick target as its third argument; it must deny
+ *   suspended target support. {@link vacVerifier} supplies this check.
  */
 export function foldMembers(
   guestbook: DecodedEvent[],
@@ -59,7 +62,7 @@ export function foldMembers(
   resolveStanding: (member: string) => Standing,
   nowMs: number = Date.now(),
   refounder?: string,
-  verifyVac?: (rotator: string, vac: [string, string, string] | undefined) => boolean,
+  verifyVac?: (rotator: string, vac: [string, string, string] | undefined, target?: string) => boolean,
 ): Set<string> {
   const state = new Map<string, Coalesced>();
 
@@ -76,6 +79,9 @@ export function foldMembers(
   };
 
   for (const d of guestbook) {
+    // CORD-04 §4: banned authors contribute no membership effects, including
+    // secondhand snapshots. The owner's intrinsic exemption remains intact.
+    if (banlist.has(d.author) && !resolveStanding(d.author).isOwner) continue;
     const r = d.rumor;
     if (r.kind === JOIN_LEAVE_KIND) {
       const verb = r.content.trim();
@@ -87,7 +93,8 @@ export function foldMembers(
       if (!target) continue;
       const actor = resolveStanding(d.author);
       const victim = resolveStanding(target);
-      if (hasPerm(actor.permissions, PERM.KICK) && actor.position < victim.position) {
+      if (!actor.isOwner && !verifyVac) continue;
+      if (!victim.isOwner && canActOn(actor, victim, PERM.KICK)) {
         // AUTH-08: additive vac gate — a non-owner Kick must cite the Grant it
         // acts under, and the CURRENT folded Roster must still grant KICK.
         if (verifyVac) {
@@ -95,7 +102,7 @@ export function foldMembers(
           const vac: [string, string, string] | undefined = vacTag && vacTag[1] && vacTag[2] && vacTag[3]
             ? [vacTag[1], vacTag[2], vacTag[3]]
             : undefined;
-          if (!verifyVac(d.author, vac)) continue;
+          if (!verifyVac(d.author, vac, target)) continue;
         }
         consider(target, false, d);
       }
@@ -106,7 +113,9 @@ export function foldMembers(
       if (hasMalformedMs(r)) continue;
       if (d.ms > nowMs + ONE_HOUR_MS) continue;
       try {
-        for (const pk of JSON.parse(r.content) as string[]) {
+        const members: unknown = JSON.parse(r.content);
+        if (!Array.isArray(members) || !members.every((pk: unknown) => typeof pk === "string")) continue;
+        for (const pk of members as string[]) {
           const prev = state.get(pk);
           // Seeds present-state; any firsthand entry at ≥ its time overrides it.
           if (!prev || d.ms > prev.ms) state.set(pk, { present: true, ms: d.ms, rumorId: r.id, snapshot: true });

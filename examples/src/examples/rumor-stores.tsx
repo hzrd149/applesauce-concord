@@ -5,13 +5,14 @@
  */
 import { EventStore, RumorStore } from "applesauce-core";
 import { getDisplayName, getProfilePicture } from "applesauce-core/helpers";
-import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
+import { type NostrEvent, type Rumor, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { createEventLoaderForStore } from "applesauce-loaders/loaders";
 import { type DecodedEvent, Helpers, type InviteBundle, type JoinMaterial, StreamSigners } from "@applesauce/concord";
-import { ConcordCommunityStateModel } from "@applesauce/concord/models";
+import { buildChain, decodeReceivedWrap, verifyReceiveEnvelope } from "@applesauce/concord/client";
+import { ConcordBanlistModel, ConcordChatTimelineModel, ConcordCommunityStateModel } from "@applesauce/concord/models";
 
 const {
-  decodeWrap,
+  checkChatBinding,
   decryptBundle,
   deriveConcordKeys,
   foldControl,
@@ -22,9 +23,12 @@ const {
   isValidInviteBundle,
   parseInviteLink,
   readRekey,
+  currentBaseRekeys,
   refoundAuthority,
   STOCK_RELAYS,
   verifyOwner,
+  validateInviteBundle,
+  vacVerifier,
 } = Helpers;
 
 type ConcordKeys = Helpers.ConcordKeys;
@@ -33,7 +37,8 @@ import { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { npubEncode } from "applesauce-core/helpers/pointers";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { firstValueFrom, takeUntil, timer, toArray } from "rxjs";
+import { filter, firstValueFrom, type Observable, takeUntil, timer, toArray } from "rxjs";
+import { type ControlVerification, PERM } from "@applesauce/concord";
 
 import { pubkey$, signer$ } from "../session.ts";
 
@@ -73,24 +78,6 @@ function planeKey(entry: RoutedRumor): string {
 
 // ---- the walk (functional, over the exported crypto core) ------------------
 
-/** The ordered chain of held roots the invite grants — epoch 0..current (see crypto-history). */
-function buildChain(material: JoinMaterial): JoinMaterial[] {
-  const roots = [...(material.held_roots ?? []), { epoch: material.root_epoch, key: material.community_root }].sort(
-    (a, b) => a.epoch - b.epoch,
-  );
-  const seen = new Set<number>();
-  const uniq = roots.filter((r) => (seen.has(r.epoch) ? false : (seen.add(r.epoch), true)));
-  return uniq.map((r) => ({
-    ...material,
-    community_root: r.key,
-    root_epoch: r.epoch,
-    held_roots: uniq
-      .filter((o) => o.epoch < r.epoch)
-      .map((o) => ({ epoch: o.epoch, key: o.key }))
-      .reverse(),
-  }));
-}
-
 function relaysFor(material: JoinMaterial): string[] {
   return material.relays.length ? material.relays : STOCK_RELAYS;
 }
@@ -101,10 +88,14 @@ async function fetchWraps(signers: StreamSigners, relays: string[], authors: str
   return firstValueFrom(
     pool
       .request(relays, [{ kinds: [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], authors }], {
-        waitForAuth: authors,
+        waitForAuth: authors.filter((pk) => signers.get(pk) !== undefined),
         onAuthRequired: signers.onAuthRequired,
       })
-      .pipe(takeUntil(timer(10_000)), toArray()),
+      .pipe(
+        filter((event) => authors.includes(event.pubkey) && verifyReceiveEnvelope(event)),
+        takeUntil(timer(10_000)),
+        toArray(),
+      ),
   ).catch(() => [] as NostrEvent[]);
 }
 
@@ -117,6 +108,9 @@ type Transition = "known" | "adopt" | "removed" | "not-rekeyed" | "tip" | "canno
 type EpochSummary = { epoch: number; keys: ConcordKeys; transition: Transition; rumors: number };
 
 type LoadResult = { summary: EpochSummary; adoptedMaterial?: JoinMaterial };
+
+/** Authenticated control history and verified floors shared by every epoch of this walk. */
+type WalkHistory = { control: Map<string, DecodedEvent>; verification?: ControlVerification };
 
 /**
  * Derive one epoch's keys, authenticate, fetch every plane's wraps, decode each to a rumor and hand
@@ -132,6 +126,7 @@ async function loadEpoch(
   chainHasNext: boolean,
   route: (entry: RoutedRumor) => void,
   signers: StreamSigners,
+  history: WalkHistory,
 ): Promise<LoadResult> {
   let count = 0;
   const emit = (kind: PlaneKind, decoded: DecodedEvent, channelId?: string, channelName?: string) => {
@@ -143,26 +138,33 @@ async function loadEpoch(
   //    triggers anything — the handler fires reactively when a relay actually refuses
   //    a request (D-01), so registration and the auth attempt are decoupled by design.
   let keys = deriveConcordKeys(epochMaterial, [], prior);
-  signers.register([keys.control, keys.guestbook, keys.dissolved, keys.nextBaseRekey.key]);
+  signers.register([
+    ...(keys.control.signing ? [keys.control.signing] : []),
+    keys.guestbook,
+    keys.dissolved,
+    keys.nextBaseRekey.key,
+  ]);
 
   // 2. Fetch control / guestbook / dissolved / next-rekey wraps and route by plane.
   const authorsA = [keys.control.pk, keys.guestbook.pk, keys.dissolved.pk, keys.nextBaseRekey.key.pk];
-  const control: DecodedEvent[] = [];
   const rekey: DecodedEvent[] = [];
   for (const ev of await fetchWraps(signers, relays, authorsA)) {
     const info = keys.planes.get(ev.pubkey);
     if (!info) continue;
-    const d = decodeWrap(ev, info.convKey);
+    const d = decodeReceivedWrap(ev, info);
     if (!d) continue;
-    if (info.type === "control") (control.push(d), emit("control", d));
-    else if (info.type === "guestbook") emit("guestbook", d);
+    if (info.type === "control") {
+      history.control.set(d.author + ":" + d.rumor.id, d);
+      emit("control", d);
+    } else if (info.type === "guestbook") emit("guestbook", d);
     else if (info.type === "dissolved") emit("dissolved", d);
     else if (info.type === "rekey") (rekey.push(d), emit("rekey", d));
   }
 
   // 3. Fold the control plane → channels, re-derive to reveal the channel addresses, then fetch and
   //    route every channel's wraps under its own store (keyed by the stable channel_id).
-  const state0 = foldControl(control, epochMaterial);
+  const state0 = foldControl([...history.control.values()], epochMaterial, history.verification);
+  history.verification = state0.controlVerification;
   const channelName = new Map(state0.channels.map((c) => [c.channel_id, c.name] as const));
   keys = deriveConcordKeys(epochMaterial, state0.channels, prior);
   signers.register([...keys.channels.values()]);
@@ -175,8 +177,8 @@ async function loadEpoch(
   ) {
     const info = keys.planes.get(ev.pubkey);
     if (!info || info.type !== "channel" || !info.channelId) continue;
-    const d = decodeWrap(ev, info.convKey);
-    if (!d) continue;
+    const d = decodeReceivedWrap(ev, info);
+    if (!d || !checkChatBinding(d.rumor.tags, info.channelId, info.epoch ?? epochMaterial.root_epoch)) continue;
     emit("channel", d, info.channelId, channelName.get(info.channelId));
   }
 
@@ -189,7 +191,17 @@ async function loadEpoch(
   } else if (!signer.nip44) {
     transition = "cannot-follow";
   } else {
-    const outcome = await readRekey(keys, rekey, refoundAuthority(state0), self, signer, state0.channels);
+    const candidates = currentBaseRekeys(epochMaterial, rekey);
+    const outcome = candidates.length === 0 ? { kind: "none" as const } : await readRekey(
+      keys,
+      candidates,
+      refoundAuthority(state0),
+      self,
+      signer,
+      state0.channels,
+      refoundAuthority(state0, PERM.BAN, self),
+      vacVerifier(state0, PERM.BAN),
+    );
     if (outcome.kind === "adopt") {
       transition = "adopt";
       adoptedMaterial = outcome.next.material;
@@ -218,16 +230,18 @@ async function resolveInvite(url: string): Promise<JoinMaterial> {
   ).catch(() => [] as NostrEvent[]);
   // Newest link-signer edition first, then check revocation on it (CORD-05 §2); never pre-drop vsk 9.
   const live = events
-    .filter((e) => isValidInviteBundle(e) && e.pubkey === parsed.linkSigner)
+    .filter((e) => isValidInviteBundle(e) && e.pubkey === parsed.linkSigner && verifyWrappedEvent(structuredClone(e)))
     .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1))[0];
   if (!live || isInviteBundleRevoked(live)) throw new Error("invite bundle not found or revoked");
-  const bundle: InviteBundle = decryptBundle(live.content, parsed.token);
+  const bundle: InviteBundle | undefined = validateInviteBundle(decryptBundle(live.content, parsed.token));
+  if (!bundle) throw new Error("invalid invite bundle");
   const material: JoinMaterial = {
     community_id: bundle.community_id,
     owner: bundle.owner,
     owner_salt: bundle.owner_salt,
     community_root: bundle.community_root,
     root_epoch: bundle.root_epoch,
+    ...(bundle.control_pk !== undefined ? { control_pk: bundle.control_pk } : {}),
     channels: bundle.channels ?? [],
     relays: bundle.relays ?? relays,
     name: bundle.name,
@@ -262,6 +276,8 @@ function kindLabel(kind: number): string {
       return "reaction";
     case 5:
       return "delete";
+    case 3302:
+      return "edit";
     case 11:
       return "thread";
     case 1111:
@@ -330,6 +346,36 @@ function PlaneTimeline({ store, relays }: { store: RumorStore; relays: string[] 
   );
 }
 
+/** Rendering inputs, before any message/edit/reaction/delete projection. */
+function ChannelTimeline({ store, bans, relays }: {
+  store: RumorStore;
+  bans: Observable<ReadonlySet<string>>;
+  relays: string[];
+}) {
+  const rumors = use$(() => store.model(ConcordChatTimelineModel, bans), [store, bans]) ?? [];
+  return (
+    <div className="flex flex-col gap-2">
+      <h3 className="font-semibold">Filtered channel inputs</h3>
+      <p className="text-sm opacity-60">
+        Current bans exclude authors from every kind, including edits, reactions and deletion requests. These rows are
+        inputs to a chat renderer; deletion requests are retained and do not remove diagnostic history.
+      </p>
+      {rumors.length === 0 && <div className="opacity-60 p-4">No eligible channel rumors.</div>}
+      {rumors.map((r) => <RumorRow key={r.id} rumor={r} relays={relays} />)}
+    </div>
+  );
+}
+
+/** Preserve already authenticated deletion requests without applying the store's destructive delete manager. */
+function retainRumor(store: RumorStore, rumor: Rumor): void {
+  if (rumor.kind !== 5) {
+    store.add(rumor);
+  } else if (!store.hasEvent(rumor.id)) {
+    const retained = store.database.add(rumor);
+    store.insert$.next(retained);
+  }
+}
+
 // ---- the walker ------------------------------------------------------------
 
 function Walker({
@@ -348,7 +394,19 @@ function Walker({
   const signers = useMemo(() => new StreamSigners(), [material]);
 
   // Each plane's rumors live in their own RumorStore; the sidebar + timeline read them reactively.
-  const storesRef = useRef<Map<string, RumorStore>>(new Map());
+  const stores = useMemo(
+    () =>
+      new Map([
+        ["control", new RumorStore()],
+        ["guestbook", new RumorStore()],
+      ]),
+    [material],
+  );
+  const storesRef = useRef(stores);
+  const bans = useMemo(
+    () => storesRef.current.get("control")!.model(ConcordBanlistModel, material),
+    [material],
+  );
   const seenRef = useRef<Set<string>>(new Set());
   const [planes, setPlanes] = useState<PlaneDescriptor[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -366,13 +424,13 @@ function Walker({
     if (!store) {
       store = new RumorStore();
       storesRef.current.set(key, store);
-      const label = entry.channelId
-        ? `# ${entry.channelName ?? shortHex(entry.channelId)}`
-        : PLANE_LABELS[entry.kind as Exclude<PlaneKind, "channel">];
-      setPlanes((prev) => (prev.some((p) => p.key === key) ? prev : [...prev, { key, kind: entry.kind, label }]));
-      setSelected((sel) => sel ?? key);
     }
-    store.add(entry.decoded.rumor);
+    const label = entry.channelId
+      ? `# ${entry.channelName ?? shortHex(entry.channelId)}`
+      : PLANE_LABELS[entry.kind as Exclude<PlaneKind, "channel">];
+    setPlanes((prev) => (prev.some((p) => p.key === key) ? prev : [...prev, { key, kind: entry.kind, label }]));
+    setSelected((sel) => sel ?? key);
+    retainRumor(store, entry.decoded.rumor);
     if (!seenRef.current.has(entry.decoded.rumor.id)) {
       seenRef.current.add(entry.decoded.rumor.id);
       setTotal((t) => t + 1);
@@ -385,10 +443,21 @@ function Walker({
     (async () => {
       try {
         let prior: ConcordKeys | undefined;
+        const history: WalkHistory = { control: new Map() };
         let chain = buildChain(material);
         let i = 0;
         while (alive && i < chain.length) {
-          const res = await loadEpoch(chain[i], prior, self, signer, relays, i + 1 < chain.length, route, signers);
+          const res = await loadEpoch(
+            chain[i],
+            prior,
+            self,
+            signer,
+            relays,
+            i + 1 < chain.length,
+            route,
+            signers,
+            history,
+          );
           if (!alive) return;
           prior = res.summary.keys;
           setEpochs((prev) => [...prev, res.summary]);
@@ -463,7 +532,7 @@ function Walker({
 
       <div className="flex flex-col md:flex-row gap-4">
         <div className="flex flex-col gap-1 md:w-56 shrink-0">
-          {channels.length > 0 && <span className="text-xs opacity-50 mt-1">channels</span>}
+          {channels.length > 0 && <span className="text-xs opacity-50 mt-1">channels · raw counts</span>}
           {channels.map((p) => (
             <PlaneButton
               key={p.key}
@@ -473,7 +542,7 @@ function Walker({
               onClick={() => setSelected(p.key)}
             />
           ))}
-          {system.length > 0 && <span className="text-xs opacity-50 mt-2">community planes</span>}
+          {system.length > 0 && <span className="text-xs opacity-50 mt-2">community diagnostics · raw counts</span>}
           {system.map((p) => (
             <PlaneButton
               key={p.key}
@@ -486,7 +555,19 @@ function Walker({
           {planes.length === 0 && <div className="opacity-60 text-sm">Decoding planes…</div>}
         </div>
 
-        <div className="flex-1 min-w-0">{activeStore && <PlaneTimeline store={activeStore} relays={relays} />}</div>
+        <div className="flex-1 min-w-0 flex flex-col gap-4">
+          {activeStore && channels.some((p) => p.key === selected) && (
+            <ChannelTimeline store={activeStore} bans={bans} relays={relays} />
+          )}
+          {activeStore && (
+            <details open={!channels.some((p) => p.key === selected)}>
+              <summary className="cursor-pointer font-semibold mb-2">
+                Raw plane diagnostics · includes banned authors
+              </summary>
+              <PlaneTimeline store={activeStore} relays={relays} />
+            </details>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -46,8 +46,8 @@
 
 ## Protocol and release constraints
 
-- Consult CORD specifications and `UPSTREAM-NOTES.md` before changing semantics: `expires_at` uses Unix seconds; grants
-  require the strict target-rank rule. Check current `src/` paths when older docs mention `packages/concord`.
+- Consult CORD specifications and the admin/invite guides before changing semantics: `expires_at` uses Unix seconds;
+  grants require the strict target-rank rule. Check current `src/` paths when older docs mention `packages/concord`.
 - Cite actual CORD sections in protocol code; `src/__tests__/cord-wire-fixtures.ts` supplies the citation guard
   registry.
 - Verify relay-returned data before retaining it; filters are not proof. Authority requires permission bits and strict

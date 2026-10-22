@@ -3,12 +3,13 @@
 // (a kept member adopts the new root; an excluded member detects removal).
 
 import { describe, it } from "@std/testing/bdd";
+
 import { expect } from "@std/expect";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
-import { createCommunity } from "../community.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "./test-utils.ts";
 import {
   addChannelKey,
   buildRefounding,
@@ -24,6 +25,8 @@ import {
 import { baseRekeyGroupKey, channelGroupKey, controlGroupKey, grantLocator, guestbookGroupKey } from "../crypto.ts";
 import { decodeWrap, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
 import type { ChannelKey, ChannelMetadata, DecodedEvent, JoinMaterial } from "../../types.ts";
+
+import { foldControl } from "../control.ts";
 
 const exactGrantHash = "1f9fd0df01ee39d92fa9b91eb9d5fb650069d0ffed814c1192986f3f52900a91";
 
@@ -84,7 +87,7 @@ describe("rotation authority classification", () => {
 async function genesis(name = "Test") {
   const owner = new PrivateKeySigner(generateSecretKey());
   const ownerPub = await owner.getPublicKey();
-  const g = await createCommunity({ ownerPubkey: ownerPub, name, relays: ["wss://x"] });
+  const g = await createLegacyCommunity({ ownerPubkey: ownerPub, name, relays: ["wss://x"] });
   return { owner, ownerPub, material: g.material, generalChannelId: g.generalChannelId };
 }
 
@@ -269,6 +272,7 @@ describe("ConcordKeys", () => {
     // Owner refounds, keeping `kept` and excluding `dropped`.
     const newRoot = generateSecretKey();
     const plan = await buildRefounding(ownerKeys, owner, {
+      state: foldControl([], material),
       recipients: [ownerPub, keptPub],
       self: ownerPub,
       heads: [],
@@ -329,6 +333,7 @@ describe("ConcordKeys", () => {
 
     await expect(
       buildRefounding(ownerKeys, owner, {
+        state: foldControl([], material),
         recipients: [ownerPub],
         self: ownerPub,
         heads: [unfoldableHead],
@@ -352,6 +357,7 @@ describe("ConcordKeys", () => {
     expect(foldableHead.sealKind).toBe(PLAINTEXT_SEAL_KIND);
 
     const plan = await buildRefounding(ownerKeys, owner, {
+      state: foldControl([], material),
       recipients: [ownerPub],
       self: ownerPub,
       heads: [foldableHead],
@@ -372,7 +378,7 @@ describe("ConcordKeys", () => {
     const victimKeys = deriveConcordKeys(material, []);
 
     // An attacker still holding the prior root forges a perfect rotation…
-    const plan = await buildRefounding(attackerKeys, attacker, {
+    const plan = await historicalBaseRotation(attackerKeys, attacker, {
       recipients: [attackerPub, victimPub],
       self: attackerPub,
       heads: [],
@@ -402,7 +408,7 @@ describe("ConcordKeys", () => {
 
     // Owner rotates, excluding `dropped` — a complete, authorized rotation with
     // no blob for the victim.
-    const plan = await buildRefounding(deriveConcordKeys(material, []), owner, {
+    const plan = await historicalBaseRotation(deriveConcordKeys(material, []), owner, {
       recipients: [ownerPub],
       self: ownerPub,
       heads: [],
@@ -578,7 +584,7 @@ describe("readRekeyScoped convergence — ROTATE-05/06/07 (D-06/D-10)", () => {
     const victimKeys = deriveConcordKeys(material, []);
 
     // Owner rotates, keeping the victim (a blob exists at their locator).
-    const plan = await buildRefounding(deriveConcordKeys(material, []), owner, {
+    const plan = await historicalBaseRotation(deriveConcordKeys(material, []), owner, {
       recipients: [ownerPub, victimPub],
       self: ownerPub,
       heads: [],
@@ -617,14 +623,14 @@ describe("readRekeyScoped convergence — ROTATE-05/06/07 (D-06/D-10)", () => {
     const victimKeys = deriveConcordKeys(material, []);
 
     // Fork A includes the victim — decryptable.
-    const planA = await buildRefounding(deriveConcordKeys(material, []), rotatorA, {
+    const planA = await historicalBaseRotation(deriveConcordKeys(material, []), rotatorA, {
       recipients: [rotatorAPub, victimPub],
       self: rotatorAPub,
       heads: [],
       channels: [],
     });
     // Fork B excludes the victim entirely — no blob, opaque.
-    const planB = await buildRefounding(deriveConcordKeys(material, []), rotatorB, {
+    const planB = await historicalBaseRotation(deriveConcordKeys(material, []), rotatorB, {
       recipients: [rotatorBPub],
       self: rotatorBPub,
       heads: [],
@@ -659,14 +665,14 @@ describe("readRekeyScoped convergence — ROTATE-05/06/07 (D-06/D-10)", () => {
     // via lowerKeyWins/readRekeyScoped themselves.
     const expectedWinner = bytesToHex(keyOne) <= bytesToHex(keyTwo) ? keyOne : keyTwo;
 
-    const planA = await buildRefounding(deriveConcordKeys(material, []), rotatorA, {
+    const planA = await historicalBaseRotation(deriveConcordKeys(material, []), rotatorA, {
       recipients: [rotatorAPub, victimPub],
       self: rotatorAPub,
       heads: [],
       channels: [],
       newRoot: keyOne,
     });
-    const planB = await buildRefounding(deriveConcordKeys(material, []), rotatorB, {
+    const planB = await historicalBaseRotation(deriveConcordKeys(material, []), rotatorB, {
       recipients: [rotatorBPub, victimPub],
       self: rotatorBPub,
       heads: [],
@@ -693,7 +699,7 @@ describe("readRekeyScoped convergence — ROTATE-05/06/07 (D-06/D-10)", () => {
     const droppedPub = await dropped.getPublicKey();
     const droppedKeys = deriveConcordKeys(material, []);
 
-    const plan = await buildRefounding(deriveConcordKeys(material, []), owner, {
+    const plan = await historicalBaseRotation(deriveConcordKeys(material, []), owner, {
       recipients: [ownerPub], // dropped excluded — no blob for them anywhere
       self: ownerPub,
       heads: [],
@@ -733,14 +739,14 @@ describe("readRekeyScoped convergence — ROTATE-05/06/07 (D-06/D-10)", () => {
 
     // Keep-set: keeper rotates and KEEPS the victim → a blob exists at the
     // victim's locator (its decrypt throws under withThrowingDecrypt).
-    const planKeep = await buildRefounding(deriveConcordKeys(material, []), keeper, {
+    const planKeep = await historicalBaseRotation(deriveConcordKeys(material, []), keeper, {
       recipients: [keeperPub, victimPub],
       self: keeperPub,
       heads: [],
       channels: [],
     });
     // Removal-set: remover rotates and EXCLUDES the victim → no blob, opaque.
-    const planRemove = await buildRefounding(deriveConcordKeys(material, []), remover, {
+    const planRemove = await historicalBaseRotation(deriveConcordKeys(material, []), remover, {
       recipients: [removerPub],
       self: removerPub,
       heads: [],
@@ -799,7 +805,7 @@ describe("readRekeyScoped vac verification (D-08/D-12)", () => {
     // A complete rotation the test's OWN isAuthorized/canRemoveSelf predicates
     // (both hardcoded true) would otherwise honor as a removal — but its vac
     // eid is hand-derived to NOT match grantLocator(cid, rotatorPub).
-    const plan = await buildRefounding(deriveConcordKeys(material, []), rotator, {
+    const plan = await historicalBaseRotation(deriveConcordKeys(material, []), rotator, {
       recipients: [rotatorPub],
       self: rotatorPub,
       heads: [],
@@ -835,7 +841,7 @@ describe("readRekeyScoped vac verification (D-08/D-12)", () => {
     // EXPECTED eid, hand-derived ONLY from grantLocator — never read back from
     // buildRefounding/vacVerifier.
     const expectedEid = grantLocator(hexToBytes(material.community_id), rotatorPub);
-    const plan = await buildRefounding(deriveConcordKeys(material, []), rotator, {
+    const plan = await historicalBaseRotation(deriveConcordKeys(material, []), rotator, {
       recipients: [rotatorPub],
       self: rotatorPub,
       heads: [],
@@ -865,7 +871,7 @@ describe("readRekeyScoped vac verification (D-08/D-12)", () => {
 
     // The owner rotates without a vac at all — buildRefounding/refound never
     // cite one for the owner (vacFor returns undefined for actor === owner).
-    const plan = await buildRefounding(deriveConcordKeys(material, []), owner, {
+    const plan = await historicalBaseRotation(deriveConcordKeys(material, []), owner, {
       recipients: [ownerPub],
       self: ownerPub,
       heads: [],
@@ -896,7 +902,7 @@ describe("readRekeyScoped vac verification (D-08/D-12)", () => {
     const rotator = new PrivateKeySigner(generateSecretKey());
     const rotatorPub = await rotator.getPublicKey();
     const keys = deriveConcordKeys(material, []);
-    const plan = await buildRefounding(keys, rotator, {
+    const plan = await historicalBaseRotation(keys, rotator, {
       recipients: [rotatorPub],
       self: rotatorPub,
       heads: [],
@@ -1028,7 +1034,7 @@ describe("group-key memoization", () => {
     const b = deriveConcordKeys(clone, []);
     expect(b.control).not.toBe(a.control); // distinct instance (recomputed)
     expect(b.control.pk).toBe(a.control.pk); // …but identical derivation
-    expect(b.control.sk).toEqual(a.control.sk);
+    expect(b.control.signing!.sk).toEqual(a.control.signing!.sk);
     expect(b.control.convKey).toEqual(a.control.convKey);
   });
 
@@ -1068,6 +1074,6 @@ describe("group-key memoization", () => {
     const { material } = await genesis();
     const keys = deriveConcordKeys(material, []);
     // Symbol-keyed memo props are skipped by JSON.stringify — no sk leaks to storage.
-    expect(JSON.stringify(material)).not.toContain(bytesToHex(keys.control.sk));
+    expect(JSON.stringify(material)).not.toContain(bytesToHex(keys.control.signing!.sk));
   });
 });

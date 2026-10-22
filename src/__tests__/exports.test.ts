@@ -13,7 +13,7 @@ import * as models from "../models/index.ts";
 import * as client from "../client/index.ts";
 
 describe("concord exports", () => {
-  it("root barrel exports exactly its 28 pinned symbols", () => {
+  it("root barrel exports exactly its 30 pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",
       "Casts",
@@ -36,6 +36,7 @@ describe("concord exports", () => {
       "VSK",
       "buildChain",
       "channelLiveAuthors",
+      "decodeReceivedWrap",
       "evaluateCommonRelayCoverage",
       "logger",
       "planeStoreKey",
@@ -43,10 +44,11 @@ describe("concord exports", () => {
       "syncChannelEpochs",
       "syncEpoch",
       "syncEpochs",
+      "verifyReceiveEnvelope",
     ]);
   });
 
-  it("helpers barrel exports exactly its 193 pinned symbols", () => {
+  it("helpers barrel exports exactly its 203 pinned symbols", () => {
     expect(Object.keys(helpers).sort()).toEqual([
       "BACKFILL_KINDS",
       "BLOB_POINTER_FIELD_RULES",
@@ -106,6 +108,7 @@ describe("concord exports", () => {
       "VOICE_PRESENCE_KIND",
       "WEBXDC_KIND",
       "addChannelKey",
+      "assertBaseRotationSupported",
       "assertByteCap",
       "banlistLocator",
       "base64ToBytes",
@@ -131,7 +134,12 @@ describe("concord exports", () => {
       "computeEditionHash",
       "concordHkdf",
       "controlGroupKey",
+      "controlKeyFor",
+      "controlSignerGroupKey",
       "createCommunity",
+      "currentBaseRekeys",
+      "decodeBaseWrappedKey",
+      "decodeControlRootDelivery",
       "decodeFragment",
       "decodeWrap",
       "decodeWrapCached",
@@ -143,6 +151,8 @@ describe("concord exports", () => {
       "directInviteFilter",
       "dissolvedGroupKey",
       "editionHash",
+      "encodeBaseWrappedKey",
+      "encodeControlRootDelivery",
       "encodeFragment",
       "encodeWrappedKey",
       "encryptBundle",
@@ -179,12 +189,14 @@ describe("concord exports", () => {
       "inviteLinksLocator",
       "isCommunityListUnlocked",
       "isCommunityLive",
+      "isCurrentStaff",
       "isDirectInviteUnlocked",
       "isInviteBundleRevoked",
       "isInviteBundleUnlocked",
       "isInviteListUnlocked",
       "isInviteLive",
       "isSafeInviteRelayURL",
+      "isStaffPermissionMask",
       "isStrictlyLowerKey",
       "isValidCommunityList",
       "isValidDirectInvite",
@@ -303,10 +315,12 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("models barrel exports exactly its 10 pinned symbols", () => {
+  it("models barrel exports exactly its 11 pinned symbols", () => {
+    expect(root.Models.ConcordChatTimelineModel).toBe(models.ConcordChatTimelineModel);
     expect(Object.keys(models).sort()).toEqual([
       "ConcordBanlistModel",
       "ConcordChannelsModel",
+      "ConcordChatTimelineModel",
       "ConcordCommunityStateModel",
       "ConcordControlModel",
       "ConcordMembersModel",
@@ -318,9 +332,9 @@ describe("concord exports", () => {
     ]);
   });
 
-  // S4 ruling (2026-09-12, option (a)): the client barrel carries exactly the npm
-  // barrel's 19 runtime names. Rotation and revocation internals stay unexported.
-  it("client barrel exports exactly its 19 pinned symbols", () => {
+  // Rotation and revocation internals stay unexported. Receive validation and
+  // publication evidence are deliberate public consumer contracts.
+  it("client barrel exports exactly its 21 pinned symbols", () => {
     expect(Object.keys(client).sort()).toEqual([
       "ConcordClient",
       "ConcordCommunity",
@@ -335,12 +349,14 @@ describe("concord exports", () => {
       "StreamSigners",
       "buildChain",
       "channelLiveAuthors",
+      "decodeReceivedWrap",
       "evaluateCommonRelayCoverage",
       "planeStoreKey",
       "syncAuthors",
       "syncChannelEpochs",
       "syncEpoch",
       "syncEpochs",
+      "verifyReceiveEnvelope",
     ]);
   });
 });

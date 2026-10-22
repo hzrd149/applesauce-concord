@@ -4,7 +4,9 @@ import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
 import {
   channelGroupKey,
   communityId,
-  controlGroupKey,
+  type ControlKey,
+  controlKeyFor,
+  controlSignerGroupKey,
   type GroupKey,
   guestbookGroupKey,
   voiceGroupKey,
@@ -17,8 +19,8 @@ import { type ChannelMetadata, type CommunityMetadata, type JoinMaterial, type R
 
 /** The set of stream keys a member holds for a community at its current epoch. */
 export interface CommunityKeys {
-  /** The Control Plane stream address + key carrying the CORD-04 editions. */
-  control: GroupKey;
+  /** Control read address/key with an optional held staff wrap signer (CORD-02 §5). */
+  control: ControlKey;
   /** The Guestbook Plane stream address + key at this epoch (CORD-02 §5). */
   guestbook: GroupKey;
   /** channel_id -> group key (public derived from root; private from its key) */
@@ -92,7 +94,7 @@ export function deriveKeys(material: JoinMaterial, channels: ChannelMetadata[]):
     if (gk) channelKeys.set(ch.channel_id, gk); // CHAN-01: keyless private channel skipped
   }
   return {
-    control: controlGroupKey(root, cid, material.root_epoch),
+    control: controlKeyFor(material),
     guestbook: guestbookGroupKey(root, cid, material.root_epoch),
     channels: channelKeys,
   };
@@ -119,7 +121,7 @@ export interface Genesis {
 }
 
 /**
- * Found a new community: mint the secrets and produce the two owner-signed
+ * Found a split community: mint independent read/staff signing roots and produce the two owner-signed
  * genesis editions (metadata + a public #general channel), plus the owner's
  * own Join (CORD-02 §1).
  */
@@ -138,6 +140,8 @@ export async function createCommunity(opts: {
 
   const ownerSalt = randomBytes(32);
   const communityRoot = randomBytes(32);
+  // CORD-02 §5: only staff hold this independent signing root; members share the read root.
+  const controlRoot = randomBytes(32);
   const cid = bytesToHex(communityId(opts.ownerPubkey, ownerSalt));
   const generalChannelId = bytesToHex(randomBytes(32));
 
@@ -146,6 +150,8 @@ export async function createCommunity(opts: {
     owner: opts.ownerPubkey,
     owner_salt: bytesToHex(ownerSalt),
     community_root: bytesToHex(communityRoot),
+    control_root: bytesToHex(controlRoot),
+    control_pk: controlSignerGroupKey(controlRoot, hexToBytes(cid), 0).pk,
     root_epoch: 0,
     channels: [],
     // Canonicalize held_roots to [] so this genesis material is byte-identical to

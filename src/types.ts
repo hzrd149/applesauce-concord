@@ -55,6 +55,8 @@ export const PERM: {
   readonly VIEW_AUDIT_LOG: bigint;
   /** Use the `@everyone`/`@here` mentions that notify the whole community. */
   readonly MENTION_EVERYONE: bigint;
+  /** Curate Control Plane pin lists (CORD-04 §3); pin actions are not implemented. */
+  readonly PIN_MESSAGES: bigint;
 } = {
   MANAGE_ROLES: 1n << 0n,
   MANAGE_CHANNELS: 1n << 1n,
@@ -65,6 +67,7 @@ export const PERM: {
   CREATE_INVITE: 1n << 6n,
   VIEW_AUDIT_LOG: 1n << 8n,
   MENTION_EVERYONE: 1n << 9n,
+  PIN_MESSAGES: 1n << 11n,
 } as const;
 
 /** The name of a single {@link PERM} bit. */
@@ -196,6 +199,8 @@ export interface Grant {
   member: string;
   /** Every role granted to them; their rank is the highest of these. */
   role_ids: string[];
+  /** Epoch-bound staff root delivery: granter↔member NIP-44 ciphertext (CORD-04 §3; CORD-02 §5). */
+  control_wrap?: string;
 }
 
 /**
@@ -210,6 +215,24 @@ export interface HeldKeyEntry {
   key: string;
   /** The npub whose Refounding minted this epoch; only ever set on `held_roots`. */
   refounder?: string;
+}
+
+/**
+ * A privately held community root and its optional split capabilities for exactly
+ * this entry's epoch (CORD-02 §5/§8; CORD-06 §3). Retained candidate provenance
+ * grants historical read capability, never current authority or canonical selection.
+ */
+export interface HeldRootEntry extends HeldKeyEntry {
+  /** Validated predecessor read root at epoch minus one; absent on older saved history. */
+  prev_root?: string;
+  /** Stable authenticated rotation identifier for retained candidate evidence. */
+  candidate_id?: string;
+  /** Exact Grant citation retained with validated non-owner rotation evidence. */
+  vac?: [string, string, string];
+  /** Held split control stream address for this root epoch. */
+  control_pk?: string;
+  /** Held staff-only control signing root, validated against this entry's root/epoch/address coordinate. */
+  control_root?: string;
 }
 
 /** A private channel's current key material, plus the prior keys still needed to read its history. */
@@ -236,27 +259,35 @@ export interface JoinMaterial {
   owner: string;
   /** The owner's salt, which with `owner` derives {@link JoinMaterial.community_id}. */
   owner_salt: string;
-  /** The community root key for `root_epoch`; every plane key derives from it. */
+  /** The member read root for `root_epoch`; split control signing uses its independent staff root. */
   community_root: string;
+  /** Held split control stream address; omitted only for legacy material. */
+  control_pk?: string;
+  /** Staff-only independent control signing root, matching control_pk at root_epoch. */
+  control_root?: string;
   /** The epoch `community_root` belongs to; bumps on each adopted Refounding. */
   root_epoch: number;
+  /** Validated predecessor read root for this transition; not a wire field. */
+  prev_root?: string;
   /** Per-channel key material for the private channels this material grants. */
   channels: ChannelKey[];
   /** The community's relays, as known when the material was minted. */
   relays: string[];
   /** The community's name, as known when the material was minted. */
   name: string;
-  /** Retained prior roots ({@link HeldKeyEntry}) after a Refounding (CORD-06;
+  /** Retained prior roots ({@link HeldRootEntry}) after a Refounding (CORD-06;
    *  armada-compatible). `refounder` is the npub whose Refounding minted THAT
    *  epoch (per-epoch attribution) — undefined for genesis (epoch 0) and for
    *  entries predating this field. */
-  held_roots?: HeldKeyEntry[];
+  held_roots?: HeldRootEntry[];
   /** The npub whose Refounding minted the current `root_epoch` (CORD-06). */
   refounder?: string;
 }
 
 /** The join material an invite link hands over, plus the link's own presentation and limits (CORD-05 §1). */
-export interface InviteBundle extends JoinMaterial {
+export interface InviteBundle extends Omit<JoinMaterial, "control_root" | "held_roots" | "prev_root"> {
+  /** Legacy member-safe history accepted on input; ordinary producers grant the current epoch only. */
+  held_roots?: HeldKeyEntry[];
   /** The community icon, so a join preview can render before the invitee joins. */
   icon?: BlobPointer;
   /** Optional unix-seconds expiry (D-05); past it the preview still renders but joining refuses. */
@@ -328,6 +359,65 @@ export interface InviteListTombstone {
   [k: string]: unknown;
 }
 
+/** One authenticated, authority-verified CORD-04 control edition. */
+export interface VerifiedControlHead {
+  /** Original decoded edition; its seal is retained for verbatim compaction. */
+  edition: DecodedEvent;
+  /** Value-schema kind, binding this proof to its document type. */
+  vsk: number;
+  /** Canonical entity coordinate. */
+  eid: string;
+  /** Positive, safe edition version. */
+  version: number;
+  /** Hash of the original content bytes and edition chain fields. */
+  hash: string;
+  /** Exact preceding edition hash, when supplied. */
+  prevHash?: string;
+}
+
+/** Historically authorized, correctly typed and coordinate-bound Grant evidence. */
+export interface VerifiedGrantEdition extends VerifiedControlHead {
+  /** Member bound to the derived Grant coordinate. */
+  member: string;
+  /** Role identities in this exact historical Grant. */
+  roleIds: readonly string[];
+}
+
+/** Candidate-local evidence a caller may synchronize; pure folds perform no I/O. */
+export interface ControlPendingEvidence {
+  /** Entity or cited Grant coordinate needing evidence. */
+  eid: string;
+  /** Exact requested version, when known. */
+  version?: number;
+  /** Exact requested hash, when known. */
+  hash?: string;
+  /** Actor whose action is parked. */
+  actor?: string;
+  /** Why enforcement cannot use this candidate. */
+  reason: "missing-pin" | "pin-mismatch" | "chain-gap" | "support-cycle";
+}
+
+/**
+ * Verified control projection and historical provenance for one community.
+ * Complete retained histories reconstruct this evidence. After cache truncation,
+ * callers may restore a previously verified same-community value as continuity;
+ * unverified relay snapshots are never a valid restoration input.
+ */
+export interface ControlVerification {
+  /** Identity preventing verification reuse across communities. */
+  communityId: string;
+  /** Selected current control editions, keyed by entity coordinate. */
+  heads: Map<string, VerifiedControlHead>;
+  /** Verified Grant history, keyed by the derived Grant coordinate. */
+  grantHistory: Map<string, VerifiedGrantEdition[]>;
+  /** Entity coordinates with unresolved current support; retained display heads confer no enforcement authority. */
+  suspended: Set<string>;
+  /** Missing or inconsistent evidence, with deterministic deduplication. */
+  pending: ControlPendingEvidence[];
+  /** Accepted removal floors; loss of the removed authority cannot undo them. */
+  removals: Map<string, VerifiedControlHead>;
+}
+
 /** A community's complete derived state — the output of folding its control and guestbook planes. */
 export interface CommunityState {
   /** The key material and identity this state was folded against. */
@@ -350,8 +440,11 @@ export interface CommunityState {
   members: Set<string>;
   /** Whether the owner has published the dissolution tombstone (vsk 10). */
   dissolved: boolean;
-  /** Winning head edition per entity (eid → decoded), for CORD-06 compaction. */
+  /** Selected display heads (eid → decoded), including retained floors during gaps.
+   * Enforcement and CORD-06 compaction additionally require unsuspended verified identities. */
   heads?: Map<string, DecodedEvent>;
+  /** Current verified heads, exact Grant history and unresolved support evidence. */
+  controlVerification?: ControlVerification;
 }
 
 /** A signed Nostr event exactly as a relay returns it — the outer wrap, before any Concord decode. */

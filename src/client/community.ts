@@ -20,7 +20,13 @@ import {
   switchMap,
 } from "rxjs";
 import { type Debugger, EventStore, RumorStore } from "applesauce-core";
-import { type EventTemplate, finalizeEvent, type NostrEvent } from "applesauce-core/helpers/event";
+import {
+  type EventTemplate,
+  finalizeEvent,
+  getEventHash,
+  type NostrEvent,
+  verifyWrappedEvent,
+} from "applesauce-core/helpers/event";
 import { ensureKTag } from "applesauce-core/helpers/factory";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
@@ -31,7 +37,9 @@ import type { ISigner } from "applesauce-signers";
 import type { PublishOptions, RelayAuthHandler, RelayPool } from "applesauce-relay";
 
 import { logger } from "../logger.ts";
+import { assertBaseRotationSupported } from "../helpers/keys.ts";
 import { connectedRelays$, StreamSigners } from "./auth.ts";
+import { decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
 import {
   evaluateCommonRelayCoverage,
   type PendingRefoundingRecord,
@@ -48,6 +56,7 @@ import {
   buildRefounding,
   channelEpochOf,
   type ConcordKeys,
+  currentBaseRekeys,
   deriveConcordKeys,
   type PlaneInfo,
   readRekey,
@@ -55,12 +64,29 @@ import {
   wrapForTarget,
   type WrapTarget,
 } from "../helpers/keys.ts";
-import type { GroupKey } from "../helpers/crypto.ts";
+import {
+  controlKeyFor,
+  decodeControlRootDelivery,
+  encodeControlRootDelivery,
+  epochKeyCommitment,
+  grantLocator,
+  type GroupKey,
+} from "../helpers/crypto.ts";
 import { hasChannelKey } from "../helpers/community.ts";
-import { decodeWrapCached, EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
-import { foldControl } from "../helpers/control.ts";
+import {
+  base64ToBytes,
+  decodeWrappedKey,
+  findBlob,
+  groupRotations,
+  parseRekeyResult,
+  rekeyLocator,
+} from "../helpers/rekey.ts";
+import { canonicalJson, mergeCommunities } from "../helpers/community-list.ts";
+import { decodeWrap, EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND, PLAINTEXT_SEAL_KIND } from "../helpers/gift-wrap.ts";
+import { resolveEditionPin } from "../helpers/editions.ts";
 import { checkChatBinding } from "../helpers/chat.ts";
-import { refoundAuthority, type Standing, vacVerifier } from "../helpers/permissions.ts";
+import { retainChannelInput } from "./channel-input.ts";
+import { isCurrentStaff, refoundAuthority, type Standing, vacVerifier } from "../helpers/permissions.ts";
 import type { AttachmentEncryption, MediaAttachment } from "../helpers/imeta.ts";
 import { buildInviteBundle, buildInviteLink, newInviteToken, STOCK_RELAYS } from "../helpers/invite-bundle.ts";
 import { EditFactory } from "../factories/edit.ts";
@@ -70,6 +96,8 @@ import { InviteBundleFactory } from "../factories/invite-bundle.ts";
 import { DirectInviteFactory } from "../factories/direct-invite.ts";
 import { bindToChannel, includeMediaEncryption, type MediaEncryption } from "../operations/channel.ts";
 import { ConcordCommunityStateModel } from "../models/community.ts";
+import { ConcordChatTimelineModel } from "../models/chat.ts";
+import type { Filter } from "applesauce-core/helpers/filter";
 import { decodedFromRumor } from "../models/utils.ts";
 import {
   type ChannelKey,
@@ -78,6 +106,7 @@ import {
   type CommunityState,
   type ConcordCommunityStatus,
   type ConcordSyncPhase,
+  type ControlVerification,
   type DecodedEvent,
   type InviteBundle,
   type JoinMaterial,
@@ -85,8 +114,9 @@ import {
   type Role,
   type RoleScope,
   type Rumor,
+  VSK,
 } from "../types.ts";
-import { planeStoreKey, syncAuthors, type SyncContext, syncEpochs } from "./sync.ts";
+import { buildChain, planeStoreKey, syncAuthors, type SyncContext, syncEpochs } from "./sync.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "./rotation.ts";
 import { ConcordCommunityAdmin, type CreateChannelOptions } from "./admin.ts";
 import { ConcordPrivateChannel } from "./private-channel.ts";
@@ -111,6 +141,9 @@ export interface ConcordSendMessageOptions {
 
 /** Options for constructing a single-community {@link ConcordCommunity} engine. */
 export interface ConcordCommunityOptions {
+  /** Same-community verified floor to restore after truncating the control
+   * cache. Complete retained histories reconstruct continuity automatically. */
+  controlVerification?: ControlVerification;
   /** The membership/key material for this community (from an invite or the list). */
   material: JoinMaterial;
   /** The logged-in user's signer (NIP-44 required to follow Refoundings). */
@@ -134,8 +167,9 @@ export interface ConcordCommunityOptions {
   storeFactory?: ConcordStoreFactory;
   /** Durable storage for protected in-flight Refounding operations. */
   storage?: ConcordStorage;
-  /** Called whenever `material` changes (a fresh private-channel key, a Refounding)
-   *  so the manager can persist it and refresh the Community List. */
+  /** Persists replacement material and refreshes the Community List. Base transitions
+   *  and held signing-capability restoration await this callback before exposing
+   *  replacement keys. Reject to preserve the active pair and allow a later retry. */
   onMaterialChange?: (material: JoinMaterial) => void | Promise<void>;
   /** Called when a Refounding excludes us (CORD-06): the manager tombstones the
    *  membership and drops the community. */
@@ -294,6 +328,8 @@ export class ConcordCommunity {
   /** The community's debug logger — `options.logger` when threaded from the client,
    *  otherwise the `applesauce:concord` module base (D-01/D-02). */
   private readonly log: Debugger;
+  private controlVerification?: ControlVerification;
+  private controlHistory = new Map<string, DecodedEvent>();
   /** The `:sync` sub-logger, derived ONCE in the constructor — handed to every
    *  {@link SyncContext} this instance builds. `syncContext()` runs once per
    *  `start()` AND once per `reconcileLive()` batch, so `.extend()`ing there
@@ -351,6 +387,7 @@ export class ConcordCommunity {
   private readonly privateChannels = new Map<string, ConcordPrivateChannel>();
 
   private stateSub?: Subscription;
+  private authorityNotificationQueued = false;
   private liveSub?: Subscription;
   /** Reacts to every later `extraRelays` emission (D-08/D-09): re-opens the live
    *  subscription once one already exists, so a no-op emission before `start()`
@@ -363,8 +400,18 @@ export class ConcordCommunity {
    *  on one stream. Emits as each non-adopted candidate is parked or rejected. */
   readonly rotationDiagnostics$: Observable<RotationDiagnostic> = this.rotationDiagnostics.asObservable();
   private rotation!: RotationCoordinator<ConcordKeys>;
+  private readonly rotationOrigins = new WeakMap<ConcordKeys, JoinMaterial>();
+  private readonly rotationGuards = new WeakMap<ConcordKeys, () => Promise<boolean>>();
+  private predecessorCache?: { material: JoinMaterial; keys?: ConcordKeys };
+  private materialFailureReported = false;
+  private readonly syncCancelled = new Subject<void>();
   /** One commit lane for root and private-channel key transitions. */
   private materialTransitionTail: Promise<void> = Promise.resolve();
+  /** Initiation/resume lane; independent of material adoption so callbacks cannot deadlock it. */
+  private refoundingTail: Promise<void> = Promise.resolve();
+  private promotionQueued = false;
+  private promotionAttempt?: string;
+  private promotionBusy = false;
   private started = false;
   private disposed = false;
 
@@ -372,6 +419,9 @@ export class ConcordCommunity {
    *  until {@link start}. Self-cleaning: a throw anywhere in the tail releases the extras
    *  subscription rather than leaving it attached to the app's source. */
   constructor(options: ConcordCommunityOptions) {
+    this.controlVerification = options.controlVerification?.communityId === options.material.community_id
+      ? options.controlVerification
+      : undefined;
     this.log = options.logger ?? logger;
     this.syncLog = this.log.extend("sync");
     this.decodeLog = this.syncLog.extend("decode");
@@ -481,11 +531,14 @@ export class ConcordCommunity {
         store: this.storeFor("control"),
         state: () => this.state$.value,
         pubkey: this.pubkey,
+        prepareControlWrap: (recipient) => this.prepareControlWrap(recipient),
         uploader: this.uploader,
-        publish: (rumor) => this.publishToPlane({ plane: "control" }, rumor, { plaintext: true }),
-        publishRequired: (rumor) =>
+        publish: (rumor, assertCurrent) =>
+          this.publishToPlane({ plane: "control" }, rumor, { plaintext: true, assertCurrent }),
+        publishRequired: (rumor, assertCurrent) =>
           this.publishToPlane({ plane: "control" }, rumor, {
             plaintext: true,
+            assertCurrent,
             requiredAckStage: "invite registry unregister",
           }),
         mintChannelKey: (channelId, name) => {
@@ -505,14 +558,17 @@ export class ConcordCommunity {
         adopt: (next) => this.adoptRefounding(next),
         remove: () => this.handleRemoved(),
         fetch: async () => {
+          const listens = this.rootRekeyKeys();
           const events = await syncAuthors(
             { ...this.syncContext(), relays: mergeRelaySets(this.relays()) },
-            [this.keys.nextBaseRekey.key.pk],
+            listens.map((keys) => keys.nextBaseRekey.key.pk),
+            new Map(listens.flatMap((keys) => [...keys.planes])),
           );
           await Promise.all(events.map((event) => this.onWrap(event)));
         },
-        onFatal: (cause) => this.failRotation(cause),
+        onFatal: (cause) => this.failMaterialTransition(cause),
       });
+      this.rotation.latch(this.material.root_epoch, hexToBytes(this.material.community_root));
 
       // D-09: guarded with `if (this.liveSub)` rather than firing unconditionally
       // — the ExtraRelays holder's internal BehaviorSubject always emits once
@@ -532,6 +588,99 @@ export class ConcordCommunity {
    *  Refounding, so callers should read it fresh rather than hold a copy. */
   get material(): JoinMaterial {
     return this.keys.material;
+  }
+
+  /** Pairwise staff root delivery belongs beside held material and the author signer (CORD-04 §3; CORD-02 §5). */
+  private async prepareControlWrap(recipient: string): Promise<string> {
+    const current = this.material;
+    if (!current.control_root || !this.keys.control.signing) {
+      throw new Error("control signing capability unavailable");
+    }
+    const control = controlKeyFor(current);
+    if (control.pk !== this.keys.control.pk || !control.signing) {
+      throw new Error("control signing capability unavailable");
+    }
+    if (!this.signer.nip44) throw new Error("NIP-44 support is required for control root delivery");
+    const fields = ["community_id", "community_root", "root_epoch", "control_pk", "control_root"] as const;
+    const material = fields.map((field) => current[field]);
+    const check = () => {
+      if (this.disposed || fields.some((field, index) => this.material[field] !== material[index])) {
+        throw new Error("control root delivery material changed during preparation");
+      }
+    };
+    const plaintext = encodeControlRootDelivery(hexToBytes(current.control_root), current.root_epoch);
+    const author = await this.signer.getPublicKey();
+    check();
+    if (author !== this.pubkey) throw new Error("control root delivery signer does not match Grant author");
+    // A remote getPublicKey may yield while the current owner-rooted authority
+    // changes. Reuse the shared authority/rank predicate before giving it plaintext.
+    const target = recipient === this.pubkey ? undefined : recipient;
+    if (!refoundAuthority(this.state$.value, PERM.MANAGE_ROLES, target)(this.pubkey)) {
+      throw new Error("missing current verified Grant delivery authority");
+    }
+    const ciphertext = await this.signer.nip44.encrypt(recipient, plaintext);
+    check();
+    return ciphertext;
+  }
+
+  /**
+   * Restore a held staff capability from a private device snapshot (CORD-02 §5/§8).
+   * Only the matching current split coordinate may contribute a validated root.
+   * Waits for material persistence before exposing signing; preserves this engine
+   * and its stores. Current authority still governs administrative writes.
+   * @internal Used by the Community List reconciler, not ordinary invite ingestion.
+   */
+  async restoreHeldControl(held: JoinMaterial): Promise<void> {
+    const release = await this.acquireMaterialTransition();
+    try {
+      while (!this.disposed) {
+        if (this.disposed || this.keys.control.signing) return;
+        const current = this.material;
+        const coordinates = [
+          "community_id",
+          "owner",
+          "owner_salt",
+          "community_root",
+          "root_epoch",
+          "control_pk",
+        ] as const;
+        if (!current.control_pk || coordinates.some((field) => current[field] !== held[field])) return;
+        const entry = (material: JoinMaterial) => ({
+          community_id: material.community_id,
+          current: material,
+          seed: material,
+          added_at: 0,
+        });
+        const merged = mergeCommunities([entry(current)], [entry(held)])[0].current;
+        if (!merged.control_root) return;
+        let next: ConcordKeys;
+        try {
+          next = deriveConcordKeys(
+            { ...current, control_root: merged.control_root },
+            this.state$.value.channels,
+            this.keys,
+          );
+        } catch {
+          return; // Malformed holder material is not a signing capability.
+        }
+        if (!next.control.signing) return;
+        await this.onMaterialChange?.(next.material);
+        if (this.disposed) return;
+        // CORD-02 §8/CORD-05 §6: synchronous channel grants, mints and drops may
+        // replace material while persistence awaits. Rebuild and durably retry
+        // from that latest snapshot before exposing the restored staff capability.
+        if (this.material !== current) continue;
+        this.keys = next;
+        this.signers.register([next.control.signing]);
+        this.rewireState();
+        this.materialChanged$.next();
+        // Auth requirements change, while stores and the read coordinate stay intact.
+        if (this.liveSub) this.openLive();
+        return;
+      }
+    } finally {
+      release();
+    }
   }
 
   /** The current-epoch Guestbook store key (CORD-02 §5: the Guestbook rides the
@@ -576,25 +725,51 @@ export class ConcordCommunity {
     this.phase$.next("syncing");
     this.log("epoch walk starting");
     try {
-      const walk = await syncEpochs(this.syncContext(), this.material);
-      if (this.disposed) return;
-      if (walk.removed) {
-        this.handleRemoved();
+      for (let attempt = 0; attempt < 3 && !this.disposed; attempt++) {
+        const initialMaterial = this.material;
+        // Candidate backfill may need held plane AUTH, but its unpublished tip must
+        // never register capabilities in this engine's committed live holder.
+        const walkSigners = new StreamSigners();
+        const walk = await syncEpochs({
+          ...this.syncContext(),
+          signers: walkSigners,
+          onAuthRequired: walkSigners.onAuthRequired,
+        }, initialMaterial);
+        if (this.disposed) return;
+        this.controlVerification = walk.controlVerification ?? this.controlVerification;
+        for (const event of walk.controlHistory ?? []) {
+          this.controlHistory.set(event.author + ":" + event.rumor.id, event);
+        }
+        if (walk.removed) {
+          this.handleRemoved();
+          return;
+        }
+        if (!walk.tipKeys) throw new Error("epoch walk did not sync a held tip");
+        if (walk.tipKeys) {
+          const transitions = walk.selectedTransitions ?? [];
+          if (transitions.length) {
+            // CORD-04 §5/CORD-06 §3: all selected hops, including an earlier
+            // staff hop below an owner tip, must remain authorized through save.
+            this.rotationGuards.set(walk.tipKeys, () => this.startupTransitionsCurrent(transitions));
+          }
+          if (!await this.commitMaterial(walk.tipKeys, initialMaterial)) {
+            continue;
+          }
+        }
+        if (this.disposed) return;
+        this.phase$.next("live");
+        // CORD-02 §5: start held private streams once all tip planes have settled,
+        // even when the quiet tip produces no later state emission.
+        this.reconcileLive(this.state$.value.channels);
+        this.schedulePromotion();
+        this.rotation.notify();
+        this.log("epoch walk complete tip_epoch=%d", this.keys.material.root_epoch);
         return;
       }
-      if (walk.tipKeys) {
-        this.keys = walk.tipKeys;
-        // A Refounding adopted during the walk advances material.refounder — rebind
-        // the fold so the tip epoch's guestbook snapshot (kind 3312) is honored.
-        this.rewireState();
-        this.openLive();
-        this.epoch$.next(this.keys.material.root_epoch);
-        if (this.keys.material !== this.state$.value.material) this.onMaterialChange?.(this.keys.material);
-      }
-      this.phase$.next("live");
-      this.log("epoch walk complete tip_epoch=%d", this.keys.material.root_epoch);
+      if (!this.disposed) throw new Error("startup transition reevaluation exhausted");
     } catch (err) {
       if (this.disposed) return;
+      this.started = false;
       this.error$.next(err instanceof Error ? err.message : String(err));
       this.phase$.next("error");
     }
@@ -604,6 +779,8 @@ export class ConcordCommunity {
    *  Not restartable — the client builds a fresh engine on rejoin. */
   dispose(): void {
     this.disposed = true;
+    this.syncCancelled.next();
+    this.syncCancelled.complete();
     this.stateSub?.unsubscribe();
     this.liveSub?.unsubscribe();
     this.extrasSub.unsubscribe();
@@ -629,11 +806,19 @@ export class ConcordCommunity {
     return this.storeFor(this.guestbookPlaneKey());
   }
 
-  /** A channel's {@link RumorStore}. Consumers render messages themselves off the
-   *  standard store API — e.g. `.timeline([{ kinds: [9] }])` for chat, or any
-   *  applesauce model — so the engine carries no chat-fold logic. */
+  /** A channel's raw diagnostic {@link RumorStore}, including banned authors.
+   * Use {@link channelTimeline} for ban-aware inputs to rendering and effect folds. */
   channelStore(channelId: string): ConcordRumorStore {
     return this.storeFor(`channel:${channelId}`);
+  }
+
+  /** Ban-aware retained channel inputs, refiltered whenever current bans change.
+   * Include all kinds needed by downstream message/edit/reaction/delete folds.
+   * @param channelId Stable public or private channel id.
+   * @param filters Nostr filters, defaulting to every kind.
+   */
+  channelTimeline(channelId: string, filters: Filter[] = [{}]): Observable<Rumor[]> {
+    return this.channelStore(channelId).model(ConcordChatTimelineModel, this.banlist$, filters);
   }
 
   /** The store for one plane, created through the app's factory on first use so a
@@ -666,7 +851,11 @@ export class ConcordCommunity {
     // residual DEFERRED to Phase 7 (channel epoch-keying) — see 06-RESEARCH.md
     // Open Question 1 and the community.test.ts regression test that pins it.
     const observed = [...this.stores.entries()].filter(([key]) => key.startsWith("channel:")).map(([, s]) => s);
-    const state$ = control.model(ConcordCommunityStateModel, this.material, { guestbook, observed });
+    const state$ = control.model(ConcordCommunityStateModel, this.material, {
+      guestbook,
+      observed,
+      controlVerification: this.controlVerification,
+    });
     const dissolved$ = dissolved
       .timeline([{}])
       .pipe(
@@ -675,33 +864,168 @@ export class ConcordCommunity {
         ),
       );
     this.stateSub = combineLatest([state$, dissolved$]).subscribe(([state, dissolved]) => {
+      this.controlVerification = state.controlVerification;
       this.state$.next({ ...state, dissolved });
-      if (this.started) this.reconcileLive(state.channels);
+      this.schedulePromotion();
+      if (this.phase$.value === "live" && this.rotation && !this.authorityNotificationQueued) {
+        this.authorityNotificationQueued = true;
+        queueMicrotask(() => {
+          this.authorityNotificationQueued = false;
+          if (!this.disposed && this.phase$.value === "live") this.rotation.notify();
+        });
+      }
+      if (this.phase$.value === "live") this.reconcileLive(state.channels);
     });
+  }
+
+  /** CORD-04 §3: use only the selected authenticated own Grant, never retained
+   * alternatives or display-only heads. Authority belongs to the shared helper. */
+  private promotionCandidate(): { identity: string; author: string; wrap: string; material: JoinMaterial } | undefined {
+    if (this.disposed || this.phase$.value !== "live" || this.keys.control.signing || !this.signer.nip44) return;
+    const state = this.state$.value;
+    const material = this.material;
+    const coordinates = ["community_id", "owner", "owner_salt", "community_root", "root_epoch", "control_pk"] as const;
+    if (
+      !material.control_pk || coordinates.some((field) => state.material[field] !== material[field]) ||
+      !isCurrentStaff(state, this.pubkey)
+    ) return;
+    const eid = grantLocator(hexToBytes(material.community_id), this.pubkey);
+    const verification = state.controlVerification;
+    const head = verification?.heads.get(eid);
+    if (
+      verification?.communityId !== material.community_id || !head || head.vsk !== VSK.GRANT ||
+      verification.suspended.has(eid)
+    ) return;
+    try {
+      const { edition } = head;
+      if (resolveEditionPin([edition], [eid, String(head.version), head.hash]).kind !== "matched") return;
+      const body: unknown = JSON.parse(edition.rumor.content);
+      if (
+        !body || typeof body !== "object" || !("member" in body) || body.member !== this.pubkey ||
+        !("control_wrap" in body) || typeof body.control_wrap !== "string"
+      ) return;
+      if (
+        !/^[0-9a-f]{64}$/.test(edition.author) || edition.author !== edition.rumor.pubkey ||
+        edition.rumor.id !== getEventHash(edition.rumor)
+      ) return;
+      return {
+        identity: JSON.stringify([
+          material.community_id,
+          material.owner,
+          material.owner_salt,
+          material.community_root,
+          material.root_epoch,
+          material.control_pk,
+          material.channels,
+          material.held_roots,
+          head.version,
+          head.hash,
+          edition.rumor.id,
+          edition.author,
+        ]),
+        author: edition.author,
+        wrap: body.control_wrap,
+        material,
+      };
+    } catch {
+      return;
+    }
+  }
+
+  /** Coalesce synchronous fold notifications and isolate untrusted deliveries
+   * from fatal sync/rotation state. An eligible edition is attempted once. */
+  private schedulePromotion(): void {
+    if (this.disposed || this.phase$.value !== "live" || this.promotionQueued) return;
+    this.promotionQueued = true;
+    queueMicrotask(() => {
+      this.promotionQueued = false;
+      if (this.disposed) return;
+      const candidate = this.promotionCandidate();
+      if (!candidate) {
+        this.promotionAttempt = undefined;
+        return;
+      }
+      if (candidate.identity === this.promotionAttempt || this.promotionBusy) return;
+      this.promotionAttempt = candidate.identity;
+      this.promotionBusy = true;
+      void this.adoptPromotion(candidate).catch(() => {
+        this.decodeLog(
+          "own Grant promotion rejected author=%s epoch=%d",
+          candidate.author.slice(0, 8),
+          candidate.material.root_epoch,
+        );
+      }).finally(() => {
+        this.promotionBusy = false;
+        this.schedulePromotion();
+      });
+    });
+  }
+
+  /** Validate pairwise material and commit it under the existing transition
+   * lane. Recheck current identity after every await, including durable save. */
+  private async adoptPromotion(
+    candidate: { identity: string; author: string; wrap: string; material: JoinMaterial },
+  ): Promise<void> {
+    const plain = await this.signer.nip44!.decrypt(candidate.author, candidate.wrap);
+    if (this.promotionCandidate()?.identity !== candidate.identity) return;
+    const delivery = decodeControlRootDelivery(plain);
+    if (!delivery || delivery.epoch !== candidate.material.root_epoch) return;
+    const release = await this.acquireMaterialTransition();
+    try {
+      if (this.promotionCandidate()?.identity !== candidate.identity) return;
+      // CORD-02 §5: derivation validates the delivered root against the exact
+      // currently held epoch/control_pk pair before durable persistence.
+      const next = deriveConcordKeys(
+        { ...this.material, control_root: bytesToHex(delivery.controlRoot) },
+        this.state$.value.channels,
+        this.keys,
+      );
+      if (!next.control.signing) return;
+      await this.onMaterialChange?.(next.material);
+      if (this.promotionCandidate()?.identity !== candidate.identity) return;
+      this.keys = next;
+      this.signers.register([next.control.signing]);
+      this.rewireState();
+      this.materialChanged$.next();
+      if (this.liveSub) this.openLive();
+    } finally {
+      release();
+    }
   }
 
   /** Decode a live gift wrap and route it (used by the live subscription and by
    *  the optimistic echo of our own publishes). */
   private async onWrap(event: NostrEvent): Promise<void> {
-    const info = this.keys.planes.get(event.pubkey);
+    if (!verifyReceiveEnvelope(event)) return;
+    if (this.disposed) return;
+    const info = this.keys.planes.get(event.pubkey) ??
+      this.rootRekeyKeys().flatMap((keys) => [...keys.planes]).find(([pk]) => pk === event.pubkey)?.[1];
     if (!info) return;
-    const canonical = (await Promise.resolve(this.eventStore.add(event))) ?? event;
-    const decoded = decodeWrapCached(canonical, info.convKey);
+    const wire = structuredClone(event);
+    const decoded = decodeReceivedWrap(wire, info);
     if (!decoded) {
       // Epoch sourced from the enclosing scope's known value (channelEpochOf for
       // channel planes, else the root epoch) — RESEARCH Pitfall 3.
       const epoch = info.type === "channel"
         ? channelEpochOf(this.keys, info.channelId!)
         : this.keys.material.root_epoch;
-      this.decodeLog("dropped wrap=%s plane=%s epoch=%d", canonical.id.slice(0, 8), info.type, epoch);
+      this.decodeLog("dropped wrap=%s plane=%s epoch=%d", wire.id.slice(0, 8), info.type, epoch);
       return;
     }
-    await this.route(info, decoded);
+    // CORD-01 / CORD-04 §1: authenticate the held plane and inner control
+    // binding before retaining either layer, even with stale SDK caches.
+    const canonical = await Promise.resolve(this.eventStore.add(wire));
+    if (this.disposed) return;
+    if (!canonical || canonical.pubkey !== wire.pubkey) return;
+    const retained = decodeReceivedWrap(canonical, info);
+    if (retained) await this.route(info, retained);
   }
 
   /** The single funnel: apply the CORD-03 receive binding, then add the rumor
    *  to its plane store. Shared by sync and the live subscription. */
   private async route(info: PlaneInfo, decoded: DecodedEvent): Promise<void> {
+    if (this.disposed) return;
+    if (info.type === "control") this.controlHistory.set(decoded.author + ":" + decoded.rumor.id, decoded);
     if (info.type === "channel") {
       const epoch = info.epoch ?? channelEpochOf(this.keys, info.channelId!);
       // CORD-03 §3: drop any rumor whose channel/epoch binding doesn't match the
@@ -712,8 +1036,10 @@ export class ConcordCommunity {
     // one. Folded state derives reactively from the store's `insert$` (which fires once the add
     // resolves) and the folds are order-independent, so fire-and-forget is correct here — but
     // surface async-database errors rather than dropping them.
-    await Promise.resolve(this.storeFor(planeStoreKey(info)).add(decoded.rumor));
-    if (info.type === "rekey") this.rotation.notify();
+    const store = this.storeFor(planeStoreKey(info));
+    if (info.type === "channel") await retainChannelInput(store, decoded.rumor);
+    else await store.add(decoded.rumor);
+    if (info.type === "rekey" && this.phase$.value === "live") this.rotation.notify();
   }
 
   /** The community's protocol relay set — its own relays, or the client defaults when it
@@ -735,6 +1061,8 @@ export class ConcordCommunity {
    *  and handing over the pre-derived sub-loggers. */
   private syncContext(): SyncContext {
     return {
+      controlVerification: this.controlVerification,
+      controlHistory: [...this.controlHistory.values()],
       pool: this.pool,
       signers: this.signers,
       eventStore: this.eventStore,
@@ -744,6 +1072,10 @@ export class ConcordCommunity {
       route: (info, decoded) => this.route(info, decoded),
       onAuthRequired: this.signers.onAuthRequired,
       alive: () => !this.disposed,
+      onCancel: (cancel) => {
+        const subscription = this.syncCancelled.subscribe(cancel);
+        return () => subscription.unsubscribe();
+      },
       logger: this.syncLog,
       decodeLogger: this.decodeLog,
     };
@@ -773,7 +1105,16 @@ export class ConcordCommunity {
    *  PUBLIC channels only (private channels live on their sub-engines). */
   private currentAuthors(): string[] {
     const { control, guestbook, dissolved, nextBaseRekey } = this.keys;
-    return [control.pk, guestbook.pk, dissolved.pk, nextBaseRekey.key.pk, ...this.publicChannelKeys().map((k) => k.pk)];
+    return [
+      ...new Set([
+        control.pk,
+        guestbook.pk,
+        dissolved.pk,
+        nextBaseRekey.key.pk,
+        ...this.rootRekeyKeys().map((keys) => keys.nextBaseRekey.key.pk),
+        ...this.publicChannelKeys().map((k) => k.pk),
+      ]),
+    ];
   }
 
   // D-03/D-04: a reconnect gets a fresh auth budget from the shared retry
@@ -786,6 +1127,7 @@ export class ConcordCommunity {
   // completes only once every relay has finished (completed or errored).
   /** Open (or reopen) the live subscription at the current epoch's addresses. */
   private openLive(): void {
+    if (this.disposed || this.phase$.value !== "live") return;
     const authors = this.currentAuthors();
     // Computed ONCE and reused for the guard, the registration, and the
     // subscription target, so the guard can never disagree with what was
@@ -793,20 +1135,24 @@ export class ConcordCommunity {
     // authors list and the sorted merged transport set, so a no-op extras
     // re-emission cannot tear down and reopen the live socket.
     const targets = this.transport();
-    const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}`;
-    if (sig === this.liveAuthors && this.liveSub) return;
-    this.liveAuthors = sig;
     this.signers.register([
-      this.keys.control,
+      ...(this.keys.control.signing ? [this.keys.control.signing] : []),
       this.keys.guestbook,
       this.keys.dissolved,
       this.keys.nextBaseRekey.key,
+      ...this.rootRekeyKeys().map((keys) => keys.nextBaseRekey.key),
       ...this.heldChannelKeys(),
     ]);
+    const waitForAuth = authors.filter((pk) => this.signers.get(pk) !== undefined);
+    const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}|${
+      [...waitForAuth].sort().join(",")
+    }`;
+    if (sig === this.liveAuthors && this.liveSub) return;
+    this.liveAuthors = sig;
     this.liveSub?.unsubscribe();
     this.liveSub = this.pool
       .subscription(targets, [{ kinds: [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], authors }], {
-        waitForAuth: authors,
+        waitForAuth,
         onAuthRequired: this.signers.onAuthRequired,
       })
       .subscribe((event) => void this.onWrap(event as NostrEvent).catch((cause) => this.failRotation(cause)));
@@ -818,6 +1164,7 @@ export class ConcordCommunity {
    *  subscription, and spawn/dispose a {@link ConcordPrivateChannel} sub-engine for
    *  each private channel we hold a key for. */
   private reconcileLive(channels: CommunityState["channels"]): void {
+    if (this.disposed || this.phase$.value !== "live") return;
     const before = new Set(this.keys.channels.keys());
     this.keys = deriveConcordKeys(this.material, channels, this.keys);
 
@@ -829,7 +1176,7 @@ export class ConcordCommunity {
     if (fresh.length > 0) {
       this.log("catching up %d newly revealed public channel(s)", fresh.length);
       this.signers.register(this.heldChannelKeys());
-      void syncAuthors(this.syncContext(), fresh).then((events) => {
+      void syncAuthors(this.syncContext(), fresh, this.keys.planes).then((events) => {
         for (const ev of events) this.onWrap(ev);
       });
     }
@@ -871,13 +1218,15 @@ export class ConcordCommunity {
     this.keys = deriveConcordKeys({ ...this.material, channels }, this.state$.value.channels, this.keys);
     this.onMaterialChange?.(this.keys.material);
     this.materialChanged$.next();
-    this.reconcilePrivateChannels(this.state$.value.channels);
+    if (this.phase$.value === "live") this.reconcilePrivateChannels(this.state$.value.channels);
     return true;
   }
 
   /** Starts the sub-engine for one private channel we hold a key for, wiring its authority
    *  predicates and key-persistence callbacks back into this community. */
   private spawnPrivateChannel(channelKey: ChannelKey): void {
+    const currentState = (): CommunityState => this.state$.value;
+    const self = this.pubkey;
     const engine = new ConcordPrivateChannel({
       channelKey,
       material: () => this.material,
@@ -889,20 +1238,27 @@ export class ConcordCommunity {
       // authenticated by the community's operations and vice versa (T-15-01).
       eventStore: this.eventStore,
       store: this.storeFor(`channel:${channelKey.id}`),
+      bans: this.banlist$,
       relays: this.relays(),
       // Pass the ORIGINAL (unresolved) option through — not a resolved snapshot
       // (D-13) — so the sub-engine builds its own holder and stays reactive.
       extraRelays: this.extraRelaysOption,
       logger: this.log.extend("channel").extend(channelKey.id.slice(0, 8)),
       rotationDiagnostics: this.rotationDiagnostics,
-      isAuthorized: (rotator) => this.admin.hasPerm(rotator, PERM.MANAGE_CHANNELS),
+      authorityChanges: this.state$,
+      get isAuthorized() {
+        return refoundAuthority(currentState(), PERM.MANAGE_CHANNELS);
+      },
       // A rotator may only remove US if they also strictly outrank us (CORD-04),
       // so an under-ranked channel manager can't rekey a higher-ranked member out.
-      canRemoveSelf: (rotator) =>
-        this.admin.hasPerm(rotator, PERM.MANAGE_CHANNELS, this.standingOf(this.pubkey).position),
+      get canRemoveSelf() {
+        return refoundAuthority(currentState(), PERM.MANAGE_CHANNELS, self);
+      },
       // D-08/D-12: vac-verify against the CURRENT folded state (rebuilt fresh
       // per call, mirroring admin.hasPerm's freshness) for MANAGE_CHANNELS.
-      verifyVac: (rotator, vac) => vacVerifier(this.state$.value, PERM.MANAGE_CHANNELS)(rotator, vac),
+      get verifyVac() {
+        return vacVerifier(currentState(), PERM.MANAGE_CHANNELS);
+      },
       prepareKeyChange: (ck) => this.prepareChannelKeyChange(ck),
       onRemoved: (id) => this.onPrivateChannelRemoved(id),
     });
@@ -919,19 +1275,33 @@ export class ConcordCommunity {
   /** Persist a proposed channel key without exposing it, then return the
    * synchronous commit used by the child engine's transition barrier. */
   private async prepareChannelKeyChange(channelKey: ChannelKey): Promise<() => void> {
+    const original = this.material.channels.find((channel) => channel.id === channelKey.id);
     const release = await this.acquireMaterialTransition();
     try {
-      const channels = this.material.channels.map((c) => (c.id === channelKey.id ? channelKey : c));
-      const next = deriveConcordKeys({ ...this.material, channels }, this.state$.value.channels, this.keys);
-      await this.onMaterialChange?.(next.material);
-      return () => {
-        try {
-          this.keys = next;
-          this.materialChanged$.next();
-        } finally {
-          release();
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const current = this.material;
+        if (
+          this.disposed || !original ||
+          canonicalJson(current.channels.find((channel) => channel.id === channelKey.id)) !== canonicalJson(original)
+        ) {
+          throw new Error("channel material transition superseded");
         }
-      };
+        const channels = current.channels.map((c) => (c.id === channelKey.id ? channelKey : c));
+        const next = deriveConcordKeys({ ...current, channels }, this.state$.value.channels, this.keys);
+        await this.onMaterialChange?.(next.material);
+        if (this.disposed) throw new Error("channel material transition disposed");
+        if (this.material !== current) continue;
+        return () => {
+          try {
+            if (this.disposed || this.material !== current) throw new Error("channel material transition superseded");
+            this.keys = next;
+            this.materialChanged$.next();
+          } finally {
+            release();
+          }
+        };
+      }
+      throw new Error("channel material reconciliation exhausted");
     } catch (cause) {
       release();
       throw cause;
@@ -947,6 +1317,192 @@ export class ConcordCommunity {
     this.materialTransitionTail = new Promise<void>((resolve) => (release = resolve));
     await previous;
     return release;
+  }
+
+  /** CORD-06 §2/§3: reevaluate the held epoch at its canonical predecessor,
+   * never at a losing read archive or an independently reconstructed authority fold. */
+  private rootRekeyKeys(material = this.material): ConcordKeys[] {
+    if (this.predecessorCache?.material !== material) {
+      const predecessor = buildChain(material).at(-2);
+      this.predecessorCache = { material, ...(predecessor ? { keys: deriveConcordKeys(predecessor, []) } : {}) };
+    }
+    return [
+      ...(this.predecessorCache.keys ? [this.predecessorCache.keys] : []),
+      this.keys,
+    ];
+  }
+
+  /** Compare the complete read coordinate; matching staff enrichment is a local delta. */
+  private sameMaterialCoordinate(left: JoinMaterial, right: JoinMaterial): boolean {
+    const fields = ["community_id", "owner", "owner_salt", "community_root", "root_epoch", "control_pk"] as const;
+    return fields.every((field) => left[field] === right[field]);
+  }
+
+  /** Revalidate the walk's signed selections against shared CURRENT authority.
+   * CORD-06 §2/§3: rerun whole-pair selection, retaining continuity, chunk and
+   * exact citation checks. Evidence/authority changes during any async check
+   * retire the entire captured completion, including all its intermediate hops. */
+  private async startupTransitionsCurrent(
+    transitions: NonNullable<import("./sync.ts").EpochWalkResult["selectedTransitions"]>,
+  ): Promise<boolean> {
+    const identity = (events: DecodedEvent[]) =>
+      canonicalJson([...new Set(events.map((event) => event.rumor.id))].sort());
+    const relevant = (material: JoinMaterial, events: DecodedEvent[]) => {
+      const commitment = bytesToHex(epochKeyCommitment(material.root_epoch, hexToBytes(material.community_root)));
+      return currentBaseRekeys(material, events).filter((event) => {
+        const parsed = parseRekeyResult(event);
+        return parsed.kind === "parsed" && parsed.value.prevEpoch === BigInt(material.root_epoch) &&
+          parsed.value.prevCommit === commitment;
+      });
+    };
+    const timeline = await Promise.resolve(this.storeFor("rekey").getTimeline([{}]));
+    if (this.disposed) return false;
+    const events = timeline.map(decodedFromRumor);
+    const state = this.state$.value;
+    for (const transition of transitions) {
+      const currentEvents = relevant(transition.keys.material, events);
+      if (identity(currentEvents) !== identity(relevant(transition.keys.material, transition.events))) return false;
+      const outcome = await readRekey(
+        transition.keys,
+        currentEvents,
+        refoundAuthority(state),
+        this.pubkey,
+        this.signer,
+        state.channels,
+        refoundAuthority(state, PERM.BAN, this.pubkey),
+        vacVerifier(state, PERM.BAN),
+        transition.heldNext,
+      );
+      if (
+        this.disposed || this.state$.value !== state || outcome.kind !== "adopt" ||
+        outcome.rotator !== transition.rotator ||
+        !this.sameMaterialCoordinate(outcome.next.material, transition.material) ||
+        outcome.next.material.control_root !== transition.material.control_root
+      ) return false;
+    }
+    // A sibling can arrive while a later hop's signer decrypt is pending. Check
+    // every predecessor again after ALL awaited selections, then check authority
+    // synchronously so the last await cannot reopen a stale completion window.
+    const latest = await Promise.resolve(this.storeFor("rekey").getTimeline([{}]));
+    if (this.disposed || this.state$.value !== state) return false;
+    const latestEvents = latest.map(decodedFromRumor);
+    return transitions.every((transition) =>
+      identity(relevant(transition.keys.material, latestEvents)) ===
+        identity(relevant(transition.keys.material, transition.events))
+    );
+  }
+
+  /** Compare material independent of object field order and absent empty archives. */
+  private sameMaterial(left: JoinMaterial, right: JoinMaterial): boolean {
+    return canonicalJson({ ...left, held_roots: left.held_roots ?? [] }) ===
+      canonicalJson({ ...right, held_roots: right.held_roots ?? [] });
+  }
+
+  /** Reconcile local deltas, preserving complete archived pairs and only matching
+   * signing capabilities. A deliberate local drop overrides the captured snapshot. */
+  private reconcileMaterial(candidate: JoinMaterial, initial: JoinMaterial, current: JoinMaterial): JoinMaterial {
+    const before = new Map(initial.channels.map((channel) => [channel.id, channel]));
+    const held = new Map(current.channels.map((channel) => [channel.id, channel]));
+    const channels = new Map(candidate.channels.map((channel) => [channel.id, channel]));
+    for (const id of new Set([...before.keys(), ...held.keys()])) {
+      const local = held.get(id);
+      if (canonicalJson(before.get(id)) !== canonicalJson(local)) {
+        if (local) channels.set(id, local);
+        else channels.delete(id);
+      } else if (local && local.epoch > (channels.get(id)?.epoch ?? -1)) channels.set(id, local);
+    }
+    const roots = new Map<string, NonNullable<JoinMaterial["held_roots"]>[number]>();
+    for (const root of [...candidate.held_roots ?? [], ...current.held_roots ?? []]) {
+      if (
+        root.candidate_id === undefined && root.epoch === candidate.root_epoch &&
+        root.key === candidate.community_root && root.control_pk === candidate.control_pk &&
+        (root.control_root === undefined || root.control_root === candidate.control_root)
+      ) continue;
+      const id = JSON.stringify([
+        root.epoch,
+        root.key,
+        root.control_pk,
+        root.prev_root,
+        root.refounder,
+        root.candidate_id,
+      ]);
+      const old = roots.get(id);
+      roots.set(id, old?.control_root ? old : root);
+    }
+    let material = { ...candidate, channels: [...channels.values()] };
+    if (roots.size) material = { ...material, held_roots: [...roots.values()] };
+    if (this.sameMaterialCoordinate(candidate, current)) {
+      const entry = (value: JoinMaterial) => ({
+        community_id: value.community_id,
+        current: value,
+        seed: value,
+        added_at: 0,
+      });
+      const merged = mergeCommunities([entry(material)], [entry(current)])[0].current;
+      if (merged.control_root) material = { ...material, control_root: merged.control_root };
+    }
+    return material;
+  }
+
+  /** CORD-02 §8/CORD-06 §3: persist the whole reconciled winner before installing
+   * keys, signers, state or stream coordinates. Rebuild after local mutations. */
+  private async commitMaterial(candidate: ConcordKeys, initial: JoinMaterial): Promise<boolean> {
+    const release = await this.acquireMaterialTransition();
+    try {
+      for (let attempt = 0; attempt < 3 && !this.disposed; attempt++) {
+        const guard = this.rotationGuards.get(candidate);
+        if (guard && !await guard()) return false;
+        if (this.disposed) return false;
+        const current = this.material;
+        if (!this.sameMaterialCoordinate(initial, current)) return false;
+        const material = this.reconcileMaterial(candidate.material, initial, current);
+        const next = deriveConcordKeys(material, this.state$.value.channels, candidate);
+        const saved = !this.sameMaterial(material, current);
+        if (saved) await this.onMaterialChange?.(material);
+        if (this.disposed) {
+          if (saved) await this.persistHeldMaterial();
+          return false;
+        }
+        if (guard && !await guard()) {
+          // Storage may have accepted the staged pair before new signed evidence
+          // retired it. Restore the held durable coordinate before reevaluation,
+          // including when a demotion leaves no next adoptable candidate.
+          if (saved) await this.persistHeldMaterial();
+          return false;
+        }
+        if (this.disposed || !this.sameMaterialCoordinate(initial, this.material)) {
+          if (saved) await this.persistHeldMaterial();
+          return false;
+        }
+        if (this.material !== current) continue;
+        this.keys = next;
+        this.rotation?.latch(material.root_epoch, hexToBytes(material.community_root));
+        this.materialFailureReported = false;
+        this.error$.next(null);
+        if (next.control.signing) this.signers.register([next.control.signing]);
+        this.trimStaleGuestbookStores();
+        this.rewireState();
+        this.materialChanged$.next();
+        this.epoch$.next(material.root_epoch);
+        return true;
+      }
+      if (this.disposed) return false;
+      throw new Error("material reconciliation exhausted");
+    } finally {
+      release();
+    }
+  }
+
+  /** Restore durable material after a saved candidate becomes obsolete, rebasing
+   * synchronous local deltas while the existing transition lane remains held.
+   * Disposal cancels exposure, but cannot cancel cleanup of an accepted save. */
+  private async persistHeldMaterial(): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const current = this.material;
+      await this.onMaterialChange?.(current);
+      if (this.material === current) return;
+    }
+    throw new Error("held material reconciliation exhausted");
   }
 
   /** A channel Rekey excluded us: drop the sub-engine and our now-stale key (so we
@@ -987,26 +1543,76 @@ export class ConcordCommunity {
    *  the rotator's authority in the CURRENT folded state — the live sibling of the check
    *  the sync walk makes per epoch. */
   private async readRootRotation(): Promise<RekeyOutcome> {
+    if (this.disposed || this.phase$.value !== "live") return { kind: "none" };
+    const initial = this.material;
     const state = this.state$.value;
     // `getTimeline` is sync for an in-memory store and a Promise for an async-database-backed one.
     const rekeyTimeline = await Promise.resolve(this.storeFor("rekey").getTimeline([{}]));
     const rekeyEvents = rekeyTimeline.map((rumor) => decodedFromRumor(rumor));
-    const outcome = await readRekey(
-      this.keys,
-      rekeyEvents,
-      refoundAuthority(state),
-      this.pubkey,
-      this.signer,
-      state.channels,
-      // A rotator may only remove US if they also strictly outrank us (CORD-04/
-      // CORD-06 §3 "in both"), so an under-ranked BAN holder can't rotate a
-      // higher-ranked member out via a root Refounding (mirrors spawnPrivateChannel).
-      (rotator) => this.admin.hasPerm(rotator, PERM.BAN, this.standingOf(this.pubkey).position),
-      // D-08/D-12: vac-verify against this SAME folded state (the live-check
-      // sibling of sync.ts's syncEpoch gate).
-      vacVerifier(state, PERM.BAN),
-    );
-    return outcome;
+    if (rekeyEvents.length === 0) return { kind: "none" };
+    const diagnostics: NonNullable<RekeyOutcome["diagnostics"]> = [];
+    for (const keys of this.rootRekeyKeys(initial)) {
+      const events = currentBaseRekeys(keys.material, rekeyEvents);
+      if (!events.length) continue;
+      const predecessor = keys.material.root_epoch < initial.root_epoch;
+      const outcome = await readRekey(
+        keys,
+        events,
+        refoundAuthority(state),
+        this.pubkey,
+        this.signer,
+        state.channels,
+        // A rotator may only remove US if they also strictly outrank us (CORD-04/
+        // CORD-06 §3 "in both"), so an under-ranked BAN holder can't rotate a
+        // higher-ranked member out via a root Refounding (mirrors spawnPrivateChannel).
+        refoundAuthority(state, PERM.BAN, this.pubkey),
+        // D-08/D-12: vac-verify against this SAME folded state (the live-check
+        // sibling of sync.ts's syncEpoch gate).
+        vacVerifier(state, PERM.BAN),
+        predecessor ? initial : undefined,
+      );
+      if (this.disposed || !this.sameMaterialCoordinate(initial, this.material)) return { kind: "none" };
+      diagnostics.push(...outcome.diagnostics ?? []);
+      if (outcome.kind === "removed") {
+        if (!predecessor) return { ...outcome, diagnostics };
+        continue; // A held next epoch is positive keep-evidence, never removal.
+      }
+      if (outcome.kind === "adopt" && (!predecessor || outcome.next.material.community_root < initial.community_root)) {
+        this.rotationOrigins.set(outcome.next, initial);
+        const evidence = canonicalJson(events.map((event) => event.rumor.id).sort());
+        const parsed = events.map(parseRekeyResult).find((result) =>
+          result.kind === "parsed" && result.value.rotator === outcome.rotator
+        );
+        const vac = parsed?.kind === "parsed" ? parsed.value.vac : undefined;
+        // CORD-04 §5/CORD-06 §3: capture selected receive evidence and shared
+        // current authority. A sibling or demotion during storage retires this
+        // completion; the coordinator folds the newest snapshot before retrying.
+        this.rotationGuards.set(outcome.next, async () => {
+          if (this.disposed) return false;
+          const timeline = await Promise.resolve(this.storeFor("rekey").getTimeline([{}]));
+          if (this.disposed) return false;
+          const currentEvents = currentBaseRekeys(keys.material, timeline.map(decodedFromRumor));
+          if (canonicalJson(currentEvents.map((event) => event.rumor.id).sort()) !== evidence) return false;
+          const current = this.state$.value;
+          return refoundAuthority(current)(outcome.rotator) &&
+            vacVerifier(current, PERM.BAN)(outcome.rotator, vac);
+        });
+        return { ...outcome, diagnostics };
+      }
+      const retained = outcome.kind === "none" ? outcome.retainedMaterial : outcome.next.material;
+      if (retained?.held_roots?.length) {
+        const next = deriveConcordKeys(
+          this.reconcileMaterial({ ...initial, held_roots: retained.held_roots }, initial, initial),
+          state.channels,
+          this.keys,
+        );
+        if (!this.sameMaterial(next.material, this.material)) {
+          await this.commitMaterial(next, initial);
+        }
+      }
+      if (diagnostics.some((diagnostic) => diagnostic.reason === "paired-control-conflict")) break;
+    }
+    return { kind: "none", ...(diagnostics.length ? { diagnostics } : {}) };
   }
 
   /** Moves the community into its terminal error state and stops listening. For fatal
@@ -1018,43 +1624,42 @@ export class ConcordCommunity {
     this.liveSub?.unsubscribe();
   }
 
+  /** Preserve committed reads and the original local failure while a candidate
+   * remains retryable. Repeated failed notifications emit one bounded diagnostic. */
+  private failMaterialTransition(cause: unknown): void {
+    if (this.disposed) return;
+    this.error$.next("material transition failed");
+    if (this.materialFailureReported) return;
+    this.materialFailureReported = true;
+    this.rotationDiagnostics.next({
+      scopeId: "root",
+      candidateId: "material",
+      status: "parked",
+      reason: "transition-failed",
+      cause,
+    });
+  }
+
   /** Follow a Refounding forward: swap in the rolled-forward key state, reopen the
    *  live subscription at the new epoch's addresses, and re-walk each private
    *  channel — a Refounding may bundle a channel Rekey sealed under the prior root
    *  (CORD-06 §3) and the channel-rekey address keys on the (now-changed) root. */
-  private async adoptRefounding(next: ConcordKeys): Promise<void> {
+  private async adoptRefounding(next: ConcordKeys): Promise<boolean> {
     // Persistence is the commit barrier: until the complete candidate material
     // is durable, every public subject and every live/store binding continues to
     // describe the previously settled root.
-    const release = await this.acquireMaterialTransition();
-    try {
-      const channels = new Map(next.material.channels.map((channel) => [channel.id, channel]));
-      for (const current of this.material.channels) {
-        const candidate = channels.get(current.id);
-        if (!candidate || current.epoch > candidate.epoch) channels.set(current.id, current);
-      }
-      next = deriveConcordKeys(
-        { ...next.material, channels: [...channels.values()] },
-        this.state$.value.channels,
-        this.keys,
-      );
-      await this.onMaterialChange?.(next.material);
-      this.keys = next;
-    } finally {
-      release();
+    if (!await this.commitMaterial(next, this.rotationOrigins.get(next) ?? this.material)) {
+      if (!this.disposed && this.phase$.value === "live") this.rotation.notify();
+      return false;
     }
-    this.trimStaleGuestbookStores();
-    // Rebind the fold to the new epoch's refounder so foldMembers honors the new
-    // epoch's guestbook snapshot (kind 3312) and the full memberlist carries over.
-    this.rewireState();
     this.openLive();
-    this.epoch$.next(this.keys.material.root_epoch);
     for (const engine of this.privateChannels.values()) void engine.refreshForCommunityEpoch();
     // The root just rolled, so every live invite bundle now carries a stale
     // community_root. Ask the client to re-post them behind their unchanged URLs
     // (CORD-05 §2); it holds the per-link signer secrets, we don't.
     this.onRefounded?.(this.communityId);
     this.foldLog("refounding adopted epoch=%d", this.keys.material.root_epoch);
+    return true;
   }
 
   /** Handles a Refounding that excluded us: report `"removed"`, tear down, then notify the
@@ -1268,7 +1873,7 @@ export class ConcordCommunity {
     // CORD-04/AUTH-05: kicking is acting on member — the caller must strictly
     // outrank them, not merely hold KICK. Mirrors rotateChannel's exclude-loop
     // outrank throw (:1039-1041), single target instead of a loop.
-    if (!this.canDo(PERM.KICK, this.standingOf(member).position)) {
+    if (!refoundAuthority(this.state$.value, PERM.KICK, member)(this.pubkey)) {
       throw new Error(`cannot kick ${member} — you do not outrank them or lack KICK`);
     }
     await this.admin.grantRoles(member, []);
@@ -1296,12 +1901,15 @@ export class ConcordCommunity {
   async rotateChannel(channelId: string, opts: { keep: string[]; exclude?: string[] }): Promise<void> {
     const channelKey = this.material.channels.find((c) => c.id === channelId);
     if (!channelKey) throw new Error("not a private channel we hold a key for");
-    if (!this.canDo(PERM.MANAGE_CHANNELS)) throw new Error("need MANAGE_CHANNELS to rekey a channel");
+    const state = this.state$.value;
+    if (!refoundAuthority(state, PERM.MANAGE_CHANNELS)(this.pubkey)) {
+      throw new Error("need MANAGE_CHANNELS to rekey a channel");
+    }
 
     // CORD-04: excluding a member is acting on them — the rotator must strictly
     // outrank each one, not merely hold MANAGE_CHANNELS.
     for (const target of opts.exclude ?? []) {
-      if (!this.canDo(PERM.MANAGE_CHANNELS, this.standingOf(target).position)) {
+      if (!refoundAuthority(state, PERM.MANAGE_CHANNELS, target)(this.pubkey)) {
         throw new Error(`cannot exclude ${target} from the channel — you do not outrank them`);
       }
     }
@@ -1533,25 +2141,49 @@ export class ConcordCommunity {
   }
 
   /**
-   * Rebuild the Control-Plane heads WITH their re-wrappable plaintext seals, for
-   * Refounding compaction (CORD-06 §2). The folded `CommunityState.heads` come
-   * from the RumorStore, which persists only the inner rumor — the seal is
-   * stripped (`decodedFromRumor`), so those heads carry no `seal` and
-   * `buildRefounding` would skip compaction entirely. The original seals survive
-   * in the wrap-level `eventStore`, so decode the control-plane wraps (current +
-   * every held epoch) back into full `DecodedEvent`s and re-fold to recover the
-   * current head set with seals intact.
+   * Recover the original authenticated seals for selected, unsuspended control
+   * heads (CORD-06 §2). RumorStore projections omit seals, while the wrap store
+   * retains them across held epochs. Selection belongs to the verified model;
+   * this identity join never bootstraps or folds retained alternatives.
    */
   private controlHeadsWithSeals(): DecodedEvent[] {
+    const verification = this.state$.value.controlVerification;
+    if (!verification || verification.communityId !== this.communityId) return [];
     const decoded: DecodedEvent[] = [];
     for (const [pk, info] of this.keys.planes) {
       if (info.type !== "control") continue;
       for (const wrap of this.eventStore.getByFilters([{ kinds: [GIFT_WRAP_KIND], authors: [pk] }])) {
-        const d = decodeWrapCached(wrap, info.convKey);
-        if (d) decoded.push(d);
+        // CORD-01 author binding: authenticate both envelopes again at recovery,
+        // rather than treating a filter or a memoized decode as proof.
+        // A copied/mutated event can still carry the SDK's verified symbol.
+        // structuredClone strips symbol caches, forcing verification of bytes.
+        if (!verifyWrappedEvent(structuredClone(wrap))) continue;
+        const d = decodeWrap(wrap, info.convKey);
+        if (d?.sealKind === PLAINTEXT_SEAL_KIND) decoded.push(d);
       }
     }
-    return [...(foldControl(decoded, this.material).heads?.values() ?? [])];
+    const recovered: DecodedEvent[] = [];
+    for (const head of verification.heads.values()) {
+      if (verification.suspended.has(head.eid)) continue;
+      const original = decoded.find((d) => {
+        try {
+          // CORD-04 §1: match the selected edition, including its actor, schema,
+          // chain and verbatim content. Hash equality alone omits schema/actor.
+          const tag = (name: string) => d.rumor.tags.find((t) => t[0] === name)?.[1];
+          return d.rumor.id === head.edition.rumor.id && d.author === head.edition.author &&
+            d.rumor.id === getEventHash(d.rumor) && d.rumor.content === head.edition.rumor.content &&
+            tag("vsk") === String(head.vsk) && tag("eid") === head.eid && tag("ep") === head.prevHash &&
+            resolveEditionPin([d], [head.eid, String(head.version), head.hash]).kind === "matched";
+        } catch {
+          return false;
+        }
+      });
+      if (!original) {
+        throw new Error(`refounding aborted: original control seal unavailable for ${head.eid}`);
+      }
+      recovered.push(original);
+    }
+    return recovered;
   }
 
   /** Rotate the community root (CORD-06 §3) — the enforcement step behind a ban. Mints a new
@@ -1570,20 +2202,141 @@ export class ConcordCommunity {
      */
     channelRekeys?: Array<{ channelId: string; keep: string[] }>;
   }): Promise<RefoundingResult> {
+    // D-08 / CORD-02 §5: fail before queuing, pending storage, or remote signer I/O.
+    assertBaseRotationSupported(this.material);
+    const captured = {
+      ...opts,
+      keep: [...opts.keep],
+      exclude: [...(opts.exclude ?? [])],
+      channelRekeys: opts.channelRekeys?.map((entry) => ({ channelId: entry.channelId, keep: [...entry.keep] })),
+    };
+    const operation = this.refoundingTail.then(() => this.prepareRefounding(captured));
+    this.refoundingTail = operation.then(() => {}, () => {});
+    return operation;
+  }
+
+  /** Prepare a single immutable operation under captured shared authority (CORD-06 §3). */
+  private async prepareRefounding(opts: Parameters<ConcordCommunity["refound"]>[0]): Promise<RefoundingResult> {
+    assertBaseRotationSupported(this.material);
+    if (!this.signer.nip44) throw new Error("this signer can't rotate keys (NIP-44 unsupported)");
+    const initialMaterial = JSON.stringify(this.material);
+    const stateIdentity = () =>
+      JSON.stringify(
+        this.state$.value,
+        (_key, value) => value instanceof Map ? [...value] : value instanceof Set ? [...value] : value,
+      );
+    const initialState = stateIdentity();
+    const loadGuard = () => {
+      if (this.disposed || JSON.stringify(this.material) !== initialMaterial || stateIdentity() !== initialState) {
+        throw new Error("refounding preparation changed; operation blocked");
+      }
+    };
+    const stored = await this.pendingRefounding.load(loadGuard);
+    loadGuard();
+    if (await this.signer.getPublicKey() !== this.pubkey) throw new Error("refounding signer does not match actor");
+    loadGuard();
+    // CORD-06 §3: a losing parent remains immutable; equal epochs never adopt
+    // its obsolete pair. Repair only after the lower full pair is committed.
+    if (
+      stored && this.material.root_epoch === stored.plan.newEpoch &&
+      this.material.community_root < stored.plan.next.material.community_root
+    ) {
+      return await this.recoverLosingRefounding(stored);
+    }
+    // CORD-06 §3: retries resume signed work, never caller replacement options.
+    if (stored?.preparation) {
+      const savedRequest = JSON.parse(stored.preparation.request) as {
+        recipients: string[];
+        excluded: string[];
+        channels: Array<[string, string[]]>;
+      };
+      opts = {
+        keep: savedRequest.recipients,
+        exclude: savedRequest.excluded,
+        channelRekeys: savedRequest.channels.map(([channelId, keep]) => ({ channelId, keep })),
+      };
+    }
     const state = this.state$.value;
     if (!refoundAuthority(state)(this.pubkey)) throw new Error("need BAN or ownership to refound");
+    if (opts.channelRekeys?.length && !refoundAuthority(state, PERM.MANAGE_CHANNELS)(this.pubkey)) {
+      throw new Error("need MANAGE_CHANNELS for bundled private channel rekeys");
+    }
 
     // CORD-04/CORD-06 §3: excluding a member is acting on them — the rotator must
     // strictly outrank each excluded target, not merely hold BAN (mirrors
     // rotateChannel's outrank loop). Throws before anything is built or published,
     // so a failed check aborts the whole Refounding atomically — no partial rotation.
     for (const target of opts.exclude ?? []) {
-      if (!this.canDo(PERM.BAN, this.standingOf(target).position)) {
+      if (!refoundAuthority(state, PERM.BAN, target)(this.pubkey)) {
         throw new Error(`cannot exclude ${target} — you do not outrank them`);
+      }
+      if (opts.channelRekeys?.length && !refoundAuthority(state, PERM.MANAGE_CHANNELS, target)(this.pubkey)) {
+        throw new Error(`cannot exclude ${target} from bundled channels — you do not outrank them`);
       }
     }
 
-    const stored = await this.pendingRefounding.load();
+    const excluded = new Set(opts.exclude ?? []);
+    const recipients = [...new Set([this.pubkey, ...opts.keep])].filter((pk) => !excluded.has(pk));
+    if (!recipients.includes(this.pubkey)) throw new Error("refounding recipients must include self");
+    const request = JSON.stringify({
+      recipients: [...recipients].sort(),
+      excluded: [...excluded].sort(),
+      channels: (opts.channelRekeys ?? []).map((c) => [c.channelId, [...new Set(c.keep)].sort()]).sort(),
+    });
+    const heads = this.controlHeadsWithSeals();
+    const identity = () => {
+      const current = this.state$.value;
+      const verification = current.controlVerification;
+      return JSON.stringify({
+        material: this.material,
+        actor: this.pubkey,
+        roles: [...current.roles].sort((a, b) => a.role_id.localeCompare(b.role_id)),
+        grants: [...current.grants].sort(),
+        bans: [...current.banlist].sort(),
+        channels: current.channels,
+        heads: verification
+          ? [...verification.heads].map((
+            [eid, h],
+          ) => [eid, h.vsk, h.version, h.hash, h.edition.author, h.edition.rumor.id]).sort()
+          : [],
+        suspended: verification ? [...verification.suspended].sort() : [],
+        support: verification
+          ? [...verification.grantHistory].map((
+            [eid, history],
+          ) => [eid, history.map((h) => [h.version, h.hash]).sort()]).sort()
+          : [],
+        recipients: recipients.map((pubkey) => [pubkey, isCurrentStaff(current, pubkey)]),
+        originals: this.controlHeadsWithSeals().map((h) => JSON.stringify(h.seal)).sort(),
+      });
+    };
+    let fingerprint = identity();
+    let vac: [string, string, string] | undefined;
+    const assertCurrent = () => {
+      const current = this.state$.value;
+      let same = false;
+      try {
+        same = identity() === fingerprint;
+      } catch { /* Missing authenticated originals invalidates preparation. */ }
+      if (
+        this.disposed || !same || !refoundAuthority(current)(this.pubkey) ||
+        (vac !== undefined && !vacVerifier(current, PERM.BAN)(this.pubkey, vac)) ||
+        (opts.channelRekeys?.length && !refoundAuthority(current, PERM.MANAGE_CHANNELS)(this.pubkey)) ||
+        [...excluded].some((target) =>
+          !refoundAuthority(current, PERM.BAN, target)(this.pubkey) ||
+          (opts.channelRekeys?.length && !refoundAuthority(current, PERM.MANAGE_CHANNELS, target)(this.pubkey))
+        )
+      ) {
+        throw new Error("refounding preparation changed; operation blocked");
+      }
+    };
+    assertCurrent();
+    if (
+      stored?.blocked ||
+      (stored?.preparation &&
+        stored.priorEpoch === this.material.root_epoch && stored.preparation.fingerprint !== fingerprint)
+    ) {
+      throw new Error("refounding preparation changed; pending operation blocked");
+    }
     if (
       stored &&
       stored.priorEpoch !== this.material.root_epoch &&
@@ -1591,9 +2344,22 @@ export class ConcordCommunity {
     ) {
       throw new Error("pending refounding epoch does not match current material");
     }
+    if (stored) {
+      const held = stored.plan.next.material.held_roots?.find((h) =>
+        h.epoch === stored.priorEpoch &&
+        h.key === this.material.community_root
+      );
+      const atPrior = this.material.root_epoch === stored.priorEpoch && held &&
+        held.control_pk === this.material.control_pk && held.control_root === this.material.control_root &&
+        stored.plan.rekeyKey.pk === this.keys.nextBaseRekey.key.pk;
+      const atNext = this.sameMaterialCoordinate(this.material, stored.plan.next.material) &&
+        this.material.control_root === stored.plan.next.material.control_root;
+      if (!atPrior && !atNext) throw new Error("pending refounding material does not match current coordinate");
+      if ((stored.stage === "adopted" || stored.stage === "snapshot-attempted") && !atNext) {
+        throw new Error("pending refounding adoption does not match current coordinate");
+      }
+    }
 
-    const excluded = new Set(opts.exclude ?? []);
-    const recipients = [...new Set([this.pubkey, ...opts.keep])].filter((pk) => !excluded.has(pk));
     // D-06: `protocolRelays` stays the protocol/counting set — the majority
     // threshold and the ack attribution below both read ONLY this local, derived
     // ONCE via `mergeRelaySets` (T-12.3-09-01/02) so a duplicate-by-normalization
@@ -1602,7 +2368,7 @@ export class ConcordCommunity {
     // `transportRelays` (the merged set) is where every wrap is actually
     // published, so the split is visible in the diff rather than only in a
     // comment.
-    const protocolRelays = mergeRelaySets(this.relays());
+    const protocolRelays = stored?.protocolRelays ?? mergeRelaySets(this.relays());
     const transportRelays = this.transport();
 
     // Bundle a channel Rekey ONLY for the explicitly-named private channels, each
@@ -1624,15 +2390,19 @@ export class ConcordCommunity {
       pending = stored;
     } else {
       const priorEpoch = this.material.root_epoch;
-      const vac = await this.admin.vacFor(this.pubkey);
+      vac = await this.admin.vacFor(this.pubkey);
+      assertCurrent();
       const plan = await buildRefounding(this.keys, this.signer, {
+        state,
         recipients,
         self: this.pubkey,
-        heads: this.controlHeadsWithSeals(),
+        heads,
         channels: state.channels,
         channelRekeys,
         vac,
+        assertCurrent,
       });
+      assertCurrent();
       const rotationId = plan.rekeyWraps[0]?.id ?? plan.compactionWraps[0]?.id ?? `epoch-${plan.newEpoch}`;
       pending = {
         version: 1,
@@ -1644,10 +2414,40 @@ export class ConcordCommunity {
         mandatoryEvidence: [],
         commonRelays: [],
         warnings: [],
+        protocolRelays,
+        preparation: {
+          fingerprint,
+          request,
+          recipients: recipients.map((pubkey) => ({ pubkey, staff: isCurrentStaff(state, pubkey) })),
+          excluded: [...excluded],
+          channelIds: channelRekeys.map((c) => c.channel.id),
+        },
       };
-      await this.pendingRefounding.save(pending);
+      await this.pendingRefounding.save(pending, assertCurrent);
     }
     const plan = pending.plan;
+    assertCurrent();
+    const assertResumeAuthority = () => {
+      for (const wrap of [...plan.rekeyWraps, ...plan.channelRekeyWraps]) {
+        const key = wrap.pubkey === plan.rekeyKey.pk
+          ? plan.rekeyKey
+          : plan.channelRekeyKeys.find((k) => k.pk === wrap.pubkey);
+        const decoded = key && decodeReceivedWrap(wrap, { type: "rekey", convKey: key.convKey });
+        const parsed = decoded && parseRekeyResult(decoded);
+        const permission = wrap.pubkey === plan.rekeyKey.pk ? PERM.BAN : PERM.MANAGE_CHANNELS;
+        if (
+          !parsed || parsed.kind !== "parsed" || parsed.value.rotator !== this.pubkey ||
+          !refoundAuthority(this.state$.value, permission)(this.pubkey) ||
+          !vacVerifier(this.state$.value, permission)(this.pubkey, parsed.value.vac)
+        ) {
+          throw new Error("refounding preparation changed; pending operation blocked");
+        }
+      }
+      if (pending.preparation?.recipients.some((r) => r.staff !== isCurrentStaff(this.state$.value, r.pubkey))) {
+        throw new Error("refounding preparation changed; pending operation blocked");
+      }
+    };
+    assertResumeAuthority();
 
     // Rekey blobs (root + channels) gate convergence. WR-01:
     // register the exact keys `buildRefounding` finalized these wraps with —
@@ -1661,7 +2461,7 @@ export class ConcordCommunity {
     // freshly recomputed one diverge.
     this.signers.register([plan.rekeyKey]);
     this.signers.register(plan.channelRekeyKeys);
-    this.signers.register([plan.next.control, plan.next.guestbook]);
+    this.signers.register([...(plan.next.control.signing ? [plan.next.control.signing] : []), plan.next.guestbook]);
 
     const mandatory: Array<{ artifact: RefoundingArtifact; wrap: NostrEvent }> = [
       ...plan.rekeyWraps.map((wrap) => ({ artifact: { id: wrap.id, kind: "root-rekey" as const }, wrap })),
@@ -1669,22 +2469,89 @@ export class ConcordCommunity {
       ...plan.compactionWraps.map((wrap) => ({ artifact: { id: wrap.id, kind: "control-compaction" as const }, wrap })),
     ];
     const rotationId = pending.rotationId;
-    if (pending.stage === "prepared") {
-      const settled = await Promise.allSettled(
-        mandatory.map(({ wrap }) => this.pool.publish(transportRelays, wrap, this.streamPublishOptions(wrap))),
+    if (!pending.protocolRelays) {
+      pending = { ...pending, protocolRelays };
+      await this.pendingRefounding.save(pending, assertCurrent);
+    }
+    const coverageFor = (artifacts: typeof mandatory) =>
+      evaluateCommonRelayCoverage(
+        artifacts.map(({ artifact }) => ({
+          artifact,
+          responses: (pending.mandatoryEvidence.find((row) =>
+            row.artifact.id === artifact.id && row.artifact.kind === artifact.kind
+          )?.relays ?? [])
+            .filter((row) => row.status === "accepted").map((row) => ({ from: row.relay, ok: true })),
+        })),
+        protocolRelays,
       );
-      const publications: RefoundingArtifactPublication[] = mandatory.map(({ artifact }, index) => {
+    const publishBatch = async (artifacts: typeof mandatory) => {
+      assertCurrent();
+      if (await this.signer.getPublicKey() !== this.pubkey) throw new Error("refounding signer does not match actor");
+      assertCurrent();
+      assertResumeAuthority();
+      const settled = await Promise.allSettled(
+        artifacts.map(({ wrap }) => this.pool.publish(transportRelays, wrap, this.streamPublishOptions(wrap))),
+      );
+      const publications: RefoundingArtifactPublication[] = artifacts.map(({ artifact }, index) => {
         const result = settled[index];
         return result.status === "fulfilled"
           ? { artifact, responses: result.value }
           : { artifact, responses: [], cause: result.reason };
       });
       const coverage = evaluateCommonRelayCoverage(publications, protocolRelays);
-      if (!coverage.accepted) throw new RefoundingPublicationError(rotationId, coverage.evidence);
+      for (const row of coverage.evidence) {
+        const old = pending.mandatoryEvidence.find((e) => e.artifact.id === row.artifact.id);
+        if (old) {
+          row.relays = row.relays.map((r) =>
+            old.relays.some((o) => o.relay === r.relay && o.status === "accepted")
+              ? { ...r, status: "accepted" as const }
+              : r
+          );
+          row.acceptedRelays = row.relays.filter((r) => r.status === "accepted").map((r) => r.relay);
+          row.causes = [...old.causes, ...row.causes];
+        }
+      }
+      pending = {
+        ...pending,
+        mandatoryEvidence: [
+          ...pending.mandatoryEvidence.filter((old) =>
+            !coverage.evidence.some((row) => row.artifact.id === old.artifact.id)
+          ),
+          ...coverage.evidence,
+        ],
+      };
+      try {
+        assertCurrent();
+        assertResumeAuthority();
+      } catch (error) {
+        pending = { ...pending, blocked: "stale-preparation" };
+        await this.pendingRefounding.save(pending);
+        throw error;
+      }
+      await this.pendingRefounding.save(pending, assertCurrent);
+    };
+    const roots = mandatory.filter(({ artifact }) => artifact.kind === "root-rekey");
+    if (!coverageFor(roots).accepted) {
+      pending = { ...pending, stage: "prepared" };
+      await publishBatch(mandatory.filter(({ artifact }) => artifact.kind !== "control-compaction"));
+      const rootsCoverage = coverageFor(roots);
+      if (!rootsCoverage.accepted) {
+        throw new RefoundingPublicationError(
+          rotationId,
+          pending.mandatoryEvidence.filter((row) => row.artifact.kind === "root-rekey"),
+        );
+      }
+    }
+    if (pending.stage === "prepared") {
+      pending = await this.pendingRefounding.updateStage(pending, "root-confirmed", {}, assertCurrent);
+    }
+    if (pending.stage === "root-confirmed" || !coverageFor(mandatory).accepted) {
+      await publishBatch(mandatory.filter(({ artifact }) => artifact.kind !== "root-rekey"));
+      const coverage = coverageFor(mandatory);
+      if (!coverage.accepted) throw new RefoundingPublicationError(rotationId, pending.mandatoryEvidence);
       pending = await this.pendingRefounding.updateStage(pending, "mandatory-confirmed", {
-        mandatoryEvidence: coverage.evidence,
         commonRelays: coverage.commonRelays,
-      });
+      }, assertCurrent);
     }
 
     this.publishLog("refounding publish targets=%d protocol=%d", transportRelays.length, protocolRelays.length);
@@ -1692,13 +2559,27 @@ export class ConcordCommunity {
     if (pending.stage === "mandatory-confirmed") {
       if (
         this.material.root_epoch !== plan.newEpoch ||
-        this.material.community_root !== plan.next.material.community_root
+        this.material.community_root !== plan.next.material.community_root ||
+        this.material.control_pk !== plan.next.material.control_pk ||
+        this.material.control_root !== plan.next.material.control_root
       ) {
         const next = deriveConcordKeys(plan.next.material, this.state$.value.channels, this.keys);
-        this.rotation.latch(plan.newEpoch, hexToBytes(next.material.community_root));
-        await this.adoptRefounding(next);
+        this.rotationGuards.set(next, async () => {
+          try {
+            assertCurrent();
+            assertResumeAuthority();
+            if (await this.signer.getPublicKey() !== this.pubkey) return false;
+            assertCurrent();
+            assertResumeAuthority();
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        if (!await this.adoptRefounding(next)) throw new Error("refounding adoption superseded");
       }
-      pending = await this.pendingRefounding.updateStage(pending, "adopted");
+      fingerprint = identity();
+      pending = await this.pendingRefounding.updateStage(pending, "adopted", {}, assertCurrent);
     }
 
     const snapshotArtifacts = plan.snapshotWraps.map((wrap) => ({
@@ -1708,7 +2589,11 @@ export class ConcordCommunity {
     if (pending.stage === "adopted") {
       // Record intent before the best-effort network call. A crash after publish
       // must not replay a snapshot whose success is not correctness-critical.
-      pending = await this.pendingRefounding.updateStage(pending, "snapshot-attempted");
+      pending = await this.pendingRefounding.updateStage(pending, "snapshot-attempted", {}, assertCurrent);
+      assertResumeAuthority();
+      if (await this.signer.getPublicKey() !== this.pubkey) throw new Error("refounding signer does not match actor");
+      assertCurrent();
+      assertResumeAuthority();
       const snapshotSettled = await Promise.allSettled(
         snapshotArtifacts.map(({ wrap }) => this.pool.publish(transportRelays, wrap, this.streamPublishOptions(wrap))),
       );
@@ -1741,6 +2626,327 @@ export class ConcordCommunity {
     };
   }
 
+  /** CORD-06 §3: reissue authenticated branch-only secrets as durable channel
+   * successors, keeping losing base/compaction artifacts out of the winner. */
+  private async recoverLosingRefounding(record: PendingRefoundingRecord): Promise<RefoundingResult> {
+    let pending = record;
+    const winningEvidenceIdentity = () =>
+      canonicalJson(
+        this.eventStore.getTimeline([{ authors: [record.plan.rekeyKey.pk] }])
+          .map((wire) => [wire.id, wire.pubkey, wire.sig, wire.created_at, wire.tags, wire.content]).sort(),
+      );
+    const winningEvidence = winningEvidenceIdentity();
+    const stateIdentity = () =>
+      JSON.stringify(
+        this.state$.value,
+        (_key, value) => value instanceof Map ? [...value] : value instanceof Set ? [...value] : value,
+      );
+    let fingerprint = stateIdentity();
+    let material = canonicalJson(this.material);
+    const assertCurrent = () => {
+      const state = this.state$.value;
+      if (
+        this.disposed || canonicalJson(this.material) !== material || stateIdentity() !== fingerprint ||
+        winningEvidenceIdentity() !== winningEvidence ||
+        !refoundAuthority(state)(this.pubkey) ||
+        (pending.plan.channelRekeyWraps.length > 0 && !refoundAuthority(state, PERM.MANAGE_CHANNELS)(this.pubkey)) ||
+        (pending.preparation?.excluded ?? []).some((target) =>
+          !refoundAuthority(state, PERM.BAN, target)(this.pubkey) ||
+          (pending.plan.channelRekeyWraps.length > 0 &&
+            !refoundAuthority(state, PERM.MANAGE_CHANNELS, target)(this.pubkey))
+        )
+      ) throw new Error("losing refounding recovery changed; operation blocked");
+    };
+    const refresh = () => {
+      fingerprint = stateIdentity();
+      material = canonicalJson(this.material);
+    };
+    try {
+      assertCurrent();
+      // Reopen real winning wire evidence at the parent's continuity point.
+      // Current material alone, even with equal epoch or a lower read root, is
+      // not proof that it descends from this operation's predecessor.
+      const prior = pending.plan.next.material.held_roots!.find((h) =>
+        h.epoch === pending.priorEpoch && h.key === this.material.prev_root
+      );
+      if (!prior) throw new Error("losing refounding winner continuity unavailable");
+      const priorMaterial: JoinMaterial = {
+        ...pending.plan.next.material,
+        community_root: prior.key,
+        root_epoch: prior.epoch,
+      };
+      delete priorMaterial.control_pk;
+      delete priorMaterial.control_root;
+      if (prior.control_pk !== undefined) priorMaterial.control_pk = prior.control_pk;
+      if (prior.control_root !== undefined) priorMaterial.control_root = prior.control_root;
+      const priorKeys = deriveConcordKeys(priorMaterial, this.state$.value.channels);
+      const wires = await Promise.resolve(this.eventStore.getTimeline([{ authors: [pending.plan.rekeyKey.pk] }]));
+      assertCurrent();
+      const events = wires.flatMap((wire) => {
+        const decoded = decodeReceivedWrap(wire, { type: "rekey", convKey: pending.plan.rekeyKey.convKey });
+        return decoded ? [decoded] : [];
+      });
+      const winner = await readRekey(
+        priorKeys,
+        events,
+        refoundAuthority(this.state$.value),
+        this.pubkey,
+        this.signer,
+        this.state$.value.channels,
+        refoundAuthority(this.state$.value, PERM.BAN, this.pubkey),
+        vacVerifier(this.state$.value, PERM.BAN),
+      );
+      assertCurrent();
+      if (winner.kind !== "adopt" || !this.sameMaterialCoordinate(winner.next.material, this.material)) {
+        throw new Error("losing refounding winner not authenticated");
+      }
+      const losing = pending.plan.next.material;
+      if (
+        !this.material.held_roots?.some((h) =>
+          h.epoch === losing.root_epoch && h.key === losing.community_root &&
+          h.control_pk === losing.control_pk && h.control_root === losing.control_root
+        )
+      ) {
+        const next = deriveConcordKeys(
+          {
+            ...this.material,
+            held_roots: [
+              ...this.material.held_roots ?? [],
+              {
+                epoch: losing.root_epoch,
+                key: losing.community_root,
+                ...(losing.control_pk !== undefined ? { control_pk: losing.control_pk } : {}),
+                ...(losing.control_root !== undefined ? { control_root: losing.control_root } : {}),
+                ...(losing.prev_root !== undefined ? { prev_root: losing.prev_root } : {}),
+                ...(losing.refounder !== undefined ? { refounder: losing.refounder } : {}),
+              },
+            ],
+          },
+          this.state$.value.channels,
+          this.keys,
+        );
+        this.rotationGuards.set(next, async () => {
+          assertCurrent();
+          return true;
+        });
+        if (!await this.commitMaterial(next, this.material)) throw new Error("losing history commit superseded");
+        refresh();
+      }
+      const protocolRelays = pending.protocolRelays ?? mergeRelaySets(this.relays());
+      const grouped = groupRotations(pending.plan.channelRekeyWraps.map((wrap) => {
+        const key = pending.plan.channelRekeyKeys.find((key) => key.pk === wrap.pubkey)!;
+        const parsed = parseRekeyResult(decodeReceivedWrap(wrap, { type: "rekey", convKey: key.convKey })!);
+        if (parsed.kind !== "parsed") throw new Error("invalid losing channel operation");
+        return parsed.value;
+      }));
+      const priorCoverage = evaluateCommonRelayCoverage(
+        (pending.channelRepairs ?? []).flatMap((child) =>
+          child.wraps.map((wrap) => ({
+            artifact: { id: wrap.id, kind: "channel-rekey" as const },
+            responses: (child.evidence.find((row) => row.artifact.id === wrap.id)?.acceptedRelays ?? [])
+              .map((from) => ({ from, ok: true })),
+          }))
+        ),
+        protocolRelays,
+      );
+      const needsCommon = !priorCoverage.accepted || grouped.length !== pending.channelRepairs?.length;
+      for (const set of grouped) {
+        assertCurrent();
+        const blob = findBlob(set, rekeyLocator(this.pubkey, this.pubkey, set.scopeIdHex, set.newEpoch));
+        if (!blob) throw new Error("losing channel secret unavailable");
+        const text = await this.signer.nip44!.decrypt(this.pubkey, blob.wrapped);
+        assertCurrent();
+        const secret = decodeWrappedKey(base64ToBytes(text), hexToBytes(set.scopeIdHex), set.newEpoch);
+        const held = this.material.channels.find((channel) => channel.id === set.scopeIdHex);
+        if (!held) throw new Error("losing channel predecessor unavailable");
+        let repair = pending.channelRepairs?.find((child) => child.next.id === held.id);
+        if (!repair && held.key === bytesToHex(secret) && held.epoch === Number(set.newEpoch)) continue;
+        if (
+          repair && (!this.sameMaterialCoordinate(repair.winner, this.material) ||
+            repair.winner.control_root !== this.material.control_root)
+        ) throw new Error("channel repair winner changed");
+        if (!repair) {
+          if (!pending.preparation) throw new Error("losing channel membership unavailable");
+          const request = JSON.parse(pending.preparation.request) as { channels: Array<[string, string[]]> };
+          const membership = request.channels.find(([id]) => id === held.id)?.[1];
+          if (!membership) throw new Error("losing channel membership unavailable");
+          const recipients = [...new Set([this.pubkey, ...membership])]
+            .filter((pk) => !pending.preparation!.excluded.includes(pk));
+          const vac = await this.admin.vacFor(this.pubkey);
+          assertCurrent();
+          if (!vacVerifier(this.state$.value, PERM.MANAGE_CHANNELS)(this.pubkey, vac)) {
+            throw new Error("losing channel recovery authority unavailable");
+          }
+          const plan = await buildChannelRekey(this.material, held, this.signer, {
+            self: this.pubkey,
+            recipients,
+            vac,
+            newKey: secret,
+            assertCurrent,
+          });
+          assertCurrent();
+          repair = {
+            winner: structuredClone(this.material),
+            predecessor: held,
+            next: plan.next,
+            rekeyKey: plan.rekeyKey,
+            wraps: plan.rekeyWraps,
+            evidence: [],
+            stage: "prepared",
+          };
+          pending = {
+            ...pending,
+            blocked: undefined,
+            protocolRelays,
+            channelRepairs: [...pending.channelRepairs ?? [], repair],
+          };
+          await this.pendingRefounding.save(pending, assertCurrent);
+        }
+        const index = pending.channelRepairs!.indexOf(repair);
+        const saveChild = async () => {
+          pending = {
+            ...pending,
+            channelRepairs: pending.channelRepairs!.map((child, i) => i === index ? repair! : child),
+          };
+          await this.pendingRefounding.save(pending, assertCurrent);
+        };
+        const coverage = () =>
+          evaluateCommonRelayCoverage(
+            repair!.wraps.map((wrap) => ({
+              artifact: { id: wrap.id, kind: "channel-rekey" as const },
+              responses: (repair!.evidence.find((row) => row.artifact.id === wrap.id)?.acceptedRelays ?? [])
+                .map((from) => ({ from, ok: true })),
+            })),
+            protocolRelays,
+          );
+        if (!coverage().accepted || needsCommon) {
+          if (await this.signer.getPublicKey() !== this.pubkey) {
+            throw new Error("refounding signer does not match actor");
+          }
+          assertCurrent();
+          // The child carries the current own Grant; replay never refreshes the
+          // citation or silently re-signs stale artifacts.
+          for (const wrap of repair.wraps) {
+            const parsed = parseRekeyResult(
+              decodeReceivedWrap(wrap, { type: "rekey", convKey: repair.rekeyKey.convKey })!,
+            );
+            if (
+              parsed.kind !== "parsed" ||
+              !vacVerifier(this.state$.value, PERM.MANAGE_CHANNELS)(this.pubkey, parsed.value.vac)
+            ) {
+              throw new Error("channel repair citation no longer current");
+            }
+          }
+          this.signers.register([repair.rekeyKey]);
+          const results = await Promise.allSettled(
+            repair.wraps.map((wrap) => this.pool.publish(this.transport(), wrap, this.streamPublishOptions(wrap))),
+          );
+          const nextEvidence = evaluateCommonRelayCoverage(
+            repair.wraps.map((wrap, i) => {
+              const result = results[i];
+              return {
+                artifact: { id: wrap.id, kind: "channel-rekey" as const },
+                responses: result.status === "fulfilled" ? result.value : [],
+                ...(result.status === "rejected" ? { cause: result.reason } : {}),
+              };
+            }),
+            protocolRelays,
+          ).evidence;
+          repair = {
+            ...repair,
+            evidence: nextEvidence.map((row) => {
+              const old = repair!.evidence.find((e) => e.artifact.id === row.artifact.id);
+              const relays = row.relays.map((r) =>
+                old?.acceptedRelays.includes(r.relay) ? { ...r, status: "accepted" as const } : r
+              );
+              return {
+                ...row,
+                relays,
+                acceptedRelays: relays.filter((r) => r.status === "accepted").map((r) => r.relay),
+                causes: [...old?.causes ?? [], ...row.causes],
+              };
+            }),
+          };
+          assertCurrent();
+          await saveChild();
+          if (!coverage().accepted) throw new RefoundingPublicationError(pending.rotationId, repair.evidence);
+        }
+        if (repair.stage === "prepared") {
+          repair = { ...repair, stage: "confirmed" };
+          await saveChild();
+        }
+      }
+      const common = evaluateCommonRelayCoverage(
+        (pending.channelRepairs ?? []).flatMap((child) =>
+          child.wraps.map((wrap) => ({
+            artifact: { id: wrap.id, kind: "channel-rekey" as const },
+            responses: (child.evidence.find((row) => row.artifact.id === wrap.id)?.acceptedRelays ?? []).map((
+              from,
+            ) => ({ from, ok: true })),
+          }))
+        ),
+        protocolRelays,
+      );
+      if (pending.channelRepairs?.length && !common.accepted) {
+        throw new RefoundingPublicationError(
+          pending.rotationId,
+          pending.channelRepairs.flatMap((child) => child.evidence),
+        );
+      }
+      // One common strict majority and one durable material barrier for the
+      // complete repair set; disjoint channel majorities cannot partially advance.
+      const channels = this.material.channels.map((channel) => {
+        const child = pending.channelRepairs?.find((child) => child.next.id === channel.id);
+        if (!child || canonicalJson(channel) === canonicalJson(child.next)) return channel;
+        if (canonicalJson(channel) !== canonicalJson(child.predecessor)) {
+          throw new Error("channel repair predecessor changed");
+        }
+        return child.next;
+      });
+      if (canonicalJson(channels) !== canonicalJson(this.material.channels)) {
+        const next = deriveConcordKeys({ ...this.material, channels }, this.state$.value.channels, this.keys);
+        this.rotationGuards.set(next, async () => {
+          assertCurrent();
+          if (await this.signer.getPublicKey() !== this.pubkey) return false;
+          assertCurrent();
+          return true;
+        });
+        if (!await this.commitMaterial(next, this.material)) throw new Error("channel repair commit superseded");
+        refresh();
+      }
+      pending = {
+        ...pending,
+        channelRepairs: pending.channelRepairs?.map((child) => ({ ...child, stage: "adopted" })),
+      };
+      await this.pendingRefounding.save(pending, assertCurrent);
+      assertCurrent();
+      // Feed durable originals to existing private engines as the same local
+      // echo used by rotateChannel. Their own authority/continuity folds run
+      // against the winning chain and their epochs move after the parent save.
+      for (const child of pending.channelRepairs ?? []) {
+        for (const wrap of child.wraps) this.privateChannels.get(child.next.id)?.ingest(wrap);
+      }
+      await this.pendingRefounding.archive(pending, assertCurrent);
+      assertCurrent();
+      await this.pendingRefounding.remove();
+      return {
+        rotationId: pending.rotationId,
+        epoch: this.material.root_epoch,
+        warnings: [],
+        evidence: pending.channelRepairs?.flatMap((child) => child.evidence) ?? [],
+        commonRelays: protocolRelays.filter((relay) =>
+          pending.channelRepairs?.every((child) => child.evidence.every((row) => row.acceptedRelays.includes(relay))) ??
+            true
+        ),
+      };
+    } catch (error) {
+      if (!(error instanceof RefoundingPublicationError)) {
+        await this.pendingRefounding.save({ ...pending, blocked: "stale-preparation" });
+      }
+      throw error;
+    }
+  }
+
   /** D-01/D-15/D-16: every publish this engine makes derives its `waitForAuth` from
    *  the event it is publishing, never from a hand-typed key — a concord wrap is
    *  finalized with the STREAM secret key (`buildWrap` in `operations/gift-wrap.ts`),
@@ -1769,9 +2975,25 @@ export class ConcordCommunity {
   async publishToPlane(
     target: WrapTarget,
     rumor: { kind: number; content: string; tags: string[][]; created_at?: number },
-    opts: { plaintext?: boolean; ephemeral?: boolean; ephemeralSk?: Uint8Array; requiredAckStage?: string } = {},
+    opts: {
+      plaintext?: boolean;
+      ephemeral?: boolean;
+      ephemeralSk?: Uint8Array;
+      requiredAckStage?: string;
+      assertCurrent?: () => void;
+    } = {},
   ): Promise<string> {
-    const { wrap, rumorId, key } = await wrapForTarget(this.keys, target, this.signer, rumor, opts);
+    const assertCurrent = () => {
+      if (this.disposed) throw new Error("community disposed during publication");
+      opts.assertCurrent?.();
+    };
+    assertCurrent();
+    const { wrap, rumorId, key } = await wrapForTarget(this.keys, target, this.signer, rumor, {
+      ...opts,
+      assertCurrent,
+    });
+    // CORD-04 §§1–3,5: final signer I/O may invalidate a prepared staff delivery.
+    assertCurrent();
     // The key that finalized this wrap is registered here, from `wrapForTarget`'s own
     // return value (CR-01), so the pubkey `streamPublishOptions` names in `waitForAuth`
     // is answerable by construction for every plane target, present and future. Never
@@ -1843,7 +3065,7 @@ export class ConcordCommunity {
    */
   canModerate$(member: string, perm: bigint): Observable<boolean> {
     return this.state$.pipe(
-      map(() => member !== this.pubkey && this.canDo(perm, this.standingOf(member).position)),
+      map((state) => member !== this.pubkey && refoundAuthority(state, perm, member)(this.pubkey)),
       distinctUntilChanged(),
     );
   }

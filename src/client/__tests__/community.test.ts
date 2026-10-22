@@ -20,7 +20,6 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
 import type { ConcordCommunityStatus } from "../../types.ts";
 
-import { createCommunity } from "../../helpers/community.ts";
 import { JoinLeaveFactory, SnapshotFactory } from "../../factories/guestbook.ts";
 import { EditionFactory } from "../../factories/control.ts";
 import { channelGroupKey, channelRekeyGroupKey, controlGroupKey, grantLocator } from "../../helpers/crypto.ts";
@@ -29,7 +28,9 @@ import { computeEditionHash } from "../../helpers/editions.ts";
 import { unlockDirectInvite } from "../../helpers/direct-invite.ts";
 import { hasPerm } from "../../helpers/permissions.ts";
 import { getInviteBundle, INVITE_BUNDLE_KIND } from "../../helpers/invite-bundle.ts";
+
 import { bindToChannel } from "../../operations/channel.ts";
+
 import { includeMediaEncryption } from "../../operations/channel.ts";
 import { parseImeta } from "../../helpers/imeta.ts";
 import { PERM, type RumorTemplate, VSK } from "../../types.ts";
@@ -50,6 +51,8 @@ import {
   VOICE_PRESENCE_LEFT_EXAMPLE,
 } from "../../__tests__/cord-wire-fixtures.ts";
 import { decodeWrap } from "../../helpers/gift-wrap.ts";
+
+import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
 
 // The control fold + sync are debounced/async; let them run before asserting.
 const settle = () => new Promise((r) => setTimeout(r, 200));
@@ -123,7 +126,7 @@ describe("ConcordCommunity (DI, no network)", () => {
   it("keeps the settled root publicly visible until transition persistence succeeds", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     let release!: () => void;
     const persisted = new Promise<void>((resolve) => (release = resolve));
     const store = new EventStore();
@@ -166,7 +169,7 @@ describe("ConcordCommunity (DI, no network)", () => {
   it("retains the settled root when transition persistence fails", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const cause = new Error("persistence failed");
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -198,7 +201,7 @@ describe("ConcordCommunity (DI, no network)", () => {
   it("serializes concurrent private-channel material commits", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const first = {
       id: bytesToHex(generateSecretKey()),
       key: bytesToHex(generateSecretKey()),
@@ -266,7 +269,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -361,7 +364,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({
+    const genesis = await createLegacyCommunity({
       ownerPubkey: pubkey,
       name: "Test",
       description: "hi",
@@ -417,7 +420,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(event);
       return [];
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -489,7 +492,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(event);
       return [];
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -530,7 +533,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -592,7 +595,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -639,7 +642,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -713,7 +716,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -766,7 +769,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(event);
       return [];
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -851,7 +854,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(event);
       return [];
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -924,7 +927,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(event);
       return okAll(relays);
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     let refoundedCid: string | undefined;
     const store = new EventStore();
@@ -992,7 +995,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(event);
       return okAll(relays);
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1043,7 +1046,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const pubkey = await signer.getPublicKey();
     const member = bytesToHex(generateSecretKey());
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1087,7 +1090,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(event);
       return okAll(relays);
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1109,7 +1112,6 @@ describe("ConcordCommunity (DI, no network)", () => {
     await community.sendMessage(channelId, "secret hello");
     await settle();
 
-    const cid = hexToBytes(community.material.community_id);
     const priorRoot = hexToBytes(community.material.community_root);
     const channel = community.material.channels.find((c) => c.id === channelId)!;
     const channelRekeyAddr = channelRekeyGroupKey(priorRoot, hexToBytes(channelId), channel.epoch + 1).pk;
@@ -1124,11 +1126,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // Compaction re-wrapped the folded control heads into the NEW epoch's control
     // plane — proving the plaintext seals were recovered from the wrap store (they
     // are stripped from the RumorStore fold).
-    const newControlPk = controlGroupKey(
-      hexToBytes(community.material.community_root),
-      cid,
-      community.material.root_epoch,
-    ).pk;
+    const newControlPk = community.material.control_pk!;
     expect(published.some((e) => e.pubkey === newControlPk)).toBe(true);
 
     // A refound that DOES name the channel rotates it (delivered to its keep set).
@@ -1162,7 +1160,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       return responses;
     };
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     let refoundedCount = 0;
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1190,9 +1188,8 @@ describe("ConcordCommunity (DI, no network)", () => {
     responses = okResponses(threshold - 1);
     calls.length = 0;
     await expect(community.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
-    // The complete mandatory matrix (root roll + Control compaction) is attempted
-    // before coverage is evaluated, preserving evidence for every artifact.
-    expect(calls.length).toBeGreaterThan(1);
+    // Only root rolls can publish before durable root confirmation (CORD-06 §3).
+    expect(calls.length).toBe(1);
     expect(community.material.root_epoch).toBe(priorEpoch);
     expect(community.material.community_root).toBe(priorRoot);
     expect(refoundedCount).toBe(0);
@@ -1217,7 +1214,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const relays = ["wss://a", "wss://b", "wss://c"];
     const storage = memoryStorage();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const firstPublished: NostrEvent[] = [];
     let publishIndex = 0;
     const disjointMajorities = [
@@ -1255,8 +1252,10 @@ describe("ConcordCommunity (DI, no network)", () => {
     expect(first.material.root_epoch).toBe(genesis.material.root_epoch);
     const pendingStore = new PendingRefoundingStore(storage, signer, pubkey, genesis.material.community_id);
     const prepared = await pendingStore.load();
-    expect(prepared?.stage).toBe("prepared");
+    expect(prepared?.stage).toBe("root-confirmed");
     expect(prepared?.plan.snapshotWraps.some((event) => firstPublished.some(({ id }) => id === event.id))).toBe(false);
+    const sourceVerification = first.state$.value.controlVerification;
+    const sourceWraps = firstStore.getByFilters([{}]).map((event) => structuredClone(event));
     first.dispose();
     firstStore.dispose();
 
@@ -1266,6 +1265,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       return okAll(targets);
     };
     const secondStore = new EventStore();
+    for (const event of sourceWraps) secondStore.add(event);
     const second = new ConcordCommunity({
       material: genesis.material,
       signer,
@@ -1274,13 +1274,16 @@ describe("ConcordCommunity (DI, no network)", () => {
       storage,
       eventStore: secondStore,
       relays,
+      controlVerification: sourceVerification,
     });
     const signSpy = spy(signer, "signEvent");
     try {
       const result = await second.refound({ keep: [], exclude: [], channelRekeys: [] });
 
       assertSpyCalls(signSpy, 0);
-      expect(resumedPublished.slice(0, firstPublished.length)).toEqual(firstPublished);
+      // Proven root acknowledgements survive reconstruction; resume only the
+      // unchanged compaction and final snapshot, without re-sending the root.
+      expect(resumedPublished).toEqual([...prepared!.plan.compactionWraps, ...prepared!.plan.snapshotWraps]);
       expect(result.rotationId).toBe(prepared?.rotationId);
       expect(result.rotationId).toBe(firstPublished[0].id);
       expect(second.material.root_epoch).toBe(genesis.material.root_epoch + 1);
@@ -1303,7 +1306,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(structuredClone(event));
       return okAll(targets);
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const cause = new Error("material persistence failed");
     let rejectPersistence = false;
     const firstStore = new EventStore();
@@ -1332,10 +1335,13 @@ describe("ConcordCommunity (DI, no network)", () => {
     expect(retained?.stage).toBe("mandatory-confirmed");
     expect(first.material.root_epoch).toBe(genesis.material.root_epoch);
     expect(retained?.plan.snapshotWraps.some((event) => published.some(({ id }) => id === event.id))).toBe(false);
+    const sourceVerification = first.state$.value.controlVerification;
+    const sourceWraps = firstStore.getByFilters([{}]).map((event) => structuredClone(event));
     first.dispose();
     firstStore.dispose();
 
     const secondStore = new EventStore();
+    for (const event of sourceWraps) secondStore.add(event);
     const second = new ConcordCommunity({
       material: genesis.material,
       signer,
@@ -1344,6 +1350,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       storage,
       eventStore: secondStore,
       relays,
+      controlVerification: sourceVerification,
     });
     const resumed = await second.refound({ keep: [] });
     expect(resumed.rotationId).toBe(retained?.rotationId);
@@ -1368,7 +1375,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       if (adopted) throw new Error("snapshot transport failed");
       return okAll(targets);
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -1412,7 +1419,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1478,7 +1485,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1528,7 +1535,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1591,7 +1598,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       published.push(event);
       return [];
     };
-    const genesis = await createCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1650,7 +1657,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1693,7 +1700,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1742,7 +1749,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -1809,7 +1816,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, status$ } = fakePoolWithStatus();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -1856,15 +1863,14 @@ describe("wire conformance", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    // Captures every published wrap (kind-5 delete rumors are intercepted by
-    // EventStore.add's delete-tracking branch and never land in a queryable
-    // timeline, so WIRE-05's cases decode the wrap directly instead).
+    // Capture published wraps so wire assertions inspect the signed transport,
+    // independently of the client-retained channel inputs.
     const published: NostrEvent[] = [];
     (pool as unknown as { publish: unknown }).publish = async (relays: string[], event: NostrEvent) => {
       published.push(event);
       return okAll(relays);
     };
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -2064,9 +2070,8 @@ describe("wire conformance", () => {
 
   // ---- WIRE-05: delete "k" tag against a genuine sig-less Rumor ----------
 
-  // kind-5 delete rumors are intercepted by EventStore.add's delete-tracking
-  // branch (they are recorded in the store's internal DeleteManager, not
-  // added to the queryable timeline) — decode the published wrap directly.
+  // Decode the published wrap directly to verify transport fields independently
+  // of the retained deletion request in the channel store.
   // The general channel is public, so its plane key is deterministic from
   // community_root/root_epoch (CORD-03 §1), independent of anything this
   // test's target rumor derives from.
@@ -2521,7 +2526,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const memberSigner = new PrivateKeySigner(generateSecretKey());
     const member = await memberSigner.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({
+    const genesis = await createLegacyCommunity({
       ownerPubkey: owner,
       name: "Test",
       description: "d",
@@ -2592,7 +2597,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const owner = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({
+    const genesis = await createLegacyCommunity({
       ownerPubkey: owner,
       name: "Test",
       description: "d",
@@ -2650,7 +2655,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const owner = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -2708,7 +2713,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const owner = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -2766,7 +2771,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       published.push(event);
       return [];
     };
-    const genesis = await createCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -2788,7 +2793,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       role_id: roleId,
       name: "Kicker",
       position: 5,
-      permissions: PERM.KICK.toString(),
+      permissions: (PERM.KICK | PERM.MANAGE_ROLES).toString(),
       scope: { kind: "server" },
       color: 0,
     };
@@ -2832,6 +2837,12 @@ describe("ConcordCommunity permissions + granular reads", () => {
     await settle();
     const kicks = await Promise.resolve(community.guestbookStore.getTimeline([{ kinds: [3309] }]));
     expect(kicks.some((r) => r.tags.some((t) => t[0] === "p" && t[1] === target))).toBe(true);
+    expect(kicks.find((r) => r.pubkey === member)?.tags.find((t) => t[0] === "vac")).toEqual([
+      "vac",
+      grantEid,
+      "1",
+      computeEditionHash({ vsk: VSK.GRANT, eid: grantEid, version: 1, content: grantEd.content }),
+    ]);
 
     community.dispose();
     store.dispose();
@@ -2848,7 +2859,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       published.push(event);
       return [];
     };
-    const genesis = await createCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -2870,7 +2881,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       role_id: roleId,
       name: "Banhammer",
       position: 5,
-      permissions: PERM.BAN.toString(),
+      permissions: (PERM.BAN | PERM.MANAGE_ROLES).toString(),
       scope: { kind: "server" },
       color: 0,
     };
@@ -2922,7 +2933,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const owner = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({
+    const genesis = await createLegacyCommunity({
       ownerPubkey: owner,
       name: "Test",
       description: "d",
@@ -3064,7 +3075,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, subscriptionTargets } = extrasPool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: EXTRAS_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: EXTRAS_PROTOCOL_RELAYS });
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE]);
 
     const store = new EventStore();
@@ -3110,7 +3121,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, subscriptionTargets } = extrasPool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: EXTRAS_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: EXTRAS_PROTOCOL_RELAYS });
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE, EXTRA_TWO]);
 
     const store = new EventStore();
@@ -3148,7 +3159,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, status$ } = fakePoolWithStatus();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: EXTRAS_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: EXTRAS_PROTOCOL_RELAYS });
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE]);
 
     const store = new EventStore();
@@ -3200,7 +3211,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, relayCalls } = extrasPool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: EXTRAS_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: EXTRAS_PROTOCOL_RELAYS });
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE]);
 
     const store = new EventStore();
@@ -3251,7 +3262,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     let responses: PublishResponse[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -3292,7 +3303,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     let responses: PublishResponse[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -3334,7 +3345,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const { pool, publishTargets, setPublishResponses } = extrasPool();
     setPublishResponses((relays) => relays.map((from) => ({ ok: true, from })));
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -3384,7 +3395,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     let responses: PublishResponse[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -3420,7 +3431,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     let responses: PublishResponse[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -3458,7 +3469,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     let responses: PublishResponse[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -3493,7 +3504,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     let responses: PublishResponse[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -3529,7 +3540,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     let responses: PublishResponse[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -3636,7 +3647,7 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
     const pubkey = await signer.getPublicKey();
     const { pool, relayFor, subscriptions } = authDriverPool();
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: AUTH_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: AUTH_PROTOCOL_RELAYS });
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -3692,7 +3703,7 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
     const pubkey = await signer.getPublicKey();
     const { pool, subscriptions } = authDriverPool();
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: AUTH_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: AUTH_PROTOCOL_RELAYS });
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -3729,7 +3740,7 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
     const pubkey = await signer.getPublicKey();
     const { pool, liveSubs } = authDriverPool();
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: AUTH_PROTOCOL_RELAYS });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: AUTH_PROTOCOL_RELAYS });
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -3790,7 +3801,7 @@ describe("ConcordCommunity constructor — self-cleaning extras on throw (WR-01,
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({
+    const genesis = await createLegacyCommunity({
       ownerPubkey: pubkey,
       name: "Test",
       description: "hi",
@@ -3848,7 +3859,7 @@ describe("ConcordCommunity constructor — self-cleaning extras on throw (WR-01,
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    const genesis = await createCommunity({
+    const genesis = await createLegacyCommunity({
       ownerPubkey: pubkey,
       name: "Test",
       description: "hi",
@@ -3970,7 +3981,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, subscriptionCalls, authCalls } = authOraclePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -4013,7 +4024,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, subscriptionCalls, authResponses } = authOraclePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
 
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -4062,7 +4073,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
   it("still reports a genuine community sync failure through fatal UI state", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
     const pool = fakePool();
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -4094,7 +4105,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
 
     const { pool, subscriptionCalls, authCalls } = authOraclePool();
 
-    const genesisA = await createCommunity({ ownerPubkey: pubkeyA, name: "A", relays: [AUTH_URL] });
+    const genesisA = await createLegacyCommunity({ ownerPubkey: pubkeyA, name: "A", relays: [AUTH_URL] });
     const storeA = new EventStore();
     const communityA = new ConcordCommunity({
       material: genesisA.material,
@@ -4114,7 +4125,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const authorsA = latestA.filters[0]!.authors!;
     const handlerA = latestA.options.onAuthRequired as (ctx: unknown) => Promise<void>;
 
-    const genesisB = await createCommunity({ ownerPubkey: pubkeyB, name: "B", relays: [AUTH_URL] });
+    const genesisB = await createLegacyCommunity({ ownerPubkey: pubkeyB, name: "B", relays: [AUTH_URL] });
     const storeB = new EventStore();
     const communityB = new ConcordCommunity({
       material: genesisB.material,
@@ -4175,7 +4186,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, subscriptionCalls, authCalls } = authOraclePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -4217,7 +4228,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, requestCalls } = authOraclePool();
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -4307,7 +4318,7 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     // once (D-08) — passed through exactly as ConcordClient.addCommunity does.
     const userOnAuthRequired = createUserAuthHandler(signer, () => pubkey);
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: [PUB_AUTH_URL] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [PUB_AUTH_URL] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,
@@ -4441,7 +4452,7 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     const pubkey = await signer.getPublicKey();
     const { pool, recorded, authCalls } = publishCoveragePool();
 
-    const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: [PUB_AUTH_URL] });
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [PUB_AUTH_URL] });
     const store = new EventStore();
     const community = new ConcordCommunity({
       material: genesis.material,

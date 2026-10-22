@@ -6,19 +6,27 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 
 import { EditionFactory } from "../factories/control.ts";
 import { assertByteCap, DESCRIPTION_MAX_BYTES, NAME_MAX_BYTES } from "../helpers/caps.ts";
-import { CONTROL_KIND } from "../helpers/control.ts";
 import { banlistLocator, grantLocator, inviteLinksLocator } from "../helpers/crypto.ts";
-import { computeEditionHash } from "../helpers/editions.ts";
-import { canActOn, resolveStanding, type Standing } from "../helpers/permissions.ts";
+import {
+  canActOn,
+  isStaffPermissionMask,
+  parsePermissions,
+  resolveStanding,
+  type Standing,
+  vacVerifier,
+} from "../helpers/permissions.ts";
+import { stateTargetSupportReady } from "../helpers/authority-support.ts";
 import {
   type BlobPointer,
   type CommunityMetadata,
   type CommunityState,
+  type Grant,
   type JoinMaterial,
   PERM,
   type Role,
   type RoleScope,
   type RumorTemplate,
+  type VerifiedControlHead,
   VSK,
 } from "../types.ts";
 // Type-only: erased at runtime, so this doesn't create an import cycle with the
@@ -49,7 +57,7 @@ export interface ConcordCommunityAdminOptions {
   /** The owning community. Backs the cross-plane composites, whose implementations
    *  need its key state, private-channel sub-engines, and relay handles. */
   community: ConcordCommunity;
-  /** The Control Plane rumor store — scanned to find each entity's head edition. */
+  /** The retained Control Plane rumor store; selected heads come from the folded state. */
   store: ConcordRumorStore;
   /** The community's folded state, read as a snapshot at write time: roles/grants
    *  gate authority, and each edit patches the entity's current value. Never
@@ -60,10 +68,14 @@ export interface ConcordCommunityAdminOptions {
   /** Media uploader (encrypt + upload). Required to set community images. */
   uploader?: ConcordUploader;
   /** Seal + wrap + publish a rumor onto the Control Plane (a plaintext seal, so a
-   *  later Refounding can re-wrap the signed edition into the new epoch). */
-  publish: (rumor: RumorTemplate) => Promise<string>;
+   *  later Refounding can re-wrap the signed edition into the new epoch). When supplied,
+   *  assertCurrent must run after each signer await and before registration/echo/publication. */
+  publish: (rumor: RumorTemplate, assertCurrent?: () => void) => Promise<string>;
   /** Publish a control rumor only after at least one relay acknowledges it. */
-  publishRequired?: (rumor: RumorTemplate) => Promise<string>;
+  publishRequired?: (rumor: RumorTemplate, assertCurrent?: () => void) => Promise<string>;
+  /** Prepare recipient-bound staff root ciphertext with the Grant author's signer (CORD-04 §3).
+   * Required for staff-result Grants in explicit split material; legacy Grants omit delivery. */
+  prepareControlWrap?: (recipient: string) => Promise<string | undefined>;
   /** Mint + persist a private channel's key, before its edition is published — a
    *  key that never reaches `material` is lost on reload. */
   mintChannelKey: (channelId: string, name: string) => void;
@@ -102,51 +114,143 @@ export class ConcordCommunityAdmin {
     return hexToBytes(this.material.community_id);
   }
 
-  /** The current head edition for `eid`, or undefined if the entity has none. */
-  async latestEdition(eid: string): Promise<EditionHead | undefined> {
-    let best: EditionHead | undefined;
-    // `getByFilters` is synchronous for an in-memory store and a Promise for an
-    // async-database-backed one — `Promise.resolve` normalizes both.
-    const rumors = await Promise.resolve(this.opts.store.getByFilters([{ kinds: [CONTROL_KIND] }]));
-    for (const rumor of rumors) {
-      if (rumor.tags.find((t) => t[0] === "eid")?.[1] !== eid) continue;
-      const version = parseInt(rumor.tags.find((t) => t[0] === "ev")?.[1] ?? "1", 10);
-      if (!best || version > best.version) {
-        const prev = rumor.tags.find((t) => t[0] === "ep")?.[1];
-        // `vsk` is not in the edition_hash preimage, so any value reproduces the hash.
-        const hash = computeEditionHash({ vsk: 0, eid, version, prevHash: prev, content: rumor.content });
-        best = { version, hash, content: rumor.content };
-      }
+  /** Validate the selected head against same-community, unsuspended verification. */
+  private selectedHead(eid: string): VerifiedControlHead | undefined {
+    const state = this.opts.state();
+    const verification = state.controlVerification;
+    if (verification?.suspended.has(eid)) throw new Error(`entity ${eid} is suspended`);
+    const head = verification?.heads.get(eid);
+    const selected = state.heads?.get(eid);
+    if (!head) {
+      if (selected) throw new Error(`entity ${eid} has no verified head`);
+      return undefined;
     }
-    return best;
+    if (
+      verification?.communityId !== state.material.community_id || head.eid !== eid ||
+      selected?.rumor.id !== head.edition.rumor.id ||
+      Number(selected.rumor.tags.find((t) => t[0] === "vsk")?.[1]) !== head.vsk
+    ) {
+      throw new Error(`entity ${eid} has inconsistent verified head`);
+    }
+    return head;
+  }
+
+  /** The selected verified head for `eid`; suspended entities cannot be edited. */
+  async latestEdition(eid: string): Promise<EditionHead | undefined> {
+    const head = this.selectedHead(eid);
+    return head ? { version: head.version, hash: head.hash, content: head.edition.rumor.content } : undefined;
   }
 
   /** The `vac` citation of `actor`'s own Grant edition (CORD-04) — omitted for the
-   *  owner, whose authority is proven by the community_id itself. Advisory: the
-   *  fold re-derives standing from the roster and never reads this tag. */
+   *  owner, whose authority is intrinsic. Other actors require exact verified
+   *  Grant history and current unbanned, unsuspended authority (CORD-04 §§1, 5). */
   async vacFor(actor: string): Promise<[string, string, string] | undefined> {
     if (actor === this.material.owner) return undefined;
     const eid = grantLocator(this.communityIdBytes, actor);
-    const latest = await this.latestEdition(eid);
-    if (!latest) return undefined;
-    return [eid, String(latest.version), latest.hash];
+    const head = this.selectedHead(eid);
+    const pin: [string, string, string] | undefined = head ? [eid, String(head.version), head.hash] : undefined;
+    if (
+      head?.vsk !== VSK.GRANT || !vacVerifier(this.opts.state(), 0n)(actor, pin) ||
+      this.standingOf(actor).permissions === 0n
+    ) {
+      throw new Error(`actor ${actor} has no current verified authority`);
+    }
+    return pin;
+  }
+
+  // CORD-04 §§2–5: write-path checks consume the shared current citation
+  // predicate and rank math, never reconstruct authority from raw rumors.
+  /** Check current permissions, strict target rank and the selected entity before writing. */
+  private assertWrite(vsk: number, eid: string, content: string): void {
+    const head = this.selectedHead(eid);
+    if (head && head.vsk !== vsk) throw new Error("entity type does not match verified head");
+    const required = vsk === VSK.METADATA
+      ? PERM.MANAGE_METADATA
+      : vsk === VSK.CHANNEL
+      ? PERM.MANAGE_CHANNELS
+      : vsk === VSK.ROLE || vsk === VSK.GRANT
+      ? PERM.MANAGE_ROLES
+      : vsk === VSK.BANLIST
+      ? PERM.BAN
+      : vsk === VSK.INVITE_REGISTRY
+      ? PERM.CREATE_INVITE
+      : undefined;
+    if (required === undefined) {
+      if (this.pubkey !== this.material.owner) throw new Error("owner authority required");
+    } else if (!this.canDo(required)) throw new Error("missing current permission or verified authority");
+    const actor = this.standingOf(this.pubkey);
+    if (vsk === VSK.ROLE) {
+      const role = JSON.parse(content) as Role;
+      const current = this.opts.state().roles.find((r) => r.role_id === eid);
+      if (
+        role.position === 0 || (!actor.isOwner &&
+          (role.position <= actor.position || (current && current.position <= actor.position)))
+      ) {
+        throw new Error("cannot manage a Role you do not outrank");
+      }
+    } else if (vsk === VSK.GRANT) {
+      const grant = JSON.parse(content) as { member: string; role_ids: string[] };
+      if (eid !== grantLocator(this.communityIdBytes, grant.member)) throw new Error("Grant coordinate mismatch");
+      if (
+        grant.member === this.material.owner || (grant.member !== this.pubkey &&
+          (!actor.isOwner && !stateTargetSupportReady(this.opts.state(), grant.member) ||
+            !canActOn(actor, this.standingOf(grant.member), PERM.MANAGE_ROLES)))
+      ) {
+        throw new Error("cannot grant to a member you do not outrank");
+      }
+      for (const id of grant.role_ids) {
+        const role = this.opts.state().roles.find((r) => r.role_id === id);
+        if (
+          !role || role.deleted || this.selectedHead(id)?.vsk !== VSK.ROLE ||
+          (!actor.isOwner && role.position <= actor.position)
+        ) throw new Error("cannot grant an unsupported or senior Role");
+      }
+    } else if (vsk === VSK.BANLIST) {
+      const members = JSON.parse(content) as string[];
+      for (const member of members) {
+        if (this.opts.state().banlist.has(member)) continue;
+        if (
+          member === this.material.owner || (!actor.isOwner && !stateTargetSupportReady(this.opts.state(), member)) ||
+          !canActOn(actor, this.standingOf(member), PERM.BAN)
+        ) {
+          throw new Error("cannot ban a member you do not outrank");
+        }
+      }
+    }
   }
 
   /** Publish the next version of an entity, chained to its current head. Versions
    *  must stay contiguous and cite the head's hash — an edition that doesn't link
-   *  is an orphan the fold will only ever take as a bootstrap fallback. */
+   *  is rejected or suspended by the receiving fold (CORD-04 §1). */
   async publishEdition(vsk: number, eid: string, content: string, required = false): Promise<void> {
+    await this.publishGuardedEdition(vsk, eid, content, required);
+  }
+
+  /** Carry an optional issuance snapshot check across every asynchronous draft boundary. */
+  private async publishGuardedEdition(
+    vsk: number,
+    eid: string,
+    content: string,
+    required = false,
+    check?: () => void,
+  ): Promise<void> {
+    check?.();
     const latest = await this.latestEdition(eid);
+    check?.();
     const version = latest ? latest.version + 1 : 1;
     const vac = await this.vacFor(this.pubkey);
+    check?.();
+    this.assertWrite(vsk, eid, content);
     const rumor = await EditionFactory.create({ vsk, eid, version, prevHash: latest?.hash, content, vac });
+    check?.();
+    this.assertWrite(vsk, eid, content);
     if (required) {
       if (!this.opts.publishRequired) {
         throw new Error("required publication is not configured: publishRequired is needed for this stage");
       }
-      await this.opts.publishRequired(rumor);
+      await this.opts.publishRequired(rumor, check);
     } else {
-      await this.opts.publish(rumor);
+      await this.opts.publish(rumor, check);
     }
   }
 
@@ -263,11 +367,58 @@ export class ConcordCommunityAdmin {
     await this.publishEdition(VSK.ROLE, roleId, JSON.stringify({ ...current, deleted: true }));
   }
 
-  /** Replace `member`'s role set wholesale (CORD-04). Passing `[]` strips every role, which
-   *  is how {@link kick} and {@link ban} revoke a member's authority. */
+  /** Replace `member`'s role set wholesale (CORD-04 §3). Split staff-result Grants deliver the
+   * current held control root pairwise on every issuance, including recovery reissues.
+   * Passing `[]` strips every role, which is how {@link kick} and {@link ban} revoke authority. */
   async grantRoles(member: string, roleIds: string[]): Promise<void> {
     const eid = grantLocator(this.communityIdBytes, member);
-    await this.publishEdition(VSK.GRANT, eid, JSON.stringify({ member, role_ids: roleIds }));
+    const grant: Grant = { member, role_ids: [...roleIds] };
+    const content = JSON.stringify(grant);
+    this.assertWrite(VSK.GRANT, eid, content);
+    const state = this.opts.state();
+    const roles = new Map(state.roles.map((role) => [role.role_id, role]));
+    const permissions = grant.role_ids.reduce((mask, id) => mask | parsePermissions(roles.get(id)!.permissions), 0n);
+    const split = "control_pk" in state.material || "control_root" in state.material;
+    if (!split || !isStaffPermissionMask(permissions)) {
+      await this.publishEdition(VSK.GRANT, eid, content);
+      return;
+    }
+    if (!this.opts.prepareControlWrap) throw new Error("split staff Grant control root delivery is not configured");
+    // CORD-04 §§1–3,5; CORD-02 §5: neither possession nor an old citation can
+    // authorize delivery. Pin selected support and material across signer I/O.
+    const fields = ["community_id", "community_root", "root_epoch", "control_pk", "control_root"] as const;
+    const material = fields.map((field) => state.material[field]);
+    const actor = this.standingOf(this.pubkey);
+    const target = this.standingOf(member);
+    const coordinates = new Set([
+      eid,
+      ...grant.role_ids,
+      ...actor.roleIds,
+      ...target.roleIds,
+      ...(actor.isOwner ? [] : [grantLocator(this.communityIdBytes, this.pubkey)]),
+    ]);
+    const headIdentity = (id: string) => {
+      const head = this.selectedHead(id);
+      return head ? `${head.vsk}:${head.version}:${head.hash}:${head.edition.rumor.id}` : undefined;
+    };
+    const heads = new Map([...coordinates].map((id) => [id, headIdentity(id)]));
+    const check = () => {
+      this.assertWrite(VSK.GRANT, eid, content);
+      if (
+        fields.some((field, index) => this.material[field] !== material[index]) ||
+        [...heads].some(([id, identity]) => headIdentity(id) !== identity)
+      ) throw new Error("staff Grant delivery state changed during preparation");
+    };
+    const vac = await this.vacFor(this.pubkey);
+    check();
+    if (!vacVerifier(this.opts.state(), PERM.MANAGE_ROLES)(this.pubkey, vac)) {
+      throw new Error("missing current verified Grant delivery authority");
+    }
+    const controlWrap = await this.opts.prepareControlWrap(member);
+    check();
+    if (!controlWrap) throw new Error("split staff Grant control root delivery is unavailable");
+    grant.control_wrap = controlWrap;
+    await this.publishGuardedEdition(VSK.GRANT, eid, JSON.stringify(grant), false, check);
   }
 
   /** Add a member to the banlist and strip their roles. Holding `BAN` is not sufficient —
@@ -277,7 +428,10 @@ export class ConcordCommunityAdmin {
     // CORD-04/AUTH-05: banning is acting on member — the caller must strictly
     // outrank them, not merely hold BAN. Mirrors community.ts's rotateChannel
     // exclude-loop outrank throw, using this class's own canDo/standingOf.
-    if (!this.canDo(PERM.BAN, this.standingOf(member).position)) {
+    if (
+      (this.pubkey !== this.material.owner && !stateTargetSupportReady(this.opts.state(), member)) ||
+      !this.canDo(PERM.BAN, this.standingOf(member).position)
+    ) {
       throw new Error(`cannot ban ${member} — you do not outrank them or lack BAN`);
     }
     const current = new Set(this.opts.state().banlist);
@@ -374,8 +528,17 @@ export class ConcordCommunityAdmin {
    *  grant chain — the authority every write in this class is gated on. */
   standingOf(member: string): Standing {
     const state = this.opts.state();
-    const roles = new Map<string, Role>(state.roles.map((r) => [r.role_id, r]));
-    return resolveStanding(member, state.material.owner, roles, state.grants);
+    if (member === state.material.owner) return resolveStanding(member, state.material.owner, new Map(), new Map());
+    const verification = state.controlVerification;
+    const eid = grantLocator(this.communityIdBytes, member);
+    const supported = verification?.communityId === state.material.community_id && !state.banlist.has(member) &&
+      !verification.suspended.has(eid) && verification.heads.get(eid)?.vsk === VSK.GRANT;
+    const roles = new Map<string, Role>(
+      state.roles.filter((r) =>
+        verification?.heads.get(r.role_id)?.vsk === VSK.ROLE && !verification.suspended.has(r.role_id)
+      ).map((r) => [r.role_id, r]),
+    );
+    return resolveStanding(member, state.material.owner, roles, supported ? state.grants : new Map());
   }
 
   /** Whether the logged-in user holds `perm` (and outranks `targetPosition`). */
@@ -387,6 +550,12 @@ export class ConcordCommunityAdmin {
    *  a channel Rekey from a rotator. */
   hasPerm(member: string, perm: bigint, targetPosition = 0xffffffff): boolean {
     const standing = this.standingOf(member);
+    if (!standing.isOwner) {
+      const state = this.opts.state();
+      const eid = grantLocator(this.communityIdBytes, member);
+      const head = state.controlVerification?.heads.get(eid);
+      if (!head || !vacVerifier(state, perm)(member, [eid, String(head.version), head.hash])) return false;
+    }
     return canActOn(standing, { permissions: 0n, position: targetPosition, isOwner: false, roleIds: [] }, perm);
   }
 }

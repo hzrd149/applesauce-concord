@@ -35,6 +35,7 @@
   "tasks": {
     "test": "deno test --allow-read=src --allow-env=DEBUG,TERM",
     "check": "deno check src/",
+    "doc:lint": "deno run --allow-read=deno.json,deno.lock,src,node_modules,.artifacts --allow-write=.artifacts --allow-net=127.0.0.1 --allow-run=deno src/__tests__/doc-lint.ts",
     "lint": "deno lint",
     "fmt": "deno fmt",
     "dev": "deno task --cwd examples dev",
@@ -45,7 +46,7 @@
   "nodeModulesDir": "manual",
   "fmt": {
     "lineWidth": 120,
-    "exclude": [".planning/", ".claude/", "docs/.vitepress/cache/", "docs/.vitepress/dist/"]
+    "exclude": [".planning/", ".artifacts/", "docs/.vitepress/cache/", "docs/.vitepress/dist/"]
   },
   "lint": {
     "rules": {
@@ -53,7 +54,7 @@
     }
   },
   "publish": {
-    "exclude": [".planning/", ".claude/", "examples/", "docs/", "deno.lock", "package.json", "src/**/__tests__/"]
+    "exclude": [".planning/", ".artifacts/", "examples/", "docs/", "deno.lock", "package.json", "src/**/__tests__/"]
   },
   "test": {
     "sanitizeOps": true,

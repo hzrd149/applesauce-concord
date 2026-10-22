@@ -6,13 +6,15 @@ import { combineLatest, map, Observable } from "rxjs";
 import { foldMembers, JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "../helpers/guestbook.ts";
 import { resolveStanding, vacVerifier } from "../helpers/permissions.ts";
 import { PERM } from "../types.ts";
-import type { CommunityState, JoinMaterial, Role } from "../types.ts";
+import type { CommunityState, ControlVerification, JoinMaterial, Role } from "../types.ts";
 import { ConcordControlModel } from "./control.ts";
 import { ConcordObservedAuthorsModel } from "./observed.ts";
 import { decodedFromRumor, mergeObserved } from "./utils.ts";
 
 /** The plane stores {@link ConcordCommunityStateModel} folds alongside the control store it is hosted on. */
 export interface ConcordCommunityStores {
+  /** Same-community verified floors retained across model recreation. */
+  controlVerification?: ControlVerification;
   /** The community Guestbook Plane store — the in-memory {@link RumorStore}, or an
    *  {@link AsyncRumorStore} backed by an async event database. This names the union
    *  directly rather than through a local alias because `deno doc` treats a non-exported
@@ -31,7 +33,7 @@ export function ConcordCommunityStateModel(
   nowMs: number = Date.now(),
 ): Model<CommunityState, Rumor> {
   return (controlStore) => {
-    const control$ = controlStore.model(ConcordControlModel, material);
+    const control$ = controlStore.model(ConcordControlModel, material, stores.controlVerification);
     const guestbook$ = stores.guestbook?.timeline([{ kinds: [JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND] }]) ??
       new Observable<Rumor[]>((sub) => {
         sub.next([]);

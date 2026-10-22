@@ -4,6 +4,7 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
 import * as CommunityListModule from "../community-list.ts";
+
 import {
   COMMUNITY_LIST_KIND,
   COMMUNITY_LIST_MAX_MEMBERSHIPS,

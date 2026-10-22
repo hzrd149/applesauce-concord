@@ -10,7 +10,7 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
 import { unixNow } from "applesauce-core/helpers/time";
-import type { NostrEvent } from "applesauce-core/helpers/event";
+import { type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
 
 import {
@@ -18,11 +18,13 @@ import {
   channelGroupKey,
   channelRekeyGroupKey,
   controlGroupKey,
+  controlKeyFor,
+  controlSignerGroupKey,
   dissolvedGroupKey,
   epochKeyCommitment,
   guestbookGroupKey,
 } from "./crypto.ts";
-import type { GroupKey } from "./crypto.ts";
+import type { ControlKey, GroupKey } from "./crypto.ts";
 import { channelKeyFor } from "./community.ts";
 import { type EditionPin, type EditionPinResult, resolveEditionPin } from "./editions.ts";
 import {
@@ -30,7 +32,9 @@ import {
   buildRekeyRumors,
   bytesToBase64,
   checkContinuity,
+  decodeBaseWrappedKey,
   decodeWrappedKey,
+  encodeBaseWrappedKey,
   encodeWrappedKey,
   findBlob,
   groupRotations,
@@ -39,10 +43,21 @@ import {
   rekeyLocator,
   ROOT_SCOPE_HEX,
 } from "./rekey.ts";
+import type { BaseRekeyMaterial } from "./rekey.ts";
 import { giftWrap, rewrapSeal, sealRumor, toRumor, wrapSeal } from "../operations/gift-wrap.ts";
 import { buildSnapshotFactories } from "../factories/guestbook.ts";
 import { PLAINTEXT_SEAL_KIND } from "./gift-wrap.ts";
-import type { ChannelKey, ChannelMetadata, DecodedEvent, JoinMaterial, RumorTemplate } from "../types.ts";
+import { isCurrentStaff, refoundAuthority, vacVerifier } from "./permissions.ts";
+import { PERM } from "../types.ts";
+import type {
+  ChannelKey,
+  ChannelMetadata,
+  CommunityState,
+  DecodedEvent,
+  HeldRootEntry,
+  JoinMaterial,
+  RumorTemplate,
+} from "../types.ts";
 
 /** How {@link classifyRotationAuthority} rated a rotator's CORD-04 citation:
  *  eligible to rotate, `parked` pending a cited edition we have not synced yet,
@@ -104,8 +119,8 @@ export interface PlaneInfo {
 export interface ConcordKeys {
   /** The persisted membership/key material this derives from. */
   material: JoinMaterial;
-  /** The Control Plane stream address + key carrying the CORD-04 editions. */
-  control: GroupKey;
+  /** Control read address/key with an optional held staff wrap signer (CORD-02 §5). */
+  control: ControlKey;
   /** The Guestbook Plane stream address + key at this epoch (CORD-02 §5). */
   guestbook: GroupKey;
   /** The dissolution-tombstone address. Derived from the community_id alone, so
@@ -132,7 +147,7 @@ export function channelEpochOf(keys: ConcordKeys, channelId: string): number {
 /** The base (channel-independent) group keys, a pure function of `material`.
  *  Memoized on the material object (see {@link baseKeysFor}). */
 interface BaseKeys {
-  control: GroupKey;
+  control: ControlKey;
   guestbook: GroupKey;
   dissolved: GroupKey;
   nextBaseRekey: { key: GroupKey; epoch: number };
@@ -149,14 +164,63 @@ const ChannelKeysSymbol = Symbol.for("concord-channel-keys");
  *  {@link ChannelKey} object (see {@link deriveChannelKeys}). */
 const ChannelPlaneKeysSymbol = Symbol.for("concord-channel-plane-keys");
 
+function nextEpochFor(epoch: number): number {
+  const next = epoch + 1;
+  if (!Number.isSafeInteger(epoch) || epoch < 0 || !Number.isSafeInteger(next)) {
+    throw new RangeError("next epoch is not representable");
+  }
+  return next;
+}
+
+/**
+ * Require the held current Control Plane signing capability before base writes.
+ * Legacy material derives its historical signer; split members remain read-only.
+ * Call before secret generation, signer I/O or persistence (CORD-06 §3; CORD-02 §5).
+ */
+export function assertBaseRotationSupported(material: JoinMaterial): void {
+  if (!controlKeyFor(material).signing) throw new Error("control signing capability unavailable");
+}
+
+/** Check a captured operation around every remote signer boundary, including operations' internal calls. */
+function guardedSigner(signer: ISigner, actor: string, assertCurrent?: () => void): ISigner {
+  const call = async <T>(operation: () => Promise<T>): Promise<T> => {
+    assertCurrent?.();
+    try {
+      return await operation();
+    } finally {
+      assertCurrent?.();
+    }
+  };
+  return {
+    getPublicKey: async () => {
+      const pubkey = await call(() => signer.getPublicKey());
+      if (pubkey !== actor) throw new Error("refounding signer does not match actor");
+      return pubkey;
+    },
+    signEvent: async (event) => {
+      const signed = await call(() => signer.signEvent(event));
+      if (signed.pubkey !== actor) throw new Error("refounding signer does not match actor");
+      return signed;
+    },
+    ...(signer.nip44
+      ? {
+        nip44: {
+          encrypt: (pk: string, content: string) => call(() => signer.nip44!.encrypt(pk, content)),
+          decrypt: (pk: string, content: string) => call(() => signer.nip44!.decrypt(pk, content)),
+        },
+      }
+      : {}),
+  };
+}
+
 /** The base keys for `material`, derived once and memoized on it. */
 function baseKeysFor(material: JoinMaterial): BaseKeys {
   return getOrComputeCachedValue(material, BaseKeysSymbol, () => {
     const cid = hexToBytes(material.community_id);
     const root = hexToBytes(material.community_root);
-    const nextEpoch = material.root_epoch + 1;
+    const nextEpoch = nextEpochFor(material.root_epoch);
     return {
-      control: controlGroupKey(root, cid, material.root_epoch),
+      control: controlKeyFor(material),
       guestbook: guestbookGroupKey(root, cid, material.root_epoch),
       dissolved: dissolvedGroupKey(cid),
       nextBaseRekey: { key: baseRekeyGroupKey(root, cid, nextEpoch), epoch: nextEpoch },
@@ -211,6 +275,27 @@ export function deriveConcordKeys(
   }
 
   const planes = new Map<string, PlaneInfo>(prior?.planes);
+  // CORD-06 §3: losing forks retain read capabilities, never current authority.
+  // Archive derivation is independent of the current pair and tolerates old records.
+  for (const held of material.held_roots ?? []) {
+    try {
+      const { control_pk: _pk, control_root: _root, ...base } = material;
+      const archived = {
+        ...base,
+        community_root: held.key,
+        root_epoch: held.epoch,
+        ...(held.control_pk !== undefined ? { control_pk: held.control_pk } : {}),
+        ...(held.control_root !== undefined ? { control_root: held.control_root } : {}),
+      };
+      const derived = baseKeysFor(archived);
+      planes.set(derived.control.pk, { type: "control", convKey: derived.control.convKey });
+      planes.set(derived.guestbook.pk, { type: "guestbook", convKey: derived.guestbook.convKey, epoch: held.epoch });
+      for (const channel of channels.filter((channel) => !channel.private)) {
+        const key = channelGroupKey(hexToBytes(held.key), hexToBytes(channel.channel_id), held.epoch);
+        planes.set(key.pk, { type: "channel", convKey: key.convKey, channelId: channel.channel_id, epoch: held.epoch });
+      }
+    } catch { /* A malformed saved descriptor cannot interrupt current reads. */ }
+  }
   planes.set(control.pk, { type: "control", convKey: control.convKey });
   // The Guestbook rides the epoch (CORD-02 §5): stamp it so `planeStoreKey`
   // (client/sync.ts) can key its store per epoch, unlike control/dissolved.
@@ -227,11 +312,14 @@ export function deriveConcordKeys(
 /** Which plane to wrap an event for. */
 export type WrapTarget = { plane: "control" | "guestbook" | "dissolved" } | { plane: "channel"; channelId: string };
 
-/** Resolve a {@link WrapTarget} to the stream {@link GroupKey} that addresses it. */
+/** Resolve a {@link WrapTarget} to its wrapping key. Read-only control rejects
+ * with `control signing capability unavailable` before author signer I/O. */
 export function planeKeyFor(keys: ConcordKeys, target: WrapTarget): GroupKey {
   switch (target.plane) {
     case "control":
-      return keys.control;
+      // CORD-02 §5: reading a stream never implies its independent signing capability.
+      if (!keys.control.signing) throw new Error("control signing capability unavailable");
+      return { ...keys.control.signing, convKey: keys.control.convKey };
     case "guestbook":
       return keys.guestbook;
     case "dissolved":
@@ -259,15 +347,18 @@ export async function wrapForTarget(
   target: WrapTarget,
   author: ISigner,
   rumor: RumorTemplate,
-  opts: { plaintext?: boolean; ephemeral?: boolean; ephemeralSk?: Uint8Array } = {},
+  opts: { plaintext?: boolean; ephemeral?: boolean; ephemeralSk?: Uint8Array; assertCurrent?: () => void } = {},
 ): Promise<{ wrap: NostrEvent; rumorId: string; key: GroupKey }> {
   const key = planeKeyFor(keys, target);
   // Drop any build-time created_at and re-stamp at wrap time (CORD-02). Build the
   // rumor first so we can return its id, then seal + wrap it onto the plane.
   const { created_at: _publishTime, ...template } = rumor;
   const stamped = await toRumor(author)({ ...template, created_at: unixNow() });
+  opts.assertCurrent?.();
   const seal = await sealRumor(key.convKey, author, { plaintext: opts.plaintext })(stamped);
+  opts.assertCurrent?.();
   const wrap = await wrapSeal(key.sk, key.convKey, { ephemeral: opts.ephemeral, ephemeralSk: opts.ephemeralSk })(seal);
+  opts.assertCurrent?.();
   return { wrap, rumorId: stamped.id, key };
 }
 
@@ -291,6 +382,8 @@ export function addChannelKey(keys: ConcordKeys, channelId: string, name: string
  * Roll the key state forward to a new community_root/epoch: keep the prior root
  * in `held_roots` so past history stays decodable, then re-derive every address
  * while retaining the prior planes (so already-fetched wraps still decode).
+ * An explicit target descriptor supplies split control capabilities; omission
+ * selects a historical legacy target, never inherited split fields (CORD-06 §1–3).
  */
 export function rollForward(
   keys: ConcordKeys,
@@ -298,12 +391,21 @@ export function rollForward(
   newEpoch: number,
   refounder: string,
   channels: ChannelMetadata[],
+  control?: { control_pk: string; control_root?: string },
 ): ConcordKeys {
   const priorRoots = Array.isArray(keys.material.held_roots) ? keys.material.held_roots : [];
+  const { control_pk: _priorPk, control_root: _priorRoot, ...priorMaterial } = keys.material;
   const material: JoinMaterial = {
-    ...keys.material,
+    ...priorMaterial,
+    ...(control
+      ? {
+        control_pk: control.control_pk,
+        ...(control.control_root !== undefined ? { control_root: control.control_root } : {}),
+      }
+      : {}),
     community_root: bytesToHex(newRoot),
     root_epoch: newEpoch,
+    prev_root: keys.material.community_root,
     refounder,
     held_roots: [
       // ROTATE-12: attribute the now-historical OLD epoch to the refounder that
@@ -316,7 +418,10 @@ export function rollForward(
       {
         epoch: keys.material.root_epoch,
         key: keys.material.community_root,
+        ...(keys.material.prev_root !== undefined ? { prev_root: keys.material.prev_root } : {}),
         ...(keys.material.refounder !== undefined ? { refounder: keys.material.refounder } : {}),
+        ...(keys.material.control_pk !== undefined ? { control_pk: keys.material.control_pk } : {}),
+        ...(keys.material.control_root !== undefined ? { control_root: keys.material.control_root } : {}),
       },
       ...priorRoots,
     ],
@@ -332,11 +437,11 @@ export interface RefoundingPlan {
    *  sealed under the PRIOR root — publish (await) alongside `rekeyWraps`. Empty
    *  unless `channelRekeys` was passed. */
   channelRekeyWraps: NostrEvent[];
-  /** Control-plane heads re-wrapped into the new epoch (best-effort). */
+  /** Mandatory original signed control heads re-wrapped into the new epoch; publish only after root confirmation. */
   compactionWraps: NostrEvent[];
   /** New-guestbook snapshot rumors (best-effort, non-gating). */
   snapshotWraps: NostrEvent[];
-  /** The key state to adopt once the rekey blobs are published. */
+  /** Complete paired key state to persist and adopt after common mandatory-artifact confirmation. */
   next: ConcordKeys;
   /** The epoch `next` is rolled forward to (the prior `root_epoch` plus one). */
   newEpoch: number;
@@ -359,12 +464,20 @@ export interface RefoundingPlan {
  * PRIOR root), compact the Control Plane by re-wrapping each head's plaintext
  * seal into the new epoch, and seed the new Guestbook with a snapshot. Pure over
  * `(keys, signer)`; the caller publishes the returned wraps and adopts `next`.
- * Requires a NIP-44 signer (pairwise wrapping is an ECDH either side computes).
+ * Requires held current control signing capability, verified current authority
+ * and a NIP-44 signer. Every kept member receives the 104-byte split read form;
+ * only {@link isCurrentStaff} recipients receive the 136-byte staff form.
+ * This prepares signed artifacts without publishing or persisting them. A
+ * standalone caller must maintain current authority through `assertCurrent`,
+ * confirm root delivery before compaction, and persist complete material before
+ * exposure. Historical 72-byte base operations are read/resume inputs only.
  */
 export async function buildRefounding(
   keys: ConcordKeys,
   signer: ISigner,
   opts: {
+    /** Verified current fold used for actor authority and recipient staff classification. */
+    state: CommunityState;
     /** The npubs that keep access (must include `self`). */
     recipients: string[];
     /** The rotator (our) hex pubkey. */
@@ -378,27 +491,62 @@ export async function buildRefounding(
     channelRekeys?: Array<{ channel: ChannelKey; recipients: string[] }>;
     /** Injectable new root (tests); defaults to a fresh random key. */
     newRoot?: Uint8Array;
+    /** Independent fresh control root, injectable for deterministic tests. */
+    newControlRoot?: Uint8Array;
+    /** Throws if captured actor, authority, material or recipient support changed; called around signer awaits. */
+    assertCurrent?: () => void;
     /** The rotator's own Grant citation (CORD-04 `vac`, D-08) — omitted for the
      *  owner. Rides both the root-roll rumors and any bundled channel rekeys
      *  (same rotator, same citation). */
     vac?: [string, string, string];
   },
 ): Promise<RefoundingPlan> {
+  assertBaseRotationSupported(keys.material);
   if (!signer.nip44) throw new Error("this signer can't rotate keys (NIP-44 unsupported)");
   const { material } = keys;
+  const coordinate = (
+    value: JoinMaterial,
+  ) => [value.community_id, value.owner, value.community_root, value.root_epoch, value.control_pk, value.control_root];
+  if (JSON.stringify(coordinate(opts.state.material)) !== JSON.stringify(coordinate(material))) {
+    throw new Error("refounding state does not match current material");
+  }
+  if (!refoundAuthority(opts.state)(opts.self) || !vacVerifier(opts.state, PERM.BAN)(opts.self, opts.vac)) {
+    throw new Error("missing current verified refounding authority");
+  }
+  if (
+    opts.channelRekeys?.length && (!refoundAuthority(opts.state, PERM.MANAGE_CHANNELS)(opts.self) ||
+      !vacVerifier(opts.state, PERM.MANAGE_CHANNELS)(opts.self, opts.vac))
+  ) {
+    throw new Error("missing current verified bundled channel authority");
+  }
+  const recipients = [...new Set(opts.recipients)];
+  if (!recipients.includes(opts.self)) throw new Error("refounding recipients must include self");
+  signer = guardedSigner(signer, opts.self, opts.assertCurrent);
+  if (await signer.getPublicKey() !== opts.self) throw new Error("refounding signer does not match actor");
   const oldRoot = hexToBytes(material.community_root);
   const oldEpoch = material.root_epoch;
-  const newEpoch = oldEpoch + 1;
+  const newEpoch = nextEpochFor(oldEpoch);
   const cidBytes = hexToBytes(material.community_id);
   const newRoot = opts.newRoot ?? generateSecretKey();
+  const newControlRoot = opts.newControlRoot ?? generateSecretKey();
+  if (bytesToHex(newRoot) === bytesToHex(newControlRoot)) throw new Error("refounding roots must be independent");
+  const newSigner = controlSignerGroupKey(newControlRoot, cidBytes, newEpoch);
   const prevCommit = bytesToHex(epochKeyCommitment(oldEpoch, oldRoot));
 
   // 1. The root roll: per-recipient rekey blobs at the base-rekey address (keyed
   //    by the PRIOR root, so every current holder converges).
-  const plain = bytesToBase64(encodeWrappedKey(new Uint8Array(32), BigInt(newEpoch), newRoot));
   const blobs = [];
-  for (const pk of opts.recipients) {
-    const wrapped = await signer.nip44.encrypt(pk, plain);
+  for (const pk of recipients) {
+    // CORD-06 §1/§3; CORD-04 §3: keep membership never conveys staff capability.
+    const plain = bytesToBase64(
+      encodeBaseWrappedKey(
+        BigInt(newEpoch),
+        newRoot,
+        hexToBytes(newSigner.pk),
+        isCurrentStaff(opts.state, pk) ? newControlRoot : undefined,
+      ),
+    );
+    const wrapped = await signer.nip44!.encrypt(pk, plain);
     blobs.push({ locator: rekeyLocator(opts.self, pk, ROOT_SCOPE_HEX, BigInt(newEpoch)), wrapped });
   }
   const rekeyAddr = baseRekeyGroupKey(oldRoot, cidBytes, newEpoch);
@@ -421,14 +569,23 @@ export async function buildRefounding(
   const channelRekeyWraps: NostrEvent[] = [];
   const channelRekeyKeys: GroupKey[] = [];
   for (const { channel, recipients } of opts.channelRekeys ?? []) {
-    const cr = await buildChannelRekey(material, channel, signer, { recipients, self: opts.self, vac: opts.vac });
+    const cr = await buildChannelRekey(material, channel, signer, {
+      recipients,
+      self: opts.self,
+      vac: opts.vac,
+      assertCurrent: opts.assertCurrent,
+    });
     channelRekeyWraps.push(...cr.rekeyWraps);
     channelRekeyKeys.push(cr.rekeyKey);
   }
 
   // 2. Compaction: re-wrap each Control-Plane head's plaintext seal into the new
   //    epoch so members read current state without re-syncing from genesis.
-  const newControl = controlGroupKey(newRoot, cidBytes, newEpoch);
+  const next = rollForward(keys, newRoot, newEpoch, opts.self, opts.channels, {
+    control_pk: newSigner.pk,
+    control_root: bytesToHex(newControlRoot),
+  });
+  const newControl = next.control;
   const compactionWraps: NostrEvent[] = [];
   for (const head of opts.heads) {
     // CORD-06 §3: "If the Refounder cannot reliably fold all Control events, the
@@ -437,11 +594,12 @@ export async function buildRefounding(
     // returned, rather than silently skipping it and shipping a partial
     // compactionWraps set. buildRefounding is awaited before refound() publishes
     // anything, so this throw aborts the whole Refounding atomically.
-    if (!head.seal || head.sealKind !== PLAINTEXT_SEAL_KIND) {
+    if (!head.seal || head.sealKind !== PLAINTEXT_SEAL_KIND || !verifyWrappedEvent(structuredClone(head.seal))) {
       throw new Error("refounding aborted: control head cannot be folded into the new epoch");
     }
     try {
-      compactionWraps.push(rewrapSeal(head.seal, newControl.sk, newControl.convKey));
+      opts.assertCurrent?.();
+      compactionWraps.push(rewrapSeal(head.seal, newSigner.sk, newControl.convKey));
     } catch {
       throw new Error("refounding aborted: control head cannot be folded into the new epoch");
     }
@@ -450,12 +608,12 @@ export async function buildRefounding(
   // 3. Guestbook snapshot (best-effort, non-gating — CORD-02 §5).
   const newGuestbook = guestbookGroupKey(newRoot, cidBytes, newEpoch);
   const snapshotWraps: NostrEvent[] = [];
-  for (const factory of buildSnapshotFactories(opts.recipients, bytesToHex(generateSecretKey()))) {
+  for (const factory of buildSnapshotFactories(recipients, bytesToHex(generateSecretKey()))) {
     const wrap = await giftWrap(newGuestbook.sk, newGuestbook.convKey, signer)(await factory);
     snapshotWraps.push(wrap);
   }
 
-  const next = rollForward(keys, newRoot, newEpoch, opts.self, opts.channels);
+  opts.assertCurrent?.();
   return {
     rekeyWraps,
     channelRekeyWraps,
@@ -472,7 +630,12 @@ export async function buildRefounding(
 export type RekeyOutcome =
   | { kind: "adopt"; next: ConcordKeys; rotator: string; epoch: number; diagnostics?: RekeyCandidateDiagnostic[] }
   | { kind: "removed"; epoch: number; diagnostics?: RekeyCandidateDiagnostic[] }
-  | { kind: "none"; diagnostics?: RekeyCandidateDiagnostic[] };
+  | {
+    kind: "none";
+    diagnostics?: RekeyCandidateDiagnostic[];
+    /** Prior material plus validated parked evidence; current capabilities are unchanged. */
+    retainedMaterial?: JoinMaterial;
+  };
 
 /** Why one rekey candidate was parked or rejected. Bounded and value-free, so a
  *  client can surface or log it without leaking key material. */
@@ -486,6 +649,7 @@ export type RekeyDiagnosticReason =
   | "citation-mismatch"
   | "unauthorized"
   | "owner-citation"
+  | "paired-control-conflict"
   | "decrypt-failed";
 
 /** One non-adopted rekey candidate, explained. Rotation reads are total — an
@@ -498,18 +662,37 @@ export interface RekeyCandidateDiagnostic {
   status: "parked" | "rejected";
   /** Which check the candidate failed. */
   reason: RekeyDiagnosticReason;
-  /** The underlying thrown value, when one was caught. Carried for logging
-   *  only — never read as authority. */
+  /** Compatibility field for caller-authored diagnostics. Readers omit thrown
+   * values so decrypted material and signer error text cannot reach logs. */
   cause?: unknown;
+}
+
+/**
+ * Select parsed root-scope candidates for the material's next epoch (CORD-06 §2).
+ * Empty, malformed, channel-scoped and archived evidence cannot dispatch a base
+ * transition. This checks scope/epoch only; {@link readRekey} still checks authority
+ * and continuity before adopting a complete delivered capability record.
+ */
+export function currentBaseRekeys(material: JoinMaterial, events: Iterable<DecodedEvent>): DecodedEvent[] {
+  const nextEpoch = BigInt(material.root_epoch) + 1n;
+  return [...events].filter((event) => {
+    const parsed = parseRekeyResult(event);
+    return parsed.kind === "parsed" && parsed.value.scopeIdHex === ROOT_SCOPE_HEX &&
+      parsed.value.newEpoch === nextEpoch;
+  });
 }
 
 /**
  * Fold the rekey blobs at the next-epoch base-rekey address (CORD-06 §2/§3): a
  * complete, AUTHORIZED, continuity-checked root rotation carrying our blob means
- * adopt the new root (racing rotations converge on the lowest key); a complete
+ * adopt the complete root/control pair (races converge on the lowest read root); a complete
  * rotation with NO blob for us means we've been removed. Authority is the roster
  * (`isAuthorized`), never key possession. Pure over `(keys, signer)`; the caller
- * decides what to do with the outcome. Requires a NIP-44 signer.
+ * decides what to do with the outcome. Requires a NIP-44 signer. Optional
+ * `heldNext` protects an already-held next-epoch pair at this predecessor.
+ * Conflicting lowest-root control pairs park with retained evidence under the
+ * defensive D-13 policy; a strictly lower unambiguous pair may still win. This
+ * does not define a control-key comparator beyond CORD-06 §3's base ordering.
  */
 export async function readRekey(
   keys: ConcordKeys,
@@ -523,14 +706,73 @@ export async function readRekey(
     rotator: string,
     vac: [string, string, string] | undefined,
   ) => boolean | RotationAuthorityOutcome,
+  /** Already-held next epoch, anchored to this community/owner proof and predecessor. */
+  heldNext?: JoinMaterial,
 ): Promise<RekeyOutcome> {
   if (!signer.nip44) return { kind: "none" };
+  const retained: ValidatedRekeyCandidate[] = [];
+  const sameIdentity = (material: JoinMaterial): boolean =>
+    material.community_id === keys.material.community_id && material.owner === keys.material.owner &&
+    material.owner_salt === keys.material.owner_salt && material.root_epoch === keys.material.root_epoch + 1 &&
+    (material.prev_root === undefined || material.prev_root === keys.material.community_root);
+  const entries: HeldRootEntry[] = [
+    ...(keys.material.held_roots ?? []),
+    ...(heldNext && sameIdentity(heldNext)
+      ? [{
+        epoch: heldNext.root_epoch,
+        key: heldNext.community_root,
+        prev_root: keys.material.community_root,
+        refounder: heldNext.refounder,
+        ...(heldNext.control_pk !== undefined ? { control_pk: heldNext.control_pk } : {}),
+        ...(heldNext.control_root !== undefined ? { control_root: heldNext.control_root } : {}),
+      }]
+      : []),
+  ];
+  for (const entry of entries) {
+    if (entry.epoch !== keys.material.root_epoch + 1 || entry.prev_root !== keys.material.community_root) continue;
+    try {
+      // Saved read capability supplies no authority: recheck the exact citation
+      // and current shared predicate before considering retained evidence.
+      const root = hexToBytes(entry.key);
+      if (root.length !== 32 || (entry.candidate_id !== undefined && !entry.refounder)) continue;
+      // A held anchor protects its coordinate even on older saved records
+      // without attribution; this comparison actor never creates authority.
+      const actor = entry.refounder ?? keys.material.owner;
+      const authority = verifyVac?.(actor, entry.vac);
+      if (
+        entry.candidate_id !== undefined && (!isAuthorized(actor) || authority === false ||
+          (authority !== undefined && authority !== true && authority.kind !== "eligible"))
+      ) continue;
+      const bytes = new Uint8Array(entry.control_pk ? entry.control_root ? 136 : 104 : 72);
+      new DataView(bytes.buffer).setBigUint64(32, BigInt(entry.epoch), false);
+      bytes.set(root, 40);
+      if (entry.control_pk) {
+        const pk = hexToBytes(entry.control_pk);
+        if (pk.length !== 32) continue;
+        bytes.set(pk, 72);
+      }
+      if (entry.control_root) {
+        const secret = hexToBytes(entry.control_root);
+        if (secret.length !== 32 || !entry.control_pk) continue;
+        bytes.set(secret, 104);
+      }
+      retained.push({
+        key: root,
+        base: decodeBaseWrappedKey(bytes, BigInt(entry.epoch), hexToBytes(keys.material.community_id)),
+        rotator: actor,
+        candidateId: entry.candidate_id ?? "held",
+        ...(entry.vac ? { vac: entry.vac } : {}),
+      });
+    } catch { /* Invalid restored coordinates do not affect current material. */ }
+  }
   const scoped = await readRekeyScoped(
     {
       scopeIdHex: ROOT_SCOPE_HEX,
       scopeId: new Uint8Array(32),
       heldEpoch: keys.material.root_epoch,
       heldKey: hexToBytes(keys.material.community_root),
+      communityId: hexToBytes(keys.material.community_id),
+      retained,
       canRemoveSelf,
       verifyVac,
     },
@@ -539,10 +781,75 @@ export async function readRekey(
     self,
     signer,
   );
+  const complete = new Map<string, ValidatedRekeyCandidate>();
+  for (const candidate of scoped.kind === "removed" ? [] : scoped.candidates ?? []) {
+    const id = JSON.stringify([
+      candidate.candidateId,
+      bytesToHex(candidate.key),
+      candidate.base?.control_pk ? bytesToHex(candidate.base.control_pk) : undefined,
+    ]);
+    const old = complete.get(id);
+    complete.set(id, old?.base?.control_root ? old : candidate);
+  }
+  const evidence = [...complete.values()]
+    .filter((candidate) => candidate.candidateId !== "held").map((candidate): HeldRootEntry => ({
+      epoch: keys.material.root_epoch + 1,
+      key: bytesToHex(candidate.key),
+      refounder: candidate.rotator,
+      prev_root: keys.material.community_root,
+      candidate_id: candidate.candidateId,
+      ...(candidate.vac ? { vac: candidate.vac } : {}),
+      ...(candidate.base!.control_pk ? { control_pk: bytesToHex(candidate.base!.control_pk) } : {}),
+      ...(candidate.base!.control_root ? { control_root: bytesToHex(candidate.base!.control_root) } : {}),
+    }));
+  const withEvidence = (records: HeldRootEntry[]): ConcordKeys => ({
+    ...keys,
+    material: {
+      ...keys.material,
+      held_roots: [
+        ...(keys.material.held_roots ?? []).filter((old) =>
+          !records.some((entry) =>
+            entry.candidate_id === old.candidate_id && entry.control_pk === old.control_pk && entry.key === old.key
+          )
+        ),
+        ...records,
+      ],
+    },
+  });
   if (scoped.kind === "adopt") {
+    const losing = evidence.filter((candidate) =>
+      candidate.key !== bytesToHex(scoped.newKey) ||
+      candidate.control_pk !== (scoped.base?.control_pk ? bytesToHex(scoped.base.control_pk) : undefined)
+    );
+    let next = rollForward(
+      withEvidence(losing),
+      scoped.newKey,
+      scoped.epoch,
+      scoped.rotator,
+      channels,
+      scoped.base?.control_pk
+        ? {
+          control_pk: bytesToHex(scoped.base.control_pk),
+          ...(scoped.base.control_root ? { control_root: bytesToHex(scoped.base.control_root) } : {}),
+        }
+        : undefined,
+    );
+    if (
+      heldNext && sameIdentity(heldNext) && heldNext.community_root === next.material.community_root &&
+      heldNext.control_pk === next.material.control_pk
+    ) {
+      // Matching enrichment preserves the held epoch's original attribution,
+      // including absence on pre-field history, rather than inventing a minter.
+      const { refounder: _selectedActor, ...material } = next.material;
+      next = deriveConcordKeys(
+        { ...material, ...(heldNext.refounder !== undefined ? { refounder: heldNext.refounder } : {}) },
+        channels,
+        keys,
+      );
+    }
     return {
       kind: "adopt",
-      next: rollForward(keys, scoped.newKey, scoped.epoch, scoped.rotator, channels),
+      next,
       rotator: scoped.rotator,
       epoch: scoped.epoch,
       ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}),
@@ -551,7 +858,11 @@ export async function readRekey(
   if (scoped.kind === "removed") {
     return { kind: "removed", epoch: scoped.epoch, ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}) };
   }
-  return { kind: "none", ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}) };
+  return {
+    kind: "none",
+    ...(evidence.length ? { retainedMaterial: withEvidence(evidence).material } : {}),
+    ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}),
+  };
 }
 
 //
@@ -563,6 +874,8 @@ export async function readRekey(
 
 /** The held key + scope a rekey read is evaluated against. */
 interface ScopedHeld {
+  /** Complete base candidates revalidated by the base reader. */
+  retained?: ValidatedRekeyCandidate[];
   /** Lowercased 32-byte scope id hex: `ROOT_SCOPE_HEX` or the channel id. */
   scopeIdHex: string;
   /** The scope id bytes (zeros for root, channel id for a channel). */
@@ -571,6 +884,8 @@ interface ScopedHeld {
   heldEpoch: number;
   /** The key we currently hold for this scope. */
   heldKey: Uint8Array;
+  /** Present only for base-form validation (CORD-06 §1; CORD-02 §5). */
+  communityId?: Uint8Array;
   /**
    * Whether `rotator` is authorized to remove US specifically (CORD-04: holds the
    * bit AND strictly outranks us). Gates ONLY the `removed` outcome, never
@@ -597,9 +912,25 @@ interface ScopedHeld {
 }
 
 type ScopedRekeyOutcome =
-  | { kind: "adopt"; newKey: Uint8Array; rotator: string; epoch: number; diagnostics?: RekeyCandidateDiagnostic[] }
+  | {
+    kind: "adopt";
+    newKey: Uint8Array;
+    base?: BaseRekeyMaterial;
+    rotator: string;
+    epoch: number;
+    diagnostics?: RekeyCandidateDiagnostic[];
+    candidates?: ValidatedRekeyCandidate[];
+  }
   | { kind: "removed"; epoch: number; diagnostics?: RekeyCandidateDiagnostic[] }
-  | { kind: "none"; diagnostics?: RekeyCandidateDiagnostic[] };
+  | { kind: "none"; diagnostics?: RekeyCandidateDiagnostic[]; candidates?: ValidatedRekeyCandidate[] };
+
+interface ValidatedRekeyCandidate {
+  key: Uint8Array;
+  base?: BaseRekeyMaterial;
+  rotator: string;
+  candidateId: string;
+  vac?: [string, string, string];
+}
 
 /**
  * Resolve authorized, complete, continuous next-epoch rotations (CORD-06 §2/§3).
@@ -619,13 +950,20 @@ async function readRekeyScoped(
   const diagnostics: RekeyCandidateDiagnostic[] = [];
   const parsed = [...rekeyEvents].flatMap((event) => {
     const result = parseRekeyResult(event);
-    if (result.kind === "parsed") return [result.value];
-    diagnostics.push({ candidateId: event.wrapId, status: "rejected", reason: "malformed", cause: result.cause });
+    if (result.kind === "parsed") {
+      return result.value.scopeIdHex === held.scopeIdHex && result.value.newEpoch === heldEpoch + 1n
+        ? [result.value]
+        : [];
+    }
+    diagnostics.push({ candidateId: event.wrapId, status: "rejected", reason: "malformed" });
     return [];
   });
   const rotations = [];
   for (const set of groupRotations(parsed)) {
-    if (set.scopeIdHex !== held.scopeIdHex || set.newEpoch !== heldEpoch + 1n) continue;
+    if (!isAuthorized(set.rotator)) {
+      diagnostics.push({ candidateId: set.candidateId, status: "rejected", reason: "unauthorized" });
+      continue;
+    }
     if (!set.consistent) {
       diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "inconsistent" });
       continue;
@@ -641,10 +979,6 @@ async function readRekeyScoped(
         status: continuity.reason === "gap" ? "parked" : "rejected",
         reason: continuity.reason === "gap" ? "continuity-gap" : "continuity-fork",
       });
-      continue;
-    }
-    if (!isAuthorized(set.rotator)) {
-      diagnostics.push({ candidateId: set.candidateId, status: "rejected", reason: "unauthorized" });
       continue;
     }
     const authority = held.verifyVac?.(set.rotator, set.vac);
@@ -667,12 +1001,20 @@ async function readRekeyScoped(
     }
     rotations.push(set);
   }
-  const withDiagnostics = <T extends object>(outcome: T): T & { diagnostics?: RekeyCandidateDiagnostic[] } =>
-    diagnostics.length ? { ...outcome, diagnostics } : outcome;
-  if (rotations.length === 0) return withDiagnostics({ kind: "none" as const });
+  const withDiagnostics = <T extends object>(outcome: T): T & { diagnostics?: RekeyCandidateDiagnostic[] } => {
+    const unique = [
+      ...new Map(
+        diagnostics.map((
+          diagnostic,
+        ) => [JSON.stringify([diagnostic.candidateId, diagnostic.status, diagnostic.reason]), diagnostic]),
+      ).values(),
+    ].slice(0, 128);
+    return unique.length ? { ...outcome, diagnostics: unique } : outcome;
+  };
+  if (rotations.length === 0 && !held.retained?.length) return withDiagnostics({ kind: "none" as const });
 
   const targetEpoch = held.heldEpoch + 1;
-  const decryptable: { key: Uint8Array; rotator: string }[] = [];
+  const decryptable: ValidatedRekeyCandidate[] = [...(held.retained ?? [])];
   const noBlobRotators: string[] = []; // genuinely excluded from these sets — removal candidates
   let opaqueCompetitor = false; // no-blob OR decrypt-threw set: cannot be ranked
   let decryptThrew = false; // a blob at OUR locator decrypted-threw: positive keep-evidence, defer removal (D-06)
@@ -688,17 +1030,32 @@ async function readRekeyScoped(
       noBlobRotators.push(set.rotator);
       continue;
     }
+    let plain: string;
     try {
-      const plain = await signer.nip44!.decrypt(set.rotator, blob.wrapped);
-      const newKey = decodeWrappedKey(base64ToBytes(plain), held.scopeId, set.newEpoch);
-      decryptable.push({ key: newKey, rotator: set.rotator });
-    } catch (cause) {
-      // Blob found at our own locator but decrypt threw (D-06): positive
-      // evidence we're IN this set, outcome undetermined. Contributes ONLY to
-      // the ambiguity check below — never to removal, never to adoption.
+      plain = await signer.nip44!.decrypt(set.rotator, blob.wrapped);
+    } catch {
+      // A signer rejection is opaque keep-evidence, never absence (CORD-06 §2).
       opaqueCompetitor = true;
       decryptThrew = true;
-      diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "decrypt-failed", cause });
+      diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "decrypt-failed" });
+      continue;
+    }
+    try {
+      const bytes = base64ToBytes(plain);
+      if (bytesToBase64(bytes) !== plain) throw new Error("noncanonical wrapped key encoding");
+      const base = held.communityId ? decodeBaseWrappedKey(bytes, set.newEpoch, held.communityId) : undefined;
+      const newKey = base ? base.community_root : decodeWrappedKey(bytes, held.scopeId, set.newEpoch);
+      decryptable.push({
+        key: newKey,
+        ...(base ? { base } : {}),
+        rotator: set.rotator,
+        candidateId: set.candidateId,
+        ...(set.vac ? { vac: set.vac } : {}),
+      });
+    } catch {
+      // Successfully opened but invalid plaintext is deterministic rejection
+      // (CORD-06 §1). It supplies neither an opaque competitor nor removal.
+      diagnostics.push({ candidateId: set.candidateId, status: "rejected", reason: "malformed" });
     }
   }
 
@@ -707,11 +1064,35 @@ async function readRekeyScoped(
     for (const candidate of decryptable.slice(1)) {
       if (lowerKeyWins(winner.key, candidate.key) === candidate.key) winner = candidate;
     }
+    if (held.communityId) {
+      const lowest = decryptable.filter((candidate) => bytesToHex(candidate.key) === bytesToHex(winner.key));
+      const controlPk = (candidate: ValidatedRekeyCandidate): string =>
+        candidate.base!.control_pk
+          ? bytesToHex(candidate.base!.control_pk)
+          : controlGroupKey(candidate.key, held.communityId!, targetEpoch).pk;
+      // CORD-06 §3 orders read roots; accepted 04-CONTEXT D-13 parks
+      // an ambiguous lowest class. There is no control-key comparator.
+      if (new Set(lowest.map(controlPk)).size > 1) {
+        for (const candidate of lowest) {
+          diagnostics.push({ candidateId: candidate.candidateId, status: "parked", reason: "paired-control-conflict" });
+        }
+        return withDiagnostics({ kind: "none" as const, candidates: decryptable });
+      }
+      // A validated full record enriches only its exact matching coordinate.
+      winner = lowest.find((candidate) => candidate.base!.control_root !== undefined) ?? lowest[0];
+    }
     // D-10: an opaque competing fork means we cannot prove our decryptable
     // winner is the true global-lowest — defer rather than adopt a candidate
     // that might not be the winner.
-    if (opaqueCompetitor) return withDiagnostics({ kind: "none" as const });
-    return withDiagnostics({ kind: "adopt" as const, newKey: winner.key, rotator: winner.rotator, epoch: targetEpoch });
+    if (opaqueCompetitor) return withDiagnostics({ kind: "none" as const, candidates: decryptable });
+    return withDiagnostics({
+      kind: "adopt" as const,
+      newKey: winner.key,
+      ...(winner.base ? { base: winner.base } : {}),
+      rotator: winner.rotator,
+      epoch: targetEpoch,
+      candidates: decryptable,
+    });
   }
 
   // No decryptable candidate at all. A decrypt-throw at our own locator is
@@ -789,7 +1170,7 @@ export function deriveChannelKeys(material: JoinMaterial, channel: ChannelKey): 
     })),
   }));
 
-  const newEpoch = channel.epoch + 1;
+  const newEpoch = nextEpochFor(channel.epoch);
   const roots = [material.community_root, ...(material.held_roots ?? []).map((r) => r.key)];
   const seenRoot = new Set<string>();
   const nextRekey = roots
@@ -828,19 +1209,22 @@ export async function buildChannelRekey(
     priorRoot?: string;
     /** The rotator's own Grant citation (CORD-04 `vac`, D-08) — omitted for the owner. */
     vac?: [string, string, string];
+    /** Throws when bundled or standalone preparation becomes stale. */
+    assertCurrent?: () => void;
   },
 ): Promise<{ rekeyWraps: NostrEvent[]; next: ChannelKey; newEpoch: number; rekeyKey: GroupKey }> {
   if (!signer.nip44) throw new Error("this signer can't rotate keys (NIP-44 unsupported)");
+  signer = guardedSigner(signer, opts.self, opts.assertCurrent);
   const channelId = hexToBytes(channel.id);
   const oldEpoch = channel.epoch;
-  const newEpoch = oldEpoch + 1;
+  const newEpoch = nextEpochFor(oldEpoch);
   const newKey = opts.newKey ?? generateSecretKey();
   const prevCommit = bytesToHex(epochKeyCommitment(oldEpoch, hexToBytes(channel.key)));
 
   const plain = bytesToBase64(encodeWrappedKey(channelId, BigInt(newEpoch), newKey));
   const blobs = [];
-  for (const pk of opts.recipients) {
-    const wrapped = await signer.nip44.encrypt(pk, plain);
+  for (const pk of new Set(opts.recipients)) {
+    const wrapped = await signer.nip44!.encrypt(pk, plain);
     blobs.push({ locator: rekeyLocator(opts.self, pk, channel.id, BigInt(newEpoch)), wrapped });
   }
 

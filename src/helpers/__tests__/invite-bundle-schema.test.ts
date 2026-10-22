@@ -44,6 +44,7 @@ function baselineBundle(): InviteBundle {
     owner: OWNER,
     owner_salt: bytesToHex(OWNER_SALT),
     community_root: "cd".repeat(32),
+    control_pk: "12".repeat(32),
     root_epoch: 1,
     channels: [
       {

@@ -1,9 +1,50 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { PERM } from "../../types.ts";
-import type { CommunityState, JoinMaterial, Role } from "../../types.ts";
+import { hexToBytes } from "@noble/hashes/utils.js";
+import { PERM, VSK } from "../../types.ts";
+import type { Role } from "../../types.ts";
 import { canActOn, hasPerm, parsePermissions, permNames, refoundAuthority, resolveStanding } from "../permissions.ts";
+import { EditionFactory } from "../../factories/control.ts";
+import { createCommunity } from "../community.ts";
+import { foldControl } from "../control.ts";
+import { grantLocator } from "../crypto.ts";
+import { computeEditionHash } from "../editions.ts";
+import { decoded } from "./test-utils.ts";
+
+const OWNER = "ab".repeat(32);
+const ACTOR = "11".repeat(32);
+const ROLE = "22".repeat(32);
+
+async function authorityFixture() {
+  const { material } = await createCommunity({ ownerPubkey: OWNER, name: "Test", relays: [] });
+  const eid = grantLocator(hexToBytes(material.community_id), ACTOR);
+  const roleBody = {
+    role_id: ROLE,
+    name: "admin",
+    position: 1,
+    permissions: PERM.BAN.toString(),
+    scope: { kind: "server" },
+    color: 0,
+  };
+  const role = decoded(
+    await EditionFactory.create({ vsk: VSK.ROLE, eid: ROLE, version: 1, content: JSON.stringify(roleBody) }),
+    OWNER,
+  );
+  const grant = decoded(
+    await EditionFactory.create({
+      vsk: VSK.GRANT,
+      eid,
+      version: 1,
+      content: JSON.stringify({ member: ACTOR, role_ids: [ROLE] }),
+    }),
+    OWNER,
+  );
+  const hash = computeEditionHash({ vsk: VSK.GRANT, eid, version: 1, content: grant.rumor.content });
+  const pin: [string, string, string] = [eid, "1", hash];
+  const state = foldControl([role, grant], material);
+  return { material, eid, role, roleBody, grant, pin, state };
+}
 
 describe("permissions", () => {
   it("parses and tests bits", () => {
@@ -65,7 +106,7 @@ describe("permissions", () => {
     expect(canActOn(alice, bob, PERM.KICK)).toBe(false); // no authority left
   });
 
-  it("refoundAuthority: owner or a BAN-holder may rotate the root", () => {
+  it("refoundAuthority: owner or a BAN-holder may rotate the root", async () => {
     const roles = new Map<string, Role>([
       [
         "ban",
@@ -90,24 +131,14 @@ describe("permissions", () => {
         },
       ],
     ]);
-    const state = {
-      material: { owner: "owner" } as JoinMaterial,
-      channels: [],
-      roles: [...roles.values()],
-      grants: new Map<string, string[]>([
-        ["alice", ["ban"]],
-        ["bob", ["mod"]],
-      ]),
-      banlist: new Set<string>(),
-      inviteLinks: new Set<string>(),
-      members: new Set<string>(),
-      dissolved: false,
-    } satisfies CommunityState;
-
+    const { state } = await authorityFixture();
     const canRotate = refoundAuthority(state);
-    expect(canRotate("owner")).toBe(true); // owner
-    expect(canRotate("alice")).toBe(true); // holds BAN
-    expect(canRotate("bob")).toBe(false); // only KICK
-    expect(canRotate("carol")).toBe(false); // roleless
+    expect(canRotate(OWNER)).toBe(true);
+    expect(canRotate(ACTOR)).toBe(true);
+    // The pure standing helper remains valid for a KICK-only role; it cannot rotate.
+    expect(hasPerm(resolveStanding("bob", "owner", roles, new Map([["bob", ["mod"]]])).permissions, PERM.BAN)).toBe(
+      false,
+    );
+    expect(canRotate("33".repeat(32))).toBe(false);
   });
 });

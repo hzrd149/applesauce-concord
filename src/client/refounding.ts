@@ -1,6 +1,9 @@
 import { mergeRelaySets, normalizeRelayUrl } from "applesauce-core/helpers/relays";
 import type { PublishResponse } from "applesauce-relay";
 import type { RefoundingPlan } from "../helpers/keys.ts";
+import type { GroupKey } from "../helpers/crypto.ts";
+import type { ChannelKey, JoinMaterial } from "../types.ts";
+import type { NostrEvent } from "applesauce-core/helpers/event";
 
 /** The four document kinds a Refounding publishes (CORD-06 §3). The two rekeys and the
  *  control compaction are mandatory; the guestbook snapshot is attempted afterwards and
@@ -98,10 +101,44 @@ export interface RefoundingResult {
 
 /** How far a persisted Refounding got, so an interrupted one resumes at the right step
  *  instead of republishing work that already reached a common majority. */
-export type PendingRefoundingStage = "prepared" | "mandatory-confirmed" | "adopted" | "snapshot-attempted";
+export type PendingRefoundingStage =
+  | "prepared"
+  | "root-confirmed"
+  | "mandatory-confirmed"
+  | "adopted"
+  | "snapshot-attempted";
 
 /** Complete, signed Refounding operation persisted between process lifetimes. */
 export interface PendingRefoundingRecord {
+  /** Immutable signed channel successors prepared on the committed winning chain (CORD-06 §3). */
+  channelRepairs?: Array<{
+    /** Complete winning base material at preparation; never the losing parent's pair. */
+    winner: JoinMaterial;
+    /** Independent channel continuity point on that chain. */
+    predecessor: ChannelKey;
+    /** Original losing-branch secret at the successor channel epoch. */
+    next: ChannelKey;
+    /** Exact address used to seal and sign these artifacts. */
+    rekeyKey: GroupKey;
+    /** Original signed envelopes, preserved unchanged on every retry. */
+    wraps: NostrEvent[];
+    /** Actual normalized protocol relay acknowledgements. */
+    evidence: RefoundingArtifactEvidence[];
+    /** Confirmation is durable before channel material is committed. */
+    stage: "prepared" | "confirmed" | "adopted";
+  }>;
+  /** Normalized protocol membership captured once; transport extras never count. */
+  protocolRelays?: string[];
+  /** Captured authority/material and recipient identities, protected with the signed operation. */
+  preparation?: {
+    fingerprint: string;
+    request: string;
+    recipients: Array<{ pubkey: string; staff: boolean }>;
+    excluded: string[];
+    channelIds: string[];
+  };
+  /** A durable write completed after invalidation; this operation must not resume automatically. */
+  blocked?: "stale-preparation";
   /** Record schema version. Anything else is refused on load rather than guessed at. */
   version: 1;
   /** The community this Refounding belongs to; checked on load so one community's record

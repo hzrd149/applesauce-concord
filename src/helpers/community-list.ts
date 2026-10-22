@@ -12,7 +12,8 @@ import {
   unlockHiddenContent,
 } from "applesauce-core/helpers";
 
-import type { CommunityListCommunity, CommunityTombstone, JoinMaterial } from "../types.ts";
+import type { CommunityListCommunity, CommunityTombstone, HeldRootEntry, JoinMaterial } from "../types.ts";
+import { controlKeyFor } from "./crypto.ts";
 
 /** Concord community list kind (CORD-02 §8). */
 export const COMMUNITY_LIST_KIND = 13302;
@@ -115,21 +116,139 @@ function sortKeys(value: unknown): unknown {
 /** Higher root_epoch wins; tie → lexicographically-lowest canonical bytes. */
 function freshest(a: JoinMaterial, b: JoinMaterial): JoinMaterial {
   if (a.root_epoch !== b.root_epoch) return a.root_epoch > b.root_epoch ? a : b;
-  return canonicalJson(a) <= canonicalJson(b) ? a : b;
+  const selected = canonicalJson(a) <= canonicalJson(b) ? a : b;
+  return preserveHeldControl(selected, selected === a ? b : a);
 }
 /** Lower root_epoch wins; tie → lowest canonical bytes (the backfill anchor). */
 function earliest(a: JoinMaterial, b: JoinMaterial): JoinMaterial {
   if (a.root_epoch !== b.root_epoch) return a.root_epoch < b.root_epoch ? a : b;
-  return canonicalJson(a) <= canonicalJson(b) ? a : b;
+  const selected = canonicalJson(a) <= canonicalJson(b) ? a : b;
+  return preserveHeldControl(selected, selected === a ? b : a);
 }
 
-function mergeCommunity(x: CommunityListCommunity, y: CommunityListCommunity): CommunityListCommunity {
+/** CORD-02 §5/§8: retain a held staff root only for the exact same split coordinate. */
+function preserveHeldControl(selected: JoinMaterial, held: JoinMaterial): JoinMaterial {
+  if (
+    !Object.hasOwn(selected, "control_pk") || !Object.hasOwn(held, "control_pk") ||
+    selected.community_id !== held.community_id || selected.owner !== held.owner ||
+    selected.owner_salt !== held.owner_salt || selected.community_root !== held.community_root ||
+    selected.root_epoch !== held.root_epoch || selected.control_pk !== held.control_pk
+  ) return selected;
+  for (const candidate of [selected, held]) {
+    if (!Object.hasOwn(candidate, "control_root")) continue;
+    try {
+      if (controlKeyFor(candidate).signing) {
+        return selected.control_root === candidate.control_root
+          ? selected
+          : { ...selected, control_root: candidate.control_root };
+      }
+    } catch {
+      // A malformed capability cannot interrupt other memberships or contribute a secret.
+    }
+  }
+  return selected;
+}
+
+function mergeCommunity(
+  x: CommunityListCommunity,
+  y: CommunityListCommunity,
+  preserveCurrent = false,
+): CommunityListCommunity {
+  let current = freshest(x.current, y.current);
+  let conflictingHeldPair = false;
+  const sameIdentity = x.current.community_id === y.current.community_id && x.current.owner === y.current.owner &&
+    x.current.owner_salt === y.current.owner_salt;
+  // CORD-06 §3 / CORD-02 §8: a durable owning-device coordinate is an
+  // established selection, never a new candidate chosen by document bytes.
+  if (
+    preserveCurrent && sameIdentity && x.current.root_epoch === y.current.root_epoch &&
+    (x.current.community_root === y.current.community_root ||
+      (x.current.prev_root !== undefined && x.current.prev_root === y.current.prev_root))
+  ) {
+    current = x.current.community_root === y.current.community_root && x.current.control_pk === y.current.control_pk
+      ? preserveHeldControl(current, x.current)
+      : x.current;
+    const conflict = [x.current, y.current].some((source) =>
+      (source.community_root === x.current.community_root && source.control_pk !== x.current.control_pk) ||
+      source.held_roots?.some((entry) =>
+        entry.epoch === x.current.root_epoch && entry.key === x.current.community_root &&
+        entry.control_pk !== x.current.control_pk
+      )
+    );
+    if (conflict) {
+      conflictingHeldPair = true;
+      const { control_root: _root, ...read } = current;
+      current = { ...read, ...(x.current.control_root !== undefined ? { control_root: x.current.control_root } : {}) };
+    }
+  }
+  const seed = earliest(x.seed, y.seed);
+  const retainHistory = (selected: JoinMaterial, anchor = false): JoinMaterial => {
+    const records = new Map<string, HeldRootEntry>();
+    for (const source of [x.current, x.seed, y.current, y.seed]) {
+      if (
+        source.community_id !== selected.community_id || source.owner !== selected.owner ||
+        source.owner_salt !== selected.owner_salt
+      ) continue;
+      const entries = [...(source.held_roots ?? [])];
+      if (
+        !anchor && source.prev_root !== undefined && (source.root_epoch !== selected.root_epoch ||
+          source.community_root !== selected.community_root || source.control_pk !== selected.control_pk)
+      ) {
+        entries.push({
+          epoch: source.root_epoch,
+          key: source.community_root,
+          prev_root: source.prev_root,
+          ...(source.refounder !== undefined ? { refounder: source.refounder } : {}),
+          ...(source.control_pk !== undefined ? { control_pk: source.control_pk } : {}),
+          ...(source.control_root !== undefined ? { control_root: source.control_root } : {}),
+        });
+      }
+      for (const entry of entries) {
+        if (anchor && entry.epoch >= selected.root_epoch) continue;
+        try {
+          const { control_pk: _pk, control_root: _root, ...base } = selected;
+          controlKeyFor({
+            ...base,
+            community_root: entry.key,
+            root_epoch: entry.epoch,
+            ...(entry.control_pk !== undefined ? { control_pk: entry.control_pk } : {}),
+            ...(entry.control_root !== undefined ? { control_root: entry.control_root } : {}),
+          });
+          // CORD-06 §3: keep provisional evidence distinct from established
+          // history; its identifier/provenance must never become a held anchor.
+          const id = canonicalJson([
+            entry.epoch,
+            entry.key,
+            entry.control_pk,
+            entry.prev_root,
+            entry.candidate_id,
+            entry.vac,
+            entry.refounder,
+          ]);
+          const old = records.get(id);
+          const best = !old || canonicalJson(entry) < canonicalJson(old) ? entry : old;
+          records.set(id, {
+            ...best,
+            ...(old?.control_root || entry.control_root
+              ? { control_root: old?.control_root ?? entry.control_root }
+              : {}),
+          });
+        } catch { /* Malformed saved capability cannot abort this total merge. */ }
+      }
+    }
+    if (!records.size && !Object.hasOwn(selected, "held_roots")) return selected;
+    const history = [...records.values()].sort((a, b) =>
+      b.epoch - a.epoch || canonicalJson(a).localeCompare(canonicalJson(b))
+    );
+    // A seed without history remains the original backfill anchor.
+    return { ...selected, held_roots: history };
+  };
   return {
     ...x,
     ...y,
     community_id: x.community_id,
-    current: freshest(x.current, y.current),
-    seed: earliest(x.seed, y.seed),
+    current: retainHistory(conflictingHeldPair ? current : preserveHeldControl(current, seed)),
+    seed: retainHistory(preserveHeldControl(seed, current), true),
     added_at: Math.max(x.added_at, y.added_at),
   };
 }
@@ -138,14 +257,23 @@ function mergeCommunity(x: CommunityListCommunity, y: CommunityListCommunity): C
  * Deterministically merge two arrays of communities — commutative, idempotent,
  * nothing deleted. The community_id is the merge key: `current` keeps the
  * freshest snapshot, `seed` the earliest, and `added_at` the newest add
- * (CORD-02 §8).
+ * (CORD-02 §8). With `preserveCurrent`, the first array's established same-epoch
+ * coordinate is retained at matching read roots or known predecessor continuity;
+ * this directional owning-device mode never chooses protocol candidates.
  */
-export function mergeCommunities(a: CommunityListCommunity[], b: CommunityListCommunity[]): CommunityListCommunity[] {
+export function mergeCommunities(
+  a: CommunityListCommunity[],
+  b: CommunityListCommunity[],
+  preserveCurrent: boolean = false,
+): CommunityListCommunity[] {
   const communities = new Map<string, CommunityListCommunity>();
   for (const e of [...(a ?? []), ...(b ?? [])]) {
     if (!e || typeof e.community_id !== "string") continue;
     const prev = communities.get(e.community_id);
-    communities.set(e.community_id, prev ? mergeCommunity(prev, e) : e);
+    communities.set(
+      e.community_id,
+      prev ? mergeCommunity(prev, e, preserveCurrent) : e.current && e.seed ? mergeCommunity(e, e) : e,
+    );
   }
   return [...communities.values()].sort((x, y) => x.community_id.localeCompare(y.community_id));
 }

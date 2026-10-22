@@ -1,6 +1,6 @@
 # Messaging
 
-A `ConcordCommunity` exposes its channels as a reactive list and each channel's decrypted messages as a rumor store.
+A `ConcordCommunity` exposes its channels as a reactive list and each channel's decrypted inputs as a filtered timeline.
 This page covers reading channels, rendering messages (with edits, deletes, reactions and attachments), and every send
 method on the community.
 
@@ -12,7 +12,7 @@ All examples assume a running `community` from [`client.joinByLink`, `client.get
 `community.channels$` emits the community's live channels. Deleted channels never appear. Each entry is a `ChannelView`,
 which is the folded `ChannelMetadata` plus one client-local flag:
 
-- `channel_id` (`string`): stable id. Pass it to every send method and to `channelStore()`.
+- `channel_id` (`string`): stable id. Pass it to every send method and to `channelTimeline()`.
 - `name` (`string`): display name.
 - `private` (`boolean`): private channels have their own key. Only members who hold that key can read.
 - `custom` (`Record<string, unknown>?`): client-defined extensions.
@@ -61,10 +61,15 @@ longer decrypt.
 
 ## Reading messages
 
-`community.channelStore(channelId)` returns that channel's rumor store, a `ConcordRumorStore` (either an applesauce
-`RumorStore` or an `AsyncRumorStore`). Public and private channels work the same way. The store holds **decrypted,
-author-verified rumors** that passed the channel and epoch binding check. You read it through the standard applesauce
-store API: `timeline(filters)`, `model(...)`, `getTimeline(...)` and so on.
+Use `community.channelTimeline(channelId, filters = [{}])` for public and private channel rendering. It emits
+**decrypted, author-verified rumors** that passed the channel and epoch binding check, excluding currently banned
+authors from every requested kind. Current bans refilter cached history even when no new chat arrives. With no filters,
+every kind is included; request all kinds needed by your projection, including edits, reactions and deletion requests.
+
+`community.channelStore(channelId)` remains the raw `ConcordRumorStore` (an applesauce `RumorStore` or
+`AsyncRumorStore`) for diagnostics/history. Its standard `timeline(filters)`, `model(...)` and `getTimeline(...)` APIs
+include banned authors. Do not feed raw effects into a renderer or destructively remove raw history in response to their
+deletion requests.
 
 The library does not include a chat fold, so you choose which kinds to render:
 
@@ -96,19 +101,16 @@ An edit is a separate kind `3302` rumor. The original message stays in the store
 - `isValidEdit`, `getEditTarget` and `getEditText` from `/helpers` read the fields for you.
 
 ```ts
-import { combineLatest, map, type Observable } from "rxjs";
+import { map, type Observable } from "rxjs";
 import type { Rumor } from "@applesauce/concord";
 import { EDIT_KIND, getEditTarget, getEditText, isValidEdit, rumorMs } from "@applesauce/concord/helpers";
 
 type ChatRow = { rumor: Rumor; text: string; edited: boolean };
 
-const store = community.channelStore(channelId);
-
-const rows$: Observable<ChatRow[]> = combineLatest([
-  store.timeline([{ kinds: [9] }]),
-  store.timeline([{ kinds: [EDIT_KIND] }]),
-]).pipe(
-  map(([messages, edits]) => {
+const rows$: Observable<ChatRow[]> = community.channelTimeline(channelId, [{ kinds: [9, EDIT_KIND] }]).pipe(
+  map((inputs) => {
+    const messages = inputs.filter((r) => r.kind === 9);
+    const edits = inputs.filter((r) => r.kind === EDIT_KIND);
     const byId = new Map(messages.map((m) => [m.id, m]));
     const latest = new Map<string, Rumor>();
     for (const edit of edits) {
@@ -132,15 +134,16 @@ const rows$: Observable<ChatRow[]> = combineLatest([
 
 How a kind `5` delete is applied depends on who sent it:
 
-- **Author deletes**: the rumor store applies these itself. If the delete's author is the message's author, the message
-  disappears from every `timeline()`. If the same message arrives again later, the store ignores it. You do not need to
-  do anything.
-- **Moderator deletes**: a member with `PERM.MANAGE_MESSAGES` may delete other members' messages, but the store does
-  **not** apply cross-author deletes. Hide these yourself, and only after checking that the deleter holds the permission
-  and strictly outranks the author.
+- **Author deletes**: hide the target when an eligible delete's author matches the message's author.
+- **Moderator deletes**: hide another member's message only after checking that the deleter currently holds
+  `PERM.MANAGE_MESSAGES` and strictly outranks the author.
+
+The client retains authenticated kind `5` requests alongside messages without applying the upstream store's delete
+manager. Apply deletes to your rendering projection using filtered inputs. This keeps banned deletion requests from
+removing history before filtering, and lets current bans or authority changes invalidate cached effects.
 
 ```ts
-import { map } from "rxjs";
+import { combineLatest, map } from "rxjs";
 import { PERM } from "@applesauce/concord";
 
 function canDeleteFor(deleter: string, author: string): boolean {
@@ -148,20 +151,34 @@ function canDeleteFor(deleter: string, author: string): boolean {
   return community.admin.hasPerm(deleter, PERM.MANAGE_MESSAGES, community.standingOf(author).position);
 }
 
-// rumor id -> deleter. Combine with the message timeline and drop rows where canDeleteFor(deleter, row.pubkey).
-const deleteRequests$ = store.timeline([{ kinds: [5] }]).pipe(
-  map((deletes) => {
-    const requested = new Map<string, string>();
-    for (const del of deletes) {
-      for (const tag of del.tags) if (tag[0] === "e") requested.set(tag[1], del.pubkey);
+// Rebuild visibility from one filtered input snapshot and current authority.
+const visibleMessages$ = combineLatest([
+  community.channelTimeline(channelId, [{ kinds: [9, 5] }]),
+  community.state$,
+]).pipe(
+  map(([inputs]) => {
+    const messages = inputs.filter((r) => r.kind === 9);
+    const byId = new Map(messages.map((r) => [r.id, r]));
+    const hidden = new Set<string>();
+    for (const del of inputs.filter((r) => r.kind === 5)) {
+      for (const tag of del.tags) {
+        if (tag[0] !== "e") continue;
+        const target = byId.get(tag[1]);
+        if (target && canDeleteFor(del.pubkey, target.pubkey)) hidden.add(target.id);
+      }
     }
-    return requested;
+    return messages.filter((r) => !hidden.has(r.id));
   }),
 );
 ```
 
-Evaluate the permission check against current state, because roles can change. You can re-run it whenever
-`community.roles$` or `community.grants$` emits.
+Evaluate the permission check against current state, because roles, Grants, bans and verification readiness can change.
+The `state$` input above triggers reevaluation without new chat traffic. Recompute from retained inputs instead of
+keeping a permanent tombstone map. Combine this with the edit/reaction projection when building your full chat view.
+
+For a manual decoder or custom store, preserve kind `5` as authenticated input before projection too. Calling an
+upstream `RumorStore.add(delete)` directly invokes its delete manager and does not retain the request; the filtered
+model cannot restore a message already discarded that way. Client ingestion handles this retention for you.
 
 A delete removes the message from what members see. It does not erase anything from relays: the encrypted wrap stays
 there.
@@ -174,7 +191,14 @@ there.
   timeline with a quote card.
 - **Threads**: kind `11` is a forum thread root, and kind `1111` comments hang off a root. Uppercase `E`/`K`/`P` tags
   identify the thread root, and lowercase `e`/`k`/`p` tags identify the immediate parent. Load a thread with
-  `store.timeline([{ kinds: [1111], "#E": [rootId] }])`.
+  `community.channelTimeline(channelId, [{ kinds: [1111], "#E": [rootId] }])`.
+
+```ts
+const reactions$ = community.channelTimeline(channelId, [{ kinds: [7] }]);
+const threadRoots$ = community.channelTimeline(channelId, [{ kinds: [11] }]);
+```
+
+Rebuild reaction groups from each emission; a ban removes cached reactions without another reaction arriving.
 
 ### Typing indicators
 
@@ -186,7 +210,7 @@ exclude your own pubkey:
 import { map } from "rxjs";
 import { rumorMs, TYPING_KIND } from "@applesauce/concord/helpers";
 
-const typing$ = store.timeline([{ kinds: [TYPING_KIND] }]).pipe(
+const typing$ = community.channelTimeline(channelId, [{ kinds: [TYPING_KIND] }]).pipe(
   map((rumors) => {
     const cutoff = Date.now() - 5_000;
     return new Set(rumors.filter((r) => rumorMs(r) > cutoff && r.pubkey !== community.pubkey).map((r) => r.pubkey));
@@ -194,7 +218,7 @@ const typing$ = store.timeline([{ kinds: [TYPING_KIND] }]).pipe(
 );
 ```
 
-`typing$` only re-emits when a new indicator arrives. To make entries expire without new traffic, combine it with an
+`typing$` re-emits on indicator or ban changes. To make entries expire without new traffic, combine it with an
 `interval`.
 
 ## Sending

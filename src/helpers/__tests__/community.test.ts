@@ -2,6 +2,7 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { createCommunity, deriveKeys, verifyOwner } from "../community.ts";
+
 import {
   CORD_METADATA_CAPS,
   multiByteStringOfBytes,

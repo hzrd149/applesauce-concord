@@ -5,20 +5,24 @@
 // community epoch walk. This mirrors ConcordCommunity's shape — derive keys →
 // route decoded wraps into a RumorStore → epoch-atomic sync → live subscription →
 // follow channel Rekeys — scoped to a single channel. It carries no fold logic:
-// consumers read its `store` with the standard timeline/model API.
+// consumers read ban-aware `timeline()` inputs and retain `store` for diagnostics.
 
 import type { Debugger, EventStore } from "applesauce-core";
 import {
   BehaviorSubject,
   combineLatest,
   type Observable,
+  of,
+  ReplaySubject,
   shareReplay,
   type Subject,
   type Subscription,
   switchMap,
+  takeUntil,
 } from "rxjs";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
 import type { ISigner } from "applesauce-signers";
 import type { RelayPool } from "applesauce-relay";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
@@ -33,8 +37,10 @@ import {
   type PlaneInfo,
   readChannelRekey,
 } from "../helpers/keys.ts";
-import { decodeWrapCached, EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
+import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
+import { decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
 import { checkChatBinding } from "../helpers/chat.ts";
+import { retainChannelInput } from "./channel-input.ts";
 import type {
   ChannelKey,
   ConcordPrivateChannelStatus,
@@ -46,6 +52,7 @@ import type { ConcordRumorStore } from "./storage.ts";
 import { syncAuthors } from "./sync.ts";
 import { channelLiveAuthors, type ChannelSyncContext, syncChannelEpochs } from "./channel-sync.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "./rotation.ts";
+import { ConcordChatTimelineModel } from "../models/chat.ts";
 
 /** Options for a {@link ConcordPrivateChannel}, wired by {@link ConcordCommunity}. */
 export interface ConcordPrivateChannelOptions {
@@ -64,6 +71,11 @@ export interface ConcordPrivateChannelOptions {
   eventStore: EventStore;
   /** The `channel:<id>` rumor store (owned by the community's store factory). */
   store: ConcordRumorStore;
+  /** Current resolved community bans for {@link ConcordPrivateChannel.timeline}.
+   * Community-managed engines receive the parent's current ban stream. A standalone
+   * engine must supply and maintain this source to enforce bans; omission explicitly
+   * uses an empty ban set and performs no author exclusion. */
+  bans?: Observable<ReadonlySet<string>>;
   /** The channel's protocol relay set. Keeps its exact current meaning — never
    *  mutated, reassigned, or widened by `extraRelays` (D-14). */
   relays: string[];
@@ -80,6 +92,12 @@ export interface ConcordPrivateChannelOptions {
   /** May `rotator` rotate this channel at all — holds `MANAGE_CHANNELS` (CORD-04).
    *  Gates adoption and validity. */
   isAuthorized: (rotator: string) => boolean;
+  /** Current authority/evidence notifications retry retained rekeys without a
+   * retransmission. Standalone callbacks must check current bans, unsuspended
+   * permission support, strict removal rank and exact historical Grant pins.
+   * Return snapshot-bound callbacks (for example via getters) so a decision's
+   * callbacks remain coherent across asynchronous blob decryption. */
+  authorityChanges?: Observable<unknown>;
   /** May `rotator` remove US from the channel — `MANAGE_CHANNELS` AND strictly
    *  outranks us (CORD-04). Gates only the removal outcome, so an under-ranked
    *  manager can't sever us. When omitted, any authorized rotator may remove us. */
@@ -108,7 +126,7 @@ export interface ConcordPrivateChannelOptions {
  * The sub-community engine for one private channel. A private channel is keyed
  * independently of the community root (CORD-03) at its own epoch, so it syncs and rotates
  * on its own lifecycle rather than inside the community epoch walk. Carries no fold logic:
- * consumers read {@link store} with the standard timeline/model API.
+ * consumers read {@link timeline} for ban-aware inputs and {@link store} for raw diagnostics.
  */
 export class ConcordPrivateChannel {
   /** The channel's current epoch (bumps on each adopted Rekey). */
@@ -139,6 +157,8 @@ export class ConcordPrivateChannel {
    *  constructor — never re-`.extend()`d per wrap. */
   private readonly decodeLog: Debugger;
   private readonly opts: ConcordPrivateChannelOptions;
+  private readonly timelineDisposed$ = new ReplaySubject<void>(1);
+  private readonly bans: Observable<ReadonlySet<string>>;
   /** The per-engine transport-only extras holder (D-04) — merges into every
    *  network target this engine dials; `opts.relays` itself is never touched. */
   private readonly extras: ExtraRelays;
@@ -156,7 +176,9 @@ export class ConcordPrivateChannel {
    *  channel has ever gone live cannot prematurely open its socket, and a real
    *  later change re-derives the merged set via `openLive()`'s own widened
    *  churn guard (Pitfall 4). */
-  private extrasSub: Subscription;
+  private extrasSub?: Subscription;
+  private authoritySub?: Subscription;
+  private authorityNotificationQueued = false;
   private liveAuthors = "";
   private rotation!: RotationCoordinator<ChannelKey>;
   private started = false;
@@ -170,6 +192,9 @@ export class ConcordPrivateChannel {
     this.syncLog = this.log.extend("sync");
     this.decodeLog = this.syncLog.extend("decode");
     this.opts = options;
+    this.bans = (options.bans ?? of<ReadonlySet<string>>(new Set<string>())).pipe(
+      takeUntil(this.timelineDisposed$),
+    );
     // Seed extras before deriving status observables. If construction fails,
     // release this subscription only: the rest of the instance may be uninitialized.
     this.extras = new ExtraRelays(options.extraRelays);
@@ -216,7 +241,17 @@ export class ConcordPrivateChannel {
       this.extrasSub = this.extras.relays$.subscribe(() => {
         if (!this.disposed && this.liveSub) this.openLive();
       });
+      this.authoritySub = options.authorityChanges?.subscribe(() => {
+        if (this.disposed || this.phase$.value !== "live" || this.authorityNotificationQueued) return;
+        this.authorityNotificationQueued = true;
+        queueMicrotask(() => {
+          this.authorityNotificationQueued = false;
+          if (!this.disposed && this.phase$.value === "live") this.rotation.notify();
+        });
+      });
     } catch (err) {
+      this.authoritySub?.unsubscribe();
+      this.extrasSub?.unsubscribe();
       this.extras.dispose();
       throw err;
     }
@@ -227,9 +262,19 @@ export class ConcordPrivateChannel {
     return this.channelKey.id;
   }
 
-  /** The channel's message rumor store — read with `.timeline([{ kinds: [9] }])`. */
+  /** The channel's raw diagnostic rumor store, including banned authors.
+   * Use {@link timeline} for ban-aware inputs to rendering and effect folds. */
   get store(): ConcordRumorStore {
     return this.opts.store;
+  }
+
+  /** Ban-aware retained channel inputs using the supplied current bans source.
+   * Standalone engines without `options.bans` exclude no authors. Include every
+   * kind needed by downstream message/edit/reaction/delete folds.
+   * @param filters Nostr filters, defaulting to every kind.
+   */
+  timeline(filters: Filter[] = [{}]): Observable<Rumor[]> {
+    return this.store.model(ConcordChatTimelineModel, this.bans, filters).pipe(takeUntil(this.timelineDisposed$));
   }
 
   /** Walk the channel to its tip (message planes + forward Rekeys), then open live. */
@@ -252,8 +297,11 @@ export class ConcordPrivateChannel {
    *  community's store factory and deliberately outlives this engine. */
   dispose(): void {
     this.disposed = true;
+    this.timelineDisposed$.next();
+    this.timelineDisposed$.complete();
     this.liveSub?.unsubscribe();
-    this.extrasSub.unsubscribe();
+    this.extrasSub?.unsubscribe();
+    this.authoritySub?.unsubscribe();
     this.extras.dispose();
     this.rotation.dispose();
     // The store is owned by the community's store factory — not disposed here.
@@ -280,6 +328,7 @@ export class ConcordPrivateChannel {
         this.openLive();
       }
       this.phase$.next("live");
+      this.rotation.notify();
       this.log("channel epoch walk complete tip_epoch=%d", this.channelKey.epoch);
     } catch (err) {
       if (this.disposed) return;
@@ -322,9 +371,10 @@ export class ConcordPrivateChannel {
    *  to decode is logged rather than thrown — a single bad wrap must not stop the stream. */
   private async onWrap(event: NostrEvent): Promise<void> {
     const info = this.keys.planes.get(event.pubkey);
-    if (!info) return;
-    const canonical = (await Promise.resolve(this.opts.eventStore.add(event))) ?? event;
-    const decoded = decodeWrapCached(canonical, info.convKey);
+    if (!info || !verifyReceiveEnvelope(event)) return;
+    const canonical = await Promise.resolve(this.opts.eventStore.add(event));
+    if (!canonical || canonical.pubkey !== event.pubkey) return;
+    const decoded = decodeReceivedWrap(canonical, info);
     if (decoded) {
       await this.route(info, decoded);
     } else {
@@ -350,7 +400,7 @@ export class ConcordPrivateChannel {
       if (!checkChatBinding(decoded.rumor.tags, this.channelId, info.epoch ?? this.channelKey.epoch)) return;
       // `.add` is sync for an in-memory store and a Promise for an async-database-backed one;
       // state derives reactively from `insert$`, so fire-and-forget while surfacing errors.
-      await Promise.resolve(this.opts.store.add(decoded.rumor));
+      await retainChannelInput(this.opts.store, decoded.rumor);
     } else if (info.type === "rekey") {
       this.rekeyEvents.set(decoded.wrapId, decoded);
       this.rotation.notify();

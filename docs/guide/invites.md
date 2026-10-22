@@ -10,13 +10,16 @@ All client APIs below come from `@applesauce/concord/client`; helpers from `@app
 
 ## What an invite carries
 
-Both delivery methods hand over the same document, an `InviteBundle`. It extends `JoinMaterial` with presentation
-fields:
+Both delivery methods hand over the same document, an `InviteBundle`. It projects member-safe join material plus
+presentation fields:
 
 - `community_id`, `owner`, `owner_salt`: community identity. `community_id` must equal `sha256(owner || owner_salt)`
   (the owner proof).
 - `community_root`, `root_epoch`, `refounder`: the **current** epoch's root key only. `held_roots` is never sent, so
   joiners get no older history.
+- `control_pk`: the split epoch's public Control Plane address. Members decrypt control traffic using `community_root`,
+  but receive no `control_root` or control signing secret. Legacy bundles without split fields retain their historical
+  derivation.
 - `channels`: keys for the private channels the invite explicitly grants (empty unless you pass `channels`).
 - `relays`: the community's relay set (capped at 5 on validation).
 - `name`, `icon`: preview data rendered before joining.
@@ -25,6 +28,12 @@ fields:
 
 Anyone holding the bundle can read the community at its current epoch, so treat invite URLs and Direct Invites as
 secrets.
+
+Ordinary links and Direct Invites omit current and historical staff secrets, even when factories receive staff join
+material directly. The encryption boundary applies the member-safe projection. Their channel entries contain only the
+explicitly granted channel's id, key, epoch and held channel history. Becoming staff requires a separate validated Grant
+delivery; see [Staff signing capability](./admin#staff-signing-capability). Private device lists preserve capabilities
+already held; see [Device capabilities](./storage#device-capabilities).
 
 ## Invite link format
 
@@ -213,6 +222,10 @@ them against `unixNow()` or `Math.floor(Date.now() / 1000)`, never against `Date
 - `InviteWatcher.invites$` hides expired Direct Invites, and `ConcordDirectInvite.expired(now?)` checks one.
 
 ## Refreshing bundles
+
+The following root-refresh behavior applies after adopting a Refounding. Fresh base operations use split keys, including
+upgrades from legacy epochs; [Refounding](./admin#refounding) explains signing capability and preparation guards.
+Independent private-channel rotations remain supported.
 
 A bundle embeds the community root, so it goes stale after a Refounding (root rotation). The client handles this for
 you: when a community adopts a Refounding, it calls `community.refreshInviteBundles()` with every non-revoked link from

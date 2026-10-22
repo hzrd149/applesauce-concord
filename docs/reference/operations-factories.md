@@ -39,6 +39,12 @@ Seal choice per plane: Control and Dissolved use plaintext seals. Guestbook, cha
 seals. The `wrapForTarget` helper ([helpers](./helpers#keys-and-derivation)) resolves the plane key and runs the same
 three steps. It drops any build-time `created_at` and stamps the rumor at wrap time.
 
+`ConcordKeys.control` is a `ControlKey` read descriptor: `pk` and `convKey` are always available; `signing` is present
+only when the control signing secret is held. Raw control wrapping uses `control.signing.sk` with `control.convKey`.
+Prefer `wrapForTarget`, which refuses with `control signing capability unavailable` before author signer I/O when
+signing is absent. Other planes still expose complete `GroupKey` values. Legacy material with neither split field
+retains its historical control signing derivation; explicit split read material never falls back to it.
+
 ## Example: build and wrap a chat message by hand
 
 ```ts
@@ -109,10 +115,27 @@ The client's admin API handles versions, `prevHash` and `vac` for you. See [the 
 
 ### Control Plane
 
+Factories compose unsigned Grant JSON, including optional recipient-only `control_wrap`; they perform no pairwise
+encryption or authority checks. Use the client `grantRoles` API for staff delivery: it encrypts the fixed epoch/root
+payload with the authenticated author's NIP-44 signer and checks current supported Roles, authority and strict rank.
+Manual consumers must preserve those checks and validate delivery before adopting keys; see
+[Staff signing capability](../guide/admin#staff-signing-capability).
+
 - `includeEdition(input)`: sets `content` and the `vsk`, `eid`, `ev`, `ep` (if `prevHash`), `vac` tags.
 - `setDissolution()`: dissolution tombstone: `vsk` 10, zero `eid`, empty content.
 
 ### Rekey
+
+`buildRefounding` requires current verified state and held control signing capability. Fresh base rotations mint an
+independent read root and control root: ordinary recipients receive 104-byte records with `control_pk`; current staff
+receive 136-byte records including `control_root`. A caller's keep list selects recipients but does not classify staff.
+The historical 72-byte base form remains readable and authentic saved legacy operations retry their original signed
+bytes; new base writes use split forms. Channel rekeys retain their independently scoped 72-byte format.
+
+The client awaits common relay majority and a successful root-confirmed save before compaction, then saves the complete
+material before exposing keys and state. Custom storage must fulfill its own durability contract; an in-memory adapter
+only demonstrates ordering. See [Refounding](../guide/admin#refounding) and
+[material commits](../guide/storage#material-commit-contract).
 
 - `includeRekeyChunk(rotation, blobs, index, count, ms)`: fills one kind 3303 chunk. Used by `buildRekeyRumors`.
 

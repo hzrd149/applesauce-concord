@@ -12,7 +12,7 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { PlaneInfo } from "../helpers/keys.ts";
 import { deriveChannelKeys, readChannelRekey } from "../helpers/keys.ts";
-import { decodeWrapCached } from "../helpers/gift-wrap.ts";
+import { decodeReceivedWrap } from "./receive.ts";
 import { shouldAdoptRotation } from "./rotation.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../types.ts";
 import { syncAuthors, type SyncContext } from "./sync.ts";
@@ -66,7 +66,7 @@ async function syncMessagePlanes(ctx: ChannelSyncContext, channel: ChannelKey): 
       skipped++;
       continue;
     }
-    const decoded = decodeWrapCached(ev, info.convKey);
+    const decoded = decodeReceivedWrap(ev, info);
     if (decoded) {
       decodedCount++;
       await ctx.route(info, decoded);
@@ -113,7 +113,7 @@ async function syncRekeyAndAdvance(
       skipped++;
       continue;
     }
-    const decoded = decodeWrapCached(ev, info.convKey);
+    const decoded = decodeReceivedWrap(ev, info);
     if (decoded) {
       decodedCount++;
       rekeyEvents.push(decoded);

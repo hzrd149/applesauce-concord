@@ -3,6 +3,10 @@
 Every Concord event kind this library exports as a constant, with where it travels on the wire. All constants come from
 `@applesauce/concord/helpers`.
 
+This is the library's supported kind surface, not a claim to implement every current upstream CORD feature. The
+interoperability corpus validates six reviewed findings against pinned revision
+`173e97041f0689c9c75e72d7489c5c1d6320478c`; reserved values and upstream List fragmentation remain outside that scope.
+
 ## Kind constants
 
 - **1059** `GIFT_WRAP_KIND`: outer durable wrap, signed by a plane's derived stream key. CORD-01.
@@ -63,6 +67,11 @@ builds them with applesauce-common factories:
 
 The wrap address is the wrap's `wrap.pubkey`. Control editions use plaintext seals so a Refounding can re-wrap the
 signed edition into the next epoch (`rewrapSeal`).
+
+For split epochs, `control_pk` supplies that read coordinate while only holders of `control_root` can derive its wrap
+signer. Fresh base rekeys deliver the split 104/136-byte forms; the 72-byte legacy base form is retained for historical
+reads and authentic saved retries. Independent private-channel rekeys still use 72-byte scoped records. Rumor drafts
+remain unsigned until the author's seal and the stream wrap are built; a retry preserves both signed envelopes.
 
 ## Control Plane `vsk` values
 

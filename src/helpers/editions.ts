@@ -58,17 +58,25 @@ export type EditionPinResult =
 
 /** Resolve an exact CORD-04 `(coordinate, version, edition_hash)` citation. */
 export function resolveEditionPin(editions: Iterable<DecodedEvent>, pin: EditionPin): EditionPinResult {
+  if (!Array.isArray(pin) || pin.length !== 3) return { kind: "malformed" };
   const [eid, versionText, expectedHash] = pin;
-  if (!isHexKey(eid) || !/^\d+$/.test(versionText) || !isHexKey(expectedHash)) return { kind: "malformed" };
+  if (
+    typeof eid !== "string" || !isHexKey(eid) || typeof versionText !== "string" ||
+    !/^[1-9][0-9]*$/.test(versionText) || typeof expectedHash !== "string" || !isHexKey(expectedHash)
+  ) return { kind: "malformed" };
   const version = Number(versionText);
   if (!Number.isSafeInteger(version) || version < 1) return { kind: "malformed" };
 
   let foundVersion = false;
   for (const edition of editions) {
+    if (
+      typeof edition.rumor.content !== "string" || !Array.isArray(edition.rumor.tags) ||
+      !edition.rumor.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))
+    ) continue;
     const tag = (name: string) => edition.rumor.tags.find((t) => t[0] === name)?.[1];
     if (edition.rumor.kind !== 3308 || tag("eid")?.toLowerCase() !== eid.toLowerCase()) continue;
     const candidateVersionText = tag("ev") ?? "1";
-    if (!/^\d+$/.test(candidateVersionText) || Number(candidateVersionText) !== version) continue;
+    if (!/^[1-9][0-9]*$/.test(candidateVersionText) || Number(candidateVersionText) !== version) continue;
     foundVersion = true;
     const prevHash = tag("ep");
     if (prevHash !== undefined && !isHexKey(prevHash)) continue;

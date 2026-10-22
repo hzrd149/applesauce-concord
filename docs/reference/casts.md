@@ -8,6 +8,12 @@ Importing this barrel has side effects: it registers NIP-44 hidden-content encry
 adds the `concordCommunityList$` and `concordInviteList$` getters to `User`. See
 [entrypoints](./entrypoints#import-side-effects).
 
+Use the explicit `ConcordCommunityListUser` and `ConcordInviteListUser` interfaces for these getters; importing the
+barrel does not augment the published `User` type. Community List material may retain `control_pk` for reading while
+omitting `control_root`: the cast reveals what the owner stored, and possession or list membership is not staff
+authority. Keep holder-only control secrets in the owning user's encrypted storage. This library uses the single
+replaceable kind-13302 list rather than the newer upstream fragmented list scheme.
+
 ## Overview
 
 - `ConcordCommunityList`
@@ -106,6 +112,7 @@ The client's `InviteWatcher` does this for you ([invites guide](../guide/invites
 ## `User` getters
 
 ```ts
+import "@applesauce/concord/casts";
 import { castUser } from "applesauce-core/casts";
 import type { EventStore } from "applesauce-core";
 import type { ConcordCommunityListUser } from "@applesauce/concord/casts";

@@ -28,13 +28,16 @@ of an OR of these bits.
 - **`CREATE_INVITE`** (`1n << 6`): mint invite links (only registries from holders of this bit count toward "public").
 - **`VIEW_AUDIT_LOG`** (`1n << 8`): read the audit log of authority actions.
 - **`MENTION_EVERYONE`** (`1n << 9`): use `@everyone` / `@here`.
+- **`PIN_MESSAGES`** (`1n << 11`): staff capability for Control Plane pins; pin actions are not implemented.
 
-Bit 7 is reserved by the spec and intentionally skipped. `ADMIN_PERMS` is the OR of all nine bits, a convenient "admin"
-role mask. Helpers in `@applesauce/concord/helpers`:
+Bit 7 is retired and bits 10 and 12 are reserved by the spec. `ADMIN_PERMS` retains its original nine-bit "admin" role
+mask. Helpers in `@applesauce/concord/helpers`:
 
 - `hasPerm(perms, perm)`: true only if `perms` holds **every** bit in `perm` (all-of, safe for multi-bit masks).
 - `permNames(perms)`: the `PermName[]` set in a mask, for display.
 - `parsePermissions(value)`: parse a role's decimal string; malformed input yields `0n`.
+- `isStaffPermissionMask(permissions)`: recognizes any of the six Control Plane staff bits: `MANAGE_ROLES`,
+  `MANAGE_CHANNELS`, `MANAGE_METADATA`, `BAN`, `CREATE_INVITE`, or `PIN_MESSAGES`.
 
 ### Roles, positions and rank
 
@@ -74,8 +77,34 @@ cases skip rule 3 because there is no seniority to protect:
 
 The owner bypasses all three rules.
 
+In split communities, each `grantRoles` issuance whose resulting role set contains a staff bit carries optional
+`control_wrap` alongside `{ member, role_ids }`. The granter encrypts the current epoch and control root to that member
+with pairwise NIP-44. Other readers cannot decrypt the root. Reissuing the same staff role set produces a fresh delivery
+for recovery. Ordinary-only Grants omit it, and legacy Grants retain their historical behavior.
+
+Delivery requires a matching held `control_root` and NIP-44 support. Staff authority without the secret fails with
+`control signing capability unavailable` before signer or publication I/O. Permission, target rank, selected support and
+key material are rechecked across encryption, draft preparation and final author lookup/seal signing, before local echo
+or relay publication; stale delivery is rejected. A recipient must validate the authenticated Grant author, current
+authority, epoch and derived `control_pk` before adopting its root. The pure delivery decoder checks only encoding,
+length and safe epoch representation.
+
+The community automatically adopts its own selected, authenticated staff Grant after backfill settles or during live
+sync. It decrypts with the actual Grant seal author and accepts only the held epoch and matching control public key.
+`onMaterialChange` completes before the signer becomes available. Invalid deliveries leave reads and existing keys
+intact; a fresh Grant reissue can recover a failed delivery. `isCurrentStaff(state, member)` exposes the same verified
+staff check. Holding a control root still requires current authority for every administrative write.
+
 The spec is ambiguous about whether rule 3 applies to revokes (CORD-04 §2 vs §3/§5). This library implements the strict
-reading.
+reading. Each staff Grant also needs its exact historically authorized `vac` pin and current unbanned, unsuspended
+owner-rooted support. Delegations have no fixed depth limit; unresolved cycles grant no authority. A revoke retracts
+dependent authority, and an accepted removal floor prevents stale positive Grants from resurrecting it.
+
+This strict target-rank interpretation follows
+[pinned CORD-04 §§3–5](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/04.md).
+Historical `vac` evidence and possession of `control_root` are separate prerequisites from current permission:
+synchronize the exact Grant coordinate, version and hash, then enforce current owner-rooted support, required bits,
+strict target rank and bans before writing.
 
 ### The same rank rule everywhere
 
@@ -85,19 +114,37 @@ Every action that targets a member requires the bit **and** strict outranking:
 - **Kick:** honored only if the signer holds `KICK` and outranks the target.
 - **Exclusions** in `rotateChannel` and `refound`: checked locally before anything is published.
 
-### Unauthorized editions are ignored, not errors
+### Verified editions and local write checks
 
 Relays can return anything, including editions signed by members who lack the bit, forged coordinates, and malformed
-JSON. The fold is total: it drops anything unauthorized or malformed and keeps the last valid head. In practice:
+JSON. The fold is total: it drops unauthorized or malformed candidates before resolving same-version ID ties. A valid
+owner edition survives an unauthorized competitor even when the competitor's rumor ID sorts first.
 
-- Most admin writes (`editMetadata`, `createChannel`, `deleteChannel`, `createRole`, `editRole`, `deleteRole`,
-  `grantRoles`, `unban`) **do not check authority locally**. An unauthorized call publishes successfully, then is
-  ignored by every client's fold (including yours, after the optimistic echo). Gate your UI with `can$` / `canDo` before
-  calling them.
-- `kick`, `ban`, `rotateChannel`, `grantChannelAccess`, `refound` and `dissolve` **throw** before publishing if you lack
-  the authority.
+Admin writers check current permissions and strict target rank before publication. They derive outgoing `ev`, `ep` and
+`vac` from selected verified heads, so a higher raw rumor cannot change the version or citation. Suspended entities,
+missing verification and unsupported Grants/Roles reject writes; gate the UI with `can$` / `canDo` and handle a rejected
+promise because authority can change while a draft is being built.
+
+A `vac` must name the acting member's Grant coordinate, exact version and edition hash. Its original authorization is
+checked against retained history, then the action is checked against current permissions, rank and bans. Historical pins
+confer no permission after demotion or revocation. Missing pins park incoming actions until authenticated evidence
+arrives; the client refetches that evidence with a finite attempt budget.
+
+Tracking clients can keep an entity's last verified value visible during a chain gap while enforcement for that entity
+is suspended. Other entities continue independently. A fresh joiner can bootstrap authorized compacted heads, but a
+staff head lacking its exact Grant pin remains parked. Staff Role edits also need a verified predecessor to prove the
+actor outranks the existing Role as well as its proposed position; a compacted staff Role with that witness pruned stays
+parked until it arrives. Owner heads retain their intrinsic authority. See
+[continuity storage](./storage#control-history-and-verification).
 
 ## Checking what the local user can do
+
+Unauthorized raw Grant candidates do not give a roleless target immunity from a valid ban. Target rank and unresolved
+support come from verified selected state and tracked gaps, rather than the mere presence of a candidate in history.
+
+Suspended target Grants or Roles also block staff revokes, bans and kicks until the exact missing chain is recovered. A
+verified empty Grant or a member with no Grant remains a valid roleless target. Self-targeting Grants retain their
+documented exception.
 
 `ConcordCommunity` exposes snapshot and reactive forms of the same checks. Use the snapshot form in event handlers and
 the `$` form in render paths, so a role change re-renders the gated control.
@@ -266,9 +313,38 @@ await community.admin.grantRoles(bob, [...new Set([...current, adminRole])]);
 > **Gotcha:** `createRole` takes `permissions` as a `bigint`, but `editRole` patches the raw `Role`, whose `permissions`
 > is a decimal **string**. Pass `mask.toString()` to `editRole`.
 
-Role and grant writes are rank-checked by the fold, not locally. If Alice (position 10) tries to create a role at
-position 5, or to grant the Admin role (position 10, not strictly below her), the edition publishes but every client
-ignores it.
+Role and Grant writers check current verified permissions, supported state and strict Role/target rank before
+publication. If Alice (position 10) tries to create a Role at position 5 or to grant the Admin Role (position 10), the
+operation rejects before publishing. Receiving folds independently enforce the authority rules. Handle rejected
+promises: authority can change during asynchronous preparation, and the writer rechecks it before publication.
+
+### Staff signing capability
+
+New communities use independent community read and control signing roots. Ordinary invitees can read control state
+without holding `control_root`. A currently authorized staff member without that root reads normally, but control
+wrapping refuses with `control signing capability unavailable` before author signing or publication. Check current
+permissions with `canDo`/`can$`; holding `control.signing` is a separate capability requirement.
+
+For split epochs, `grantRoles(member, roleIds)` attaches fresh recipient-only NIP-44 `control_wrap` ciphertext whenever
+the resulting supported Roles confer any of `MANAGE_ROLES`, `MANAGE_CHANNELS`, `MANAGE_METADATA`, `BAN`, `CREATE_INVITE`
+or `PIN_MESSAGES`. Role names do not classify staff. `KICK` and `MANAGE_MESSAGES` alone do not qualify; `PIN_MESSAGES`
+is recognized at bit 11 for delivery only, with pin actions still deferred. Ordinary-only and legacy Grants omit
+delivery. The sender needs its held control root, a NIP-44-capable identity signer, current verified `MANAGE_ROLES`
+authority and the strict Role/target rank checks. Reissuing the same role set creates fresh delivery for recovery; do
+not send the root in an ordinary invite.
+
+The engine processes its selected verified own Grant from backfill after reaching live state and from live updates. It
+requires current unbanned, unsuspended staff support and decrypts against the authenticated Grant seal author. The
+standard-base64 plaintext is exactly 40 bytes: an eight-byte big-endian safe epoch followed by the 32-byte control root.
+Adoption requires the exact held epoch and a root deriving the held `control_pk`, with selected Grant, authority and
+material rechecked across asynchronous work. It durably persists replacement material, rederives keys, registers the
+held signer and emits `materialChanged$` before staff writes can use it.
+
+Malformed, forged, stale or mismatched delivery leaves active keys unchanged and does not stop valid control folding or
+reading. An eligible Grant is attempted once; if delivery failed, have an authorized staff holder reissue
+`grantRoles(member, roleIds)` with the intended current roles. A device can also recover a matching validated held root
+from its [private Community List](./storage#device-capabilities). After recovery every write still checks current
+authority and strict rank; a root retained after revocation does not authorize staff actions.
 
 ### Kicking, banning and leaving
 
@@ -318,7 +394,8 @@ link registry that those methods maintain. See [Invites](./invites).
 
 These methods are public, but you rarely need them directly:
 
-- `latestEdition(eid)`: the current head `{ version, hash, content }` of a Control Plane entity.
+- `latestEdition(eid)`: the selected verified head `{ version, hash, content }` of a Control Plane entity; rejects
+  suspended or inconsistent verification instead of choosing a raw highest-version rumor.
 - `publishEdition(vsk, eid, content, required?)`: publish the next chained version of an entity.
 - `vacFor(actor)`: the `vac` citation of an actor's own Grant (`undefined` for the owner).
 - `standingOf`, `canDo`, `hasPerm`: the same checks described above.
@@ -358,6 +435,24 @@ await community.admin.rotateChannel(modRoom, { keep: [alice, bob], exclude: [mal
 
 ## Refounding
 
+New base Refoundings mint independent read and control roots, including upgrades from legacy epochs. Members receive the
+new public control address in a **104-byte base blob**; only verified current staff receive its signing root in the
+**136-byte staff form**. The caller's `keep` list chooses read recipients; it confers no staff permission. Staff
+classification uses the owner or verified current, unbanned and unsuspended support for any of the six Control-writing
+bits listed above. Every new base rotation upgrades to split keys; a historical 72-byte base blob remains readable but
+is never newly generated. These forms and the upgrade boundary follow
+[pinned CORD-06 §§1–3](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/06.md).
+
+Refounding requires held current control signing capability as well as current authority. A split member gets
+`control signing capability unavailable` before signer, storage or publication calls. Preparation captures material,
+exact support, recipient classification, target ranks and channel scope, and aborts if any changes during a signer or
+storage await. A stale operation that already reached storage stays explicitly blocked. Reads continue, and a selected
+authenticated own-Grant delivery can restore a missing signer as described under [Grants](#grants). Independent
+private-channel rotations remain 72-byte scoped operations. Material with neither split field retains its historical
+derivation for reads; archived legacy rekeys do not prevent reading a split tip. These transition guarantees do not
+imply complete current-CORD coverage; pins, disappearing messages and expanded voice/video remain outside this
+remediation.
+
 A **Refounding** (CORD-06 §3) rotates the community root: it mints a new root at epoch `root_epoch + 1` and delivers it
 only to the members you keep. It is the enforcement step behind a ban. Excluded members cannot derive the new epoch's
 plane keys, so all new public-channel, control and guestbook traffic is invisible to them. Their client sees a complete
@@ -376,28 +471,52 @@ refound(opts: {
 - **`keep`:** who receives the new root. You are always included; `exclude` is subtracted. As with channel rekeys, a
   member with no blob accepts removal only if the rotator holds `BAN` and strictly outranks them.
 - **`channelRekeys`:** private channels to rotate in the same operation, each with its own `keep` list. Only the named
-  channels are rotated. Pass each channel's real membership, not the community-wide keep list, or members who were never
-  in that channel will receive its key. Unnamed private channels keep their current key, so excluded members can still
-  read them until you call `rotateChannel` separately.
+  channels are rotated, and bundling also requires current `MANAGE_CHANNELS` authority and strict excluded-target rank.
+  Pass each channel's real membership, not the community-wide keep list, or members who were never in that channel will
+  receive its key. Unnamed private channels keep their current key, so excluded members can still read them until you
+  call `rotateChannel` separately.
 - **Compaction:** the current Control Plane heads (metadata, roles, grants, channels, banlist, invite registries) are
   re-wrapped into the new epoch, and a guestbook member snapshot is published, so kept members start the new epoch with
   full state.
 
 What it publishes, in order:
 
-1. Mandatory artifacts: the root rekey, any channel rekeys, and the control compaction. These must all be accepted by a
-   **common strict majority** of the community's relays (`floor(n / 2) + 1` relays that accepted every artifact).
-   Otherwise `refound` throws `RefoundingPublicationError`, which carries `rotationId`, `evidence` (per-relay status for
-   each artifact) and `failedArtifactIds`.
-2. Local adoption: your engine switches to the new epoch, `epoch$` emits, and the client re-posts live invite bundles
-   under their unchanged URLs.
-3. The guestbook snapshot. This is best-effort; a failure becomes an entry in `result.warnings`, not an error.
+1. Root and bundled channel rekeys. Every root artifact must first reach one **common strict majority** of the captured
+   normalized protocol relays (`floor(n / 2) + 1`). Concord saves `root-confirmed` before sending any compaction.
+2. Control compaction. The entire mandatory set—roots, bundled channel rekeys and compaction—must reach one common
+   strict majority of those same protocol relays. Transport extras do not count. Settled partial acknowledgements are
+   retained across retries for the exact signed artifacts. Otherwise `refound` throws `RefoundingPublicationError`,
+   which carries `rotationId`, `evidence` (per-relay status for each artifact) and `failedArtifactIds`.
+3. Durable local adoption: complete paired material is saved before your engine switches epoch, `epoch$` emits, or the
+   client re-posts live invite bundles under their unchanged URLs.
+4. The guestbook snapshot. This is best-effort; a failure becomes an entry in `result.warnings`, not an error.
+
+Compaction includes only selected unsuspended verified identities, including accepted removals. It transports each
+original authenticated plaintext seal verbatim, preserving the author's signature and the exact rumor content. Missing
+original seals abort preparation before any artifact is published; unrelated cached wraps cannot independently select or
+bootstrap a different head. Retain authenticated evidence as described in
+[Storage](./storage#control-history-and-verification).
 
 The resolved `RefoundingResult` is `{ rotationId, epoch, warnings, evidence, commonRelays }`.
 
 In-progress Refoundings are persisted (encrypted to you) in the client's `storage`. If a call fails or the process dies
 partway through, the **next** `refound()` call resumes the stored operation from its last completed stage, using the
-stored plan. The options you pass to that retry are not applied to it.
+stored plan. The options you pass to that retry are not applied to it. Stages are `prepared`, `root-confirmed`,
+`mandatory-confirmed`, `adopted` and `snapshot-attempted`. Retry preserves the exact signed wraps, IDs, timestamps,
+ciphertexts, selected original seals and complete key material; it does not re-sign or mint replacement base keys. Crash
+recovery requires durable storage for both the pending record and membership material; the default memory fallback
+cannot survive a process restart. See [durable adoption](./client#durable-base-adoption).
+
+Recovery authenticates the original envelopes, actor, epoch, continuity and complete key pair, and recomputes evidence
+for the captured relay set. Current authority and staff recipient classification are checked before resumed batches;
+stale prepared work remains blocked with its signed bytes intact. Authentic historical version-1 legacy operations
+resume their original 72-byte artifacts; the next fresh Refounding always emits split material.
+
+`PendingRefoundingStore.load()` authenticates stored wire and material; a standalone load has no live roster and cannot
+establish current authority. The owning community rechecks exact `vac`, current permissions, target ranks and staff
+recipients before it publishes a resumed batch. Direct users of `buildRefounding` must supply the matching verified
+`state`, guard later awaits with `assertCurrent`, and implement the ordered publication and durable adoption themselves.
+Retry through `community.admin.refound()`; disposal prevents further local work but cannot retract published artifacts.
 
 ```ts
 import { RefoundingPublicationError } from "@applesauce/concord/client";
@@ -427,8 +546,30 @@ try {
 }
 ```
 
-When **another** admin refounds, your engine follows automatically. Racing rotations at the same epoch converge on the
-lowest key.
+### Competing rotations and losing-channel recovery
+
+When **another** authorized admin refounds, your engine follows automatically. Continuous same-epoch candidates select
+the lowest read root together with **that candidate's** control public key and any held matching signing root. Both
+forks' complete descriptors remain readable history; losing control editions cannot become canonical authority. A late
+sibling corrects an already-held epoch only downward to a strictly lower root, with persistence before exposure.
+
+If your persisted local operation loses, calling `refound()` again recovers its original branch-only channel secrets
+from authenticated self-recipient blobs. It keeps the winning base pair, never publishes the obsolete compaction, and
+prepares separate signed channel successors on the authenticated winning chain. Each repair uses the named channel's
+saved membership and independent epoch. All repairs must reach one common protocol-relay majority before one durable
+material commit. Prepared, confirmed and adopted repair stages retry the same signed bytes; changed authority, material
+or winning evidence blocks stale recovery. The encrypted original parent and completed repairs are archived before the
+pending slot is cleared. See [pending storage](./storage#what-the-client-writes).
+
+If the lowest read root carries conflicting valid control pairs, the library **parks that class**, retains prior
+complete material, authenticated evidence and held reads, and reports `paired-control-conflict`. It does not bypass the
+conflict by choosing a higher root. If the root is already held, its complete pair is preserved and conflicting
+replacement or signer enrichment is refused. A strictly lower unambiguous pair may still win. This is the library's
+accepted defensive policy (D-13); CORD-06 §3 supplies no control-key tie-break, and control keys are never compared.
+
+Disposing the engine retires in-flight work before further batches or key exposure; signed artifacts already sent to
+relays remain there. The protected pending record remains available for a later authorized retry. There is no separate
+public `resumeRefounding` or cancellation method; `refound()` is the retry entrypoint.
 
 ## Rotation diagnostics
 
@@ -440,9 +581,11 @@ adopted:
 - `candidateId`: the candidate rotation's id.
 - `status`: `"parked"` (may resolve when more events arrive) or `"rejected"` (final).
 - `reason`: `malformed`, `incomplete`, `inconsistent`, `continuity-gap`, `continuity-fork`, `citation-missing`,
-  `citation-mismatch`, `unauthorized`, `owner-citation`, `decrypt-failed`, or `reconciliation-exhausted`.
+  `citation-mismatch`, `unauthorized`, `owner-citation`, `paired-control-conflict`, `decrypt-failed`,
+  `transition-failed`, or `reconciliation-exhausted`.
 - `attempt`: refetch attempts so far, while the engine is re-fetching to complete a parked candidate.
-- `cause`: the underlying error, if any (never contains key material).
+- `cause`: local transition failures retain the original programmatic persistence error. Peer decrypt/validation
+  diagnostics omit thrown values and plaintext; do not display arbitrary storage or signer error text to other users.
 
 Parked candidates with a recoverable reason are re-fetched a bounded number of times. When that budget runs out, a
 `"rejected"` diagnostic with reason `reconciliation-exhausted` is emitted. An `unauthorized` rejection means the rotator

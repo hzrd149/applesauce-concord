@@ -4,26 +4,30 @@ This page covers the mental model behind Concord: how a community is keyed, wher
 every client reaches the same state without a server. Section references point to the
 [Concord specifications](https://github.com/concord-protocol/concord) (CORD-01 to CORD-06).
 
-## Two secrets: identity and access
+## Identity, read access and control signing
 
-A community runs on two values that are kept deliberately apart (CORD-02):
+A community separates permanent identity from epoch capabilities (CORD-02 §§1–5):
 
 - **`community_id`**: permanent identity: `sha256("concord/community" ‖ owner ‖ owner_salt)`, a self-certifying
   commitment to the owner (§1). Never changes.
 - **`community_root`**: a random 32-byte private key. **Holding the current root is membership** (§2). Rolled by a
   Refounding (CORD-06 §3).
+- **`control_root`**: an independent staff-only root for control wrap signing. Ordinary members receive its derived
+  **`control_pk`** address, plus the read root, and can read control traffic without acquiring its signer (§5).
 
 Since the `community_id` commits to the owner's pubkey, any member can recompute it from `owner` and `owner_salt` and
 confirm who founded the community. Ownership can't be forged and can't be transferred.
 
 In the library, everything a member needs to read a community is a `JoinMaterial`: `community_id`, `owner`,
 `owner_salt`, `community_root`, `root_epoch`, private `channels` keys, `relays`, `name`, plus retained `held_roots` from
-earlier epochs. Invite bundles carry it, and the Community List stores it.
+earlier epochs. Split material also carries `control_pk` and, only when held, `control_root`. Ordinary invites exclude
+staff roots; the private Community List preserves the capabilities its holder possesses. See
+[the device vault](./storage) and [promotion](./admin#grants).
 
 ## Private streams and the gift-wrap envelope
 
-Every piece of community data travels as a **private stream** event (CORD-01). Members share a stream secret key and
-publish NIP-59-style gift wraps signed by that shared key:
+Every piece of community data travels as a **private stream** event (CORD-01). Holders of a stream's signing capability
+publish NIP-59-style gift wraps; split control readers hold its conversation key and address without its signing secret:
 
 ```
 kind 1059 wrap        author = stream pubkey, p = random ephemeral key, NIP-44 under the stream conversation key
@@ -63,7 +67,9 @@ tag. All protocol comparisons use `created_at * 1000 + ms`.
 A community's state is spread across several streams:
 
 - **Control** (CORD-02 §5, CORD-04): keyed from `community_root`, per epoch. Carries authoritative state as editions
-  (kind 3308): metadata, roles, channels, grants, banlist, invite registry.
+  (kind 3308): metadata, roles, channels, grants, banlist, invite registry. Read encryption uses `concord/control` with
+  `community_root`; the wrap author uses `concord/control-signer` with `control_root`. `ControlKey` is
+  `{ pk, convKey, signing? }`: members subscribe at held `control_pk` and use `convKey` to decrypt.
 - **Guestbook** (CORD-02 §5): keyed from `community_root`, per epoch. Carries membership motion: Join/Leave (3306), Kick
   (3309), refounder snapshots (3312).
 - **Channel (Chat)** (CORD-03): keyed from `community_root` if public, or its own key if private. Carries messages (9),
@@ -105,6 +111,40 @@ Members keep earlier roots in `held_roots`, so history from every epoch they bel
 syncs by **walking epochs in order**. Each epoch is fully synced (control, guestbook, public channels, rekey) before the
 walk moves to the next, and the live subscription opens only at the tip. See [How sync works](./client#how-sync-works).
 
+Historical entries carry their own control coordinates and optional staff root. Only absence of both split fields
+selects the legacy control derivation; an explicit `control_pk` without `control_root` remains read-only. Use public
+`buildChain` to reconstruct epochs rather than copying the tip's coordinates onto old roots.
+
+The next newly initiated base rotation upgrades a legacy community automatically: it creates independent read and staff
+signing roots. Ordinary kept recipients get a 104-byte blob containing the read root and control public key; verified
+current staff get 136 bytes, adding the matching signing root. A keep list grants no staff authority. A historical
+72-byte base blob remains readable, while independent channel rotations keep their scoped 72-byte form and own epochs.
+These forms follow
+[pinned CORD-06 §1](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/06.md#1-rekey-blobs---the-3303-event).
+
+The initiator needs both current verified authority and held current signing capability. Preparation captures and
+rechecks actor, authority, recipient classification and material across asynchronous signer/storage work. The client
+persists the signed operation, confirms root publication before compaction, and requires one common strict majority of
+captured normalized protocol relays across all mandatory artifacts. Transport extras do not count. Complete paired
+material is saved before new keys, state, epoch or live subscriptions are exposed; the final guestbook snapshot is
+best-effort. Retry resumes authenticated original signed bytes rather than generating a new operation. Authentic older
+pending legacy operations resume their original form; subsequent fresh rotations always split. See
+[Refounding](./admin#refounding) and [durable adoption](./client#durable-base-adoption).
+
+Concurrent authorized rotations choose the lowest new read root as a whole capability pair. Retained `held_roots` keep
+both forks' epoch-local control coordinates and any matching held secrets, so losing messages remain decryptable without
+making losing control state authoritative. Late same-epoch correction moves only to a strictly lower sibling. A losing
+refounder repairs original branch-only channel secrets on the winning chain using immutable signed successors and a
+common repair-set majority before durable adoption. Original compaction seals and rumor bytes stay unchanged.
+
+For equal lowest read roots with different valid control pairs, the library's accepted defensive D-13 policy parks the
+class, preserves prior material/evidence/held reads, and refuses conflicting replacement or signer enrichment of an
+already-held pair. A strictly lower unambiguous pair can still win. This is not a protocol-defined control comparator;
+the
+[pinned CORD-06 §3 winner rule](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/06.md#3-refounding)
+orders read roots only. This transition work does not claim complete current-CORD conformance; pins, disappearing
+messages and expanded voice/video remain deferred.
+
 ## Editions and folds
 
 Every authoritative change is an **edition**: a kind 3308 rumor on the control plane (CORD-04 §1) with these tags:
@@ -133,6 +173,11 @@ Concord separates two kinds of permission (CORD-04):
 - **Write authority** comes from rank in an **owner-rooted roster**, which every member checks independently. Authority
   works by rejection: anyone can publish an action, and honest clients drop the ones that don't qualify.
 
+Control publication additionally requires the held signing capability. Current staff authority alone does not create a
+secret: a missing signer rejects with `control signing capability unavailable` before author signer I/O. Validated
+pairwise own-Grant delivery installs the epoch-bound root after persistence; demotion or bans still remove authority
+even when a device retains that secret. See [control capabilities](./client#control-capabilities).
+
 The roster's rules:
 
 - A **Role** (vsk 1) has a `position` and a `permissions` bitmask. A **Grant** (vsk 3) maps a member to role ids. A
@@ -149,9 +194,10 @@ The roster's rules:
   the actor's **current** rank, so a demoted admin's old citation grants nothing (§5).
 
 Permission bits are exported as `PERM` (a `bigint` mask: `MANAGE_ROLES`, `MANAGE_CHANNELS`, `MANAGE_METADATA`, `KICK`,
-`BAN`, `MANAGE_MESSAGES`, `CREATE_INVITE`, `VIEW_AUDIT_LOG`, `MENTION_EVERYONE`). `ADMIN_PERMS` is the union of all of
-them. Removing a member happens in three layers with different guarantees: role removal, a cooperative Kick on the
-guestbook, and cryptographic removal by Ban plus Refounding (CORD-04 §6). See [Administration](./admin).
+`BAN`, `MANAGE_MESSAGES`, `CREATE_INVITE`, `VIEW_AUDIT_LOG`, `MENTION_EVERYONE`, `PIN_MESSAGES`). `PIN_MESSAGES`
+participates in staff classification; pin actions remain deferred, and `ADMIN_PERMS` keeps its existing mask. Removing a
+member happens in three layers with different guarantees: role removal, a cooperative Kick on the guestbook, and
+cryptographic removal by Ban plus Refounding (CORD-04 §6). See [Administration](./admin).
 
 ## Outside the envelope: the user's lists
 

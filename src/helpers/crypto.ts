@@ -6,6 +6,7 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/
 import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 import { numberToBytesBE } from "@noble/curves/utils.js";
 import { nip44 } from "applesauce-core/helpers/encryption";
+import { base64 } from "@scure/base";
 
 /** A 32-byte all-zero id, used where a derivation label has no meaningful id. */
 const ZERO_32 = new Uint8Array(32);
@@ -75,6 +76,98 @@ export interface GroupKey {
   pk: string;
   /** NIP-44 self-ECDH conversation key that encrypts the wrap */
   convKey: Uint8Array;
+}
+
+/** Control read access and, only when held, its independent wrap signer (CORD-02 §5). */
+export interface ControlKey {
+  /** Held x-only control stream address, encoded as canonical hex. */
+  pk: string;
+  /** Member read conversation key derived from the community root. */
+  convKey: Uint8Array;
+  /** Optional held wrap signing capability; its convKey is not the read key. */
+  signing?: GroupKey;
+}
+
+/** Epoch-bound material accepted by {@link controlKeyFor}; absence of split fields identifies legacy material. */
+export interface ControlKeyMaterial {
+  /** Canonical 32-byte community identity in hex. */
+  community_id: string;
+  /** Canonical 32-byte member read root in hex. */
+  community_root: string;
+  /** Nonnegative safe integer epoch. */
+  root_epoch: number;
+  /** Held split control address; required when control_root is supplied. */
+  control_pk?: string;
+  /** Staff-only canonical 32-byte control signing root in hex. */
+  control_root?: string;
+}
+
+function canonicalKeyBytes(value: string, field: string): Uint8Array {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new Error(`${field} must be canonical 32-byte hex`);
+  }
+  return hexToBytes(value);
+}
+
+function validateControlEpoch(epoch: number): void {
+  if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error("control epoch must be a nonnegative safe integer");
+}
+
+/** Encode exactly epoch_be[8] || control_root[32] as standard base64 for pairwise NIP-44 (CORD-04 §3; CORD-02 §5). */
+export function encodeControlRootDelivery(root: Uint8Array, epoch: number): string {
+  if (root.length !== 32) throw new Error("control root must be 32 bytes");
+  validateControlEpoch(epoch);
+  const bytes = new Uint8Array(40);
+  new DataView(bytes.buffer).setBigUint64(0, BigInt(epoch), false);
+  bytes.set(root, 8);
+  return base64.encode(bytes);
+}
+
+/** Decode a canonical standard-base64 40-byte promotion; malformed encoding or unsafe epochs return null (CORD-04 §3). */
+export function decodeControlRootDelivery(plaintext: string): { epoch: number; controlRoot: Uint8Array } | null {
+  try {
+    if (typeof plaintext !== "string" || !/^[A-Za-z0-9+/]{54}==$/.test(plaintext)) return null;
+    const bytes = base64.decode(plaintext);
+    if (bytes.length !== 40 || base64.encode(bytes) !== plaintext) return null;
+    const epoch = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0, false);
+    if (epoch > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return { epoch: Number(epoch), controlRoot: bytes.slice(8) };
+  } catch {
+    return null;
+  }
+}
+
+/** Derive the staff wrap signer from its independent root (CORD-02 §5 / Appendix A). */
+export function controlSignerGroupKey(controlRoot: Uint8Array, communityId: Uint8Array, epoch: number): GroupKey {
+  if (controlRoot.length !== 32 || communityId.length !== 32) {
+    throw new Error("control root and identity must be 32 bytes");
+  }
+  validateControlEpoch(epoch);
+  return groupKey("concord/control-signer", controlRoot, communityId, epoch);
+}
+
+/**
+ * Resolve control read access and optional signing capability (CORD-02 §5 / Appendix A).
+ * Only complete absence of split fields selects the historical control keypair.
+ * Supplied staff roots must derive exactly to the held control address.
+ */
+export function controlKeyFor(material: ControlKeyMaterial): ControlKey {
+  const cid = canonicalKeyBytes(material.community_id, "community_id");
+  const root = canonicalKeyBytes(material.community_root, "community_root");
+  validateControlEpoch(material.root_epoch);
+  const read = controlGroupKey(root, cid, material.root_epoch);
+  if (!("control_pk" in material) && !("control_root" in material)) {
+    return { pk: read.pk, convKey: read.convKey, signing: read };
+  }
+  canonicalKeyBytes(material.control_pk!, "control_pk");
+  if (!("control_root" in material)) return { pk: material.control_pk!, convKey: read.convKey };
+  const signing = controlSignerGroupKey(
+    canonicalKeyBytes(material.control_root!, "control_root"),
+    cid,
+    material.root_epoch,
+  );
+  if (signing.pk !== material.control_pk) throw new Error("control_root does not match control_pk");
+  return { pk: material.control_pk, convKey: read.convKey, signing };
 }
 
 /**

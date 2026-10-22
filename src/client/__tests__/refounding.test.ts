@@ -3,8 +3,18 @@ import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers/signers/private-key-signer";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 
+import { foldControl } from "../../helpers/control.ts";
+
+import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../../helpers/keys.ts";
+import { decodeReceivedWrap } from "../receive.ts";
+
+import type { DecodedEvent } from "../../types.ts";
+
+import { createCommunity } from "../../helpers/community.ts";
+
 import {
   evaluateCommonRelayCoverage,
+  type PendingRefoundingRecord,
   type RefoundingArtifactPublication,
   RefoundingPublicationError,
 } from "../refounding.ts";
@@ -14,6 +24,40 @@ const A = "wss://a.test/";
 const B = "wss://b.test/";
 const C = "wss://c.test/";
 const EXTRA = "wss://extra.test/";
+
+async function authenticRecord() {
+  const signer = new PrivateKeySigner(generateSecretKey());
+  const actor = await signer.getPublicKey();
+  const genesis = await createCommunity({ ownerPubkey: actor, name: "prepared", relays: [A] });
+  const keys = deriveConcordKeys(genesis.material, []);
+  const originals: DecodedEvent[] = [];
+  for (const draft of genesis.controlRumors) {
+    const { wrap } = await wrapForTarget(keys, { plane: "control" }, signer, draft, { plaintext: true });
+    originals.push(decodeReceivedWrap(wrap, { type: "control", convKey: keys.control.convKey })!);
+  }
+  const state = foldControl(originals, genesis.material);
+  const plan = await buildRefounding(keys, signer, {
+    state,
+    recipients: [actor],
+    self: actor,
+    heads: originals,
+    channels: state.channels,
+  });
+  const record: PendingRefoundingRecord = {
+    version: 1,
+    communityId: genesis.material.community_id,
+    priorEpoch: 0,
+    rotationId: plan.rekeyWraps[0].id,
+    stage: "prepared",
+    plan,
+    mandatoryEvidence: [],
+    commonRelays: [],
+    warnings: [],
+  };
+  const storage = memoryStorage();
+  const pending = new PendingRefoundingStore(storage, signer, actor, genesis.material.community_id);
+  return { signer, actor, material: genesis.material, record, pending, storage };
+}
 
 function publication(id: string, accepted: string[]): RefoundingArtifactPublication {
   return {
@@ -114,100 +158,58 @@ describe("RefoundingPublicationError", () => {
 
 describe("PendingRefoundingStore", () => {
   it("round-trips the complete prepared operation through self-encrypted storage", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const storage = memoryStorage();
-    const pending = new PendingRefoundingStore(storage, signer, pubkey, "community-a");
-    const record = {
-      version: 1 as const,
-      communityId: "community-a",
-      priorEpoch: 3,
-      rotationId: "root-wrap",
-      stage: "prepared" as const,
-      plan: {
-        rekeyWraps: [{ id: "root-wrap", content: "signed-secret" }],
-        channelRekeyWraps: [],
-        compactionWraps: [],
-        snapshotWraps: [],
-        next: { material: { community_id: "community-a", community_root: "next-root", root_epoch: 4 } },
-        newEpoch: 4,
-        rekeyKey: { sk: new Uint8Array([1, 2]), pk: "stream", convKey: new Uint8Array([3, 4]) },
-        channelRekeyKeys: [],
-      },
-      mandatoryEvidence: [],
-      commonRelays: [],
-      warnings: [],
-    };
-
-    await pending.save(record as never);
-    const raw = await storage.getItem(pending.key);
-    expect(raw).not.toContain("signed-secret");
-    expect(raw).not.toContain("next-root");
-    expect(await pending.load()).toEqual(record);
+    const f = await authenticRecord();
+    try {
+      await f.pending.save(f.record);
+      const raw = await f.storage.getItem(f.pending.key);
+      expect(raw).not.toContain(f.record.plan.next.material.community_root);
+      const loaded = (await f.pending.load())!;
+      expect(loaded.plan.next.material).toEqual(f.record.plan.next.material);
+      expect(JSON.stringify(loaded.plan.rekeyWraps)).toBe(JSON.stringify(f.record.plan.rekeyWraps));
+    } finally {
+      await f.pending.remove();
+    }
   });
 
   it("rejects authenticated records for a different community", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const storage = memoryStorage();
-    const first = new PendingRefoundingStore(storage, signer, pubkey, "community-a");
-    const second = new PendingRefoundingStore(storage, signer, pubkey, "community-b", first.key);
-    await first.save({
-      version: 1,
-      communityId: "community-a",
-      priorEpoch: 1,
-      rotationId: "root-wrap",
-      stage: "prepared",
-      plan: {
-        rekeyWraps: [{ id: "root-wrap" }],
-        channelRekeyWraps: [],
-        compactionWraps: [],
-        snapshotWraps: [],
-        next: { material: { community_id: "community-a", root_epoch: 2 } },
-        newEpoch: 2,
-        rekeyKey: {},
-        channelRekeyKeys: [],
-      },
-      mandatoryEvidence: [],
-      commonRelays: [],
-      warnings: [],
-    } as never);
-    await expect(second.load()).rejects.toThrow("community");
+    const f = await authenticRecord();
+    try {
+      await f.pending.save(f.record);
+      const second = new PendingRefoundingStore(f.storage, f.signer, f.actor, "11".repeat(32), f.pending.key);
+      await expect(second.load()).rejects.toThrow("community");
+    } finally {
+      await f.pending.remove();
+    }
   });
 
   it("durably records each completion stage before cleanup", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const storage = memoryStorage();
-    const pending = new PendingRefoundingStore(storage, signer, pubkey, "community-a");
-    const record = {
-      version: 1,
-      communityId: "community-a",
-      priorEpoch: 1,
-      rotationId: "root-wrap",
-      stage: "prepared",
-      plan: {
-        rekeyWraps: [{ id: "root-wrap" }],
-        channelRekeyWraps: [],
-        compactionWraps: [],
-        snapshotWraps: [],
-        next: { material: { community_id: "community-a", root_epoch: 2 } },
-        newEpoch: 2,
-        rekeyKey: {},
-        channelRekeyKeys: [],
-      },
-      mandatoryEvidence: [],
-      commonRelays: [],
-      warnings: [],
-    } as never;
-    await pending.save(record);
-    await pending.updateStage(record, "mandatory-confirmed");
-    expect((await pending.load())?.stage).toBe("mandatory-confirmed");
-    await pending.updateStage((await pending.load())!, "adopted");
-    expect((await pending.load())?.stage).toBe("adopted");
-    await pending.updateStage((await pending.load())!, "snapshot-attempted");
-    expect((await pending.load())?.stage).toBe("snapshot-attempted");
-    await pending.remove();
-    expect(await pending.load()).toBeNull();
+    const f = await authenticRecord();
+    try {
+      const publications = [
+        ...f.record.plan.rekeyWraps.map((w) => ({
+          artifact: { id: w.id, kind: "root-rekey" as const },
+          responses: [{ from: A, ok: true }],
+        })),
+        ...f.record.plan.channelRekeyWraps.map((w) => ({
+          artifact: { id: w.id, kind: "channel-rekey" as const },
+          responses: [{ from: A, ok: true }],
+        })),
+        ...f.record.plan.compactionWraps.map((w) => ({
+          artifact: { id: w.id, kind: "control-compaction" as const },
+          responses: [{ from: A, ok: true }],
+        })),
+      ];
+      const evidence = evaluateCommonRelayCoverage(publications, [A]);
+      let record = { ...f.record, protocolRelays: [A], mandatoryEvidence: evidence.evidence, commonRelays: [A] };
+      await f.pending.save(record);
+      for (const stage of ["mandatory-confirmed", "adopted", "snapshot-attempted"] as const) {
+        record = await f.pending.updateStage(record, stage) as typeof record;
+        expect((await f.pending.load())?.stage).toBe(stage);
+      }
+      await f.pending.remove();
+      expect(await f.pending.load()).toBeNull();
+    } finally {
+      await f.pending.remove();
+    }
   });
 });

@@ -40,6 +40,7 @@ import "../casts/index.ts";
 import type { ConcordCommunityList, ConcordInviteList } from "../casts/index.ts";
 import type { ConcordCommunityListUser } from "../casts/community-list.ts";
 import { createCommunity } from "../helpers/community.ts";
+import { controlKeyFor } from "../helpers/crypto.ts";
 import {
   canonicalJson,
   COMMUNITY_LIST_KIND,
@@ -277,11 +278,23 @@ export class ConcordClient {
   private listHydration = new Promise<void>((resolve) => (this.signalListHydrated = resolve));
   /** Serializes material refreshes so each persistence snapshot starts from the latest committed list. */
   private communityListMutationTail: Promise<void> = Promise.resolve();
+  /** Publication has its own lane: signer prompts never hold the document lane. */
+  private communityListPublicationTail: Promise<void> = Promise.resolve();
+  private communityListRevision = 0;
+  private readonly listPublicationInvalidators = new Set<() => void>();
+  /** The synchronous echo already represents our validated document. */
+  private publishingCommunityListId?: string;
+  /** Only completed document/engine reconciliation authorizes replacing a selected edition. */
+  private reconciledCommunityList?: { id: string; lifecycle: number };
+  private observedCommunityListId?: string;
+  /** An explicit or opted-in save deferred by unread remote material, scoped to its lifecycle. */
+  private deferredCommunityListSaveLifecycle?: number;
   /** True when the in-memory community list has diverged from the copy we last saved to nostr —
    *  an epoch caught up during sync, or a refounding removal. UI can subscribe to show an
    *  "unpublished changes" indicator, and the opt-in auto-save debounces off it. Set by
    *  {@link markCommunityListDirty}; cleared by {@link saveCommunityList} once back in sync.
-   *  Explicit join/leave/create publish immediately; the sync-time flush is opt-in via
+   *  Explicit join/leave/create request publication immediately; a selected unread edition
+   *  defers it until reconciliation completes. The sync-time flush is opt-in via
    *  {@link ConcordClientOptions.autoSaveCommunityList}. */
   readonly communityListDirty$: BehaviorSubject<boolean> = new BehaviorSubject<boolean>(false);
   /** The debounced auto-save subscription over {@link communityListDirty$}, live only while
@@ -299,6 +312,7 @@ export class ConcordClient {
    *  (outbox/replaceable churn), so we prompt the user's signer at most once per event id. */
   private readonly autoUnlocked = new Set<string>();
   private started = false;
+  private listLifecycle = 0;
 
   /** Wires up shared infrastructure and derives the sub-loggers once. No relay or storage
    *  access happens until {@link start}. */
@@ -413,6 +427,9 @@ export class ConcordClient {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.listLifecycle++;
+    this.invalidateCommunityListPublication();
+    this.observedCommunityListId = undefined;
     this.phase$.next("starting");
     this.log("start requested");
     if (!this.user$.value) this.user$.next(castUser(await this.signer.getPublicKey(), this.eventStore));
@@ -430,8 +447,21 @@ export class ConcordClient {
     // enable auto-save; otherwise a flush could rebuild the list from the local mirror and clobber a
     // newer remote copy. Bounded by the same timeout as the fetch so a decrypt failure can't hang.
     if (this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)) {
-      await Promise.race([this.listHydration, new Promise((r) => setTimeout(r, 8000))]);
+      let hydrationTimeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          this.listHydration,
+          new Promise<void>((resolve) => {
+            hydrationTimeout = setTimeout(resolve, 8000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(hydrationTimeout);
+      }
     }
+    // Hydration signals document commit; engine reconciliation can enqueue another
+    // lane turn. Finish it before start exposes the ready membership collection.
+    await this.reconcileCommunities();
     await this.invites.start(this.requireUser());
     if (this.watchDirectInvites) {
       this.startDirectInviteWatcher();
@@ -457,6 +487,18 @@ export class ConcordClient {
    *  release every remaining extras subscription (this client's own, and the
    *  invite manager's), call {@link dispose} instead. */
   stop(): void {
+    const previousLifecycle = this.listLifecycle;
+    this.started = false;
+    this.listLifecycle++;
+    // Stopping preserves completed document knowledge for a new explicit
+    // engine-less leave, while pending work loses its lifecycle ownership.
+    if (
+      this.reconciledCommunityList?.lifecycle === previousLifecycle &&
+      this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)?.id === this.reconciledCommunityList.id
+    ) {
+      this.reconciledCommunityList = { ...this.reconciledCommunityList, lifecycle: this.listLifecycle };
+    }
+    this.invalidateCommunityListPublication();
     this.listSub?.unsubscribe();
     this.directInviteSub?.unsubscribe();
     this.autoSaveSub?.unsubscribe();
@@ -567,8 +609,11 @@ export class ConcordClient {
       description,
       relays: relays.length ? relays : this.defaultRelays,
     });
-    const community = this.recordJoin(genesis.material);
-    await this.saveMirror();
+    const community = await this.mutateCommunityList(async () => {
+      const community = this.recordJoin(genesis.material);
+      await this.writeMirror();
+      return community;
+    });
     // Publish genesis control editions (plaintext seal) + owner Join.
     for (const rumor of genesis.controlRumors) {
       await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
@@ -667,6 +712,7 @@ export class ConcordClient {
       owner: bundle.owner,
       owner_salt: bundle.owner_salt,
       community_root: bundle.community_root,
+      ...("control_pk" in bundle ? { control_pk: bundle.control_pk } : {}),
       root_epoch: bundle.root_epoch,
       channels: bundle.channels ?? [],
       // Fallbacks are trusted app relays or already-filtered bootstrap relays;
@@ -689,8 +735,13 @@ export class ConcordClient {
       return this.communities.get(material.community_id)!;
     }
 
-    const community = this.recordJoin(material);
-    await this.saveMirror();
+    const community = await this.mutateCommunityList(async () => {
+      const existing = this.communities.get(material.community_id);
+      if (existing) return existing;
+      const community = this.recordJoin(material);
+      await this.writeMirror();
+      return community;
+    });
     // Publish our Join (with attribution, CORD-05).
     const joinRumor = await JoinLeaveFactory.create("join", {
       invite: bundle.creator_npub ? { creator: bundle.creator_npub, label: bundle.label } : undefined,
@@ -714,20 +765,22 @@ export class ConcordClient {
     // Engine-less membership: still leavable (optional chain — a wedge case
     // has no engine to await).
     await this.communities.get(cid)?.leave();
-    this.removeCommunity(cid); // already safe with no engine (every step optional-chained)
-    // Tombstone the membership so the leave propagates across devices/clients
-    // (a bare omission would merge back as still-joined — CORD-02 §8). Derived
-    // FIRST, before the prune below — `leaveCommunity` computes the tombstone
-    // from the arguments (cid, timestamp), not from the entry surviving in
-    // `this.list`, so this ordering is safe either way, but deriving the
-    // tombstone first keeps this method's two effects in the order a reader
-    // expects (mark dead, then remove the bytes).
-    this.tombstones = leaveCommunity(cid, Date.now())(this.list, this.tombstones).tombstones;
-    // CR-02(a)/(b): prune the entry's BYTES from the document, not just its
-    // liveness — see {@link pruneDeadEntries} for the full argument (liveness
-    // safety, idempotence, and why it must not itself mark the list dirty).
-    this.pruneDeadEntries();
-    await this.saveMirror();
+    await this.mutateCommunityList(async () => {
+      this.removeCommunity(cid); // already safe with no engine (every step optional-chained)
+      // Tombstone the membership so the leave propagates across devices/clients
+      // (a bare omission would merge back as still-joined — CORD-02 §8). Derived
+      // FIRST, before the prune below — `leaveCommunity` computes the tombstone
+      // from the arguments (cid, timestamp), not from the entry surviving in
+      // `this.list`, so this ordering is safe either way, but deriving the
+      // tombstone first keeps this method's two effects in the order a reader
+      // expects (mark dead, then remove the bytes).
+      this.tombstones = leaveCommunity(cid, Date.now())(this.list, this.tombstones).tombstones;
+      // CR-02(a)/(b): prune the entry's BYTES from the document, not just its
+      // liveness — see {@link pruneDeadEntries} for the full argument (liveness
+      // safety, idempotence, and why it must not itself mark the list dirty).
+      this.pruneDeadEntries();
+      await this.writeMirror();
+    });
     // Leaving is an explicit mutation — always publish the tombstoned list.
     await this.saveCommunityList();
     this.log("left community=%s", cid.slice(0, 8));
@@ -764,7 +817,7 @@ export class ConcordClient {
   /** Builds, registers and starts one community engine, subscribing to its state so the
    *  aggregate `communities$` stays current. */
   private addCommunity(material: JoinMaterial): ConcordCommunity {
-    const community = new ConcordCommunity({
+    const community: ConcordCommunity = new ConcordCommunity({
       material,
       signer: this.signer,
       pubkey: this.pubkey,
@@ -781,7 +834,7 @@ export class ConcordClient {
       // exception) has a handler — see ConcordCommunityOptions.userOnAuthRequired.
       userOnAuthRequired: this.userOnAuthRequired,
       logger: this.log.extend("community").extend(material.community_id.slice(0, 8)),
-      onMaterialChange: (changed) => this.persistMaterialChange(changed),
+      onMaterialChange: (changed) => this.persistMaterialChange(changed, community),
       onRemoved: (removed) => this.handleRemoved(removed),
       onInviteCreated: (invite) => this.invites.record(invite),
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
@@ -799,18 +852,87 @@ export class ConcordClient {
 
   /** Persists a community's rolled-forward material through the serialized mutation lane,
    *  so concurrent rotations cannot interleave and lose one another's writes. */
-  private persistMaterialChange(changed: JoinMaterial): Promise<void> {
-    const transaction = this.communityListMutationTail.then(async () => {
-      const staged = refreshCommunity(changed)(this.list, this.tombstones).communities;
+  private persistMaterialChange(changed: JoinMaterial, source: ConcordCommunity): Promise<void> {
+    return this.mutateCommunityList(async () => {
+      const ownsMembership = () =>
+        this.communities.get(changed.community_id) === source &&
+        isCommunityLive(this.list, this.tombstones, changed.community_id);
+      // Retired engines must not resurrect a leave or overwrite their replacement.
+      if (!ownsMembership()) return;
+      const previous = this.list.find((entry) => entry.community_id === changed.community_id);
+      let current = changed;
+      if (previous) {
+        const sameRead = previous.current.root_epoch === changed.root_epoch &&
+          previous.current.community_root === changed.community_root;
+        const proposed = { ...previous, current: changed };
+        const merged =
+          (sameRead ? mergeCommunities([previous], [proposed], true) : mergeCommunities([proposed], [previous], true))[
+            0
+          ].current;
+        current = previous.current.control_pk !== changed.control_pk && sameRead
+          ? merged
+          : { ...changed, ...(merged.held_roots ? { held_roots: merged.held_roots } : {}) };
+        if (sameRead && merged.control_root === undefined) {
+          const { control_root: _secret, ...read } = current;
+          current = read;
+        }
+        const coordinates = [
+          "community_id",
+          "owner",
+          "owner_salt",
+          "community_root",
+          "root_epoch",
+          "control_pk",
+        ] as const;
+        if (merged.control_root && coordinates.every((field) => changed[field] === merged[field])) {
+          current = { ...current, control_root: merged.control_root };
+        }
+      }
+      const staged = refreshCommunity(current)(this.list, this.tombstones).communities;
       await this.storage.setItem(
         this.pubkey,
         JSON.stringify({ ...this.documentExtras, entries: staged, tombstones: this.tombstones }),
       );
+      if (!ownsMembership()) {
+        // stop/remove can retire the source during the accepted write. Restore
+        // the unchanged document before releasing its lane to removal/restart.
+        await this.storage.setItem(
+          this.pubkey,
+          JSON.stringify({ ...this.documentExtras, entries: this.list, tombstones: this.tombstones }),
+        );
+        return;
+      }
       this.list = staged;
       this.markCommunityListDirty();
     });
-    this.communityListMutationTail = transaction.catch(() => undefined);
+  }
+
+  /** CORD-02 §8: every document mutation and mirror write shares one transaction lane.
+   * Publication and engine restoration run outside it because their callbacks may enqueue writes. */
+  private mutateCommunityList<T>(work: () => Promise<T> | T): Promise<T> {
+    this.invalidateCommunityListPublication();
+    const transaction = this.communityListMutationTail.then(async () => {
+      const before = this.communityListFingerprint();
+      try {
+        return await work();
+      } finally {
+        const after = this.communityListFingerprint();
+        if (after !== before && after !== this.publishedListFingerprint) this.markCommunityListDirty();
+      }
+    });
+    this.communityListMutationTail = transaction.then(() => undefined, () => undefined);
     return transaction;
+  }
+
+  /** Retire signer drafts immediately; their pending awaits may finish harmlessly later. */
+  private invalidateCommunityListPublication(): void {
+    this.communityListRevision++;
+    for (const invalidate of this.listPublicationInvalidators) invalidate();
+  }
+
+  /** Compare canonical membership plaintext independently of randomized ciphertext. */
+  private communityListFingerprint(): string {
+    return canonicalJson({ entries: this.list, tombstones: this.tombstones });
   }
 
   /** Disposes one community engine and drops it from the aggregate. */
@@ -832,12 +954,14 @@ export class ConcordClient {
    *  publish behavior unchanged — the prune itself never publishes. */
   private handleRemoved(cid: string): void {
     this.removeCommunity(cid);
-    this.tombstones = leaveCommunity(cid, Date.now())(this.list, this.tombstones).tombstones;
-    this.pruneDeadEntries();
-    void this.saveMirror();
-    // Involuntary removal during sync/live — flag dirty rather than publish inline so a sync stays
-    // side-effect-free; the opt-in auto-save (or a later explicit mutation) propagates the tombstone.
-    this.markCommunityListDirty();
+    void this.mutateCommunityList(async () => {
+      this.tombstones = leaveCommunity(cid, Date.now())(this.list, this.tombstones).tombstones;
+      this.pruneDeadEntries();
+      await this.writeMirror();
+      // Involuntary removal during sync/live — flag dirty rather than publish inline so a sync stays
+      // side-effect-free; the opt-in auto-save (or a later explicit mutation) propagates the tombstone.
+      this.markCommunityListDirty();
+    });
   }
 
   /**
@@ -880,18 +1004,21 @@ export class ConcordClient {
    *  never clobber a tombstone another device wrote. */
   private async loadMirror(): Promise<void> {
     try {
-      const raw = await this.storage.getItem(this.pubkey);
-      if (!raw) return;
-      const mirror = this.parseMirror(raw);
-      this.list = mergeCommunities(this.list, mirror.entries);
-      this.tombstones = mergeCommunityTombstones(this.tombstones, mirror.tombstones);
-      // Carry the mirror's document snapshot forward too (D-25's lower-priority in-phase item):
-      // a client that has not fetched the relay copy this session and publishes from
-      // mirror-only state would otherwise drop a key it read in a previous session. Same
-      // existing-first-then-new spread order as `watchLists`, and the same guarantee that a
-      // stale `entries`/`tombstones` sitting in this snapshot can never win at the write sites.
-      // The legacy (bare-array) branch of `parseMirror` carries no extra top-level keys at all.
-      this.documentExtras = { ...this.documentExtras, ...mirror };
+      await this.mutateCommunityList(async () => {
+        // A restart must read after any accepted obsolete save is compensated.
+        const raw = await this.storage.getItem(this.pubkey);
+        if (!raw) return;
+        const mirror = this.parseMirror(raw);
+        this.list = mergeCommunities(this.list, mirror.entries);
+        this.tombstones = mergeCommunityTombstones(this.tombstones, mirror.tombstones);
+        // Carry the mirror's document snapshot forward too (D-25's lower-priority in-phase item):
+        // a client that has not fetched the relay copy this session and publishes from
+        // mirror-only state would otherwise drop a key it read in a previous session. Same
+        // existing-first-then-new spread order as `watchLists`, and the same guarantee that a
+        // stale `entries`/`tombstones` sitting in this snapshot can never win at the write sites.
+        // The legacy (bare-array) branch of `parseMirror` carries no extra top-level keys at all.
+        this.documentExtras = { ...this.documentExtras, ...mirror };
+      });
     } catch (err) {
       this.log("failed to read the local community mirror: %s", (err as Error)?.message ?? err);
       console.warn("failed to read the local community mirror", err);
@@ -921,7 +1048,12 @@ export class ConcordClient {
 
   /** Writes the local membership mirror, which is what makes {@link start} instant and
    *  offline-safe. Keyed as `entries` to match the wire document so one helper parses both. */
-  private async saveMirror(): Promise<void> {
+  private saveMirror(): Promise<void> {
+    return this.mutateCommunityList(() => this.writeMirror());
+  }
+
+  /** Write a mirror while already holding the document lane. */
+  private async writeMirror(): Promise<void> {
     try {
       // Keyed as `entries` to match the wire document (armada-compatible), so the mirror and the
       // 13302 plaintext stay parseable by the same helper. Carrier spread FIRST, `entries`/
@@ -960,35 +1092,90 @@ export class ConcordClient {
       .concordCommunityList$.pipe(switchMap((cast) => (cast ? cast.communities$.pipe(map(() => cast)) : of(undefined))))
       .subscribe((cast) => {
         if (!cast) return;
+        // A local echo already has validated, durably committed plaintext.
+        // Skip its document transaction so publication cannot invalidate itself.
+        if (cast.event.id === this.publishingCommunityListId) {
+          this.observedCommunityListId = cast.event.id;
+          return;
+        }
+        if (cast.event.id !== this.observedCommunityListId) {
+          this.observedCommunityListId = cast.event.id;
+          this.invalidateCommunityListPublication();
+        }
         if (this.autoUnlock && !cast.unlocked) {
           this.autoUnlockCast(cast);
           return; // unlock → notifyEventUpdate re-emits us with the decrypted communities
         }
         const communities = cast.communities;
         if (!communities) return; // still locked → wait for the app to call .unlock()
-        // Merge into our arrays rather than replace (CORD-02 §8).
-        this.list = mergeCommunities(this.list, communities);
-        this.tombstones = mergeCommunityTombstones(this.tombstones, cast.tombstones ?? []);
-        // Snapshot the document's top-level keys (WIRE-09/D-23), INCLUDING its own `entries`/
-        // `tombstones` as of this read — {@link saveCommunityList}/{@link saveMirror} always
-        // assign this client's own merged arrays AFTER spreading this snapshot, so a stale
-        // `entries`/`tombstones` sitting in it from this read can never win. The cast exposes no
-        // whole-document accessor by design — its public surface is unwidened — so read the
-        // parsed document off the cast's own event via the helper instead. Existing-first-
-        // then-new spread order: a key read earlier this session survives an emission that
-        // happens not to carry it, while the freshest read for any given key wins.
-        const document = getCommunityList(cast.event);
-        if (document) this.documentExtras = { ...this.documentExtras, ...document };
-        // Seed the fingerprint from the REMOTE-only content (not the merged `this.list`) so a
-        // genuine local-only addition can still publish, but a save that would reproduce exactly
-        // what the relay already holds is skipped. A self-published event echoing back here
-        // re-seeds this to the same value → idempotent, no loop.
-        this.publishedListFingerprint = canonicalJson({
-          entries: mergeCommunities([], communities),
-          tombstones: mergeCommunityTombstones([], cast.tombstones ?? []),
+        const lifecycle = this.listLifecycle;
+        const transaction = this.mutateCommunityList(async () => {
+          if (!this.started || lifecycle !== this.listLifecycle) return;
+          // Merge into our arrays rather than replace (CORD-02 §8).
+          const staged = mergeCommunities(this.list, communities, true);
+          const tombstones = mergeCommunityTombstones(this.tombstones, cast.tombstones ?? []);
+          const addsCapability = staged.some((entry) => {
+            if (
+              this.list.find((prior) => prior.community_id === entry.community_id)?.current.control_root ===
+                entry.current.control_root
+            ) return false;
+            try {
+              return !!entry.current.control_root && !!controlKeyFor(entry.current).signing;
+            } catch {
+              return false;
+            }
+          });
+          const document = getCommunityList(cast.event);
+          const extras = document ? { ...this.documentExtras, ...document } : this.documentExtras;
+          // A newly held secret crosses the same durable barrier as local material
+          // transitions. Failed writes leave the running engine and local list unchanged.
+          if (addsCapability || canonicalJson(staged) !== canonicalJson(this.list)) {
+            await this.storage.setItem(
+              this.pubkey,
+              JSON.stringify({ ...extras, entries: staged, tombstones }),
+            );
+          }
+          if (!this.started || lifecycle !== this.listLifecycle) return;
+          this.list = staged;
+          this.tombstones = tombstones;
+          // Snapshot the document's top-level keys (WIRE-09/D-23), INCLUDING its own `entries`/
+          // `tombstones` as of this read — {@link saveCommunityList}/{@link saveMirror} always
+          // assign this client's own merged arrays AFTER spreading this snapshot, so a stale
+          // `entries`/`tombstones` sitting in it from this read can never win. The cast exposes no
+          // whole-document accessor by design — its public surface is unwidened — so read the
+          // parsed document off the cast's own event via the helper instead. Existing-first-
+          // then-new spread order: a key read earlier this session survives an emission that
+          // happens not to carry it, while the freshest read for any given key wins.
+          this.documentExtras = extras;
+          // Seed the fingerprint from the REMOTE-only content (not the merged `this.list`) so a
+          // genuine local-only addition can still publish, but a save that would reproduce exactly
+          // what the relay already holds is skipped. A self-published event echoing back here
+          // re-seeds this to the same value → idempotent, no loop.
+          this.publishedListFingerprint = canonicalJson({
+            entries: mergeCommunities([], communities),
+            tombstones: mergeCommunityTombstones([], cast.tombstones ?? []),
+          });
+          this.signalListHydrated?.(); // release start()'s pre-auto-save wait now the relay copy is merged
         });
-        this.signalListHydrated?.(); // release start()'s pre-auto-save wait now the relay copy is merged
-        void this.reconcileCommunities();
+        void transaction.then(async () => {
+          if (!this.started || lifecycle !== this.listLifecycle) return;
+          await this.reconcileCommunities();
+          await this.communityListMutationTail;
+          if (
+            !this.started || lifecycle !== this.listLifecycle ||
+            this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)?.id !== cast.id
+          ) return;
+          // CORD-02 §8: only after engine adoption and its mirror writes finish
+          // can this selected private edition be the baseline of a newer save.
+          this.reconciledCommunityList = { id: cast.id, lifecycle };
+          if (this.deferredCommunityListSaveLifecycle === lifecycle) {
+            this.deferredCommunityListSaveLifecycle = undefined;
+            await this.saveCommunityList();
+          }
+        }).catch((err) => {
+          this.signalListHydrated?.();
+          this.log("failed to restore private community list: %s", (err as Error)?.message ?? err);
+        });
       });
   }
 
@@ -997,14 +1184,28 @@ export class ConcordClient {
   private autoUnlockCast(cast: ConcordCommunityList): void {
     if (!this.signer.nip44 || this.autoUnlocked.has(cast.id)) return;
     this.autoUnlocked.add(cast.id);
-    void cast.unlock(this.signer).catch(() => {});
+    const lifecycle = this.listLifecycle;
+    void cast.unlock(this.signer).catch((err) => {
+      if (
+        lifecycle !== this.listLifecycle ||
+        this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)?.id !== cast.id
+      ) return;
+      this.markCommunityListDirty();
+      this.log(
+        "failed to unlock private community list; deferred saves remain dirty: %s",
+        (err as Error)?.message ?? err,
+      );
+    });
   }
 
   /** Match running engines to merged live memberships (CORD-02 §8).
    *  Prune dead entries before the first await so stale merges are cleaned in the same turn. */
   private async reconcileCommunities(): Promise<void> {
-    this.pruneDeadEntries();
-    const live = new Map(liveCommunities(this.list, this.tombstones).map((e) => [e.community_id, e]));
+    const lifecycle = this.listLifecycle;
+    const live = await this.mutateCommunityList(() => {
+      this.pruneDeadEntries();
+      return new Map(liveCommunities(this.list, this.tombstones).map((e) => [e.community_id, e]));
+    });
     let changed = false;
     for (const cid of this.communities.keys()) {
       if (live.has(cid)) continue;
@@ -1016,7 +1217,14 @@ export class ConcordClient {
       changed = true;
     }
     for (const [cid, community] of live) {
-      if (this.communities.has(cid) || !community.current?.community_id) continue;
+      if (!this.started || lifecycle !== this.listLifecycle) return;
+      if (!isCommunityLive(this.list, this.tombstones, cid)) continue;
+      const existing = this.communities.get(cid);
+      if (existing) {
+        await existing.restoreHeldControl(community.current);
+        continue;
+      }
+      if (!community.current?.community_id) continue;
       // Skip construction failures without deleting membership or blocking peers.
       // Fingerprint material, not just the id: unchanged failures are suppressed,
       // but corrected entries can retry without repeated subscriptions or logs.
@@ -1065,8 +1273,45 @@ export class ConcordClient {
 
   /** Encrypt/sign/publish the user's Community List (kind 13302) when local memberships
    *  differ from the last known relay copy. No-op (no signer call) when content is unchanged,
-   *  and clears {@link communityListDirty$} once the list is back in sync. */
+   *  and clears {@link communityListDirty$} once the list is back in sync. A document or
+   *  lifecycle change retires this save; its obsolete signer prompt may still finish later.
+   *  Newer unpublished changes remain dirty for the next save. A selected private edition
+   *  that has not finished reconciliation defers this save, which retries after successful
+   *  reconciliation. Manual unlock remains required when auto-unlock is disabled. */
   async saveCommunityList(): Promise<void> {
+    if (!this.signer.nip44) return;
+    const lifecycle = this.listLifecycle;
+    const transaction = this.communityListPublicationTail.then(async () => {
+      await this.communityListMutationTail;
+      if (lifecycle !== this.listLifecycle) return;
+      const selected = this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey);
+      if (
+        selected && (this.reconciledCommunityList?.id !== selected.id ||
+          this.reconciledCommunityList.lifecycle !== lifecycle)
+      ) {
+        this.deferredCommunityListSaveLifecycle = lifecycle;
+        this.markCommunityListDirty();
+        return;
+      }
+      const revision = this.communityListRevision;
+      let invalidate!: () => void;
+      const retired = new Promise<void>((resolve) => (invalidate = resolve));
+      this.listPublicationInvalidators.add(invalidate);
+      try {
+        // A document mutation releases this lane without waiting for an obsolete
+        // remote signer. The retired task checks ownership after every signer
+        // await and therefore cannot echo, publish or clear newer dirty state.
+        await Promise.race([this.publishCommunityListSnapshot(revision, lifecycle), retired]);
+      } finally {
+        this.listPublicationInvalidators.delete(invalidate);
+      }
+    });
+    this.communityListPublicationTail = transaction.then(() => undefined, () => undefined);
+    await transaction;
+  }
+
+  /** Prepare one captured edition under publication ownership (CORD-02 §8). */
+  private async publishCommunityListSnapshot(revision: number, lifecycle: number): Promise<void> {
     if (!this.signer.nip44) return;
     try {
       // Serialize the document as-is. Joins stamp `added_at` in `recordJoin`, leaves tombstone in
@@ -1080,6 +1325,10 @@ export class ConcordClient {
       // when the content is byte-for-byte what we believe is already on the relay. Compare
       // canonical PLAINTEXT (NIP-44's random nonce makes ciphertext comparison useless).
       const fingerprint = canonicalJson({ entries: list, tombstones });
+      const current = (): boolean =>
+        revision === this.communityListRevision && lifecycle === this.listLifecycle &&
+        fingerprint === this.communityListFingerprint();
+      if (!current()) return;
       if (fingerprint === this.publishedListFingerprint) {
         this.clearCommunityListDirty(); // already in sync with the relay copy
         return;
@@ -1135,12 +1384,14 @@ export class ConcordClient {
       // `documentExtras` is deliberately excluded from `publishedListFingerprint` above — see
       // the field's doc comment for why (D-23's dirty-check shape decision).
       const plaintext = JSON.stringify({ ...this.documentExtras, entries: list, tombstones });
+      const previous = this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey);
       const content = await this.signer.nip44.encrypt(this.pubkey, plaintext);
+      if (!current()) return;
+      if (this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)?.id !== previous?.id) return;
       // 13302 is replaceable: NIP-01 keeps the lowest event id on a created_at tie, so a save
       // within the same second as the edition already on the relay could lose that tie and be
       // dropped. Stamp a strictly-greater created_at than the last known edition so this always
       // supersedes it.
-      const previous = this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey);
       const createdAt = Math.max(Math.floor(Date.now() / 1000), (previous?.created_at ?? 0) + 1);
       const signed = await this.signer.signEvent({
         kind: COMMUNITY_LIST_KIND,
@@ -1148,11 +1399,30 @@ export class ConcordClient {
         tags: [],
         created_at: createdAt,
       });
+      if (!current()) return;
+      // A relay edition may arrive while its private plaintext is still locked.
+      // Never stamp a captured draft over an edition we have not reconciled.
+      if (this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)?.id !== previous?.id) return;
       // Prime the plaintext BEFORE adding: `eventStore.add` notifies subscribers synchronously,
       // so the exposed cast (and the auto-unlock path) must already see this event as unlocked —
       // otherwise auto-unlock would re-issue a redundant user-signer decrypt of a list we just wrote.
       setHiddenContentCache(signed, plaintext);
-      this.eventStore.add(signed);
+      const previousBaseline = this.reconciledCommunityList;
+      // This plaintext was already reconciled before signing. Establish that
+      // proof atomically with retention, even if an echo subscriber enqueues a
+      // newer mutation and retires publication before `add` returns.
+      this.reconciledCommunityList = { id: signed.id, lifecycle };
+      this.publishingCommunityListId = signed.id;
+      try {
+        this.eventStore.add(signed);
+      } finally {
+        this.publishingCommunityListId = undefined;
+        if (
+          this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)?.id !== signed.id &&
+          this.reconciledCommunityList?.id === signed.id
+        ) this.reconciledCommunityList = previousBaseline;
+      }
+      if (!current()) return;
       // D-17: this is one of the two user-signed publishes — `signed` comes from
       // `this.signer.signEvent`, so `this.pubkey` IS its author.
       this.pool
@@ -1161,6 +1431,7 @@ export class ConcordClient {
           this.publishLog("list publish failed: %s", (err as Error)?.message ?? err);
           console.warn("list publish failed", err);
         });
+      if (!current()) return;
       // Record what we just put on the relay so an immediate re-save (or the echo) is a no-op.
       this.publishedListFingerprint = fingerprint;
       this.clearCommunityListDirty();

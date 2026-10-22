@@ -9,13 +9,17 @@ the rumors to one store per plane. The models handle the folding.
 All models are `Model<T, Rumor>`. They run on an applesauce-core `RumorStore` (or `AsyncRumorStore`), not on a signed
 `EventStore`. Keep a separate store per plane: control, guestbook, and one per channel.
 
-Add only rumors that came out of `decodeWrap` (or `decodeWrapCached`). The models trust `rumor.pubkey` as the author;
-`decodeWrap` is what checks that against the seal signer. For channel planes, also drop rumors that fail
-`checkChatBinding(rumor.tags, channelId, epoch)` before you add them. The client engine applies both rules.
+Authenticate received wire with the public `decodeReceivedWrap(wrap, plane)` before inserting rumors. It checks current
+outer bytes independently of cached verification, verifies the seal/rumor author binding, and requires a plaintext kind
+20014 seal containing kind 3308 on the Control Plane. Select `plane` from your held key descriptors by the actual wrap
+author; relay filters alone are insufficient. Models trust `rumor.pubkey` and do not authenticate envelopes. The
+lower-level `decodeWrap` / `decodeWrapCached` helpers do not replace this receive gate. For channel planes, also reject
+rumors that fail `checkChatBinding(rumor.tags, channelId, epoch)` before insertion. The client applies these rules.
 
 ```ts
 import { RumorStore } from "applesauce-core";
-import { decodeWrap, deriveConcordKeys } from "@applesauce/concord/helpers";
+import { deriveConcordKeys } from "@applesauce/concord/helpers";
+import { decodeReceivedWrap } from "@applesauce/concord/client";
 import { ConcordCommunityStateModel } from "@applesauce/concord/models";
 import type { JoinMaterial } from "@applesauce/concord";
 import type { NostrEvent } from "applesauce-core/helpers/event";
@@ -30,7 +34,7 @@ const general = new RumorStore(); // one store per channel
 const keys = deriveConcordKeys(material, []);
 for (const wrap of wraps) {
   const plane = keys.planes.get(wrap.pubkey);
-  const decoded = plane && decodeWrap(wrap, plane.convKey);
+  const decoded = plane && decodeReceivedWrap(wrap, plane);
   if (!decoded) continue;
   if (plane.type === "control") control.add(decoded.rumor);
   else if (plane.type === "guestbook") guestbook.add(decoded.rumor);
@@ -43,7 +47,8 @@ const sub = control
   });
 ```
 
-Run the model on the **control** store. Pass the other stores as arguments.
+Run the model on the **control** store. Pass the other stores as arguments. On teardown, unsubscribe `sub` and the chat
+subscription shown below before disposing all three owned rumor stores.
 
 ## Model reference
 
@@ -52,10 +57,27 @@ Run the model on the **control** store. Pass the other stores as arguments.
 Run on the control store; emits `CommunityState`. The control fold plus the memberlist. `stores` is a
 `ConcordCommunityStores` (`{ guestbook?, observed? }`, see below). Emits again when any input store changes.
 
-### `ConcordControlModel(material)`
+### `ConcordControlModel(material, previous?)`
 
 Run on the control store; emits `CommunityState`. `foldControl` over every kind 3308 rumor. `members` is empty and
 `dissolved` is `false`.
+
+The model retains per-entity verified floors across emissions. During an authorized chain gap, the previous head remains
+visible while `state.controlVerification.suspended` excludes that entity from enforcement. Filling the exact missing
+link restores authority; replayed lower versions cannot downgrade the floor. A fresh compacted entity can bootstrap, but
+non-owner editions still require an exact authorized Grant citation and current standing.
+
+Pass the last `ControlVerification` as `previous` when recreating a model after truncating its cache. Complete retained
+history reconstructs tracking automatically. Verification belongs to one community; a different community's state is
+ignored. Helpers and models never fetch missing evidence themselves.
+
+Malformed JSON or unsafe supplied edition tags cannot terminate the fold or grant authority. Authorized candidates are
+filtered before same-version rumor-ID selection; finite owner-rooted delegation has no fixed depth cap, while unresolved
+support cycles stay parked. Staff actions require exact historically authorized Grant coordinate/version/hash plus
+current permission, strict target rank and unbanned, unsuspended support. An accepted removal floor survives restoration
+and prevents stale positive history from reviving revoked authority. See
+[exact evidence and continuity](./helpers#exact-evidence-and-continuity) and
+[pinned CORD-04 §§1–5](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/04.md).
 
 ### `ConcordChannelsModel(material)`
 
@@ -69,6 +91,52 @@ Run on the control store; emits `Role[]`. `state.roles`, sorted by position.
 ### `ConcordBanlistModel(material)`
 
 Run on the control store; emits `Set<string>`. `state.banlist`.
+
+### `ConcordChatTimelineModel(bans, filters?)`
+
+Run on a channel store; emits retained rumors whose authors are absent from the current resolved bans. Its explicit
+signature is:
+
+```ts
+import type { Model } from "applesauce-core/event-store";
+import type { Rumor } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
+import type { Observable } from "rxjs";
+
+declare function ConcordChatTimelineModel(
+  bans: Observable<ReadonlySet<string>>,
+  filters?: Filter[], // default: [{}], every kind
+): Model<Rumor[], Rumor>;
+```
+
+```ts
+import { map } from "rxjs";
+import { ConcordChatTimelineModel } from "@applesauce/concord/models";
+
+const bans$ = control.model(ConcordCommunityStateModel, material, { guestbook, observed: [general] })
+  .pipe(map((state) => state.banlist));
+const chat$ = general.model(ConcordChatTimelineModel, bans$, [{ kinds: [9, 3302, 7, 5] }]);
+const chatSubscription = chat$.subscribe((inputs) => renderChat(inputs));
+// On view teardown:
+chatSubscription.unsubscribe();
+```
+
+The model combines `store.timeline(filters)` with `bans`. Either input re-emits, so a ban-only change removes cached
+messages, edits, reactions and deletion requests before downstream projections. Removing a ban restores eligible
+retained inputs. Rebuild cached effects from each snapshot. Relative timeline ordering and rumor object identity are
+preserved; the model adds no sorting, authority checks, network requests or message/effect fold.
+
+The host store stays raw for diagnostics. The client retains authenticated deletion requests before projecting them;
+manual ingestion must also preserve requests without applying destructive upstream delete handling. Filtering cannot
+restore data a store has already discarded. See [Applying deletes](../guide/messaging#applying-deletes).
+
+`community.channelTimeline(channelId, filters?)` hosts this model on the public or private channel's raw
+`community.channelStore(channelId)`. `privateChannel.timeline(filters?)` uses the same model over `.store`.
+Community-created private engines receive the current community ban source automatically. For standalone
+`ConcordPrivateChannel` construction, supply the `bans` option as a current `Observable<ReadonlySet<string>>`; omission
+uses an empty set, with no author exclusion. Private disposal completes timeline consumers and detaches its ban input,
+while the injected raw store remains available. Unsubscribe view subscriptions normally and dispose owned stores when
+finished.
 
 ### `ConcordMembersModel(material, control, observed?, nowMs?)`
 
@@ -85,6 +153,8 @@ Run on any store; emits `Map<string, number>`. Latest ms timestamp per author. I
   activity.
 - `observed` (`Iterable<RumorStore | AsyncRumorStore>`, optional): stores whose authors count as present, normally the
   channel stores. Control is not counted.
+- `controlVerification` (`ControlVerification`, optional): retained floors forwarded to the control model during
+  recreation, especially after cache truncation.
 
 ## Utilities
 

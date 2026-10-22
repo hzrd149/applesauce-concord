@@ -19,6 +19,7 @@ import type { RelayPool } from "applesauce-relay";
 import { StreamSigners } from "../auth.ts";
 import { createCommunity } from "../../helpers/community.ts";
 import { buildChannelRekey } from "../../helpers/keys.ts";
+
 import type { ChannelKey } from "../../types.ts";
 import { type ChannelSyncContext, syncChannelEpochs } from "../channel-sync.ts";
 

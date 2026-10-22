@@ -3,8 +3,8 @@ dist/
 examples/dist/
 examples/.vite
 
-# GSD research tool cache
-.planning/research/.cache/
+# Generated validation artifacts
+.artifacts/
 
 # VitePress docs
 docs/.vitepress/cache/
