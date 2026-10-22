@@ -3,7 +3,7 @@
 // The sync loader uses NIP-77 when supported, otherwise paginated REQ.
 
 import type { Debugger, EventStore } from "applesauce-core";
-import { filter, firstValueFrom, Observable, takeUntil, toArray } from "rxjs";
+import { filter, firstValueFrom, forkJoin, Observable, takeUntil, toArray } from "rxjs";
 import { createSyncLoader, type SyncAuthHandler } from "applesauce-loaders/loaders";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { RelayPool } from "applesauce-relay";
@@ -154,7 +154,8 @@ export interface SyncContext {
  * remain in the filter. When a relay refuses the request it
  * invokes `ctx.onAuthRequired` with the relay-reported still-needed pubkeys
  * narrowed to this operation's own `waitForAuth`, and the shared retry operator
- * resends once the keys land.
+ * resends once the keys land. Verified local history is included even when
+ * negentropy transfers no events. Rejects when every relay fails or is skipped.
  * @param ctx The canonical store, relay transport and instance-held signers.
  * @param authors Exact stream addresses to fetch and authenticate on receive.
  * @param planes Optional held read descriptors. When supplied, every requested
@@ -227,14 +228,14 @@ async function syncAuthorBatch(
       hasEvent: (id) => ctx.eventStore.hasEvent(id),
     };
   const loader = createSyncLoader({ eventStore: guarded, pool: ctx.pool });
-  const { events$ } = loader({
+  const { events$, status$ } = loader({
     relays: ctx.relays,
     filter: { kinds: BACKFILL_KINDS, authors },
     waitForAuth: authors.filter((pk) => ctx.signers.get(pk) !== undefined),
     onAuthRequired: ctx.onAuthRequired,
   });
-  // events$ completes when every relay has finished (completed or errored), so this
-  // awaits the whole epoch's traffic — nothing advances until it resolves.
+  // Completion means all relays settled, including failures. Observe status in
+  // the same shared run so an unavailable history cannot masquerade as an empty one.
   const cancelled$ = new Observable<void>((subscriber) => {
     if (ctx.alive?.() === false) {
       subscriber.next();
@@ -247,7 +248,30 @@ async function syncAuthorBatch(
     }, 50);
     return () => clearInterval(timer);
   });
-  batch.events = await firstValueFrom(events$.pipe(filter(accepts), takeUntil(cancelled$), toArray()));
+  const result = await firstValueFrom(
+    forkJoin({ events: events$.pipe(filter(accepts), toArray()), status: status$ }).pipe(takeUntil(cancelled$)),
+    { defaultValue: undefined },
+  );
+  if (!result || ctx.alive?.() === false) return batch;
+  const outcomes = Object.values(result.status.relays);
+  if (outcomes.length > 0 && !outcomes.some((relay) => relay.state === "complete")) {
+    throw new AggregateError(
+      outcomes.map((relay) => relay.error ?? new Error(`Sync relay ${relay.relay} was ${relay.state}`)),
+      "History synchronization failed: no relay completed",
+    );
+  }
+  for (const relay of outcomes) {
+    if (relay.state === "error" || relay.state === "skipped") {
+      ctx.logger("history relay=%s state=%s", relay.relay, relay.state);
+    }
+  }
+  // Negentropy transfers only missing wraps. Rebuild folds from the verified
+  // local history too, including wraps retained during an earlier failed run.
+  const events = new Map(result.events.map((event) => [event.id, event]));
+  for (const event of ctx.eventStore.getByFilters({ kinds: BACKFILL_KINDS, authors })) {
+    if (!events.has(event.id) && accepts(event)) events.set(event.id, event);
+  }
+  batch.events = [...events.values()];
   return batch;
 }
 

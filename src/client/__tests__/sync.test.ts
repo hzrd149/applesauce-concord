@@ -7,12 +7,13 @@
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { BehaviorSubject, EMPTY, from, NEVER, Subject } from "rxjs";
+import { BehaviorSubject, EMPTY, from, NEVER, Subject, throwError } from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore, logger } from "applesauce-core";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
 import type { RelayPool } from "applesauce-relay";
 
 import { StreamSigners } from "../auth.ts";
@@ -316,6 +317,111 @@ describe("syncAuthors — backfill filter requests only the retained kind (D-01/
       store.dispose();
     }
   });
+});
+
+describe("syncAuthors — v7 historical reliability", () => {
+  async function context(pool: RelayPool): Promise<SyncContext> {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    return {
+      pool,
+      signer,
+      self: await signer.getPublicKey(),
+      signers: new StreamSigners(),
+      eventStore: new EventStore(),
+      relays: ["wss://fake"],
+      route: () => {},
+      onAuthRequired: () => {},
+      logger: logger.extend("test"),
+      decodeLogger: logger.extend("test:decode"),
+    };
+  }
+
+  it("replays verified local history when negentropy has nothing missing", async () => {
+    const pool = servingPool([]);
+    const relay = pool.relay("wss://fake");
+    relay.getSupported = async () => [77];
+    const ctx = await context(pool);
+    try {
+      const wrap = await ctx.signer.signEvent({ kind: GIFT_WRAP_KIND, created_at: 100, tags: [], content: "cached" });
+      ctx.eventStore.add(wrap);
+      expect((await syncAuthors(ctx, [wrap.pubkey])).map((event) => event.id)).toEqual([wrap.id]);
+      expect((await syncAuthors(ctx, [wrap.pubkey])).map((event) => event.id)).toEqual([wrap.id]);
+    } finally {
+      ctx.eventStore.dispose();
+    }
+  });
+
+  it("rejects all-relay failures instead of declaring an empty history synchronized", async () => {
+    const pool = servingPool([]);
+    pool.relay("wss://fake").request = () => throwError(() => new Error("offline"));
+    const ctx = await context(pool);
+    try {
+      await expect(syncAuthors(ctx, [ctx.self])).rejects.toThrow("no relay completed");
+    } finally {
+      ctx.eventStore.dispose();
+    }
+  });
+
+  it("rejects when pool liveness skips every relay", async () => {
+    const pool = servingPool([]);
+    pool.filterRelays = () => [];
+    const ctx = await context(pool);
+    try {
+      await expect(syncAuthors(ctx, [ctx.self])).rejects.toThrow("no relay completed");
+    } finally {
+      ctx.eventStore.dispose();
+    }
+  });
+
+  it("keeps a successful relay usable when another relay fails", async () => {
+    const pool = servingPool([]);
+    const good = pool.relay("wss://fake");
+    const bad = { ...good, request: () => throwError(() => new Error("offline")) };
+    pool.relay = ((url: string) => url === "wss://bad" ? bad : good) as RelayPool["relay"];
+    const ctx = await context(pool);
+    ctx.relays.push("wss://bad");
+    try {
+      expect(await syncAuthors(ctx, [ctx.self])).toEqual([]);
+    } finally {
+      ctx.eventStore.dispose();
+    }
+  });
+
+  for (const advertised of [false, true]) {
+    it(`loads every historical page under a ${advertised ? "known" : "silent"} relay cap`, async () => {
+      const pool = servingPool([]);
+      const ctx = await context(pool);
+      try {
+        const wraps: NostrEvent[] = [];
+        for (let i = 0; i < 5; i++) {
+          wraps.push(
+            await ctx.signer.signEvent({
+              kind: GIFT_WRAP_KIND,
+              created_at: 100 + i,
+              tags: [],
+              content: `message ${i}`,
+            }),
+          );
+        }
+        const relay = pool.relay("wss://fake");
+        relay.getLimitations = async () => advertised ? { max_limit: 2 } : null;
+        let requests = 0;
+        relay.request = (filters) => {
+          requests++;
+          const f = (Array.isArray(filters) ? filters[0] : filters) as Filter;
+          return from(
+            wraps.filter((event) => f.until === undefined || event.created_at <= f.until)
+              .sort((a, b) => b.created_at - a.created_at).slice(0, Math.min(2, f.limit ?? 2)),
+          );
+        };
+        const events = await syncAuthors(ctx, [ctx.self]);
+        expect(new Set(events.map((event) => event.id))).toEqual(new Set(wraps.map((event) => event.id)));
+        expect(requests).toBeGreaterThanOrEqual(3);
+      } finally {
+        ctx.eventStore.dispose();
+      }
+    });
+  }
 });
 
 describe("buildChain — per-epoch refounder attribution (ROTATE-12/L01)", () => {

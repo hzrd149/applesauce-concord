@@ -4,6 +4,7 @@
 
 ### Breaking (major)
 
+- Applesauce dependencies now require v7, including the React and accounts packages used by the examples.
 - `buildRefounding` now requires verified current `state` and held control signing capability. Pass `state`, use
   `assertCurrent` to guard authority changes, and publish/adopt the returned plan in order.
 - `ConcordKeys.control` and `CommunityKeys.control` are read descriptors with optional `signing`. Use `control.convKey`
@@ -41,6 +42,11 @@
 
 ### Fixed (patch)
 
+- Historical community and channel sync now includes verified cached wraps when negentropy only returns missing events,
+  and reports an error when every relay fails or is skipped. Startup can be retried with `start()` after recovery.
+- Upgrade the sync loader to include relay result-cap pagination, fallback timeout and authentication fixes from
+  Applesauce v7. Newly discovered public-channel catch-up failures are reported instead of becoming unhandled
+  rejections.
 - Malformed control documents and edition tags no longer crash folds or models. Unauthorized same-version candidates
   cannot suppress valid editions. Delegation converges without a depth limit; unresolved cycles grant no authority.
 - Revoked, banned or suspended authority cannot survive through stale citations or cached state. Grant revokes,

@@ -1123,8 +1123,8 @@ export class ConcordCommunity {
   // — so this engine adds no reconnect mechanism of its own; an idle scope with
   // no live operation re-authenticates nothing on reconnect, by design. D-14: a
   // single relay's auth failure does not kill either path — `RelayGroup` wraps
-  // each relay in `catchError` before merging, and `syncAuthors`' `events$`
-  // completes only once every relay has finished (completed or errored).
+  // each relay in `catchError` before merging. `syncAuthors` waits for all
+  // relays to settle and rejects when none completed successfully.
   /** Open (or reopen) the live subscription at the current epoch's addresses. */
   private openLive(): void {
     if (this.disposed || this.phase$.value !== "live") return;
@@ -1176,9 +1176,9 @@ export class ConcordCommunity {
     if (fresh.length > 0) {
       this.log("catching up %d newly revealed public channel(s)", fresh.length);
       this.signers.register(this.heldChannelKeys());
-      void syncAuthors(this.syncContext(), fresh, this.keys.planes).then((events) => {
-        for (const ev of events) this.onWrap(ev);
-      });
+      void syncAuthors(this.syncContext(), fresh, this.keys.planes).then(async (events) => {
+        for (const ev of events) await this.onWrap(ev);
+      }).catch((cause) => this.failRotation(cause));
     }
     this.openLive();
     this.reconcilePrivateChannels(channels);

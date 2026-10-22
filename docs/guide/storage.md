@@ -189,6 +189,13 @@ A fresh tip remains the initial read anchor when predecessor secrets are absent,
 persisted and reloaded. Those evidence records do not become established history or bypass continuity between held
 anchors. Startup syncs the held tip's compaction, Guestbook and public channels before live; an empty walk fails.
 
+Concord requires Applesauce v7. Historical sync uses negentropy where available and paginated requests otherwise,
+including the loader's relay result-cap and authentication handling. Epoch folds include verified wraps already in the
+shared EventStore, so a negentropy run with no missing events still restores cached community and channel history. If
+every relay fails or is skipped, startup reports an error rather than opening live on an unverified empty history; call
+`start()` again after relay access recovers. A completed relay permits progress when another relay fails, so completion
+does not guarantee history from an unavailable relay. Partial failures are recorded in sync debug logs.
+
 A rejected live material save preserves the active pair and its live reads. The engine reports a bounded
 `"transition-failed"` rotation diagnostic with the original failure in `cause`; a later rekey notification can retry the
 same candidate. A failed startup save leaves the engine in `"error"`; call `start()` again after storage recovers.
