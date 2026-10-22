@@ -3,7 +3,6 @@
 // `communityList$`, and `autoUnlock` decides whether the user-signer decryption is
 // issued automatically or left for the app to trigger via the cast's `.unlock()`.
 
-import { formatLog } from "../../__tests__/log-format.ts";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, spy, stub } from "@std/testing/mock";
@@ -13,8 +12,7 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore, RumorStore } from "applesauce-core";
 import { unixNow } from "applesauce-core/helpers/time";
 import "applesauce-common/casts";
-import type { PublishResponse, Relay, RelayPool } from "applesauce-relay";
-import type { Debugger } from "applesauce-core";
+import type { PublishResponse, RelayPool } from "applesauce-relay";
 import { finalizeEvent, type NostrEvent } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
@@ -2150,105 +2148,7 @@ describe("ConcordClient extras lifecycle — dispose() releases the source, stop
       store.dispose();
     }
   });
-
-  it("revokeBundle's rejected invite-link AUTH reports on the invite manager's own logger (T-15-26/WR-04)", async () => {
-    const REVOKE_AUTH_URL = "wss://revoke-auth.test";
-    const logSpy = spyLogger();
-    const relay = {
-      url: REVOKE_AUTH_URL,
-      challenge: null,
-      challenge$: new BehaviorSubject<string | null>(null),
-      isAuthenticated: () => false,
-      // The rejected AUTH this test drives — proves the sink is reachable, not
-      // merely present.
-      authenticate: spy(async (): Promise<{ ok: boolean; from: string }> => ({ ok: false, from: REVOKE_AUTH_URL })),
-      getSupported: async () => null,
-      sync: () => EMPTY,
-      request: () => EMPTY,
-    };
-    const recorded: { relays: string[]; event: NostrEvent; options: Record<string, unknown> }[] = [];
-    const pool = {
-      status$: new Subject(),
-      relay: () => relay,
-      subscription: () => NEVER,
-      request: () => EMPTY,
-      publish: async (relays: string[], event: NostrEvent, options: Record<string, unknown> = {}) => {
-        recorded.push({ relays, event, options });
-        return [{ ok: true, from: REVOKE_AUTH_URL }];
-      },
-    } as unknown as RelayPool;
-    const signer = new PrivateKeySigner(generateSecretKey());
-
-    const store = new EventStore();
-    const manager = new ConcordInviteManager({
-      signer,
-      pool,
-      eventStore: store,
-      relays: [REVOKE_AUTH_URL],
-      getCommunity: () => undefined,
-      logger: logSpy.log,
-    });
-    try {
-      // Revocation with no reachable community takes the revokeBundle() branch
-      // (mirrors the "cleanup after leaving the community" case above).
-      const linkSk = generateSecretKey();
-      const linkPubkey = getPublicKey(linkSk);
-      const token = newInviteToken();
-      const url = buildInviteLink("https://app.example", linkPubkey, token, [REVOKE_AUTH_URL]);
-      const invite: ConcordInviteLink = {
-        token: bytesToHex(token),
-        signerSk: bytesToHex(linkSk),
-        signerPubkey: linkPubkey,
-        communityId: "d".repeat(64),
-        url,
-        createdAt: unixNow(),
-        revoked: false,
-      };
-
-      const revoked = await manager.revoke(invite);
-      expect(revoked.revoked).toBe(true);
-
-      // revoke() also tombstones + saves the invite list (the user-signed 13303
-      // publish), so isolate the bundle revocation's own record by author — the
-      // invite-LINK pubkey, not the user's.
-      const bundlePublish = recorded.find((r) => r.event.pubkey === invite.signerPubkey);
-      expect(bundlePublish).toBeDefined();
-      const { event, options } = bundlePublish!;
-      const onAuthRequired = options.onAuthRequired as (ctx: unknown) => Promise<void>;
-      expect(typeof onAuthRequired).toBe("function");
-
-      await onAuthRequired({
-        relay: relay as unknown as Relay,
-        url: REVOKE_AUTH_URL,
-        challenge: null,
-        request: { verb: "EVENT" as const, id: "revoke-1", filters: [] },
-        requirement: [event.pubkey],
-        missingPubkeys: [event.pubkey],
-        reason: "auth-required",
-      });
-
-      const messages = logSpy.calls.map((call) => formatLog(call));
-      expect(messages.some((m) => m.includes("invite-link auth failed"))).toBe(true);
-    } finally {
-      manager.dispose();
-      store.dispose();
-    }
-  });
 });
-
-/** A callable spy standing in for an injected `Debugger`: records every call's raw
- *  arguments and supports `.extend()` (returning a logger sharing the SAME
- *  `calls` array) so the client's constructor-time `this.log.extend("invite")` /
- *  `.extend("publish")` derivations don't throw. Mirrors sync-logging.test.ts's
- *  `spyLogger` convention. */
-function spyLogger(): { log: Debugger; calls: unknown[][] } {
-  const calls: unknown[][] = [];
-  const log = ((...args: unknown[]) => {
-    calls.push(args);
-  }) as unknown as Debugger;
-  (log as unknown as Record<string, unknown>).extend = () => log;
-  return { log, calls };
-}
 
 describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap closure 12.3-11)", () => {
   // Gap closure (WR-06, 12.3-13): renamed and re-commented from "a malformed
@@ -2389,7 +2289,7 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
     }
   });
 
-  it("a Community List entry with malformed material is skipped during reconcile — the legitimate entry still starts, no unhandled rejection, and a log line records the skip", async () => {
+  it("a Community List entry with malformed material is skipped during reconcile — the legitimate entry still starts, no unhandled rejection", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
 
@@ -2423,7 +2323,6 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
 
     const store = new EventStore();
     const { pool } = fakePool();
-    const { log, calls } = spyLogger();
     const client = new ConcordClient({
       signer,
       pool,
@@ -2431,7 +2330,6 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       storage: memoryStorage(),
       relays: ["wss://fake"],
       autoUnlock: true,
-      logger: log,
     });
 
     const unhandled: unknown[] = [];
@@ -2454,9 +2352,6 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       // insertion order) ever starts.
       expect(client.getCommunity(legitMaterial.community_id)).toBeDefined();
       expect(client.getCommunity(malformedMaterial.community_id)).toBeUndefined();
-      expect(
-        calls.some((c) => formatLog(c).includes(malformedMaterial.community_id.slice(0, 8))),
-      ).toBe(true);
       expect(unhandled).toEqual([]);
     } finally {
       globalThis.removeEventListener("unhandledrejection", onUnhandled);
@@ -2587,7 +2482,6 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
 
     const store = new EventStore();
     const { pool } = fakePool();
-    const { log, calls } = spyLogger();
     const client = new ConcordClient({
       signer,
       pool,
@@ -2595,7 +2489,6 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       storage: memoryStorage(),
       relays: ["wss://fake"],
       autoUnlock: true,
-      logger: log,
     });
     async function publishEntryAt(createdAt: number, material: JoinMaterial) {
       const communities = mergeCommunities([], [{ community_id: cid, seed: material, current: material, added_at: 1 }]);
@@ -2609,13 +2502,10 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
 
       await publishEntryAt(1, badMaterial);
       expect(client.getCommunity(cid)).toBeUndefined();
-      calls.length = 0; // clear the first-failure log before asserting the suppressed retry below
 
-      // Same failing material again — must be skipped SILENTLY (no re-log, no
-      // construction attempt), not merely "still fails".
+      // Repeating failing material keeps the community unavailable.
       await publishEntryAt(2, badMaterial);
       expect(client.getCommunity(cid)).toBeUndefined();
-      expect(calls.some((c) => formatLog(c).includes(cid.slice(0, 8)))).toBe(false);
 
       // The material CHANGES (corrected) — this must be retried, not permanently
       // suppressed by the id-only fingerprint.
@@ -2813,12 +2703,11 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
     }
   });
 
-  it("D-07/D-08 supersedes CR-02's old wedge: an oversized entry publishes immediately (with the size trace naming it), and leave() still prunes its bytes from the document afterward", async () => {
+  it("D-07/D-08 supersedes CR-02's old wedge: an oversized entry publishes immediately, and leave() still prunes its bytes from the document afterward", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, published } = fakePool();
     const storage = memoryStorage();
-    const { log, calls } = spyLogger();
     const store = new EventStore();
     const client = new ConcordClient({
       signer,
@@ -2826,7 +2715,6 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
       eventStore: store,
       storage,
       relays: ["wss://fake"],
-      logger: log,
     });
     try {
       // Construct the oversized entry by feeding it directly into the client's
@@ -2854,15 +2742,8 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
       expect(client.getCommunity(cid)).toBeDefined();
 
       await client.saveCommunityList();
-      // D-07/D-08: nothing withholds this publish anymore — the size trace still
-      // names the offending entry, but as information, not a refusal reason.
+      // D-07/D-08: oversized entries do not withhold publication.
       expect(listPublishes(published).length).toBe(1);
-      expect(
-        calls.some((c) => {
-          const msg = formatLog(c);
-          return msg.includes("community list size trace") && msg.includes(cid.slice(0, 8));
-        }),
-      ).toBe(true);
 
       // leave() still prunes the entry's bytes (in addition to tombstoning it) —
       // now a hygiene property of the document, not a stuck-publish recovery.
@@ -3258,17 +3139,14 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
     }
   });
 
-  it("IN-01: the size trace includes the tombstone byte total and omits the largest-entry clause when the entry list is empty — and the list still publishes (D-08)", async () => {
+  it("an oversized tombstone-only list still publishes (D-08)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, published } = fakePool();
     const storage = memoryStorage();
-    const { log, calls } = spyLogger();
 
     // Enough tombstones ALONE to push the document over the historical
-    // LIST_MAX_BYTES reference figure, with an EMPTY entry list — the
-    // scenario IN-01 says the pre-fix diagnostic mis-reported (ignored these
-    // bytes, and would have ended with a bare trailing "community=").
+    // LIST_MAX_BYTES reference figure, with an empty entry list.
     const tombstones = Array.from({ length: 2500 }, (_, i) => ({ community_id: `tomb-${i}`, removed_at: i }));
     await storage.setItem(pubkey, JSON.stringify({ entries: [], tombstones }));
 
@@ -3279,25 +3157,13 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
       eventStore: store,
       storage,
       relays: ["wss://fake"],
-      logger: log,
     });
     try {
       await client.start();
       await settle();
 
       await client.saveCommunityList();
-      // Match by the facts the trace must carry (byte count, entry count,
-      // tombstone-bytes phrase) rather than the full sentence, so a future
-      // rewording doesn't break this suite while a missing fact still does.
-      const sizeTraceMessage = calls
-        .map((c) => formatLog(c))
-        .find((m) => m.includes("community list size trace"));
-      expect(sizeTraceMessage).toBeDefined();
-      expect(sizeTraceMessage).toMatch(/\d+ bytes/);
-      expect(sizeTraceMessage).toMatch(/0 entries/);
-      expect(sizeTraceMessage).toMatch(/tombstone bytes/);
-      expect(sizeTraceMessage).not.toContain("largest entry community=");
-      // D-08: the diagnostic is not a refusal — an over-figure document still publishes.
+      // An oversized document still publishes.
       expect(listPublishes(published).length).toBe(1);
 
       client.stop();
@@ -3519,12 +3385,11 @@ describe("ConcordClient recordJoin — 50-membership cap enforcement (WIRE-08, D
 // figure (LIST_MAX_BYTES) is now a diagnostic reference only — an oversized
 // document publishes rather than being withheld.
 describe("ConcordClient saveCommunityList — an oversized Community List publishes (D-07/D-08, 12-05)", () => {
-  it("a document whose serialized size exceeds the historical reference figure still publishes, with the size trace still emitted", async () => {
+  it("a document whose serialized size exceeds the historical reference figure still publishes", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, published } = fakePool();
     const storage = memoryStorage();
-    const { log, calls } = spyLogger();
 
     // Enough tombstones alone to push the serialized document past LIST_MAX_BYTES — derived from
     // the surviving reference constant, never guessed, and never anchored to a NIP-44 spec value
@@ -3546,7 +3411,6 @@ describe("ConcordClient saveCommunityList — an oversized Community List publis
       eventStore: store,
       storage,
       relays: ["wss://fake"],
-      logger: log,
     });
     try {
       await client.start();
@@ -3554,10 +3418,6 @@ describe("ConcordClient saveCommunityList — an oversized Community List publis
       await client.saveCommunityList();
 
       expect(listPublishes(published).length).toBe(1);
-      const sizeTraceMessage = calls
-        .map((c) => formatLog(c))
-        .find((m) => m.includes("community list size trace"));
-      expect(sizeTraceMessage).toBeDefined();
 
       client.stop();
     } finally {

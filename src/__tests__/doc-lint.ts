@@ -207,7 +207,8 @@ export async function runDocumentationLint(args: string[]): Promise<void> {
   const locked = Object.keys(lock.npm);
   for (const value of Object.values(config.imports)) {
     if (!value.startsWith("npm:")) continue;
-    const key = value.replace(/^npm:\//, "npm:").replace(/\/$/, "");
+    // Deno canonicalizes major-only caret ranges (e.g. ^7) to the major (7) in lock specifiers.
+    const key = value.replace(/^npm:\//, "npm:").replace(/\/$/, "").replace(/@\^(\d+)$/, "@$1");
     requireCondition(Object.hasOwn(lock.specifiers, key), "Configured dependency is not locked: " + key);
   }
   const commands: CommandEvidence[] = [];
