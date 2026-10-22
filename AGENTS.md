@@ -2,19 +2,20 @@
 
 ## Workflow and change tracking
 
-- Start edits through `/gsd-quick` (small fixes/docs), `/gsd-debug` (bugs), or `/gsd-execute-phase` (planned work),
-  unless the user explicitly bypasses GSD. Keep its planning artifacts in sync.
 - Commit after significant changes or features, staging only task-owned files; preserve unrelated user work.
 - Record only consumer-facing breaking changes (major), new features (minor), and fixes (patch) in `CHANGELOG.md` under
   `## Unreleased`; move them to a version section only when cutting that version. Describe the impact on library
   consumers. Exclude internal maintenance, agent instructions, planning artifacts, and development workflow changes
   unless they change the library's public API or consumer-visible behavior.
-- Current configs and source beat stale generated snapshots in `.claude/CLAUDE.md`, README, and planning history.
+- Write `CHANGELOG.md` for downstream developers and agents building encrypted chat apps on this library. Keep each
+  entry to at most one long sentence in plain language: state what was fixed, changed, or added and which API or
+  behavior it touches so readers know where to look next. Skip bug mechanics, root causes, and protocol jargon.
+- Current configs and source beat stale README text, docs, and planning history.
 
 ## Toolchain and verification
 
 - `deno.json` is authoritative for `@applesauce/concord`: Deno-native TypeScript published directly to JSR. Do not
-  introduce an npm/tsc build or `dist/`; root `package.json` is not the toolchain authority.
+  introduce an npm/tsc build, `package.json`, or `dist/`.
 - Use `deno install` for the configured manual `nodeModulesDir`. Resolve dependency versions through `deno.json`; do not
   assume sibling checkout links exist. Keep external source imports bare and relative imports suffixed `.ts`.
 - Library gates: `deno task check` (checks `src/`), `deno task lint`, `deno fmt --check`, and `deno task test`. Format
@@ -42,7 +43,22 @@
 - List getter types are explicit `ConcordCommunityListUser`/`ConcordInviteListUser` interfaces, not ambient
   augmentation.
 - Exported signatures need explicit types and JSDoc for `isolatedDeclarations` and JSR slow-types compliance. For public
-  API changes, also run `deno doc --lint` and `deno publish --dry-run`; never use `--allow-slow-types`.
+  API changes, also run `deno task doc:lint` (wraps `deno doc --lint`, writes to `.artifacts/`) and
+  `deno publish --dry-run`; never use `--allow-slow-types`.
+
+## Data flow
+
+- Relays only store gift wraps (kind 1059, ephemeral 21059). Every community document is a rumor sealed and wrapped with
+  a plane key derived from the community root (`src/helpers/keys.ts`, `gift-wrap.ts`; CORD-02). Relay filters on inner
+  kinds match nothing.
+- Planes: control (kind 3308 editions, plaintext seals so signatures survive re-wrapping), guestbook (membership), and
+  one plane per channel. Rekeys/refoundings advance epochs (`rotation.ts`, `refounding.ts`, `helpers/rekey.ts`).
+- Inbound: `client/sync.ts` walks epochs, `client/receive.ts` decodes and verifies wraps into per-plane RumorStores,
+  `src/models/` folds them into state, and `community.ts` exposes `controlStore`, `guestbookStore`, `channelStore(id)`
+  plus derived observables (`metadata$`, `channels$`, `roles$`, `members$`).
+- Outbound: factories build rumors, operations apply edits and the seal/wrap envelope, and the community publishes the
+  wrap.
+- `docs/guide/concepts.md` explains planes, editions, and authority; `docs/agents.md` lists consumer-facing rules.
 
 ## Protocol and release constraints
 

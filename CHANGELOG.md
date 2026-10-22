@@ -4,62 +4,52 @@
 
 ### Breaking (major)
 
-- Applesauce dependencies now require v7, including the React and accounts packages used by the examples.
-- `buildRefounding` now requires verified current `state` and held control signing capability. Pass `state`, use
-  `assertCurrent` to guard authority changes, and publish/adopt the returned plan in order.
-- `ConcordKeys.control` and `CommunityKeys.control` are read descriptors with optional `signing`. Use `control.convKey`
-  for reads and check `control.signing` before signing or registering a signer. Member reads work without a signer;
-  control writes reject with `control signing capability unavailable`.
-- Staff actions require exact verified Grant citations and current permissions, rank and unbanned, unsuspended support.
-  Handle rejected admin calls when authority changes. Missing verification denies staff kicks and rotations; owner
-  authority remains intrinsic.
-- Channel ingestion retains authenticated deletion requests and original events. Use `channelTimeline` or private
-  `timeline` to render messages, edits, reactions and deletions under current bans and authority. Raw stores are
-  diagnostic; direct `store.add(delete)` retains upstream destructive behavior.
+- Applesauce dependencies moved from the v7 prerelease to stable `^7` releases, so apps must use stable Applesauce v7
+  packages alongside this library.
+- `buildRefounding` now requires the current verified community `state` and held control signing capability, and its
+  returned plan must be published and adopted in order.
+- `ConcordKeys.control` and `CommunityKeys.control` are now read descriptors with an optional `signing` field, so read
+  with `control.convKey` and check `control.signing` before signing control documents.
+- Staff admin actions are now rejected unless the actor's current verified role, permissions and rank allow them, so
+  apps should handle rejected admin calls when authority changes.
+- Channel stores now keep deletion requests alongside the original events, so render messages through
+  `community.channelTimeline` or a private channel's `timeline` instead of reading raw stores.
 
 ### Added (minor)
 
-- New communities separate member read keys from staff control signing keys. Invites retain `control_pk` without leaking
-  staff secrets, including historical secrets. Use `controlKeyFor` for reads and `controlSignerGroupKey` for held
-  signing capability.
-- Base rotations read 104-byte member, 136-byte staff and legacy 72-byte records. New base rotations upgrade legacy
-  communities to split keys; channel rotations keep their 72-byte format and independent epochs. Paired history stays
-  readable, and ambiguous conflicting control pairs are parked until safely resolved.
-- Staff Grants deliver recipient-encrypted, epoch-bound control roots and restore matching signing capability after
-  persistence. Public helpers support the 40-byte delivery format and current staff checks. Secret possession alone
-  grants no authority. Staff classification includes `PERM.PIN_MESSAGES`; pin actions remain deferred.
-- Encrypted Community Lists preserve complete key history and staff capabilities across devices. Standalone communities
-  can await `onMaterialChange` before exposing new material; persist the complete supplied material in durable storage.
-- Refounding supports durable, signature-preserving retries and recovery of losing-branch channel secrets. Publication
-  requires a common protocol-relay majority across mandatory artifacts before durable adoption. Retry saved operations
-  with `community.admin.refound()`; new options do not replace them. Configure durable pending and membership storage
-  for crash recovery.
-- `decodeReceivedWrap` and `verifyReceiveEnvelope` authenticate incoming data before retention. Optional
-  `controlVerification` and `controlHistory` preserve verified continuity after cache truncation; `SyncContext.onCancel`
-  enables immediate transport cancellation.
-- Public/private timelines and `ConcordChatTimelineModel` react to current bans while retaining raw events for
-  diagnostics.
+- New communities give members a read-only control key and reserve control signing for staff, with `controlKeyFor` and
+  `controlSignerGroupKey` to access each.
+- Base rotations can upgrade older communities to split member and staff keys while keeping their history readable, with
+  new helpers including `assertBaseRotationSupported` and `currentBaseRekeys`.
+- Staff Grants now deliver the control signing key to the granted member, with `encodeControlRootDelivery`,
+  `decodeControlRootDelivery`, `isCurrentStaff`, `isStaffPermissionMask` and a new `PERM.PIN_MESSAGES` bit (pin actions
+  are not implemented yet).
+- Encrypted community lists now carry complete key history and staff signing keys across devices, and standalone
+  communities can persist new key material through `onMaterialChange` before it is used.
+- Refoundings can be safely retried with `community.admin.refound()` after a crash or partial publish when durable
+  pending and membership storage is configured.
+- `decodeReceivedWrap` and `verifyReceiveEnvelope` let apps verify incoming events before storing them, and sync accepts
+  `controlVerification`, `controlHistory` and `SyncContext.onCancel` for continuity and cancellation.
+- `ConcordChatTimelineModel`, `community.channelTimeline` and private channel `timeline` provide message timelines that
+  update when bans or authority change.
 
 ### Fixed (patch)
 
-- Historical community and channel sync now includes verified cached wraps when negentropy only returns missing events,
-  and reports an error when every relay fails or is skipped. Startup can be retried with `start()` after recovery.
-- Upgrade the sync loader to include relay result-cap pagination, fallback timeout and authentication fixes from
-  Applesauce v7. Newly discovered public-channel catch-up failures are reported instead of becoming unhandled
-  rejections.
-- Malformed control documents and edition tags no longer crash folds or models. Unauthorized same-version candidates
-  cannot suppress valid editions. Delegation converges without a depth limit; unresolved cycles grant no authority.
-- Revoked, banned or suspended authority cannot survive through stale citations or cached state. Grant revokes,
-  demotions, Role edits and removals enforce current permissions and strict rank; accepted removals prevent stale
-  resurrection.
-- Incoming wraps and seals are verified before insertion, including with permissive custom stores or cached SDK
-  verification. Invalid rekey chunks no longer suppress valid siblings; compaction preserves original signed seals.
-- Key transitions persist complete material before exposure and reject stale work across signing and storage awaits.
-  Failed saves remain retryable, disposal prevents delayed adoption, and startup completes epoch/plane synchronization
-  before live subscriptions. Concurrent membership changes and device snapshots no longer overwrite newer state.
+- Historical community and channel sync now includes previously cached events, reports an error when every relay fails,
+  and can be retried by calling `start()` again.
+- Sync now handles relays that cap results, time out or require authentication, and public channel catch-up failures are
+  reported instead of becoming unhandled rejections.
+- Malformed or unauthorized control documents no longer crash community state or hide valid settings, and circular role
+  delegation no longer grants authority.
+- Revoked, banned or suspended staff can no longer act through stale cached permissions, and removed roles, grants and
+  bans stay removed.
+- Invalid incoming events are rejected before being stored, including with custom stores, and one bad rotation message
+  no longer blocks valid key updates.
+- Key changes are saved before use and survive failed saves, disposal and concurrent updates without losing newer state,
+  and live subscriptions start only after historical sync completes.
 
-See the [admin](docs/guide/admin.md), [client](docs/guide/client.md) and [storage](docs/guide/storage.md) guides for
-migration and durability requirements.
+See the [admin](docs/guide/admin.md), [client](docs/guide/client.md), [messaging](docs/guide/messaging.md) and
+[storage](docs/guide/storage.md) guides for migration and durability requirements.
 
 ## 0.1.0
 
