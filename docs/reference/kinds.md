@@ -3,9 +3,8 @@
 Every Concord event kind this library exports as a constant, with where it travels on the wire. All constants come from
 `@applesauce/concord/helpers`.
 
-This is the library's supported kind surface, not a claim to implement every current upstream CORD feature. The
-interoperability corpus validates six reviewed findings against pinned revision
-`173e97041f0689c9c75e72d7489c5c1d6320478c`; reserved values and upstream List fragmentation remain outside that scope.
+This is the library's supported kind surface, pinned to CORD revision `173e97041f0689c9c75e72d7489c5c1d6320478c`. It
+does not cover reserved values or upstream Community List fragmentation.
 
 ## Kind constants
 
@@ -21,7 +20,8 @@ interoperability corpus validates six reviewed findings against pinned revision
 - **3309** `KICK_KIND`: rumor, Guestbook Plane (authorized kick). CORD-02 §5.
 - **3310** `WEBXDC_KIND`: rumor, Chat Plane (webxdc application message). CORD-03.
 - **3312** `SNAPSHOT_KIND`: rumor, Guestbook Plane (refounder memberlist snapshot, chunked). CORD-02 §5.
-- **3313** `DIRECT_INVITE_KIND`: rumor inside a standard NIP-59 gift wrap (seal kind 13), person to person. CORD-05 §6.
+- **3313** `DIRECT_INVITE_KIND`: rumor inside a standard NIP-59 gift wrap (seal kind 13), person to person. CORD-05 §6,
+  CORD-02 Appendix B.
 - **23311** `TYPING_KIND`: rumor, Chat Plane, ephemeral (typing indicator). CORD-03.
 - **23313** `VOICE_PRESENCE_KIND`: rumor, Chat Plane, ephemeral (voice channel presence). CORD-07 §4.
 - **13302** `COMMUNITY_LIST_KIND`: outside the wrap; the user's replaceable, self-encrypted Community List. CORD-02 §8.
@@ -62,8 +62,8 @@ builds them with applesauce-common factories:
 - **Dissolved**: wrap address `keys.dissolved.pk`, plaintext seal (20014).
 - **Guestbook**: wrap address `keys.guestbook.pk`, encrypted seal (20013).
 - **Channel (chat)**: wrap address `keys.channels.get(id).pk`, encrypted seal (20013).
-- **Rekey (base or channel)**: wrap address `keys.nextBaseRekey.key.pk` or the channel rekey keys, encrypted seal
-  (20013).
+- **Rekey (base or channel)**: wrap address `keys.nextBaseRekey.key.pk` (`baseRekeyGroupKey`) or a channel's `nextRekey`
+  entries from `deriveChannelKeys` (`channelRekeyGroupKey`), encrypted seal (20013).
 
 The wrap address is the wrap's `wrap.pubkey`. Control editions use plaintext seals so a Refounding can re-wrap the
 signed edition into the next epoch (`rewrapSeal`).

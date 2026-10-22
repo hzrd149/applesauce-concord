@@ -6,8 +6,34 @@ the rumors to one store per plane. The models handle the folding.
 
 ## Inputs: one `RumorStore` per plane
 
-All models are `Model<T, Rumor>`. They run on an applesauce-core `RumorStore` (or `AsyncRumorStore`), not on a signed
-`EventStore`. Keep a separate store per plane: control, guestbook, and one per channel.
+All models are `Model<T, Rumor>`. They run on an applesauce-core `RumorStore` (or `AsyncRumorStore`). In applesauce v7
+these are `EventStore`s of unsigned rumors, so you host a model the usual way with `store.model(Model, ...args)`. Do not
+run them on the shared signed `EventStore` you pass to the client: that store only holds gift wraps (kind 1059), so an
+inner-kind model there matches nothing. Keep a separate rumor store per plane: control, guestbook, and one per channel.
+
+## With the client
+
+If you use `ConcordClient` or `ConcordCommunity`, the engine already decodes wraps into per-plane stores and runs
+`ConcordCommunityStateModel` for you. Prefer its observables: `community.state$`, `metadata$`, `channels$`, `roles$`,
+`banlist$`, `members$`, and `community.channelTimeline(channelId, filters?)` for chat. To run a model yourself, host it
+on the engine's stores:
+
+```ts
+import { ConcordRolesModel } from "@applesauce/concord/models";
+import type { ConcordCommunity } from "@applesauce/concord/client";
+
+declare const community: ConcordCommunity;
+
+const roles$ = community.controlStore.model(ConcordRolesModel, community.material);
+```
+
+`community.material` is replaced on each adopted Refounding, so recreate self-hosted models from the fresh value
+afterwards; the engine's own observables already follow it.
+
+The client's stores come from your `storeFactory`, so the same models work over a persistent `AsyncRumorStore` (see
+[Storage and media](../guide/storage#rumor-stores-concordstorefactory)).
+
+## Without the client
 
 Authenticate received wire with the public `decodeReceivedWrap(wrap, plane)` before inserting rumors. It checks current
 outer bytes independently of cached verification, verifies the seal/rumor author binding, and requires a plaintext kind
@@ -18,7 +44,7 @@ rumors that fail `checkChatBinding(rumor.tags, channelId, epoch)` before inserti
 
 ```ts
 import { RumorStore } from "applesauce-core";
-import { deriveConcordKeys } from "@applesauce/concord/helpers";
+import { checkChatBinding, deriveConcordKeys } from "@applesauce/concord/helpers";
 import { decodeReceivedWrap } from "@applesauce/concord/client";
 import { ConcordCommunityStateModel } from "@applesauce/concord/models";
 import type { JoinMaterial } from "@applesauce/concord";
@@ -30,7 +56,9 @@ declare const wraps: NostrEvent[];
 const control = new RumorStore();
 const guestbook = new RumorStore();
 const general = new RumorStore(); // one store per channel
+declare const generalId: string;
 
+// Pass the folded channels instead of [] to derive channel stream keys (see "Things to know").
 const keys = deriveConcordKeys(material, []);
 for (const wrap of wraps) {
   const plane = keys.planes.get(wrap.pubkey);
@@ -38,6 +66,10 @@ for (const wrap of wraps) {
   if (!decoded) continue;
   if (plane.type === "control") control.add(decoded.rumor);
   else if (plane.type === "guestbook") guestbook.add(decoded.rumor);
+  else if (
+    plane.type === "channel" && plane.channelId === generalId &&
+    checkChatBinding(decoded.rumor.tags, generalId, plane.epoch ?? 0)
+  ) general.add(decoded.rumor);
 }
 
 const sub = control
@@ -55,7 +87,8 @@ subscription shown below before disposing all three owned rumor stores.
 ### `ConcordCommunityStateModel(material, stores?, nowMs?)`
 
 Run on the control store; emits `CommunityState`. The control fold plus the memberlist. `stores` is a
-`ConcordCommunityStores` (`{ guestbook?, observed? }`, see below). Emits again when any input store changes.
+`ConcordCommunityStores` (`{ guestbook?, observed?, controlVerification? }`, see below). Emits again when any input
+store changes.
 
 ### `ConcordControlModel(material, previous?)`
 
@@ -86,7 +119,8 @@ Run on the control store; emits `ChannelMetadata[]`. `state.channels` from the c
 
 ### `ConcordRolesModel(material)`
 
-Run on the control store; emits `Role[]`. `state.roles`, sorted by position.
+Run on the control store; emits `Role[]`. `state.roles`, sorted by position (ties by `role_id`), deleted roles included
+(check `deleted`).
 
 ### `ConcordBanlistModel(material)`
 
@@ -173,9 +207,12 @@ Run on any store; emits `Map<string, number>`. Latest ms timestamp per author. I
 - **Re-derive keys after the control fold.** The channel list comes from the control fold, and channel stream keys come
   from the channel list. Call `deriveConcordKeys(material, state.channels, prior)` again when channels change, and open
   stores for any new channels.
-- applesauce caches models by a hash of their arguments. While a model is subscribed, calling `store.model(...)` again
-  with equal arguments returns the existing observable, including its original `nowMs`. To refresh the clock, pass an
-  explicit new `nowMs`.
+- applesauce caches models per store by a hash of their arguments. While a model is subscribed, and for a keep-warm
+  window (60 seconds by default) after its last subscriber leaves, calling `store.model(...)` again with equal arguments
+  returns the existing observable, including its original `nowMs`. To refresh the clock, pass an explicit new `nowMs`.
+- `ConcordChannelsModel`, `ConcordRolesModel` and `ConcordBanlistModel` host `ConcordControlModel(material)` without
+  `previous`. If you need restored verification, select from `ConcordControlModel(material, previous)` or
+  `ConcordCommunityStateModel` with `controlVerification` instead.
 
 The client engine (`ConcordCommunity.state$`) runs `ConcordCommunityStateModel` for you. See
 [the client guide](../guide/client) and [the storage guide](../guide/storage) for plugging in persistent rumor stores.

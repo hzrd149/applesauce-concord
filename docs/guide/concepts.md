@@ -89,8 +89,9 @@ In more detail:
   who were handed that key can read it (CORD-03 §1). Every chat rumor commits `["channel", id]` and `["epoch", n]`, and
   receivers drop any rumor whose binding doesn't match the key that opened it (CORD-03 §3).
 
-`ConcordCommunity` gives you a rumor store per plane: `controlStore`, `guestbookStore` and `channelStore(channelId)`.
-See [The client](./client#reading-community-state).
+`ConcordCommunity` gives you a rumor store per plane: `controlStore`, `guestbookStore` and `channelStore(channelId)`,
+plus `channelTimeline(channelId, filters)`, the ban-filtered channel view to render from. See
+[The client](./client#reading-community-state).
 
 ## Epochs, rekeys and Refoundings
 
@@ -240,5 +241,16 @@ it, it treats the community as read-only (`dissolved$` emits `true` and `status$
 - **Models** (`@applesauce/concord/models`): reactive folds from plane rumor stores into community state.
 - **Client** (`@applesauce/concord/client`): relay I/O, epoch-walking sync, publishing, multi-community management.
 
-Most apps only need the client. The lower layers are there for custom engines, servers, bots and tests. See
-[Entrypoints](../reference/entrypoints) and [Event kinds](../reference/kinds).
+Most apps only need the client, and the layers fit together like this:
+
+- `ConcordClient` owns the session: the user's Community List, one `ConcordCommunity` engine per membership, and the
+  invite manager (`client.invites`) and Direct Invite watcher.
+- `ConcordCommunity` syncs one community into per-plane rumor stores and runs the `/models` folds over them, exposing
+  `state$`, `metadata$`, `channels$`, `roles$`, `members$` and `channelTimeline(...)`.
+- Its write methods (`sendMessage`, `community.admin.*`, ...) build rumors with `/factories` and `/operations`, then
+  seal, wrap and publish them.
+- `/casts` wrap the documents outside the envelope; the client exposes them as `client.communityList$` and
+  `client.inviteList$`.
+
+The lower layers are there for custom engines, servers, bots and tests. See [Entrypoints](../reference/entrypoints) and
+[Event kinds](../reference/kinds).

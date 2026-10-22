@@ -29,8 +29,12 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
 **Reading data**
 
 - Relays only see gift wraps (kind 1059, plus ephemeral 21059 for live traffic). A relay filter on an inner kind such as
-  chat (9) or control editions (3308) matches nothing. Read decrypted rumors from the community's stores instead:
-  `community.channelStore(id)`, `community.controlStore`, `community.guestbookStore`.
+  chat (9) or control editions (3308) matches nothing. Read decrypted rumors from the community instead:
+  `community.channelTimeline(id, filters)` for rendering (it drops currently banned authors), and the raw stores
+  `community.channelStore(id)`, `community.controlStore`, `community.guestbookStore` for diagnostics or custom folds.
+- Get community handles from the client: the return value of `joinByLink`, `joinByBundle` or `createNewCommunity`, or
+  `client.getCommunity(communityId)` for ids from `client.communities$`. Do not construct `ConcordCommunity` yourself
+  when a `ConcordClient` is running.
 - Use the derived observables (`metadata$`, `channels$`, `roles$`, `members$`, ...) for community state. Do not fold
   control or guestbook rumors yourself unless you are working below the client layer.
 - Authority is computed, not trusted. Editions from members without the right permission bit and strict rank are ignored
@@ -38,8 +42,10 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
 
 **Writing data**
 
-- Use the `ConcordCommunity` methods (`sendMessage`, `react`, `admin.*`, `createInvite`, ...). They build unsigned
-  rumors, seal and wrap them, and publish to the right plane.
+- Use the `ConcordCommunity` methods: messaging on the community (`sendMessage`, `react`, `editMessage`, `sendEvent`,
+  ...) and authority-gated actions on `community.admin` (`createChannel`, `grantRoles`, `ban`, `createInvite`,
+  `refound`, ...). They build unsigned rumors, seal and wrap them, and publish to the right plane. Gate UI with
+  `community.can$(perm)` / `canModerate$(member, perm)`.
 - Rumors are never signed. Signing happens only at the seal/wrap boundary. Do not call `signer.signEvent` on a rumor.
 - `expires_at` on invites is in Unix **seconds**, not milliseconds.
 
@@ -61,6 +67,8 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
 - [Invites](./guide/invites): invite links and direct invites.
 - [Administration](./guide/admin): roles, bans, key rotation, refounding.
 - [Storage and media](./guide/storage): persistence and media upload.
+- [Entrypoints](./reference/entrypoints): what each barrel exports.
+- [Models](./reference/models) and [Casts](./reference/casts): reactive folds and list accessors.
 - [Event kinds](./reference/kinds): event kind numbers.
 - [Helpers](./reference/helpers): low-level codecs, folds and envelope helpers.
 - [Operations and factories](./reference/operations-factories): building rumors by hand.

@@ -39,6 +39,8 @@ If you only need the protocol layer (key derivation, folds, codecs), import `@ap
 ## A minimal client
 
 One `ConcordClient` per signed-in user owns the user's community memberships and runs one sync engine per community.
+Each engine is a `ConcordCommunity`: the handle you read state from and act through. You rarely construct one yourself;
+the client hands them out.
 
 ```ts
 import { EventStore } from "applesauce-core";
@@ -62,6 +64,9 @@ await client.start();
 
 `start()` reads the local membership mirror, fetches the user's Community List (kind 13302) from relays, and starts a
 sync engine for every community the user belongs to. Nothing touches the network before `start()`.
+
+`eventStore` and `storage` are optional. Without them the client creates its own `EventStore` and uses `localStorage`
+when the runtime has it, otherwise memory. `relays` are the fallback relays for communities that define none.
 
 The signer needs NIP-44 support. The client uses it to encrypt the Community List and to follow key rotations.
 
@@ -89,21 +94,29 @@ const community = await client.joinByLink("https://example.com/invite/naddr1...#
 publishes your Join and saves your Community List. To accept a Direct Invite instead, use `client.joinByBundle(bundle)`.
 See [Invites](./invites).
 
-Ordinary invites carry the split `control_pk` read address and exclude `control_root`. Members can start, sync, read
-control state and send channel messages without a control signer. An administrative control write still needs both
-current authority and held signing capability; otherwise it refuses before signing with
-`control signing capability unavailable`. A validated staff Grant delivery can enable those writes after durable
-persistence. See [control capabilities](./client#control-capabilities), [promotion](./admin#grants) and
+Ordinary invites give members read access to the control plane but not its staff signing key, so members can sync, read
+community state and chat, while administrative writes refuse with `control signing capability unavailable` until a staff
+Grant delivers that key. See [control capabilities](./client#control-capabilities), [promotion](./admin#grants) and
 [private device storage](./storage).
 
-Legacy control epochs remain readable. Fresh base Refounding, including a legacy upgrade, mints independent split roots
-and requires held current signing capability and current authority. Preparation aborts if those captured facts change
-during signer or storage awaits; independent channel rotation remains supported.
+## Find your communities
+
+After `start()`, every membership restored from storage or the Community List already has a running engine.
+`client.communities$` emits each community's folded state; look up the handle with `client.getCommunity(communityId)`.
+
+```ts
+client.communities$.subscribe((states) => {
+  for (const state of states) {
+    const community = client.getCommunity(state.material.community_id);
+    console.log(state.metadata?.name, community?.communityId);
+  }
+});
+```
 
 ## Send and read messages
 
-Channels come from the community's folded control plane. Each channel's messages live in its own rumor store, which you
-query with the normal applesauce store API.
+Channels come from the community's folded control plane. Each channel's decrypted messages live in its own rumor store;
+`channelTimeline` reads it with currently banned authors filtered out, which is what you want for rendering.
 
 ```ts
 import { filter, firstValueFrom } from "rxjs";
@@ -114,8 +127,7 @@ const general = channels[0];
 
 // Read: kind 9 chat messages (decrypted rumors), newest first
 const sub = community
-  .channelStore(general.channel_id)
-  .timeline([{ kinds: [9] }])
+  .channelTimeline(general.channel_id, [{ kinds: [9] }])
   .subscribe((messages) => {
     for (const message of messages) console.log(message.pubkey.slice(0, 8), message.content);
   });
@@ -125,8 +137,22 @@ await community.sendMessage(general.channel_id, "hello, world");
 ```
 
 Your own messages appear in the timeline straight away, because the engine echoes every publish into the local store
-before relays acknowledge it. Replies, reactions, edits, threads and private channels are covered in
-[Messaging](./messaging).
+before relays acknowledge it. `community.channelStore(id)` is the raw store (banned authors included) for diagnostics.
+Replies, reactions, edits, threads, ordering and private channels are covered in [Messaging](./messaging).
+
+## Administer
+
+Authority-gated actions (metadata, channels, roles, bans, invites, rotation) live on `community.admin`. Check permission
+reactively with `community.can$(PERM.X)` before showing a control.
+
+```ts
+import { PERM } from "@applesauce/concord";
+
+community.can$(PERM.MANAGE_CHANNELS).subscribe((allowed) => toggleNewChannelButton(allowed));
+const channelId = await community.admin.createChannel("announcements");
+```
+
+See [Administration](./admin) and [Invites](./invites).
 
 ## Watch status
 
@@ -158,3 +184,4 @@ the client instance.
 - [Invites](./invites): invite links, Direct Invites and the Invite List.
 - [Administration](./admin): roles, grants, bans, kicks, rotation, refounding and dissolution.
 - [Storage](./storage): durable storage, persistent rumor caches and media upload.
+- [Entrypoints](../reference/entrypoints): what each import path exports, for work below the client.

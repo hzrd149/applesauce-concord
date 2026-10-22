@@ -2,8 +2,15 @@
 
 `@applesauce/concord/operations` holds composable `EventOperation`s. `@applesauce/concord/factories` holds the
 `EventFactory` subclasses that chain those operations onto blank templates. Both follow the applesauce factory pattern:
-a factory is a `Promise` of a template, operations are `(draft) => draft` steps, and `.sign(signer)` produces a signed
-event.
+a factory is a `Promise` of a template (applesauce-core v7 `EventFactory`), operations are `(draft) => draft` steps, and
+`.sign(signer)` produces a signed event.
+
+Operations sit on top of [helpers](./helpers) (codecs, key math) and factories sit on top of operations. Nothing here
+talks to relays, verifies authority or persists keys. Use these layers when you need to build or inspect a single rumor
+or document yourself: custom publish pipelines, tests, bots, or protocol tooling. For normal app work,
+`ConcordCommunity` and its admin, invite and private-channel engines in `/client` call these for you and add version
+tracking, `vac` citations, rank checks and durable key commits ([the client guide](../guide/client)). See
+[entrypoints](./entrypoints#how-the-layers-fit-together) for the full layering.
 
 ## Two kinds of output
 
@@ -108,7 +115,8 @@ The client's admin API handles versions, `prevHash` and `vac` for you. See [the 
 ### Guestbook Plane
 
 - `setJoinLeave(verb: JoinLeaveVerb)`: sets `content` to `"join"` or `"leave"`.
-- `includeInviteAttribution(creator, label)`: adds the `["invite", creator, label]` tag to a join.
+- `includeInviteAttribution(creator, label?)`: adds the `["invite", creator, label]` tag to a join (`label` defaults to
+  `""`).
 - `includeKickTarget(member, vac?)`: adds the `p` target and, for non-owners, the `vac` Grant citation.
 - `includeSnapshotChunk(members, snapshotIdHex, index, count, time)`: fills one snapshot chunk (`snap` tag, member JSON,
   shared `{ created_at, ms }`).
@@ -137,7 +145,7 @@ material before exposing keys and state. Custom storage must fulfill its own dur
 only demonstrates ordering. See [Refounding](../guide/admin#refounding) and
 [material commits](../guide/storage#material-commit-contract).
 
-- `includeRekeyChunk(rotation, blobs, index, count, ms)`: fills one kind 3303 chunk. Used by `buildRekeyRumors`.
+- `includeRekeyChunk(rotation, blobs, index, count, ms?)`: fills one kind 3303 chunk. Used by `buildRekeyRumors`.
 
 ### Invites and lists
 
@@ -154,6 +162,10 @@ only demonstrates ordering. See [Refounding](../guide/admin#refounding) and
 - `modifyInviteList(apply: InviteListOperation, signer?)`: decrypt the list, apply, re-encrypt to self.
 - `mintInvite(invite)` / `revokeInvite(token, communityId)`: `InviteListOperation`s that add an entry (first seen wins)
   and add a terminal tombstone, respectively.
+
+`modifyCommunityList` and `modifyInviteList` rely on the hidden-content encryption registration for kinds 13302 and
+13303. Importing `/operations` alone does not register it; import `/factories`, `/casts` or the root as well
+([import side effects](./entrypoints#import-side-effects)).
 
 Types: `SealOptions`, `WrapOptions`, `GiftWrapOptions`, `DirectInviteWrapOptions` (`created_at?`, `expiration?`),
 `MediaEncryption`, `CommunityListOperation`, `InviteListOperation`.

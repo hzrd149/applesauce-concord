@@ -7,6 +7,17 @@ the full admin surface, and the key-rotation tools that actually enforce removal
 It assumes you already have a running `ConcordCommunity` (see [Client](./client)) and know the plane vocabulary from
 [Concepts](./concepts).
 
+Stay on the community handle for every administrative write. It checks current permissions and strict rank before
+publishing, cites your Grant, seals control editions with the plaintext seal a Refounding needs, and handles the key
+material for channels, rotations and Refoundings. Drop to the lower layers only for read-side work or documents the
+admin surface does not cover:
+
+- `@applesauce/concord/helpers` (`resolveStanding`, `canActOn`, `hasPerm`, `permNames`, `foldControl`) for pure
+  authority math over state you already hold.
+- `@applesauce/concord/models` to fold your own RumorStores; see [Models](../reference/models).
+- `@applesauce/concord/factories` (`EditionFactory`, `KickFactory`) plus `community.publishToPlane` for documents the
+  admin surface does not write; see [Publishing raw plane rumors](#publishing-raw-plane-rumors).
+
 ## The permission model
 
 Authority is defined by CORD-04 and is rooted at the community owner. Every authority action is a signed edition on the
@@ -22,8 +33,10 @@ of an OR of these bits.
 - **`MANAGE_CHANNELS`** (`1n << 1`): create and delete channels; rotate private-channel keys; hand out private-channel
   keys.
 - **`MANAGE_METADATA`** (`1n << 2`): edit name, description, icon, banner and relay list.
-- **`KICK`** (`1n << 3`): remove a member (they can rejoin with a fresh invite).
-- **`BAN`** (`1n << 4`): add/remove members on the banlist; run a Refounding.
+- **`KICK`** (`1n << 3`): remove a member (they can rejoin with a fresh invite). `kick()` also strips the target's
+  roles, which needs `MANAGE_ROLES`.
+- **`BAN`** (`1n << 4`): add/remove members on the banlist; run a Refounding. `ban()` also strips the target's roles,
+  which needs `MANAGE_ROLES`.
 - **`MANAGE_MESSAGES`** (`1n << 5`): delete other members' messages.
 - **`CREATE_INVITE`** (`1n << 6`): mint invite links (only registries from holders of this bit count toward "public").
 - **`VIEW_AUDIT_LOG`** (`1n << 8`): read the audit log of authority actions.
@@ -75,7 +88,8 @@ cases skip rule 3 because there is no seniority to protect:
   `MANAGE_ROLES` cannot even revoke their own roles.
 - **Grants to a member with no roles.** Their standing is the roleless position, which any role-holder outranks.
 
-The owner bypasses all three rules.
+The owner bypasses all three rules. Nobody, the owner included, can issue a Grant targeting the owner; the writer
+rejects it locally.
 
 In split communities, each `grantRoles` issuance whose resulting role set contains a staff bit carries optional
 `control_wrap` alongside `{ member, role_ids }`. The granter encrypts the current epoch and control root to that member
@@ -114,6 +128,12 @@ Every action that targets a member requires the bit **and** strict outranking:
 - **Kick:** honored only if the signer holds `KICK` and outranks the target.
 - **Exclusions** in `rotateChannel` and `refound`: checked locally before anything is published.
 
+Target rank and unresolved support come from verified selected state and tracked gaps, not from the mere presence of a
+candidate in history, so unauthorized raw Grant candidates do not give a roleless target immunity from a valid ban.
+Suspended target Grants or Roles block staff revokes, bans and kicks until the exact missing chain is recovered. A
+verified empty Grant or a member with no Grant remains a valid roleless target. Self-targeting Grants retain their
+documented exception.
+
 ### Verified editions and local write checks
 
 Relays can return anything, including editions signed by members who lack the bit, forged coordinates, and malformed
@@ -138,13 +158,6 @@ parked until it arrives. Owner heads retain their intrinsic authority. See
 [continuity storage](./storage#control-history-and-verification).
 
 ## Checking what the local user can do
-
-Unauthorized raw Grant candidates do not give a roleless target immunity from a valid ban. Target rank and unresolved
-support come from verified selected state and tracked gaps, rather than the mere presence of a candidate in history.
-
-Suspended target Grants or Roles also block staff revokes, bans and kicks until the exact missing chain is recovered. A
-verified empty Grant or a member with no Grant remains a valid roleless target. Self-targeting Grants retain their
-documented exception.
 
 `ConcordCommunity` exposes snapshot and reactive forms of the same checks. Use the snapshot form in event handlers and
 the `$` form in render paths, so a role change re-renders the gated control.
@@ -242,7 +255,7 @@ Put non-standard metadata under `custom`. CORD-02 §6 reserves every other top-l
 ### Channels
 
 - `createChannel(name, { private? })` (requires `MANAGE_CHANNELS`): returns the new `channel_id`. `private` defaults to
-  `false`. A private channel mints and persists its key first.
+  `false`. Throws if `name` exceeds its byte cap; otherwise a private channel mints and persists its key first.
 - `deleteChannel(channelId)` (requires `MANAGE_CHANNELS`): terminal; the id is never reused. No-op if the channel is
   unknown.
 - `grantChannelAccess(channels, member)` (requires `MANAGE_CHANNELS`): sends the current key(s) of private channel(s)
@@ -294,14 +307,15 @@ declare const bob: string;
 
 // Two tiers under the owner (position 0)
 const adminRole = await community.admin.createRole("Admin", 10, ADMIN_PERMS);
-const modRole = await community.admin.createRole("Moderator", 20, PERM.KICK | PERM.MANAGE_MESSAGES);
+// kick() strips the target's roles with a Grant, so moderators who kick also need MANAGE_ROLES
+const modRole = await community.admin.createRole("Moderator", 20, PERM.KICK | PERM.MANAGE_ROLES | PERM.MANAGE_MESSAGES);
 
 await community.admin.grantRoles(alice, [adminRole]);
 await community.admin.grantRoles(bob, [modRole]);
 
 // editRole takes the Role shape, so permissions is a decimal string here
 await community.admin.editRole(modRole, {
-  permissions: (PERM.KICK | PERM.MANAGE_MESSAGES | PERM.CREATE_INVITE).toString(),
+  permissions: (PERM.KICK | PERM.MANAGE_ROLES | PERM.MANAGE_MESSAGES | PERM.CREATE_INVITE).toString(),
 });
 
 // Add a role without dropping existing ones: read the current grant first
@@ -348,14 +362,17 @@ authority and strict rank; a root retained after revocation does not authorize s
 
 ### Kicking, banning and leaving
 
-- `kick(member)` (requires `KICK` and outranking the target): revokes all their roles (Grant with `[]`), then publishes
-  a Kick to the guestbook. They may rejoin with a new invite.
-- `ban(member)` (requires `BAN` and outranking the target): adds them to the banlist, then revokes all their roles.
-  Banned members are removed from `members$`.
-- `unban(member)` (requires `BAN`, fold-checked): removes them from the banlist. Roles stripped by `ban` are **not**
-  restored.
+- `kick(member)` (requires `KICK`, `MANAGE_ROLES` and outranking the target): revokes all their roles (Grant with `[]`),
+  then publishes a Kick to the guestbook. They may rejoin with a new invite.
+- `ban(member)` (requires `BAN`, `MANAGE_ROLES` and outranking the target): adds them to the banlist, then revokes all
+  their roles. Banned members are removed from `members$`.
+- `unban(member)` (requires `BAN`): removes them from the banlist. Roles stripped by `ban` are **not** restored.
 
-`kick` and `ban` throw before publishing if you lack the bit or do not strictly outrank the target.
+`kick` and `ban` throw before publishing if you lack `KICK`/`BAN` or do not strictly outrank the target. Both also
+publish a role-revoking Grant, which the Grant writer rejects without `MANAGE_ROLES`. For `kick` that happens before the
+Kick is published. For `ban` it happens **after** the banlist edition has gone out, so the ban stands but the target
+keeps their roles. Gate both actions on `MANAGE_ROLES` as well, for example
+`canModerate$(member, PERM.KICK | PERM.MANAGE_ROLES)`.
 
 Neither one cuts off access to keys. A kicked or banned member still holds the community root and every private-channel
 key they had, so they can keep decrypting new traffic. Also, a kicked (not banned) member reappears in `members$` as
@@ -387,8 +404,10 @@ which only folds if you hold `MANAGE_ROLES`.
 ### Invites
 
 `community.admin.createInvite(options)` / `revokeInvite(invite)` (also available as `community.admin.invites.create` /
-`.revoke`) mint and retire public invite links. `registerInviteLink` / `unregisterInviteLink` manage the per-creator
-link registry that those methods maintain. See [Invites](./invites).
+`.revoke`) mint and retire public invite links; both require `CREATE_INVITE` for the registry edition.
+`registerInviteLink` / `unregisterInviteLink` manage the per-creator link registry that those methods maintain. Prefer
+`client.invites.create` / `client.invites.revoke`, which also keep your private Invite List in sync. See
+[Invites](./invites).
 
 ### Low-level helpers
 
@@ -419,7 +438,11 @@ recipients keep the history they already decrypted but cannot read anything new.
 - Receiving clients adopt the rotation only if the rotator holds `MANAGE_CHANNELS` in the folded roster and cites their
   Grant. A member with no blob treats themselves as removed only if the rotator also strictly outranks them, so an
   under-ranked channel manager cannot rekey a senior member out.
+- Publishing the rekey wraps is best-effort: relay failures are logged, not thrown.
 - Your local engine adopts the new key immediately.
+- Live invite links that grant this channel still carry the old key. Re-post them with
+  `community.refreshInviteBundles(...)` if new joiners should receive the new one (see
+  [Invites](./invites#refreshing-bundles)).
 
 ```ts
 import type { ConcordCommunity } from "@applesauce/concord/client";

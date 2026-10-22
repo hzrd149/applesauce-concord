@@ -8,6 +8,17 @@ revoking, refreshing and redeeming both, plus private-channel grants. The protoc
 All client APIs below come from `@applesauce/concord/client`; helpers from `@applesauce/concord/helpers`. See
 [Client](./client) for constructing and starting a `ConcordClient`.
 
+The recommended flow goes through the client and community handles:
+
+- **Create and share a link:** `client.invites.create(communityId, { base, ... })`, then share `invite.url`.
+- **Accept a link:** `client.joinByLink(url)`.
+- **Accept a Direct Invite:** read `client.directInviteWatcher.invites$`, then `client.joinByBundle(invite.bundle)`.
+- **Revoke a link:** `client.invites.revoke(tokenOrLink)`, which also works after you have left the community.
+- **Hand private-channel keys to a member:** `community.grantChannelAccess(channelIds, pubkey)`.
+
+Drop to the helpers, factories and casts only for things the client does not do for you: previewing a link before
+joining, or sending a plain community Direct Invite. Both are shown below.
+
 ## What an invite carries
 
 Both delivery methods hand over the same document, an `InviteBundle`. It projects member-safe join material plus
@@ -110,17 +121,19 @@ link in `client.invites`.
    your pubkey.
 3. Signs the kind `33301` event (tag `vsk: 6`) with the link key and publishes it to the community relays. This publish
    is **fire-and-forget**: `createInvite` does not wait for a relay to accept it.
-4. Publishes a Control-Plane registry edition adding the link-signer pubkey to your invite registry (CORD-05 §5).
+4. Publishes a Control-Plane registry edition adding the link-signer pubkey to your invite registry (CORD-05 §5). This
+   step checks `CREATE_INVITE` locally and rejects without it.
 5. Builds the URL with the community's own relays in the fragment (never your `extraRelays`) and returns a
-   `ConcordInviteLink`.
+   `ConcordInviteLink`. When the community belongs to a `ConcordClient`, the link is also recorded in your Invite List.
 
 ### Permissions
 
-`CREATE_INVITE` (or ownership) is what makes a link **count**. The fold ignores registry editions from authors without
-`CREATE_INVITE`, so their links never show up in `community.inviteLinks$`. `createInvite` itself does **not** check the
-bit locally, and the bundle it publishes is still joinable because it only contains material the caller already holds.
-Gate your UI with `community.canDo(PERM.CREATE_INVITE)` or the reactive `community.can$(PERM.CREATE_INVITE)`. See
-[Admin](./admin) for roles and permissions.
+Minting requires `CREATE_INVITE` (or ownership). Without it, `createInvite` rejects at the registry step with
+`"missing current permission or verified authority"`. By then the bundle has already been sent, but its token was never
+returned, so nobody can open it. The receiving fold applies the same rule: it ignores registry editions from authors
+without `CREATE_INVITE`, so their links never show up in `community.inviteLinks$`. Gate your UI with
+`community.canDo(PERM.CREATE_INVITE)` or the reactive `community.can$(PERM.CREATE_INVITE)`. See [Admin](./admin) for
+roles and permissions.
 
 Granting private channels through a link (`channels`) has no extra permission check beyond holding the channel key.
 
@@ -201,14 +214,16 @@ Revocation:
 1. Re-posts the bundle coordinate as an empty `vsk: 9` tombstone signed by the stored link key. At least one relay must
    acknowledge it, or the call throws an error named `InviteRevocationPublishError` (the class itself is not exported;
    check `err.name`).
-2. While you are still a member, removes the link from your Control-Plane registry (also requires a relay ack). After
-   you have left the community, this step is skipped and only the bundle is tombstoned, so old links can still be
-   killed.
+2. While you are still a member, removes the link from your Control-Plane registry (also requires a relay ack, and
+   `CREATE_INVITE`). If this step fails for a reason other than a missing ack, the call throws
+   `"invite registry unregister failed after bundle publication"`: the bundle is already dead, but the registry entry
+   remains. After you have left the community, this step is skipped and only the bundle is tombstoned, so old links can
+   still be killed.
 3. Adds a tombstone to your Invite List. Tombstones are **terminal**: a stale device can never bring a revoked link
    back.
 
 `community.revokeInvite(link)` / `community.admin.invites.revoke(link)` do steps 1 and 2 for a link object you already
-have.
+have. When the community belongs to a `ConcordClient`, they also record the tombstone in `client.invites`.
 
 ## Expiry
 
@@ -223,20 +238,18 @@ them against `unixNow()` or `Math.floor(Date.now() / 1000)`, never against `Date
 
 ## Refreshing bundles
 
-The following root-refresh behavior applies after adopting a Refounding. Fresh base operations use split keys, including
-upgrades from legacy epochs; [Refounding](./admin#refounding) explains signing capability and preparation guards.
-Independent private-channel rotations remain supported.
-
-A bundle embeds the community root, so it goes stale after a Refounding (root rotation). The client handles this for
-you: when a community adopts a Refounding, it calls `community.refreshInviteBundles()` with every non-revoked link from
-`client.invites.forCommunity(id)`. Each bundle is rebuilt from the current material and re-signed with the same link
-key, so **shared URLs keep working**.
+A bundle embeds the community root, so it goes stale after a [Refounding](./admin#refounding) (root rotation). The
+client handles this for you: whenever a community adopts a Refounding, whether you ran it or another admin did, it calls
+`community.refreshInviteBundles()` with every non-revoked link from `client.invites.forCommunity(id)`. Each bundle is
+rebuilt from the current material (new root, epoch, control address and channel keys) and re-signed with the same link
+key, so **shared URLs keep working**. A private-channel rotation does not trigger a refresh.
 
 Two caveats:
 
 - Only links the manager knows about are refreshed. If the Invite List is still locked (no `autoUnlock`, no
   `client.invites.unlock()`), links minted on another device are missed.
-- Only a Refounding triggers it. To re-post bundles at other times, call it yourself:
+- Only a Refounding triggers it. To re-post bundles at other times (for example after rotating a channel a link grants),
+  call it yourself:
 
 ```ts
 import type { ConcordClient, ConcordCommunity } from "@applesauce/concord/client";
@@ -297,6 +310,7 @@ import {
   validateInviteBundle,
 } from "@applesauce/concord/helpers";
 import type { InviteBundle } from "@applesauce/concord";
+import { getReplaceableIdentifier } from "applesauce-core/helpers";
 import type { RelayPool } from "applesauce-relay";
 import { lastValueFrom, timeout, toArray } from "rxjs";
 
@@ -310,7 +324,7 @@ export async function previewInvite(pool: RelayPool, url: string, fallbackRelays
   );
   // Re-check the coordinate locally, then take the newest edition before looking at revocation.
   const newest = events
-    .filter((e) => isValidInviteBundle(e) && e.pubkey === linkSigner)
+    .filter((e) => isValidInviteBundle(e) && e.pubkey === linkSigner && getReplaceableIdentifier(e) === "")
     .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))[0];
   if (!newest || isInviteBundleRevoked(newest)) throw new Error("invite not found or revoked");
 

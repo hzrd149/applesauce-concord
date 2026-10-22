@@ -5,11 +5,12 @@ control and guestbook folds, the list CRDTs, invite codecs and the rekey codec. 
 client state. Envelope decoders return `null` on rejected input; low-level key and binary codecs can throw on invalid
 arguments. The folds are total, so one malformed event cannot abort a fold.
 
-The reviewed interoperability boundary covers six original findings within CORD-01–06 at revision
-`173e97041f0689c9c75e72d7489c5c1d6320478c`: split control capabilities, authorized edition ties, owner-rooted
-delegation, exact Grant pins with current enforcement, malformed-input isolation and ban exclusion. The finite corpus
-contains 122 preserved, independently signed cases with pinned source-byte and generator provenance; it is not proof of
-full current-CORD conformance. Pins, disappearing messages and expanded voice/video remain deferred.
+Protocol behavior is pinned to CORD revision `173e97041f0689c9c75e72d7489c5c1d6320478c` (CORD-01 to CORD-06, plus
+CORD-07 voice key derivation). Pins, disappearing messages and expanded voice/video are not implemented.
+
+Most apps never call these directly: the client in `/client` runs every flow below. Reach for this barrel when you build
+your own sync or storage, render protocol data without the client, or test against the wire format. See
+[entrypoints](./entrypoints#how-the-layers-fit-together) for how the layers relate.
 
 Protocol types (`JoinMaterial`, `CommunityState`, `DecodedEvent`, `Role`, ...) and the `PERM`/`VSK` constants are
 exported from the root `@applesauce/concord`, not from this barrel. See [entrypoints](./entrypoints). Kind constants are
@@ -139,9 +140,9 @@ wrap author (the stream address), `sk` signs wraps, and `convKey` is the NIP-44 
   `concord/control-signer` (CORD-02 §5 / Appendix A). New helper and client communities mint independent read and staff
   signing roots. Ordinary client joins retain the control read address and receive no staff root.
 
-- `deriveConcordKeys(material, channels, prior?): ConcordKeys`: Full key state at the current epoch: `control`,
-  `guestbook`, `dissolved`, `nextBaseRekey`, `channels`, `channelEpochs`, and `planes` (stream pubkey to `PlaneInfo`).
-  `prior` keeps older plane addresses so history decodes.
+- `deriveConcordKeys(material, channels, prior?): ConcordKeys`: Full key state at the current epoch: `material`,
+  `control`, `guestbook`, `dissolved`, `nextBaseRekey`, `channels`, `channelEpochs`, and `planes` (stream pubkey to
+  `PlaneInfo`). `prior` keeps older plane addresses so history decodes.
 - Both primary derivation APIs expose `control: ControlKey` with optional `signing`; all other planes remain `GroupKey`.
   Control reads and relay subscriptions require no control signer. Relay authentication requests only signing keys
   actually held by that community instance, including retained historical signers.
@@ -155,8 +156,9 @@ wrap author (the stream address), `sk` signs wraps, and `convKey` is the NIP-44 
   `{ plane: "channel", channelId }` to its key. Throws `unknown channel`, or `control signing capability unavailable`
   when control has no signer. The returned control key combines the held signer with the descriptor's read `convKey`.
 - `wrapForTarget(keys, target, author: ISigner, rumor, opts?)`: Seal and wrap a `RumorTemplate` for a plane. Returns
-  `{ wrap, rumorId, key }`. `opts`: `plaintext`, `ephemeral`, `ephemeralSk`. Re-stamps `created_at` at wrap time.
-  Missing control signing capability rejects before author signing, local echo, authentication or publication.
+  `{ wrap, rumorId, key }`. `opts`: `plaintext`, `ephemeral`, `ephemeralSk`, `assertCurrent` (called between signer
+  awaits; throw to abort). Re-stamps `created_at` at wrap time. Missing control signing capability rejects before author
+  signing, local echo, authentication or publication.
 - `addChannelKey(keys, channelId, name): ConcordKeys`: Mint a fresh private-channel key into `material.channels`
   (immutable update).
 - `deriveChannelKeys(material, channel: ChannelKey): ChannelKeys`: Every address a private-channel holder listens on:
@@ -168,8 +170,9 @@ wrap author (the stream address), `sk` signs wraps, and `convKey` is the NIP-44 
   `{ material, generalChannelId, controlRumors, guestbookRumors }` to wrap and publish. Enforces the name/description
   byte caps.
 - `voiceKeysFor(material, channel): VoiceKeys | null`: Voice room keypair and media root for a channel (CORD-07).
-- **Types**: `ConcordKeys`, `CommunityKeys`, `ChannelKeys`, `PlaneInfo` (`type`, `convKey`, `channelId?`, `epoch?`),
-  `ControlKey`, `ControlKeyMaterial`, `GroupKey`, `WrapTarget`, `Genesis`, `VoiceKeys`.
+- **Types**: `ConcordKeys`, `CommunityKeys`, `ChannelKeys`, `PlaneInfo` (`type`: `control`, `guestbook`, `channel`,
+  `dissolved` or `rekey`; `convKey`, `channelId?`, `epoch?`), `ControlKey`, `ControlKeyMaterial`, `GroupKey`,
+  `WrapTarget`, `Genesis`, `VoiceKeys`.
 
 `ControlKey.signing` is optional and must be narrowed before registration with `StreamSigners`. The descriptor's `pk` is
 the read filter coordinate; its `convKey` decrypts traffic independently of the held signer. An explicit split
@@ -246,8 +249,9 @@ them back.
 ## Permissions
 
 `PERM` bits (from the root): `MANAGE_ROLES` 1, `MANAGE_CHANNELS` 2, `MANAGE_METADATA` 4, `KICK` 8, `BAN` 16,
-`MANAGE_MESSAGES` 32, `CREATE_INVITE` 64, `VIEW_AUDIT_LOG` 256, `MENTION_EVERYONE` 512 (all `bigint`; bit 7 reserved).
-`ADMIN_PERMS` is their union.
+`MANAGE_MESSAGES` 32, `CREATE_INVITE` 64, `VIEW_AUDIT_LOG` 256, `MENTION_EVERYONE` 512, `PIN_MESSAGES` 2048 (all
+`bigint`; bits 7 and 10 unused). `ADMIN_PERMS` is the union of every bit except `PIN_MESSAGES`, whose pin actions are
+not implemented.
 
 - `resolveStanding(member, owner, roles, grants): Standing`: `{ permissions, position, isOwner, roleIds }`. Deleted
   roles confer nothing.
@@ -320,12 +324,13 @@ actor still holds the required permission and outranks the target; old pins neve
 
 The root exports these documented evidence types:
 
-| Type                     | Contract                                                                                                           |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `VerifiedControlHead`    | Original decoded edition plus schema kind, coordinate, version, hash and optional predecessor hash.                |
-| `VerifiedGrantEdition`   | Verified head bound to a member and the exact historical Role identities.                                          |
-| `ControlPendingEvidence` | Candidate-local missing-pin, pin-mismatch, chain-gap or support-cycle evidence for a client to synchronize.        |
-| `ControlVerification`    | Same-community verified heads, Grant history, per-entity suspension, pending evidence and accepted removal floors. |
+- `VerifiedControlHead`: Original decoded edition plus schema kind, coordinate, version, hash and optional predecessor
+  hash.
+- `VerifiedGrantEdition`: Verified head bound to a member and the exact historical Role identities.
+- `ControlPendingEvidence`: Candidate-local missing-pin, pin-mismatch, chain-gap or support-cycle evidence for a client
+  to synchronize.
+- `ControlVerification`: Same-community verified heads, Grant history, per-entity suspension, pending evidence and
+  accepted removal floors.
 
 With `previous`, a tracking fold preserves the last verified display head during a chain gap and suspends enforcement
 for that entity. Independent entities continue normally. Completing the exact chain can clear suspension; a replayed
@@ -470,13 +475,11 @@ conformance; pins, disappearing messages and expanded media remain outside this 
 
 Recipient plaintext is framed literally as follows; NIP-44 ciphertext length is a separate concern:
 
-| Form            | Plaintext fields                                                               | Bytes |
-| --------------- | ------------------------------------------------------------------------------ | ----- |
-| Historical base | zero scope (32), big-endian epoch (8), read root (32)                          | 72    |
-| New member base | historical base fields, control public key (32)                                | 104   |
-| New staff base  | member base fields, matching control root (32)                                 | 136   |
-| Channel         | channel scope (32), independent big-endian channel epoch (8), channel key (32) | 72    |
-| Staff promotion | big-endian base epoch (8), control root (32)                                   | 40    |
+- **Historical base, 72 bytes**: zero scope (32), big-endian epoch (8), read root (32).
+- **New member base, 104 bytes**: historical base fields, control public key (32).
+- **New staff base, 136 bytes**: member base fields, matching control root (32).
+- **Channel, 72 bytes**: channel scope (32), independent big-endian channel epoch (8), channel key (32).
+- **Staff promotion, 40 bytes**: big-endian base epoch (8), control root (32).
 
 Base decoding validates the complete pair before selection. Historical base reads retain legacy capabilities at that
 epoch; channel epochs remain independent. Promotion additionally needs the selected authenticated own Grant, current
@@ -519,14 +522,14 @@ base reads and independent scoped 72-byte channel rotations remain supported. Ne
 beyond safe integer representation. `buildChannelRekey` also accepts optional `assertCurrent` for guarded preparation.
 
 `currentBaseRekeys(material, events): DecodedEvent[]` selects parsed root-scope events for the material's next epoch.
-Manual consumers should return `none` when this array is empty, as the history examples do, and call `readRekey` only
-for candidates. Empty or archived evidence does not dispatch a transition. Selection checks scope and epoch; it does not
-confer authority or validate continuity.
+Manual consumers should treat an empty array as `none` and call `readRekey` only for candidates. Empty or archived
+evidence does not dispatch a transition. Selection checks scope and epoch; it does not confer authority or validate
+continuity.
 
 - `classifyRotationAuthority(rotator, vac, owner, controlEditions, isCurrentlyAuthorized, opts)`: Rate a rotator's
   citation: `eligible`, `parked`, `unauthorized`, `rejected`, `malformed`.
-- `buildRekeyRumors(rotation, blobs, ms)`: Chunked kind 3303 rumor templates (at most `REKEY_BLOBS_PER_EVENT` = 120
-  blobs each).
+- `buildRekeyRumors(rotation, blobs, ms?): Promise<EventTemplate>[]`: One pending kind 3303 rumor template per chunk (at
+  most `REKEY_BLOBS_PER_EVENT` = 120 blobs each).
 - `parseRekey(d)` / `parseRekeyResult(d)` / `groupRotations(parsed)` / `findBlob(set, locatorHex)`: Parse chunks, bucket
   them into rotations, find your blob. Chunk indexes/counts must be exact safe positive decimal integers; malformed
   numeric metadata is discarded. Grouping proves completeness from distinct observed indexes, and `missingIndexes`

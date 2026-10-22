@@ -3,8 +3,34 @@
 `@applesauce/concord` publishes seven import specifiers. Each one is a barrel for a single layer. There are no other
 public paths.
 
-These imports expose the six reviewed remediation behaviors and the supported consumer layers. They do not imply full
-coverage of the current upstream CORD specifications, Community List fragmentation, or every reserved kind.
+The library targets CORD revision `173e97041f0689c9c75e72d7489c5c1d6320478c`. It does not implement every upstream CORD
+feature: pins, disappearing messages, Community List fragmentation and reserved kinds are out of scope.
+
+## How the layers fit together
+
+Each layer builds on the ones before it. Lower layers never import higher ones.
+
+1. **Helpers** (`/helpers`): pure protocol math and codecs. Key derivation, the wrap/seal decoders, permission and rank
+   math, the Control and Guestbook folds, the list CRDTs, invite codecs and the rekey codec. No I/O, no state.
+2. **Operations** (`/operations`): `EventOperation` steps that fill one draft's content and tags, plus the seal/wrap
+   envelope (`giftWrap`, `sealRumor`, `wrapSeal`).
+3. **Factories** (`/factories`): `EventFactory` classes that chain operations onto a blank template for each Concord
+   rumor or document.
+4. **Casts and models** (`/casts`, `/models`): the read side. Casts wrap the outside-the-envelope documents (lists,
+   invite bundles, Direct Invites); models fold plane `RumorStore`s into reactive community state.
+5. **Client** (`/client`): the engine. It syncs epochs from relays, verifies and decodes wraps into per-plane stores,
+   runs the models, builds and publishes rumors with the factories, enforces authority and rank before writing, and
+   persists key material.
+
+When to use which:
+
+- **Building an app**: use `ConcordClient` and `ConcordCommunity` from the root or `/client`. They cover joining,
+  sending, admin, invites, rekeys and Refoundings, and handle versions, `vac` citations, relay authentication and
+  durable key commits for you. Start with [the client guide](../guide/client).
+- **Rendering state you already have**: use `/models` and `/casts` over your own `EventStore` or `RumorStore`s.
+- **Custom pipelines, bots, tests or protocol tooling**: use `/factories` and `/operations` to build a rumor or
+  document, and `/helpers` to derive keys, wrap it for a plane and decode what comes back. You then own sync order,
+  authority checks and persistence; see [manual consumers](../guide/client#relay-authentication).
 
 ## The seven specifiers
 
@@ -13,20 +39,56 @@ noble libraries.
 
 ### `@applesauce/concord`
 
-Layer namespaces (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`), protocol types and constants (`PERM`, `VSK`,
-`ADMIN_PERMS`, `JoinMaterial`, ...), everything from `/client`, and `logger`.
+Layer namespaces (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`), the shared protocol types and constants
+([below](#where-the-shared-types-and-constants-live)), everything from `/client`, and `logger` (the `applesauce:concord`
+debug namespace; call `logger.extend("myapp")` to pass a child as a client `logger` option).
+
+Importing the root registers the hidden-content encryption for kinds 13302 and 13303 and the `User` list getters
+([import side effects](#import-side-effects)).
 
 Extra runtime dependencies: `applesauce-signers`, `applesauce-loaders`.
 
 ### `@applesauce/concord/client`
 
-`ConcordClient`, `ConcordCommunity`, `ConcordPrivateChannel`, admin and invite engines, `InviteWatcher`,
-`StreamSigners`, the `Storage` namespace, sync primitives and verified receive boundaries (`decodeReceivedWrap`,
-`verifyReceiveEnvelope`). `buildChain` reconstructs epoch-local material for legacy and split history; `syncAuthors`
-guards retention through NIP-77 and paged REQ. Manual `SyncContext` callers can provide `onCancel(cancel)`, returning
-listener cleanup, to close pending transports immediately; contexts using only `alive` retain cooperative polling.
-Community engines register immediate cancellation automatically. See
-[manual consumers](../guide/client#relay-authentication).
+The engine. Grouped by purpose:
+
+- **Engines**: `ConcordClient` (multi-community manager, Community List, Direct Invite watching), `ConcordCommunity`
+  (one community's stores, state observables and actions), `ConcordPrivateChannel` (one private channel, synced and
+  rotated on its own epochs), `ConcordCommunityAdmin` and `ConcordCommunityAdminInvites` (reached as `community.admin`
+  and `community.admin.invites`), `ConcordInviteManager` (the user's Invite List), `InviteWatcher` (the gift-wrap inbox
+  for Direct Invites). See [the client guide](../guide/client), [admin](../guide/admin) and [invites](../guide/invites).
+- **Errors and publication evidence**: `MissingChannelKeyError` (send to a private channel you hold no key for),
+  `RefoundingPublicationError` (Refounding artifacts not accepted by a relay majority), and
+  `evaluateCommonRelayCoverage(publications, relays)`, the majority check behind it.
+- **Sync primitives**: `syncEpochs(ctx, material)` walks every epoch to the tip; `syncEpoch` syncs one; `syncAuthors`
+  fetches exact stream addresses and verifies each wrap before retention (NIP-77, then paged REQ);
+  `buildChain(material)` splits material into per-epoch material for legacy and split history; `planeStoreKey(info)`
+  names the per-plane store; `syncChannelEpochs` and `channelLiveAuthors` do the same for one private channel. Manual
+  `SyncContext` callers can provide `onCancel(cancel)`, returning listener cleanup, to close pending transports
+  immediately; contexts using only `alive` keep cooperative polling. Community engines register immediate cancellation
+  automatically.
+- **Receive boundaries**: `verifyReceiveEnvelope(event)` checks the wrap's current wire bytes;
+  `decodeReceivedWrap(event,
+  info)` authenticates both envelopes and the plane binding, returning a `DecodedEvent` or
+  `null`. See [manual consumers](../guide/client#relay-authentication).
+- **Relay authentication**: `StreamSigners`, a per-scope map of held stream keys that answers NIP-42 challenges only for
+  the wrap addresses it holds signers for.
+- **`Storage` namespace**: `memoryStorage()`, `defaultStorage()` (wrapped `localStorage`, else memory),
+  `MAX_CHANNEL_CACHE`, and the adapter types. `ConcordStorage`, `ConcordStoreFactory`, `ConcordRumorStore`,
+  `ConcordUploader`, `ConcordUploadOptions` and `ConcordUploadProgress` are also exported as top-level types. See
+  [storage](../guide/storage).
+- **Types**: options and views for each engine (`ConcordClientOptions`, `ConcordCommunityOptions`,
+  `ConcordSendMessageOptions`, `ChannelView`, `ConcordPrivateChannelOptions`, `ConcordCommunityAdminOptions`,
+  `CreateChannelOptions`, `EditionHead`, `ConcordInviteManagerOptions`, `CreateInviteOptions`, `ConcordInviteLink`,
+  `InviteListDiagnostic`, `InviteWatcherOptions`, `StreamSignersOptions`), sync results (`SyncContext`, `EpochResult`,
+  `EpochWalkResult`, `EpochTransition`, `ChannelSyncContext`, `ChannelWalkResult`), Refounding records
+  (`RefoundingResult`, `RefoundingWarning`, `RefoundingCoverage`, `RefoundingArtifact`, `RefoundingArtifactKind`,
+  `RefoundingArtifactPublication`, `RefoundingArtifactEvidence`, `RefoundingRelayStatus`, `RefoundingRelayEvidence`,
+  `PendingRefoundingRecord`, `PendingRefoundingStage`) and rotation diagnostics (`RotationDiagnostic`,
+  `RotationDiagnosticReason`).
+
+Rotation and revocation runtime helpers stay internal. Importing `/client` also loads `/casts`, so it has the same side
+effects as the root.
 
 Extra runtime dependencies: `applesauce-signers`, `applesauce-loaders`.
 
@@ -89,9 +151,19 @@ import { ConcordClient, Storage } from "@applesauce/concord";
 
 ## Where the shared types and constants live
 
-The protocol types (`JoinMaterial`, `CommunityState`, `InviteBundle`, `Role`, `ChannelMetadata`, `DecodedEvent`, ...)
-and the constants `PERM`, `VSK`, `ADMIN_PERMS` are exported **only from the root** `@applesauce/concord`. They are not
-re-exported from `/helpers`.
+The shared protocol types and constants are exported **only from the root** `@applesauce/concord`. They are not
+re-exported from `/helpers`:
+
+- **Constants**: `PERM` (permission bits, `bigint`), `PermName`, `ADMIN_PERMS`, `VSK` (Control Plane sub-kinds; see
+  [kinds](./kinds#control-plane-vsk-values)).
+- **Key material**: `JoinMaterial`, `HeldRootEntry`, `ChannelKey`, `HeldKeyEntry`, `BlobPointer`.
+- **Folded state**: `CommunityState`, `CommunityMetadata`, `ChannelMetadata`, `Role`, `RoleScope`, `Grant`, plus the
+  verification evidence `ControlVerification`, `VerifiedControlHead`, `VerifiedGrantEdition`, `ControlPendingEvidence`.
+- **Events**: `DecodedEvent` (a verified rumor with its author, wrap id, seal kind and `ms`), `RumorTemplate`,
+  `RawEvent`.
+- **Lists and invites**: `CommunityListCommunity`, `CommunityTombstone`, `InviteBundle`, `InviteListInvite`,
+  `InviteListTombstone`.
+- **Status**: `ConcordClientStatus`, `ConcordCommunityStatus`, `ConcordPrivateChannelStatus`, `ConcordSyncPhase`.
 
 - Type-only imports from the root cost nothing at runtime: `import type { JoinMaterial } from "@applesauce/concord"`.
 - A value import such as `import { PERM } from "@applesauce/concord"` loads the root module, which includes the client
@@ -105,7 +177,7 @@ barrel. The root also re-exports each layer as a namespace (`Helpers.foldControl
 
 ## Import side effects
 
-Three barrels change global applesauce state when they are imported.
+Four barrels change global applesauce state when they are imported: the root, `/client`, `/casts` and `/factories`.
 
 ### Hidden-content encryption for kinds 13302 and 13303
 
@@ -114,12 +186,14 @@ Importing any of these barrels registers both kinds with applesauce-core's
 `setHiddenContentEncryptionMethod(kind, "nip44")`:
 
 - `@applesauce/concord` (root)
+- `@applesauce/concord/client`
 - `@applesauce/concord/casts`
 - `@applesauce/concord/factories`
 
 applesauce's hidden-content helpers (`unlockHiddenContent` and the functions built on it) need this registration.
-`/helpers` does **not** register it. If you call `unlockCommunityList` or `unlockInviteList` from `/helpers` without one
-of the barrels above, import `/casts` or `/factories` too, or register the kinds yourself:
+`/helpers`, `/operations` and `/models` do **not** register it. If you call `unlockCommunityList` or `unlockInviteList`
+from `/helpers`, or `modifyCommunityList` or `modifyInviteList` from `/operations`, without one of the barrels above,
+import `/casts` or `/factories` too, or register the kinds yourself:
 
 ```ts
 import { setHiddenContentEncryptionMethod } from "applesauce-core/helpers";
@@ -131,8 +205,8 @@ setHiddenContentEncryptionMethod(INVITE_LIST_KIND, "nip44");
 
 ### `User` getters from `/casts`
 
-Importing `@applesauce/concord/casts` (or the root, which imports it) also imports `applesauce-common/casts` and defines
-two getters on applesauce-core's `User.prototype`:
+Importing `@applesauce/concord/casts` (or the root or `/client`, which import it) also imports `applesauce-common/casts`
+and defines two getters on applesauce-core's `User.prototype`:
 
 - `concordCommunityList$`: emits `ConcordCommunityList | undefined`, the user's kind 13302 event, loaded from outboxes.
 - `concordInviteList$`: emits `ConcordInviteList | undefined`, the user's kind 13303 event, loaded from outboxes.

@@ -9,34 +9,21 @@ import { ConcordClient } from "@applesauce/concord"; // or "@applesauce/concord/
 ```
 
 Create one client per signed-in user. To switch accounts, `dispose()` the old client and create a new one with the new
-signer.
+signer. A typical session looks like this (see [Getting started](./getting-started) for the full setup):
+
+```ts
+const client = new ConcordClient({ signer, pool, storage, relays: ["wss://relay.example.com"] });
+await client.start(); // restore memberships, reconcile the Community List
+
+const community = await client.joinByLink(inviteUrl); // or createNewCommunity / joinByBundle / getCommunity
+const sub = community.channels$.subscribe(renderChannelList);
+
+// On sign-out:
+sub.unsubscribe();
+client.dispose();
+```
 
 ## Options
-
-Standalone `ConcordCommunity` construction accepts `controlVerification?: ControlVerification`. Save the most recent
-`community.state$.value.controlVerification` alongside a truncated control cache and restore it with this option.
-Complete control histories reconstruct floors automatically. The engine retains continuity across material changes,
-model rewiring and epoch sync; a missing chain keeps the last verified display head and suspends its enforcement. Fresh
-compacted non-owner heads always require their exact historical Grant and current authority.
-
-Epoch sync accumulates authenticated control history and awaits bounded missing-pin/gap fetches before advancing. Within
-one attempt, each community/entity/version/hash request is fetched at most once per already-held control epoch. New
-unresolved dependencies can retry on a later epoch or explicit sync. `SyncContext`, `EpochResult` and `EpochWalkResult`
-expose optional `controlVerification` and `controlHistory` continuation fields for direct sync callers; only supply
-history already authenticated for that community. Relay filters alone do not establish evidence.
-
-A fresh consumer holding only a split tip can fetch that tip's signed compaction even when the material records its
-predecessor root. The predecessor secret is unnecessary for this initial read; when multiple epochs are held, the walk
-still requires continuity between them and excludes provisional candidates from canonical authority.
-
-Live receive and sync independently verify outer wrap bytes and author-signed seals before retaining either wraps or
-rumors, even when a custom event store accepts everything or an input carries cached SDK verification. Both NIP-77 and
-paginated REQ reject invalid signatures, unrequested authors and unsupported wrap kinds before canonical store
-insertion. Direct `syncAuthors(ctx, authors, planes?)` callers can supply held plane descriptors to enforce inner seal
-bindings too; omitting descriptors still checks current outer signatures, requested authors and retained wrap kinds.
-Control input must use a plaintext seal containing kind `3308`; encrypted control seals are rejected. A rejected live
-store insertion does not fall back to its input. The same envelope verification applies to private-channel live receive
-and backfill.
 
 `new ConcordClient(options: ConcordClientOptions)`. The constructor does no network or storage I/O.
 
@@ -44,8 +31,8 @@ and backfill.
 - `pool` (`RelayPool`, required): every subscription and publish goes through it.
 - `eventStore` (`EventStore`, default `new EventStore()`): shared wrap-level store: deduplicates kind 1059 wraps, holds
   the 13302/13303 lists, local NIP-77 store.
-- `storage` (`ConcordStorage`, default `Storage.defaultStorage()`): async key/value store for the membership mirror and
-  pending Refoundings. Wraps `localStorage` when available, otherwise memory.
+- `storage` (`ConcordStorage`, default `Storage.defaultStorage()`): async key/value store for the membership mirror,
+  pending Refoundings and the Direct Invite watcher's state. Wraps `localStorage` when available, otherwise memory.
 - `uploader` (`ConcordUploader`, default none): encrypts and uploads media. Required for file attachments and community
   icons/banners.
 - `storeFactory` (`ConcordStoreFactory`, default an in-memory `RumorStore` per plane):
@@ -130,10 +117,13 @@ Every engine subscribes on its own, so use a hot source such as a `BehaviorSubje
 
 - `start()`: resolves the user's pubkey and restores memberships from the local mirror, so they work offline. Then it
   fetches and reconciles the relay copy of the Community List, starts the invite manager and, if enabled, the Direct
-  Invite watcher and auto-save. Idempotent.
-- `stop()`: pauses. Disposes every community engine and the invite watcher, then resets `communities$` and `phase$` to
-  `"idle"`. `start()` restarts from the mirror.
-- `dispose()`: `stop()` plus releasing every `extraRelays` subscription. The client **cannot** be restarted afterwards.
+  Invite watcher and auto-save. Idempotent. It resolves once memberships are reconciled; each community's epoch walk
+  keeps running in the background.
+- `stop()`: pauses. Disposes every community engine and the invite watcher, then resets `communities$` to `[]`,
+  `communityListDirty$` to `false` and `phase$` to `"idle"`. `start()` restarts from the mirror with fresh engines, so
+  re-fetch engines with `getCommunity` afterwards.
+- `dispose()`: `stop()` plus releasing every `extraRelays` subscription and the invite manager. The client **cannot** be
+  restarted afterwards.
 - `pubkey`: the user's hex pubkey. **Throws before `start()`.**
 - `signer`: the signer passed in, shared with every engine.
 
@@ -198,6 +188,9 @@ Behavior worth knowing:
   itself. Only the client writes the tombstone that carries the leave to your other devices.
 - **`saveCommunityList()` never throws.** It does nothing when the signer has no NIP-44 support or the content hasn't
   changed. Failures are logged and passed to `console.warn`, and the relay publish is fire-and-forget.
+- **A locked relay copy defers saves.** While a Community List edition from relays is still encrypted (not yet unlocked
+  and merged), `saveCommunityList()` leaves `communityListDirty$` set and publishes nothing, so it cannot overwrite a
+  newer copy from another device. Unlock the list and the deferred save runs after reconciliation.
 
 ## The Community List
 
@@ -232,6 +225,13 @@ capabilities; current roster authority still decides which administrative action
 
 Each joined community runs as a `ConcordCommunity`. The client creates and starts these for you. You get them back from
 `createNewCommunity`, `joinByLink`, `joinByBundle` and `getCommunity`.
+
+- `start()` (returns `Promise<void>`): runs the epoch walk, then opens the live subscription. The client calls it for
+  you. It never rejects: failures set `phase$` to `"error"` and `error$` to the message, and calling `start()` again
+  retries the walk.
+- `dispose()`: closes subscriptions, private-channel sub-engines and plane stores. An engine cannot be restarted;
+  `client.stop()`, `client.leave()` and removal by a Refounding dispose engines for you.
+- `pubkey` / `signer`: the user's pubkey and signer, as passed by the client.
 
 ### Control capabilities
 
@@ -296,7 +296,8 @@ history. See [competing rotations](./admin#competing-rotations-and-losing-channe
 
 - `state$` (`BehaviorSubject<CommunityState>`): the whole folded state. Prefer the granular streams below, which emit
   only when their slice changes.
-- `metadata$` (`Observable<CommunityMetadata | undefined>`): name, description, relays, icon, banner, `custom`.
+- `metadata$` (`Observable<CommunityMetadata | undefined>`): name, description, relays, `blossom_servers`, icon, banner,
+  `custom`.
 - `channels$` (`Observable<ChannelView[]>`): live (non-deleted) channels with a client-side `accessible` flag: `false`
   for a private channel you hold no key for.
 - `roles$` (`Observable<Role[]>`): roles, highest authority first.
@@ -336,12 +337,13 @@ filtering only the displayed messages leaves stale reactions or deletion effects
 its input store; it cannot restore rumors that a custom or default store already discarded. See
 [Applying deletes](./messaging#applying-deletes) for retention and projection responsibilities.
 
-A `ConcordPrivateChannel` sub-engine exposes the same filtered input as `privateChannel.timeline(filters = [{}])`, with
-`.store` for raw diagnostics. Community-created sub-engines receive `community.banlist$` automatically. When you
-construct a standalone sub-engine, supply `bans: community.banlist$` (or another current resolved
-`Observable<ReadonlySet<string>>`) in its options. Omitting `bans` uses an empty set and excludes no authors. Disposing
-the private engine completes its timelines and detaches the bans source while leaving its injected raw store available;
-unsubscribe view subscriptions when the view closes.
+Private channels are read through `community.channelTimeline(id)` like public ones; the community does not expose its
+internal sub-engines. A `ConcordPrivateChannel` you construct yourself exposes the same filtered input as
+`privateChannel.timeline(filters = [{}])`, with `.store` for raw diagnostics. Community-created sub-engines receive
+`community.banlist$` automatically. When you construct a standalone sub-engine, supply `bans: community.banlist$` (or
+another current resolved `Observable<ReadonlySet<string>>`) in its options. Omitting `bans` uses an empty set and
+excludes no authors. Disposing the private engine completes its timelines and detaches the bans source while leaving its
+injected raw store available; unsubscribe view subscriptions when the view closes.
 
 ### Status
 
@@ -361,6 +363,9 @@ unsubscribe view subscriptions when the view closes.
 When a Refounding removes you, the engine switches to `"removed"`, disposes itself, and the client tombstones the
 membership and marks the list dirty.
 
+The client does not retry an engine in `"error"` on its own. Show `error$` and offer a retry that calls
+`community.start()` again, for example after relays or storage recover.
+
 ### Acting
 
 The engine also publishes. Each action is covered in detail on its own page:
@@ -369,9 +374,15 @@ The engine also publishes. Each action is covered in detail on its own page:
   `leaveChannel`. See [Messaging](./messaging). Sending to a private channel you hold no key for throws
   `MissingChannelKeyError` (with `.channelId`) before anything is published.
 - **Administration:** the `community.admin` object (`ConcordCommunityAdmin`) holds every action that needs authority.
-  For convenience the engine also exposes flat versions: `editMetadata`, `createChannel`, `createRole`, `grantRoles`,
-  `kick`, `ban`, `rotateChannel`, `refound`, `dissolve`, and more. See [Administration](./admin).
-- **Invites:** `createInvite`, `revokeInvite`, `grantChannelAccess`. See [Invites](./invites).
+  For convenience the engine also exposes flat versions: `editMetadata`, `setCommunityImage`, `removeCommunityImage`,
+  `createChannel`, `deleteChannel`, `createRole`, `editRole`, `deleteRole`, `grantRoles`, `kick`, `ban`, `unban`,
+  `rotateChannel`, `refound` and `dissolve`. See [Administration](./admin).
+- **Invites:** `createInvite`, `revokeInvite`, `refreshInviteBundles`, `grantChannelAccess`. See [Invites](./invites).
+- **Keys:** `receiveChannelKeys(keys)` merges private-channel keys delivered out of band and returns `true` when any
+  were new. The client calls it for Direct Invites to communities you are already in.
+- **Raw planes:** `publishToPlane(target, rumor, opts)` seals, wraps, echoes and publishes a rumor on a control,
+  guestbook or channel plane without channel binding. Prefer the methods above; see
+  [Publishing raw plane rumors](./admin#publishing-raw-plane-rumors).
 
 ### Authority checks
 
@@ -424,6 +435,12 @@ into `state$`. The engine has no fold logic of its own.
 
 If your signer lacks NIP-44, the walk stops at the last epoch it can read (`"cannot-follow"`) instead of failing.
 
+Each plane fold also includes verified wraps already in the shared `eventStore`, so cached history is restored even when
+negentropy reports nothing missing. If **every** relay fails or is skipped for a plane, the walk fails and the engine
+enters `"error"` rather than going live on an empty history; call `community.start()` again once relays are reachable.
+One completed relay is enough to advance, so a partial outage can still leave gaps (failed relays appear in the `:sync`
+debug log).
+
 ### Relay authentication
 
 Relays that gate access with NIP-42 are answered with **held signing keys**, and only for the pubkeys the relay reports
@@ -437,20 +454,58 @@ the Community and Invite Lists, invite bundle lookups and Direct Invite delivery
 Split `control_pk` remains in read filters even when no signer is held. Register `keys.control.signing` only when
 present; never register the read descriptor as a `GroupKey`. A relay's refusal cannot manufacture missing capability.
 
+## Standalone engines and direct sync
+
+Most apps only use `ConcordClient`. This section is for code that constructs `ConcordCommunity` itself or drives the
+exported `syncEpochs`, `syncEpoch` and `syncAuthors` primitives from `/client`.
+
+### Restoring control verification
+
+Standalone `ConcordCommunity` construction accepts `controlVerification?: ControlVerification`. Save the most recent
+`community.state$.value.controlVerification` alongside a truncated control cache and restore it with this option.
+Complete control histories reconstruct floors automatically. The engine retains continuity across material changes,
+model rewiring and epoch sync; a missing chain keeps the last verified display head and suspends its enforcement. Fresh
+compacted non-owner heads always require their exact historical Grant and current authority.
+
+Epoch sync accumulates authenticated control history and awaits bounded missing-pin/gap fetches before advancing. Within
+one attempt, each community/entity/version/hash request is fetched at most once per already-held control epoch. New
+unresolved dependencies can retry on a later epoch or explicit sync. `SyncContext`, `EpochResult` and `EpochWalkResult`
+expose optional `controlVerification` and `controlHistory` continuation fields for direct sync callers; only supply
+history already authenticated for that community. Relay filters alone do not establish evidence.
+
+A fresh consumer holding only a split tip can fetch that tip's signed compaction even when the material records its
+predecessor root. The predecessor secret is unnecessary for this initial read; when multiple epochs are held, the walk
+still requires continuity between them and excludes provisional candidates from canonical authority.
+
+### Receive verification
+
+Live receive and sync independently verify outer wrap bytes and author-signed seals before retaining either wraps or
+rumors, even when a custom event store accepts everything or an input carries cached SDK verification. Both NIP-77 and
+paginated REQ reject invalid signatures, unrequested authors and unsupported wrap kinds before canonical store
+insertion. Direct `syncAuthors(ctx, authors, planes?)` callers can supply held plane descriptors to enforce inner seal
+bindings too; omitting descriptors still checks current outer signatures, requested authors and retained wrap kinds.
+`syncAuthors` rejects when every relay fails or is skipped. Control input must use a plaintext seal containing kind
+`3308`; encrypted control seals are rejected. A rejected live store insertion does not fall back to its input. The same
+envelope verification applies to private-channel live receive and backfill.
+
 Manual consumers can import `decodeReceivedWrap` and `verifyReceiveEnvelope` from `/client`. Check requested authors and
 supported kinds before retention; the former verifies current wire bytes, inner signatures and control seal/kind
 bindings using a held `PlaneInfo`. It returns `null` on rejection. Check chat channel/epoch bindings with
-`checkChatBinding` before routing to a rumor store. `verifyReceiveEnvelope` checks only the supported outer envelope; it
-does not authenticate the inner rumor. For NIP-77 or paged REQ, use `syncAuthors(ctx, authors, planes)` so verification
-guards canonical store insertion before the loader emits events. A downstream filter alone is too late. Complete all
-planes before advancing an epoch, and open live subscriptions only after reaching the tip.
+`checkChatBinding` from `/helpers` before routing to a rumor store. `verifyReceiveEnvelope` checks only the supported
+outer envelope; it does not authenticate the inner rumor. For NIP-77 or paged REQ, use
+`syncAuthors(ctx, authors,
+planes)` so verification guards canonical store insertion before the loader emits events. A
+downstream filter alone is too late. Complete all planes before advancing an epoch, and open live subscriptions only
+after reaching the tip.
 
 ## Debug logging
 
 The library logs through applesauce's `debug`-based logger under the `applesauce:concord` namespace. Enable it with the
 `debug` package's usual switches, for example `localStorage.debug = "applesauce:concord*"` in a browser or
-`DEBUG=applesauce:concord*` in Deno or Node. Useful sub-namespaces include `:sync`, `:publish`, `:invite`, `:auth` and
-`:community:<id prefix>`. To tell several clients apart (for example, two accounts in one app), pass each a sub-logger:
+`DEBUG=applesauce:concord*` in Deno or Node. Client-level sub-namespaces are `:invite` and `:publish`; each community
+logs under `:community:<id prefix>` with its own `:sync`, `:publish` and `:fold` children, and private channels under
+`:community:<id prefix>:channel:<id prefix>`. Relay authentication logs under `applesauce:concord:auth`. To tell several
+clients apart (for example, two accounts in one app), pass each a sub-logger:
 
 ```ts
 import { ConcordClient, logger } from "@applesauce/concord";

@@ -21,43 +21,50 @@ import { RelayPool } from "applesauce-relay";
 import { ConcordClient, Storage } from "@applesauce/concord";
 
 const client = new ConcordClient({
-  signer, // any applesauce ISigner
+  signer, // any applesauce ISigner with NIP-44 support
   pool: new RelayPool(),
-  eventStore: new EventStore(),
-  storage: Storage.memoryStorage(),
+  eventStore: new EventStore(), // optional: defaults to a fresh store
+  storage: Storage.memoryStorage(), // optional: defaults to localStorage when present, else memory
   relays: ["wss://relay.example.com"],
   autoUnlock: true, // decrypt the user's community and invite lists as they arrive
 });
 
+// Restores the user's memberships and starts one sync engine per community
 await client.start();
 
-// Join a community from an invite link, then chat in its first channel
+// Join a community from an invite link, then chat in one of its channels
 const community = await client.joinByLink(inviteUrl);
 community.channels$.subscribe((channels) => console.log(channels.map((c) => c.name)));
 
 const channelId = "…"; // a channel_id from channels$
-community.channelStore(channelId).timeline([{ kinds: [9] }]).subscribe((messages) => render(messages));
+community.channelTimeline(channelId, [{ kinds: [9] }]).subscribe((messages) => render(messages));
 await community.sendMessage(channelId, "hello");
 
 // Or create your own
 const mine = await client.createNewCommunity("My community", "A place to talk", ["wss://relay.example.com"]);
 ```
 
-Call `client.stop()` to pause syncing and `client.dispose()` to release all subscriptions.
+`ConcordClient` manages the user's memberships; each joined community is a `ConcordCommunity` handle (from `joinByLink`,
+`createNewCommunity` or `client.getCommunity(communityId)`) that exposes folded state as observables, decrypted rumor
+stores per plane, and methods for sending and administration (`community.admin`). Call `client.stop()` to pause syncing
+and `client.dispose()` to release all subscriptions.
 
 ## Entrypoints
 
-- `@applesauce/concord`: `ConcordClient`, protocol types, and every layer below as a namespace (`Helpers`, `Operations`,
-  ...)
-- `@applesauce/concord/client`: the reactive engine: multi-community sync, admin actions, invites
+- `@applesauce/concord`: everything from `/client`, the protocol types and constants (`PERM`, `VSK`, `ADMIN_PERMS`),
+  `logger`, and every pure layer as a namespace (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`)
+- `@applesauce/concord/client`: the reactive engine: `ConcordClient`, `ConcordCommunity`, sync, admin actions, invites,
+  `Storage`
 - `@applesauce/concord/models`: RxJS models that fold plane rumor stores into community state
-- `@applesauce/concord/casts`: `EventCast` accessors for the Community List, Invite List and invite bundles
+- `@applesauce/concord/casts`: `EventCast` accessors for the Community List, Invite List, invite bundles and Direct
+  Invites
 - `@applesauce/concord/factories`: event factories for each plane and document type
 - `@applesauce/concord/operations`: composable `EventOperation`s, including the seal/wrap envelope
 - `@applesauce/concord/helpers`: pure protocol code: key derivation, permissions, folds, invite bundles
 
-There are no deep imports; use these barrels. The root and `/client` entrypoints pull in `applesauce-relay`,
-`applesauce-signers` and `applesauce-loaders`. If you only need the protocol layer, import the other barrels directly.
+There are no deep imports; use these barrels. Only the root and `/client` entrypoints load `applesauce-signers` and
+`applesauce-loaders` at runtime (and the client needs an `applesauce-relay` `RelayPool`). If you only need the protocol
+layer, import the other barrels directly.
 
 ## Typing the `User` getters
 
@@ -89,16 +96,6 @@ declare module "applesauce-core/casts" {
 
 Guides and API reference live in [`docs/`](./docs), a VitePress site. Run it locally with `deno task docs:dev`. The
 build also emits `llms.txt` and `llms-full.txt` for AI agents.
-
-## Examples
-
-The [`examples/`](./examples) app covers community lists, direct invites, invite links, admin management, rumor stores
-and encrypted history. To run it:
-
-```sh
-deno install
-deno task dev
-```
 
 ## License
 

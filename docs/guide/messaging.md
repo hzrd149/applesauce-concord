@@ -69,7 +69,11 @@ every kind is included; request all kinds needed by your projection, including e
 `community.channelStore(channelId)` remains the raw `ConcordRumorStore` (an applesauce `RumorStore` or
 `AsyncRumorStore`) for diagnostics/history. Its standard `timeline(filters)`, `model(...)` and `getTimeline(...)` APIs
 include banned authors. Do not feed raw effects into a renderer or destructively remove raw history in response to their
-deletion requests.
+deletion requests. `channelTimeline` is `channelStore(id).model(ConcordChatTimelineModel, community.banlist$, filters)`;
+use that model from `/models` directly if you fold a channel store of your own (see [Models](../reference/models)).
+
+Subscriptions to `channelTimeline` stay open until you unsubscribe, so tear them down when the channel view closes or
+the community is left.
 
 The library does not include a chat fold, so you choose which kinds to render:
 
@@ -79,9 +83,12 @@ The library does not include a chat fold, so you choose which kinds to render:
 - **Kind `7`** (sent by `react`): reaction (NIP-25).
 - **Kind `3302`** (`EDIT_KIND`, sent by `editMessage`): replacement text for one of the author's own messages.
 - **Kind `5`** (sent by `deleteMessage`): delete request (NIP-09 shape), with an `e` tag and a `k` tag.
-- **Kind `3310`** (`WEBXDC_KIND`, sent by `sendEvent`): WebXDC peer signal. The payload is opaque.
-- **Kind `23311`** (`TYPING_KIND`, sent by `sendEvent(..., {ephemeral})`): typing indicator. Ephemeral, so relays never
-  store it.
+- **Kind `3310`** (`WEBXDC_KIND`, sent by `sendEvent`): webxdc application message. The payload is opaque to the
+  library.
+- **Kind `23311`** (`TYPING_KIND`, sent by `sendEvent(..., { ephemeral: true })`): typing indicator. Sent in an
+  ephemeral wrap, so relays never store it.
+- **Kind `23313`** (`VOICE_PRESENCE_KIND`, sent by `sendEvent`): voice/video channel presence (CORD-07). The library
+  defines the kind only; your app builds and interprets the payload.
 
 Constants in parentheses are exported from `/helpers`; the other kinds have no constant.
 
@@ -226,12 +233,12 @@ const typing$ = community.channelTimeline(channelId, [{ kinds: [TYPING_KIND] }])
 Every send method:
 
 1. Checks that you can post in the channel. For a **known private channel you hold no key for**, it throws
-   `MissingChannelKeyError`, which has a `channelId` property. A completely unknown `channelId` throws a generic
-   `unknown channel` error instead.
-2. Adds the channel binding and `ms` ordering tags, then seals the rumor with your signer and wraps it with the channel
-   key.
-3. Echoes the rumor into the local store right away (an optimistic update), then publishes in the background. A failed
-   publish is logged, not thrown.
+   `MissingChannelKeyError`, which has a `channelId` property, before anything is uploaded or published. A completely
+   unknown `channelId` fails later, when the rumor is wrapped, with a generic `unknown channel` error.
+2. Adds the `channel`/`epoch` binding and `ms` ordering tags (restamping `created_at`), then seals the rumor with your
+   signer and wraps it with the channel key.
+3. Echoes the rumor into the local channel store right away (an optimistic update, skipped for ephemeral sends), then
+   publishes in the background. A failed publish is logged, not thrown.
 
 Only `sendEvent` returns the new rumor id. All the other send methods resolve to `void`.
 
@@ -243,7 +250,7 @@ Only `sendEvent` returns the new rumor id. All the other send methods resolve to
   `{ shortcode, url }`.
 - `editMessage(channelId, targetId: string, text)`: publishes a kind 3302 edit of your own message.
 - `deleteMessage(channelId, target: Rumor)`: publishes a kind 5 delete request with a `k` tag set to `target.kind`.
-- `sendEvent(channelId, template, opts?) => Promise<string>`: publishes any event template or factory promise.
+- `sendEvent(channelId, template, opts?)` (returns `Promise<string>`): publishes any event template or factory promise.
 
 ### `sendMessage`
 
@@ -281,7 +288,7 @@ How attachments are handled:
 - Sending files requires an `uploader` in the client options. Without one, `sendMessage` throws
   `no uploader configured: cannot send file attachments`. See [Storage and media](./storage#media-uploads).
 - Files upload one after another, **before** the message is published, so the message never points at a blob that is not
-  available yet. If any upload fails, nothing is sent.
+  available yet. If any upload fails (or the uploader returns no `url`), `sendMessage` rejects and nothing is sent.
 - The URL of each uploaded file is appended to the message text on its own line. Each file also gets a NIP-92 `imeta`
   tag carrying its `encryption-algorithm`, `decryption-key` and `decryption-nonce`. These tags are inside the encrypted
   rumor, so only channel members can see them.
@@ -291,11 +298,12 @@ How attachments are handled:
 ### `sendEvent`
 
 `sendEvent` lets you put any event kind on the channel. It accepts an `EventTemplate`, or a promise of one such as an
-applesauce factory. `opts` accepts:
+applesauce factory, and resolves to the new rumor id. `opts` accepts:
 
 - `ephemeral`: emits a kind 21059 wrap that relays will not store, and skips the local echo.
 - `plaintext`: uses a plaintext seal. Control-plane tooling uses this. Chat does not need it.
-- `ephemeralSk`: supplies the decoy key for the wrap, which lets you NIP-09-delete the wrap later.
+- `ephemeralSk`: supplies the secret key behind the wrap's decoy `p` tag (from `generateSecretKey()`), so you can
+  predict that tag and NIP-09-delete the wrap later.
 
 The template's `created_at` is required by the type but is replaced when the event is wrapped.
 

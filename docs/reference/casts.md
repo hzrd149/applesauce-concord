@@ -4,9 +4,14 @@
 gift-wrap envelope. Each cast offers the decrypted content as a plain getter (`undefined` while locked) and as an
 observable that emits again once the event is unlocked.
 
-Importing this barrel has side effects: it registers NIP-44 hidden-content encryption for kinds 13302 and 13303, and it
-adds the `concordCommunityList$` and `concordInviteList$` getters to `User`. See
-[entrypoints](./entrypoints#import-side-effects).
+Importing this barrel has side effects: it registers NIP-44 hidden-content encryption for kinds 13302 and 13303, loads
+`applesauce-common/casts` (which provides the `User.outboxes$` getter used below), and adds the `concordCommunityList$`
+and `concordInviteList$` getters to `User`. See [entrypoints](./entrypoints#import-side-effects).
+
+Casts are applesauce v7 `EventCast`s: they wrap an event that lives in an applesauce `EventStore` and use that store for
+their reactive getters. They are not models, and they do not touch the per-plane rumor stores described in
+[Models](./models). With `ConcordClient`, you normally get them ready-made from `client.communityList$` and
+`client.inviteList$` (see [the client guide](../guide/client)).
 
 Use the explicit `ConcordCommunityListUser` and `ConcordInviteListUser` interfaces for these getters; importing the
 barrel does not augment the published `User` type. Community List material may retain `control_pk` for reading while
@@ -19,11 +24,11 @@ replaceable kind-13302 list rather than the newer upstream fragmented list schem
 - `ConcordCommunityList`
   - Wraps: kind 13302 replaceable, self-encrypted.
   - Unlock with: `unlock(signer)`, the user's NIP-44 signer.
-  - Reached from: `user.concordCommunityList$`.
+  - Reached from: `client.communityList$` or `user.concordCommunityList$`.
 - `ConcordInviteList`
   - Wraps: kind 13303 replaceable, self-encrypted.
   - Unlock with: `unlock(signer)`, the user's NIP-44 signer.
-  - Reached from: `user.concordInviteList$`.
+  - Reached from: `client.inviteList$` or `user.concordInviteList$`.
 - `ConcordInviteBundle`
   - Wraps: kind 33301 addressable bundle.
   - Unlock with: `unlock(token)`, the link's 16-byte token (synchronous).
@@ -33,8 +38,23 @@ replaceable kind-13302 list rather than the newer upstream fragmented list schem
   - Unlock with: unwrap the 1059 first (`unlockDirectInvite`).
   - Reached from: `castEvent(rumor, ConcordDirectInvite, store)`.
 
-The constructors throw when given the wrong kind. Build casts with applesauce's `castEvent` / `castEventStream` rather
-than `new`.
+The constructors throw when given the wrong kind. Build casts with applesauce's `castEvent` (from
+`applesauce-core/casts`) or the `castEventStream` operator (from `applesauce-core/observable/cast-stream`) rather than
+`new`, so each event gets one cached cast:
+
+```ts
+import { castEventStream } from "applesauce-core/observable/cast-stream";
+import type { EventStore } from "applesauce-core";
+import { ConcordCommunityList } from "@applesauce/concord/casts";
+import { COMMUNITY_LIST_KIND } from "@applesauce/concord/helpers";
+
+declare const eventStore: EventStore;
+declare const pubkey: string;
+
+const list$ = eventStore
+  .replaceable({ kind: COMMUNITY_LIST_KIND, pubkey })
+  .pipe(castEventStream(ConcordCommunityList, eventStore));
+```
 
 ## `ConcordCommunityList`
 
@@ -63,7 +83,7 @@ than `new`.
 
 Authored by a throwaway `link_signer` and decrypted with the token from the link fragment, never with a user signer.
 
-- `vsk` (`number`): 6 live, 9 revoked. Absent reads as 6, unparseable as 9.
+- `vsk` (`number`): 6 live, 9 revoked. Absent reads as 6, unparseable as 9. Any value other than 9 counts as live.
 - `revoked` / `live` (`boolean`): `live` is `!revoked`.
 - `pointer` (`AddressPointer`): kind 33301, `link_signer`, `d` = `""`.
 - `address` (`string`): naddr of the pointer.

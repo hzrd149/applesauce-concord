@@ -14,8 +14,11 @@ const client = new ConcordClient({
 });
 ```
 
-All three options are optional, and the same three options exist on `ConcordCommunityOptions`. They are typed by the
-interfaces below, which are exported from `@applesauce/concord` and `@applesauce/concord/client`.
+All three options are optional, and the same three options exist on `ConcordCommunityOptions`. `ConcordClient` passes
+its `storage`, `uploader` and `storeFactory` through to every community it starts. A standalone `ConcordCommunity` uses
+`storage` only for pending Refounding records; the membership mirror and direct-invite cursors are written by
+`ConcordClient` and its `InviteWatcher`. The options are typed by the interfaces below, which are exported from
+`@applesauce/concord` and `@applesauce/concord/client`.
 
 ## The `Storage` namespace
 
@@ -288,12 +291,15 @@ type ConcordStoreFactory = (communityId: string, planeKey: string) => ConcordRum
 
 Each community keeps one rumor store per plane. The factory is called the first time each plane is needed, and the
 result lives until the community is disposed. The default factory is `() => new RumorStore()`, which keeps everything in
-memory, so history is synced again from relays after every reload.
+memory, so history is synced again from relays after every reload. The community's `ConcordCommunityStateModel` and
+`channelTimeline` run on these stores (see [Models](../reference/models)), and `community.controlStore`,
+`community.guestbookStore` and `community.channelStore(id)` expose them.
 
 The `planeKey` values are:
 
 - `control`: control-plane editions (metadata, channels, roles, grants, banlist, invite registry).
-- `guestbook@<epoch>`: joins, leaves, kicks and snapshots for one root epoch.
+- `guestbook@<epoch>`: joins, leaves, kicks and snapshots for one root epoch. After a Refounding, the community disposes
+  and drops the stores of epochs it no longer holds a root for.
 - `channel:<id>`: one channel's chat (public or private). Returned by `community.channelStore(id)`.
 - `dissolved`: the owner's Dissolution tombstone, if any.
 - `rekey`: root rekey events, used to follow Refoundings.
@@ -323,8 +329,8 @@ Things to know:
   per-file decryption keys. A persistent rumor database is as sensitive as the messages, so encrypt it at rest if the
   device is not trusted.
 - **Only verified rumors are stored.** The engine adds a rumor only after decrypting it, verifying its seal and author,
-  and checking its channel and epoch binding. A store never receives raw relay data. An `AsyncRumorStore` additionally
-  checks that each rumor's id matches its content hash.
+  and checking its channel and epoch binding. A store never receives raw relay data. Both `RumorStore` and
+  `AsyncRumorStore` also check that each non-deletion rumor's id matches its content hash.
 - **Nothing is trimmed automatically.** `MAX_CHANNEL_CACHE` is only a suggestion. Your database is responsible for any
   limit or eviction. Typing indicators (kind `23311`) are also stored, so drop them from a persistent store if you do
   not want them kept (see [Messaging](./messaging#typing-indicators)).
@@ -334,12 +340,11 @@ Things to know:
   those filtered inputs and current authority; see [Applying deletes](./messaging#applying-deletes). Calling raw
   `store.add(delete)` yourself still invokes the upstream delete manager and can permanently discard originals.
 - `community.dispose()` calls `dispose()` on every store it created. It does not delete any data.
+- `community.leaveChannel(id)` drops the channel's key, but leaves its store and cached history in place.
 
 Deletion inputs enter memory and emit an insertion only after their database write succeeds. A transient failure can be
 retried by replaying the same authenticated input; concurrent duplicates share persistence and preserve canonical
 identity and metadata merging.
-
-- `community.leaveChannel(id)` drops the channel's key, but leaves its store and cached history in place.
 
 ### Control history and verification
 
@@ -391,9 +396,10 @@ interface ConcordUploadProgress {
 
 The core library has no Blossom or HTTP dependency. Your app supplies the uploader. It is used by:
 
-- `community.sendMessage(..., files)`: requires a returned `url`. `encryption` is added to the message's `imeta` tag.
-  The other fields you return (`type`, `sha256`, `size`, `dimensions`, `blurhash`, `alt`, ...) are written into the
-  `imeta` tag as well.
+- `community.sendMessage(..., files)`: uploads each file in order before publishing, and requires a returned `url`
+  (otherwise it throws `uploader did not return a url`). Each URL is appended to the message text on its own line.
+  `encryption` is added to the message's `imeta` tag, and the other fields you return (`type`, `sha256`,
+  `originalSha256`, `size`, `dimensions`, `blurhash`, `alt`, ...) are written into the `imeta` tag as well.
 - `community.setCommunityImage("icon" | "banner", file)`: requires `url`, `encryption` **and** `originalSha256`.
   Otherwise it throws `uploader did not return an encrypted attachment`. These become the `BlobPointer`
   `{ url, key, nonce, hash: originalSha256 }`.
@@ -409,7 +415,10 @@ fresh key and nonce for each file, using these parameters:
 - nonce: 16 bytes, lowercase hex,
 - ciphertext: in WebCrypto's format, with the GCM tag appended.
 
-Readers will reject any other parameters with `InvalidMediaAttachmentEncryptionError`.
+`parseImeta` does not throw on bad parameters. It reports them on the attachment's `encryptionError`: an
+`UnsupportedMediaAttachmentAlgorithmError` for any algorithm other than `aes-gcm`, or an
+`InvalidMediaAttachmentEncryptionError` for a missing algorithm or a malformed key or nonce. Readers should refuse to
+render such an attachment.
 
 ### Example: a Blossom uploader
 
