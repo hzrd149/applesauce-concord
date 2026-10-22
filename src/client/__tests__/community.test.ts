@@ -131,6 +131,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const persisted = new Promise<void>((resolve) => (release = resolve));
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -173,6 +174,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const cause = new Error("persistence failed");
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -223,6 +225,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const counter = barrier$.subscribe(() => asked++);
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -272,6 +275,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -373,6 +377,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -424,6 +429,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -496,6 +502,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -537,6 +544,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -599,6 +607,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -646,6 +655,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -720,6 +730,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -773,6 +784,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -818,6 +830,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // The member (who holds none of the community's channel keys yet) merges it.
     const memberStore = new EventStore();
     const memberEngine = new ConcordCommunity({
+      storage: memoryStorage(),
       material: { ...bundle!, channels: [] },
       signer: member,
       pubkey: memberPub,
@@ -857,6 +870,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -895,6 +909,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // The member folds both keys from the one invite.
     const memberStore = new EventStore();
     const memberEngine = new ConcordCommunity({
+      storage: memoryStorage(),
       material: { ...bundle!, channels: [] },
       signer: member,
       pubkey: memberPub,
@@ -932,6 +947,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     let refoundedCid: string | undefined;
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -999,6 +1015,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1050,6 +1067,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1094,6 +1112,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1164,6 +1183,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     let refoundedCount = 0;
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1423,6 +1443,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1489,6 +1510,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1539,6 +1561,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1602,6 +1625,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer: memberSigner,
       pubkey: member,
@@ -1661,6 +1685,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1704,6 +1729,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1753,6 +1779,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1819,6 +1846,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -1874,6 +1902,7 @@ describe("wire conformance", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -2534,6 +2563,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer: memberSigner,
       pubkey: member,
@@ -2605,6 +2635,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey: owner,
@@ -2658,6 +2689,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey: owner,
@@ -2716,6 +2748,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey: owner,
@@ -2775,6 +2808,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer: memberSigner,
       pubkey: member,
@@ -2863,6 +2897,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer: memberSigner,
       pubkey: member,
@@ -2954,6 +2989,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
 
       const store = new EventStore();
       const community = new ConcordCommunity({
+        storage: memoryStorage(),
         material: genesis.material,
         signer: memberSigner,
         pubkey: member,
@@ -3013,6 +3049,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     let uploads = 0;
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3049,6 +3086,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey: owner,
@@ -3188,6 +3226,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3234,6 +3273,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3272,6 +3312,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3324,6 +3365,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3373,6 +3415,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3414,6 +3457,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3456,6 +3500,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3506,6 +3551,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3542,6 +3588,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3580,6 +3627,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3615,6 +3663,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3651,6 +3700,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3759,6 +3809,7 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3815,6 +3866,7 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3852,6 +3904,7 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3928,6 +3981,7 @@ describe("ConcordCommunity constructor — self-cleaning extras on throw (WR-01,
     expect(
       () =>
         new ConcordCommunity({
+          storage: memoryStorage(),
           material: throwingMaterial,
           signer,
           pubkey,
@@ -3949,6 +4003,7 @@ describe("ConcordCommunity constructor — self-cleaning extras on throw (WR-01,
     const { source: okExtras, count: okCount } = countingExtrasSource([]);
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -3977,6 +4032,7 @@ describe("ConcordCommunity constructor — self-cleaning extras on throw (WR-01,
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -4093,6 +4149,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -4136,6 +4193,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
 
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -4185,6 +4243,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const pool = fakePool();
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -4216,6 +4275,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const genesisA = await createLegacyCommunity({ ownerPubkey: pubkeyA, name: "A", relays: [AUTH_URL] });
     const storeA = new EventStore();
     const communityA = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesisA.material,
       signer: signerA,
       pubkey: pubkeyA,
@@ -4236,6 +4296,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const genesisB = await createLegacyCommunity({ ownerPubkey: pubkeyB, name: "B", relays: [AUTH_URL] });
     const storeB = new EventStore();
     const communityB = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesisB.material,
       signer: signerB,
       pubkey: pubkeyB,
@@ -4297,6 +4358,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -4339,6 +4401,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
@@ -4564,6 +4627,7 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [PUB_AUTH_URL] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
