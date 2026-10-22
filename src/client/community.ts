@@ -39,7 +39,7 @@ import type { PublishOptions, RelayAuthHandler, RelayPool } from "applesauce-rel
 import { logger } from "../logger.ts";
 import { assertBaseRotationSupported } from "../helpers/keys.ts";
 import { connectedRelays$, StreamSigners } from "./auth.ts";
-import { decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
+import { createReceiveDecoder, decodeReceivedWrap } from "./receive.ts";
 import {
   evaluateCommonRelayCoverage,
   type PendingRefoundingRecord,
@@ -996,13 +996,13 @@ export class ConcordCommunity {
   /** Decode a live gift wrap and route it (used by the live subscription and by
    *  the optimistic echo of our own publishes). */
   private async onWrap(event: NostrEvent): Promise<void> {
-    if (!verifyReceiveEnvelope(event)) return;
     if (this.disposed) return;
+    const decode = createReceiveDecoder();
     const info = this.keys.planes.get(event.pubkey) ??
       this.rootRekeyKeys().flatMap((keys) => [...keys.planes]).find(([pk]) => pk === event.pubkey)?.[1];
     if (!info) return;
     const wire = structuredClone(event);
-    const decoded = decodeReceivedWrap(wire, info);
+    const decoded = decode(wire, info);
     if (!decoded) {
       // Epoch sourced from the enclosing scope's known value (channelEpochOf for
       // channel planes, else the root epoch) — RESEARCH Pitfall 3.
@@ -1017,7 +1017,7 @@ export class ConcordCommunity {
     const canonical = await Promise.resolve(this.eventStore.add(wire));
     if (this.disposed) return;
     if (!canonical || canonical.pubkey !== wire.pubkey) return;
-    const retained = decodeReceivedWrap(canonical, info);
+    const retained = decode(canonical, info);
     if (retained) await this.route(info, retained);
   }
 

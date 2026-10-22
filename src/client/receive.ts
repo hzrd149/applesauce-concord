@@ -30,3 +30,38 @@ export function decodeReceivedWrap(event: NostrEvent, info: PlaneInfo): DecodedE
     return null;
   }
 }
+
+/** Reuse authenticated bytes within one receive operation, independently of SDK symbols. */
+export function createReceiveDecoder(): (event: NostrEvent, info: PlaneInfo) => DecodedEvent | null {
+  const cache = new Map<string, DecodedEvent | null>();
+  return (event, info) => {
+    try {
+      const wire = structuredClone(event);
+      // Include all signed fields and the plane capability, never just an event ID.
+      const key = JSON.stringify([
+        wire.id,
+        wire.pubkey,
+        wire.created_at,
+        wire.kind,
+        wire.tags,
+        wire.content,
+        wire.sig,
+        info.type,
+        info.channelId,
+        info.epoch,
+        Array.from(info.convKey),
+      ]);
+      if (cache.has(key)) {
+        const decoded = cache.get(key)!;
+        // Store consumers may attach metadata or mutate rumors; keep cached evidence private.
+        return decoded && structuredClone(decoded);
+      }
+      const decoded = decodeReceivedWrap(wire, info);
+      if (cache.size >= 256) cache.delete(cache.keys().next().value!);
+      cache.set(key, decoded && structuredClone(decoded));
+      return decoded;
+    } catch {
+      return null;
+    }
+  };
+}

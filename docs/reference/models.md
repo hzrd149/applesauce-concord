@@ -38,9 +38,10 @@ The client's stores come from your `storeFactory`, so the same models work over 
 Authenticate received wire with the public `decodeReceivedWrap(wrap, plane)` before inserting rumors. It checks current
 outer bytes independently of cached verification, verifies the seal/rumor author binding, and requires a plaintext kind
 20014 seal containing kind 3308 on the Control Plane. Select `plane` from your held key descriptors by the actual wrap
-author; relay filters alone are insufficient. Models trust `rumor.pubkey` and do not authenticate envelopes. The
-lower-level `decodeWrap` / `decodeWrapCached` helpers do not replace this receive gate. For channel planes, also reject
-rumors that fail `checkChatBinding(rumor.tags, channelId, epoch)` before insertion. The client applies these rules.
+author; relay filters alone are insufficient. The client reuses authenticated decodes within a receive operation only
+when the wire bytes and plane key match. Models trust `rumor.pubkey` and do not authenticate envelopes. The lower-level
+`decodeWrap` / `decodeWrapCached` helpers do not replace this receive gate. For channel planes, also reject rumors that
+fail `checkChatBinding(rumor.tags, channelId, epoch)` before insertion. The client applies these rules.
 
 ```ts
 import { RumorStore } from "applesauce-core";

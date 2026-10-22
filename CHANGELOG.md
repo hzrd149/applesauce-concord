@@ -35,6 +35,9 @@
 
 ### Fixed (patch)
 
+- Community and private-channel receive paths and historical sync now reuse authenticated decodes for identical wire
+  bytes, reducing repeated signature checks and decryption.
+
 - `deriveConcordKeys` now reuses archived root and public-channel keys during repeated updates, reducing CPU use in
   communities with retained history.
 

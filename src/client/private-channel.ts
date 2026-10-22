@@ -38,7 +38,7 @@ import {
   readChannelRekey,
 } from "../helpers/keys.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
-import { decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
+import { createReceiveDecoder } from "./receive.ts";
 import { checkChatBinding } from "../helpers/chat.ts";
 import { retainChannelInput } from "./channel-input.ts";
 import type {
@@ -371,10 +371,22 @@ export class ConcordPrivateChannel {
    *  to decode is logged rather than thrown — a single bad wrap must not stop the stream. */
   private async onWrap(event: NostrEvent): Promise<void> {
     const info = this.keys.planes.get(event.pubkey);
-    if (!info || !verifyReceiveEnvelope(event)) return;
-    const canonical = await Promise.resolve(this.opts.eventStore.add(event));
-    if (!canonical || canonical.pubkey !== event.pubkey) return;
-    const decoded = decodeReceivedWrap(canonical, info);
+    if (!info) return;
+    const decode = createReceiveDecoder();
+    const wire = structuredClone(event);
+    const incoming = decode(wire, info);
+    if (!incoming) {
+      this.decodeLog(
+        "dropped wrap=%s plane=%s epoch=%d",
+        wire.id.slice(0, 8),
+        info.type,
+        info.epoch ?? this.channelKey.epoch,
+      );
+      return;
+    }
+    const canonical = await Promise.resolve(this.opts.eventStore.add(wire));
+    if (!canonical || canonical.pubkey !== wire.pubkey) return;
+    const decoded = decode(canonical, info);
     if (decoded) {
       await this.route(info, decoded);
     } else {

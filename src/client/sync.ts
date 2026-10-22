@@ -21,7 +21,7 @@ import {
 } from "../helpers/keys.ts";
 import { BACKFILL_KINDS } from "../helpers/gift-wrap.ts";
 import { foldControl } from "../helpers/control.ts";
-import { decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
+import { createReceiveDecoder, decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
 import { foldMembers } from "../helpers/guestbook.ts";
 import { refoundAuthority, resolveStanding, vacVerifier } from "../helpers/permissions.ts";
 import { shouldAdoptRotation } from "./rotation.ts";
@@ -187,14 +187,15 @@ async function syncAuthorBatch(
   const batch: SyncBatch = { events: [], dropped: 0, skipped: 0 };
   if (authors.length === 0 || ctx.alive?.() === false) return batch;
   const requested = new Set(authors);
+  const decode = createReceiveDecoder();
   const accepts = (event: NostrEvent): boolean => {
     if (ctx.alive?.() === false) return false;
-    if (!verifyReceiveEnvelope(event) || !BACKFILL_KINDS.includes(event.kind) || !requested.has(event.pubkey)) {
+    if (!BACKFILL_KINDS.includes(event.kind) || !requested.has(event.pubkey)) {
       return false;
     }
-    if (!planes) return true;
+    if (!planes) return verifyReceiveEnvelope(event);
     const info = planes.get(event.pubkey);
-    return info !== undefined && decodeReceivedWrap(event, info) !== null;
+    return info !== undefined && decode(event, info) !== null;
   };
   // The installed loader funnels both NIP-77 and paginated REQ through
   // mapEventsToStore.add BEFORE emission. Forward to the same canonical store;
