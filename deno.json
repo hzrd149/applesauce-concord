@@ -12,7 +12,7 @@
     "./models": "./src/models/index.ts",
     "./client": "./src/client/index.ts"
   },
-  "workspace": ["./examples", "./docs"],
+  "workspace": ["./docs"],
   "minimumDependencyAge": 0,
   "imports": {
     "@std/expect": "jsr:@std/expect@^1.0.20",
@@ -38,7 +38,6 @@
     "doc:lint": "deno run --allow-read=deno.json,deno.lock,src,node_modules,.artifacts --allow-write=.artifacts --allow-net=127.0.0.1 --allow-run=deno src/__tests__/doc-lint.ts",
     "lint": "deno lint",
     "fmt": "deno fmt",
-    "dev": "deno task --cwd examples dev",
     "docs:dev": "deno task --cwd docs dev",
     "docs:build": "deno task --cwd docs build",
     "publish": "deno publish"
@@ -54,7 +53,7 @@
     }
   },
   "publish": {
-    "exclude": [".planning/", ".artifacts/", "examples/", "docs/", "deno.lock", "package.json", "src/**/__tests__/"]
+    "exclude": [".planning/", ".artifacts/", "docs/", "deno.lock", "package.json", "src/**/__tests__/"]
   },
   "test": {
     "sanitizeOps": true,

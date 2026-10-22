@@ -302,9 +302,9 @@ function retainControl(attempt: SyncAttempt, event: DecodedEvent): void {
 }
 
 /**
- * Fully sync ONE epoch and decide how the walk continues. Mirrors the examples'
- * `loadEpoch`, but drains every decoded wrap into the caller's stores (via
- * `ctx.route`) and awaits each plane's full sync before reading the rekey plane.
+ * Fully sync ONE epoch and decide how the walk continues. Drains every decoded
+ * wrap into the caller's stores (via `ctx.route`) and awaits each plane's full
+ * sync before reading the rekey plane.
  */
 export async function syncEpoch(
   ctx: SyncContext,

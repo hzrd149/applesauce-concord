@@ -185,7 +185,8 @@ export interface ChannelMetadata {
   name: string;
   /** Whether the channel has its own derived key, so only key-holders can read it. */
   private: boolean;
-  /** A deleted channel stays in the fold rather than disappearing, so the deletion itself replicates. */
+  /** Marks a deletion edition. The fold drops deleted channels from {@link CommunityState.channels}; the
+   *  tombstone edition itself stays selected in the control plane so the deletion replicates. */
   deleted?: boolean;
   /** Client-defined extensions, mirroring {@link CommunityMetadata.custom}. */
   custom?: Record<string, unknown>;
@@ -424,7 +425,7 @@ export interface CommunityState {
   material: JoinMaterial;
   /** The folded vsk 0 metadata, absent until a metadata edition is seen. */
   metadata?: CommunityMetadata;
-  /** Every folded channel, including deleted ones (see {@link ChannelMetadata.deleted}). */
+  /** Every live folded channel; deleted channels are omitted (see {@link ChannelMetadata.deleted}). */
   channels: ChannelMetadata[];
   /** Every folded role, including deleted ones (see {@link Role.deleted}). */
   roles: Role[];

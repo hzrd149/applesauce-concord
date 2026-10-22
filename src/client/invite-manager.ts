@@ -61,7 +61,8 @@ export interface ConcordInviteLink {
   communityId: string;
   /** The shareable invite URL, carrying the token and the bootstrap relays a joiner needs. */
   url: string;
-  /** Optional private label for the creator's own use; it is never published. */
+  /** Optional label, kept in the creator's Invite List and also carried in the published bundle, so
+   *  joiners can read it (and echo it in their guestbook Join). Do not put secrets here. */
   label?: string;
   /** Private channel ids this link grants. Omitted or empty grants none. */
   channels?: string[];
@@ -136,7 +137,8 @@ export interface ConcordInviteManagerOptions {
 export interface CreateInviteOptions {
   /** Base URL the shareable invite link is built on. */
   base: string;
-  /** Optional private label, kept in the creator's own list and never published. */
+  /** Optional label, kept in the creator's Invite List and also carried in the published bundle, so
+   *  joiners can read it (and echo it in their guestbook Join). Do not put secrets here. */
   label?: string;
   /** Unix seconds (D-05). */
   expiresAt?: number;
