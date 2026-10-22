@@ -160,6 +160,7 @@ interface BaseKeys {
  */
 const BaseKeysSymbol = Symbol.for("concord-base-keys");
 const ChannelKeysSymbol = Symbol.for("concord-channel-keys");
+const ArchivedMaterialsSymbol = Symbol.for("concord-archived-materials");
 /** Memoizes a Private Channel's current + held message-plane keys on its
  *  {@link ChannelKey} object (see {@link deriveChannelKeys}). */
 const ChannelPlaneKeysSymbol = Symbol.for("concord-channel-plane-keys");
@@ -279,19 +280,31 @@ export function deriveConcordKeys(
   // Archive derivation is independent of the current pair and tolerates old records.
   for (const held of material.held_roots ?? []) {
     try {
-      const { control_pk: _pk, control_root: _root, ...base } = material;
-      const archived = {
-        ...base,
-        community_root: held.key,
-        root_epoch: held.epoch,
-        ...(held.control_pk !== undefined ? { control_pk: held.control_pk } : {}),
-        ...(held.control_root !== undefined ? { control_root: held.control_root } : {}),
-      };
+      // Keep archive objects stable so their base/channel memoization survives live updates.
+      // Scope secrets to the owning material; object spreads must not inherit this cache.
+      const archives = getOrComputeCachedValue(
+        material,
+        ArchivedMaterialsSymbol,
+        () => new Map<string, JoinMaterial>(),
+      );
+      const coordinate = JSON.stringify([held.key, held.epoch, held.control_pk, held.control_root]);
+      let archived = archives.get(coordinate);
+      if (!archived) {
+        const { control_pk: _pk, control_root: _root, ...base } = material;
+        archived = {
+          ...base,
+          community_root: held.key,
+          root_epoch: held.epoch,
+          ...(held.control_pk !== undefined ? { control_pk: held.control_pk } : {}),
+          ...(held.control_root !== undefined ? { control_root: held.control_root } : {}),
+        };
+        archives.set(coordinate, archived);
+      }
       const derived = baseKeysFor(archived);
       planes.set(derived.control.pk, { type: "control", convKey: derived.control.convKey });
       planes.set(derived.guestbook.pk, { type: "guestbook", convKey: derived.guestbook.convKey, epoch: held.epoch });
       for (const channel of channels.filter((channel) => !channel.private)) {
-        const key = channelGroupKey(hexToBytes(held.key), hexToBytes(channel.channel_id), held.epoch);
+        const key = channelKeyMemo(archived, channel)!;
         planes.set(key.pk, { type: "channel", convKey: key.convKey, channelId: channel.channel_id, epoch: held.epoch });
       }
     } catch { /* A malformed saved descriptor cannot interrupt current reads. */ }

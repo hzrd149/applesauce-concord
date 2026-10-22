@@ -108,9 +108,11 @@ New keys are delivered as per-recipient blobs at a precomputed rekey address. A 
 Only after it holds every chunk of a rotation and finds no blob for itself does it conclude it was removed. Continuity
 (`prevcommit`) ties each rotation to the key the receiver already holds (CORD-06 §2).
 
-Members keep earlier roots in `held_roots`, so history from every epoch they belonged to stays readable. The client
-syncs by **walking epochs in order**. Each epoch is fully synced (control, guestbook, public channels, rekey) before the
-walk moves to the next, and the live subscription opens only at the tip. See [How sync works](./client#how-sync-works).
+Members keep earlier roots in `held_roots`, so history from every epoch they belonged to stays readable. Key derivations
+for those archives are reused while the same material object is retained, so ordinary chat activity does not repeat
+historical cryptographic derivation. The client syncs by **walking epochs in order**. Each epoch is fully synced
+(control, guestbook, public channels, rekey) before the walk moves to the next, and the live subscription opens only at
+the tip. See [How sync works](./client#how-sync-works).
 
 Historical entries carry their own control coordinates and optional staff root. Only absence of both split fields
 selects the legacy control derivation; an explicit `control_pk` without `control_root` remains read-only. Use public

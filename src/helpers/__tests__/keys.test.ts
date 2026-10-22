@@ -1077,3 +1077,23 @@ describe("group-key memoization", () => {
     expect(JSON.stringify(material)).not.toContain(bytesToHex(keys.control.signing!.sk));
   });
 });
+
+describe("archived key memoization", () => {
+  it("reuses archive conversation keys while deriving newly revealed channels", async () => {
+    const { material } = await genesis();
+    material.held_roots = [{ key: "12".repeat(32), epoch: 0 }];
+    const channel = { channel_id: "34".repeat(32), name: "one", private: false };
+    const first = deriveConcordKeys(material, [channel]);
+    const second = deriveConcordKeys(material, [channel]);
+    for (const [pk, info] of first.planes) expect(second.planes.get(pk)?.convKey).toBe(info.convKey);
+    const extra = { ...channel, channel_id: "56".repeat(32) };
+    const third = deriveConcordKeys(material, [channel, extra]);
+    const archived = channelGroupKey(hexToBytes(material.held_roots[0].key), hexToBytes(extra.channel_id), 0);
+    expect(third.planes.get(archived.pk)?.convKey).toEqual(archived.convKey);
+    const copied = deriveConcordKeys({ ...material }, [channel]);
+    for (const [pk, info] of first.planes) {
+      expect(copied.planes.get(pk)?.convKey).toEqual(info.convKey);
+      expect(copied.planes.get(pk)?.convKey).not.toBe(info.convKey);
+    }
+  });
+});

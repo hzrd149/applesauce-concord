@@ -35,6 +35,9 @@
 
 ### Fixed (patch)
 
+- `deriveConcordKeys` now reuses archived root and public-channel keys during repeated updates, reducing CPU use in
+  communities with retained history.
+
 - Historical community and channel sync now includes previously cached events, reports an error when every relay fails,
   and can be retried by calling `start()` again.
 - Sync now handles relays that cap results, time out or require authentication, and public channel catch-up failures are
