@@ -4429,6 +4429,7 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [PUB_AUTH_URL] });
     const store = new EventStore();
     const community = new ConcordCommunity({
+      storage: memoryStorage(),
       material: genesis.material,
       signer,
       pubkey,
