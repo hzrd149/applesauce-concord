@@ -116,24 +116,23 @@ link in `client.invites`.
 
 ### What minting does
 
-1. Generates a 16-byte token and a fresh `link_signer` keypair.
-2. Builds the bundle from your current join material, the community's folded name and icon, and `creator_npub` set to
+1. Checks `CREATE_INVITE` (or ownership) and rejects before anything is generated or published if you lack it.
+2. Generates a 16-byte token and a fresh `link_signer` keypair.
+3. Builds the bundle from your current join material, the community's folded name and icon, and `creator_npub` set to
    your pubkey.
-3. Signs the kind `33301` event (tag `vsk: 6`) with the link key and publishes it to the community relays. This publish
+4. Signs the kind `33301` event (tag `vsk: 6`) with the link key and publishes it to the community relays. This publish
    is **fire-and-forget**: `createInvite` does not wait for a relay to accept it.
-4. Publishes a Control-Plane registry edition adding the link-signer pubkey to your invite registry (CORD-05 §5). This
-   step checks `CREATE_INVITE` locally and rejects without it.
-5. Builds the URL with the community's own relays in the fragment (never your `extraRelays`) and returns a
+5. Publishes a Control-Plane registry edition adding the link-signer pubkey to your invite registry (CORD-05 §5).
+6. Builds the URL with the community's own relays in the fragment (never your `extraRelays`) and returns a
    `ConcordInviteLink`. When the community belongs to a `ConcordClient`, the link is also recorded in your Invite List.
 
 ### Permissions
 
-Minting requires `CREATE_INVITE` (or ownership). Without it, `createInvite` rejects at the registry step with
-`"missing current permission or verified authority"`. By then the bundle has already been sent, but its token was never
-returned, so nobody can open it. The receiving fold applies the same rule: it ignores registry editions from authors
-without `CREATE_INVITE`, so their links never show up in `community.inviteLinks$`. Gate your UI with
-`community.canDo(PERM.CREATE_INVITE)` or the reactive `community.can$(PERM.CREATE_INVITE)`. See [Admin](./admin) for
-roles and permissions.
+Minting requires `CREATE_INVITE` (or ownership). Without it, `createInvite` rejects with
+`"need CREATE_INVITE to create an invite"` before any bundle is published. The receiving fold applies the same rule: it
+ignores registry editions from authors without `CREATE_INVITE`, so their links never show up in
+`community.inviteLinks$`. Gate your UI with `community.canDo(PERM.CREATE_INVITE)` or the reactive
+`community.can$(PERM.CREATE_INVITE)`. See [Admin](./admin) for roles and permissions.
 
 Granting private channels through a link (`channels`) has no extra permission check beyond holding the channel key.
 
@@ -194,7 +193,7 @@ For lower-level access, the `ConcordInviteList` cast (from `@applesauce/concord/
 ## Revoking a link
 
 ```ts
-import type { ConcordClient } from "@applesauce/concord/client";
+import { type ConcordClient, InviteRevocationPublishError } from "@applesauce/concord/client";
 
 declare const client: ConcordClient;
 declare const token: string;
@@ -204,7 +203,7 @@ try {
   console.log(revoked.revoked); // true
 } catch (err) {
   // No relay accepted the tombstone. The link is still live, so retry later.
-  if (err instanceof Error && err.name === "InviteRevocationPublishError") console.warn(err.message);
+  if (err instanceof InviteRevocationPublishError) console.warn(err.message);
   else throw err;
 }
 ```
@@ -212,8 +211,8 @@ try {
 Revocation:
 
 1. Re-posts the bundle coordinate as an empty `vsk: 9` tombstone signed by the stored link key. At least one relay must
-   acknowledge it, or the call throws an error named `InviteRevocationPublishError` (the class itself is not exported;
-   check `err.name`).
+   acknowledge it, or the call throws `InviteRevocationPublishError` (exported from `/client`; its `stage` and
+   `responses` say which step failed and what each relay answered).
 2. While you are still a member, removes the link from your Control-Plane registry (also requires a relay ack, and
    `CREATE_INVITE`). If this step fails for a reason other than a missing ack, the call throws
    `"invite registry unregister failed after bundle publication"`: the bundle is already dead, but the registry entry

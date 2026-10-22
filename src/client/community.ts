@@ -59,6 +59,7 @@ import {
   currentBaseRekeys,
   deriveConcordKeys,
   type PlaneInfo,
+  planeKeyFor,
   readRekey,
   type RekeyOutcome,
   wrapForTarget,
@@ -1715,6 +1716,8 @@ export class ConcordCommunity {
     options: ConcordSendMessageOptions = {},
   ): Promise<void> {
     this.requireChannelKey(channelId);
+    // Resolve the wrapping key now so an unknown channel fails before any upload.
+    planeKeyFor(this.keys, { plane: "channel", channelId });
     const epoch = this.channelEpoch(channelId);
     let content = text;
     let attachments: MediaAttachment[] | undefined;
@@ -1965,6 +1968,9 @@ export class ConcordCommunity {
   /** Mint a public invite link: generate its signer key, publish the bundle, and register
    *  the coordinate so the link counts toward the community being Public (CORD-05 §5). */
   async createInvite(options: CreateInviteOptions): Promise<ConcordInviteLink> {
+    // CORD-05 §5: registering the link needs CREATE_INVITE. Check before the bundle is
+    // published so an unauthorized call leaves nothing unopenable on relays.
+    if (!this.canDo(PERM.CREATE_INVITE)) throw new Error("need CREATE_INVITE to create an invite");
     const token = newInviteToken();
     const linkSk = generateSecretKey();
     const linkPub = getPublicKey(linkSk);

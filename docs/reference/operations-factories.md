@@ -164,8 +164,7 @@ only demonstrates ordering. See [Refounding](../guide/admin#refounding) and
   and add a terminal tombstone, respectively.
 
 `modifyCommunityList` and `modifyInviteList` rely on the hidden-content encryption registration for kinds 13302 and
-13303. Importing `/operations` alone does not register it; import `/factories`, `/casts` or the root as well
-([import side effects](./entrypoints#import-side-effects)).
+13303; importing `/operations` performs it ([import side effects](./entrypoints#import-side-effects)).
 
 Types: `SealOptions`, `WrapOptions`, `GiftWrapOptions`, `DirectInviteWrapOptions` (`created_at?`, `expiration?`),
 `MediaEncryption`, `CommunityListOperation`, `InviteListOperation`.

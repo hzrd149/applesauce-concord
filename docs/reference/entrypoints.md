@@ -58,8 +58,9 @@ The engine. Grouped by purpose:
   and `community.admin.invites`), `ConcordInviteManager` (the user's Invite List), `InviteWatcher` (the gift-wrap inbox
   for Direct Invites). See [the client guide](../guide/client), [admin](../guide/admin) and [invites](../guide/invites).
 - **Errors and publication evidence**: `MissingChannelKeyError` (send to a private channel you hold no key for),
-  `RefoundingPublicationError` (Refounding artifacts not accepted by a relay majority), and
-  `evaluateCommonRelayCoverage(publications, relays)`, the majority check behind it.
+  `InviteRevocationPublishError` (no relay accepted a required invite-revocation stage), `RefoundingPublicationError`
+  (Refounding artifacts not accepted by a relay majority), and `evaluateCommonRelayCoverage(publications, relays)`, the
+  majority check behind it.
 - **Sync primitives**: `syncEpochs(ctx, material)` walks every epoch to the tip; `syncEpoch` syncs one; `syncAuthors`
   fetches exact stream addresses and verifies each wrap before retention (NIP-77, then paged REQ);
   `buildChain(material)` splits material into per-epoch material for legacy and split history; `planeStoreKey(info)`
@@ -177,7 +178,8 @@ barrel. The root also re-exports each layer as a namespace (`Helpers.foldControl
 
 ## Import side effects
 
-Four barrels change global applesauce state when they are imported: the root, `/client`, `/casts` and `/factories`.
+Five barrels change global applesauce state when they are imported: the root, `/client`, `/casts`, `/factories` and
+`/operations` (which only performs the hidden-content registration below, not the `User` getters).
 
 ### Hidden-content encryption for kinds 13302 and 13303
 
@@ -189,11 +191,11 @@ Importing any of these barrels registers both kinds with applesauce-core's
 - `@applesauce/concord/client`
 - `@applesauce/concord/casts`
 - `@applesauce/concord/factories`
+- `@applesauce/concord/operations`
 
 applesauce's hidden-content helpers (`unlockHiddenContent` and the functions built on it) need this registration.
-`/helpers`, `/operations` and `/models` do **not** register it. If you call `unlockCommunityList` or `unlockInviteList`
-from `/helpers`, or `modifyCommunityList` or `modifyInviteList` from `/operations`, without one of the barrels above,
-import `/casts` or `/factories` too, or register the kinds yourself:
+`/helpers` and `/models` do **not** register it. If you call `unlockCommunityList` or `unlockInviteList` from `/helpers`
+without one of the barrels above, import `/casts` or `/factories` too, or register the kinds yourself:
 
 ```ts
 import { setHiddenContentEncryptionMethod } from "applesauce-core/helpers";

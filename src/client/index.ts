@@ -44,4 +44,6 @@ export * from "./community.ts";
 export * from "./refounding.ts";
 // Only rotation types are public; rotation and revocation runtime helpers stay internal.
 export type { RotationDiagnostic, RotationDiagnosticReason } from "./rotation.ts";
+/** Thrown by invite revocation when no relay accepts a required stage; catch it with `instanceof`. */
+export { InviteRevocationPublishError } from "./revocation.ts";
 export * from "./client.ts";

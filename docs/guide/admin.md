@@ -368,11 +368,9 @@ authority and strict rank; a root retained after revocation does not authorize s
   their roles. Banned members are removed from `members$`.
 - `unban(member)` (requires `BAN`): removes them from the banlist. Roles stripped by `ban` are **not** restored.
 
-`kick` and `ban` throw before publishing if you lack `KICK`/`BAN` or do not strictly outrank the target. Both also
-publish a role-revoking Grant, which the Grant writer rejects without `MANAGE_ROLES`. For `kick` that happens before the
-Kick is published. For `ban` it happens **after** the banlist edition has gone out, so the ban stands but the target
-keeps their roles. Gate both actions on `MANAGE_ROLES` as well, for example
-`canModerate$(member, PERM.KICK | PERM.MANAGE_ROLES)`.
+`kick` and `ban` throw before publishing anything if you lack `KICK`/`BAN`, do not strictly outrank the target, or lack
+`MANAGE_ROLES` for the role-revoking Grant both of them publish. Gate both actions on `MANAGE_ROLES` as well, for
+example `canModerate$(member, PERM.KICK | PERM.MANAGE_ROLES)`.
 
 Neither one cuts off access to keys. A kicked or banned member still holds the community root and every private-channel
 key they had, so they can keep decrypting new traffic. Also, a kicked (not banned) member reappears in `members$` as

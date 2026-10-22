@@ -2929,6 +2929,114 @@ describe("ConcordCommunity permissions + granular reads", () => {
     store.dispose();
   });
 
+  for (
+    const [name, permissions, action] of [
+      ["ban() without MANAGE_ROLES", PERM.BAN, (c: ConcordCommunity) => c.ban("ef".repeat(32))],
+      [
+        "createInvite() without CREATE_INVITE",
+        PERM.BAN,
+        (c: ConcordCommunity) => c.createInvite({ base: "https://x.io" }),
+      ],
+    ] as const
+  ) {
+    it(`${name} rejects locally before any publish`, async () => {
+      const ownerSigner = new PrivateKeySigner(generateSecretKey());
+      const owner = await ownerSigner.getPublicKey();
+      const memberSigner = new PrivateKeySigner(generateSecretKey());
+      const member = await memberSigner.getPublicKey();
+      const pool = fakePool();
+      const published: NostrEvent[] = [];
+      (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
+        published.push(event);
+        return [];
+      };
+      const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
+
+      const store = new EventStore();
+      const community = new ConcordCommunity({
+        material: genesis.material,
+        signer: memberSigner,
+        pubkey: member,
+        pool,
+        eventStore: store,
+        relays: ["wss://fake"],
+      });
+      await community.start();
+      for (const t of genesis.controlRumors) community.controlStore.add(rumorFromTemplate(t, owner));
+      const roleId = "05".repeat(32);
+      const role = {
+        role_id: roleId,
+        name: "Partial",
+        position: 5,
+        permissions: permissions.toString(),
+        scope: { kind: "server" },
+        color: 0,
+      };
+      community.controlStore.add(
+        rumorFromTemplate(
+          await EditionFactory.create({ vsk: VSK.ROLE, eid: roleId, version: 1, content: JSON.stringify(role) }),
+          owner,
+          2_000,
+        ),
+      );
+      const grantEid = grantLocator(hexToBytes(genesis.material.community_id), member);
+      community.controlStore.add(
+        rumorFromTemplate(
+          await EditionFactory.create({
+            vsk: VSK.GRANT,
+            eid: grantEid,
+            version: 1,
+            content: JSON.stringify({ member, role_ids: [roleId] }),
+          }),
+          owner,
+          3_000,
+        ),
+      );
+      await settle();
+      expect(community.canDo(permissions)).toBe(true);
+
+      published.length = 0;
+      await expect(action(community)).rejects.toThrow();
+      expect(published).toEqual([]);
+      expect(community.state$.value.banlist.size).toBe(0);
+
+      community.dispose();
+      store.dispose();
+    });
+  }
+
+  it("sendMessage to an unknown channel fails before uploading any attachment", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const pool = fakePool();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    let uploads = 0;
+    const store = new EventStore();
+    const community = new ConcordCommunity({
+      material: genesis.material,
+      signer,
+      pubkey,
+      pool,
+      eventStore: store,
+      relays: ["wss://fake"],
+      uploader: {
+        upload: async () => {
+          uploads++;
+          return { url: "https://blob.test/x" };
+        },
+      },
+    });
+    await community.start();
+
+    await expect(community.sendMessage("ab".repeat(32), "hi", undefined, [new Blob(["x"])])).rejects.toThrow(
+      "unknown channel",
+    );
+    expect(uploads).toBe(0);
+
+    community.dispose();
+    store.dispose();
+  });
+
   it("canModerate$ refuses to act on yourself even holding every bit", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const owner = await signer.getPublicKey();

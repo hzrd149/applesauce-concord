@@ -234,7 +234,7 @@ Every send method:
 
 1. Checks that you can post in the channel. For a **known private channel you hold no key for**, it throws
    `MissingChannelKeyError`, which has a `channelId` property, before anything is uploaded or published. A completely
-   unknown `channelId` fails later, when the rumor is wrapped, with a generic `unknown channel` error.
+   unknown `channelId` throws a generic `unknown channel` error, also before any upload.
 2. Adds the `channel`/`epoch` binding and `ms` ordering tags (restamping `created_at`), then seals the rumor with your
    signer and wraps it with the channel key.
 3. Echoes the rumor into the local channel store right away (an optimistic update, skipped for ephemeral sends), then

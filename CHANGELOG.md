@@ -32,8 +32,18 @@
   `controlVerification`, `controlHistory` and `SyncContext.onCancel` for continuity and cancellation.
 - `ConcordChatTimelineModel`, `community.channelTimeline` and private channel `timeline` provide message timelines that
   update when bans or authority change.
+- `InviteRevocationPublishError` is now exported from `/client` and the root, so apps can catch failed invite
+  revocations with `instanceof`.
 
 ### Fixed (patch)
+
+- `ban()` now rejects before publishing when the caller lacks `MANAGE_ROLES`, instead of leaving the ban in place with
+  the member's roles intact.
+- `createInvite()` now rejects before publishing anything when the caller lacks `CREATE_INVITE`, instead of leaving an
+  unusable invite bundle on relays.
+- `sendMessage()` to an unknown channel now fails before uploading any attachments.
+- Importing only `/operations` now sets up Community List and Invite List encryption, so `modifyCommunityList` and
+  `modifyInviteList` work without importing another barrel.
 
 - Observed-author and community state models now update activity incrementally and skip membership notifications for
   ordinary messages from members who are already present.

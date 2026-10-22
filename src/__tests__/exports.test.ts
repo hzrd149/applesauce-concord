@@ -13,7 +13,7 @@ import * as models from "../models/index.ts";
 import * as client from "../client/index.ts";
 
 describe("concord exports", () => {
-  it("root barrel exports exactly its 30 pinned symbols", () => {
+  it("root barrel exports exactly its 31 pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",
       "Casts",
@@ -25,6 +25,7 @@ describe("concord exports", () => {
       "ConcordPrivateChannel",
       "Factories",
       "Helpers",
+      "InviteRevocationPublishError",
       "InviteWatcher",
       "MissingChannelKeyError",
       "Models",
@@ -332,9 +333,9 @@ describe("concord exports", () => {
     ]);
   });
 
-  // Rotation and revocation internals stay unexported. Receive validation and
+  // Rotation and revocation internals stay unexported (only the revocation error class is public). Receive validation and
   // publication evidence are deliberate public consumer contracts.
-  it("client barrel exports exactly its 21 pinned symbols", () => {
+  it("client barrel exports exactly its 22 pinned symbols", () => {
     expect(Object.keys(client).sort()).toEqual([
       "ConcordClient",
       "ConcordCommunity",
@@ -342,6 +343,7 @@ describe("concord exports", () => {
       "ConcordCommunityAdminInvites",
       "ConcordInviteManager",
       "ConcordPrivateChannel",
+      "InviteRevocationPublishError",
       "InviteWatcher",
       "MissingChannelKeyError",
       "RefoundingPublicationError",

@@ -4,6 +4,9 @@
 import type { EventOperation, EventSigner } from "applesauce-core/factories";
 import { getHiddenContent, getHiddenContentEncryptionMethods } from "applesauce-core/helpers";
 import { setHiddenContent } from "applesauce-core/operations/hidden-content";
+// Side effect: registers kinds 13302/13303 as NIP-44 hidden content so these operations
+// work when `/operations` is the only barrel imported.
+import "../helpers/register.ts";
 import { mergeInvites, mergeTombstones, parseInviteList } from "../helpers/invite-list.ts";
 import type { InviteListInvite, InviteListTombstone } from "../types.ts";
 

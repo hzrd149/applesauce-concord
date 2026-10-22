@@ -422,8 +422,9 @@ export class ConcordCommunityAdmin {
   }
 
   /** Add a member to the banlist and strip their roles. Holding `BAN` is not sufficient —
-   *  the caller must also strictly outrank the target (CORD-04). Banning alone does not
-   *  sever read access: that needs a Refounding (CORD-06). */
+   *  the caller must also strictly outrank the target (CORD-04), and stripping roles is a
+   *  Grant write that needs `MANAGE_ROLES`; both are checked before anything is published.
+   *  Banning alone does not sever read access: that needs a Refounding (CORD-06). */
   async ban(member: string): Promise<void> {
     // CORD-04/AUTH-05: banning is acting on member — the caller must strictly
     // outrank them, not merely hold BAN. Mirrors community.ts's rotateChannel
@@ -434,6 +435,13 @@ export class ConcordCommunityAdmin {
     ) {
       throw new Error(`cannot ban ${member} — you do not outrank them or lack BAN`);
     }
+    // CORD-04 §3: the role strip below is a Grant write. Check it up front so a
+    // caller without MANAGE_ROLES cannot leave a ban published with roles intact.
+    this.assertWrite(
+      VSK.GRANT,
+      grantLocator(this.communityIdBytes, member),
+      JSON.stringify({ member, role_ids: [] } satisfies Grant),
+    );
     const current = new Set(this.opts.state().banlist);
     current.add(member);
     await this.publishEdition(VSK.BANLIST, banlistLocator(this.communityIdBytes), JSON.stringify([...current]));
