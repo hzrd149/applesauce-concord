@@ -1,10 +1,11 @@
 // Full envelope round-trip over the extracted Concord core (CORD-01..05):
 // genesis → wrap/seal → decode → fold → chat → invite → tamper detection.
-// Ported from the app's scripts/selftest.ts (§1-7). §8 stream-auth remains
-// deferred with its phase. §9 voice presence delivery (kind 23313 reaching
+// Ported from the app's scripts/selftest.ts (§1-7). §8 stream-auth is covered by
+// client/__tests__/auth.test.ts. §9 voice presence delivery (kind 23313 reaching
 // consumers via the receive funnel) is covered by
 // client/__tests__/community.test.ts and client/__tests__/private-channel.test.ts;
-// CORD-07's broker/media/rendezvous transport remains deferred as FUT-02.
+// CORD-07 support is limited to key and transport primitives, proven by
+// helpers/__tests__/voice-keys.test.ts and documented in docs/guide/audio-video.md.
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";

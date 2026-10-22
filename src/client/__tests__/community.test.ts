@@ -13,6 +13,7 @@ import { normalizeURL } from "applesauce-core/helpers";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
 import { ChatMessageFactory } from "applesauce-common/factories";
+import type { Filter } from "applesauce-core/helpers/filter";
 import type { PublishResponse, Relay, RelayPool, RelayStatus } from "applesauce-relay";
 
 import { getEventHash, kinds, type NostrEvent, type Rumor } from "applesauce-core/helpers/event";
@@ -2889,9 +2890,10 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const member = await memberSigner.getPublicKey();
     const pool = fakePool();
     const published: NostrEvent[] = [];
-    (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
+    (pool as unknown as { publish: unknown }).publish = async (relays: string[], event: NostrEvent) => {
       published.push(event);
-      return [];
+      // D-20: a ban publishes with a required acknowledgment, so this relay accepts the wrap.
+      return okAll(relays);
     };
     const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
 
@@ -4685,4 +4687,252 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     community.dispose();
     store.dispose();
   });
+});
+
+describe("terminal dissolution", () => {
+  it("seals live work, permits only held self-deletes, and restores the signed proof after restart", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const storage = memoryStorage();
+    const pool = fakePool();
+    const published = spy(pool, "publish");
+    let subscriptions = 0;
+    let stopped = 0;
+    pool.subscription = (() =>
+      new Observable(() => {
+        subscriptions++;
+        return () => {
+          stopped++;
+        };
+      })) as RelayPool["subscription"];
+    const store = new EventStore();
+    const community = new ConcordCommunity({
+      material: genesis.material,
+      storage,
+      signer,
+      pubkey,
+      pool,
+      eventStore: store,
+    });
+    const restartedStore = new EventStore();
+    let restarted: ConcordCommunity | undefined;
+    try {
+      for (const rumor of genesis.controlRumors) {
+        await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
+      }
+      for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor);
+      await community.start();
+      await settle();
+      const channel = community.state$.value.channels[0].channel_id;
+      const id = await community.sendEvent(channel, { kind: 9, content: "past message", tags: [], created_at: 0 });
+      const message = await community.channelStore(channel).getEvent(id);
+      expect(message).toBeDefined();
+      await community.dissolve();
+      expect(community.state$.value.dissolved).toBe(true);
+      expect(stopped).toBe(subscriptions);
+      const before = published.calls.length;
+      await expect(community.rotateChannel(channel, { keep: [] })).rejects.toThrow("dissolved");
+      await expect(community.sendMessage(channel, "after death")).rejects.toThrow("dissolved");
+      await expect(community.admin.editMetadata({ name: "after death" })).rejects.toThrow("dissolved");
+      await expect(
+        community.sendEvent(channel, { kind: 5, content: "", tags: [["e", "ab".repeat(32)]], created_at: 0 }),
+      ).rejects.toThrow("dissolved");
+      expect(published.calls.length).toBe(before);
+      await community.deleteMessage(channel, message!);
+      expect(published.calls.length).toBe(before + 1);
+      // Removing the cached rumor cannot unseal the engine.
+      const stores =
+        (community as unknown as { stores: Map<string, { removeByFilters(filters: Filter[]): unknown }> }).stores;
+      stores.get("dissolved")!.removeByFilters([{}]);
+      await settle();
+      expect(community.state$.value.dissolved).toBe(true);
+      await expect(community.sendMessage(channel, "refold race")).rejects.toThrow("dissolved");
+      restarted = new ConcordCommunity({
+        material: genesis.material,
+        storage,
+        signer,
+        pubkey,
+        pool,
+        eventStore: restartedStore,
+      });
+      await restarted.start();
+      expect(restarted.state$.value.dissolved).toBe(true);
+      expect(subscriptions).toBe(stopped);
+      await expect(restarted.publishToPlane({ plane: "guestbook" }, { kind: 1, tags: [], content: "new" })).rejects
+        .toThrow("dissolved");
+    } finally {
+      community.dispose();
+      restarted?.dispose();
+      store.dispose();
+      restartedStore.dispose();
+      published.restore();
+    }
+  });
+
+  it("blocks publications and private channel rekeys whose signer resolves after the tombstone", async () => {
+    for (const rotate of [false, true]) {
+      const signer = new PrivateKeySigner(generateSecretKey());
+      const pubkey = await signer.getPublicKey();
+      const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+      genesis.material.channels = [{
+        id: "ab".repeat(32),
+        name: "private",
+        key: bytesToHex(generateSecretKey()),
+        epoch: 1,
+      }];
+      const pool = fakePool();
+      const store = new EventStore();
+      const community = new ConcordCommunity({
+        material: genesis.material,
+        storage: memoryStorage(),
+        signer,
+        pubkey,
+        pool,
+        eventStore: store,
+      });
+      const keys = deriveConcordKeys(genesis.material, []);
+      const { DissolutionFactory } = await import("../../factories/control.ts");
+      const { wrapForTarget } = await import("../../helpers/keys.ts");
+      const tombstone = await wrapForTarget(
+        keys,
+        { plane: "dissolved" },
+        signer,
+        await DissolutionFactory.create(genesis.material.community_id),
+        { plaintext: true },
+      );
+      let release!: () => void;
+      let entered!: () => void;
+      const waiting = new Promise<void>((resolve) => entered = resolve);
+      const barrier = new Promise<void>((resolve) => release = resolve);
+      const original = signer.signEvent.bind(signer);
+      const signing = stub(signer, "signEvent", async (template) => {
+        entered();
+        await barrier;
+        return original(template);
+      });
+      const published = spy(pool, "publish");
+      try {
+        const pending = rotate
+          ? community.rotateChannel("ab".repeat(32), { keep: [pubkey] })
+          : community.publishToPlane({ plane: "guestbook" }, { kind: 1, tags: [], content: "racing" });
+        await waiting;
+        await (community as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(tombstone.wrap);
+        release();
+        await expect(pending).rejects.toThrow("dissolved");
+        expect(published.calls.length).toBe(0);
+      } finally {
+        release();
+        signing.restore();
+        published.restore();
+        community.dispose();
+        store.dispose();
+      }
+    }
+  });
+});
+
+it("dissolution cancels an epoch commit while persistence is awaiting", async () => {
+  const signer = new PrivateKeySigner(generateSecretKey());
+  const pubkey = await signer.getPublicKey();
+  const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => entered = resolve);
+  const barrier = new Promise<void>((resolve) => release = resolve);
+  const writes: string[] = [];
+  const store = new EventStore();
+  const community = new ConcordCommunity({
+    material: genesis.material,
+    storage: memoryStorage(),
+    signer,
+    pubkey,
+    pool: fakePool(),
+    eventStore: store,
+    onMaterialChange: async (material) => {
+      writes.push(material.community_root);
+      if (writes.length === 1) {
+        entered();
+        await barrier;
+      }
+    },
+  });
+  const keys = deriveConcordKeys(genesis.material, []);
+  const next = rollForward(keys, generateSecretKey(), 1, pubkey, []);
+  const { wrapForTarget } = await import("../../helpers/keys.ts");
+  const { DissolutionFactory } = await import("../../factories/control.ts");
+  const { wrap } = await wrapForTarget(
+    keys,
+    { plane: "dissolved" },
+    signer,
+    await DissolutionFactory.create(genesis.material.community_id),
+    { plaintext: true },
+  );
+  try {
+    const pending = (community as unknown as { adoptRefounding(keys: ConcordKeys): Promise<boolean> }).adoptRefounding(
+      next,
+    );
+    await waiting;
+    await (community as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(wrap);
+    release();
+    expect(await pending).toBe(false);
+    expect(community.material.community_root).toBe(genesis.material.community_root);
+    expect(community.epoch$.value).toBe(0);
+    expect(writes).toEqual([next.material.community_root, genesis.material.community_root]);
+    expect(community.state$.value.dissolved).toBe(true);
+  } finally {
+    release();
+    community.dispose();
+    store.dispose();
+  }
+});
+
+it("live receive and low-level publishing enforce plane policy and byte caps", async () => {
+  const { giftWrap } = await import("../../operations/gift-wrap.ts");
+  const { finalizeEvent } = await import("applesauce-core/helpers/event");
+  const { nip44 } = await import("applesauce-core/helpers/encryption");
+  const signer = new PrivateKeySigner(generateSecretKey());
+  const pubkey = await signer.getPublicKey();
+  const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "test", relays: ["wss://fake"] });
+  const store = new EventStore();
+  const pool = fakePool();
+  const publishing = spy(pool, "publish");
+  const community = new ConcordCommunity({
+    material: genesis.material,
+    storage: memoryStorage(),
+    signer,
+    pubkey,
+    pool,
+    eventStore: store,
+  });
+  const keys = deriveConcordKeys(genesis.material, []);
+  const wrong = await giftWrap(keys.guestbook.sk, keys.guestbook.convKey, signer, { plaintext: true })({
+    kind: 1,
+    created_at: 1,
+    tags: [],
+    content: "wrong seal",
+  });
+  const oversized = finalizeEvent({
+    kind: 1059,
+    created_at: 1,
+    tags: [],
+    content: nip44.encrypt("x".repeat(65536), keys.guestbook.convKey),
+  }, keys.guestbook.sk);
+  try {
+    for (const event of [wrong, oversized]) {
+      await (community as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(event);
+      expect(store.hasEvent(event.id)).toBe(false);
+    }
+    expect(community.guestbookStore.getTimeline([{}])).toEqual([]);
+    await expect(
+      community.publishToPlane({ plane: "guestbook" }, { kind: 1, tags: [], content: "wrong" }, { plaintext: true }),
+    ).rejects.toThrow("invalid seal type");
+    await expect(community.publishToPlane({ plane: "guestbook" }, { kind: 1, tags: [], content: "🦆".repeat(17000) }))
+      .rejects.toThrow("65535-byte cap");
+    expect(publishing.calls.length).toBe(0);
+  } finally {
+    community.dispose();
+    store.dispose();
+    publishing.restore();
+  }
 });

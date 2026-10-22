@@ -10,23 +10,31 @@ All examples assume a running `community` from [`client.joinByLink`, `client.get
 ## Channels
 
 `community.channels$` emits the community's live channels. Deleted channels never appear. Each entry is a `ChannelView`,
-which is the folded `ChannelMetadata` plus one client-local flag:
+which is the folded `ChannelMetadata` plus two client-side fields:
 
 - `channel_id` (`string`): stable id. Pass it to every send method and to `channelTimeline()`.
 - `name` (`string`): display name.
 - `private` (`boolean`): private channels have their own key. Only members who hold that key can read.
 - `custom` (`Record<string, unknown>?`): client-defined extensions.
+- `view` (`ChannelViewMode`, `"chat"` or `"forum"`): how to present the channel. A forum channel lists titled posts; see
+  [Forum posts](#reactions-threads-and-replies).
 - `accessible` (`boolean`): `true` for every public channel, and for a private channel you hold a key for.
 
-`accessible` is never part of the folded control state. It is computed from your local key material, so it changes as
-soon as a key arrives or is dropped, even if no control event changed.
+`accessible` and `view` are never part of the folded control state. `accessible` is computed from your local key
+material, so it changes as soon as a key arrives or is dropped, even if no control event changed. `view` is `"forum"`
+only when the channel says exactly `"forum"`; a missing value, `"chat"` and any value another client invented all show
+as `"chat"`. The raw value stays in `community.state$.value.channels` and the library keeps it on every write it makes.
+
+`channels$` emits again whenever a channel is renamed, changes its view, privacy or custom data, or becomes readable. It
+stays quiet when something unrelated changes.
 
 ```ts
 import type { ChannelView } from "@applesauce/concord/client";
 
 community.channels$.subscribe((channels: ChannelView[]) => {
   for (const c of channels) {
-    console.log(c.name, c.private ? "private" : "public", c.accessible ? "readable" : "locked");
+    const kind = c.view === "forum" ? "forum" : "chat";
+    console.log(c.name, kind, c.private ? "private" : "public", c.accessible ? "readable" : "locked");
   }
 });
 ```
@@ -77,8 +85,9 @@ the community is left.
 
 The library does not include a chat fold, so you choose which kinds to render:
 
-- **Kind `9`** (sent by `sendMessage`): chat message (NIP-C7). An inline reply carries a `q` tag.
-- **Kind `11`** (sent by `sendThread`): forum thread root (NIP-7D).
+- **Kind `9`** (sent by `sendMessage`): chat message (NIP-C7). An inline reply carries a `q` tag. A kind `9` message
+  that carries a `subject` tag is a titled forum post (CORD-03 §3).
+- **Kind `11`**: legacy forum thread root from older clients. It stays readable, but this library never sends it.
 - **Kind `1111`** (sent by `replyToThread`): threaded reply / comment (NIP-22).
 - **Kind `7`** (sent by `react`): reaction (NIP-25).
 - **Kind `3302`** (`EDIT_KIND`, sent by `editMessage`): replacement text for one of the author's own messages.
@@ -103,33 +112,30 @@ rather than `created_at`, or messages sent within the same second will appear in
 
 An edit is a separate kind `3302` rumor. The original message stays in the store, so you apply edits when rendering:
 
-- Only accept an edit whose `pubkey` matches the original message's author.
-- If a message has several edits, the newest one by `rumorMs` wins.
-- `isValidEdit`, `getEditTarget` and `getEditText` from `/helpers` read the fields for you.
+- Only an edit by the original message's author, carrying the same `channel` tag, counts.
+- If a message has several edits, the newest one by `rumorMs` wins; equal times resolve to the lower rumor id.
+- An edit whose own author deleted it with a kind `5` is skipped, so the next undeleted edit (or the original text) is
+  shown; only the edit author's own delete counts, never another pubkey's.
+- `newestValidEdit(message, edits, { channelId, deletions })` from `/helpers` applies those rules for you when you pass
+  the channel's rumors as `deletions`, and the same chooser drives [proven pins](#proven-pins) so a pinned message and
+  its chat row always agree.
+- `isValidEdit`, `getEditTarget` and `getEditText` from `/helpers` read the fields.
 
 ```ts
 import { map, type Observable } from "rxjs";
 import type { Rumor } from "@applesauce/concord";
-import { EDIT_KIND, getEditTarget, getEditText, isValidEdit, rumorMs } from "@applesauce/concord/helpers";
+import { EDIT_KIND, getEditText, newestValidEdit, rumorMs } from "@applesauce/concord/helpers";
 
 type ChatRow = { rumor: Rumor; text: string; edited: boolean };
 
-const rows$: Observable<ChatRow[]> = community.channelTimeline(channelId, [{ kinds: [9, EDIT_KIND] }]).pipe(
+const rows$: Observable<ChatRow[]> = community.channelTimeline(channelId, [{ kinds: [9, EDIT_KIND, 5] }]).pipe(
   map((inputs) => {
     const messages = inputs.filter((r) => r.kind === 9);
     const edits = inputs.filter((r) => r.kind === EDIT_KIND);
-    const byId = new Map(messages.map((m) => [m.id, m]));
-    const latest = new Map<string, Rumor>();
-    for (const edit of edits) {
-      if (!isValidEdit(edit)) continue;
-      const target = byId.get(getEditTarget(edit).id);
-      if (!target || target.pubkey !== edit.pubkey) continue; // authors may only edit their own messages
-      const prev = latest.get(target.id);
-      if (!prev || rumorMs(edit) > rumorMs(prev)) latest.set(target.id, edit);
-    }
+    const deletions = inputs.filter((r) => r.kind === 5);
     return messages
       .map((rumor) => {
-        const edit = latest.get(rumor.id);
+        const edit = newestValidEdit(rumor, edits, { channelId, deletions }); // own messages only, deleted edits skipped
         return { rumor, text: edit ? getEditText(edit) : rumor.content, edited: !!edit };
       })
       .sort((a, b) => rumorMs(a.rumor) - rumorMs(b.rumor));
@@ -196,13 +202,26 @@ there.
   For a custom emoji reaction, `content` is `:shortcode:` and the rumor has an `emoji` tag.
 - **Inline replies** are kind `9` messages with a NIP-C7 `q` tag that names the quoted rumor id. Render them in the main
   timeline with a quote card.
-- **Threads**: kind `11` is a forum thread root, and kind `1111` comments hang off a root. Uppercase `E`/`K`/`P` tags
-  identify the thread root, and lowercase `e`/`k`/`p` tags identify the immediate parent. Load a thread with
+- **Threads**: a thread root is a titled kind `9` post (one with a `subject` tag; read it with `getSubject`). Kind `11`
+  roots from older clients still work as roots, and `getSubject` reads their `title` tag. Kind `1111` comments hang off
+  a root and inherit its uppercase `E`/`K`/`P` tags, so the root stays the same at any depth; lowercase `e`/`k`/`p` tags
+  identify the immediate parent. Load a thread with
   `community.channelTimeline(channelId, [{ kinds: [1111], "#E": [rootId] }])`.
+- **Titles**: render a received title with `displaySubject(getSubject(rumor) ?? "")` from `/helpers`. It shortens an
+  over-long inbound title to at most 256 bytes on a character boundary, without an ellipsis, and the message is never
+  dropped because of its title.
 
 ```ts
+import { map } from "rxjs";
+import { displaySubject, getSubject } from "@applesauce/concord/helpers";
+
 const reactions$ = community.channelTimeline(channelId, [{ kinds: [7] }]);
-const threadRoots$ = community.channelTimeline(channelId, [{ kinds: [11] }]);
+const posts$ = community.channelTimeline(channelId, [{ kinds: [9, 11] }]).pipe(
+  map((rumors) =>
+    rumors.filter((rumor) => getSubject(rumor) !== undefined || rumor.kind === 11)
+      .map((rumor) => ({ rumor, title: displaySubject(getSubject(rumor) ?? "") }))
+  ),
+);
 ```
 
 Rebuild reaction groups from each emission; a ban removes cached reactions without another reaction arriving.
@@ -235,20 +254,34 @@ Every send method:
 1. Checks that you can post in the channel. For a **known private channel you hold no key for**, it throws
    `MissingChannelKeyError`, which has a `channelId` property, before anything is uploaded or published. A completely
    unknown `channelId` throws a generic `unknown channel` error, also before any upload.
-2. Adds the `channel`/`epoch` binding and `ms` ordering tags (restamping `created_at`), then seals the rumor with your
-   signer and wraps it with the channel key.
+2. Adds the `channel`/`epoch` binding and `ms` ordering tags and stamps `created_at` from the same clock read, then
+   seals the rumor with your signer and wraps it with the channel key. The wrap keeps that send time, so
+   `created_at * 1000 + ms` is the true send time and rapid sends keep their order even when signing is slow. If the
+   community has a message timer that ran out before signing or by the time the wrap is finished, it rejects with
+   `MessageAlreadyExpiredError` (exported from the root, `/client` and `/helpers`) and publishes nothing.
 3. Echoes the rumor into the local channel store right away (an optimistic update, skipped for ephemeral sends), then
-   publishes in the background. A failed publish is logged, not thrown.
+   publishes in the background without waiting for relays. If the pool throws or no relay accepts the wrap (every relay
+   refused it, timed out or was unreachable), the send still resolves and `diagnostics$` reports `plane-publish`
+   instead. Its `error` is the pool's error when the pool throws, and otherwise a `RequiredPublishError` whose
+   `responses` hold each relay's answer (empty when no relay was targeted).
 
 Only `sendEvent` returns the new rumor id. All the other send methods resolve to `void`.
 
 - `sendMessage(channelId, text, replyTo?, files?, emojis?, options?)`: publishes kind 9, plus attachments (see below).
-- `sendThread(channelId, title, body = "")`: publishes a kind 11 thread root.
+- `sendMessage(channelId, text, options)`: the same with an options object as the third argument, for example
+  `{ subject: "Release plan" }` to publish a titled forum post. A third argument that is neither a reply parent with a
+  string `id` and `author` nor an object without those keys, or a reply parent carrying `subject`, rejects with a
+  `TypeError` before anything is uploaded.
+- `sendThread(channelId, title, body = "")`: deprecated. It publishes a titled kind 9 post, the same as
+  `sendMessage(channelId, body, { subject: title })`, and never a kind 11. An empty title publishes an untitled message.
 - `replyToThread(channelId, parent: Rumor, body)`: publishes a kind 1111 comment on `parent` (a thread root, message or
   reply).
 - `react(channelId, target: Rumor, reaction: string | Emoji)`: publishes kind 7. `Emoji` is applesauce's
   `{ shortcode, url }`.
-- `editMessage(channelId, targetId: string, text)`: publishes a kind 3302 edit of your own message.
+- `editMessage(channelId, target: Rumor | string, text)`: publishes a kind 3302 edit of your own message. Pass the
+  message or its id. The edit carries a `k` tag with the message's kind (9, 1111, or 11 for an old thread root) when it
+  is known, which for an id means the message is in the channel store. Readers ignore `k`, so an edit without it still
+  applies.
 - `deleteMessage(channelId, target: Rumor)`: publishes a kind 5 delete request with a `k` tag set to `target.kind`.
 - `sendEvent(channelId, template, opts?)` (returns `Promise<string>`): publishes any event template or factory promise.
 
@@ -261,9 +294,16 @@ sendMessage(
   replyTo?: { id: string; author: string }, // adds a NIP-C7 `q` tag (an inline quote-reply)
   files?: Blob[],                            // encrypted and uploaded through the configured uploader
   emojis?: Emoji[],                          // NIP-30 custom emoji tags for :shortcode: in text
-  options?: ConcordSendMessageOptions,       // { onUploadProgress?(progress) }
+  options?: ConcordSendMessageOptions,       // { onUploadProgress?(progress), subject? }
 ): Promise<void>
+
+// Options object as the third argument; adding positional files, emojis or options rejects with a TypeError.
+sendMessage(channelId: string, text: string, options: ConcordSendMessageOptions): Promise<void>
 ```
+
+`subject` makes the message a titled forum post with one `subject` tag. The title is published as given, never trimmed.
+A blank or whitespace-only title publishes no tag. A title over 256 UTF-8 bytes (`SUBJECT_MAX_BYTES`) rejects with a
+`RangeError` before anything is uploaded or signed; the error reports byte counts, not the title.
 
 ```ts
 import { MissingChannelKeyError } from "@applesauce/concord/client";
@@ -305,7 +345,11 @@ applesauce factory, and resolves to the new rumor id. `opts` accepts:
 - `ephemeralSk`: supplies the secret key behind the wrap's decoy `p` tag (from `generateSecretKey()`), so you can
   predict that tag and NIP-09-delete the wrap later.
 
-The template's `created_at` is required by the type but is replaced when the event is wrapped.
+The template's `created_at` is required by the type but is replaced when the event is bound to the channel, by the same
+clock read that writes the `ms` tag, so `created_at * 1000 + ms` is the true send time and rapid sends keep their order.
+If the community has a message timer and it has already run out before the send is signed, or by the time its wrap is
+finished (for example after a very slow signer), the send rejects with `MessageAlreadyExpiredError` instead of
+publishing an expired message.
 
 ```ts
 import { TYPING_KIND } from "@applesauce/concord/helpers";
@@ -384,3 +428,221 @@ Community icons and banners use the same scheme, but are stored as a `BlobPointe
 - [Storage and media](./storage): the uploader interface and persistent rumor stores.
 - [Admin](./admin): channel creation, private channel rotation, `grantChannelAccess`.
 - [Helpers reference](../reference/helpers): `parseImeta`, `rumorMs`, edit helpers.
+
+## Disappearing messages
+
+`await community.setMessageExpiration(seconds)` publishes the metadata policy with the ordinary `MANAGE_METADATA`
+authority check, then sends permanent kind-1740 notices to channels whose keys the actor holds. Zero disables the timer;
+malformed metadata values also read as off. Durable Chat sends stamp `expiration` from their kept send time
+(`created_at`) and copy it onto the signed outer wrap for relay cleanup. Deletes, timer notices and ephemeral kinds
+remain permanent or ephemeral as appropriate. Timer changes affect future sends only. Expiry is judged only by the
+signed rumor's `expiration` tag; the copy on the outer wrap is a relay hint, so a doctored outer tag can neither hide a
+live message nor keep an expired one.
+
+Expired Chat rumors are rejected before retention, and messages a persistent store kept from an earlier session are
+deleted as soon as their channel store opens and are never shown again. `community.channelTimeline` and private-channel
+`timeline` hide expired ones as time passes, even without traffic, and display timer notices only while their authors
+hold current metadata authority. Call `await community.purgeExpiredMessages()` to remove expired rumors from the store
+of every channel the community still lists, including persistent stores not yet opened this session and private channels
+you left, and their wraps from the shared cache under every held epoch. It resolves the number of removed rumors, judges
+expiry at the engine's clock, and reports a store it could not sweep as an `expiration-purge` diagnostic while the rest
+still runs. To clean up without calling it yourself, opt in with `community.schedulePurge({ intervalMs })` for one
+community or `client.schedulePurge()` for all of them (see [Status and lifecycle](./client#status-and-lifecycle)). The
+schedule is off by default, runs one sweep at once, another when an engine that was still syncing finishes and then one
+per interval (five minutes unless you pass `intervalMs`), and stops on `dispose()`, dissolution or the disposer it
+returns, while the client schedule pauses on `client.stop()` and resumes on `start()`; `purgeExpiredMessages()` stays
+available for an immediate sweep. See [Expired messages](./storage#expired-messages) for what your app must sweep
+itself. The pure `messageExpiration`, `rumorExpiration`, `isRumorExpired` and `stampMessageExpiration` helpers support
+custom send/receive pipelines.
+
+## Proven pins
+
+A pin is a message that a member with `PIN_MESSAGES` (see [who may pin](./admin#granting-pin-messages)) has attached to
+the channel's Pin List with a proof, so every reader can verify the pinned text without holding the Chat history. This
+section covers reading pins, how edits and expiry shape what you see, writing a list, the automatic upkeep that keeps
+lists current, and the limits you should know about.
+
+### Reading pins
+
+`community.pins$(channelId, { showExpired, showBanned })` is the reactive form and
+`await community.pins(channelId, options)` is the one-shot form; both follow the same rules. Each `VerifiedPin` carries:
+
+- `rumor`: the proven original message.
+- `edit`: the newest applicable author edit its author has not deleted, for display only. It is never proof bytes; do
+  not republish it.
+- `edited`: whether `text` comes from an edit.
+- `behind`: whether the shown edit differs from the one bundled in the list entry, which includes a bundled edit its
+  author deleted.
+- `text`: the text to show, which is the edit's content when `edited` and the original's otherwise.
+- `expiresAt`: the earliest expiration (Unix seconds) of the original and of the shown edit, when either expires.
+- `entry`: the original proof bundle exactly as the list carries it. Republish `entry`, never `edit`; when `entry`
+  bundles an edit its author deleted, `setPins` publishes it without that bundle.
+
+Pins whose author deleted the message are dropped as soon as the deletion is known, with no new Pin List edition. A pin
+whose proven message author is currently banned is hidden by default, like that author's messages in the chat timeline
+(CORD-04 §7 moderation suppression); pass `showBanned: true` to include it. This is a reader-side view only: the Pin
+List and its upkeep are unchanged, the pin is not removed from the list, and an unban brings it back, unless a curator
+rewrote the list from a default read in the meantime (see [Writing pins](#writing-pins)). A list that names the same
+message more than once (another client may publish one) shows it once, at its first position, from the copy whose
+bundled edit is newest; a bundled edit its author deleted never counts as newest. An unavailable list (missing head or
+missing private epoch key) yields an empty array, so call `community.pinList(channelId).available` when you need to tell
+unavailable from empty.
+
+### Edits and expiry
+
+The pin always shows the newest known author edit that its author has not deleted, and falls back to the next undeleted
+edit or the original text when the newest one is deleted. When that edit or the original message has expired, the pin is
+hidden by default; `showExpired` shows it with that edit's text and its `expiresAt`. Superseded text is never shown as
+current: while the newest edit is still held, the library does not fall back to the original or to an older edit. See
+[Pins and disappearing messages](#pins-and-disappearing-messages) for what changes once purging removes that edit.
+
+### Pins and disappearing messages
+
+Expiry is reader-side library policy, not a CORD rule: CORD-04 and CORD-08 do not say how a Pin List entry and a message
+expiration interact, and that remains an open upstream question (drafted under
+[Limits and residual risks](#limits-and-residual-risks)).
+
+- Expired pins are hidden by default and shown with `expiresAt` under `showExpired`.
+- Expiry never publishes a Control or Pin List edition; the entry stays in the list until someone replaces the list.
+- Pinning a message that carries an expiration is allowed.
+- Purging removes an expired pinned message and its expired edits from local stores like any other message. The pin
+  stays hidden because the Pin List entry carries the proof and its expiry, and `showExpired` still shows it.
+- Neither expiry nor purging ever publishes a Control or Pin List edition.
+- The proof bundle in the Pin List stays on the Control chain until someone replaces the list, so the expired text
+  remains readable by anyone holding Control history, which the library cannot purge.
+- When a pin's newest edit expires and is purged while its list entry still bundles only older text, the pin shows that
+  older text again. Pin upkeep normally refreshes the entry to the newest edit, which keeps the pin hidden. Purging
+  wins: expired edit text is never kept on disk to avoid showing older text. Each purge also drops from memory the seal
+  pin upkeep held for every expired edit, judged by the edit's signed expiry, even when a store's own expiry timer
+  already removed the edit. An expired edit's seal is never used to prove a pin.
+- See [Expired messages](./storage#expired-messages) for the stores a host must sweep itself, and
+  [Disappearing messages](#disappearing-messages) for what the expiry side removes.
+
+### Writing pins
+
+`await community.setPins(channelId, entries)` is an explicit whole-list replacement. It requires `PIN_MESSAGES` and
+proofs bound to that channel. Build entries with `createPinProof(originalSeal, epochConversationKey)`: it discloses only
+that message's NIP-44 key expansion. `verifyPinEntry` authenticates the original encrypted seal, MAC, author, kind and
+channel binding and recomputes the rumor id; `wrap` is only an untrusted locator hint.
+
+To add, remove or reorder one pin, read the current list with `community.pins(channelId, { showBanned: true })` (or
+`pins$` with the same option), change that array and pass its `entry` values to `setPins`. Never build `setPins` input
+from a default read: it hides pins by banned authors, so the new list would drop them for every reader and an unban
+would no longer bring them back.
+
+```ts
+const current = await community.pins(channelId, { showBanned: true });
+await community.setPins(channelId, [...current.map((pin) => pin.entry), newEntry]);
+```
+
+`setPins` publishes each message once: when `entries` names a message more than once it keeps the first position and the
+copy whose bundled edit is newest, and an edit its author deleted never counts as newest. An entry whose bundled edit
+its author deleted is published without that edit, so republishing the `entry` values of a `showBanned: true` read never
+republishes a retracted edit.
+
+`setPins` rejects with `PinListNotReadyError` (exported from the root and `/client`) and a `reason`:
+
+- `not-synced`: the community sync is not live yet. This applies even when a list is already known, so the app retries
+  once `phase$` is `live`.
+- `suspended`: the channel's Pin List edition chain is unresolved, for example an authorized later version arrived
+  before the version it links to, or its authority cannot be settled yet. Retry once it resolves.
+- `unreadable`: the current list cannot be read, for example the private epoch key is missing, or a private channel has
+  no list and its current channel key is not held, so nothing can be sealed. A list is never rebuilt from empty.
+- `changed`: the list head moved while the call was signing. Re-read with `showBanned: true` and retry.
+- `unverified-edition`: the community is live, but a known Pin List edition for the channel is not verified yet and
+  could still verify once the Grant its author cites syncs. A first list is never written over it, and retrying will not
+  help until the community state changes, so tell the user the list cannot be changed yet.
+
+The first pin in a channel without a Pin List publishes version 1 once the community is live and the absence of a list
+is proven. A retained edition that can never verify does not block it: one from a non-owner with no `vac` Grant
+citation, a malformed one, or one citing anything other than its author's own Grant.
+
+Banning or demoting the curator who wrote a channel's only Pin List editions leaves the channel with no verified list.
+Their editions then do not block a new one either, because their cited Grant has synced and the current roster rejects
+them (CORD-04 §5). Any `PIN_MESSAGES` holder, the owner included, can call `setPins` again. The new list takes the
+version after the curator's newest edition and links to it, so restoring that curator later does not bring their old
+list back (CORD-04 §1). Pins on the curator's list that the new call does not include are dropped; this is the
+collateral that CORD-04 §7 describes for a banned pinner.
+
+When a member who edited a Pin List that has earlier editions is banned, readers show the last Pin List written by
+someone who is still allowed to pin, and the library publishes nothing to restore or repair it, even with
+[pin upkeep](#automatic-pin-upkeep) on. Pins that only the banned member's edition added disappear from `pins$`. The
+next `setPins` by a member who may pin replaces the reverted list: it takes the next version after the list readers now
+show and links to it, and it chains over a banned edition only when no allowed edition exists. A banned author's own
+pinned message is hidden from `pins$` by default (see [Reading pins](#reading-pins)), but they can still delete it, and
+that deletion is still honored and upkept like any other self-deletion, even for a reader that passes `showBanned`,
+because erasing your own message outranks curation (CORD-04 §7).
+
+A `setPins` call that loses a concurrent same-version race is not re-applied automatically; re-read with
+`showBanned: true` and call it again. Channel creation seeds an empty list only when the creator holds `PIN_MESSAGES`,
+and publishes nothing else.
+
+Lists allow 25 entries and 32,768 content bytes. Over-limit content renders empty while its edition continues folding
+and compacting, preserving chain agreement. Authorized Pin List heads survive ordinary control compaction, including
+private lists the refounder cannot decrypt.
+
+### Automatic pin upkeep
+
+Upkeep is on by default and can be switched off with `pinUpkeep: false` on `ConcordClient` or `ConcordCommunity` (see
+[Client options](./client#pinupkeep)); `pins$` and `pins()` are unaffected by the option. A member who holds
+`PIN_MESSAGES` and can sign Control editions keeps lists current:
+
+- Self-deleted pins are omitted from the list.
+- A message the list names more than once is rewritten as a single entry, the copy with the newest bundled edit, so a
+  rewrite never goes back to an older edit; duplicates alone never cause an edition.
+- An edit its author deleted is never bundled; when the bundled edit is deleted, the holder republishes the entry with
+  the newest undeleted provable edit, or with no edit when none qualifies.
+- When a newer author edit of a pinned message is known and its encrypted seal was received in this session's sync or
+  live traffic, the holder republishes the entry with that edit's own proof bundle, never other text. Several
+  corrections inside the wait cost one publication.
+- An edit whose seal is no longer retained cannot be proven, so the entry keeps its older bundle while `pins$` still
+  shows the newer local text with `edited` true. Refresh never goes back to an older edit (except past a bundled edit
+  its author deleted), and when the newest edit has expired nothing older is republished in its place.
+- A dissolved community still accepts the author's own deletion of a pinned message, even when the original is not
+  stored: the pin is hidden locally and the deletion itself is still published to the community's relays as a proven
+  self-scrub (CORD-02 §9), but no Pin List or other Control edition is published.
+
+Timing and limits:
+
+- The pinner (this device's `setPins` or the message author) acts at once; other holders wait 5 to 30 seconds and skip
+  if the list was already healed.
+- One edition per list head, and at most 4 per channel per 10 minutes; excess work is deferred, not dropped.
+- Collisions re-heal automatically because upkeep is re-derived from the winning head.
+- Upkeep stops on demotion, deleted channels, `stop()`, `dispose()` and dissolution; `dispose()` also cancels armed
+  work.
+
+Failures appear on `diagnostics$`:
+
+- `duty-exhausted` with duty `pin-omission`, `pin-edit-refresh` or `pin-rekey-refresh` when bounded retries ran out.
+- `pin-upkeep-skipped` with reason `rate-limited`, `over-cap` or `private-era-list`. It is reported once per reason,
+  channel and head, and carries no keys or pin text.
+
+### Private channels and rekeys
+
+Lists in private channels are sealed under a named channel epoch. After `rotateChannel` the rotator republishes the
+readable list under the new key at once and other holders may follow after the witness delay, preserving every proof
+bundle unchanged. A holder without the old epoch key cannot and does not rewrite it, so the list stays unavailable to
+members holding only newer keys until a holder with the old key reseals it.
+
+After a private-to-public conversion automation never republishes a sealed list in public form (reported as
+`pin-upkeep-skipped` with reason `private-era-list`); only a curator's deliberate `setPins` edition moves entries across
+that boundary. A reseal that would exceed 32,768 bytes is skipped with reason `over-cap`.
+
+### Limits and residual risks
+
+- Live means one relay completed the read, so a single empty relay can hide an existing head: the first-pin and absence
+  checks inherit that residual.
+- Edit seals not received since the last start cannot be proven, so their refresh waits until the seal arrives again.
+- The Control chain keeps expired, superseded and retracted (author-deleted) edit bundles verifiable in the earlier
+  editions that carried them; upkeep only removes them from the current list.
+- The pin-edition backlog a long-lived engine retains is not bounded, and a terminally deleted channel's Pin List still
+  survives compaction. These are two CORD-04 §7 SHOULDs this release does not implement and accepts as residual risks,
+  with no later release promised.
+- Replaying one channel id across communities is the residual CORD-04 §7 names itself.
+- CORD-04 §7 suggests that an authorized holder republish the surviving Pin List after the Banlist drops a pinner's
+  editions. This library deliberately does not: banning a curator never publishes pins. Call `setPins` yourself when the
+  surviving list should change.
+- Drafted upstream question on pins and expiry (not yet filed with the CORD authors): CORD-04 §7 and CORD-08 §3 do not
+  say whether a Pin List entry for an expired message stays, is hidden or is pruned. This library hides it for readers
+  and never publishes anything because of expiry. Proposed question: should an expired message's pin entry be hidden,
+  kept until the next list edit, or removed by the next authorized writer?

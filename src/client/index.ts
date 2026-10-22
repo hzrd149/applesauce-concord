@@ -44,6 +44,45 @@ export * from "./community.ts";
 export * from "./refounding.ts";
 // Only rotation types are public; rotation and revocation runtime helpers stay internal.
 export type { RotationDiagnostic, RotationDiagnosticReason } from "./rotation.ts";
-/** Thrown by invite revocation when no relay accepts a required stage; catch it with `instanceof`. */
-export { InviteRevocationPublishError } from "./revocation.ts";
+/** Thrown when no relay accepts a required stage; `RequiredPublishError` is the base class for required-acknowledgment
+ *  publication failures and `InviteRevocationPublishError` is its invite-revocation subclass; catch with `instanceof`. */
+export { InviteRevocationPublishError, RequiredPublishError } from "./revocation.ts";
+
+/**
+ * Thrown when a Banlist write is refused: the rate limit, an unbannable target, a ban the writer cannot vouch for, or a
+ * head that kept changing during the write.
+ */
+export {
+  BanlistHeadChangedError,
+  BanlistRateLimitError,
+  BanlistWriteBlockedError,
+  BanMembersError,
+  type BanMembersOptions,
+  type BanMembersResult,
+} from "./banlist.ts";
+/**
+ * Reported on `diagnostics$` (stage `banlist-reheal`) when a Banlist re-heal gives up or is blocked, or an unban only
+ * holds for this session; see `reason`.
+ */
+export { BanlistReHealError } from "./banlist-reheal.ts";
+export type { BanTargetFailure, BanTargetFailureReason } from "../helpers/banlist.ts";
+/** Thrown by `setPins` when a Pin List write cannot be planned safely; `reason` says why and whether to retry. */
+export { PinListNotReadyError, type PinListNotReadyReason } from "./pins.ts";
+/**
+ * Thrown by a `ConcordCommunity` send (public or private channel) whose message timer ran out before its wrap was
+ * finished; nothing is published. The same class `/helpers` exports, so one `instanceof` check covers both.
+ */
+export { MessageAlreadyExpiredError } from "../helpers/expiration.ts";
 export * from "./client.ts";
+/** The `pinUpkeep` option that `ConcordClient` and `ConcordCommunity` accept; type only, the maintainer stays internal. */
+export type { ConcordPinUpkeepOptions } from "./pin-maintainer.ts";
+/** The schedulePurge options that ConcordClient and ConcordCommunity accept; type only, the purge engine stays internal. */
+export type { ConcordPurgeScheduleOptions } from "./expiration-purge.ts";
+/** Typed background failures reported on `diagnostics$`; the sink that emits them stays internal. */
+export type { ConcordDiagnostic, ConcordDiagnosticBase, ConcordDiagnosticStage } from "./diagnostics.ts";
+
+export * from "./community-list-sync.ts";
+/** The shape `ConcordClient.memberships$` and `memberships()` report; type only, the builders stay internal. */
+export type { ConcordMemberships } from "./community-list-memberships.ts";
+
+export * from "./community-list-fragments.ts";

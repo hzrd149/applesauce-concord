@@ -14,7 +14,10 @@ import {
 // Ensures kind 13302 encrypts with NIP-44 (self-encryption).
 import "../helpers/register.ts";
 
-/** A factory for the kind 13302 Community List (CORD-02 §8). */
+/** A factory for the legacy kind-13302 document.
+ * @deprecated Legacy kind-13302 read/import only. ConcordClient never publishes it and never dual-writes it; current
+ * writes are kind-33302 fragments through ConcordCommunityListSync (the client's joins, leaves and saves).
+ */
 export class CommunityListFactory extends EventFactory<typeof COMMUNITY_LIST_KIND> {
   /** Creates a fresh Community List factory seeded with an empty, self-encrypted document */
   static create(): CommunityListFactory {

@@ -121,7 +121,8 @@ link in `client.invites`.
 3. Builds the bundle from your current join material, the community's folded name and icon, and `creator_npub` set to
    your pubkey.
 4. Signs the kind `33301` event (tag `vsk: 6`) with the link key and publishes it to the community relays. This publish
-   is **fire-and-forget**: `createInvite` does not wait for a relay to accept it.
+   is **fire-and-forget**: `createInvite` does not wait for a relay to accept it; if no relay accepts it, `diagnostics$`
+   reports `invite-bundle-publish` keyed by the link signer pubkey.
 5. Publishes a Control-Plane registry edition adding the link-signer pubkey to your invite registry (CORD-05 §5).
 6. Builds the URL with the community's own relays in the fragment (never your `extraRelays`) and returns a
    `ConcordInviteLink`. When the community belongs to a `ConcordClient`, the link is also recorded in your Invite List.
@@ -173,7 +174,7 @@ community.inviteLinks$.subscribe((links) => console.log(links.size > 0 ? "Public
 - `live$`: links without a tombstone. **Expiry is not applied**, so expired links still appear here.
 - `revoked$`: tombstoned links.
 - `event$`: the `ConcordInviteList` cast (also `client.inviteList$`).
-- `dirty$`: `true` while local changes are unpublished.
+- `dirty$`: `true` while local changes are unpublished, including after a save that no relay accepted.
 - `diagnostics$`: `InviteListDiagnostic` for each malformed entry that was skipped (`field`, `reason`, `entryIndex`).
 - `get(token)`: look up one link by token.
 - `forCommunity(communityId)`: all links for one community.
@@ -181,7 +182,9 @@ community.inviteLinks$.subscribe((links) => console.log(links.size > 0 ? "Public
 - `revoke(tokenOrLink)`: revoke and tombstone (works after leaving, see below).
 - `unlock()` / `refresh()`: decrypt the held list / re-fetch it from relays.
 - `record(link)` / `tombstone(link)` / `save()`: low-level list edits. `save()` publishes only when the plaintext
-  changed.
+  differs from the last list a relay accepted. If the pool throws or no relay accepts it, `client.diagnostics$` reports
+  `invite-list-publish` and `dirty$` turns `true`; nothing is retried on its own, so call `save()` again (for example
+  once relays are reachable) to republish the same links and tombstones.
 
 Each `ConcordInviteLink` has `token`, `signerSk`, `signerPubkey`, `communityId`, `url`, `label?`, `channels?`,
 `createdAt` and `expiresAt?` (both Unix seconds), and `revoked`. `token` and `signerSk` are secrets: never publish them.
@@ -212,7 +215,9 @@ Revocation:
 
 1. Re-posts the bundle coordinate as an empty `vsk: 9` tombstone signed by the stored link key. At least one relay must
    acknowledge it, or the call throws `InviteRevocationPublishError` (exported from `/client`; its `stage` and
-   `responses` say which step failed and what each relay answered).
+   `responses` say which step failed and what each relay answered). It extends `RequiredPublishError`, so
+   `instanceof RequiredPublishError` catches any required-acknowledgment failure, while the invite class and message are
+   unchanged.
 2. While you are still a member, removes the link from your Control-Plane registry (also requires a relay ack, and
    `CREATE_INVITE`). If this step fails for a reason other than a missing ack, the call throws
    `"invite registry unregister failed after bundle publication"`: the bundle is already dead, but the registry entry
@@ -260,7 +265,8 @@ const live = client.invites.forCommunity(community.communityId).filter((link) =>
 await community.refreshInviteBundles(live);
 ```
 
-Refresh is best-effort per link: a link whose granted channel you no longer hold is skipped with a warning, and
+Refresh is best-effort per link: a link whose granted channel you no longer hold is skipped and reported on
+`community.diagnostics$` as `invite-bundle-refresh-skipped`, keyed by the link signer pubkey (never the token), and
 publishes are not awaited.
 
 ## Joining with a link
@@ -288,9 +294,10 @@ community.state$.subscribe((state) => console.log("joined", state.metadata?.name
 6. Runs `validateInviteBundle`: it bounds every field (channels at most 256, relays at most 5, text at most 256 chars,
    and so on), drops unknown keys and checks the owner proof. Failure throws `"invite failed owner verification"`.
 7. Throws `"invite expired"` if expired.
-8. If you are already a member, returns the existing `ConcordCommunity` and publishes nothing. Otherwise it records the
-   membership, starts the engine, publishes a guestbook Join (attributed to `creator_npub`/`label`) and publishes your
-   Community List.
+8. If you are already a member, it re-publishes your guestbook Join with your existing attribution, saves your Community
+   List and returns the existing `ConcordCommunity`, so calling it again finishes a failed join. Otherwise it records
+   the membership, starts the engine, publishes a guestbook Join (attributed to `creator_npub`/`label`) and publishes
+   your Community List.
 
 The joined community uses the bundle's `relays`, or the bootstrap relays if the bundle has none.
 
@@ -413,8 +420,8 @@ s) and `cursorKey`.
 
 `client.joinByBundle(bundle)` runs `validateInviteBundle` (bounds plus owner proof, throwing
 `"invite failed validation"`) and the expiry check, then joins exactly like `joinByLink`. It falls back to the client's
-`relays` if the bundle lists none. Revocation does not apply. If you are already a member, it returns the existing
-community.
+`relays` if the bundle lists none. Revocation does not apply. If you are already a member, it re-publishes your Join
+with your existing attribution, saves your list and returns the existing community.
 
 The client **never auto-joins** a new community from a Direct Invite. It does handle one case automatically: when a
 decrypted Direct Invite targets a community you are **already in** and carries channel keys, those keys are merged into

@@ -35,22 +35,36 @@ of an OR of these bits.
 - **`MANAGE_METADATA`** (`1n << 2`): edit name, description, icon, banner and relay list.
 - **`KICK`** (`1n << 3`): remove a member (they can rejoin with a fresh invite). `kick()` also strips the target's
   roles, which needs `MANAGE_ROLES`.
-- **`BAN`** (`1n << 4`): add/remove members on the banlist; run a Refounding. `ban()` also strips the target's roles,
-  which needs `MANAGE_ROLES`.
+- **`BAN`** (`1n << 4`): add/remove members on the banlist; run a Refounding. `ban()` and `banMembers()` also strip the
+  targets' roles, which needs `MANAGE_ROLES`.
 - **`MANAGE_MESSAGES`** (`1n << 5`): delete other members' messages.
 - **`CREATE_INVITE`** (`1n << 6`): mint invite links (only registries from holders of this bit count toward "public").
 - **`VIEW_AUDIT_LOG`** (`1n << 8`): read the audit log of authority actions.
 - **`MENTION_EVERYONE`** (`1n << 9`): use `@everyone` / `@here`.
-- **`PIN_MESSAGES`** (`1n << 11`): staff capability for Control Plane pins; pin actions are not implemented.
+- **`PIN_MESSAGES`** (`1n << 11`): staff capability for Control Plane pins; see [proven pins](./messaging#proven-pins).
 
 Bit 7 is retired and bits 10 and 12 are reserved by the spec. `ADMIN_PERMS` retains its original nine-bit "admin" role
-mask. Helpers in `@applesauce/concord/helpers`:
+mask and deliberately omits `PIN_MESSAGES`; see [Granting `PIN_MESSAGES`](#granting-pin-messages). Helpers in
+`@applesauce/concord/helpers`:
 
 - `hasPerm(perms, perm)`: true only if `perms` holds **every** bit in `perm` (all-of, safe for multi-bit masks).
 - `permNames(perms)`: the `PermName[]` set in a mask, for display.
 - `parsePermissions(value)`: parse a role's decimal string; malformed input yields `0n`.
 - `isStaffPermissionMask(permissions)`: recognizes any of the six Control Plane staff bits: `MANAGE_ROLES`,
   `MANAGE_CHANNELS`, `MANAGE_METADATA`, `BAN`, `CREATE_INVITE`, or `PIN_MESSAGES`.
+
+### Granting `PIN_MESSAGES`
+
+`ADMIN_PERMS` does not include `PIN_MESSAGES`, on purpose:
+
+- Under CORD-04 §3 a Role granted everything today does not inherit a permission added later, so changing the exported
+  constant would silently add editorial power to every role already built from it.
+- `PIN_MESSAGES` is a staff bit, so its holders receive the control root.
+- A pin makes a message permanently attributable to future members.
+- Automatic [pin upkeep](./messaging#automatic-pin-upkeep) needs at least one online holder of the bit.
+
+Grant it explicitly: add it to an admin role with `ADMIN_PERMS | PERM.PIN_MESSAGES`, or create a dedicated curator role
+with `createRole("Curator", 15, PERM.PIN_MESSAGES)`. The owner can always pin without a Role.
 
 ### Roles, positions and rank
 
@@ -115,7 +129,7 @@ owner-rooted support. Delegations have no fixed depth limit; unresolved cycles g
 dependent authority, and an accepted removal floor prevents stale positive Grants from resurrecting it.
 
 This strict target-rank interpretation follows
-[pinned CORD-04 §§3–5](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/04.md).
+[pinned CORD-04 §§3–5](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/04.md).
 Historical `vac` evidence and possession of `control_root` are separate prerequisites from current permission:
 synchronize the exact Grant coordinate, version and hash, then enforce current owner-rooted support, required bits,
 strict target rank and bans before writing.
@@ -254,8 +268,10 @@ Put non-standard metadata under `custom`. CORD-02 §6 reserves every other top-l
 
 ### Channels
 
-- `createChannel(name, { private? })` (requires `MANAGE_CHANNELS`): returns the new `channel_id`. `private` defaults to
-  `false`. Throws if `name` exceeds its byte cap; otherwise a private channel mints and persists its key first.
+- `createChannel(name, { private?, view? })` (requires `MANAGE_CHANNELS`): returns the new `channel_id`. `private`
+  defaults to `false`. `view: "forum"` creates a forum channel; `"chat"` or nothing creates a chat channel, and any
+  other value throws a `TypeError` before a key is minted. Throws if `name` exceeds its byte cap; otherwise a private
+  channel mints and persists its key first.
 - `deleteChannel(channelId)` (requires `MANAGE_CHANNELS`): terminal; the id is never reused. No-op if the channel is
   unknown.
 - `grantChannelAccess(channels, member)` (requires `MANAGE_CHANNELS`): sends the current key(s) of private channel(s)
@@ -264,7 +280,8 @@ Put non-standard metadata under `custom`. CORD-02 §6 reserves every other top-l
   [Rotating a channel key](#rotating-a-channel-key).
 
 There is no `editChannel` (rename) method on the admin surface. Channel editions are versioned like any other entity,
-but this library only writes creation and deletion.
+but this library only writes creation and deletion. `deleteChannel` keeps every field the library does not know,
+including a `view` value it does not recognise, so a deleted channel still reads back as another client wrote it.
 
 ```ts
 import type { ConcordCommunity } from "@applesauce/concord/client";
@@ -274,6 +291,7 @@ declare const alice: string;
 
 const announcements = await community.admin.createChannel("announcements");
 const mods = await community.admin.createChannel("mod-room", { private: true });
+const forum = await community.admin.createChannel("ideas", { view: "forum" });
 
 // Give Alice the private channel's key
 await community.admin.grantChannelAccess(mods, alice);
@@ -342,10 +360,10 @@ permissions with `canDo`/`can$`; holding `control.signing` is a separate capabil
 For split epochs, `grantRoles(member, roleIds)` attaches fresh recipient-only NIP-44 `control_wrap` ciphertext whenever
 the resulting supported Roles confer any of `MANAGE_ROLES`, `MANAGE_CHANNELS`, `MANAGE_METADATA`, `BAN`, `CREATE_INVITE`
 or `PIN_MESSAGES`. Role names do not classify staff. `KICK` and `MANAGE_MESSAGES` alone do not qualify; `PIN_MESSAGES`
-is recognized at bit 11 for delivery only, with pin actions still deferred. Ordinary-only and legacy Grants omit
-delivery. The sender needs its held control root, a NIP-44-capable identity signer, current verified `MANAGE_ROLES`
-authority and the strict Role/target rank checks. Reissuing the same role set creates fresh delivery for recovery; do
-not send the root in an ordinary invite.
+is recognized at bit 11 for delivery only, including Pin List editions. Ordinary-only and legacy Grants omit delivery.
+The sender needs its held control root, a NIP-44-capable identity signer, current verified `MANAGE_ROLES` authority and
+the strict Role/target rank checks. Reissuing the same role set creates fresh delivery for recovery; do not send the
+root in an ordinary invite.
 
 The engine processes its selected verified own Grant from backfill after reaching live state and from live updates. It
 requires current unbanned, unsuspended staff support and decrypts against the authenticated Grant seal author. The
@@ -364,34 +382,109 @@ authority and strict rank; a root retained after revocation does not authorize s
 
 - `kick(member)` (requires `KICK`, `MANAGE_ROLES` and outranking the target): revokes all their roles (Grant with `[]`),
   then publishes a Kick to the guestbook. They may rejoin with a new invite.
-- `ban(member)` (requires `BAN`, `MANAGE_ROLES` and outranking the target): adds them to the banlist, then revokes all
-  their roles. Banned members are removed from `members$`.
-- `unban(member)` (requires `BAN`): removes them from the banlist. Roles stripped by `ban` are **not** restored.
+- `banMembers(members, { refound? })` (requires `BAN`, `MANAGE_ROLES` and strictly outranking every target): bans
+  several members in one Banlist edition. It validates every target first. If any target is an invalid key, the owner,
+  yourself, someone you do not outrank, or someone whose roles you cannot strip, it throws `BanMembersError` and
+  publishes nothing. `error.failures` lists each `{ member, reason }`, where `reason` is one of `"invalid-key"`,
+  `"owner"`, `"self"`, `"not-outranked"`, `"cannot-strip-roles"`, `"refounding-pending"` or `"refounding-blocked"`
+  (below). On success it publishes one Banlist edition, then revokes the roles of each target that holds any, and with
+  `refound: true` runs one Refounding that excludes every target and keeps everyone else. It resolves
+  `{ banned, refounding }`, where `banned` holds the lowercased keys. If a stored, unfinished Refounding would resume
+  instead and still deliver the new root to a target, `refound: true` throws `BanMembersError` with `reason`
+  `"refounding-pending"` for those targets and publishes nothing. Finish that Refounding with `refound()` first, then
+  ban again. If the stored Refounding is one `refound()` refuses to finish (it is blocked, it belongs to another epoch,
+  or the Control state it was prepared against has changed), no new Refounding can run, so `refound: true` refuses every
+  target with `reason` `"refounding-blocked"` and publishes nothing. Remove that record with
+  `admin.discardPendingRefounding()` and ban again, or ban with `refound: false`; see
+  [Clearing a stored Refounding that cannot finish](#clearing-a-stored-refounding-that-cannot-finish).
+- `ban(member)` is `banMembers([member])` without a Refounding. It still rejects with an error that mentions the outrank
+  or `BAN` requirement when you may not ban that member. Banned members are removed from `members$`.
+- `unban(member)` (requires `BAN` and strictly outranking the member, as banning does): removes them from the banlist.
+  The owner can unban anyone. Anyone else who does not outrank the member gets a `BanlistWriteBlockedError` whose
+  `reason` is `"not-outranked"`, and nothing is published. Roles stripped by a ban are **not** restored.
+
+Every Banlist write follows the same rules:
+
+- Writes on one community run one at a time in call order, each building on the list the previous write produced, so two
+  `ban` calls made together keep both bans. The last call per member wins: an `unban` queued after a `ban` leaves the
+  member unbanned. A write whose Banlist head changes while it publishes is planned again once; if the head changes
+  again it rejects with `BanlistHeadChangedError` and publishes nothing, so retry.
+- At most 10 Banlist editions are written per minute per community, counting writes still queued. Beyond that the call
+  rejects at once with `BanlistRateLimitError` (`retryAfterMs`, `limit`, `windowMs`) and never waits.
+- Each write waits for at least one relay to accept the edition. If none does, the call rejects with
+  `RequiredPublishError` (`stage` is `"banlist publication"`) and nothing changes locally, so a failed ban is never
+  shown as banned.
+- A write never silently lifts a ban it cannot vouch for. If the list you would publish keeps a ban of a more senior
+  member's target that you do not outrank, the call rejects with `BanlistWriteBlockedError` (`members`, and `reason`
+  `"unvouched-entries"`) instead of publishing a list in which that ban would stop taking effect. A more senior member
+  has to make that write.
+- One Banlist edition fits about 880 members (the 65,535-byte envelope limit). A larger batch is rejected before
+  anything is published, so split it.
+
+#### Ban re-heal
+
+When another admin edits the Banlist at the same moment as you, one of the two editions wins and the other's additions
+drop out of the list. Your client puts a ban it published back on top of the winning list on its own:
+
+- It acts about a second later for a ban made in this session, and after 5 to 30 seconds for a ban it finds in its own
+  history after a restart or from another of your devices, so that device usually heals first.
+- Only the account that published a ban re-applies it, never other admins.
+- It checks everything again when it fires. It never re-adds a member you unbanned or that someone else removed on
+  purpose, and it never lifts a ban. An `unban` call counts as soon as you make it, so even an unban that was
+  rate-limited, refused by every relay or blocked stops this session from re-adding the member, including a
+  re-application already waiting behind another write or on your signer.
+- It gives up on a ban after three re-applications of it and reports a `BanlistReHealError` with `reason`
+  `"non-convergence"` on `diagnostics$` (stage `banlist-reheal`, with the Banlist head hash as `key`). It refuses with
+  `reason` `"blocked"` instead of carrying a ban you cannot vouch for, and publishes nothing.
+- It shares the 10-per-minute Banlist limit but waits for a free slot instead of failing. If your own Banlist writes
+  keep the window full through five such waits in a row (the count restarts whenever a re-application of that ban goes
+  out), it gives up on that ban and reports `reason` `"rate-limited"`. A re-application that no relay accepts is retried
+  a few times and then reported once as `duty-exhausted` with `duty` `banlist-reheal`.
+- It stops on demotion, on losing rank over the member, on dissolution, on `dispose()`, while a Refounding you started
+  is running, and when a Refounding is adopted (a ban lost before a Refounding is not re-applied afterwards).
+- Nothing is stored, so after a restart only your newest Banlist edition is considered. Unbanning a member who is no
+  longer on the Banlist but whom that edition still adds republishes the current list unchanged, so a restart cannot
+  revive the ban. If that republish would carry a ban you cannot vouch for, `unban()` still resolves without publishing
+  and reports a `BanlistReHealError` with `reason` `"unban-not-durable"`: this session never re-adds the member, but a
+  restart may.
+
+Drafted upstream question on mixed-rank carry-forward (not yet filed with the CORD authors): CORD-04 §4 does not say how
+a writer should treat carried-forward Banlist entries whose original signer outranks the new head's signer. This library
+refuses such a write rather than dropping the entries: an ordinary Banlist write rejects with `BanlistWriteBlockedError`
+(`reason` `"unvouched-entries"`), and a re-application reports a `BanlistReHealError` with `reason` `"blocked"` on
+`diagnostics$`. In both cases nothing is published. Proposed question: may a lower-ranked writer carry such entries
+forward unchanged?
+
+Banning a member who curated pins does not republish the channel's Pin List: readers fall back to the last list written
+by someone still allowed to pin, and your next `setPins` replaces it. See [Writing pins](./messaging#writing-pins).
+
+A Ban is cooperative moderation. Honest clients drop a banned member's events and refuse their rejoin, but a banned
+member keeps every key they already hold and can keep decrypting new traffic. Only a Refounding removes read access
+cryptographically (and `rotateChannel` for a private channel). With `refound: true`, private channels stay readable to
+the excluded members unless you also rotate them, a stored unfinished Refounding that would still reach a target is
+refused before anything is published (see above), and if the Refounding fails the ban stays published and `refound()`
+can be called again to resume.
 
 `kick` and `ban` throw before publishing anything if you lack `KICK`/`BAN`, do not strictly outrank the target, or lack
 `MANAGE_ROLES` for the role-revoking Grant both of them publish. Gate both actions on `MANAGE_ROLES` as well, for
 example `canModerate$(member, PERM.KICK | PERM.MANAGE_ROLES)`.
 
 Neither one cuts off access to keys. A kicked or banned member still holds the community root and every private-channel
-key they had, so they can keep decrypting new traffic. Also, a kicked (not banned) member reappears in `members$` as
-soon as they post something newer than the Kick. To actually remove read access, follow up with a key rotation:
+key they had. Also, a kicked (not banned) member reappears in `members$` as soon as they post something newer than the
+Kick. To actually remove read access, follow up with a key rotation, or ban with `refound: true`:
 
 - the community root: [`refound`](#refounding)
 - a single private channel: [`rotateChannel`](#rotating-a-channel-key)
 
 ```ts
 import type { ConcordCommunity } from "@applesauce/concord/client";
-import { firstValueFrom } from "rxjs";
 
 declare const community: ConcordCommunity;
-declare const spammer: string;
+declare const spammers: string[];
 
-await community.admin.ban(spammer);
-
-// Enforce: rotate the root and deliver the new key to everyone except the banned member
-const members = await firstValueFrom(community.members$);
-const result = await community.admin.refound({ keep: [...members], exclude: [spammer] });
-console.log("now at epoch", result.epoch);
+// Ban everyone in one edition, then rotate the root and deliver the new key to everyone else
+const { banned, refounding } = await community.admin.banMembers(spammers, { refound: true });
+console.log("banned", banned.length, "now at epoch", refounding?.epoch);
 ```
 
 To leave a community yourself, prefer `client.leave(communityId)`. It calls `community.leave()` (publishes a Leave to
@@ -462,7 +555,7 @@ new public control address in a **104-byte base blob**; only verified current st
 classification uses the owner or verified current, unbanned and unsuspended support for any of the six Control-writing
 bits listed above. Every new base rotation upgrades to split keys; a historical 72-byte base blob remains readable but
 is never newly generated. These forms and the upgrade boundary follow
-[pinned CORD-06 §§1–3](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/06.md).
+[pinned CORD-06 §§1–3](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/06.md).
 
 Refounding requires held current control signing capability as well as current authority. A split member gets
 `control signing capability unavailable` before signer, storage or publication calls. Preparation captures material,
@@ -470,9 +563,8 @@ exact support, recipient classification, target ranks and channel scope, and abo
 storage await. A stale operation that already reached storage stays explicitly blocked. Reads continue, and a selected
 authenticated own-Grant delivery can restore a missing signer as described under [Grants](#grants). Independent
 private-channel rotations remain 72-byte scoped operations. Material with neither split field retains its historical
-derivation for reads; archived legacy rekeys do not prevent reading a split tip. These transition guarantees do not
-imply complete current-CORD coverage; pins, disappearing messages and expanded voice/video remain outside this
-remediation.
+derivation for reads; archived legacy rekeys do not prevent reading a split tip. For what the library provides for audio
+and video, see [Audio and video](./audio-video).
 
 A **Refounding** (CORD-06 §3) rotates the community root: it mints a new root at epoch `root_epoch + 1` and delivers it
 only to the members you keep. It is the enforcement step behind a ban. Excluded members cannot derive the new epoch's
@@ -530,8 +622,9 @@ cannot survive a process restart. See [durable adoption](./client#durable-base-a
 
 Recovery authenticates the original envelopes, actor, epoch, continuity and complete key pair, and recomputes evidence
 for the captured relay set. Current authority and staff recipient classification are checked before resumed batches;
-stale prepared work remains blocked with its signed bytes intact. Authentic historical version-1 legacy operations
-resume their original 72-byte artifacts; the next fresh Refounding always emits split material.
+stale prepared work remains blocked with its signed bytes intact until you
+[discard it](#clearing-a-stored-refounding-that-cannot-finish). Authentic historical version-1 legacy operations resume
+their original 72-byte artifacts; the next fresh Refounding always emits split material.
 
 `PendingRefoundingStore.load()` authenticates stored wire and material; a standalone load has no live roster and cannot
 establish current authority. The owning community rechecks exact `vac`, current permissions, target ranks and staff
@@ -564,6 +657,33 @@ try {
     }
     // Calling refound() again later resumes this same rotation
   } else throw err;
+}
+```
+
+### Clearing a stored Refounding that cannot finish
+
+A stored Refounding blocks every new one: each `refound()` call resumes it instead. When `refound()` refuses to finish
+it, it rejects every time, until you remove the record with `community.admin.discardPendingRefounding()` (also available
+as `community.discardPendingRefounding()`). `refound()` refuses a stored Refounding when:
+
+- the record is marked blocked: it went stale after it reached storage, so it must never resume automatically;
+- it belongs to another epoch, because the community has since moved on through other Refoundings;
+- the Control state it was prepared against (roles, grants, bans, channels or verified heads) has changed since.
+
+`discardPendingRefounding()` waits for any running `refound()`, removes the record only in those cases, and resolves
+`true`. It resolves `false`, and keeps the record, when there is none or when `refound()` can still finish it; call
+`refound()` to finish that one. A removal is reported on `diagnostics$` with stage `refounding-discarded`, the record's
+`rotationId` as `key` and a `reason` of `blocked`, `other-epoch` or `preparation-changed`. Anything the discarded
+operation already published stays on the relays, so start a new Refounding afterwards when its purpose still applies.
+
+```ts
+import type { ConcordCommunity } from "@applesauce/concord/client";
+
+declare const community: ConcordCommunity;
+declare const keep: string[];
+
+if (await community.admin.discardPendingRefounding()) {
+  await community.admin.refound({ keep });
 }
 ```
 
@@ -628,7 +748,10 @@ community.rotationDiagnostics$.subscribe((d) => {
 `dissolve()` publishes the dissolution marker. It is **owner only** (it throws for anyone else) and **irreversible**.
 The marker uses a plaintext seal on an epoch-independent plane, so every member sees it no matter which epoch they are
 on. Afterwards `dissolved$` emits `true` and `status$` reports phase `"dissolved"`. Clients ignore dissolution markers
-signed by anyone other than the owner.
+with the wrong owner, kind, community ID or chainless shape. A valid marker stops subscriptions, writes and epoch
+adoption; held history remains readable and a member can still delete their own retained messages. Configure durable
+`storage` to retain the verified signed tombstone across restarts. Old zero-ID markers no longer qualify: the owner must
+call `dissolve()` again to publish a bound marker.
 
 ```ts
 import type { ConcordCommunity } from "@applesauce/concord/client";
@@ -645,7 +768,7 @@ if (community.pubkey === community.material.owner) await community.admin.dissolv
 `{ plane: "control" | "guestbook" | "dissolved" }` or `{ plane: "channel", channelId }`. The admin methods use it
 internally. Use it only for documents the admin surface does not cover, and build the rumor with the
 [factories](../reference/operations-factories). For channel content, prefer `sendEvent`, which adds the channel binding
-tags. Options: `plaintext` (plaintext seal, needed for control editions so a Refounding can re-wrap them), `ephemeral`,
+tags. Options: `plaintext` (defaults to the required plane policy and rejects conflicting values), `ephemeral`,
 `ephemeralSk`, `requiredAckStage`. The fold applies the same authority rules to whatever you publish this way.
 
 ## See also

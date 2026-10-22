@@ -1,5 +1,6 @@
 import { setHiddenContentEncryptionMethod } from "applesauce-core/helpers";
 import { COMMUNITY_LIST_KIND } from "./community-list.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND } from "./community-list-wire.ts";
 import { INVITE_LIST_KIND } from "./invite-list.ts";
 
 // Both lists are replaceable documents a user encrypts to themselves (CORD-02 §8,
@@ -7,3 +8,5 @@ import { INVITE_LIST_KIND } from "./invite-list.ts";
 // not general encrypted-to-a-pubkey content.
 setHiddenContentEncryptionMethod(COMMUNITY_LIST_KIND, "nip44");
 setHiddenContentEncryptionMethod(INVITE_LIST_KIND, "nip44");
+
+setHiddenContentEncryptionMethod(COMMUNITY_LIST_FRAGMENT_KIND, "nip44");

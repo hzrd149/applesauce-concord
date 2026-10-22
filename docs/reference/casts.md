@@ -10,21 +10,23 @@ and `concordInviteList$` getters to `User`. See [entrypoints](./entrypoints#impo
 
 Casts are applesauce v7 `EventCast`s: they wrap an event that lives in an applesauce `EventStore` and use that store for
 their reactive getters. They are not models, and they do not touch the per-plane rumor stores described in
-[Models](./models). With `ConcordClient`, you normally get them ready-made from `client.communityList$` and
-`client.inviteList$` (see [the client guide](../guide/client)).
+[Models](./models). With `ConcordClient`, you normally get the Invite List ready-made from `client.inviteList$`; read
+the user's current Community List from `client.memberships$` instead of the legacy `client.communityList$` cast (see
+[the client guide](../guide/client)).
 
 Use the explicit `ConcordCommunityListUser` and `ConcordInviteListUser` interfaces for these getters; importing the
 barrel does not augment the published `User` type. Community List material may retain `control_pk` for reading while
 omitting `control_root`: the cast reveals what the owner stored, and possession or list membership is not staff
-authority. Keep holder-only control secrets in the owning user's encrypted storage. This library uses the single
-replaceable kind-13302 list rather than the newer upstream fragmented list scheme.
+authority. Keep holder-only control secrets in the owning user's encrypted storage. `ConcordCommunityList` wraps the
+legacy kind-13302 list, which the client only reads to import an old list; it publishes the newer kind-33302 fragments
+and never a 13302 list, so use `client.memberships$` to read current memberships.
 
 ## Overview
 
 - `ConcordCommunityList`
-  - Wraps: kind 13302 replaceable, self-encrypted.
+  - Wraps: legacy kind 13302 replaceable, self-encrypted. Deprecated read/import-only surface.
   - Unlock with: `unlock(signer)`, the user's NIP-44 signer.
-  - Reached from: `client.communityList$` or `user.concordCommunityList$`.
+  - Reached from: `client.communityList$` (deprecated) or `user.concordCommunityList$`.
 - `ConcordInviteList`
   - Wraps: kind 13303 replaceable, self-encrypted.
   - Unlock with: `unlock(signer)`, the user's NIP-44 signer.
@@ -144,7 +146,7 @@ declare const pubkey: string;
 
 const user = castUser(pubkey, eventStore) as ConcordCommunityListUser;
 user.concordCommunityList$.subscribe(async (list) => {
-  if (!list) return; // no kind 13302 in the store yet
+  if (!list) return; // no legacy kind 13302 in the store yet
   if (!list.unlocked) await list.unlock(signer); // the observables below emit again
 });
 user.concordCommunityList$.subscribe((list) => console.log(list?.liveCommunities));

@@ -18,4 +18,13 @@ describe("EditFactory", () => {
     const edit = await bindToChannel("chan", 1)(await EditFactory.create("target", "new text"));
     expect(checkChatBinding(edit.tags, "chan", 1)).toBe(true);
   });
+
+  it("EditFactory.create carries the target kind as a k tag when given (D-07)", async () => {
+    const typed = await EditFactory.create("target", "t", 1111);
+    expect(typed.tags).toContainEqual(["e", "target"]);
+    expect(typed.tags.filter((tag) => tag[0] === "k")).toEqual([["k", "1111"]]);
+
+    const untyped = await EditFactory.create("target", "t");
+    expect(untyped.tags.some((tag) => tag[0] === "k")).toBe(false);
+  });
 });

@@ -2,7 +2,7 @@
   "name": "@applesauce/concord",
   "version": "0.1.0",
   "license": "MIT",
-  "description": "Concord protocol (CORD-01…CORD-06) helpers, operations, factories, casts, models, and a reactive client for Discord-style end-to-end-encrypted Nostr communities.",
+  "description": "Concord protocol (CORD-01 to CORD-08; CORD-07 key and transport primitives only) helpers, operations, factories, casts, models, and a reactive client for Discord-style end-to-end-encrypted Nostr communities.",
   "exports": {
     ".": "./src/index.ts",
     "./helpers": "./src/helpers/index.ts",
@@ -28,6 +28,7 @@
     "applesauce-loaders": "npm:applesauce-loaders@^7/",
     "applesauce-loaders/": "npm:/applesauce-loaders@^7/",
     "rxjs": "npm:rxjs@^7.8.2",
+    "@noble/ciphers/": "npm:/@noble/ciphers@^2.1.1/",
     "@noble/curves/": "npm:/@noble/curves@^2.2.0/",
     "@noble/hashes/": "npm:/@noble/hashes@^2.2.0/",
     "@scure/base": "npm:@scure/base@^2.2.0"
@@ -35,17 +36,17 @@
   "tasks": {
     "test": "deno test --allow-read=src --allow-env=DEBUG,TERM",
     "check": "deno check src/",
-    "doc:lint": "deno run --allow-read=deno.json,deno.lock,src,node_modules,.artifacts --allow-write=.artifacts --allow-net=127.0.0.1 --allow-run=deno src/__tests__/doc-lint.ts",
     "lint": "deno lint",
     "fmt": "deno fmt",
     "docs:dev": "deno task --cwd docs dev",
     "docs:build": "deno task --cwd docs build",
+    "release:check": "deno task check && deno task lint && deno fmt --check && deno task test && deno task docs:build && deno publish --dry-run",
     "publish": "deno publish"
   },
   "nodeModulesDir": "manual",
   "fmt": {
     "lineWidth": 120,
-    "exclude": [".planning/", ".artifacts/", "docs/.vitepress/cache/", "docs/.vitepress/dist/"]
+    "exclude": [".planning/", ".artifacts/", ".claude/", "docs/.vitepress/cache/", "docs/.vitepress/dist/"]
   },
   "lint": {
     "rules": {
@@ -53,7 +54,17 @@
     }
   },
   "publish": {
-    "exclude": [".planning/", ".artifacts/", "docs/", "deno.lock", "package.json", "src/**/__tests__/"]
+    "exclude": [
+      ".planning/",
+      ".artifacts/",
+      ".claude/",
+      "docs/",
+      "deno.lock",
+      "package.json",
+      "AGENTS.md",
+      "CLAUDE.md",
+      "src/**/__tests__/"
+    ]
   },
   "test": {
     "sanitizeOps": true,

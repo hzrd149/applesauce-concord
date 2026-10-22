@@ -15,7 +15,7 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { ConcordClient } from "../client.ts";
 import { memoryStorage } from "../storage.ts";
-import { COMMUNITY_LIST_KIND, parseCommunityList } from "../../helpers/community-list.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "../../helpers/community-list-wire.ts";
 import { getInviteBundle, INVITE_BUNDLE_KIND, parseInviteLink } from "../../helpers/invite-bundle.ts";
 
 // The invite-link fragment is a custom byte-packed, base64url-encoded format
@@ -235,7 +235,7 @@ describe("ConcordClient extra-relays lifecycle canary (D-05)", () => {
 
       const listEvent = publishes
         .map((p) => p.event)
-        .filter((e) => e.kind === COMMUNITY_LIST_KIND && e.pubkey === pubkey1)
+        .filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND && e.pubkey === pubkey1)
         .at(-1);
       expect(listEvent).toBeDefined();
       const listPlaintext = await signer1.nip44!.decrypt(pubkey1, listEvent!.content);
@@ -296,11 +296,11 @@ describe("ConcordClient extra-relays targeted per-write assertions (D-05)", () =
     try {
       const listEvent = publishes
         .map((p) => p.event)
-        .filter((e) => e.kind === COMMUNITY_LIST_KIND && e.pubkey === pubkey1)
+        .filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND && e.pubkey === pubkey1)
         .at(-1);
       expect(listEvent).toBeDefined();
       const plaintext = await signer1.nip44!.decrypt(pubkey1, listEvent!.content);
-      const parsed = parseCommunityList(plaintext);
+      const parsed = decodeCommunityListFragment(plaintext);
       expect(parsed.entries.length).toBeGreaterThan(0);
       const entry = parsed.entries.find((c) => c.community_id === community1.communityId);
       expect(entry).toBeDefined();

@@ -6,6 +6,8 @@
 // owner (proven by community_id) and resolved outward, so the roster is folded
 // owner-first to break the apparent circularity (CORD-04 §1).
 
+import { getEventHash } from "applesauce-core/helpers/event";
+import type { Rumor } from "../types.ts";
 import { PERM, VSK } from "../types.ts";
 import type {
   ChannelKey,
@@ -25,11 +27,27 @@ import { hasPerm, resolveStanding } from "./permissions.ts";
 import { targetSupportReady } from "./authority-support.ts";
 import { isHexKey } from "applesauce-core/helpers/string";
 import { hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { banlistLocator, editionHash, grantLocator, inviteLinksLocator } from "./crypto.ts";
+import { banlistLocator, editionHash, grantLocator, inviteLinksLocator, pinsLocator } from "./crypto.ts";
 import { type EditionPin, resolveEditionPin } from "./editions.ts";
 
 /** Concord control-plane edition kind (CORD-04). */
 export const CONTROL_KIND = 3308;
+
+/** Validate the exact chainless community binding of an authenticated tombstone (CORD-02 §9).
+ * Callers must authenticate the enclosing owner-signed plaintext seal first.
+ */
+export function isDissolution(rumor: Rumor, material: Pick<JoinMaterial, "community_id" | "owner">): boolean {
+  try {
+    return /^[0-9a-f]{64}$/.test(material.community_id) && material.community_id !== "00".repeat(32) &&
+      rumor.kind === CONTROL_KIND && rumor.pubkey === material.owner && rumor.content === "" &&
+      rumor.id === getEventHash(rumor) && rumor.tags.length === 2 &&
+      rumor.tags.every((tag) => tag.length === 2) &&
+      rumor.tags.some((tag) => tag[0] === "vsk" && tag[1] === "10") &&
+      rumor.tags.some((tag) => tag[0] === "eid" && tag[1] === material.community_id);
+  } catch {
+    return false;
+  }
+}
 
 /** A Community folds only the 100 lowest `role_id`s, ignoring the rest (CORD-04 §2). */
 export const MAX_ROLES = 100;
@@ -448,10 +466,16 @@ export function foldControl(
     try {
       body = JSON.parse(edition.content);
     } catch {
-      continue;
+      if (edition.vsk !== VSK.PINS) continue;
     }
     const c: Candidate = { edition, pins: [] };
     switch (edition.vsk) {
+      case VSK.PINS:
+        // CORD-04 §7: content-level failures never refuse the edition or split its chain.
+        if (!parsed.some((channel) => channel.vsk === VSK.CHANNEL && pinsLocator(cid, channel.eid) === edition.eid)) {
+          continue;
+        }
+        break;
       case VSK.ROLE:
         if (!roleIds.includes(edition.eid) || !isCustomRecord(body)) continue;
         c.role = roleDocument(body, edition.eid);
@@ -593,6 +617,8 @@ export function foldControl(
       case VSK.ROLE:
       case VSK.GRANT:
         return PERM.MANAGE_ROLES;
+      case VSK.PINS:
+        return PERM.PIN_MESSAGES;
       case VSK.METADATA:
         return PERM.MANAGE_METADATA;
       case VSK.CHANNEL:
@@ -803,6 +829,8 @@ export function foldControl(
             ));
       case VSK.GRANT:
         return historical.has(c) && hasPerm(s.permissions, PERM.MANAGE_ROLES) && grantRank(c, s);
+      case VSK.PINS:
+        return hasPerm(s.permissions, PERM.PIN_MESSAGES);
       case VSK.METADATA:
         return hasPerm(s.permissions, PERM.MANAGE_METADATA);
       case VSK.CHANNEL:

@@ -5,6 +5,7 @@
 import { safeParse, setCachedValue } from "applesauce-core/helpers";
 import { kinds, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { nip44 } from "applesauce-core/helpers/encryption";
+import { assertEnvelopeCap } from "./caps.ts";
 import { rumorMs } from "./stream.ts";
 import type { DecodedEvent, RawEvent, Rumor } from "../types.ts";
 
@@ -36,7 +37,9 @@ export const BACKFILL_KINDS: number[] = [GIFT_WRAP_KIND];
 export function getWrapSeal(wrap: RawEvent, convKey: Uint8Array): NostrEvent | null {
   if (wrap.kind !== GIFT_WRAP_KIND && wrap.kind !== EPHEMERAL_GIFT_WRAP_KIND) return null;
   try {
-    const seal = safeParse<NostrEvent>(nip44.decrypt(wrap.content, convKey));
+    const json = nip44.decrypt(wrap.content, convKey);
+    assertEnvelopeCap(json);
+    const seal = safeParse<NostrEvent>(json);
     if (!seal) return null;
     if (seal.kind !== ENCRYPTED_SEAL_KIND && seal.kind !== PLAINTEXT_SEAL_KIND) return null;
     // The seal must be a valid, author-signed event. Verify through the swappable
@@ -60,6 +63,7 @@ export function getSealRumor(seal: NostrEvent, convKey: Uint8Array): Rumor | nul
   if (seal.kind !== ENCRYPTED_SEAL_KIND && seal.kind !== PLAINTEXT_SEAL_KIND) return null;
   try {
     const json = seal.kind === PLAINTEXT_SEAL_KIND ? seal.content : nip44.decrypt(seal.content, convKey);
+    assertEnvelopeCap(json);
     const rumor = safeParse<Rumor>(json);
     if (!rumor) return null;
     // Author binding: the rumor must be authored by the same key that sealed it.

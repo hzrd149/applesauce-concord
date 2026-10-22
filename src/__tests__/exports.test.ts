@@ -11,32 +11,48 @@ import * as factories from "../factories/index.ts";
 import * as casts from "../casts/index.ts";
 import * as models from "../models/index.ts";
 import * as client from "../client/index.ts";
+import type { ConcordMemberships, ConcordPurgeScheduleOptions } from "../client/index.ts";
 
 describe("concord exports", () => {
-  it("root barrel exports exactly its 31 pinned symbols", () => {
+  it("root barrel exports exactly its 47 pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",
+      "BanMembersError",
+      "BanlistHeadChangedError",
+      "BanlistRateLimitError",
+      "BanlistReHealError",
+      "BanlistWriteBlockedError",
+      "COMMUNITY_LIST_EVENT_MAX_BYTES",
       "Casts",
+      "CommunityListFragments",
+      "CommunityListUnknownError",
       "ConcordClient",
+      "ConcordClientDisposedError",
+      "ConcordClientNotStartedError",
       "ConcordCommunity",
       "ConcordCommunityAdmin",
       "ConcordCommunityAdminInvites",
+      "ConcordCommunityListSync",
       "ConcordInviteManager",
       "ConcordPrivateChannel",
       "Factories",
       "Helpers",
       "InviteRevocationPublishError",
       "InviteWatcher",
+      "MessageAlreadyExpiredError",
       "MissingChannelKeyError",
       "Models",
       "Operations",
       "PERM",
+      "PinListNotReadyError",
       "RefoundingPublicationError",
+      "RequiredPublishError",
       "Storage",
       "StreamSigners",
       "VSK",
       "buildChain",
       "channelLiveAuthors",
+      "communityListFragmentIndex",
       "decodeReceivedWrap",
       "evaluateCommonRelayCoverage",
       "logger",
@@ -45,11 +61,12 @@ describe("concord exports", () => {
       "syncChannelEpochs",
       "syncEpoch",
       "syncEpochs",
+      "unionCommunityList",
       "verifyReceiveEnvelope",
     ]);
   });
 
-  it("helpers barrel exports exactly its 203 pinned symbols", () => {
+  it("helpers barrel exports exactly its 238 pinned symbols", () => {
     expect(Object.keys(helpers).sort()).toEqual([
       "BACKFILL_KINDS",
       "BLOB_POINTER_FIELD_RULES",
@@ -57,16 +74,19 @@ describe("concord exports", () => {
       "CHANNEL_KEY_FOLD_DISPOSITION",
       "CHANNEL_KEY_STRIPPED_FIELDS",
       "CHANNEL_METADATA_FOLD_RULES",
+      "COMMUNITY_LIST_FRAGMENT_KIND",
       "COMMUNITY_LIST_KIND",
       "COMMUNITY_LIST_MAX_MEMBERSHIPS",
       "CONTROL_KIND",
       "CommunityListSymbol",
+      "DEFAULT_EDITION_LINEAGE_DEPTH",
       "DESCRIPTION_MAX_BYTES",
       "DIRECT_INVITE_INDEX",
       "DIRECT_INVITE_KIND",
       "DirectInviteBundleSymbol",
       "EDIT_KIND",
       "ENCRYPTED_SEAL_KIND",
+      "ENVELOPE_MAX_BYTES",
       "EPHEMERAL_GIFT_WRAP_KIND",
       "EditTargetPointerSymbol",
       "ExtraRelays",
@@ -91,10 +111,14 @@ describe("concord exports", () => {
       "JOIN_VERB",
       "KICK_KIND",
       "LEAVE_VERB",
+      "LEGACY_COMMUNITY_LIST_KIND",
       "LIST_MAX_BYTES",
       "MAX_ROLES",
       "MediaAttachmentError",
+      "MessageAlreadyExpiredError",
       "NAME_MAX_BYTES",
+      "PIN_LIST_MAX_BYTES",
+      "PIN_LIST_MAX_ENTRIES",
       "PLAINTEXT_SEAL_KIND",
       "REKEY_BLOBS_PER_EVENT",
       "REKEY_KIND",
@@ -104,6 +128,8 @@ describe("concord exports", () => {
       "SNAPSHOT_CHUNK",
       "SNAPSHOT_KIND",
       "STOCK_RELAYS",
+      "SUBJECT_MAX_BYTES",
+      "TIMER_NOTICE_KIND",
       "TYPING_KIND",
       "UnsupportedMediaAttachmentAlgorithmError",
       "VOICE_PRESENCE_KIND",
@@ -111,6 +137,8 @@ describe("concord exports", () => {
       "addChannelKey",
       "assertBaseRotationSupported",
       "assertByteCap",
+      "assertEnvelopeCap",
+      "assertSubject",
       "banlistLocator",
       "base64ToBytes",
       "baseRekeyGroupKey",
@@ -126,8 +154,10 @@ describe("concord exports", () => {
       "channelGroupKey",
       "channelKeyFor",
       "channelRekeyGroupKey",
+      "channelViewMode",
       "checkChatBinding",
       "checkContinuity",
+      "classifyEditionLineage",
       "classifyRotationAuthority",
       "communityId",
       "communityListByteSize",
@@ -138,10 +168,13 @@ describe("concord exports", () => {
       "controlKeyFor",
       "controlSignerGroupKey",
       "createCommunity",
+      "createPinProof",
       "currentBaseRekeys",
       "decodeBaseWrappedKey",
+      "decodeCommunityListFragment",
       "decodeControlRootDelivery",
       "decodeFragment",
+      "decodeLegacyCommunityList",
       "decodeWrap",
       "decodeWrapCached",
       "decodeWrappedKey",
@@ -149,12 +182,18 @@ describe("concord exports", () => {
       "deriveChannelKeys",
       "deriveConcordKeys",
       "deriveKeys",
+      "describePinList",
       "directInviteFilter",
+      "displaySubject",
       "dissolvedGroupKey",
+      "editionAdditions",
       "editionHash",
       "encodeBaseWrappedKey",
+      "encodeCommunityListFragment",
+      "encodeCommunityListSnapshot",
       "encodeControlRootDelivery",
       "encodeFragment",
+      "encodePinList",
       "encodeWrappedKey",
       "encryptBundle",
       "epochKeyCommitment",
@@ -177,6 +216,7 @@ describe("concord exports", () => {
       "getLiveCommunities",
       "getLiveInvites",
       "getSealRumor",
+      "getSubject",
       "getWrapRumor",
       "getWrapSeal",
       "grantLocator",
@@ -192,10 +232,12 @@ describe("concord exports", () => {
       "isCommunityLive",
       "isCurrentStaff",
       "isDirectInviteUnlocked",
+      "isDissolution",
       "isInviteBundleRevoked",
       "isInviteBundleUnlocked",
       "isInviteListUnlocked",
       "isInviteLive",
+      "isRumorExpired",
       "isSafeInviteRelayURL",
       "isStaffPermissionMask",
       "isStrictlyLowerKey",
@@ -213,7 +255,9 @@ describe("concord exports", () => {
       "mergeCommunityTombstones",
       "mergeInvites",
       "mergeTombstones",
+      "messageExpiration",
       "newInviteToken",
+      "newestValidEdit",
       "parseCommunityList",
       "parseImeta",
       "parseInviteLink",
@@ -223,8 +267,11 @@ describe("concord exports", () => {
       "parseRekey",
       "parseRekeyResult",
       "permNames",
+      "pinsLocator",
       "planeKeyFor",
+      "projectPins",
       "readChannelRekey",
+      "readPinList",
       "readRekey",
       "rebuildByRules",
       "recipientLocator",
@@ -235,10 +282,12 @@ describe("concord exports", () => {
       "resolveStanding",
       "rollForward",
       "rollForwardChannel",
+      "rumorExpiration",
       "rumorMs",
       "sameRelaySet",
       "sha256Hex",
       "splitTime",
+      "stampMessageExpiration",
       "toRelaysObservable",
       "unlockCommunityList",
       "unlockDirectInvite",
@@ -248,16 +297,31 @@ describe("concord exports", () => {
       "vacVerifier",
       "validateInviteBundle",
       "validateInviteListInvite",
+      "verifiedPins",
       "verifyOwner",
+      "verifyPinEntry",
       "voiceGroupKey",
       "voiceKeysFor",
       "voiceMediaKey",
       "voiceSenderKey",
+      "walkEditionChain",
       "wrapForTarget",
     ]);
   });
 
-  it("operations barrel exports exactly its 29 pinned symbols", () => {
+  it("forum subject helpers and includeSubject are public runtime exports (FORUM-06)", () => {
+    expect(typeof helpers.SUBJECT_MAX_BYTES).toBe("number");
+    expect(typeof helpers.assertSubject).toBe("function");
+    expect(typeof helpers.getSubject).toBe("function");
+    expect(typeof helpers.displaySubject).toBe("function");
+    expect(typeof operations.includeSubject).toBe("function");
+  });
+
+  it("channelViewMode is a public runtime export (FORUM-06)", () => {
+    expect(typeof helpers.channelViewMode).toBe("function");
+  });
+
+  it("operations barrel exports exactly its 30 pinned symbols", () => {
     expect(Object.keys(operations).sort()).toEqual([
       "bindToChannel",
       "directInvite",
@@ -271,6 +335,7 @@ describe("concord exports", () => {
       "includeMs",
       "includeRekeyChunk",
       "includeSnapshotChunk",
+      "includeSubject",
       "joinCommunity",
       "leaveCommunity",
       "mintInvite",
@@ -316,7 +381,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("models barrel exports exactly its 11 pinned symbols", () => {
+  it("models barrel exports exactly its 12 pinned symbols", () => {
     expect(root.Models.ConcordChatTimelineModel).toBe(models.ConcordChatTimelineModel);
     expect(Object.keys(models).sort()).toEqual([
       "ConcordBanlistModel",
@@ -326,6 +391,7 @@ describe("concord exports", () => {
       "ConcordControlModel",
       "ConcordMembersModel",
       "ConcordObservedAuthorsModel",
+      "ConcordPinsModel",
       "ConcordRolesModel",
       "decodedFromRumor",
       "mergeObserved",
@@ -335,22 +401,37 @@ describe("concord exports", () => {
 
   // Rotation and revocation internals stay unexported (only the revocation error class is public). Receive validation and
   // publication evidence are deliberate public consumer contracts.
-  it("client barrel exports exactly its 22 pinned symbols", () => {
+  it("client barrel exports exactly its 38 pinned symbols", () => {
     expect(Object.keys(client).sort()).toEqual([
+      "BanMembersError",
+      "BanlistHeadChangedError",
+      "BanlistRateLimitError",
+      "BanlistReHealError",
+      "BanlistWriteBlockedError",
+      "COMMUNITY_LIST_EVENT_MAX_BYTES",
+      "CommunityListFragments",
+      "CommunityListUnknownError",
       "ConcordClient",
+      "ConcordClientDisposedError",
+      "ConcordClientNotStartedError",
       "ConcordCommunity",
       "ConcordCommunityAdmin",
       "ConcordCommunityAdminInvites",
+      "ConcordCommunityListSync",
       "ConcordInviteManager",
       "ConcordPrivateChannel",
       "InviteRevocationPublishError",
       "InviteWatcher",
+      "MessageAlreadyExpiredError",
       "MissingChannelKeyError",
+      "PinListNotReadyError",
       "RefoundingPublicationError",
+      "RequiredPublishError",
       "Storage",
       "StreamSigners",
       "buildChain",
       "channelLiveAuthors",
+      "communityListFragmentIndex",
       "decodeReceivedWrap",
       "evaluateCommonRelayCoverage",
       "planeStoreKey",
@@ -358,7 +439,69 @@ describe("concord exports", () => {
       "syncChannelEpochs",
       "syncEpoch",
       "syncEpochs",
+      "unionCommunityList",
       "verifyReceiveEnvelope",
     ]);
+  });
+
+  // D-13/D-14: the aggregate Community List read surface is a type only; no runtime export or write API is added.
+  it("client barrel exposes the ConcordMemberships type for memberships$ (D-13)", () => {
+    const memberships: ConcordMemberships = {
+      entries: [],
+      tombstones: [],
+      knowledge: "unknown",
+      locked: false,
+      pending: false,
+    };
+    expect(Object.keys(memberships).sort()).toEqual(["entries", "knowledge", "locked", "pending", "tombstones"]);
+    expect(Object.keys(client)).not.toContain("ConcordMemberships");
+  });
+
+  // BAN-03: the chain walker is the one public piece of the re-heal work; the planner stays internal like planPinUpkeep.
+  it("walkEditionChain is a public helpers export (BAN-03)", () => {
+    expect(typeof helpers.walkEditionChain).toBe("function");
+    expect(Object.keys(helpers)).not.toContain("planBanlistReHeal");
+  });
+
+  // BAN-01: the Banlist write errors are the consumer contract for batch bans; the writer and its facade stay internal.
+  it("Banlist write errors are public runtime exports of the client and root barrels (BAN-01)", () => {
+    for (
+      const name of [
+        "BanlistRateLimitError",
+        "BanMembersError",
+        "BanlistWriteBlockedError",
+        "BanlistHeadChangedError",
+      ] as const
+    ) {
+      expect(typeof client[name]).toBe("function");
+      expect(typeof root[name]).toBe("function");
+    }
+    expect(Object.keys(client)).not.toContain("BanlistWriter");
+    expect(Object.keys(root)).not.toContain("BanlistWriter");
+    expect(Object.keys(client)).not.toContain("CommunityBanlist");
+  });
+
+  // BAN-04: the re-heal report is the consumer contract on diagnostics$; the re-healer itself stays internal.
+  it("BanlistReHealError is a public runtime export of the client and root barrels (BAN-04)", () => {
+    expect(typeof client.BanlistReHealError).toBe("function");
+    expect(typeof root.BanlistReHealError).toBe("function");
+    expect(Object.keys(client)).not.toContain("BanlistReHealer");
+    expect(Object.keys(root)).not.toContain("BanlistReHealer");
+  });
+
+  // CORD-08 §2 (06-REVIEW IN-02): every send can reject with this error, so client consumers catch it without reaching
+  // into `/helpers`; it is the helpers class itself, not a copy, so `instanceof` agrees across barrels.
+  it("MessageAlreadyExpiredError is a public runtime export of the client and root barrels (CORD-08 §2)", () => {
+    expect(typeof client.MessageAlreadyExpiredError).toBe("function");
+    expect(client.MessageAlreadyExpiredError).toBe(helpers.MessageAlreadyExpiredError);
+    expect(root.MessageAlreadyExpiredError).toBe(helpers.MessageAlreadyExpiredError);
+  });
+
+  // D-09: the schedulePurge options are a type only; the purge engine and its registry stay internal.
+  it("client barrel exposes the ConcordPurgeScheduleOptions type for schedulePurge (D-09)", () => {
+    const options: ConcordPurgeScheduleOptions = { intervalMs: 60_000 };
+    expect(Object.keys(options)).toEqual(["intervalMs"]);
+    expect(Object.keys(client)).not.toContain("ConcordPurgeScheduleOptions");
+    expect(Object.keys(client)).not.toContain("PurgeSchedules");
   });
 });

@@ -13,6 +13,8 @@ import {
 } from "applesauce-core/helpers";
 
 import type { CommunityListCommunity, CommunityTombstone, HeldRootEntry, JoinMaterial } from "../types.ts";
+import { canonicalWire, mergeOpaque } from "./community-list-canonical.ts";
+import { encodeCommunityListSnapshot } from "./community-list-wire.ts";
 import { controlKeyFor } from "./crypto.ts";
 
 /** Concord community list kind (CORD-02 §8). */
@@ -78,51 +80,48 @@ export function liveCommunities(
  * This is a transcribed spec literal, not a derived constant (unlike
  * {@link LIST_MAX_BYTES}'s survivors below), so the derived-constants-carry-
  * a-rationale convention elsewhere in this file does not apply here (D-21).
- * With D-07 removing every serialized-byte cap on this document, this is now
- * the ONLY bound the Community List has.
+ * Legacy format count bound; the shared plaintext ceiling also applies to writes.
  */
 export const COMMUNITY_LIST_MAX_MEMBERSHIPS = 50;
 
-/**
- * The historical NIP-44 plaintext ceiling (CORD-02 §8), retained only as a
- * reference figure in the Community List size trace — nothing in this
- * package enforces it (D-07/D-08; the enforcement gate this constant used to
- * feed lived in `client.ts`'s `saveCommunityList` and is gone). Its premise
- * moved upstream: NIP-44 now specifies a plaintext maximum of 4294967295 and
- * demotes 65536 to an `extended_prefix_threshold`, so both CORD-02 §8 and
- * Appendix B reason from a ceiling that no longer exists. D-21: no assertion
- * in this package may anchor 65535 to a NIP-44 spec value — that assertion
- * fails against today's NIP-44 — byte-related assertions cite CORD-02
- * instead.
- */
+/** Legacy list plaintext ceiling, enforced on writes (CORD-02 Appendix B). */
 export const LIST_MAX_BYTES = 65_535;
 
 /** JSON with recursively-sorted keys — a total order for equal-epoch tiebreaks. */
 export function canonicalJson(value: unknown): string {
-  return JSON.stringify(sortKeys(value));
+  return canonicalWire(value);
 }
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      out[key] = sortKeys((value as Record<string, unknown>)[key]);
-    }
-    return out;
+
+/** Wire snapshot bytes alone choose coordinates; local recovery caches never vote. */
+function snapshotBytes(material: JoinMaterial): string {
+  try {
+    const { community_id: _id, ...wire } = encodeCommunityListSnapshot(material);
+    return canonicalWire(wire);
+  } catch {
+    // Legacy local mirrors may contain malformed material. Keep the fold total.
+    return "\uffff" + canonicalWire(material);
   }
-  return value;
+}
+
+function compareSnapshot(a: JoinMaterial, b: JoinMaterial): number {
+  const x = new TextEncoder().encode(snapshotBytes(a));
+  const y = new TextEncoder().encode(snapshotBytes(b));
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] !== y[i]) return x[i] - y[i];
+  }
+  return x.length - y.length;
 }
 
 /** Higher root_epoch wins; tie → lexicographically-lowest canonical bytes. */
 function freshest(a: JoinMaterial, b: JoinMaterial): JoinMaterial {
   if (a.root_epoch !== b.root_epoch) return a.root_epoch > b.root_epoch ? a : b;
-  const selected = canonicalJson(a) <= canonicalJson(b) ? a : b;
+  const selected = compareSnapshot(a, b) <= 0 ? a : b;
   return preserveHeldControl(selected, selected === a ? b : a);
 }
 /** Lower root_epoch wins; tie → lowest canonical bytes (the backfill anchor). */
 function earliest(a: JoinMaterial, b: JoinMaterial): JoinMaterial {
   if (a.root_epoch !== b.root_epoch) return a.root_epoch < b.root_epoch ? a : b;
-  const selected = canonicalJson(a) <= canonicalJson(b) ? a : b;
+  const selected = compareSnapshot(a, b) <= 0 ? a : b;
   return preserveHeldControl(selected, selected === a ? b : a);
 }
 
@@ -244,8 +243,7 @@ function mergeCommunity(
     return { ...selected, held_roots: history };
   };
   return {
-    ...x,
-    ...y,
+    ...mergeOpaque(x, y),
     community_id: x.community_id,
     current: retainHistory(conflictingHeldPair ? current : preserveHeldControl(current, seed)),
     seed: retainHistory(preserveHeldControl(seed, current), true),
@@ -289,7 +287,16 @@ export function mergeCommunityTombstones(a: CommunityTombstone[], b: CommunityTo
   for (const t of [...(a ?? []), ...(b ?? [])]) {
     if (!t || typeof t.community_id !== "string") continue;
     const prev = tombstones.get(t.community_id);
-    if (!prev || t.removed_at > prev.removed_at) tombstones.set(t.community_id, t);
+    tombstones.set(
+      t.community_id,
+      prev
+        ? {
+          ...mergeOpaque(prev, t),
+          community_id: t.community_id,
+          removed_at: Math.max(prev.removed_at, t.removed_at),
+        }
+        : t,
+    );
   }
   return [...tombstones.values()].sort((x, y) => x.community_id.localeCompare(y.community_id));
 }

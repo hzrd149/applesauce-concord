@@ -2,12 +2,18 @@
 // The outer k=3313 tag is only an index hint: accept based on the unwrapped
 // rumor kind and validated bundle, including otherwise-valid untagged invites.
 
-import { type EncryptedContentSigner, getExpirationTimestamp, safeParse } from "applesauce-core/helpers";
+import { assertEnvelopeCap } from "./caps.ts";
+import {
+  type EncryptedContentSigner,
+  getEncryptedContent,
+  getExpirationTimestamp,
+  safeParse,
+} from "applesauce-core/helpers";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
 import { getTagValue, kinds, type KnownEvent, type NostrEvent } from "applesauce-core/helpers/event";
 import type { InviteBundle, Rumor } from "../types.ts";
 import { validateInviteBundle } from "./invite-bundle.ts";
-import { isGiftWrapUnlocked, lockGiftWrap, unlockGiftWrap } from "applesauce-common/helpers";
+import { getGiftWrapSeal, isGiftWrapUnlocked, lockGiftWrap, unlockGiftWrap } from "applesauce-common/helpers";
 
 /** Concord Direct Invite rumor kind (CORD-02 Appendix B). */
 export const DIRECT_INVITE_KIND = 3313;
@@ -78,7 +84,23 @@ export async function unlockDirectInvite(
   event: NostrEvent | DirectInviteEvent,
   signer: EncryptedContentSigner,
 ): Promise<InviteBundle | undefined> {
-  const rumor = await unlockGiftWrap(event, signer);
+  const bounded: EncryptedContentSigner = {
+    nip44: signer.nip44 && {
+      encrypt: (pubkey, plaintext) => signer.nip44!.encrypt(pubkey, plaintext),
+      decrypt: async (pubkey, ciphertext) => {
+        const plaintext = await signer.nip44!.decrypt(pubkey, ciphertext);
+        assertEnvelopeCap(plaintext);
+        return plaintext;
+      },
+    },
+  };
+  const rumor = await unlockGiftWrap(event, bounded);
+  // Also enforce on already-unlocked dependency caches, without reserializing signed bytes.
+  const sealJson = getEncryptedContent(event);
+  if (sealJson !== undefined) assertEnvelopeCap(sealJson);
+  const seal = getGiftWrapSeal(event);
+  const rumorJson = seal && getEncryptedContent(seal);
+  if (rumorJson !== undefined) assertEnvelopeCap(rumorJson);
   return isValidDirectInviteRumor(rumor) ? getDirectInviteBundle(rumor) : undefined;
 }
 

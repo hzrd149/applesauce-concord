@@ -38,7 +38,7 @@ import {
   readChannelRekey,
 } from "../helpers/keys.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
-import { createReceiveDecoder } from "./receive.ts";
+import { addWrap, createReceiveDecoder } from "./receive.ts";
 import { checkChatBinding } from "../helpers/chat.ts";
 import { retainChannelInput } from "./channel-input.ts";
 import type {
@@ -76,6 +76,8 @@ export interface ConcordPrivateChannelOptions {
    * engine must supply and maintain this source to enforce bans; omission explicitly
    * uses an empty ban set and performs no author exclusion. */
   bans?: Observable<ReadonlySet<string>>;
+  /** Current metadata authority for displaying timer notices; omitted means no notices are trusted. */
+  canManageMetadata?: Observable<(author: string) => boolean>;
   /** The channel's protocol relay set. Keeps its exact current meaning — never
    *  mutated, reassigned, or widened by `extraRelays` (D-14). */
   relays: string[];
@@ -108,6 +110,14 @@ export interface ConcordPrivateChannelOptions {
    *  Roster; the owner is exempt. Gates candidacy entirely (both adopt and
    *  removed), independent of `isAuthorized`. */
   verifyVac?: (rotator: string, vac: [string, string, string] | undefined) => boolean;
+  /**
+   * Called with every authenticated, binding-checked channel-plane input that is unexpired by the library's strict rule
+   * (`expiration <= now`), just before it is retained, so an input whose signed expiry passed after decoding is never
+   * reported. The store may still refuse a reported input, such as in the last half-second before its expiry. A throw is
+   * caught and written to the engine's debug `logger`, and the input is retained anyway. The owning `ConcordCommunity`
+   * uses it to index Edit seals for pin upkeep; standalone engines may omit it.
+   */
+  onChannelInput?: (info: PlaneInfo, decoded: DecodedEvent) => void;
   /** Called when the channel key rolls forward (a Rekey) so the community persists it. */
   onKeyChange?: (channelKey: ChannelKey) => void | Promise<void>;
   /** Internal two-phase parent boundary: persist first, then return the
@@ -221,6 +231,7 @@ export class ConcordPrivateChannel {
           const events = await syncAuthors(
             { ...this.syncContext(), relays: mergeRelaySets(this.opts.relays) },
             this.keys.nextRekey.map((entry) => entry.key.pk),
+            this.keys.planes,
           );
           await Promise.all(events.map((event) => this.onWrap(event)));
         },
@@ -274,7 +285,9 @@ export class ConcordPrivateChannel {
    * @param filters Nostr filters, defaulting to every kind.
    */
   timeline(filters: Filter[] = [{}]): Observable<Rumor[]> {
-    return this.store.model(ConcordChatTimelineModel, this.bans, filters).pipe(takeUntil(this.timelineDisposed$));
+    return this.store.model(ConcordChatTimelineModel, this.bans, filters, this.opts.canManageMetadata).pipe(
+      takeUntil(this.timelineDisposed$),
+    );
   }
 
   /** Walk the channel to its tip (message planes + forward Rekeys), then open live. */
@@ -384,7 +397,7 @@ export class ConcordPrivateChannel {
       );
       return;
     }
-    const canonical = await Promise.resolve(this.opts.eventStore.add(wire));
+    const canonical = await Promise.resolve(addWrap(this.opts.eventStore, wire, info));
     if (!canonical || canonical.pubkey !== wire.pubkey) return;
     const decoded = decode(canonical, info);
     if (decoded) {
@@ -411,8 +424,16 @@ export class ConcordPrivateChannel {
       // key that opened it.
       if (!checkChatBinding(decoded.rumor.tags, this.channelId, info.epoch ?? this.channelKey.epoch)) return;
       // `.add` is sync for an in-memory store and a Promise for an async-database-backed one;
-      // state derives reactively from `insert$`, so fire-and-forget while surfacing errors.
-      await retainChannelInput(this.opts.store, decoded.rumor);
+      // state derives reactively from `insert$`, so fire-and-forget while surfacing errors. The
+      // input is reported only once retention judged it live (CORD-08 §3). The callback cannot veto
+      // retention: its wrap is already stored, so a throw would recur on every later route.
+      await retainChannelInput(this.opts.store, decoded.rumor, () => {
+        try {
+          this.opts.onChannelInput?.(info, decoded);
+        } catch (error) {
+          this.log("onChannelInput threw; the input is retained anyway: %O", error);
+        }
+      });
     } else if (info.type === "rekey") {
       this.rekeyEvents.set(decoded.wrapId, decoded);
       this.rotation.notify();

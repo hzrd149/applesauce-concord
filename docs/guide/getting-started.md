@@ -62,8 +62,9 @@ const client = new ConcordClient({
 await client.start();
 ```
 
-`start()` reads the local membership mirror, fetches the user's Community List (kind 13302) from relays, and starts a
-sync engine for every community the user belongs to. Nothing touches the network before `start()`.
+`start()` reads the local membership mirror, restores any stored Community List fragments, fetches the user's Community
+List (kind 33302 fragments, plus a legacy kind 13302 list to import) from relays, and starts a sync engine for every
+community the user belongs to. Nothing touches the network before `start()`.
 
 `eventStore` and `storage` are optional. Without them the client creates its own `EventStore` and uses `localStorage`
 when the runtime has it, otherwise memory. `relays` are the fallback relays for communities that define none.

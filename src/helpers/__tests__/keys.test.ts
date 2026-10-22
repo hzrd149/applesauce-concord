@@ -1,15 +1,22 @@
+/// <reference lib="esnext.disposable" />
 // The single ConcordKeys state object + its functional operations, exercised
 // with no ConcordClient: derive → wrap → decode-via-planes → refound → readRekey
 // (a kept member adopts the new root; an excluded member detects removal).
 
 import { describe, it } from "@std/testing/bdd";
+import { stub } from "@std/testing/mock";
 
 import { expect } from "@std/expect";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
-import { createLegacyCommunity, historicalBaseRotation } from "./test-utils.ts";
+import { createLegacyCommunity, decoded, historicalBaseRotation } from "./test-utils.ts";
+import { createCommunity } from "../community.ts";
+import { MessageAlreadyExpiredError } from "../expiration.ts";
+import { rumorMs } from "../stream.ts";
+import { bindToChannel } from "../../operations/channel.ts";
+import { JoinLeaveFactory } from "../../factories/guestbook.ts";
 import {
   addChannelKey,
   buildRefounding,
@@ -26,6 +33,7 @@ import { baseRekeyGroupKey, channelGroupKey, controlGroupKey, grantLocator, gues
 import { decodeWrap, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
 import type { ChannelKey, ChannelMetadata, DecodedEvent, JoinMaterial } from "../../types.ts";
 
+import { giftWrap } from "../../operations/gift-wrap.ts";
 import { foldControl } from "../control.ts";
 
 const exactGrantHash = "1f9fd0df01ee39d92fa9b91eb9d5fb650069d0ffed814c1192986f3f52900a91";
@@ -218,7 +226,7 @@ describe("ConcordKeys", () => {
     const channel: ChannelMetadata = { channel_id: channelId, name: "secret-room", private: true };
     const channelKeys = deriveConcordKeys(withChannelKey, [channel]);
     const channelResult = await wrapForTarget(channelKeys, { plane: "channel", channelId }, owner, rumor, {
-      plaintext: true,
+      plaintext: false,
     });
     expect(channelResult.key.pk).toBe(channelResult.wrap.pubkey);
     expect(channelResult.key.pk).toBe(channelKeys.channels.get(channelId)?.pk);
@@ -320,12 +328,9 @@ describe("ConcordKeys", () => {
     // Refounder cannot reliably fold all Control events, the Refounding must be
     // aborted." rewrapSeal only survives plaintext seals; an encrypted-seal head
     // can't be re-wrapped into the new epoch.
-    const { wrap: encryptedWrap } = await wrapForTarget(
-      ownerKeys,
-      { plane: "control" },
-      owner,
-      { kind: 3302, content: "hi", tags: [] },
-      { plaintext: false },
+    // Invalid input must be built through the generic stream primitive: the plane helper rejects it.
+    const encryptedWrap = await giftWrap(ownerKeys.control.signing!.sk, ownerKeys.control.convKey, owner)(
+      { kind: 3302, content: "hi", tags: [], created_at: 1 },
     );
     const encInfo = ownerKeys.planes.get(encryptedWrap.pubkey)!;
     const unfoldableHead = decodeWrap(encryptedWrap, encInfo.convKey)!;
@@ -1095,5 +1100,167 @@ describe("archived key memoization", () => {
       expect(copied.planes.get(pk)?.convKey).toEqual(info.convKey);
       expect(copied.planes.get(pk)?.convKey).not.toBe(info.convKey);
     }
+  });
+});
+
+describe("wrapForTarget keeps the bind-time clock read (CORD-02 §4, D-09)", () => {
+  const X = 1_700_000_000;
+
+  async function plane() {
+    const signer = new PrivateKeySigner(new Uint8Array(32).fill(1));
+    const genesis = await createCommunity({ ownerPubkey: await signer.getPublicKey(), name: "bind", relays: [] });
+    const state = foldControl(genesis.controlRumors.map((r) => decoded(r, genesis.material.owner)), genesis.material);
+    const keys = deriveConcordKeys(genesis.material, state.channels);
+    return { signer, keys, channelId: genesis.generalChannelId };
+  }
+
+  function open(keys: ReturnType<typeof deriveConcordKeys>, wrap: { pubkey: string }) {
+    return decodeWrap(structuredClone(wrap) as never, keys.planes.get(wrap.pubkey)!.convKey)!;
+  }
+
+  const chat = () => ({ kind: 9, content: "hi", tags: [] as string[][], created_at: 0 });
+
+  it("a channel rumor bound at x.788 s keeps created_at x and ms 788 through the wrap (D-09)", async () => {
+    const { signer, keys, channelId } = await plane();
+    let now = X * 1000 + 788;
+    using _clock = stub(Date, "now", () => now);
+    const bound = await bindToChannel(channelId, 0)(chat());
+    now += 1_000; // a slow signer or relay round trip between bind and wrap
+    const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId }, signer, bound);
+    const rumor = open(keys, wrap).rumor;
+    expect(rumor.created_at).toBe(X);
+    expect(rumor.tags).toContainEqual(["ms", "788"]);
+    expect(rumorMs(rumor)).toBe(X * 1000 + 788);
+  });
+
+  it("a rumor without an ms tag is stamped at wrap time (D-09)", async () => {
+    const { signer, keys, channelId } = await plane();
+    const now = X * 1000 + 788;
+    using _clock = stub(Date, "now", () => now);
+    const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId }, signer, {
+      kind: 9,
+      content: "hi",
+      tags: [["epoch", "0"]],
+      created_at: 5,
+    });
+    expect(open(keys, wrap).rumor.created_at).toBe(Math.round(now / 1000));
+  });
+
+  it("a malformed ms tag does not keep the template created_at (D-09)", async () => {
+    const { signer, keys, channelId } = await plane();
+    const now = X * 1000 + 788;
+    using _clock = stub(Date, "now", () => now);
+    const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId }, signer, {
+      kind: 9,
+      content: "hi",
+      tags: [["epoch", "0"], ["ms", "0788"]],
+      created_at: 5,
+    });
+    expect(open(keys, wrap).rumor.created_at).toBe(Math.round(now / 1000));
+  });
+
+  it("the expiration tag counts from the kept bind-time created_at (CORD-08 §2, D-09)", async () => {
+    const { signer, keys, channelId } = await plane();
+    let now = X * 1000 + 788;
+    using _clock = stub(Date, "now", () => now);
+    const bound = await bindToChannel(channelId, 0)({ ...chat(), tags: [["expiration", "1"]] });
+    now += 1_000;
+    const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId }, signer, bound, {
+      messageExpiration: 60,
+    });
+    const rumor = open(keys, wrap).rumor;
+    // The caller's stale expiration is replaced, and the timer counts from the kept send second (D-15).
+    expect(rumor.tags.filter((t) => t[0] === "expiration")).toEqual([["expiration", String(X + 60)]]);
+    expect(wrap.tags.filter((t) => t[0] === "expiration")).toEqual([["expiration", String(X + 60)]]);
+  });
+
+  it("a kept created_at whose timer already ran out is refused before anything is signed (CORD-08 §2, D-15)", async () => {
+    const { signer, keys, channelId } = await plane();
+    let now = X * 1000 + 788;
+    using _clock = stub(Date, "now", () => now);
+    const bound = await bindToChannel(channelId, 0)(chat());
+    now += 120_000; // the 60 s timer has run out by the time the wrap is built
+    let signed = 0;
+    const counting: ISigner = {
+      getPublicKey: () => signer.getPublicKey(),
+      signEvent: (draft) => {
+        signed++;
+        return signer.signEvent(draft);
+      },
+      nip44: signer.nip44,
+    };
+    let error: unknown;
+    try {
+      await wrapForTarget(keys, { plane: "channel", channelId }, counting, bound, { messageExpiration: 60 });
+    } catch (cause) {
+      error = cause;
+    }
+    expect(error).toBeInstanceOf(MessageAlreadyExpiredError);
+    expect((error as MessageAlreadyExpiredError).expiration).toBe(X + 60);
+    expect(signed).toBe(0);
+    // Ephemeral sends and communities without a timer are never refused.
+    await wrapForTarget(keys, { plane: "channel", channelId }, signer, bound, {
+      messageExpiration: 60,
+      ephemeral: true,
+    });
+    await wrapForTarget(keys, { plane: "channel", channelId }, signer, bound, {});
+  });
+
+  it("a timer that runs out while the signer works refuses the finished wrap instead of returning it (CORD-08 §2, D-15)", async () => {
+    const { signer, keys, channelId } = await plane();
+    let now = X * 1000 + 788;
+    using _clock = stub(Date, "now", () => now);
+    const bound = await bindToChannel(channelId, 0)(chat());
+    // A signer that takes `delay` ms of (stubbed) wall clock to answer, like a NIP-46 bunker or an extension prompt.
+    const slow = (delay: number): ISigner => ({
+      getPublicKey: () => signer.getPublicKey(),
+      signEvent: (draft) => {
+        now += delay;
+        return signer.signEvent(draft);
+      },
+      nip44: signer.nip44,
+    });
+    let error: unknown;
+    try {
+      await wrapForTarget(keys, { plane: "channel", channelId }, slow(120_000), bound, { messageExpiration: 60 });
+    } catch (cause) {
+      error = cause;
+    }
+    expect(error).toBeInstanceOf(MessageAlreadyExpiredError);
+    expect((error as MessageAlreadyExpiredError).expiration).toBe(X + 60);
+    // Non-vacuity: the same send whose signer answers inside the timer is wrapped with the kept expiration.
+    now = X * 1000 + 788;
+    const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId }, slow(30_000), bound, {
+      messageExpiration: 60,
+    });
+    expect(wrap.tags.filter((t) => t[0] === "expiration")).toEqual([["expiration", String(X + 60)]]);
+  });
+
+  it("rumors bound at x.788 s and x+1.100 s keep their send order (D-09)", async () => {
+    const { signer, keys, channelId } = await plane();
+    let now = X * 1000 + 788;
+    using _clock = stub(Date, "now", () => now);
+    const first = await bindToChannel(channelId, 0)({ ...chat(), content: "first" });
+    now = (X + 1) * 1000 + 100;
+    const second = await bindToChannel(channelId, 0)({ ...chat(), content: "second" });
+    // Each wrap is built 300 ms after its bind, so a wrap-time restamp would round both into x+1.
+    now = X * 1000 + 788 + 300;
+    const a = open(keys, (await wrapForTarget(keys, { plane: "channel", channelId }, signer, first)).wrap).rumor;
+    now = (X + 1) * 1000 + 100 + 300;
+    const b = open(keys, (await wrapForTarget(keys, { plane: "channel", channelId }, signer, second)).wrap).rumor;
+    expect(rumorMs(a)).toBeLessThan(rumorMs(b));
+    expect([rumorMs(a), rumorMs(b)]).toEqual([X * 1000 + 788, (X + 1) * 1000 + 100]);
+  });
+
+  it("a guestbook Join keeps its bind-time created_at through the wrap (CORD-02 §5, D-09)", async () => {
+    const { signer, keys } = await plane();
+    let now = X * 1000 + 788;
+    using _clock = stub(Date, "now", () => now);
+    const join = await JoinLeaveFactory.create("join");
+    now += 1_000;
+    const { wrap } = await wrapForTarget(keys, { plane: "guestbook" }, signer, join);
+    const rumor = open(keys, wrap).rumor;
+    expect(rumor.created_at).toBe(X);
+    expect(rumor.tags).toContainEqual(["ms", "788"]);
   });
 });

@@ -2,6 +2,7 @@
 // `$BASE/invite/<naddr>#<fragment>` locates a kind-33301 bundle; the fragment
 // carries bootstrap relays and a 16-byte token deriving its decrypt key.
 
+import { assertEnvelopeCap } from "./caps.ts";
 import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
 import { getCachedValue, getOrComputeCachedValue } from "applesauce-core/helpers/cache";
@@ -659,14 +660,18 @@ export function encryptBundle(bundle: InviteBundle, token: Uint8Array): string {
   // CORD-05 §§1,6: the producer boundary must strip runtime staff fields,
   // including nested history, even when JoinMaterial structurally satisfies InviteBundle.
   const safe = buildInviteBundle(bundle, { ...bundle, channels: bundle.channels.map((channel) => channel.id) });
-  return nip44.encrypt(JSON.stringify(safe), inviteBundleKey(token));
+  const plaintext = JSON.stringify(safe);
+  assertEnvelopeCap(plaintext);
+  return nip44.encrypt(plaintext, inviteBundleKey(token));
 }
 
 /** Decrypt a bundle with the link's unlock token. The result is UNBOUNDED
  *  attacker-crafted JSON — pass it through {@link validateInviteBundle} before
  *  using any of it. Throws when the content cannot be decrypted or parsed. */
 export function decryptBundle(content: string, token: Uint8Array): InviteBundle {
-  return JSON.parse(nip44.decrypt(content, inviteBundleKey(token))) as InviteBundle;
+  const plaintext = nip44.decrypt(content, inviteBundleKey(token));
+  assertEnvelopeCap(plaintext);
+  return JSON.parse(plaintext) as InviteBundle;
 }
 
 /** A validated Concord invite bundle event (kind 33301). */

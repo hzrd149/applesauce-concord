@@ -26,6 +26,7 @@ import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 
 import { logger } from "../logger.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "./diagnostics.ts";
 import { ConcordDirectInvite } from "../casts/direct-invite.ts";
 import {
   directInviteFilter,
@@ -79,6 +80,9 @@ export interface InviteWatcherOptions {
   overlapSeconds?: number;
   /** Timeout for one-shot relay requests. Defaults to 10 seconds. */
   requestTimeout?: number;
+  /** Receives background failures such as unpersisted dismissals or cursors; the owning client forwards them to its
+   *  `diagnostics$`. */
+  onDiagnostic?: (diagnostic: ConcordDiagnostic) => void;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace, extended
    *  with "invite" when threaded from {@link ConcordClient}). */
   logger?: Debugger;
@@ -114,6 +118,7 @@ export class InviteWatcher {
    *  {@link ConcordClient}, otherwise the `applesauce:concord:invite` module base
    *  (D-01/D-02). */
   private readonly log: Debugger;
+  private readonly backgroundFailures: DiagnosticsSink;
   private readonly pool: RelayPool;
   private readonly eventStore: EventStore;
   private readonly storage: ConcordStorage;
@@ -154,6 +159,7 @@ export class InviteWatcher {
    *  {@link start}, so an app can construct one before the user is ready to use it. */
   constructor(options: InviteWatcherOptions) {
     this.log = options.logger ?? logger.extend("invite");
+    this.backgroundFailures = new DiagnosticsSink(this.log, options.onDiagnostic);
     this.signer = options.signer;
     this.pool = options.pool;
     this.eventStore = options.eventStore ?? new EventStore();
@@ -252,6 +258,7 @@ export class InviteWatcher {
     this.stop();
     this.extrasSub.unsubscribe();
     this.extras.dispose();
+    this.backgroundFailures.complete();
   }
 
   /** Fetches historical Direct Invite wraps from the current inbox relays. */
@@ -470,9 +477,8 @@ export class InviteWatcher {
         `${this.storagePrefix()}:dismissed`,
         JSON.stringify({ version: 1, ids: [...this.dismissed$.value] }),
       );
-    } catch (err) {
-      this.log("failed to persist dismissed direct invites: %s", (err as Error)?.message ?? err);
-      console.warn("failed to persist dismissed direct invites", err);
+    } catch (error) {
+      this.backgroundFailures.report({ stage: "direct-invite-dismissed-persist", error });
     }
   }
 
@@ -495,9 +501,8 @@ export class InviteWatcher {
     this.cursor = max;
     try {
       await this.storage.setItem(`${this.storagePrefix()}:cursor`, String(max));
-    } catch (err) {
-      this.log("failed to persist direct invite cursor: %s", (err as Error)?.message ?? err);
-      console.warn("failed to persist direct invite cursor", err);
+    } catch (error) {
+      this.backgroundFailures.report({ stage: "direct-invite-cursor-persist", error });
     }
   }
 

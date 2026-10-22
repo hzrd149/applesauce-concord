@@ -19,10 +19,13 @@ import type { RelayPool } from "applesauce-relay";
 import { StreamSigners } from "../auth.ts";
 import { createLegacyCommunity, historicalBaseRotation } from "../../helpers/__tests__/test-utils.ts";
 import { EditionFactory } from "../../factories/control.ts";
-import { deriveConcordKeys, rollForward, wrapForTarget } from "../../helpers/keys.ts";
+import { channelEpochOf, deriveConcordKeys, planeKeyFor, rollForward, wrapForTarget } from "../../helpers/keys.ts";
 import { grantLocator } from "../../helpers/crypto.ts";
 import { computeEditionHash } from "../../helpers/editions.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
+import { sealRumor, toRumor, wrapSeal } from "../../operations/gift-wrap.ts";
+import { bindToChannel } from "../../operations/channel.ts";
+import { ChatMessageFactory } from "applesauce-common/factories";
 import { PERM, VSK } from "../../types.ts";
 import type { JoinMaterial } from "../../types.ts";
 import { buildChain, syncAuthors, type SyncContext, syncEpochs } from "../sync.ts";
@@ -351,6 +354,32 @@ describe("syncAuthors — v7 historical reliability", () => {
     }
   });
 
+  it("syncAuthors retains a live channel rumor under a forged past outer tag (D-17)", async () => {
+    const genesis = await createLegacyCommunity({
+      ownerPubkey: "a".repeat(64),
+      name: "T",
+      relays: ["wss://fake"],
+    });
+    const channelId = genesis.generalChannelId;
+    const keys = deriveConcordKeys(genesis.material, [{ channel_id: channelId, name: "general", private: false }]);
+    const key = planeKeyFor(keys, { plane: "channel", channelId });
+    const epoch = channelEpochOf(keys, channelId);
+    const author = new PrivateKeySigner(generateSecretKey());
+    // CORD-08 §2: the outer tag is a relay hint; the signed rumor carries no expiration, so it is live.
+    const template = await bindToChannel(channelId, epoch)(await ChatMessageFactory.create("still alive"));
+    const seal = await sealRumor(key.convKey, author)(await toRumor(author)(template));
+    const wrap = await wrapSeal(key.sk, key.convKey, { expiration: 1 })(seal);
+    const ctx = await context(servingPool([wrap]));
+    try {
+      const info = keys.planes.get(key.pk)!;
+      const events = await syncAuthors(ctx, [key.pk], new Map([[key.pk, info]]));
+      // Non-vacuity: without the shared wrap-storing step the upstream store refuses the wrap for its past outer tag.
+      expect(events.map((event) => event.id)).toContain(wrap.id);
+    } finally {
+      ctx.eventStore.dispose();
+    }
+  });
+
   it("rejects all-relay failures instead of declaring an empty history synchronized", async () => {
     const pool = servingPool([]);
     pool.relay("wss://fake").request = () => throwError(() => new Error("offline"));
@@ -495,4 +524,92 @@ describe("SyncContext.onAuthRequired type narrowing (WR-07 regression guard)", (
     };
     void negativeHandler;
   });
+});
+
+it("dissolution is an epoch barrier even when later epochs are already held", async () => {
+  const { DissolutionFactory } = await import("../../factories/control.ts");
+  const signer = new PrivateKeySigner(generateSecretKey());
+  const pubkey = await signer.getPublicKey();
+  const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+  const keys = deriveConcordKeys(genesis.material, []);
+  const next = rollForward(keys, generateSecretKey(), 1, pubkey, []);
+  const { wrap } = await wrapForTarget(
+    keys,
+    { plane: "dissolved" },
+    signer,
+    await DissolutionFactory.create(genesis.material.community_id),
+    { plaintext: true },
+  );
+  const filters: CapturedFilter[] = [];
+  const eventStore = new EventStore();
+  const routed: string[] = [];
+  try {
+    const result = await syncEpochs({
+      pool: servingPool([wrap], filters),
+      signer,
+      self: pubkey,
+      signers: new StreamSigners(),
+      eventStore,
+      relays: ["wss://fake"],
+      route: (info) => {
+        routed.push(info.type);
+      },
+      onAuthRequired: () => {},
+      logger,
+      decodeLogger: logger.extend("decode"),
+    }, next.material);
+    expect(result.dissolved).toBe(true);
+    expect(result.tipKeys).toBeUndefined();
+    expect(result.epochs.map((epoch) => epoch.epoch)).toEqual([0]);
+    expect(routed).toEqual(["dissolved"]);
+    expect(filters.some((filter) => filter.authors?.includes(next.control.pk))).toBe(false);
+  } finally {
+    eventStore.dispose();
+  }
+});
+
+it("sync rejects wrong plane seals and oversized layers before retaining relay data", async () => {
+  const { giftWrap } = await import("../../operations/gift-wrap.ts");
+  const { finalizeEvent } = await import("applesauce-core/helpers/event");
+  const { nip44 } = await import("applesauce-core/helpers/encryption");
+  const signer = new PrivateKeySigner(generateSecretKey());
+  const pubkey = await signer.getPublicKey();
+  const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "test", relays: ["wss://fake"] });
+  const keys = deriveConcordKeys(genesis.material, []);
+  const wrong = await giftWrap(keys.guestbook.sk, keys.guestbook.convKey, signer, { plaintext: true })({
+    kind: 1,
+    created_at: 1,
+    tags: [],
+    content: "wrong seal",
+  });
+  const oversized = finalizeEvent({
+    kind: 1059,
+    created_at: 1,
+    tags: [],
+    content: nip44.encrypt("x".repeat(65536), keys.guestbook.convKey),
+  }, keys.guestbook.sk);
+  const eventStore = new EventStore();
+  try {
+    const result = await syncAuthors(
+      {
+        pool: servingPool([wrong, oversized]),
+        signer,
+        self: pubkey,
+        signers: new StreamSigners(),
+        eventStore,
+        relays: ["wss://fake"],
+        route: () => {},
+        onAuthRequired: () => {},
+        logger,
+        decodeLogger: logger.extend("decode"),
+      },
+      [keys.guestbook.pk],
+      keys.planes,
+    );
+    expect(result).toEqual([]);
+    expect(eventStore.hasEvent(wrong.id)).toBe(false);
+    expect(eventStore.hasEvent(oversized.id)).toBe(false);
+  } finally {
+    eventStore.dispose();
+  }
 });

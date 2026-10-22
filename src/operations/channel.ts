@@ -20,6 +20,15 @@ export function includeChannelBinding(channelId: string, epoch: number): EventOp
 }
 
 /**
+ * Set the forum post title (CORD-03 §3): exactly one `["subject", title]` tag, replacing any earlier one. The title is
+ * written verbatim and never trimmed. Callers omit this operation for a blank title (D-22) and enforce the 256-byte cap
+ * with `assertSubject` before signing.
+ */
+export function includeSubject(title: string): EventOperation {
+  return modifyPublicTags(setSingletonTag(["subject", title]));
+}
+
+/**
  * Add the millisecond-resolution ordering remainder AND stamp `created_at`
  * from the same single clock read (CORD-02 §4, TIME-01/D-06/D-07). `ms` is
  * decomposed exactly once via {@link splitTime}, so `draft.created_at * 1000

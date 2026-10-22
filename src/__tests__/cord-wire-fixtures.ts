@@ -157,8 +157,8 @@ export function tagValues(tags: readonly (readonly string[])[], name: string): s
 
 export const CORD_SECTIONS_SOURCE = {
   repo: "github.com/concord-protocol/concord",
-  revision: "173e97041f0689c9c75e72d7489c5c1d6320478c",
-  files: "01.md through 07.md (the repo does not use a `CORD-NN.md` naming convention)",
+  revision: "f84d55523593688c70c1b1a1b765992103157f1b",
+  files: "01.md through 08.md (the repo does not use a `CORD-NN.md` naming convention)",
 };
 
 /**
@@ -183,6 +183,7 @@ export const CORD_SECTIONS: Record<string, readonly string[]> = {
   "CORD-05": ["1", "2", "3", "4", "5", "6"],
   "CORD-06": ["1", "2", "3"],
   "CORD-07": ["1", "2", "3", "4", "5", "6", "7"],
+  "CORD-08": ["1", "2", "3", "4"],
 };
 
 /**
@@ -214,7 +215,7 @@ export const CORD_ROUND_TRIP_SENTENCE: string =
   "protocol. The same object is permitted on ChannelMetadata (CORD-03).";
 
 /**
- * Verbatim CORD-02 §8 passage. `cord-wire-fixtures.test.ts` parses the `50`
+ * Legacy CORD-02 §8 passage from revision 173e97041f0689c9c75e72d7489c5c1d6320478c. `cord-wire-fixtures.test.ts` parses the `50`
  * back out of this string and asserts it equals
  * `CORD_COMMUNITY_LIST_MEMBERSHIP_CAP` below, the same self-test treatment as
  * `CORD_METADATA_CAP_SENTENCE` (D-06).
@@ -230,12 +231,8 @@ export const CORD_COMMUNITY_LIST_CAP_SENTENCE: string =
 export const CORD_COMMUNITY_LIST_MEMBERSHIP_CAP = 50;
 
 /**
- * Verbatim CORD-02 Appendix B sentence — the MUST-enforce-the-cap-at-every-
- * layer text. D-07 deliberately overrides this MUST because its premise
- * moved upstream: NIP-44 now specifies `max_plaintext_size` = 4294967295 and
- * demotes 65536 to `extended_prefix_threshold`. Per D-21, no assertion in
- * this package may anchor 65535 to a NIP-44 spec value — byte-related
- * assertions cite CORD-02 instead.
+ * Verbatim CORD-02 Appendix B sentence at CORD_SECTIONS_SOURCE.revision.
+ * This is a Concord interoperability cap, independently of newer NIP-44 limits.
  */
 export const CORD_APPENDIX_B_SENTENCE: string =
   "Every layer of the nesting is a NIP-44 plaintext, and NIP-44 hard-caps plaintext at " +

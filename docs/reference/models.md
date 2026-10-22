@@ -40,11 +40,13 @@ The client's stores come from your `storeFactory`, so the same models work over 
 
 Authenticate received wire with the public `decodeReceivedWrap(wrap, plane)` before inserting rumors. It checks current
 outer bytes independently of cached verification, verifies the seal/rumor author binding, and requires a plaintext kind
-20014 seal containing kind 3308 on the Control Plane. Select `plane` from your held key descriptors by the actual wrap
-author; relay filters alone are insufficient. The client reuses authenticated decodes within a receive operation only
-when the wire bytes and plane key match. Models trust `rumor.pubkey` and do not authenticate envelopes. The lower-level
-`decodeWrap` / `decodeWrapCached` helpers do not replace this receive gate. For channel planes, also reject rumors that
-fail `checkChatBinding(rumor.tags, channelId, epoch)` before insertion. The client applies these rules.
+20014 seal containing kind 3308 on the Control Plane, plaintext community-bound dissolution, and encrypted seals on
+Chat, Guestbook and rekey planes; each nested plaintext layer must fit 65,535 UTF-8 bytes. Select `plane` from your held
+key descriptors by the actual wrap author; relay filters alone are insufficient. The client reuses authenticated decodes
+within a receive operation only when the wire bytes and plane key match. Models trust `rumor.pubkey` and do not
+authenticate envelopes. The lower-level `decodeWrap` / `decodeWrapCached` helpers do not replace this receive gate. For
+channel planes, also reject rumors that fail `checkChatBinding(rumor.tags, channelId, epoch)` before insertion. The
+client applies these rules.
 
 ```ts
 import { RumorStore } from "applesauce-core";
@@ -114,7 +116,7 @@ support cycles stay parked. Staff actions require exact historically authorized 
 current permission, strict target rank and unbanned, unsuspended support. An accepted removal floor survives restoration
 and prevents stale positive history from reviving revoked authority. See
 [exact evidence and continuity](./helpers#exact-evidence-and-continuity) and
-[pinned CORD-04 §§1–5](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/04.md).
+[pinned CORD-04 §§1–5](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/04.md).
 
 ### `ConcordChannelsModel(material)`
 
@@ -184,6 +186,26 @@ Run on the guestbook store; emits `Set<string>`. `foldMembers` over kinds 3306/3
 ### `ConcordObservedAuthorsModel()`
 
 Run on any store; emits `Map<string, number>`. Latest ms timestamp per author. Ignores ephemeral kinds (20000-29999).
+
+### `ConcordPinsModel(channelId, list, options?)`
+
+Run on a channel store; emits `VerifiedPin[]`. It folds the store's kind `5` deletions and kind `3302` edits together
+with a `PinListRead` stream (the channel's current Pin List) into the pins a reader should see; the pure form is
+`projectPins` in [Helpers](./helpers#proven-pins). With the client, prefer `community.pins$(channelId, options)`.
+
+- Inputs: `list` is an `Observable<PinListRead>`. `options.bans` is an `Observable<ReadonlySet<string>>` whose authors'
+  local edits are ignored and whose pins are hidden unless `options.showBanned`. `options.verify` replaces
+  `verifyPinEntry` for callers that cache verification. `options.now` is a clock in Unix seconds.
+- Output: each pin shows the newest author-valid edit its author has not deleted as `text`. Pins whose author deleted
+  the message are dropped. A message listed more than once appears once, from its newest bundled copy. An unavailable
+  list emits an empty array.
+- Banned authors: a pin whose proven message author is in `options.bans` is hidden unless `options.showBanned` is set
+  (CORD-04 §7 moderation suppression). It reappears when the author leaves the ban set; the model never changes the Pin
+  List, so a writer that rebuilds the list for `setPins` must read with `showBanned: true` to keep it.
+- Expiry: a pin is expired when the original or the shown newest edit has expired; it is hidden unless
+  `options.showExpired` is set, in which case `expiresAt` is exposed. Superseded text is never shown as current.
+- Re-emission: when an edit or deletion arrives, when the list or bans change, and once at the next expiry boundary.
+  There is no polling, and no timer is left after unsubscribe.
 
 ### `ConcordCommunityStores`
 

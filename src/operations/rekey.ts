@@ -7,6 +7,7 @@ import { addNameValueTag, setSingletonTag } from "applesauce-core/operations/tag
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { RekeyBlob, RekeyRotation } from "../helpers/rekey.ts";
 import { rekeyScopeId } from "../helpers/rekey.ts";
+import { splitTime } from "../helpers/stream.ts";
 
 /** Guard the 1-based `chunk` index contract (CORD-06 §1). */
 function assertChunkIndex(index: number, count: number): void {
@@ -15,7 +16,11 @@ function assertChunkIndex(index: number, count: number): void {
   }
 }
 
-/** Fill one chunk of a rotation: its blobs + the rotation-machinery tags. */
+/**
+ * Fill one chunk of a rotation: its blobs + the rotation-machinery tags. `created_at` and
+ * the `ms` tag come from one clock read via {@link splitTime}, so every chunk's
+ * `created_at * 1000 + ms` is the same true time (CORD-02 §4, CORD-06 §1).
+ */
 export function includeRekeyChunk(
   rotation: RekeyRotation,
   blobs: RekeyBlob[],
@@ -24,6 +29,7 @@ export function includeRekeyChunk(
   ms: number = Date.now(),
 ): EventOperation {
   assertChunkIndex(index, count);
+  const { created_at, ms: remainder } = splitTime(ms);
   const scopeHex = bytesToHex(rekeyScopeId(rotation.scope));
   const tags = modifyPublicTags(
     setSingletonTag(["scope", scopeHex]),
@@ -31,10 +37,10 @@ export function includeRekeyChunk(
     setSingletonTag(["prevepoch", rotation.prevEpoch.toString()]),
     setSingletonTag(["prevcommit", rotation.prevCommit]),
     addNameValueTag(["chunk", String(index), String(count)], false),
-    setSingletonTag(["ms", String(ms % 1000)]),
+    setSingletonTag(["ms", String(remainder)]),
     // A non-owner rotation cites the Grant it acts under (CORD-04 `vac`, D-08),
     // mirroring includeKickTarget/vacFor; the owner omits it entirely.
     rotation.vac ? addNameValueTag(["vac", ...rotation.vac], false) : undefined,
   );
-  return async (draft) => ({ ...(await tags(draft)), content: JSON.stringify(blobs) });
+  return async (draft) => ({ ...(await tags(draft)), created_at, content: JSON.stringify(blobs) });
 }

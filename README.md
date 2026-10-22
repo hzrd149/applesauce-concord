@@ -1,9 +1,9 @@
 # @applesauce/concord
 
-A [Concord protocol](https://github.com/concord-protocol/concord) (CORD-01…06) implementation for
-[applesauce](https://hzrd149.github.io/applesauce/). Use it to build Discord-style, end-to-end-encrypted communities
-over Nostr. Every community document travels inside a gift wrap keyed from the community root, so relays only ever store
-opaque wraps.
+A [Concord protocol](https://github.com/concord-protocol/concord) (CORD-01 to CORD-08; CORD-07 key and transport
+primitives only) implementation for [applesauce](https://hzrd149.github.io/applesauce/). Use it to build Discord-style,
+end-to-end-encrypted communities over Nostr. Every community document travels inside a gift wrap keyed from the
+community root, so relays only ever store opaque wraps.
 
 ## Install
 
@@ -96,6 +96,21 @@ declare module "applesauce-core/casts" {
 
 Guides and API reference live in [`docs/`](./docs), a VitePress site. Run it locally with `deno task docs:dev`. The
 build also emits `llms.txt` and `llms-full.txt` for AI agents.
+
+## Releasing
+
+1. Move the `Unreleased` changelog entries into a dated version section and update `version` in `deno.json`.
+2. Commit the release changes.
+3. Run `deno task release:check`.
+4. Run `deno task publish` when authorized to publish.
+
+Run `deno install` first on a fresh checkout. The release check runs type checking, lint, formatting, tests, the
+VitePress build, and `deno publish --dry-run`. It stops on the first failure and does not publish. The dry run requires
+a clean working tree and checks the seven public entrypoints, package contents, and JSR type requirements.
+
+Keep public API JSDoc current when changing code. Standalone `deno doc --lint` is not a release gate because it reports
+private-type errors through installed dependency declarations; we do not maintain a custom declaration resolver to work
+around those errors.
 
 ## License
 

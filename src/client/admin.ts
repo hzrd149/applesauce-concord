@@ -6,7 +6,8 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 
 import { EditionFactory } from "../factories/control.ts";
 import { assertByteCap, DESCRIPTION_MAX_BYTES, NAME_MAX_BYTES } from "../helpers/caps.ts";
-import { banlistLocator, grantLocator, inviteLinksLocator } from "../helpers/crypto.ts";
+import { grantLocator, inviteLinksLocator } from "../helpers/crypto.ts";
+import { computeEditionHash } from "../helpers/editions.ts";
 import {
   canActOn,
   isStaffPermissionMask,
@@ -18,6 +19,7 @@ import {
 import { stateTargetSupportReady } from "../helpers/authority-support.ts";
 import {
   type BlobPointer,
+  type ChannelViewMode,
   type CommunityMetadata,
   type CommunityState,
   type Grant,
@@ -32,6 +34,8 @@ import {
 // Type-only: erased at runtime, so this doesn't create an import cycle with the
 // community module that constructs us.
 import type { ConcordCommunity } from "./community.ts";
+import type { BanMembersOptions, BanMembersResult } from "./banlist.ts";
+import { INVITE_REGISTRY_UNREGISTER_STAGE } from "./revocation.ts";
 import type { RefoundingResult } from "./refounding.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "./invite-manager.ts";
 import type { ConcordRumorStore, ConcordUploader } from "./storage.ts";
@@ -40,6 +44,28 @@ import type { ConcordRumorStore, ConcordUploader } from "./storage.ts";
 export interface CreateChannelOptions {
   /** Create a private (key-gated, invite-only) channel. Defaults to `false` — a public channel. */
   private?: boolean;
+  /** How the channel is presented (CORD-03 §2). `"forum"` writes `"view": "forum"`; `"chat"` or omitted writes no
+   *  view, since chat is the default when absent. Any other value throws a `TypeError` before a key is minted. */
+  view?: ChannelViewMode;
+}
+
+/** Optional protection for one edition publish against a head that moves across its asynchronous steps. */
+export interface EditionGuard {
+  /** Runs after each asynchronous step and before publication; throws to abandon the publish. */
+  check?: () => void;
+  /**
+   * The head hash the content was planned from, or `null` when the entity had no head. Whenever the selected verified
+   * head differs from it, the publish is abandoned, except for the head formed by the edition being published.
+   */
+  expectedHead?: string | null;
+  /** Builds the error thrown when the head moved. Defaults to a plain `Error`. */
+  headChanged?: () => Error;
+  /**
+   * A retained edition this fold rejects (for example one whose author was banned or demoted) that the write chains
+   * over when the entity has no selected verified head: the new edition takes the next version and cites its hash, so
+   * the entity's version keeps climbing (CORD-04 §1). Ignored while a verified head is selected.
+   */
+  chainOver?: { version: number; hash: string };
 }
 
 /** An entity's current head edition — what the next version must chain to. */
@@ -71,8 +97,9 @@ export interface ConcordCommunityAdminOptions {
    *  later Refounding can re-wrap the signed edition into the new epoch). When supplied,
    *  assertCurrent must run after each signer await and before registration/echo/publication. */
   publish: (rumor: RumorTemplate, assertCurrent?: () => void) => Promise<string>;
-  /** Publish a control rumor only after at least one relay acknowledges it. */
-  publishRequired?: (rumor: RumorTemplate, assertCurrent?: () => void) => Promise<string>;
+  /** Publish a control rumor only after at least one relay acknowledges it. `stage` labels a
+   *  failure (`RequiredPublishError.stage`); it defaults to the invite registry unregister stage. */
+  publishRequired?: (rumor: RumorTemplate, assertCurrent?: () => void, stage?: string) => Promise<string>;
   /** Prepare recipient-bound staff root ciphertext with the Grant author's signer (CORD-04 §3).
    * Required for staff-result Grants in explicit split material; legacy Grants omit delivery. */
   prepareControlWrap?: (recipient: string) => Promise<string | undefined>;
@@ -162,9 +189,12 @@ export class ConcordCommunityAdmin {
   // predicate and rank math, never reconstruct authority from raw rumors.
   /** Check current permissions, strict target rank and the selected entity before writing. */
   private assertWrite(vsk: number, eid: string, content: string): void {
+    if (this.opts.state().dissolved) throw new Error("community dissolved");
     const head = this.selectedHead(eid);
     if (head && head.vsk !== vsk) throw new Error("entity type does not match verified head");
-    const required = vsk === VSK.METADATA
+    const required = vsk === VSK.PINS
+      ? PERM.PIN_MESSAGES
+      : vsk === VSK.METADATA
       ? PERM.MANAGE_METADATA
       : vsk === VSK.CHANNEL
       ? PERM.MANAGE_CHANNELS
@@ -221,36 +251,62 @@ export class ConcordCommunityAdmin {
 
   /** Publish the next version of an entity, chained to its current head. Versions
    *  must stay contiguous and cite the head's hash — an edition that doesn't link
-   *  is rejected or suspended by the receiving fold (CORD-04 §1). */
-  async publishEdition(vsk: number, eid: string, content: string, required = false): Promise<void> {
-    await this.publishGuardedEdition(vsk, eid, content, required);
+   *  is rejected or suspended by the receiving fold (CORD-04 §1). `required` waits for a relay
+   *  acknowledgment: `true` labels a failure with the invite registry stage, a string labels it
+   *  with that stage. A `guard` abandons the publish if its check throws or the head moved from the one the
+   *  content was planned from (see {@link EditionGuard}). */
+  async publishEdition(
+    vsk: number,
+    eid: string,
+    content: string,
+    required: boolean | string = false,
+    guard: EditionGuard = {},
+  ): Promise<void> {
+    await this.publishGuardedEdition(vsk, eid, content, required, guard);
   }
 
-  /** Carry an optional issuance snapshot check across every asynchronous draft boundary. */
+  /** Carry an optional issuance snapshot check and head guard across every asynchronous draft boundary. */
   private async publishGuardedEdition(
     vsk: number,
     eid: string,
     content: string,
-    required = false,
-    check?: () => void,
+    required: boolean | string = false,
+    guard: EditionGuard = {},
   ): Promise<void> {
-    check?.();
+    // Unset until the edition is built; then the hash of this call's own edition, which becomes the head once
+    // the optimistic local echo is folded and must not read as a moved head.
+    const own: { hash?: string } = {};
+    const assertCurrent = () => {
+      guard.check?.();
+      if (guard.expectedHead === undefined) return;
+      const current = this.opts.state().controlVerification?.heads.get(eid)?.hash ?? null;
+      if (current !== guard.expectedHead && current !== own.hash) {
+        throw guard.headChanged?.() ?? new Error("edition head changed since it was read");
+      }
+    };
+    assertCurrent();
     const latest = await this.latestEdition(eid);
-    check?.();
-    const version = latest ? latest.version + 1 : 1;
+    assertCurrent();
+    if (guard.expectedHead !== undefined && (latest?.hash ?? null) !== guard.expectedHead) {
+      throw guard.headChanged?.() ?? new Error("edition head changed since it was read");
+    }
+    const prior = latest ?? guard.chainOver;
+    const version = prior ? prior.version + 1 : 1;
     const vac = await this.vacFor(this.pubkey);
-    check?.();
+    assertCurrent();
     this.assertWrite(vsk, eid, content);
-    const rumor = await EditionFactory.create({ vsk, eid, version, prevHash: latest?.hash, content, vac });
-    check?.();
+    const rumor = await EditionFactory.create({ vsk, eid, version, prevHash: prior?.hash, content, vac });
+    own.hash = computeEditionHash({ vsk, eid, version, prevHash: prior?.hash, content });
+    assertCurrent();
     this.assertWrite(vsk, eid, content);
     if (required) {
       if (!this.opts.publishRequired) {
         throw new Error("required publication is not configured: publishRequired is needed for this stage");
       }
-      await this.opts.publishRequired(rumor, check);
+      const stage = required === true ? INVITE_REGISTRY_UNREGISTER_STAGE : required;
+      await this.opts.publishRequired(rumor, assertCurrent, stage);
     } else {
-      await this.opts.publish(rumor, check);
+      await this.opts.publish(rumor, assertCurrent);
     }
   }
 
@@ -299,10 +355,15 @@ export class ConcordCommunityAdmin {
     // WIRE-06/D-02: asserted first — before `mintChannelKey`'s side effect,
     // so a rejected channel name never mints a key that is then orphaned.
     assertByteCap(name, NAME_MAX_BYTES, "channel name");
+    // D-23: a JS caller's invalid view is rejected here too, before the key mint below.
+    if (options.view !== undefined && options.view !== "chat" && options.view !== "forum") {
+      throw new TypeError('channel view must be "chat" or "forum"');
+    }
     const isPrivate = options.private ?? false;
     const channelId = bytesToHex(generateSecretKey());
     if (isPrivate) this.opts.mintChannelKey(channelId, name);
     const content: Record<string, unknown> = { name, private: isPrivate };
+    if (options.view === "forum") content.view = "forum";
     await this.publishEdition(VSK.CHANNEL, channelId, JSON.stringify(content));
     return channelId;
   }
@@ -418,42 +479,7 @@ export class ConcordCommunityAdmin {
     check();
     if (!controlWrap) throw new Error("split staff Grant control root delivery is unavailable");
     grant.control_wrap = controlWrap;
-    await this.publishGuardedEdition(VSK.GRANT, eid, JSON.stringify(grant), false, check);
-  }
-
-  /** Add a member to the banlist and strip their roles. Holding `BAN` is not sufficient —
-   *  the caller must also strictly outrank the target (CORD-04), and stripping roles is a
-   *  Grant write that needs `MANAGE_ROLES`; both are checked before anything is published.
-   *  Banning alone does not sever read access: that needs a Refounding (CORD-06). */
-  async ban(member: string): Promise<void> {
-    // CORD-04/AUTH-05: banning is acting on member — the caller must strictly
-    // outrank them, not merely hold BAN. Mirrors community.ts's rotateChannel
-    // exclude-loop outrank throw, using this class's own canDo/standingOf.
-    if (
-      (this.pubkey !== this.material.owner && !stateTargetSupportReady(this.opts.state(), member)) ||
-      !this.canDo(PERM.BAN, this.standingOf(member).position)
-    ) {
-      throw new Error(`cannot ban ${member} — you do not outrank them or lack BAN`);
-    }
-    // CORD-04 §3: the role strip below is a Grant write. Check it up front so a
-    // caller without MANAGE_ROLES cannot leave a ban published with roles intact.
-    this.assertWrite(
-      VSK.GRANT,
-      grantLocator(this.communityIdBytes, member),
-      JSON.stringify({ member, role_ids: [] } satisfies Grant),
-    );
-    const current = new Set(this.opts.state().banlist);
-    current.add(member);
-    await this.publishEdition(VSK.BANLIST, banlistLocator(this.communityIdBytes), JSON.stringify([...current]));
-    await this.grantRoles(member, []);
-    // NOTE: full enforcement also requires a Refounding (rekey) — CORD-06.
-  }
-
-  /** Remove a member from the banlist. Roles stripped by {@link ban} are not restored. */
-  async unban(member: string): Promise<void> {
-    const current = new Set(this.opts.state().banlist);
-    current.delete(member);
-    await this.publishEdition(VSK.BANLIST, banlistLocator(this.communityIdBytes), JSON.stringify([...current]));
+    await this.publishGuardedEdition(VSK.GRANT, eid, JSON.stringify(grant), false, { check });
   }
 
   /** Register a link_signer coordinate into OUR registry (CORD-05 §5), so the link
@@ -485,13 +511,36 @@ export class ConcordCommunityAdmin {
     }
     const next = links.filter((link) => link !== linkPubkey);
     if (next.length === links.length) return;
-    await this.publishEdition(VSK.INVITE_REGISTRY, eid, JSON.stringify(next), true);
+    await this.publishEdition(VSK.INVITE_REGISTRY, eid, JSON.stringify(next), INVITE_REGISTRY_UNREGISTER_STAGE);
   }
 
   //
   // Implemented on the community (they need its keys, sub-engines, and relays) and
   // surfaced here so `admin` is the whole management API rather than the subset that
   // happens to be one plane wide.
+
+  /**
+   * Ban several members in one Banlist edition (CORD-04 §§4, 6): validated first, then one edition, the role strips
+   * and, with `refound: true`, one shared Refounding. Needs `BAN`, `MANAGE_ROLES` and strict rank over every target;
+   * waits for a relay acknowledgment; serialized and rate-limited per community. A ban alone does not remove read
+   * access, a Refounding does.
+   */
+  banMembers(members: string[], options?: BanMembersOptions): Promise<BanMembersResult> {
+    return this.opts.community.banMembers(members, options);
+  }
+
+  /** Ban one member: {@link banMembers} without a Refounding. Rejects with an outrank or `BAN` error otherwise. */
+  ban(member: string): Promise<void> {
+    return this.opts.community.ban(member);
+  }
+
+  /**
+   * Lift a ban. Needs `BAN` and strict rank over the member (the owner can unban anyone), else rejects with
+   * `BanlistWriteBlockedError`. Waits for a relay acknowledgment; roles stripped by a ban are not restored.
+   */
+  unban(member: string): Promise<void> {
+    return this.opts.community.unban(member);
+  }
 
   /** Strip a member's roles and publish the Kick. */
   kick(member: string): Promise<void> {
@@ -527,6 +576,14 @@ export class ConcordCommunityAdmin {
     return this.opts.community.refound(opts);
   }
 
+  /**
+   * Remove the stored Refounding only when `refound()` refuses to finish it (CORD-06 §3); resolves whether one was
+   * removed. See `ConcordCommunity.discardPendingRefounding`.
+   */
+  discardPendingRefounding(): Promise<boolean> {
+    return this.opts.community.discardPendingRefounding();
+  }
+
   /** Shut the community down. Owner only, and irreversible. */
   dissolve(): Promise<void> {
     return this.opts.community.dissolve();
@@ -551,6 +608,7 @@ export class ConcordCommunityAdmin {
 
   /** Whether the logged-in user holds `perm` (and outranks `targetPosition`). */
   canDo(perm: bigint, targetPosition = 0xffffffff): boolean {
+    if (this.opts.state().dissolved) return false;
     return this.hasPerm(this.pubkey, perm, targetPosition);
   }
 

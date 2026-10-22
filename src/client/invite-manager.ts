@@ -6,6 +6,7 @@
 // merge remote copies, expose rich app-facing records, and publish only when the
 // plaintext content actually changed.
 
+import { assertEnvelopeCap } from "../helpers/caps.ts";
 import { type Debugger, type EventStore, mapEventsToStore } from "applesauce-core";
 import {
   BehaviorSubject,
@@ -45,7 +46,8 @@ import {
   validateInviteListInvite,
 } from "../helpers/invite-list.ts";
 import type { InviteListInvite, InviteListTombstone } from "../types.ts";
-import { InviteRevocationPublishError, requireInviteRevocationAck } from "./revocation.ts";
+import { InviteRevocationPublishError, reportUnacknowledgedPublish, requireInviteRevocationAck } from "./revocation.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "./diagnostics.ts";
 
 /** One invite link as the app sees it: the private Invite List entry plus the derived
  *  fields a UI needs. Secret-bearing — `token` and `signerSk` are key material, so this
@@ -98,6 +100,9 @@ export interface ConcordInviteManagerOptions {
   pool: RelayPool;
   /** Shared store the read Invite List events land in. */
   eventStore: EventStore;
+  /** Receives background failures such as a failed Invite List publish; the owning client forwards them to its
+   *  `diagnostics$`. */
+  onDiagnostic?: (diagnostic: ConcordDiagnostic) => void;
   /** Default transport relays for this manager's own requests and publishes. */
   relays: string[];
   /** Decrypt the list as soon as it arrives instead of waiting for {@link
@@ -167,7 +172,8 @@ export class ConcordInviteManager {
   /** The subset of {@link entries$} that has been tombstoned. */
   readonly revoked$: BehaviorSubject<ConcordInviteLink[]> = new BehaviorSubject<ConcordInviteLink[]>([]);
   /** Whether local state holds changes not yet published. Emits `true` on every local
-   *  mutation and `false` once a save lands or finds nothing to publish. */
+   *  mutation and when no relay accepts a saved list, and `false` once a save hands the list
+   *  to the relays or finds nothing to publish. */
   readonly dirty$: BehaviorSubject<boolean> = new BehaviorSubject<boolean>(false);
   /** Quarantined entries, emitted once per distinct problem — re-reading the same bad list
    *  does not re-report it. */
@@ -178,6 +184,7 @@ export class ConcordInviteManager {
    *  {@link ConcordClient}, otherwise the `applesauce:concord:invite` module base
    *  (D-01/D-02). */
   private readonly log: Debugger;
+  private readonly backgroundFailures: DiagnosticsSink;
   private readonly signer: ISigner;
   private readonly pool: RelayPool;
   private readonly eventStore: EventStore;
@@ -210,7 +217,15 @@ export class ConcordInviteManager {
    *  `publishedFingerprint`, so a restart cannot replay a previous session's snapshot onto a
    *  document this session never read. */
   private documentExtras: Record<string, unknown> = {};
+  /** The fingerprint of the last list a relay holds: one read from a relay, or one {@link save} published and at least
+   *  one relay accepted. Never set from a publish no relay has accepted yet. */
   private publishedFingerprint: string | null = canonicalJson({ entries: [], tombstones: [] });
+  /** The {@link save} publish in flight, if any. A later save with the same content waits on its outcome instead of
+   *  republishing. Cleared on {@link stop}, so an outcome that settles afterwards changes nothing. */
+  private inFlight?: { id: string; fingerprint: string };
+  /** The id of the newest list event this manager signed that no relay has accepted yet. {@link reconcile} never
+   *  adopts it as published, even after a {@link stop} and {@link start} with the same store. */
+  private unacknowledgedId?: string;
   private readonly autoUnlocked = new Set<string>();
   private readonly diagnosed = new Set<string>();
 
@@ -219,6 +234,7 @@ export class ConcordInviteManager {
   constructor(options: ConcordInviteManagerOptions) {
     this.diagnostics$ = this.diagnostics.asObservable();
     this.log = options.logger ?? logger.extend("invite");
+    this.backgroundFailures = new DiagnosticsSink(this.log, options.onDiagnostic);
     // Reports a rejected/erroring invite-LINK AUTH on this manager's own logger
     // (D-13's remedy for this scope: no error$ equivalent exists here, and D-10
     // deliberately removed the standing status surface — a log line on :invite
@@ -280,6 +296,7 @@ export class ConcordInviteManager {
     this.tombstones = [];
     this.documentExtras = {};
     this.publishedFingerprint = canonicalJson({ entries: [], tombstones: [] });
+    this.inFlight = undefined;
     this.diagnosed.clear();
     this.emit();
     this.dirty$.next(false);
@@ -292,6 +309,7 @@ export class ConcordInviteManager {
     this.stop();
     this.extras.dispose();
     this.diagnostics.complete();
+    this.backgroundFailures.complete();
   }
 
   /** One-shot re-read of the user's Invite List. Resolves even when no relay answers: a
@@ -404,14 +422,17 @@ export class ConcordInviteManager {
     await this.save();
   }
 
-  /** Publishes the Invite List, but only when the plaintext actually changed — the
-   *  fingerprint check keeps repeated saves from minting pointless replaceable versions.
-   *  The publish itself is fire-and-forget: a relay failure is logged, not thrown. */
+  /** Publishes the Invite List, but only when the plaintext differs from the last list a relay
+   *  accepted — the fingerprint check keeps repeated saves from minting pointless replaceable
+   *  versions, and a save while the same content is still in flight publishes nothing. The
+   *  publish itself is fire-and-forget: a pool error or no accepting relay is reported as
+   *  `invite-list-publish`, not thrown, and turns {@link dirty$} back to `true`, so the next
+   *  `save()` republishes the same entries and tombstones. Nothing is retried automatically. */
   async save(): Promise<void> {
     if (!this.signer.nip44) return;
     if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
     const fingerprint = canonicalJson({ entries: this.invites, tombstones: this.tombstones });
-    if (fingerprint === this.publishedFingerprint) {
+    if (fingerprint === this.publishedFingerprint || fingerprint === this.inFlight?.fingerprint) {
       this.dirty$.next(false);
       return;
     }
@@ -419,22 +440,51 @@ export class ConcordInviteManager {
     // as ConcordClient.saveCommunityList (WIRE-09/D-23): a document carrying a stale `entries`
     // key must never override this manager's own merged state.
     const plaintext = JSON.stringify({ ...this.documentExtras, entries: this.invites, tombstones: this.tombstones });
+    assertEnvelopeCap(plaintext);
     const content = await this.signer.nip44.encrypt(this.pubkey, plaintext);
     const previous = this.eventStore.getReplaceable(INVITE_LIST_KIND, this.pubkey);
     const createdAt = Math.max(Math.floor(Date.now() / 1000), (previous?.created_at ?? 0) + 1);
     const signed = await this.signer.signEvent({ kind: INVITE_LIST_KIND, content, tags: [], created_at: createdAt });
     setHiddenContentCache(signed, plaintext);
+    // Registered before the store add: adding our own list re-runs `reconcile`, which must not
+    // take this unacknowledged copy for one a relay holds.
+    const attempt = { id: signed.id, fingerprint };
+    this.inFlight = attempt;
+    this.unacknowledgedId = signed.id;
     this.eventStore.add(signed);
     // D-17: this is D-17's OTHER user-signed publish — not in a loop, so a prompting
     // signer is asked at most once per save.
-    this.pool
-      .publish(this.transport(), signed, { waitForAuth: [this.pubkey], onAuthRequired: this.userOnAuthRequired })
-      .catch((err) => {
-        this.log("invite list publish failed: %s", (err as Error)?.message ?? err);
-        console.warn("invite list publish failed", err);
+    let publication: Promise<PublishResponse[]>;
+    try {
+      publication = this.pool.publish(this.transport(), signed, {
+        waitForAuth: [this.pubkey],
+        onAuthRequired: this.userOnAuthRequired,
       });
-    this.publishedFingerprint = fingerprint;
+    } catch (error) {
+      this.settlePublish(attempt, false);
+      throw error;
+    }
+    let refused = false;
+    void reportUnacknowledgedPublish("invite-list-publish", publication, (error) => {
+      refused = true;
+      // Settle before reporting, so a diagnostic subscriber already sees the list as unpublished.
+      this.settlePublish(attempt, false);
+      this.backgroundFailures.report({ stage: "invite-list-publish", error });
+    }).then(() => {
+      if (!refused) this.settlePublish(attempt, true);
+    });
     this.dirty$.next(false);
+  }
+
+  /** Records a {@link save} publish outcome. An accepted list becomes the published fingerprint; a refused one leaves
+   *  the last accepted fingerprint in place and marks the list dirty, so the next save republishes it. An outcome for
+   *  a publish a newer save replaced, or that settles after {@link stop}, changes nothing. */
+  private settlePublish(attempt: { id: string; fingerprint: string }, accepted: boolean): void {
+    if (accepted && this.unacknowledgedId === attempt.id) this.unacknowledgedId = undefined;
+    if (this.inFlight !== attempt) return;
+    this.inFlight = undefined;
+    if (accepted) this.publishedFingerprint = attempt.fingerprint;
+    else this.dirty$.next(true);
   }
 
   /** Merges a decrypted remote list into local state: valid entries merge, invalid ones are
@@ -471,13 +521,19 @@ export class ConcordInviteManager {
     // ConcordInviteList adds no whole-document accessor. Existing-first-then-new spread order.
     const document = getInviteList(cast.event);
     if (document) this.documentExtras = { ...this.documentExtras, ...document };
-    this.publishedFingerprint = canonicalJson({
-      entries: mergeInvites([], invites),
-      tombstones: mergeTombstones([], cast.tombstones ?? []),
-    });
+    // Our own list that no relay has accepted yet is not proof of what a relay holds: keep the
+    // last accepted fingerprint, and once its publish has failed, flag the merged state dirty.
+    const unacknowledged = cast.id === this.unacknowledgedId;
+    if (!unacknowledged) {
+      this.publishedFingerprint = canonicalJson({
+        entries: mergeInvites([], invites),
+        tombstones: mergeTombstones([], cast.tombstones ?? []),
+      });
+    }
     this.invites = nextInvites;
     this.tombstones = nextTombstones;
     this.emit();
+    if (unacknowledged && this.inFlight?.id !== cast.id) this.dirty$.next(true);
   }
 
   /** Attempts one unprompted decryption per list event when `autoUnlock` is on. Tried once

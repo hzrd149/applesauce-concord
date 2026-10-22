@@ -6,6 +6,9 @@
 // functions over that value — the signer is always a *separate* argument
 // (mirroring stream.ts's `author`), so the crypto never needs the client class.
 
+import { MessageAlreadyExpiredError, rumorExpiration, stampMessageExpiration } from "./expiration.ts";
+import { assertEnvelopeCap } from "./caps.ts";
+import { parseMs } from "./stream.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
@@ -97,6 +100,10 @@ export function classifyRotationAuthority(
 /** A decrypt-side descriptor: which plane a stream pubkey addresses, and the
  *  NIP-44 conversation key that opens its wraps. */
 export interface PlaneInfo {
+  /** Expected identity for the publicly writable dissolved address (CORD-02 §9). */
+  communityId?: string;
+  /** Owner committed to by the community identity. */
+  owner?: string;
   /** Which plane this stream pubkey addresses. */
   type: "control" | "guestbook" | "channel" | "dissolved" | "rekey";
   /** The NIP-44 conversation key that opens wraps at this address. */
@@ -206,7 +213,10 @@ function guardedSigner(signer: ISigner, actor: string, assertCurrent?: () => voi
     ...(signer.nip44
       ? {
         nip44: {
-          encrypt: (pk: string, content: string) => call(() => signer.nip44!.encrypt(pk, content)),
+          encrypt: (pk: string, content: string) => {
+            assertEnvelopeCap(content);
+            return call(() => signer.nip44!.encrypt(pk, content));
+          },
           decrypt: (pk: string, content: string) => call(() => signer.nip44!.decrypt(pk, content)),
         },
       }
@@ -313,7 +323,12 @@ export function deriveConcordKeys(
   // The Guestbook rides the epoch (CORD-02 §5): stamp it so `planeStoreKey`
   // (client/sync.ts) can key its store per epoch, unlike control/dissolved.
   planes.set(guestbook.pk, { type: "guestbook", convKey: guestbook.convKey, epoch: material.root_epoch });
-  planes.set(dissolved.pk, { type: "dissolved", convKey: dissolved.convKey });
+  planes.set(dissolved.pk, {
+    type: "dissolved",
+    convKey: dissolved.convKey,
+    communityId: material.community_id,
+    owner: material.owner,
+  });
   planes.set(nextBaseRekey.key.pk, { type: "rekey", convKey: nextBaseRekey.key.convKey, epoch: nextEpoch });
   for (const [channelId, key] of channelKeys) {
     planes.set(key.pk, { type: "channel", convKey: key.convKey, channelId, epoch: channelEpochs.get(channelId) });
@@ -347,8 +362,17 @@ export function planeKeyFor(keys: ConcordKeys, target: WrapTarget): GroupKey {
 
 /**
  * Seal + gift-wrap a rumor for a plane, purely from the key state + a signer.
- * Any build-time `created_at` is dropped so the envelope stamps the rumor at
- * wrap time (CORD-02). Returns the kind-1059 wrap, the inner rumor id, and
+ * A rumor that carries a valid `ms` tag keeps the `created_at` stamped together
+ * with it (the single bind-time clock read of `includeMs`/`bindToChannel`, the
+ * guestbook factories and the snapshot chunk operation), so
+ * `created_at * 1000 + ms` stays the true send time (CORD-02 §4); any other
+ * rumor (Control editions, dissolution, genesis Control rumors) is stamped at
+ * wrap time. A durable Chat message's signed expiration is recomputed from the
+ * kept `created_at` plus the timer, and the wrap is refused with a
+ * {@link MessageAlreadyExpiredError} when that moment has already passed: before
+ * any signing, and again after the last signer call, so a slow signer never
+ * yields an already-expired wrap; either way nothing is returned to send
+ * (CORD-08 §2). Returns the kind-1059 wrap, the inner rumor id, and
  * `key` — the exact {@link GroupKey} that finalized `wrap` (`wrap.pubkey ===
  * key.pk`). A caller that must be able to NIP-42-authenticate the wrap's
  * author registers this returned value rather than re-resolving the target
@@ -360,18 +384,46 @@ export async function wrapForTarget(
   target: WrapTarget,
   author: ISigner,
   rumor: RumorTemplate,
-  opts: { plaintext?: boolean; ephemeral?: boolean; ephemeralSk?: Uint8Array; assertCurrent?: () => void } = {},
+  opts: {
+    plaintext?: boolean;
+    ephemeral?: boolean;
+    ephemeralSk?: Uint8Array;
+    assertCurrent?: () => void;
+    messageExpiration?: number;
+  } = {},
 ): Promise<{ wrap: NostrEvent; rumorId: string; key: GroupKey }> {
+  // CORD-02 §5/§9: plane policy is fixed; generic CORD-01 builders remain flexible.
+  const plaintext = target.plane === "control" || target.plane === "dissolved";
+  if (opts.plaintext !== undefined && opts.plaintext !== plaintext) {
+    throw new Error(`invalid seal type for ${target.plane} plane`);
+  }
   const key = planeKeyFor(keys, target);
-  // Drop any build-time created_at and re-stamp at wrap time (CORD-02). Build the
-  // rumor first so we can return its id, then seal + wrap it onto the plane.
-  const { created_at: _publishTime, ...template } = rumor;
-  const stamped = await toRumor(author)({ ...template, created_at: unixNow() });
+  // CORD-02 §4: keep the bind-time created_at only when it was stamped together with a valid
+  // `ms` tag (one clock read), so created_at * 1000 + ms is the true send time; any other
+  // rumor is stamped at wrap time. Build the rumor first so we can return its id, then seal +
+  // wrap it onto the plane.
+  const { created_at: boundAt, ...template } = rumor;
+  const msTag = template.tags.find((tag) => tag[0] === "ms")?.[1];
+  const keepBound = boundAt !== undefined && Number.isSafeInteger(boundAt) && parseMs(msTag) !== null;
+  const draft = { ...template, created_at: keepBound ? boundAt : unixNow() };
+  const ready = target.plane === "channel"
+    ? stampMessageExpiration(draft, opts.messageExpiration, opts.ephemeral)
+    : draft;
+  // CORD-08 §2: a kept created_at can leave the timer already run out; never sign or send that.
+  const expiration = target.plane === "channel" ? rumorExpiration(ready) : undefined;
+  if (expiration !== undefined && expiration <= Date.now() / 1000) throw new MessageAlreadyExpiredError(expiration);
+  const stamped = await toRumor(author)(ready);
   opts.assertCurrent?.();
-  const seal = await sealRumor(key.convKey, author, { plaintext: opts.plaintext })(stamped);
+  const seal = await sealRumor(key.convKey, author, { plaintext })(stamped);
   opts.assertCurrent?.();
-  const wrap = await wrapSeal(key.sk, key.convKey, { ephemeral: opts.ephemeral, ephemeralSk: opts.ephemeralSk })(seal);
+  const wrap = await wrapSeal(key.sk, key.convKey, {
+    ephemeral: opts.ephemeral,
+    ephemeralSk: opts.ephemeralSk,
+    expiration: target.plane === "channel" ? rumorExpiration(stamped) : undefined,
+  })(seal);
   opts.assertCurrent?.();
+  // CORD-08 §2: signer I/O may have outlived the timer; never hand back an already-expired wrap to publish.
+  if (expiration !== undefined && expiration <= Date.now() / 1000) throw new MessageAlreadyExpiredError(expiration);
   return { wrap, rumorId: stamped.id, key };
 }
 

@@ -22,4 +22,5 @@ export * from "./community.ts";
 export * from "./control.ts";
 export * from "./members.ts";
 export * from "./observed.ts";
+export * from "./pins.ts";
 export * from "./utils.ts";

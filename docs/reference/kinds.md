@@ -3,8 +3,7 @@
 Every Concord event kind this library exports as a constant, with where it travels on the wire. All constants come from
 `@applesauce/concord/helpers`.
 
-This is the library's supported kind surface, pinned to CORD revision `173e97041f0689c9c75e72d7489c5c1d6320478c`. It
-does not cover reserved values or upstream Community List fragmentation.
+This is the library's supported kind surface, pinned to CORD revision `f84d55523593688c70c1b1a1b765992103157f1b`.
 
 ## Kind constants
 
@@ -24,16 +23,20 @@ does not cover reserved values or upstream Community List fragmentation.
   CORD-02 Appendix B.
 - **23311** `TYPING_KIND`: rumor, Chat Plane, ephemeral (typing indicator). CORD-03.
 - **23313** `VOICE_PRESENCE_KIND`: rumor, Chat Plane, ephemeral (voice channel presence). CORD-07 §4.
-- **13302** `COMMUNITY_LIST_KIND`: outside the wrap; the user's replaceable, self-encrypted Community List. CORD-02 §8.
+- **13302** `COMMUNITY_LIST_KIND`: retired self-encrypted Community List; accepted for migration reads. CORD-02 §8.
+- **33302** `COMMUNITY_LIST_FRAGMENT_KIND`: self-encrypted addressable membership fragment, indexed by decimal `d`.
+  CORD-02 §8.
+- **1740** `TIMER_NOTICE_KIND`: permanent Chat timer notice, displayed only with current metadata authority. CORD-08 §4.
 - **13303** `INVITE_LIST_KIND`: outside the wrap; the user's replaceable, self-encrypted Invite List. CORD-05 §4.
 - **33301** `INVITE_BUNDLE_KIND`: outside the wrap; addressable invite bundle, authored by a throwaway `link_signer`.
   CORD-05 §1.
 
 Notes:
 
-- `TYPING_KIND`, `VOICE_PRESENCE_KIND` and `WEBXDC_KIND` are exported as constants only. The client has no send or read
-  API for them. Voice key derivation is in [helpers](./helpers#keys-and-derivation) (`voiceKeysFor`, `voiceGroupKey`,
-  `voiceMediaKey`, `voiceSenderKey`).
+- `TYPING_KIND`, `VOICE_PRESENCE_KIND` and `WEBXDC_KIND` have no typed API. Send them with `sendEvent` (presence and
+  typing with `{ ephemeral: true }`) and read received rumors from the channel store. Voice key derivation is in
+  [helpers](./helpers#keys-and-derivation) (`voiceKeysFor`, `voiceGroupKey`, `voiceMediaKey`, `voiceSenderKey`); see
+  [Audio and video](../guide/audio-video) for what the library does and does not provide.
 - `ConcordObservedAuthorsModel` ignores ephemeral kinds (20000-29999), so typing or voice traffic never counts as
   membership activity.
 - `DIRECT_INVITE_INDEX` is the string `"3313"`, used as the outer wrap's `["k", "3313"]` index tag.
@@ -41,7 +44,7 @@ Notes:
 - `BACKFILL_KINDS` is `[1059]`. Backfill queries request only durable wraps. Live subscriptions request both 1059 and
   21059.
 - The current upstream CORD-02 Appendix B marks 13302 as retired in favor of an addressable Community List fragment
-  (kind 33302). This library still implements the single replaceable 13302 document.
+  (kind 33302). The client reads legacy 13302 documents and writes addressable 33302 fragments.
 
 ## Standard kinds inside the Chat Plane
 
@@ -49,10 +52,10 @@ Chat rumors use ordinary Nostr kinds wrapped in the Concord envelope and bound t
 `["epoch", n]` and `["ms", remainder]` tags (see `bindToChannel` in [operations](./operations-factories)). The client
 builds them with applesauce-common factories:
 
-- **9**: chat message
+- **9**: chat message; with a `subject` tag (at most 256 UTF-8 bytes) it is a titled forum post (CORD-03 §3)
 - **7**: reaction
 - **5**: deletion request
-- **11**: forum thread
+- **11**: legacy forum thread root (read-only; older clients sent it and this library no longer does)
 - **1111**: comment / threaded reply
 - **3302**: edit (Concord, `EDIT_KIND`)
 

@@ -3,8 +3,9 @@
 `@applesauce/concord` publishes seven import specifiers. Each one is a barrel for a single layer. There are no other
 public paths.
 
-The library targets CORD revision `173e97041f0689c9c75e72d7489c5c1d6320478c`. It does not implement every upstream CORD
-feature: pins, disappearing messages, Community List fragmentation and reserved kinds are out of scope.
+The library targets CORD revision `f84d55523593688c70c1b1a1b765992103157f1b`, covering CORD-01 to CORD-08. CORD-07 is
+limited to key and transport primitives: the library derives call keys and carries presence, and your app supplies the
+broker client, SFU, frame encryption and presence logic. See [Audio and video](../guide/audio-video).
 
 ## How the layers fit together
 
@@ -58,16 +59,29 @@ The engine. Grouped by purpose:
   and `community.admin.invites`), `ConcordInviteManager` (the user's Invite List), `InviteWatcher` (the gift-wrap inbox
   for Direct Invites). See [the client guide](../guide/client), [admin](../guide/admin) and [invites](../guide/invites).
 - **Errors and publication evidence**: `MissingChannelKeyError` (send to a private channel you hold no key for),
-  `InviteRevocationPublishError` (no relay accepted a required invite-revocation stage), `RefoundingPublicationError`
-  (Refounding artifacts not accepted by a relay majority), and `evaluateCommonRelayCoverage(publications, relays)`, the
-  majority check behind it.
+  `MessageAlreadyExpiredError` (a send whose message timer ran out before its wrap was finished; nothing was sent; the
+  same class `/helpers` exports), `RequiredPublishError` (no relay acknowledged a publication that requires one; `stage`
+  and `responses` say which step failed and what each relay answered), `InviteRevocationPublishError` (its subclass, for
+  a required invite-revocation stage), `BanMembersError` (a batch ban was refused before anything was published;
+  `failures` lists each member and why), `BanlistRateLimitError` (more than 10 Banlist editions per minute;
+  `retryAfterMs`), `BanlistWriteBlockedError` (a Banlist write would carry or lift a ban the writer does not outrank;
+  `members` and `reason`), `BanlistHeadChangedError` (the Banlist head kept changing during a write; retry),
+  `BanlistReHealError` (reported on `diagnostics$` when an automatic ban re-heal gives up or is blocked, or an unban
+  only holds for this session; `reason` and `members`), `RefoundingPublicationError` (Refounding artifacts not accepted
+  by a relay majority), `CommunityListUnknownError` (a Community List write was refused because no completed read backs
+  it or the newest held fragment is not decrypted), `ConcordClientNotStartedError` (a join, leave or
+  `createNewCommunity` was called while the client was not started, so nothing changed), `ConcordClientDisposedError`
+  (its subclass, thrown by `start()`, those membership changes, `unlockCommunityListFragments()` and
+  `startDirectInviteWatcher()` after `dispose()`), and `evaluateCommonRelayCoverage(publications, relays)`, the majority
+  check behind it.
 - **Sync primitives**: `syncEpochs(ctx, material)` walks every epoch to the tip; `syncEpoch` syncs one; `syncAuthors`
   fetches exact stream addresses and verifies each wrap before retention (NIP-77, then paged REQ);
   `buildChain(material)` splits material into per-epoch material for legacy and split history; `planeStoreKey(info)`
   names the per-plane store; `syncChannelEpochs` and `channelLiveAuthors` do the same for one private channel. Manual
   `SyncContext` callers can provide `onCancel(cancel)`, returning listener cleanup, to close pending transports
   immediately; contexts using only `alive` keep cooperative polling. Community engines register immediate cancellation
-  automatically.
+  automatically. Verified dissolution stops the epoch walk before other events in its fetched core batch are routed;
+  `EpochResult.transition` is `"dissolved"`, and `EpochWalkResult.dissolved` is true with no live `tipKeys`.
 - **Receive boundaries**: `verifyReceiveEnvelope(event)` checks the wrap's current wire bytes;
   `decodeReceivedWrap(event,
   info)` authenticates both envelopes and the plane binding, returning a `DecodedEvent` or
@@ -80,13 +94,16 @@ The engine. Grouped by purpose:
   [storage](../guide/storage).
 - **Types**: options and views for each engine (`ConcordClientOptions`, `ConcordCommunityOptions`,
   `ConcordSendMessageOptions`, `ChannelView`, `ConcordPrivateChannelOptions`, `ConcordCommunityAdminOptions`,
-  `CreateChannelOptions`, `EditionHead`, `ConcordInviteManagerOptions`, `CreateInviteOptions`, `ConcordInviteLink`,
-  `InviteListDiagnostic`, `InviteWatcherOptions`, `StreamSignersOptions`), sync results (`SyncContext`, `EpochResult`,
-  `EpochWalkResult`, `EpochTransition`, `ChannelSyncContext`, `ChannelWalkResult`), Refounding records
-  (`RefoundingResult`, `RefoundingWarning`, `RefoundingCoverage`, `RefoundingArtifact`, `RefoundingArtifactKind`,
-  `RefoundingArtifactPublication`, `RefoundingArtifactEvidence`, `RefoundingRelayStatus`, `RefoundingRelayEvidence`,
-  `PendingRefoundingRecord`, `PendingRefoundingStage`) and rotation diagnostics (`RotationDiagnostic`,
-  `RotationDiagnosticReason`).
+  `ConcordPurgeScheduleOptions`, `CreateChannelOptions`, `EditionHead`, `BanMembersOptions`, `BanMembersResult`,
+  `BanTargetFailure`, `BanTargetFailureReason`, `ConcordInviteManagerOptions`, `CreateInviteOptions`,
+  `ConcordInviteLink`, `InviteListDiagnostic`, `InviteWatcherOptions`, `StreamSignersOptions`), background failure
+  reports (`ConcordDiagnostic`, `ConcordDiagnosticBase`, `ConcordDiagnosticStage`), Community List knowledge
+  (`CommunityListKnowledge`, `ConcordCommunityListStatus`, `ConcordMemberships`, `ConcordCommunityListSyncOptions`),
+  sync results (`SyncContext`, `EpochResult`, `EpochWalkResult`, `EpochTransition`, `ChannelSyncContext`,
+  `ChannelWalkResult`), Refounding records (`RefoundingResult`, `RefoundingWarning`, `RefoundingCoverage`,
+  `RefoundingArtifact`, `RefoundingArtifactKind`, `RefoundingArtifactPublication`, `RefoundingArtifactEvidence`,
+  `RefoundingRelayStatus`, `RefoundingRelayEvidence`, `PendingRefoundingRecord`, `PendingRefoundingStage`,
+  `PendingRefoundingRefusal`) and rotation diagnostics (`RotationDiagnostic`, `RotationDiagnosticReason`).
 
 Rotation and revocation runtime helpers stay internal. Importing `/client` also loads `/casts`, so it has the same side
 effects as the root.
@@ -210,7 +227,8 @@ setHiddenContentEncryptionMethod(INVITE_LIST_KIND, "nip44");
 Importing `@applesauce/concord/casts` (or the root or `/client`, which import it) also imports `applesauce-common/casts`
 and defines two getters on applesauce-core's `User.prototype`:
 
-- `concordCommunityList$`: emits `ConcordCommunityList | undefined`, the user's kind 13302 event, loaded from outboxes.
+- `concordCommunityList$`: emits `ConcordCommunityList | undefined`, the user's legacy kind 13302 event, loaded from
+  outboxes (import only; read current memberships from `client.memberships$`).
 - `concordInviteList$`: emits `ConcordInviteList | undefined`, the user's kind 13303 event, loaded from outboxes.
 
 The getters are registered only if they are not already defined, so the import is idempotent.

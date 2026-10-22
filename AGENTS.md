@@ -41,8 +41,7 @@
 - List getter types are explicit `ConcordCommunityListUser`/`ConcordInviteListUser` interfaces, not ambient
   augmentation.
 - Exported signatures need explicit types and JSDoc for `isolatedDeclarations` and JSR slow-types compliance. For public
-  API changes, also run `deno task doc:lint` (wraps `deno doc --lint`, writes to `.artifacts/`) and
-  `deno publish --dry-run`; never use `--allow-slow-types`.
+  API changes, also run `deno publish --dry-run`; never use `--allow-slow-types`.
 
 ## Data flow
 
@@ -68,5 +67,6 @@
   rank against the owner-rooted chain. Keep rumor signing at the seal/wrap boundary.
 - Sync walks epochs sequentially with a hard per-epoch plane barrier; live subscriptions open only at the tip.
 - Do not publish without user authorization. To cut a release, move `Unreleased` changes to a dated version section in
-  `CHANGELOG.md`, bump the package version in `deno.json`, run the library gates, commit, and run `deno publish` (or
-  `deno task publish`).
+  `CHANGELOG.md`, bump the package version in `deno.json`, commit, run `deno task release:check`, and run
+  `deno task publish`. The release check includes library gates, the docs build, and a publish dry run; it never
+  publishes.

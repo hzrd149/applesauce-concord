@@ -16,6 +16,7 @@ import { decodeReceivedWrap } from "./receive.ts";
 import { shouldAdoptRotation } from "./rotation.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../types.ts";
 import { syncAuthors, type SyncContext } from "./sync.ts";
+import { syncAuthorBatch } from "./sync-batch.ts";
 
 /** The sync context for a private channel: the community walk's context plus the
  *  community `material` (the root(s) the channel-rekey address keys on) and the
@@ -98,32 +99,19 @@ async function syncRekeyAndAdvance(
   const keys = deriveChannelKeys(ctx.material, channel);
   ctx.signers.register(keys.nextRekey.map((r) => r.key));
   const rekeyEvents: DecodedEvent[] = [];
-  const fetched = await syncAuthors(
-    ctx,
-    keys.nextRekey.map((r) => r.key.pk),
-  );
+  // The plane map marks these addresses as rekeys, so a wrap refused for its outer tag stays refused (D-22). The batch
+  // decodes every arrival at the loader boundary, so it alone counts and logs the wraps no rekey plane opens.
+  const batch = await syncAuthorBatch(ctx, keys.nextRekey.map((r) => r.key.pk), keys.planes, channel.epoch);
   let decodedCount = 0;
-  let dropped = 0;
-  // Wraps that never reached the decode boundary (no matching plane). Counted so
-  // the aggregate always sums: fetched = decoded + dropped + skipped.
-  let skipped = 0;
-  for (const ev of fetched) {
+  for (const ev of batch.events) {
     const info = keys.planes.get(ev.pubkey);
-    if (!info || info.type !== "rekey") {
-      skipped++;
-      continue;
-    }
-    const decoded = decodeReceivedWrap(ev, info);
-    if (decoded) {
-      decodedCount++;
-      rekeyEvents.push(decoded);
-      await ctx.route(info, decoded); // let the sub-engine retain it for the live check too
-    } else {
-      dropped++;
-      ctx.decodeLogger("dropped wrap=%s plane=%s epoch=%d", ev.id.slice(0, 8), info.type, channel.epoch);
-    }
+    const decoded = info?.type === "rekey" ? decodeReceivedWrap(ev, info) : null;
+    if (!info || !decoded) continue; // Unreachable: the batch returned only wraps a rekey plane opens.
+    decodedCount++;
+    rekeyEvents.push(decoded);
+    await ctx.route(info, decoded); // let the sub-engine retain it for the live check too
   }
-  // D-05 litmus: always-on, even when fetched.length === 0.
+  // D-05 litmus: always-on, even when nothing arrived. As on the core line, fetched = decoded + dropped + skipped.
   ctx.logger(
     // The addresses just synced are `keys.nextRekey` — the rekey plane that
     // ADVANCES channel.epoch → channel.epoch + 1. Name both epochs so a reader
@@ -132,10 +120,10 @@ async function syncRekeyAndAdvance(
     "rekey plane from_epoch=%d to_epoch=%d fetched=%d decoded=%d dropped=%d skipped=%d",
     channel.epoch,
     channel.epoch + 1,
-    fetched.length,
+    batch.events.length + batch.dropped + batch.skipped,
     decodedCount,
-    dropped,
-    skipped,
+    batch.dropped,
+    batch.skipped,
   );
   const outcome = await readChannelRekey(
     channel,

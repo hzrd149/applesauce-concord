@@ -52,6 +52,9 @@ SQLite, the OS keychain, or a file.
 
 - `<pubkey>` (the user's raw hex pubkey), written by `ConcordClient`: JSON mirror of the Community List:
   `{ entries, tombstones, ... }`. Each entry holds the full `JoinMaterial`. **Plaintext key material.**
+- `concord:list-fragments:<pubkey>`, written by `ConcordClient`: one JSON record per user holding the user's Community
+  List fragments (kind 33302) exactly as received, plus an advisory fragment count. **Signed NIP-44 ciphertext, not
+  plaintext.** It is rewritten after every accepted fragment.
 - `concord:direct-invites:<pubkey>:cursor`, written by the direct-invite watcher: Unix-seconds cursor for the inbox
   fetch.
 - `concord:direct-invites:<pubkey>:dismissed`, written by the direct-invite watcher: ids of invites the user dismissed
@@ -69,6 +72,24 @@ How the client uses these:
   override a leave recorded on another device. The mirror is rewritten on every join, leave, key delivery, channel
   rotation and Refounding. Membership mutations and mirror writes share one serialized lane, so a delayed device
   restoration cannot erase a concurrent leave tombstone, new join or involuntary removal.
+- **Fragment record.** On `start()` the client reads the record, re-verifies every event like a relay arrival (author,
+  kind, one canonical `d` tag, signature) and restores the survivors locked, before the first relay read. They never
+  count as a relay read. A record or event that fails verification is dropped and reported on `diagnostics$` as
+  `fragment-restore`. When reading the record fails (a storage error, not an invalid record), that is reported as
+  `fragment-restore` too, but the record is kept: nothing is written over it until a later `start()` reads it. The first
+  write refused for that reason is also reported as `fragment-persist`, with an error named
+  `FragmentRecordUnreadableError`, and repacks and repairs stay paused until that later `start()`; they are not retried
+  before it. The count is only a hint and never decides a write. A fragment is published only once every earlier
+  accepted fragment is stored; the fragment itself is stored once the relay accepts it. A save or repack waits for the
+  record before it asks the signer. A failed write is reported as `fragment-persist`. A write that `setItem` has not
+  finished after 10 seconds counts as failed, so a store that never answers cannot stall the Community List; until that
+  write finishes, later waits fail at once, and `stop()` ends any wait still pending. A repack, or the repair of an
+  interrupted one, then stops before the signer is asked or before its next fragment until a later write succeeds,
+  because a restarted device repairs from the record. A join or leave that would make its fragment too large needs a
+  repack, so it stops the same way and publishes nothing. Other joins, leaves and saves still publish, so a full store
+  does not keep an ordinary leave from reaching your other devices. A very large list on a small quota is the case where
+  a join is most likely to need a repack, so free storage space to let it through. The key starts with `concord:`, so
+  the logout step below removes it. See [Fragments survive restarts](./client#managing-memberships).
 - **Direct-invite keys.** The prefix can be overridden with the `cursorKey` option on a standalone `InviteWatcher`.
 - **Pending Refounding.** This record lets an interrupted Refounding resume after a reload. Its key is a hash of
   `pubkey:communityId`, so neither value appears in the key. The record requires a NIP-44-capable signer. See
@@ -109,7 +130,8 @@ identity is still safe, because sealing always uses your signer. Recommendations
 - Never sync this storage to a server or a third party without your own end-to-end encryption.
 - On logout, remove the `<pubkey>` key and the `concord:` keys for that user.
 
-The relay copy of the Community List is always NIP-44-encrypted to yourself, so only the local mirror is plaintext.
+The relay copy of the Community List is always NIP-44-encrypted to yourself, so only the local mirror is plaintext. The
+fragment record is ciphertext, but it reveals the fragment count, their indexes and timestamps, which relays also see.
 
 ### Material commit contract
 
@@ -139,7 +161,7 @@ every `held_roots` entry together. Retained entries carry their own epoch/root/c
 `candidate_id` and exact `vac` where present. Preserve absent optional provenance on older records; do not invent it or
 move a staff root to another coordinate. The encrypted list's `seed`/`current` selection and owning-current preservation
 are described below and in
-[pinned CORD-02 §8](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/02.md).
+[pinned CORD-02 §8](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/02.md).
 
 Pending stage writes are also barriers: save `root-confirmed` successfully before compaction, then require one common
 protocol-relay majority across all mandatory signed artifacts before complete material adoption. On reload, retry the
@@ -229,8 +251,9 @@ list can be published. A save requested while that edition is locked or still me
 retries after successful reconciliation, preserving remote staff roots and leave tombstones alongside local changes.
 With `autoUnlock: false`, the application still calls the selected cast's `unlock(signer)`; saving does not prompt an
 automatic unlock. A failed automatic decryption is logged and leaves the selected edition and dirty state intact. The
-application can retry its unlock after correcting the failure. An explicit leave after `stop()` still publishes its
-tombstone when the selected document was already reconciled.
+application can retry its unlock after correcting the failure. Start the client before changing memberships: a join,
+leave or `createNewCommunity` on a client that is not started rejects with `ConcordClientNotStartedError` and leaves the
+list and the mirror unchanged.
 
 ### Custom storage: encrypt at rest
 
@@ -341,10 +364,55 @@ Things to know:
   `store.add(delete)` yourself still invokes the upstream delete manager and can permanently discard originals.
 - `community.dispose()` calls `dispose()` on every store it created. It does not delete any data.
 - `community.leaveChannel(id)` drops the channel's key, but leaves its store and cached history in place.
+  `community.purgeExpiredMessages()` still sweeps that store for as long as the community lists the channel.
 
 Deletion inputs enter memory and emit an insertion only after their database write succeeds. A transient failure can be
 retried by replaying the same authenticated input; concurrent duplicates share persistence and preserve canonical
 identity and metadata merging.
+
+### Expired messages
+
+`await community.purgeExpiredMessages()` removes expired Chat (CORD-08) from your local stores and resolves the number
+of rumors it removed. Call it when you want a sweep; see [Disappearing messages](./messaging#disappearing-messages) for
+the timer itself.
+
+What the engine sweeps:
+
+- The store of every channel the community still lists, public or private. That includes private channels you left with
+  `leaveChannel`, whose history stays in place, and stores your `storeFactory` persisted in an earlier session: the
+  engine opens them through the factory to sweep them, even if nothing else opened them this session. After a restart a
+  private channel you left looks the same as one you never held, so a purge also asks `storeFactory` for the store of a
+  private channel you never held, and may create an empty one; keep store creation cheap or lazy if that matters.
+- The shared wrap cache for those channels, decrypted with every key the engine holds: the current epoch, the
+  community's held roots and a private channel's held epochs.
+- The expired messages a channel store already held, when the store opens: the first `channelStore(id)` or
+  `channelTimeline(id)`, a received message, a private channel starting or a purge. The engine deletes them once per
+  store, judged only by the signed tag, so a cached disappearing message is never kept. `channelTimeline` hides expired
+  messages even before that sweep finishes, while the raw `channelStore(id)` is diagnostic and may return one until it
+  does. Deletion requests are never removed.
+
+What your app must sweep:
+
+- Caches outside `storeFactory` that mirror decrypted messages, such as search indexes, notification previews and
+  exports.
+- The stores of deleted channels, which the engine never opens.
+- The channel stores of communities you left, were removed from or were excluded from by a Refounding: the client
+  disposes their engine, which never opens or sweeps those stores again.
+- A dissolved community's channel stores once dissolution has ended its purge schedule: call
+  `community.purgeExpiredMessages()` yourself while you keep the engine, or sweep them.
+- Wraps whose keys are gone: epochs older than the held roots or a private channel's held keys, private channels you
+  never held a key for, and communities you left.
+
+How to judge expiry in your own sweeps:
+
+- Only the signed rumor's `expiration` tag counts. It must have exactly two elements and a canonical decimal
+  Unix-seconds value, and the message is expired at or after that second. Use `isRumorExpired` and `rumorExpiration`
+  from `@applesauce/concord/helpers`.
+- Kinds 5 (deletions), 1740 (timer notices) and 20000-29999 never expire. Never purge a deletion: it is what keeps an
+  already removed message from coming back.
+- The tag on the outer wrap is a relay hint, never the rule.
+- An applesauce-core store applies its own, more lenient NIP-40 check when you add a rumor, so it can refuse a message
+  with a malformed tag that the library would keep. A compliant sender never produces one.
 
 ### Control history and verification
 

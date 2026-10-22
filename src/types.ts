@@ -25,6 +25,7 @@ export const VSK = {
   BANLIST: 4,
   INVITE_REGISTRY: 8,
   DISSOLVED: 10,
+  PINS: 11,
 } as const;
 
 /**
@@ -55,7 +56,7 @@ export const PERM: {
   readonly VIEW_AUDIT_LOG: bigint;
   /** Use the `@everyone`/`@here` mentions that notify the whole community. */
   readonly MENTION_EVERYONE: bigint;
-  /** Curate Control Plane pin lists (CORD-04 §3); pin actions are not implemented. */
+  /** Curate Control Plane pin lists (CORD-04 §3). */
   readonly PIN_MESSAGES: bigint;
 } = {
   MANAGE_ROLES: 1n << 0n,
@@ -73,7 +74,18 @@ export const PERM: {
 /** The name of a single {@link PERM} bit. */
 export type PermName = keyof typeof PERM;
 
-/** The union of all management bits — a conventional "admin" role. */
+/**
+ * The union of all management bits — a conventional "admin" role.
+ *
+ * It deliberately omits {@link PERM.PIN_MESSAGES} (PIN-11):
+ * - CORD-04 §3: a Role granted everything today does not inherit a permission added later, so adding the bit to this
+ *   exported constant would silently give editorial power to every role already built from it.
+ * - `PIN_MESSAGES` is one of the six staff bits, so its holders receive the control root.
+ * - A pin makes a message permanently attributable to future members.
+ *
+ * Grant pin authority explicitly with `ADMIN_PERMS | PERM.PIN_MESSAGES` or a dedicated curator role. The owner can
+ * always pin, and automatic pin upkeep needs at least one online holder of the bit.
+ */
 export const ADMIN_PERMS: bigint = PERM.MANAGE_ROLES |
   PERM.MANAGE_CHANNELS |
   PERM.MANAGE_METADATA |
@@ -130,6 +142,8 @@ export interface BlobPointer {
 }
 /** The community's own profile — the vsk 0 control entity (CORD-02 §6). */
 export interface CommunityMetadata {
+  /** Durable Chat lifetime in seconds; absent, zero or malformed means off (CORD-08 §1). */
+  message_expiration?: number;
   /** Display name; byte-capped by CORD-02 §6. */
   name: string;
   /** Long-form description; byte-capped by CORD-02 §6. */
@@ -172,6 +186,13 @@ export interface Role {
    *  compactable) but confers no permissions or rank — see {@link resolveStanding}. */
   deleted?: boolean;
 }
+
+/**
+ * How a channel is presented (CORD-03 §2): `"chat"` is the default when the `view` field is absent, `"forum"` is the
+ * titled-post layout. A client MUST present any other wire value as `"chat"` rather than reject the edition, while the
+ * raw value stays verbatim in the folded {@link ChannelMetadata} so every write keeps it.
+ */
+export type ChannelViewMode = "chat" | "forum";
 
 /**
  * Open channel metadata preserves unknown protocol fields (CORD-02 §6).

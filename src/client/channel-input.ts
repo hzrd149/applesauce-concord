@@ -1,3 +1,4 @@
+import { isRumorExpired } from "../helpers/expiration.ts";
 import { EventStore } from "applesauce-core";
 import { EventStoreSymbol, type Rumor } from "applesauce-core/helpers/event";
 import type { ConcordRumorStore } from "./storage.ts";
@@ -7,8 +8,14 @@ const pending = new WeakMap<ConcordRumorStore, Map<string, Promise<void>>>();
 /** Retain authenticated channel inputs before current-ban/effect projection (CORD-03 §3).
  * The upstream kind-5 manager prunes history and intercepts requests, so bypass it
  * only for already decoded/binding-checked deletion rumors. Other kinds use add.
+ * `accepted` runs before the write only when the rumor is unexpired by the library's strict rule (`expiration <= now`,
+ * CORD-08 §3, D-21). The upstream store rounds its clock to the second and parses tags differently, so it may still
+ * refuse the rumor, such as in the last half-second before expiry; what a caller keeps in memory for it, such as an
+ * Edit's seal, must also be judged by the signed expiry.
  */
-export async function retainChannelInput(store: ConcordRumorStore, rumor: Rumor): Promise<void> {
+export async function retainChannelInput(store: ConcordRumorStore, rumor: Rumor, accepted?: () => void): Promise<void> {
+  if (isRumorExpired(rumor)) return;
+  accepted?.();
   if (rumor.kind !== 5) {
     await store.add(rumor);
     return;

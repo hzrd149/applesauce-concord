@@ -2,7 +2,8 @@
 
 This page covers the mental model behind Concord: how a community is keyed, where its data lives on relays, and how
 every client reaches the same state without a server. Section references point to the
-[Concord specifications](https://github.com/concord-protocol/concord) (CORD-01 to CORD-06).
+[Concord specifications](https://github.com/concord-protocol/concord) (CORD-01 to CORD-08; CORD-07 key and transport
+primitives only).
 
 ## Identity, read access and control signing
 
@@ -40,7 +41,8 @@ kind 1059 wrap        author = stream pubkey, p = random ephemeral key, NIP-44 u
 - **Authorship is proven inside.** The seal carries the author's real signature. Decoding yields a `DecodedEvent` whose
   `author` is the seal's signer, not the stream key.
 - **Seal type is fixed per plane.** Control Plane seals are plaintext (kind 20014) so their signatures survive being
-  re-wrapped into a new epoch. Every other plane uses encrypted seals (kind 20013) (CORD-02 §5).
+  re-wrapped into a new epoch. Dissolution also uses plaintext seals; Guestbook, Chat and rekey planes use encrypted
+  seals (kind 20013) (CORD-02 §5/§9). The client rejects mismatched seal types before retaining incoming data.
 - **Ephemeral actions** (typing indicators, voice presence) use the same shape inside a kind 21059 wrap, which relays
   must not store (CORD-02 Appendix B).
 
@@ -123,7 +125,7 @@ signing roots. Ordinary kept recipients get a 104-byte blob containing the read 
 current staff get 136 bytes, adding the matching signing root. A keep list grants no staff authority. A historical
 72-byte base blob remains readable, while independent channel rotations keep their scoped 72-byte form and own epochs.
 These forms follow
-[pinned CORD-06 §1](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/06.md#1-rekey-blobs---the-3303-event).
+[pinned CORD-06 §1](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/06.md#1-rekey-blobs---the-3303-event).
 
 The initiator needs both current verified authority and held current signing capability. Preparation captures and
 rechecks actor, authority, recipient classification and material across asynchronous signer/storage work. The client
@@ -144,9 +146,15 @@ For equal lowest read roots with different valid control pairs, the library's ac
 class, preserves prior material/evidence/held reads, and refuses conflicting replacement or signer enrichment of an
 already-held pair. A strictly lower unambiguous pair can still win. This is not a protocol-defined control comparator;
 the
-[pinned CORD-06 §3 winner rule](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/06.md#3-refounding)
-orders read roots only. This transition work does not claim complete current-CORD conformance; pins, disappearing
-messages and expanded voice/video remain deferred.
+[pinned CORD-06 §3 winner rule](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/06.md#3-refounding)
+orders read roots only. Disappearing messages (CORD-08) are implemented, and CORD-07 audio and video is limited to key
+and transport primitives (see [Audio and video](./audio-video)).
+
+The library's tests run offline, so these live behaviors are residual risks they cannot cover:
+
+- How relays break ties between Community List replacements (kind 33302) that carry the same timestamp.
+- Behavior under slow signers or signers that prompt the user, such as remote signers and browser extensions.
+- Epochs beyond JavaScript's safe integer range in the number-based API.
 
 ## Editions and folds
 
@@ -161,12 +169,19 @@ Every authoritative change is an **edition**: a kind 3308 rumor on the control p
 Clients **fold** editions into state per entity. They take the highest version with an intact chain and **refuse to
 downgrade**, so a relay replaying a stale grant or a lifted ban is ignored. Two authorized editions at the same version
 converge deterministically: authority first, then the lower rumor id. Every client walks the same chains and lands on
-the same heads.
+the same heads. When two admins edit the Banlist at the same version, one edition wins and this library re-applies its
+own lost bans on top of the winner (CORD-04 §4); see [Ban re-heal](./admin#ban-re-heal).
 
 Folds in this library are **total**: a malformed or unauthorized event is dropped and never aborts the fold. The pure
 folds live in `/helpers` (`foldControl`, `foldMembers`). The `/models` entrypoint wraps them as reactive models over
 rumor stores, and `ConcordCommunity.state$` is the output of `ConcordCommunityStateModel`. See
 [Models](../reference/models).
+
+Pins are the clearest example of an entity edition that carries proof. A channel's Pin List is an edition on the control
+plane whose entries each bundle the pinned message's sealed bytes and a key expansion, so readers verify the text
+without holding the Chat history. The library shows the newest author edit its author has not deleted, drops pins the
+author deleted, hides expired ones, and keeps lists current in the background; see
+[Proven pins](./messaging#proven-pins).
 
 ## Roles, permissions and rank
 
@@ -198,16 +213,20 @@ The roster's rules:
 
 Permission bits are exported as `PERM` (a `bigint` mask: `MANAGE_ROLES`, `MANAGE_CHANNELS`, `MANAGE_METADATA`, `KICK`,
 `BAN`, `MANAGE_MESSAGES`, `CREATE_INVITE`, `VIEW_AUDIT_LOG`, `MENTION_EVERYONE`, `PIN_MESSAGES`). `PIN_MESSAGES`
-participates in staff classification; pin actions remain deferred, and `ADMIN_PERMS` keeps its existing mask. Removing a
-member happens in three layers with different guarantees: role removal, a cooperative Kick on the guestbook, and
-cryptographic removal by Ban plus Refounding (CORD-04 §6). See [Administration](./admin).
+participates in staff classification, and `ADMIN_PERMS` deliberately omits it so that a role granted "everything" today
+does not gain editorial power silently (see [Granting `PIN_MESSAGES`](./admin#granting-pin-messages)). Removing a member
+happens in three layers with different guarantees: role removal, a cooperative Kick on the guestbook, and cryptographic
+removal by Ban plus Refounding (CORD-04 §6). A Ban alone is cooperative: honest clients drop the member's events, but
+the member keeps every key they hold, and only a Refounding removes read access. See
+[Administration](./admin#kicking-banning-and-leaving).
 
 ## Outside the envelope: the user's lists
 
 Three kinds of event are _not_ gift-wrapped stream traffic (CORD-02 Appendix B):
 
-- **Community List** (kind 13302): the user's memberships: `entries` (`community_id`, `seed`, `current`, `added_at`) and
-  `tombstones` for left communities (CORD-02 §8).
+- **Community List** (kind 33302 fragments): the user's memberships: `entries` (`community_id`, `seed`, `current`,
+  `added_at`) and `tombstones` for left communities (CORD-02 §8). A legacy kind 13302 list is only read, to import an
+  old list.
 - **Invite List** (kind 13303): the invite links the user created: per-link token, link-signer secret, URL, label,
   expiry, plus revocation tombstones (CORD-05 §4).
 - Public invite bundle (kind 33301): join material encrypted under a key derived from the link's secret token, signed by
@@ -230,7 +249,10 @@ decrypted with `.unlock(signer)`. `ConcordClient` manages both for you; see [The
 
 The owner can end a community with a terminal tombstone published at an address derived from the `community_id` alone
 (CORD-02 §9). Members can always find it, and a Refounding can't move past it. It can't be undone. Once a client sees
-it, it treats the community as read-only (`dissolved$` emits `true` and `status$.phase` becomes `"dissolved"`).
+it, it permanently seals the community: subscriptions stop, writes and epoch adoption are refused, and held history
+remains readable (`dissolved$` emits `true` and `status$.phase` becomes `"dissolved"`). Verified deletion of your own
+retained messages remains available. The tombstone must bind `eid` to this community ID; old zero-ID markers are
+rejected. Configured durable `storage` retains the signed proof for restart recovery.
 
 ## How the library is layered
 
@@ -251,8 +273,9 @@ Most apps only need the client, and the layers fit together like this:
   `state$`, `metadata$`, `channels$`, `roles$`, `members$` and `channelTimeline(...)`.
 - Its write methods (`sendMessage`, `community.admin.*`, ...) build rumors with `/factories` and `/operations`, then
   seal, wrap and publish them.
-- `/casts` wrap the documents outside the envelope; the client exposes them as `client.communityList$` and
-  `client.inviteList$`.
+- `/casts` wrap the documents outside the envelope; the client exposes the Invite List as `client.inviteList$`, the
+  legacy Community List as the deprecated `client.communityList$`, and the current Community List through
+  `client.memberships$`.
 
 The lower layers are there for custom engines, servers, bots and tests. See [Entrypoints](../reference/entrypoints) and
 [Event kinds](../reference/kinds).

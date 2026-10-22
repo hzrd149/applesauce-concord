@@ -22,7 +22,7 @@ import { createCommunity } from "../../helpers/community.ts";
 import { buildChannelRekey, deriveChannelKeys, rollForwardChannel } from "../../helpers/keys.ts";
 
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
-import { giftWrap } from "../../operations/gift-wrap.ts";
+import { giftWrap, sealRumor, toRumor, wrapSeal } from "../../operations/gift-wrap.ts";
 import { bindToChannel, includeMediaEncryption } from "../../operations/channel.ts";
 import { parseImeta } from "../../helpers/imeta.ts";
 import type { ChannelKey } from "../../types.ts";
@@ -442,6 +442,176 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
 
     sub.dispose();
     eventStore.dispose();
+  });
+
+  it("a private channel retains a live rumor under a forged past outer tag through sync and live receive (D-17)", async () => {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const ownerPub = await owner.getPublicKey();
+    const me = new PrivateKeySigner(generateSecretKey());
+    const myPub = await me.getPublicKey();
+    const g = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
+    const material = g.material;
+    const channel: ChannelKey = {
+      id: bytesToHex(generateSecretKey()),
+      key: bytesToHex(generateSecretKey()),
+      epoch: 0,
+      name: "secret",
+    };
+    const k1 = deriveChannelKeys(material, channel);
+
+    // CORD-08 §2: the outer tag is a relay hint; the signed rumor carries no expiration, so it is live.
+    const forged = async (text: string): Promise<NostrEvent> => {
+      const template = await bindToChannel(channel.id, 0)(await ChatMessageFactory.create(text));
+      const seal = await sealRumor(k1.current.convKey, me)(await toRumor(me)(template));
+      return wrapSeal(k1.current.sk, k1.current.convKey, { expiration: 1 })(seal);
+    };
+
+    const store = new RumorStore();
+    const eventStore = new EventStore();
+    const sub = new ConcordPrivateChannel({
+      channelKey: channel,
+      material: () => material,
+      signer: me,
+      pubkey: myPub,
+      pool: servingPool([await forged("through sync")]),
+      eventStore,
+      store,
+      relays: ["wss://fake"],
+      isAuthorized: (r) => r === ownerPub,
+      onKeyChange: () => {},
+    });
+
+    await sub.start();
+    await settle();
+    await (sub as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(await forged("through live receive"));
+    await settle();
+
+    // Non-vacuity: without the shared wrap-storing step the upstream store refuses both wraps for their past outer tag.
+    const contents = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
+    expect(contents).toContain("through sync");
+    expect(contents).toContain("through live receive");
+
+    sub.dispose();
+    eventStore.dispose();
+  });
+
+  it("a private channel drops a rumor whose channel or epoch tag does not strict-equal its key (CORD-03 §3)", async () => {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const ownerPub = await owner.getPublicKey();
+    const me = new PrivateKeySigner(generateSecretKey());
+    const myPub = await me.getPublicKey();
+    const g = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
+    const material = g.material;
+    const channel: ChannelKey = {
+      id: bytesToHex(generateSecretKey()),
+      key: bytesToHex(generateSecretKey()),
+      epoch: 0,
+      name: "secret",
+    };
+    const k1 = deriveChannelKeys(material, channel);
+
+    const offered = async (content: string, tags: (tags: string[][]) => string[][]): Promise<NostrEvent> => {
+      const bound = await bindToChannel(channel.id, 0)(await ChatMessageFactory.create(content));
+      return await giftWrap(k1.current.sk, k1.current.convKey, me)({ ...bound, tags: tags(bound.tags) });
+    };
+    const swap = (name: string, value: string | undefined) => (tags: string[][]): string[][] =>
+      tags.filter((tag) => tag[0] !== name).concat(value === undefined ? [] : [[name, value]]);
+
+    // The bound rumor is the control: every wrap is genuine, so only the binding can explain a drop.
+    const wraps = [
+      await offered("bound to this channel and epoch", (tags) => tags),
+      await offered("names another channel", swap("channel", "ab".repeat(32))),
+      await offered("names the next epoch", swap("epoch", "1")),
+      await offered("pads the epoch", swap("epoch", "00")),
+      await offered("has no channel tag", swap("channel", undefined)),
+      await offered("has no epoch tag", swap("epoch", undefined)),
+    ];
+
+    const store = new RumorStore();
+    const eventStore = new EventStore();
+    const sub = new ConcordPrivateChannel({
+      channelKey: channel,
+      material: () => material,
+      signer: me,
+      pubkey: myPub,
+      pool: servingPool(wraps),
+      eventStore,
+      store,
+      relays: ["wss://fake"],
+      isAuthorized: (r) => r === ownerPub,
+      onKeyChange: () => {},
+    });
+
+    await sub.start();
+    await settle();
+    // The live route applies the same check as the sync walk.
+    await (sub as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(
+      await offered("live names another channel", swap("channel", "cd".repeat(32))),
+    );
+    await settle();
+
+    const contents = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
+    expect(contents).toEqual(["bound to this channel and epoch"]);
+
+    sub.dispose();
+    eventStore.dispose();
+  });
+
+  // Non-vacuity: the callback ran unguarded inside retention, so its throw rejected the sync walk and the live route
+  // before the store write, and the already retained wrap threw again on every later route.
+  it("a throwing onChannelInput callback never prevents a channel input from being retained", async () => {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const ownerPub = await owner.getPublicKey();
+    const me = new PrivateKeySigner(generateSecretKey());
+    const myPub = await me.getPublicKey();
+    const g = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: ["wss://fake"] });
+    const material = g.material;
+    const channel: ChannelKey = {
+      id: bytesToHex(generateSecretKey()),
+      key: bytesToHex(generateSecretKey()),
+      epoch: 0,
+      name: "secret",
+    };
+    const k1 = deriveChannelKeys(material, channel);
+    const wrapped = async (text: string): Promise<NostrEvent> => {
+      const template = await bindToChannel(channel.id, 0)(await ChatMessageFactory.create(text));
+      return giftWrap(k1.current.sk, k1.current.convKey, me)(await toRumor(me)(template));
+    };
+
+    const store = new RumorStore();
+    const eventStore = new EventStore();
+    let calls = 0;
+    const sub = new ConcordPrivateChannel({
+      channelKey: channel,
+      material: () => material,
+      signer: me,
+      pubkey: myPub,
+      pool: servingPool([await wrapped("through sync")]),
+      eventStore,
+      store,
+      relays: ["wss://fake"],
+      isAuthorized: (r) => r === ownerPub,
+      onKeyChange: () => {},
+      onChannelInput: () => {
+        calls++;
+        throw new Error("consumer bug");
+      },
+    });
+
+    try {
+      await sub.start();
+      await settle();
+      await (sub as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(await wrapped("through live receive"));
+      await settle();
+
+      const contents = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
+      expect(contents).toContain("through sync");
+      expect(contents).toContain("through live receive");
+      expect(calls).toBeGreaterThanOrEqual(2);
+    } finally {
+      sub.dispose();
+      eventStore.dispose();
+    }
   });
 });
 

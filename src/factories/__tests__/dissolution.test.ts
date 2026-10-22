@@ -6,7 +6,7 @@ import { DissolutionFactory } from "../control.ts";
 
 describe("DissolutionFactory", () => {
   it("builds kind 3308 rumors", async () => {
-    const diss = await DissolutionFactory.create();
+    const diss = await DissolutionFactory.create("ab".repeat(32));
     expect(diss.kind).toBe(CONTROL_KIND);
     expect(diss.tags).toContainEqual(["vsk", "10"]);
   });
@@ -14,7 +14,7 @@ describe("DissolutionFactory", () => {
   it("exposes fluent dissolution method", async () => {
     const diss = await new DissolutionFactory((res) =>
       res({ kind: CONTROL_KIND, created_at: 0, tags: [], content: "" })
-    ).dissolution();
+    ).dissolution("ab".repeat(32));
     expect(diss.tags).toContainEqual(["vsk", "10"]);
   });
 });

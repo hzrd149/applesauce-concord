@@ -8,6 +8,7 @@
 // emit) plus an optional NIP-40 `expiration`. The parse/validate half and the
 // bundle bounds live in ../helpers/direct-invite.ts and ../helpers/invite-bundle.ts.
 
+import { assertEnvelopeCap } from "../helpers/caps.ts";
 import { GiftWrap } from "applesauce-common/operations";
 import type { EventOperation, EventSigner } from "applesauce-core/factories";
 import { nip44 } from "applesauce-core/helpers/encryption";
@@ -19,7 +20,7 @@ import { unixNow } from "applesauce-core/helpers/time";
 import { DIRECT_INVITE_INDEX, DIRECT_INVITE_KIND } from "../helpers/direct-invite.ts";
 import { GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
 import { buildInviteBundle } from "../helpers/invite-bundle.ts";
-import type { InviteBundle } from "../types.ts";
+import type { InviteBundle, Rumor } from "../types.ts";
 
 /** Options for {@link wrapDirectInvite} and the composed {@link directInvite} pipeline. */
 export type DirectInviteWrapOptions = {
@@ -59,6 +60,8 @@ export function wrapDirectInvite(
   opts: DirectInviteWrapOptions = {},
 ): EventOperation<NostrEvent, NostrEvent> {
   return (seal) => {
+    const plaintext = JSON.stringify(seal);
+    assertEnvelopeCap(plaintext);
     const eph = generateSecretKey();
     const convKey = nip44.getConversationKey(eph, recipient);
     const tags: string[][] = [
@@ -69,7 +72,7 @@ export function wrapDirectInvite(
     return finalizeEvent(
       {
         kind: GIFT_WRAP_KIND,
-        content: nip44.encrypt(JSON.stringify(seal), convKey),
+        content: nip44.encrypt(plaintext, convKey),
         tags,
         created_at: opts.created_at ?? randomNow(),
       },
@@ -90,11 +93,15 @@ export function directInvite(
   signer?: EventSigner,
   opts: DirectInviteWrapOptions = {},
 ): EventOperation<EventTemplate | UnsignedEvent | NostrEvent, NostrEvent> {
+  const seal: EventOperation<Rumor, NostrEvent> = async (rumor) => {
+    assertEnvelopeCap(JSON.stringify(rumor));
+    return GiftWrap.sealRumor(recipient, signer)(rumor);
+  };
   return eventPipe(
     setDirectInviteBundle(bundle),
     GiftWrap.toRumor(signer),
     // @ts-expect-error the rumor -> seal step changes the event type mid-pipe
-    GiftWrap.sealRumor(recipient, signer),
+    seal,
     wrapDirectInvite(recipient, opts),
   ) as EventOperation<EventTemplate | UnsignedEvent | NostrEvent, NostrEvent>;
 }

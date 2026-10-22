@@ -34,3 +34,27 @@ export function assertByteCap(value: string, maxBytes: number, field: string): v
   const bytes = utf8ByteLength(value);
   if (bytes > maxBytes) throw new Error(`${field} is too large (${bytes} bytes > ${maxBytes}-byte cap)`);
 }
+
+/** The 256-byte cap on a forum post `subject` tag (CORD-03 §3). */
+export const SUBJECT_MAX_BYTES: number = 256;
+
+/**
+ * Throw a `RangeError` when `subject` exceeds {@link SUBJECT_MAX_BYTES} UTF-8 bytes (CORD-03 §3: "The subject MUST NOT
+ * exceed 256 bytes of UTF-8"). Exactly 256 bytes is legal. Enforce on writes only: a receiver truncates an over-long
+ * subject for display and never drops the message (see `displaySubject`). The message carries byte counts, never the
+ * title, so a private title cannot leak through an error.
+ */
+export function assertSubject(subject: string): void {
+  const bytes = utf8ByteLength(subject);
+  if (bytes > SUBJECT_MAX_BYTES) {
+    throw new RangeError(`subject is too large (${bytes} bytes > ${SUBJECT_MAX_BYTES}-byte cap)`);
+  }
+}
+
+/** Maximum UTF-8 bytes at each nested plaintext boundary (CORD-02 Appendix B). */
+export const ENVELOPE_MAX_BYTES = 65_535;
+
+/** Enforce the CORD plaintext ceiling independently of the encryption dependency. */
+export function assertEnvelopeCap(plaintext: string): void {
+  assertByteCap(plaintext, ENVELOPE_MAX_BYTES, "Concord envelope plaintext");
+}

@@ -17,7 +17,8 @@ import {
 } from "../helpers/community-list.ts";
 import type { CommunityListCommunity, CommunityTombstone } from "../types.ts";
 
-/** A cast for a Concord CORD-02 encrypted Community List event (kind 13302). */
+/** A cast for a Concord CORD-02 encrypted Community List event (kind 13302). This is the legacy kind-13302 read/import
+ *  surface: read current memberships with `ConcordClient.memberships$`. */
 export class ConcordCommunityList extends EventCast {
   /** Wraps a kind 13302 event; throws if `event` is not a Community List. */
   constructor(event: NostrEvent, store: ConstructorParameters<typeof EventCast>[1]) {
@@ -84,7 +85,8 @@ export class ConcordCommunityList extends EventCast {
 /**
  * A `User` with the `concordCommunityList$` getter this module registers on `User.prototype` at
  * import time. Consumers cast to this interface, because JSR rejects ambient module augmentations
- * in published source (D-82).
+ * in published source (D-82). The getter is the legacy kind-13302 read/import surface: read current memberships with
+ * `ConcordClient.memberships$`.
  */
 export interface ConcordCommunityListUser extends User {
   /** The user's Concord Community List event (kind 13302), if present in the event store. */

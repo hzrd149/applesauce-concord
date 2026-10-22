@@ -5,8 +5,8 @@ control and guestbook folds, the list CRDTs, invite codecs and the rekey codec. 
 client state. Envelope decoders return `null` on rejected input; low-level key and binary codecs can throw on invalid
 arguments. The folds are total, so one malformed event cannot abort a fold.
 
-Protocol behavior is pinned to CORD revision `173e97041f0689c9c75e72d7489c5c1d6320478c` (CORD-01 to CORD-06, plus
-CORD-07 voice key derivation). Pins, disappearing messages and expanded voice/video are not implemented.
+Protocol behavior is pinned to CORD revision `f84d55523593688c70c1b1a1b765992103157f1b` (CORD-01 to CORD-08). CORD-07
+covers key derivation and ephemeral transport only; see the [Audio and video guide](../guide/audio-video).
 
 Most apps never call these directly: the client in `/client` runs every flow below. Reach for this barrel when you build
 your own sync or storage, render protocol data without the client, or test against the wire format. See
@@ -48,8 +48,9 @@ const withChannels = deriveConcordKeys(material, state.channels, keys);
 ```
 
 `foldControl` leaves `members` empty and `dissolved` false. Members come from `foldMembers` over the Guestbook. The
-dissolved flag comes from the dissolved plane. `ConcordCommunityStateModel` combines the control and guestbook folds
-([models](./models)).
+dissolved flag comes from the dissolved plane. `isDissolution(rumor, material)` checks the exact chainless binding of an
+already authenticated owner-signed tombstone; use `decodeReceivedWrap` to authenticate the envelope first.
+`ConcordCommunityStateModel` combines the control and guestbook folds ([models](./models)).
 
 For a custom relay loader, verification must guard the loader's store insertion before emission. The public
 `syncAuthors(ctx, authors, planes)` does this for NIP-77 and paged REQ. For a manual request without canonical wire
@@ -157,8 +158,13 @@ wrap author (the stream address), `sk` signs wraps, and `convKey` is the NIP-44 
   when control has no signer. The returned control key combines the held signer with the descriptor's read `convKey`.
 - `wrapForTarget(keys, target, author: ISigner, rumor, opts?)`: Seal and wrap a `RumorTemplate` for a plane. Returns
   `{ wrap, rumorId, key }`. `opts`: `plaintext`, `ephemeral`, `ephemeralSk`, `assertCurrent` (called between signer
-  awaits; throw to abort). Re-stamps `created_at` at wrap time. Missing control signing capability rejects before author
-  signing, local echo, authentication or publication.
+  awaits; throw to abort), `messageExpiration` (the community timer in seconds). A rumor carrying a valid `ms` tag keeps
+  the `created_at` stamped together with it (by `includeMs`, `bindToChannel`, the guestbook factories and the snapshot
+  chunk operation), so `created_at * 1000 + ms` stays the true send time; any other rumor is stamped at wrap time. A
+  durable Chat message's `expiration` is recomputed from the kept `created_at` plus the timer, and the call throws
+  `MessageAlreadyExpiredError` (with the `expiration` it would have carried) when that moment has already passed: before
+  signing anything, and again after the last signer call, so a slow signer never yields an expired wrap to publish.
+  Missing control signing capability rejects before author signing, local echo, authentication or publication.
 - `addChannelKey(keys, channelId, name): ConcordKeys`: Mint a fresh private-channel key into `material.channels`
   (immutable update).
 - `deriveChannelKeys(material, channel: ChannelKey): ChannelKeys`: Every address a private-channel holder listens on:
@@ -171,8 +177,8 @@ wrap author (the stream address), `sk` signs wraps, and `convKey` is the NIP-44 
   byte caps.
 - `voiceKeysFor(material, channel): VoiceKeys | null`: Voice room keypair and media root for a channel (CORD-07).
 - **Types**: `ConcordKeys`, `CommunityKeys`, `ChannelKeys`, `PlaneInfo` (`type`: `control`, `guestbook`, `channel`,
-  `dissolved` or `rekey`; `convKey`, `channelId?`, `epoch?`), `ControlKey`, `ControlKeyMaterial`, `GroupKey`,
-  `WrapTarget`, `Genesis`, `VoiceKeys`.
+  `dissolved` or `rekey`; `convKey`, `channelId?`, `epoch?`, `communityId?`, `owner?`; dissolution decoding requires
+  both identity fields), `ControlKey`, `ControlKeyMaterial`, `GroupKey`, `WrapTarget`, `Genesis`, `VoiceKeys`.
 
 `ControlKey.signing` is optional and must be narrowed before registration with `StreamSigners`. The descriptor's `pk` is
 the read filter coordinate; its `convKey` decrypts traffic independently of the held signer. An explicit split
@@ -250,8 +256,11 @@ them back.
 
 `PERM` bits (from the root): `MANAGE_ROLES` 1, `MANAGE_CHANNELS` 2, `MANAGE_METADATA` 4, `KICK` 8, `BAN` 16,
 `MANAGE_MESSAGES` 32, `CREATE_INVITE` 64, `VIEW_AUDIT_LOG` 256, `MENTION_EVERYONE` 512, `PIN_MESSAGES` 2048 (all
-`bigint`; bits 7 and 10 unused). `ADMIN_PERMS` is the union of every bit except `PIN_MESSAGES`, whose pin actions are
-not implemented.
+`bigint`; bits 7 and 10 unused). `ADMIN_PERMS` is the union of every bit except `PIN_MESSAGES`, which it omits
+deliberately: a Role granted everything today does not inherit a later permission (CORD-04 §3), so adding the bit would
+silently give editorial power to every role built from the constant. Grant it explicitly with
+`ADMIN_PERMS | PERM.PIN_MESSAGES` or a curator role; see
+[Granting `PIN_MESSAGES`](../guide/admin#granting-pin-messages).
 
 - `resolveStanding(member, owner, roles, grants): Standing`: `{ permissions, position, isOwner, roleIds }`. Deleted
   roles confer nothing.
@@ -260,8 +269,8 @@ not implemented.
 - `isCurrentStaff(state, member): boolean`: Intrinsic owner or any staff bit through current verified, unbanned,
   unsuspended owner-rooted support. Missing or mismatched verification fails closed for non-owners.
 - `isStaffPermissionMask(permissions): boolean`: Any of `MANAGE_ROLES`, `MANAGE_CHANNELS`, `MANAGE_METADATA`, `BAN`,
-  `CREATE_INVITE` or `PIN_MESSAGES` is set (CORD-04 §3). `PIN_MESSAGES` is bit 11; pin actions remain outside this
-  release.
+  `CREATE_INVITE` or `PIN_MESSAGES` is set (CORD-04 §3). `PIN_MESSAGES` is bit 11 and is the permission to edit a
+  channel's Pin List.
 - `encodeControlRootDelivery(root, epoch): string`: Standard base64 of exactly eight big-endian epoch bytes followed by
   the 32-byte control root. Requires a nonnegative safe-integer epoch.
 - `decodeControlRootDelivery(plaintext): { epoch, controlRoot } | null`: Rejects malformed/noncanonical base64,
@@ -306,14 +315,48 @@ number-based reader rejects values above `Number.MAX_SAFE_INTEGER` before hashin
   `ChannelFieldGuard`, `ChannelFieldRule`, `ChannelMetadataDeclared`, `ChannelMetadataFoldRules`,
   `ChannelKeyFoldDisposition`, `DeclaredKeysOf`.
 
+### Edition lineage
+
+`classifyEditionLineage` and `editionAdditions` answer "did a concurrent sibling displace my edition?" before a duty
+re-applies or refreshes anything
+([CORD-04 §1](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/04.md) edition
+chains, §4 concurrent Banlist edits). Both are pure and total. Every retained edition is re-hashed with
+`computeEditionHash` rather than trusted, so a forged `ep` link is ignored.
+
+- `classifyEditionLineage(own: EditionRef, head: EditionRef, retained: Iterable<EditionRecord>, options?: EditionLineageOptions): EditionLineage`:
+  Walks from the head down through `prevHash` links. `head` can be a `VerifiedControlHead`. The own edition itself need
+  not be retained. The outcomes are:
+  - `{ kind: "ancestor", depth }`: the head's chain passes through `own`; nothing was displaced.
+  - `{ kind: "lost-sibling", depth }`: the head's chain provably excludes `own` (same version with a different hash, or
+    a divergence below the head).
+  - `{ kind: "unknown", reason, depth }`: undecidable, so do nothing. Reasons are `malformed`, `entity-mismatch`,
+    `head-behind` (own is newer than the head), `depth-cap` and `predecessor-missing` (a compacted or unretained link).
+- `editionAdditions<T>(own: EditionRecord, retained: Iterable<EditionRecord>, parse, key?): EditionAdditions<T>`: The
+  items `own` added over its predecessor. `predecessor` is `found` (items are the delta), `first` (every item),
+  `missing` (predecessor not retained, no items) or `malformed`. `key` defaults to the string itself, or canonical JSON
+  for other values.
+- `walkEditionChain(head: EditionRef, retained: Iterable<EditionRecord>, options?: EditionChainOptions): EditionChain`:
+  Returns the head's chain from `options.minVersion` (default 1, clamped to the head) up to the head, in ascending
+  version order, as `links` of `{ version, hash, prevHash?, content }`. Every link is re-hashed with
+  `computeEditionHash` and followed only when its hash matches the `ep` its child cited. A missing or mismatched link, a
+  walk deeper than `options.maxDepth`, or malformed input gives `{ links: [], complete: false }`; an incomplete chain
+  must not be trusted, so do nothing rather than guess.
+- `DEFAULT_EDITION_LINEAGE_DEPTH`: 256, the most versions walked below the head; override with `options.maxDepth`.
+- **Types**: `EditionRef` (`eid`, `version`, `hash`, `prevHash?`), `EditionRecord`, `EditionLineage`,
+  `EditionLineageUnknownReason`, `EditionLineageOptions`, `EditionAdditions`, `EditionChain`, `EditionChainLink`,
+  `EditionChainOptions`.
+
+An `unknown` result means "do nothing": never re-apply an addition on a guess, because the edition may have been
+deliberately removed.
+
 ### Exact evidence and continuity
 
-The protocol contract is pinned to CORD revision `173e97041f0689c9c75e72d7489c5c1d6320478c`:
-[CORD-04 §§1–5](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/04.md)
+The protocol contract is pinned to CORD revision `f84d55523593688c70c1b1a1b765992103157f1b`:
+[CORD-04 §§1–5](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/04.md)
 supplies edition chains, Grants and current permission/rank checks;
-[CORD-02 §5](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/02.md) defines
+[CORD-02 §5](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/02.md) defines
 Control Plane plaintext seals;
-[CORD-06 §3](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/06.md) covers
+[CORD-06 §3](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/06.md) covers
 compaction. Grant revokes and demotions follow the strict target-rank reading, including the self-target exception
 described in [Admin](../guide/admin#grants).
 
@@ -369,7 +412,21 @@ before publication.
 - `SNAPSHOT_CHUNK`: 400 members per snapshot event.
 - `JoinLeaveVerb` (type): `"join" | "leave"`.
 
-## Community List (kind 13302)
+## Community List fragment codecs (kind 33302)
+
+`encodeCommunityListFragment(fragment)` converts runtime hex keys to unpadded base64url and returns key-sorted JSON;
+`decodeCommunityListFragment(json)` restores hex keys, inherited snapshot identity and an omitted seed. Both throw on
+malformed key encodings. The encoder rewrites seed cosmetics from current, omits equal seeds and tombstone-covered
+entries, and excludes local intermediate key history and invite-only fields. Unknown fields at every level remain
+opaque. `encodeCommunityListSnapshot(material)` encodes a standalone snapshot with its own community identity.
+
+`COMMUNITY_LIST_FRAGMENT_KIND` is `33302`; `LEGACY_COMMUNITY_LIST_KIND` is `13302`. `decodeLegacyCommunityList(json)`
+reads retired plaintext separately, preserving its existing hex representation. These pure codecs do not publish or
+persist anything: retain recovery material locally before retiring entries. The client now reads legacy documents and
+synchronizes fragment writes; its legacy cast and factory remain available for migration reads and older integrations.
+See [fragment synchronization](../guide/client#fragmented-membership-synchronization).
+
+## Legacy Community List (kind 13302)
 
 A per-user CRDT document: `entries` (memberships with `seed`/`current` `JoinMaterial` and `added_at`) and non-terminal
 `tombstones`. A later join resurrects a leave.
@@ -380,7 +437,10 @@ A per-user CRDT document: `entries` (memberships with `seed`/`current` `JoinMate
   `undefined` while locked.
 - `isValidCommunityList(event)`: Kind check, narrowing to `CommunityListEvent`.
 - `parseCommunityList(json): ParsedCommunityList`: Parse, defaulting `entries`/`tombstones` to `[]`; unknown keys
-  preserved.
+  preserved. Equal-epoch snapshots are ordered by canonical UTF-8 wire bytes with named keys encoded as base64url; local
+  recovery history does not influence this selection, and valid held staff roots survive merges at the same control
+  coordinate.
+
 - `mergeCommunities(a, b, preserveCurrent?)` / `mergeCommunityTombstones(a, b)`: Default document merges are commutative
   and idempotent, keyed by `community_id`. The optional `preserveCurrent` mode retains the first array's established
   same-epoch current coordinate at matching read roots or known predecessor continuity. It supports owning-device
@@ -398,8 +458,10 @@ control conflicts and refuses conflicting secret enrichment while preserving rea
   add vs newest removal).
 - `canonicalJson(value): string`: Key-sorted JSON used for tiebreaks.
 - `communityListByteSize(...)` / `communityListEntryByteSize(entry)`: Serialized size, for diagnostics.
-- `COMMUNITY_LIST_MAX_MEMBERSHIPS`: 50 live memberships.
-- `LIST_MAX_BYTES`: 65535, a historical reference figure only. Not enforced.
+- `COMMUNITY_LIST_MAX_MEMBERSHIPS`: 50, the CORD-02 §8 live-membership bound of the legacy single-event list, kept for
+  reference. No write path enforces it: the client has no membership cap and splits a Community List that outgrows one
+  kind 33302 fragment across several.
+- `LIST_MAX_BYTES`: 65535, the legacy list plaintext ceiling enforced on writes; oversized client saves remain dirty.
 - `CommunityListSymbol`: Cache symbol.
 - **Types**: `ParsedCommunityList`, `CommunityListEvent`.
 
@@ -470,8 +532,8 @@ never comes back.
 
 ## Rekey and Refounding (CORD-06)
 
-These APIs implement the base-transition boundary in pinned CORD-06 §§1–3. They do not establish complete current-CORD
-conformance; pins, disappearing messages and expanded media remain outside this implementation.
+These APIs implement the base-transition boundary in pinned CORD-06 §§1–3. For media, see the
+[Audio and video guide](../guide/audio-video).
 
 Recipient plaintext is framed literally as follows; NIP-44 ciphertext length is a separate concern:
 
@@ -529,7 +591,9 @@ continuity.
 - `classifyRotationAuthority(rotator, vac, owner, controlEditions, isCurrentlyAuthorized, opts)`: Rate a rotator's
   citation: `eligible`, `parked`, `unauthorized`, `rejected`, `malformed`.
 - `buildRekeyRumors(rotation, blobs, ms?): Promise<EventTemplate>[]`: One pending kind 3303 rumor template per chunk (at
-  most `REKEY_BLOBS_PER_EVENT` = 120 blobs each).
+  most `REKEY_BLOBS_PER_EVENT` = 120 blobs each). Every chunk stamps `created_at` and its `ms` tag from the one `ms`
+  clock reading (default now), and the rotation wraps keep that `created_at`; rekey chunks are wrapped at the rekey
+  address, not through `wrapForTarget`.
 - `parseRekey(d)` / `parseRekeyResult(d)` / `groupRotations(parsed)` / `findBlob(set, locatorHex)`: Parse chunks, bucket
   them into rotations, find your blob. Chunk indexes/counts must be exact safe positive decimal integers; malformed
   numeric metadata is discarded. Grouping proves completeness from distinct observed indexes, and `missingIndexes`
@@ -608,7 +672,59 @@ The client runs these flows for you. See [the admin guide](../guide/admin).
 - `isValidEdit(rumor): rumor is EditRumor`: Kind 3302 with an `e` tag.
 - `getEditTarget(rumor): EventPointer | undefined`: Pointer to the edited message (memoized).
 - `getEditText(rumor): string`: Replacement text (`content`).
+- `newestValidEdit(original, candidates, { channelId, now?, isBanned?, deletions? }): Rumor | undefined`: The edit that
+  currently supersedes `original`: the newest kind 3302 rumor by the original's author whose first `e` tag is the
+  original's id and whose `channel` tag is `channelId` (CORD-04 §7). Order is the full millisecond time; equal times
+  resolve to the lower recomputed rumor id. `now` (Unix seconds) skips expired edits and `isBanned` skips banned
+  authors. `deletions` (channel rumors) skips an edit its own author deleted: only a kind 5 by the edit's author whose
+  `e` tag names the edit's recomputed id counts, and the next undeleted edit wins. Ids are recomputed and the returned
+  rumor carries the recomputed id. This one chooser drives chat rendering and pins.
 - `EditTargetPointerSymbol`, `EditRumor` (type): Cache symbol; narrowed rumor type.
+
+## Forum posts
+
+A forum post is a kind 9 chat message with a `subject` tag (CORD-03 §3); the guide is
+[Reactions, threads and replies](../guide/messaging#reactions-threads-and-replies).
+
+- `getSubject(rumor): string | undefined`: The value of the first `subject` tag, verbatim. For a legacy kind 11 thread
+  root without a `subject` it returns the first `title` tag, so older threads keep their titles. Malformed tags are
+  skipped and it never throws.
+- `displaySubject(subject, maxBytes = SUBJECT_MAX_BYTES): string`: The subject shortened for display: the longest prefix
+  of at most `maxBytes` UTF-8 bytes that ends on a character boundary, with no ellipsis. A subject within the cap is
+  returned unchanged. Receivers shorten an over-long title and never drop the message because of it.
+- `channelViewMode(channel): ChannelViewMode`: How to present a channel (CORD-03 §2): `"forum"` only when its `view` is
+  exactly `"forum"`, and `"chat"` for a missing, `"chat"` or unknown value. It never rewrites the channel.
+
+## Proven pins
+
+Pin List codecs and the pure projection behind `community.pins$` (CORD-04 §7). The reactive wrapper is
+[`ConcordPinsModel`](./models#concordpinsmodel-channelid-list-options); the guide is
+[Proven pins](../guide/messaging#proven-pins).
+
+- `createPinProof(originalSeal, epochConversationKey): PinProof`: Discloses one message's NIP-44 key expansion with its
+  encrypted seal. Throws when the seal or key is invalid.
+- `verifyPinEntry(entry, channelId): VerifiedPin | undefined`: Authenticates the seal, MAC, author, kind and channel
+  binding and recomputes the rumor id. `wrap` is an untrusted hint. Returns `undefined` for an invalid entry.
+- `readPinList(content, keyForEpoch?): PinListRead`: Opens either Pin List form into `{ available: true, entries }`, or
+  `{ available: false }` when the head is absent or the private epoch key is missing. Over-limit content reads as empty.
+- `encodePinList(entries, privateKey?): string`: Serializes entries, sealed under the named channel epoch when
+  `privateKey` is given. Throws over `PIN_LIST_MAX_ENTRIES` entries or `PIN_LIST_MAX_BYTES` content bytes.
+- `describePinList(content): PinListForm`: Classifies stored content as `{ form: "public" }`,
+  `{ form: "sealed", epoch }` or `{ form: "invalid" }`. Never throws.
+- `projectPins(list, channelId, inputs?): VerifiedPin[]`: Total projection. Verifies entries one at a time, dedupes by
+  recomputed rumor id, keeping the first position and the copy whose bundled edit is newest, drops pins the proven
+  author deleted, shows the newest author-valid edit (bundled or local) that its author has not deleted as `text`
+  (falling back to the next undeleted edit or the original), hides pins whose proven author `inputs.isBanned` reports
+  unless `inputs.showBanned`, and hides expired pins unless `inputs.showExpired`. `PinProjectionInputs` carries `rumors`
+  (kind 5 deletions of messages and of edits, and kind 3302), `now`, `showExpired`, `isBanned`, `showBanned` and
+  `verify`. When the newest edit or the original is expired the whole pin is expired, so older text is never shown as
+  current.
+- `verifiedPins(list, channelId, deletions?)`: Compatibility form of `projectPins` without edits or expiry.
+- `PIN_LIST_MAX_ENTRIES` (25), `PIN_LIST_MAX_BYTES` (32,768).
+- **Types**: `PinProof`, `PinEntry`, `PinListRead`, `PinListForm`, `PinProjectionInputs`, and `VerifiedPin` with
+  `rumor`, `edit` (display only, never proof bytes, never an edit its author deleted), `edited`, `behind` (the shown
+  edit differs from the bundled one, including a bundled edit its author deleted), `text`, `expiresAt` and `entry` (the
+  original proof bundle to republish).
 
 ## Media attachments (imeta)
 
@@ -628,10 +744,15 @@ The client runs these flows for you. See [the admin guide](../guide/admin).
 
 ## Caps
 
+- `ENVELOPE_MAX_BYTES`: 65535 UTF-8 bytes per nested plaintext layer (CORD-02 Appendix B).
+- `assertEnvelopeCap(plaintext)`: throw when serialized plaintext exceeds that ceiling.
 - `NAME_MAX_BYTES`: 64 UTF-8 bytes for community, channel and role names.
 - `DESCRIPTION_MAX_BYTES`: 10000 UTF-8 bytes.
 - `utf8ByteLength(value)`: Byte length (not `String.length`).
 - `assertByteCap(value, maxBytes, field)`: Throws when over the cap (exactly `maxBytes` is allowed).
+- `SUBJECT_MAX_BYTES`: 256 UTF-8 bytes for a forum post `subject` (CORD-03 §3).
+- `assertSubject(subject)`: Throws a `RangeError` when the subject is over `SUBJECT_MAX_BYTES` (exactly 256 is allowed).
+  The message reports byte counts and never the title.
 
 Caps are enforced on writes only. Folds keep over-cap values so existing data stays readable.
 

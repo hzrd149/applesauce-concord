@@ -1,5 +1,5 @@
 /**
- * Protocol helpers and a reactive client for encrypted Nostr communities (CORD-01…06).
+ * Protocol helpers and a reactive client for encrypted Nostr communities (CORD-01 to CORD-08; CORD-07 key and transport primitives only).
  *
  * Install with `deno add jsr:@applesauce/concord`.
  *

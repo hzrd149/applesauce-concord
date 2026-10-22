@@ -19,6 +19,7 @@ import { eventPipe } from "applesauce-core/helpers/pipeline";
 import { unixNow } from "applesauce-core/helpers/time";
 import { sign } from "applesauce-core/operations/event";
 
+import { assertEnvelopeCap } from "../helpers/caps.ts";
 import type { Rumor } from "../types.ts";
 import {
   ENCRYPTED_SEAL_KIND,
@@ -43,6 +44,8 @@ export const toRumor: typeof GiftWrap.toRumor = GiftWrap.toRumor;
 export type SealOptions = { plaintext?: boolean };
 /** Options for {@link wrapSeal} — which wrap kind to emit, when to stamp it, and the decoy key. */
 export type WrapOptions = {
+  /** Signed Chat expiration copied to the relay-facing wrap (CORD-08 §2). */
+  expiration?: number;
   /** Emit an ephemeral kind 21059 wrap instead of the durable kind 1059 one. */
   ephemeral?: boolean;
   /** Override the wrap's `created_at` (unix seconds); defaults to the seal's own time. */
@@ -74,6 +77,7 @@ export function sealRumor(
   return async (rumor) => {
     if (!signer) throw new Error("A signer is required to seal a rumor");
     const rumorJson = JSON.stringify(rumor);
+    assertEnvelopeCap(rumorJson);
     const kind = opts.plaintext ? PLAINTEXT_SEAL_KIND : ENCRYPTED_SEAL_KIND;
     const content = opts.plaintext ? rumorJson : nip44.encrypt(rumorJson, convKey);
     const seal: EventTemplate = { kind, content, tags: [], created_at: rumor.created_at };
@@ -85,13 +89,20 @@ export function sealRumor(
 
 /** Build a wrap synchronously — shared by the {@link wrapSeal} op and {@link rewrapSeal}. */
 function buildWrap(seal: NostrEvent, streamSk: Uint8Array, convKey: Uint8Array, opts: WrapOptions): NostrEvent {
+  const sealJson = JSON.stringify(seal);
+  assertEnvelopeCap(sealJson);
+  // A plaintext seal is itself a serialized rumor boundary, including on rewrap.
+  if (seal.kind === PLAINTEXT_SEAL_KIND) assertEnvelopeCap(seal.content);
   const decoySk = opts.ephemeralSk ?? generateSecretKey();
   const decoyPubkey = getPublicKey(decoySk);
   return finalizeEvent(
     {
       kind: opts.ephemeral ? EPHEMERAL_GIFT_WRAP_KIND : GIFT_WRAP_KIND,
-      content: nip44.encrypt(JSON.stringify(seal), convKey),
-      tags: [["p", decoyPubkey]],
+      content: nip44.encrypt(sealJson, convKey),
+      tags: [
+        ["p", decoyPubkey],
+        ...(!opts.ephemeral && opts.expiration !== undefined ? [["expiration", String(opts.expiration)]] : []),
+      ],
       created_at: opts.created_at ?? seal.created_at,
     },
     streamSk,

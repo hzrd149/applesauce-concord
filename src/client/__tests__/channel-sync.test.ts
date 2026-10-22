@@ -11,14 +11,16 @@ import { expect } from "@std/expect";
 import { BehaviorSubject, EMPTY, from, NEVER, Subject } from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
-import { EventStore, logger } from "applesauce-core";
+import { type Debugger, EventStore, logger } from "applesauce-core";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
 
 import { StreamSigners } from "../auth.ts";
 import { createCommunity } from "../../helpers/community.ts";
-import { buildChannelRekey } from "../../helpers/keys.ts";
+import { getWrapSeal } from "../../helpers/gift-wrap.ts";
+import { buildChannelRekey, deriveChannelKeys } from "../../helpers/keys.ts";
+import { wrapSeal } from "../../operations/gift-wrap.ts";
 
 import type { ChannelKey } from "../../types.ts";
 import { type ChannelSyncContext, syncChannelEpochs } from "../channel-sync.ts";
@@ -223,6 +225,120 @@ describe("syncChannelEpochs — D-04 backward re-read spine (ROTATE-06, channel 
       expect(result.tipKey?.epoch).toBe(2);
       expect(result.tipKey?.key).toBe(bytesToHex(highKey));
       expect(result.tipKey?.held).toEqual([{ epoch: 1, key: epoch1Key }]);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it("a channel rekey under a past outer tag is not adopted by the walk, as live receive drops it (D-22)", async () => {
+    const rotator = new PrivateKeySigner(generateSecretKey());
+    const rotatorPub = await rotator.getPublicKey();
+    const self = new PrivateKeySigner(generateSecretKey());
+    const selfPub = await self.getPublicKey();
+    const genesis = await createCommunity({ ownerPubkey: rotatorPub, name: "T", relays: ["wss://fake"] });
+    const material = genesis.material;
+    const channelId = bytesToHex(generateSecretKey());
+    const channelAtEpoch1: ChannelKey = {
+      id: channelId,
+      key: bytesToHex(generateSecretKey()),
+      epoch: 1,
+      name: "secret",
+    };
+    const plan = await buildChannelRekey(material, channelAtEpoch1, rotator, {
+      recipients: [rotatorPub, selfPub],
+      self: rotatorPub,
+    });
+    // Rewrap each rekey seal under the same rekey address with a past outer tag, as any holder of that address can.
+    const rekeyKeys = new Map(deriveChannelKeys(material, channelAtEpoch1).nextRekey.map((r) => [r.key.pk, r.key]));
+    const rewrapped: NostrEvent[] = [];
+    for (const wrap of plan.rekeyWraps) {
+      const key = rekeyKeys.get(wrap.pubkey)!;
+      rewrapped.push(await wrapSeal(key.sk, key.convKey, { expiration: 1 })(getWrapSeal(wrap, key.convKey)!));
+    }
+    expect(rewrapped.length).toBeGreaterThan(0);
+    const store = new EventStore();
+    const ctx: ChannelSyncContext = {
+      pool: servingPool(rewrapped),
+      signers: new StreamSigners(),
+      eventStore: store,
+      signer: self,
+      self: selfPub,
+      relays: ["wss://fake"],
+      route: () => {},
+      onAuthRequired: () => {},
+      material,
+      isAuthorized: (r) => r === rotatorPub,
+      logger: logger.extend("test"),
+      decodeLogger: logger.extend("test").extend("decode"),
+    };
+    try {
+      const result = await syncChannelEpochs(ctx, channelAtEpoch1);
+      // Non-vacuity: without plane info the outer-tag fallback returns the refused rekey and the walk adopts epoch 2.
+      expect(result.removed).toBe(false);
+      expect(result.tipKey?.epoch).toBe(1);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  // Non-vacuity: the litmus line counted only wraps returned by the batch, which refuses wraps at the loader boundary,
+  // so it read `fetched=0 dropped=0`. Each drop is logged once, with the rekey address's own epoch as live receive does.
+  it("the rekey litmus line counts the wraps the loader refused, each logged once with its plane's epoch (D-05)", async () => {
+    const rotator = new PrivateKeySigner(generateSecretKey());
+    const rotatorPub = await rotator.getPublicKey();
+    const self = new PrivateKeySigner(generateSecretKey());
+    const selfPub = await self.getPublicKey();
+    const genesis = await createCommunity({ ownerPubkey: rotatorPub, name: "T", relays: ["wss://fake"] });
+    const material = genesis.material;
+    const channelAtEpoch1: ChannelKey = {
+      id: bytesToHex(generateSecretKey()),
+      key: bytesToHex(generateSecretKey()),
+      epoch: 1,
+      name: "secret",
+    };
+    const plan = await buildChannelRekey(material, channelAtEpoch1, rotator, {
+      recipients: [rotatorPub, selfPub],
+      self: rotatorPub,
+    });
+    const rekeyKeys = new Map(deriveChannelKeys(material, channelAtEpoch1).nextRekey.map((r) => [r.key.pk, r.key]));
+    const rewrapped: NostrEvent[] = [];
+    for (const wrap of plan.rekeyWraps) {
+      const key = rekeyKeys.get(wrap.pubkey)!;
+      rewrapped.push(await wrapSeal(key.sk, key.convKey, { expiration: 1 })(getWrapSeal(wrap, key.convKey)!));
+    }
+    expect(rewrapped.length).toBeGreaterThan(0);
+    const lines: unknown[][] = [];
+    const record = (prefix: string): Debugger => {
+      const log = Object.assign((...args: unknown[]) => void lines.push([prefix, ...args]), {
+        extend: () => log,
+        enabled: true,
+      });
+      return log as unknown as Debugger;
+    };
+    const store = new EventStore();
+    const ctx: ChannelSyncContext = {
+      pool: servingPool(rewrapped),
+      signers: new StreamSigners(),
+      eventStore: store,
+      signer: self,
+      self: selfPub,
+      relays: ["wss://fake"],
+      route: () => {},
+      onAuthRequired: () => {},
+      material,
+      isAuthorized: (r) => r === rotatorPub,
+      logger: record("sync"),
+      decodeLogger: record("decode"),
+    };
+    try {
+      await syncChannelEpochs(ctx, channelAtEpoch1);
+      const litmus = lines.filter(([, format]) => String(format).startsWith("rekey plane"));
+      expect(litmus).toHaveLength(1);
+      // from_epoch, to_epoch, fetched, decoded, dropped, skipped.
+      expect(litmus[0].slice(2)).toEqual([1, 2, rewrapped.length, 0, rewrapped.length, 0]);
+      const drops = lines.filter(([prefix, format]) => prefix === "decode" && String(format).startsWith("dropped"));
+      expect(drops).toHaveLength(rewrapped.length);
+      for (const drop of drops) expect(drop.slice(3)).toEqual(["rekey", 2]);
     } finally {
       store.dispose();
     }

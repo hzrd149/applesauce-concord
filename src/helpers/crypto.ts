@@ -280,6 +280,11 @@ export function inviteLinksLocator(communityId: Uint8Array, creatorXonlyHex: str
   return bytesToHex(concordHkdf(communityId, "concord/invite-links", hexToBytes(creatorXonlyHex)));
 }
 
+/** A channel's Pin List coordinate, bound to its community (CORD-02 Appendix A). */
+export function pinsLocator(communityId: Uint8Array, channelId: string): string {
+  return bytesToHex(concordHkdf(communityId, "concord/pins", hexToBytes(channelId)));
+}
+
 /** Public-invite decrypt key. secret = token, id = 0..0. */
 export function inviteBundleKey(token: Uint8Array): Uint8Array {
   return concordHkdf(token, "concord/invite-key", ZERO_32);

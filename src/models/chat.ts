@@ -1,7 +1,8 @@
 import type { Model } from "applesauce-core/event-store";
 import type { Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { combineLatest, map } from "rxjs";
+import { isRumorExpired, TIMER_NOTICE_KIND } from "../helpers/expiration.ts";
+import { combineLatest, concat, interval, map, of } from "rxjs";
 import type { Observable } from "rxjs";
 
 /**
@@ -16,9 +17,15 @@ import type { Observable } from "rxjs";
 export function ConcordChatTimelineModel(
   bans: Observable<ReadonlySet<string>>,
   filters: Filter[] = [{}],
+  canManageMetadata: Observable<(author: string) => boolean> = of(() => false),
 ): Model<Rumor[], Rumor> {
   return (store) =>
-    combineLatest([store.timeline(filters), bans]).pipe(
-      map(([rumors, currentBans]) => rumors.filter((rumor) => !currentBans.has(rumor.pubkey))),
+    combineLatest([store.timeline(filters), bans, canManageMetadata, concat(of(0), interval(1000))]).pipe(
+      map(([rumors, currentBans, authorized]) =>
+        rumors.filter((rumor) =>
+          !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&
+          (rumor.kind !== TIMER_NOTICE_KIND || authorized(rumor.pubkey))
+        )
+      ),
     );
 }

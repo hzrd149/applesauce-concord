@@ -12,6 +12,9 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import type { RelayPool } from "applesauce-relay";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 
+import { base64urlnopad } from "@scure/base";
+import { hexToBytes } from "@noble/hashes/utils.js";
+import { COMMUNITY_LIST_FRAGMENT_KIND } from "../helpers/community-list-wire.ts";
 import { ConcordClient } from "../client/client.ts";
 import { type ConcordStorage, memoryStorage } from "../client/storage.ts";
 import { COMMUNITY_LIST_KIND, mergeCommunities } from "../helpers/community-list.ts";
@@ -47,13 +50,13 @@ function fakePool(): { pool: RelayPool; published: NostrEvent[] } {
     request: () => EMPTY,
     publish: async (_relays: string[], event: NostrEvent) => {
       published.push(event);
-      return [];
+      return [{ ok: true, from: "wss://fake" }];
     },
   } as unknown as RelayPool;
   return { pool, published };
 }
 
-const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_KIND);
+const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
 const invitePublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === INVITE_LIST_KIND);
 
 /** A future-protocol-reading scalar key, plus a nested `custom` object — CORD-02 §6 reserves
@@ -145,7 +148,7 @@ describe("document round-trip conformance through ConcordClient (WIRE-09/D-23)",
     const { parsed, mutatedCid } = await seedRelayCopyAndMutate();
 
     const entries = parsed.entries as Array<{ community_id: string }>;
-    expect(entries.some((e) => e.community_id === mutatedCid)).toBe(true);
+    expect(entries.some((e) => e.community_id === base64urlnopad.encode(hexToBytes(mutatedCid)))).toBe(true);
   });
 
   it("Test C: preserved keys cannot shadow the client's merged entries", async () => {
@@ -160,7 +163,7 @@ describe("document round-trip conformance through ConcordClient (WIRE-09/D-23)",
 
     const entries = parsed.entries as Array<{ community_id: string }>;
     const ids = entries.map((e) => e.community_id).sort();
-    expect(ids).toEqual([seededCid, mutatedCid].sort());
+    expect(ids).toEqual([seededCid, mutatedCid].map((id) => base64urlnopad.encode(hexToBytes(id))).sort());
   });
 
   it("Test D: a mirror-only publish (no relay copy ever fetched this session) still preserves an unrecognized key", async () => {
@@ -203,7 +206,7 @@ describe("document round-trip conformance through ConcordClient (WIRE-09/D-23)",
       expect(parsed.protocol_next_revision).toBe(unknownFields.protocol_next_revision);
       expect(parsed.custom).toEqual(unknownFields.custom);
       const entries = parsed.entries as Array<{ community_id: string }>;
-      expect(entries.some((e) => e.community_id === mutated.communityId)).toBe(true);
+      expect(entries.some((e) => e.community_id === base64urlnopad.encode(hexToBytes(mutated.communityId)))).toBe(true);
     } finally {
       client.dispose();
       store.dispose();

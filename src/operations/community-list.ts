@@ -1,6 +1,7 @@
 // CORD-02 §8 Community List mutations: decrypt current content, merge by
 // community_id, and re-encrypt to self while preserving unknown fields (§6).
 
+import { assertEnvelopeCap } from "../helpers/caps.ts";
 import type { EventOperation, EventSigner } from "applesauce-core/factories";
 import { getHiddenContent, getHiddenContentEncryptionMethods } from "applesauce-core/helpers";
 import { setHiddenContent } from "applesauce-core/operations/hidden-content";
@@ -73,6 +74,7 @@ export function modifyCommunityList(apply: CommunityListOperation, signer?: Even
     const next = apply(parsed.entries, parsed.tombstones);
     // Spread first to preserve unknown fields; updated arrays must override the snapshot.
     const document = JSON.stringify({ ...parsed, entries: next.communities, tombstones: next.tombstones });
+    assertEnvelopeCap(document);
     return setHiddenContent(document, signer)(draft);
   };
 }

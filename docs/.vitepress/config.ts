@@ -28,6 +28,7 @@ export default defineConfig({
           { text: "Invites", link: "/guide/invites" },
           { text: "Administration", link: "/guide/admin" },
           { text: "Storage and media", link: "/guide/storage" },
+          { text: "Audio and video", link: "/guide/audio-video" },
         ],
       },
       {

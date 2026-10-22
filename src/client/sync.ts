@@ -3,8 +3,7 @@
 // The sync loader uses NIP-77 when supported, otherwise paginated REQ.
 
 import type { Debugger, EventStore } from "applesauce-core";
-import { filter, firstValueFrom, forkJoin, Observable, takeUntil, toArray } from "rxjs";
-import { createSyncLoader, type SyncAuthHandler } from "applesauce-loaders/loaders";
+import type { SyncAuthHandler } from "applesauce-loaders/loaders";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
@@ -19,9 +18,9 @@ import {
   readRekey,
   type RekeyCandidateDiagnostic,
 } from "../helpers/keys.ts";
-import { BACKFILL_KINDS } from "../helpers/gift-wrap.ts";
-import { foldControl } from "../helpers/control.ts";
-import { createReceiveDecoder, decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
+import { foldControl, isDissolution } from "../helpers/control.ts";
+import { decodeReceivedWrap } from "./receive.ts";
+import { syncAuthorBatch } from "./sync-batch.ts";
 import { foldMembers } from "../helpers/guestbook.ts";
 import { refoundAuthority, resolveStanding, vacVerifier } from "../helpers/permissions.ts";
 import { shouldAdoptRotation } from "./rotation.ts";
@@ -36,7 +35,7 @@ import {
 } from "../types.ts";
 
 /** How the walk continues past an epoch. */
-export type EpochTransition = "known" | "adopt" | "removed" | "tip" | "cannot-follow";
+export type EpochTransition = "known" | "adopt" | "removed" | "tip" | "cannot-follow" | "dissolved";
 
 /** The outcome of fully syncing one epoch. */
 export interface EpochResult {
@@ -92,6 +91,8 @@ export interface EpochWalkResult {
   tipKeys?: ConcordKeys;
   /** True when a Refounding excluded us (CORD-06). */
   removed: boolean;
+  /** A verified terminal tombstone stopped the walk. */
+  dissolved?: boolean;
 }
 
 /** Everything the sync walk needs, injected by the {@link ConcordCommunity}. */
@@ -171,111 +172,6 @@ export async function syncAuthors(
   return (await syncAuthorBatch(ctx, authors, planes)).events;
 }
 
-interface SyncBatch {
-  events: NostrEvent[];
-  dropped: number;
-  skipped: number;
-}
-
-/** Keep rejected-arrival diagnostics without retaining rejected wire objects. */
-async function syncAuthorBatch(
-  ctx: SyncContext,
-  authors: string[],
-  planes?: ReadonlyMap<string, PlaneInfo>,
-  epoch?: number,
-): Promise<SyncBatch> {
-  const batch: SyncBatch = { events: [], dropped: 0, skipped: 0 };
-  if (authors.length === 0 || ctx.alive?.() === false) return batch;
-  const requested = new Set(authors);
-  const decode = createReceiveDecoder();
-  const accepts = (event: NostrEvent): boolean => {
-    if (ctx.alive?.() === false) return false;
-    if (!BACKFILL_KINDS.includes(event.kind) || !requested.has(event.pubkey)) {
-      return false;
-    }
-    if (!planes) return verifyReceiveEnvelope(event);
-    const info = planes.get(event.pubkey);
-    return info !== undefined && decode(event, info) !== null;
-  };
-  // The installed loader funnels both NIP-77 and paginated REQ through
-  // mapEventsToStore.add BEFORE emission. Forward to the same canonical store;
-  // no alternate store, verification cache or downstream-only retention guard.
-  const guarded:
-    & Parameters<typeof createSyncLoader>[0]["eventStore"]
-    & Pick<EventStore, "getByFilters" | "getTimeline" | "getEvent" | "hasEvent"> = {
-      add: (event) => {
-        if (!accepts(event)) {
-          const info = planes?.get(event?.pubkey);
-          if (info) {
-            batch.dropped++;
-            const knownEpoch = info.epoch ?? epoch;
-            const id = typeof event.id === "string" ? event.id.slice(0, 8) : "invalid";
-            if (knownEpoch !== undefined) {
-              ctx.decodeLogger("dropped wrap=%s plane=%s epoch=%d", id, info.type, knownEpoch);
-            } else ctx.decodeLogger("dropped wrap=%s plane=%s", id, info.type);
-          } else batch.skipped++;
-          return null;
-        }
-        const canonical = ctx.eventStore.add(structuredClone(event));
-        return canonical && accepts(canonical) ? canonical : null;
-      },
-      update: (event) => {
-        if (accepts(event)) ctx.eventStore.update(event);
-      },
-      remove: (event) => ctx.eventStore.remove(event),
-      getByFilters: (filters) => ctx.eventStore.getByFilters(filters),
-      getTimeline: (filters) => ctx.eventStore.getTimeline(filters),
-      getEvent: (id) => ctx.eventStore.getEvent(id),
-      hasEvent: (id) => ctx.eventStore.hasEvent(id),
-    };
-  const loader = createSyncLoader({ eventStore: guarded, pool: ctx.pool });
-  const { events$, status$ } = loader({
-    relays: ctx.relays,
-    filter: { kinds: BACKFILL_KINDS, authors },
-    waitForAuth: authors.filter((pk) => ctx.signers.get(pk) !== undefined),
-    onAuthRequired: ctx.onAuthRequired,
-  });
-  // Completion means all relays settled, including failures. Observe status in
-  // the same shared run so an unavailable history cannot masquerade as an empty one.
-  const cancelled$ = new Observable<void>((subscriber) => {
-    if (ctx.alive?.() === false) {
-      subscriber.next();
-      return;
-    }
-    if (ctx.onCancel) return ctx.onCancel(() => subscriber.next());
-    if (!ctx.alive) return;
-    const timer = setInterval(() => {
-      if (ctx.alive?.() === false) subscriber.next();
-    }, 50);
-    return () => clearInterval(timer);
-  });
-  const result = await firstValueFrom(
-    forkJoin({ events: events$.pipe(filter(accepts), toArray()), status: status$ }).pipe(takeUntil(cancelled$)),
-    { defaultValue: undefined },
-  );
-  if (!result || ctx.alive?.() === false) return batch;
-  const outcomes = Object.values(result.status.relays);
-  if (outcomes.length > 0 && !outcomes.some((relay) => relay.state === "complete")) {
-    throw new AggregateError(
-      outcomes.map((relay) => relay.error ?? new Error(`Sync relay ${relay.relay} was ${relay.state}`)),
-      "History synchronization failed: no relay completed",
-    );
-  }
-  for (const relay of outcomes) {
-    if (relay.state === "error" || relay.state === "skipped") {
-      ctx.logger("history relay=%s state=%s", relay.relay, relay.state);
-    }
-  }
-  // Negentropy transfers only missing wraps. Rebuild folds from the verified
-  // local history too, including wraps retained during an earlier failed run.
-  const events = new Map(result.events.map((event) => [event.id, event]));
-  for (const event of ctx.eventStore.getByFilters({ kinds: BACKFILL_KINDS, authors })) {
-    if (!events.has(event.id) && accepts(event)) events.set(event.id, event);
-  }
-  batch.events = [...events.values()];
-  return batch;
-}
-
 interface SyncAttempt {
   history: Map<string, DecodedEvent>;
   verification?: ControlVerification;
@@ -349,6 +245,16 @@ async function syncEpochWithAttempt(
   const rekey: DecodedEvent[] = [];
   const coreBatch = await syncAuthorBatch(ctx, coreAuthors, keys.planes, epochMaterial.root_epoch);
   const coreFetched = coreBatch.events;
+  // CORD-02 §9: death wins the whole fetched batch, before any epoch work is routed.
+  for (const event of coreFetched) {
+    const info = keys.planes.get(event.pubkey);
+    if (info?.type !== "dissolved") continue;
+    const decoded = decodeReceivedWrap(event, info);
+    if (!decoded || !isDissolution(decoded.rumor, epochMaterial)) continue;
+    await emit(info, decoded);
+    return { epoch: epochMaterial.root_epoch, keys, transition: "dissolved", rumors };
+  }
+
   let coreDecoded = 0;
   let coreDropped = coreBatch.dropped;
   // Wraps that never reached the decode boundary at all (no plane matches the
@@ -622,6 +528,10 @@ export async function syncEpochs(ctx: SyncContext, material: JoinMaterial): Prom
     if (ctx.alive && !ctx.alive()) break;
     const result = await syncEpochWithAttempt(ctx, chain[i], prior, i + 1 < chain.length, attempt, chain[i + 1]);
     if (ctx.alive?.() === false) break;
+    if (result.transition === "dissolved") {
+      epochs.push(result);
+      return { epochs, removed: false, dissolved: true, controlHistory: [...attempt.history.values()] };
+    }
     prior = result.keys;
     epochs.push(result);
 

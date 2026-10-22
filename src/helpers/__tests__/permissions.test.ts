@@ -2,7 +2,7 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { PERM, VSK } from "../../types.ts";
+import { ADMIN_PERMS, PERM, VSK } from "../../types.ts";
 import type { Role } from "../../types.ts";
 import { canActOn, hasPerm, parsePermissions, permNames, refoundAuthority, resolveStanding } from "../permissions.ts";
 import { EditionFactory } from "../../factories/control.ts";
@@ -140,5 +140,14 @@ describe("permissions", () => {
       false,
     );
     expect(canRotate("33".repeat(32))).toBe(false);
+  });
+
+  // Non-vacuity: temporarily adding `| PERM.PIN_MESSAGES` to the ADMIN_PERMS mask makes the first assertion fail.
+  it("ADMIN_PERMS deliberately omits PIN_MESSAGES (PIN-11)", () => {
+    expect(ADMIN_PERMS & PERM.PIN_MESSAGES).toBe(0n);
+    const curator = ADMIN_PERMS | PERM.PIN_MESSAGES;
+    expect(hasPerm(curator, PERM.PIN_MESSAGES)).toBe(true);
+    expect((curator & ADMIN_PERMS) === ADMIN_PERMS).toBe(true);
+    expect(hasPerm(ADMIN_PERMS, PERM.PIN_MESSAGES)).toBe(false);
   });
 });

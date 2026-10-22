@@ -7,7 +7,7 @@ import { EditionFactory } from "../../factories/control.ts";
 import { computeEditionHash } from "../editions.ts";
 import { channelKeyFor, createCommunity } from "../community.ts";
 import { CHANNEL_KEY_STRIPPED_FIELDS, CHANNEL_METADATA_FOLD_RULES, foldControl } from "../control.ts";
-import { banlistLocator, grantLocator, inviteLinksLocator } from "../crypto.ts";
+import { banlistLocator, grantLocator, inviteLinksLocator, pinsLocator } from "../crypto.ts";
 import { resolveStanding } from "../permissions.ts";
 
 import type { Role } from "../../types.ts";
@@ -1348,4 +1348,78 @@ describe("control fold — unknown-key round-trip (WIRE-09/WIRE-10/D-22/D-24)", 
     expect(Object.getPrototypeOf(folded!)).toBe(Object.prototype);
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
+});
+
+describe("Pin List authority and chain retention", () => {
+  it("keeps owner Pin List heads even when their content is malformed, and refuses outsider replacements", async () => {
+    const genesis = await newCommunity();
+    const eid = pinsLocator(hexToBytes(genesis.material.community_id), genesis.generalChannelId);
+    const events = genesis.controlRumors.map((r) => decoded(r, OWNER));
+    const initial = foldControl(events, genesis.material);
+    expect(initial.controlVerification?.heads.get(eid)?.vsk).toBe(VSK.PINS);
+    const replacement = await EditionFactory.create({
+      vsk: VSK.PINS,
+      eid,
+      version: 2,
+      prevHash: initial.controlVerification!.heads.get(eid)!.hash,
+      content: "not JSON",
+    });
+    events.push(decoded(replacement, OWNER, 2000));
+    const rogue = await EditionFactory.create({ vsk: VSK.PINS, eid, version: 3, content: '{"entries":[]}' });
+    events.push(decoded(rogue, "ff".repeat(32), 3000));
+    const state = foldControl(events, genesis.material);
+    expect(state.controlVerification?.heads.get(eid)?.version).toBe(2);
+    expect(state.heads?.get(eid)?.rumor.content).toBe("not JSON");
+    const compacted = foldControl([...state.heads!.values()], genesis.material);
+    expect(compacted.controlVerification?.heads.get(eid)?.version).toBe(2);
+  });
+});
+
+it("requires current PIN_MESSAGES and an exact authorized Grant citation for staff Pin Lists", async () => {
+  const genesis = await newCommunity();
+  const staff = "34".repeat(32), roleId = "56".repeat(32);
+  const cid = hexToBytes(genesis.material.community_id);
+  const eid = pinsLocator(cid, genesis.generalChannelId);
+  const grantEid = grantLocator(cid, staff);
+  const role = await EditionFactory.create({
+    vsk: VSK.ROLE,
+    eid: roleId,
+    version: 1,
+    content: JSON.stringify({
+      name: "curator",
+      position: 2,
+      permissions: PERM.PIN_MESSAGES.toString(),
+      scope: { kind: "server" },
+      color: 0,
+    }),
+  });
+  const grantContent = JSON.stringify({ member: staff, role_ids: [roleId] });
+  const grant = await EditionFactory.create({ vsk: VSK.GRANT, eid: grantEid, version: 1, content: grantContent });
+  const events = [...genesis.controlRumors, role, grant].map((r) => decoded(r, OWNER));
+  const state = foldControl(events, genesis.material);
+  const input = {
+    vsk: VSK.PINS,
+    eid,
+    version: 2,
+    prevHash: state.controlVerification!.heads.get(eid)!.hash,
+    content: '{"entries":[]}',
+  };
+  const uncited = decoded(await EditionFactory.create(input), staff, 2000);
+  expect(foldControl([...events, uncited], genesis.material).controlVerification?.heads.get(eid)?.version).toBe(1);
+  const vac: [string, string, string] = [
+    grantEid,
+    "1",
+    computeEditionHash({ vsk: VSK.GRANT, eid: grantEid, version: 1, content: grantContent }),
+  ];
+  const authorized = decoded(await EditionFactory.create({ ...input, vac }), staff, 2000);
+  expect(foldControl([...events, authorized], genesis.material).controlVerification?.heads.get(eid)?.version).toBe(2);
+  const demotion = await EditionFactory.create({
+    vsk: VSK.GRANT,
+    eid: grantEid,
+    version: 2,
+    prevHash: vac[2],
+    content: JSON.stringify({ member: staff, role_ids: [] }),
+  });
+  const demoted = foldControl([...events, authorized, decoded(demotion, OWNER, 3000)], genesis.material);
+  expect(demoted.controlVerification?.heads.get(eid)?.version).toBe(1);
 });

@@ -9,6 +9,7 @@ import {
   controlSignerGroupKey,
   type GroupKey,
   guestbookGroupKey,
+  pinsLocator,
   voiceGroupKey,
   voiceMediaKey,
 } from "./crypto.ts";
@@ -172,6 +173,12 @@ export async function createCommunity(opts: {
 
   const controlRumors: RumorTemplate[] = [
     await EditionFactory.create({ vsk: VSK.METADATA, eid: cid, version: 1, content: JSON.stringify(metadata) }),
+    await EditionFactory.create({
+      vsk: VSK.PINS,
+      eid: pinsLocator(hexToBytes(cid), generalChannelId),
+      version: 1,
+      content: JSON.stringify({ entries: [] }),
+    }),
     await EditionFactory.create({
       vsk: VSK.CHANNEL,
       eid: generalChannelId,

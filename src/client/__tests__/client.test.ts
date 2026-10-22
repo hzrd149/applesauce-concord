@@ -17,7 +17,9 @@ import { finalizeEvent, type NostrEvent } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
 
+import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "../../helpers/community-list-wire.ts";
 import { ConcordClient } from "../client.ts";
+import { ConcordClientNotStartedError } from "../community-list-sync.ts";
 import { ConcordCommunity } from "../community.ts";
 
 import { ConcordCommunityAdmin } from "../admin.ts";
@@ -30,7 +32,6 @@ import {
   LIST_MAX_BYTES,
   mergeCommunities,
 } from "../../helpers/community-list.ts";
-import { CORD_COMMUNITY_LIST_MEMBERSHIP_CAP } from "../../__tests__/cord-wire-fixtures.ts";
 import { INVITE_LIST_KIND } from "../../helpers/invite-list.ts";
 import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
 
@@ -193,7 +194,7 @@ async function setup() {
 const firstList = (client: ConcordClient) =>
   firstValueFrom(client.communityList$.pipe(filter((c): c is ConcordCommunityList => !!c)));
 
-const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_KIND);
+const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
 const inviteListPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === INVITE_LIST_KIND);
 
 /** Pairs each recorded `publish()` call's event with its options bag (same push order,
@@ -201,7 +202,7 @@ const inviteListPublishes = (published: NostrEvent[]) => published.filter((e) =>
 const listPublishOptions = (published: NostrEvent[], publishOptions: Record<string, unknown>[]) =>
   published
     .map((event, i) => ({ event, options: publishOptions[i]! }))
-    .filter(({ event }) => event.kind === COMMUNITY_LIST_KIND);
+    .filter(({ event }) => event.kind === COMMUNITY_LIST_FRAGMENT_KIND);
 
 async function decryptInviteList(signer: PrivateKeySigner, event: NostrEvent) {
   const pubkey = await signer.getPublicKey();
@@ -434,10 +435,13 @@ describe("ConcordClient community list (DI, no network)", () => {
       // `auth-required:` refusal would (CAUTH-01/02), naming the community's
       // own core stream-plane pubkeys, derived independently via
       // `deriveConcordKeys`, never read off the engine itself.
-      const captured = subscriptionOptions.find((o) => typeof o.onAuthRequired === "function");
-      expect(captured).toBeDefined();
       const keys = deriveConcordKeys(material, []);
       const streamPubkeys = [keys.control.pk, keys.guestbook.pk, keys.dissolved.pk, keys.nextBaseRekey.key.pk];
+      const captured = subscriptionOptions.find((o) =>
+        typeof o.onAuthRequired === "function" && Array.isArray(o.waitForAuth) &&
+        o.waitForAuth.includes(keys.control.pk)
+      );
+      expect(captured).toBeDefined();
 
       await (captured!.onAuthRequired as (ctx: unknown) => Promise<void>)({
         relay: pool.relay("wss://fake"),
@@ -1428,7 +1432,7 @@ describe("ConcordClient community list (DI, no network)", () => {
       await settle();
 
       expect(client.getCommunity(cid)).toBeDefined();
-      const doc = JSON.parse(
+      const doc = decodeCommunityListFragment(
         await signer.nip44!.decrypt(await signer.getPublicKey(), listPublishes(published).at(-1)!.content),
       );
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
@@ -1436,7 +1440,7 @@ describe("ConcordClient community list (DI, no network)", () => {
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       const tomb = doc.tombstones.find((t: any) => t.community_id === cid);
       expect(tomb).toBeDefined();
-      expect(entry.added_at).toBeGreaterThan(tomb.removed_at);
+      expect(entry!.added_at).toBeGreaterThan(tomb!.removed_at);
 
       client.stop();
     } finally {
@@ -2182,7 +2186,9 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
 
       await client.saveCommunityList();
       const lastList = listPublishes(published).at(-1);
-      const doc = lastList ? JSON.parse(await signer.nip44!.decrypt(pubkey, lastList.content)) : { entries: [] };
+      const doc = lastList
+        ? decodeCommunityListFragment(await signer.nip44!.decrypt(pubkey, lastList.content))
+        : { entries: [] };
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       expect(doc.entries.find((e: any) => e.community_id === hostileBundle.community_id)).toBeUndefined();
 
@@ -2703,7 +2709,7 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
     }
   });
 
-  it("D-07/D-08 supersedes CR-02's old wedge: an oversized entry publishes immediately, and leave() still prunes its bytes from the document afterward", async () => {
+  it("refuses an oversized legacy list and permits leave to repair it", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, published } = fakePool();
@@ -2742,15 +2748,15 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
       expect(client.getCommunity(cid)).toBeDefined();
 
       await client.saveCommunityList();
-      // D-07/D-08: oversized entries do not withhold publication.
-      expect(listPublishes(published).length).toBe(1);
+      expect(client.communityListDirty$.value).toBe(true);
+      expect(listPublishes(published).length).toBe(0);
 
       // leave() still prunes the entry's bytes (in addition to tombstoning it) —
       // now a hygiene property of the document, not a stuck-publish recovery.
       await client.leave(cid);
       await settle();
-      expect(listPublishes(published).length).toBe(2); // a second publish carries the tombstone + prune
-      const doc = JSON.parse(await signer.nip44!.decrypt(pubkey, listPublishes(published)[1].content));
+      expect(listPublishes(published).length).toBe(1); // the repaired document carries the tombstone
+      const doc = decodeCommunityListFragment(await signer.nip44!.decrypt(pubkey, listPublishes(published)[0].content));
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       expect(doc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
@@ -2839,7 +2845,9 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
 
       // Fact 2: the left entry's bytes stay absent from the next published document.
       expect(client.getCommunity(cid)).toBeUndefined();
-      const lastDoc = JSON.parse(await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content));
+      const lastDoc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       expect(lastDoc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
 
@@ -2847,7 +2855,7 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       const tomb = lastDoc.tombstones.find((t: any) => t.community_id === cid);
       expect(tomb).toBeDefined();
-      expect(tomb.removed_at).toBeGreaterThan(staleAddedAt);
+      expect(tomb!.removed_at).toBeGreaterThan(staleAddedAt);
 
       client.stop();
     } finally {
@@ -2907,7 +2915,9 @@ describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-o
       await client.leave(cid);
       await settle();
 
-      const doc = JSON.parse(await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content));
+      const doc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       expect(doc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
@@ -2920,7 +2930,7 @@ describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-o
     }
   });
 
-  it("CR-02(a): leave(cid) after stop() — a cid still present in the local mirror with no running engine — still tombstones and prunes, reachable through the public API alone", async () => {
+  it("D-30: leave(cid) after stop() rejects with ConcordClientNotStartedError and applies, mirrors and publishes nothing", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, published } = fakePool();
@@ -2939,10 +2949,25 @@ describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-o
       // stop() (it is pause-only) — the cid is still known to the document.
       client.stop();
       expect(client.getCommunity(cid)).toBeUndefined(); // now genuinely engine-less
+      const publishedBeforeLeave = listPublishes(published).length;
 
+      const mirrorBeforeLeave = await storage.getItem(pubkey);
+      // D-30: a stopped client rejects membership changes; start it before changing memberships.
+      await expect(client.leave(cid)).rejects.toThrow(ConcordClientNotStartedError);
+      await settle();
+      expect(listPublishes(published)).toHaveLength(publishedBeforeLeave);
+      expect(await storage.getItem(pubkey)).toBe(mirrorBeforeLeave); // no tombstone, entry kept
+      expect((await firstValueFrom(client.communityListStatus$)).pending).toBe(false);
+
+      // After a restart the membership is still live, and the leave now applies and publishes its tombstone.
+      await client.start();
+      await settle();
+      expect(client.getCommunity(cid)).toBeDefined();
       await client.leave(cid);
-
-      const doc = JSON.parse(await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content));
+      await settle();
+      const doc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       expect(doc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
@@ -3001,7 +3026,7 @@ describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-o
       await settle();
 
       const lastEvent = listPublishes(published).at(-1)!;
-      const docBefore = JSON.parse(await signer.nip44!.decrypt(pubkey, lastEvent.content));
+      const docBefore = decodeCommunityListFragment(await signer.nip44!.decrypt(pubkey, lastEvent.content));
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       expect(docBefore.entries.map((e: any) => e.community_id)).toEqual([live.communityId]);
 
@@ -3024,7 +3049,9 @@ describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-o
       expect(client.getCommunity(dead.communityId)).toBeUndefined();
 
       await client.saveCommunityList();
-      const finalDoc = JSON.parse(await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content));
+      const finalDoc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
       expect(finalDoc.entries.map((e: any) => e.community_id)).toEqual([live.communityId]);
       // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
@@ -3042,7 +3069,7 @@ describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-o
 // aggregate serialized-size ceiling at recordJoin, and two smaller fixes it
 // shares a file edit with.
 describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (12.3-13 -> 12-05)", () => {
-  it("D-07: a community whose prospective entry would previously have exceeded the deleted per-entry ceiling now records successfully, appears in communities$, and a subsequent explicit save publishes it", async () => {
+  it("publishes an elided legacy snapshot when its final signed event fits", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const { pool, published } = fakePool();
     const store = new EventStore();
@@ -3063,12 +3090,13 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
       // `createCommunity` even builds material.
       const oversizedRelays = ["wss://fake", `wss://${"x".repeat(40_000)}.example`];
 
-      const community = await client.createNewCommunity("x", "d", oversizedRelays);
+      await client.createNewCommunity("x", "d", oversizedRelays);
       expect(client.communities$.value.length).toBe(1);
-      expect(client.communities$.value[0].material.community_id).toBe(community.communityId);
 
       await client.saveCommunityList();
-      expect(listPublishes(published).length).toBe(1); // publishes; nothing withheld
+      expect(client.communityListDirty$.value).toBe(false);
+      expect(listPublishes(published).length).toBe(1);
+      expect(new TextEncoder().encode(JSON.stringify(listPublishes(published)[0])).length).toBeLessThanOrEqual(65536);
 
       client.stop();
     } finally {
@@ -3139,7 +3167,7 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
     }
   });
 
-  it("an oversized tombstone-only list still publishes (D-08)", async () => {
+  it("refuses an oversized tombstone-only list without dropping tombstones", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, published } = fakePool();
@@ -3163,8 +3191,8 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
       await settle();
 
       await client.saveCommunityList();
-      // An oversized document still publishes.
-      expect(listPublishes(published).length).toBe(1);
+      expect(client.communityListDirty$.value).toBe(true);
+      expect(listPublishes(published).length).toBe(0);
 
       client.stop();
     } finally {
@@ -3174,20 +3202,15 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
   });
 });
 
-// ── Gap closure (WIRE-08, D-06; 12-05): the 50-membership protocol constant
-// (CORD-02 §8) is now the Community List's ONLY bound (D-07 removed every
-// serialized-byte cap). Every "50" below is spec-anchored to the vendored
-// transcription `CORD_COMMUNITY_LIST_MEMBERSHIP_CAP` — never to the
-// implementation's own membership-cap constant (D-21/TEST-01).
-describe("ConcordClient recordJoin — 50-membership cap enforcement (WIRE-08, D-06, 12-05)", () => {
-  /** Build `count` real, independently-constructible live memberships for `ownerPubkey`, seeded
-   *  through the local mirror shape `loadMirror`/`parseMirror` reads — never by calling
-   *  `recordJoin` repeatedly, since the guard under test would refuse the 51st+ call and the
-   *  setup would become the assertion. */
-  async function mkLiveEntries(ownerPubkey: string, count: number): Promise<CommunityListCommunity[]> {
+describe("fragment membership scale", () => {
+  it("migrates fifty legacy memberships and admits the fifty-first", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const storage = memoryStorage();
+    const { pool, published } = fakePool();
     const entries: CommunityListCommunity[] = [];
-    for (let i = 0; i < count; i++) {
-      const genesis = await createLegacyCommunity({ ownerPubkey, name: `c${i}`, relays: ["wss://fake"] });
+    for (let i = 0; i < 50; i++) {
+      const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: `room ${i}`, relays: ["wss://fake"] });
       entries.push({
         community_id: genesis.material.community_id,
         seed: genesis.material,
@@ -3195,197 +3218,27 @@ describe("ConcordClient recordJoin — 50-membership cap enforcement (WIRE-08, D
         added_at: i,
       });
     }
-    return entries;
-  }
-
-  /** A minimal, non-constructible-engine `CommunityListCommunity` — used only to populate the
-   *  internal list directly (bypassing `mergeCommunities`/`pruneDeadEntries`, see below), never to
-   *  start a real `ConcordCommunity`. */
-  function mkFakeEntry(id: string, addedAt: number): CommunityListCommunity {
-    const material: JoinMaterial = {
-      community_id: id,
-      owner: "o",
-      owner_salt: "s",
-      community_root: "r",
-      root_epoch: 0,
-      channels: [],
-      relays: [],
-      name: id,
-    };
-    return { community_id: id, seed: material, current: material, added_at: addedAt };
-  }
-
-  it("recordJoin's guard reads the DERIVED live count, not this.list's raw array length — every public mutation path (mergeCommunities' dedup, pruneDeadEntries on every death transition) keeps the two equal by construction, so this pins the implementation choice by directly corrupting the private list past what those invariants would ever let it hold", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const { pool } = fakePool();
+    await storage.setItem(pubkey, JSON.stringify({ entries, tombstones: [] }));
     const store = new EventStore();
-    const client = new ConcordClient({
-      signer,
-      pool,
-      eventStore: store,
-      storage: memoryStorage(),
-      relays: ["wss://fake"],
-    });
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
     try {
       await client.start();
-
-      // 49 live memberships, each duplicated (raw array length 98) — a shape
-      // `mergeCommunities` would never itself produce (it dedupes by
-      // community_id on every write path), reachable here only by writing the
-      // private field directly.
-      const distinct = Array.from(
-        { length: CORD_COMMUNITY_LIST_MEMBERSHIP_CAP - 1 },
-        (_, i) => mkFakeEntry(`fake-${i}`, i),
-      );
-      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
-      (client as any).list = [...distinct, ...distinct];
-
-      // Under the correct implementation (liveCommunities(this.list, this.tombstones).length), the
-      // derived live count is still 49, so the join that would be the cap-th succeeds despite the
-      // corrupted raw array holding 98 entries.
-      await expect(client.createNewCommunity("boundary", "d", ["wss://fake"])).resolves.toBeDefined();
-
-      client.stop();
+      await client.createNewCommunity("fifty-first", "", ["wss://fake"]);
+      expect(client.communities$.value).toHaveLength(51);
+      expect(published.some((event) => event.kind === COMMUNITY_LIST_KIND)).toBe(false);
+      expect(client.communityListSync.fragments.document.entries).toHaveLength(51);
     } finally {
       client.dispose();
       store.dispose();
     }
   });
-
-  it(
-    "refuses the 51st live membership, naming the live count and the cap, and communities$ still holds 50",
-    async () => {
-      const signer = new PrivateKeySigner(generateSecretKey());
-      const pubkey = await signer.getPublicKey();
-      const { pool } = fakePool();
-      const storage = memoryStorage();
-      const entries = await mkLiveEntries(pubkey, CORD_COMMUNITY_LIST_MEMBERSHIP_CAP);
-      await storage.setItem(pubkey, JSON.stringify({ entries, tombstones: [] }));
-
-      const store = new EventStore();
-      const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
-      try {
-        await client.start();
-        expect(client.communities$.value.length).toBe(CORD_COMMUNITY_LIST_MEMBERSHIP_CAP);
-
-        await expect(client.createNewCommunity("one-too-many", "d", ["wss://fake"])).rejects.toThrow(
-          new RegExp(
-            `${CORD_COMMUNITY_LIST_MEMBERSHIP_CAP} live memberships.*${CORD_COMMUNITY_LIST_MEMBERSHIP_CAP}-membership cap`,
-          ),
-        );
-        expect(client.communities$.value.length).toBe(CORD_COMMUNITY_LIST_MEMBERSHIP_CAP);
-
-        client.stop();
-      } finally {
-        client.dispose();
-        store.dispose();
-      }
-    },
-  );
-
-  it(
-    "admits the membership that would be the cap-th (the 50th), the boundary the refusal above sits one past",
-    async () => {
-      const signer = new PrivateKeySigner(generateSecretKey());
-      const pubkey = await signer.getPublicKey();
-      const { pool } = fakePool();
-      const storage = memoryStorage();
-      const entries = await mkLiveEntries(pubkey, CORD_COMMUNITY_LIST_MEMBERSHIP_CAP - 1);
-      await storage.setItem(pubkey, JSON.stringify({ entries, tombstones: [] }));
-
-      const store = new EventStore();
-      const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
-      try {
-        await client.start();
-        expect(client.communities$.value.length).toBe(CORD_COMMUNITY_LIST_MEMBERSHIP_CAP - 1);
-
-        const community = await client.createNewCommunity("the-cap-th", "d", ["wss://fake"]);
-        expect(client.communities$.value.length).toBe(CORD_COMMUNITY_LIST_MEMBERSHIP_CAP);
-        expect(client.communities$.value.map((c) => c.material.community_id)).toContain(community.communityId);
-
-        client.stop();
-      } finally {
-        client.dispose();
-        store.dispose();
-      }
-    },
-  );
-
-  it(
-    "D-06: the cap counts LIVE memberships only — neither tombstoned entries nor duplicate raw array entries for an already-counted live community consume the budget, so a document with a raw entry count AT the cap but only 40 DISTINCT live memberships still admits a new join",
-    async () => {
-      const signer = new PrivateKeySigner(generateSecretKey());
-      const pubkey = await signer.getPublicKey();
-      const { pool } = fakePool();
-      const storage = memoryStorage();
-      // 40 DISTINCT live communities — well under the cap on its own (40+1 <=
-      // 50). Two ways the raw `entries` array can outgrow the true membership
-      // count without adding a new membership, both deliberately present so
-      // this test is non-vacuous against `this.list.length` as a stand-in for
-      // `liveCommunities(...).length` (a raw-length guard would wrongly refuse
-      // here): (a) 10 of the 40 carry a SECOND raw entry (a re-join history —
-      // `liveCommunities` dedupes by community_id, keeping the newest), and
-      // (b) 15 separate communities are tombstoned dead (pruned from `this.list`
-      // during `reconcileCommunities` before `recordJoin` is ever reached, but
-      // still present in the raw document `loadMirror` first merges).
-      const liveEntries = await mkLiveEntries(pubkey, 40);
-      const duplicated = liveEntries.slice(0, 10).map((e) => ({ ...e, added_at: e.added_at + 1 }));
-      const deadEntries = await mkLiveEntries(pubkey, 15);
-      const tombstones = deadEntries.map((e) => ({ community_id: e.community_id, removed_at: Date.now() + 1 }));
-      const entries = [...liveEntries, ...duplicated, ...deadEntries];
-      await storage.setItem(pubkey, JSON.stringify({ entries, tombstones }));
-
-      const store = new EventStore();
-      const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
-      try {
-        await client.start();
-        // 40 distinct live engines started; the 10 duplicates collapse to their
-        // one community_id each, and the 15 dead communities never get an engine.
-        expect(client.communities$.value.length).toBe(40);
-
-        const community = await client.createNewCommunity("still-room", "d", ["wss://fake"]);
-        expect(client.communities$.value.map((c) => c.material.community_id)).toContain(community.communityId);
-
-        client.stop();
-      } finally {
-        client.dispose();
-        store.dispose();
-      }
-    },
-  );
-
-  it(
-    "D-06: merged overflow from another device is TOLERATED — loadMirror merges a document already past the cap, neither throwing nor discarding an entry",
-    async () => {
-      const signer = new PrivateKeySigner(generateSecretKey());
-      const pubkey = await signer.getPublicKey();
-      const { pool } = fakePool();
-      const storage = memoryStorage();
-      const overCapCount = CORD_COMMUNITY_LIST_MEMBERSHIP_CAP + 5;
-      const entries = await mkLiveEntries(pubkey, overCapCount);
-      await storage.setItem(pubkey, JSON.stringify({ entries, tombstones: [] }));
-
-      const store = new EventStore();
-      const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
-      try {
-        // start() must not throw and must not silently drop any of the merged, over-cap memberships.
-        await expect(client.start()).resolves.toBeUndefined();
-        expect(client.communities$.value.length).toBe(overCapCount);
-
-        client.stop();
-      } finally {
-        client.dispose();
-        store.dispose();
-      }
-    },
-  );
 });
 
 // ── Gap closure (D-07/D-08; 12-05): the Community List's whole-document byte
 // figure (LIST_MAX_BYTES) is now a diagnostic reference only — an oversized
 // document publishes rather than being withheld.
-describe("ConcordClient saveCommunityList — an oversized Community List publishes (D-07/D-08, 12-05)", () => {
-  it("a document whose serialized size exceeds the historical reference figure still publishes", async () => {
+describe("ConcordClient saveCommunityList — CORD plaintext ceiling", () => {
+  it("refuses an oversized document before encrypting or publishing", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const { pool, published } = fakePool();
@@ -3416,8 +3269,9 @@ describe("ConcordClient saveCommunityList — an oversized Community List publis
       await client.start();
       await settle();
       await client.saveCommunityList();
+      expect(client.communityListDirty$.value).toBe(true);
 
-      expect(listPublishes(published).length).toBe(1);
+      expect(listPublishes(published).length).toBe(0);
 
       client.stop();
     } finally {
@@ -3461,7 +3315,9 @@ describe("ConcordClient handleRemoved — an involuntary removal prunes the dead
       // the client happens to hold.
       expect(client.getCommunity(survivingCid)).toBeDefined();
       expect(client.getCommunity(doomedCid)).toBeDefined();
-      const preDoc = JSON.parse(await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content));
+      const preDoc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
       expect(new Set(preDoc.entries.map((e: { community_id: string }) => e.community_id))).toEqual(
         new Set([survivingCid, doomedCid]),
       );
@@ -3497,7 +3353,9 @@ describe("ConcordClient handleRemoved — an involuntary removal prunes the dead
       // After an explicit saveCommunityList(), the published document carries
       // the same three facts.
       await client.saveCommunityList();
-      const finalDoc = JSON.parse(await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content));
+      const finalDoc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
       expect(finalDoc.entries.map((e: { community_id: string }) => e.community_id)).toEqual([survivingCid]);
       expect(JSON.stringify(finalDoc.entries)).not.toContain(doomedCid);
       expect(finalDoc.tombstones.some((t: { community_id: string }) => t.community_id === doomedCid)).toBe(true);

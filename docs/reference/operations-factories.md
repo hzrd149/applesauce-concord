@@ -23,8 +23,8 @@ tracking, `vac` citations, rank checks and durable key commits ([the client guid
 
 ### Documents outside the wrap
 
-- Built by: `CommunityListFactory` (13302), `InviteListFactory` (13303), `InviteBundleFactory` (33301),
-  `DirectInviteFactory` (1059).
+- Built by: `CommunityListFactory` (legacy 13302, deprecated and read/import-only), `InviteListFactory` (13303),
+  `InviteBundleFactory` (33301), `DirectInviteFactory` (1059).
 - Signed by: ordinary signed events, using the user's signer, or the throwaway `link_signer` key for bundles.
 
 ## The envelope
@@ -43,14 +43,26 @@ tag) around a seal (signed by the author's real key) around an unsigned rumor.
   without re-signing (Refounding compaction). Throws for an encrypted seal.
 
 Seal choice per plane: Control and Dissolved use plaintext seals. Guestbook, channels and rekey addresses use encrypted
-seals. The `wrapForTarget` helper ([helpers](./helpers#keys-and-derivation)) resolves the plane key and runs the same
-three steps. It drops any build-time `created_at` and stamps the rumor at wrap time.
+seals. `wrapForTarget` chooses the required type automatically and rejects a conflicting explicit `plaintext` option.
+The `wrapForTarget` helper ([helpers](./helpers#keys-and-derivation)) resolves the plane key and runs the same three
+steps. A rumor with a valid `ms` tag keeps the `created_at` stamped together with it, so `created_at * 1000 + ms` stays
+the true send time; any other rumor is stamped at wrap time. A durable Chat message whose timer has already run out by
+then is refused with `MessageAlreadyExpiredError` before anything is signed, and one whose timer runs out while the
+signer works is refused after signing, so no expired wrap is returned.
 
 `ConcordKeys.control` is a `ControlKey` read descriptor: `pk` and `convKey` are always available; `signing` is present
 only when the control signing secret is held. Raw control wrapping uses `control.signing.sk` with `control.convKey`.
 Prefer `wrapForTarget`, which refuses with `control signing capability unavailable` before author signer I/O when
 signing is absent. Other planes still expose complete `GroupKey` values. Legacy material with neither split field
 retains its historical control signing derivation; explicit split read material never falls back to it.
+
+Every nested rumor and serialized seal is limited to 65,535 UTF-8 bytes (CORD-02 Appendix B), including plaintext
+Control seals and rewraps. Builders throw before encrypting an oversized layer; readers refuse it. The full envelope can
+hit an outer layer's limit before its rumor reaches that size. Generic `giftWrap` and `sealRumor` still support both
+seal types; plane-aware publishing enforces the Concord policy. Self-encrypted list operations and invite bundle
+builders enforce the same plaintext ceiling without truncation. This limit differs from the new Community List format's
+65,536-byte final-event ceiling; the fragmented Community List is written by `client.communityListSync`, the single-list
+`CommunityListFactory` is deprecated, and a failed client list save stays dirty for recovery.
 
 ## Example: build and wrap a chat message by hand
 
@@ -110,7 +122,11 @@ The client's admin API handles versions, `prevHash` and `vac` for you. See [the 
 - `includeMs(ms?)`: sets the `["ms", 0..999]` tag and `created_at` from a single clock read (defaults to `Date.now()`).
 - `includeMediaEncryption(entries: MediaEncryption[])`: adds `encryption-algorithm`, `decryption-key` and
   `decryption-nonce` to existing `imeta` tags, matched by `url`.
-- `includeEditTarget(id)`: adds the `e` tag for an edit.
+- `includeEditTarget(id, kind?)`: adds the `e` tag for an edit, plus a `["k", kind]` tag when a kind is given (9, 1111,
+  or 11 for an old thread root). Readers never require `k`.
+- `includeSubject(title)`: sets the one `["subject", title]` tag of a forum post (CORD-03 §3), replacing any earlier
+  one. The title is written verbatim; omit the operation for a blank title and check the 256-byte cap with
+  `assertSubject`.
 
 ### Guestbook Plane
 
@@ -130,7 +146,7 @@ Manual consumers must preserve those checks and validate delivery before adoptin
 [Staff signing capability](../guide/admin#staff-signing-capability).
 
 - `includeEdition(input)`: sets `content` and the `vsk`, `eid`, `ev`, `ep` (if `prevHash`), `vac` tags.
-- `setDissolution()`: dissolution tombstone: `vsk` 10, zero `eid`, empty content.
+- `setDissolution(communityId)`: chainless dissolution tombstone with `vsk` 10, community-bound `eid` and empty content.
 
 ### Rekey
 
@@ -176,7 +192,7 @@ Types: `SealOptions`, `WrapOptions`, `GiftWrapOptions`, `DirectInviteWrapOptions
   - Instance helpers: `edition(input)`
 - `DissolutionFactory` (kind 3308)
   - Statics: `create()`
-  - Instance helpers: `dissolution()`
+  - Build with `DissolutionFactory.create(communityId)`; instance helper: `dissolution(communityId)`
 - `JoinLeaveFactory` (kind 3306)
   - Statics: `create(verb, opts?: JoinLeaveOptions)` (`ms?`, `invite?: { creator, label? }`)
   - Instance helpers: `verb(v)`, `ms(ms?)`, `invite(creator, label?)`
@@ -187,12 +203,12 @@ Types: `SealOptions`, `WrapOptions`, `GiftWrapOptions`, `DirectInviteWrapOptions
   - Statics: `create(members, snapshotIdHex, index, count, time)`
   - Instance helpers: `chunk(...)`
 - `EditFactory` (kind 3302)
-  - Statics: `create(targetId, newText)`
-  - Instance helpers: `target(id)`
+  - Statics: `create(targetId, newText, targetKind?)`
+  - Instance helpers: `target(id, kind?)`
 - `InviteBundleFactory` (kind 33301)
   - Statics: `create(bundle, token)`, `revoke()`, `modify(event)`
   - Instance helpers: `bundle(bundle, token)`, `revoke()`
-- `CommunityListFactory` (kind 13302)
+- `CommunityListFactory` (legacy kind 13302, deprecated: read/import-only)
   - Statics: `create()`, `modify(event)`
   - Instance helpers: `join(c)`, `leave(id, removedAt?)`, `refresh(current)`, `pipe(...ops)`
 - `InviteListFactory` (kind 13303)
@@ -203,7 +219,8 @@ Types: `SealOptions`, `WrapOptions`, `GiftWrapOptions`, `DirectInviteWrapOptions
   - Instance helpers: none
 
 `buildSnapshotFactories(members, snapshotIdHex, nowMs)` chunks a memberlist into `SnapshotFactory`s (400 per chunk) that
-share one timestamp.
+share one timestamp, and every chunk `includeRekeyChunk` fills stamps `created_at` and its `ms` tag from one clock read
+too.
 
 Notes:
 
@@ -212,6 +229,9 @@ Notes:
   wrapping.
 - `InviteBundleFactory` output is signed with the `link_signer` secret key (`finalizeEvent(template, linkSk)`), never
   the member's signer.
+- `CommunityListFactory` is deprecated and builds only the legacy kind 13302 list. Do not publish its output alongside
+  the kind 33302 fragments the client writes: the client never dual-writes a 13302 list, and a second writer can
+  resurrect memberships another device left. Read memberships with `client.memberships$`.
 - `CommunityListFactory` and `InviteListFactory` decrypt and re-encrypt with the signer passed to `.sign(signer)`. The
   signer needs NIP-44. Importing `/factories` registers the hidden-content encryption these need
   ([entrypoints](./entrypoints#import-side-effects)).
@@ -223,7 +243,7 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
 
 declare const signer: ISigner; // needs nip44
-declare const existing: NostrEvent | undefined; // the user's current kind 13302, if any
+declare const existing: NostrEvent | undefined; // the user's legacy kind 13302 list, if any (import only)
 declare const entry: CommunityListCommunity;
 
 const signed = await (existing ? CommunityListFactory.modify(existing) : CommunityListFactory.create())

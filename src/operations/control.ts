@@ -19,7 +19,9 @@ export function includeEdition(input: EditionInput): EventOperation {
 }
 
 /** The chainless dissolution tombstone (vsk 10), published at dissolved_pk. */
-export function setDissolution(): EventOperation {
-  const tags = modifyPublicTags(setSingletonTag(["vsk", "10"]), setSingletonTag(["eid", "00".repeat(32)]));
-  return async (draft) => ({ ...(await tags(draft)), content: "" });
+export function setDissolution(communityId: string): EventOperation {
+  if (!/^[0-9a-f]{64}$/.test(communityId) || communityId === "00".repeat(32)) {
+    throw new Error("dissolution requires a nonzero community id");
+  }
+  return async (draft) => ({ ...draft, kind: 3308, tags: [["vsk", "10"], ["eid", communityId]], content: "" });
 }

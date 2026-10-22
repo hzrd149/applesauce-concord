@@ -4,7 +4,7 @@ layout: home
 hero:
   name: applesauce-concord
   text: Encrypted communities over Nostr
-  tagline: Concord protocol (CORD-01…06) helpers, models and a reactive client, built on applesauce.
+  tagline: Concord protocol (CORD-01 to CORD-08; CORD-07 key and transport primitives only) helpers, models and a reactive client, built on applesauce.
   actions:
     - theme: brand
       text: Get started

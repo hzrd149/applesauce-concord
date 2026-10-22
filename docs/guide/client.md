@@ -30,9 +30,10 @@ client.dispose();
 - `signer` (`ISigner`, required): the user's signer. Needs NIP-44 to save the Community List and follow Refoundings.
 - `pool` (`RelayPool`, required): every subscription and publish goes through it.
 - `eventStore` (`EventStore`, default `new EventStore()`): shared wrap-level store: deduplicates kind 1059 wraps, holds
-  the 13302/13303 lists, local NIP-77 store.
+  the 33302 fragments, the 13303 list and a legacy 13302 list, local NIP-77 store.
 - `storage` (`ConcordStorage`, default `Storage.defaultStorage()`): async key/value store for the membership mirror,
-  pending Refoundings and the Direct Invite watcher's state. Wraps `localStorage` when available, otherwise memory.
+  Community List fragments, pending Refoundings and the Direct Invite watcher's state. Wraps `localStorage` when
+  available, otherwise memory.
 - `uploader` (`ConcordUploader`, default none): encrypts and uploads media. Required for file attachments and community
   icons/banners.
 - `storeFactory` (`ConcordStoreFactory`, default an in-memory `RumorStore` per plane):
@@ -46,6 +47,7 @@ client.dispose();
 - `autoSaveCommunityList` (`boolean`, default `false`): republish the Community List after sync-time changes
   (debounced).
 - `watchDirectInvites` (`boolean`, default `true`): start the Direct Invite inbox watcher during `start()`.
+- `pinUpkeep` (`boolean`, default `true`): automatic Pin List upkeep; see [`pinUpkeep`](#pinupkeep).
 - `logger` (`Debugger`, default the `applesauce:concord` logger): debug logger. Sub-namespaces such as `:invite`,
   `:publish` and `:community:<id>` extend from it.
 
@@ -53,22 +55,27 @@ client.dispose();
 
 ### `autoUnlock`
 
-The user's Community List (kind 13302) and Invite List (kind 13303) are encrypted to the user, and so are incoming
-Direct Invites. Decrypting them calls the signer, which can mean a prompt from a browser extension or a remote bunker.
-With the default `autoUnlock: false` the client never calls the signer unless you ask:
+The user's Community List (kind 33302 fragments, plus a legacy kind 13302 list that is only imported) and Invite List
+(kind 13303) are encrypted to the user, and so are incoming Direct Invites. Decrypting them calls the signer, which can
+mean a prompt from a browser extension or a remote bunker. With the default `autoUnlock: false` the client never calls
+the signer unless you ask:
 
-- **Community List:** unlock the cast from `client.communityList$` with `.unlock(client.signer)`. The client reconciles
-  memberships as soon as it is decrypted, no matter who unlocked it.
+- **Community List:** call `client.unlockCommunityListFragments()` to decrypt the current kind 33302 fragments,
+  including fragments restored from storage (see [Fragments survive restarts](#managing-memberships)).
+  `client.memberships$` reports `locked: true` until you do. A legacy kind 13302 list is imported by unlocking the
+  deprecated `client.communityList$` cast with `.unlock(client.signer)`. The client reconciles memberships as soon as
+  either is decrypted, no matter who unlocked it.
 - **Invite List:** call `client.invites.unlock()`.
 - **Direct Invites:** call `client.directInviteWatcher?.readPending()`.
 
 ```ts
-// Subscribe before start() so the list is unlocked while start() waits for it
+// Subscribe before start() so a legacy list is unlocked while start() waits for it
 client.communityList$.subscribe(async (list) => {
   if (list && !list.unlocked) await list.unlock(client.signer);
 });
 
 await client.start();
+await client.unlockCommunityListFragments();
 await client.invites.unlock();
 ```
 
@@ -87,8 +94,17 @@ default. Rekey and promotion delivery can call the user's NIP-44 signer and pers
 `autoSaveCommunityList: true`, one `saveCommunityList()` runs 200 ms after the dirty flag settles. Auto-save is only
 switched on after the remote copy has been merged.
 
-Explicit membership changes (`createNewCommunity`, `joinByLink`, `joinByBundle`, `leave`) **always** publish the list,
-whatever this flag is set to.
+Explicit membership changes (`createNewCommunity`, `joinByLink`, `joinByBundle`, `leave`) publish the list whatever this
+flag is set to, unless the save is held. A join or leave held because no relay completed the read is published once when
+a later read completes. One held because the newest Community List fragment is still locked (with `autoUnlock` off,
+every join on a device whose relays hold a list) is published once `unlockCommunityListFragments()` makes the fragments
+readable. Both releases happen whatever this flag is set to.
+
+With the flag on, the client also repairs the leftovers of an interrupted repack once the list is complete and
+decrypted: one bounded background task, cancelled by `stop()`, `dispose()` and by losing the list, empties stale
+fragment indexes and merges duplicates. With it off, `start()` stays free of side effects: the leftovers are reported
+once on `diagnostics$` as `community-list-residue`, and the next `saveCommunityList()`, join or leave repairs them. A
+locked or incomplete list is never repaired.
 
 ### `watchDirectInvites`
 
@@ -102,6 +118,15 @@ exposes it as `directInviteWatcher` / `directInviteWatcher$`. Once a Direct Invi
   `client.joinByBundle(invite.bundle)`.
 
 You can start the watcher later with `client.startDirectInviteWatcher()` (idempotent). See [Invites](./invites).
+
+### `pinUpkeep`
+
+Pin upkeep is on by default. A community whose user holds `PIN_MESSAGES` and can sign Control editions omits
+self-deleted pins, refreshes the proof of edited pinned messages and re-seals a rekeyed private channel's Pin List.
+`pinUpkeep: false` turns all three off for every community the client runs; the same option on `ConcordCommunity` does
+it for one engine. Reading is unaffected: `pins$` and `pins()` keep hiding deleted pins and showing the newest edit
+either way. Skipped and exhausted work is reported on `diagnostics$`. The timing, limits and stop conditions are in
+[Proven pins](./messaging#proven-pins).
 
 ### `extraRelays`
 
@@ -118,17 +143,39 @@ Every engine subscribes on its own, so use a hot source such as a `BehaviorSubje
 - `start()`: resolves the user's pubkey and restores memberships from the local mirror, so they work offline. Then it
   fetches and reconciles the relay copy of the Community List, starts the invite manager and, if enabled, the Direct
   Invite watcher and auto-save. Idempotent. It resolves once memberships are reconciled; each community's epoch walk
-  keeps running in the background.
+  keeps running in the background. If it rejects (for example, the signer's `getPublicKey` failed), the client is left
+  stopped, so call `start()` again to retry.
 - `stop()`: pauses. Disposes every community engine and the invite watcher, then resets `communities$` to `[]`,
   `communityListDirty$` to `false` and `phase$` to `"idle"`. `start()` restarts from the mirror with fresh engines, so
   re-fetch engines with `getCommunity` afterwards.
 - `dispose()`: `stop()` plus releasing every `extraRelays` subscription and the invite manager. The client **cannot** be
-  restarted afterwards.
+  restarted afterwards: `start()` rejects with `ConcordClientDisposedError`, so create a new client, and
+  `startDirectInviteWatcher()` throws it.
+- `schedulePurge(options?)`: opts in to a periodic purge of expired messages on every community, including ones joined
+  later and the engines a later `start()` rebuilds. It is off by default. `intervalMs` defaults to 300000 (five minutes)
+  and must be an integer from 60000 to 2147483647, otherwise the call throws (`RangeError`, or `TypeError` for a
+  non-number) before anything runs. One sweep runs at once, another when an engine that was still syncing finishes, then
+  one per interval, never two at once; a failed sweep is reported on `diagnostics$` as `expiration-purge` and the next
+  one retries. It returns a disposer, a second call replaces the first (the earlier disposer then does nothing), it
+  survives `stop()` and `start()`, and it throws `ConcordClientDisposedError` after `dispose()`.
+  `community.schedulePurge()` does the same for one engine, except that after `dispose()` or dissolution it arms nothing
+  and returns a disposer that does nothing instead of throwing. See
+  [Disappearing messages](./messaging#disappearing-messages).
+- Library-owned timers and retries: `stop()`, `dispose()` and a community's dissolution cancel every timer and retry the
+  library started, including the purge schedule (the client purge schedule resumes on the next `start()`) and ban
+  re-heal, and once `dispose()` has run no library-owned duty runs again.
 - `pubkey`: the user's hex pubkey. **Throws before `start()`.**
 - `signer`: the signer passed in, shared with every engine.
 
-Methods that publish (`createNewCommunity`, `joinByLink`, `joinByBundle`, `leave`) need the pubkey, so call them only
-after `start()` resolves.
+Start the client before changing memberships. `createNewCommunity`, `joinByLink`, `joinByBundle` and `leave` reject with
+`ConcordClientNotStartedError` before `start()` and after `stop()`, and with its subclass `ConcordClientDisposedError`
+after `dispose()` (as does `unlockCommunityListFragments()`), and change nothing locally, in the mirror or on relays.
+Call them after `start()` resolves; while the client is started but offline they apply locally and their save is held
+until relays answer (see below). A call still queued when `stop()` or `dispose()` runs rejects with the same error at
+once, even behind a signer prompt that never settles, and never asks the signer afterwards. A call already in progress,
+for example waiting on its own signer prompt or on a relay, settles when that step does, possibly with the engine's own
+error. Nothing either call does after `stop()` takes effect in a later lifecycle; a membership change it had already
+recorded stays, and the next `start()` saves it.
 
 ### Observables
 
@@ -139,12 +186,51 @@ after `start()` resolves.
   every community engine.
 - `communityListDirty$` (`BehaviorSubject<boolean>`): `true` when the in-memory Community List differs from the last
   published copy.
-- `communityList$` (`Observable<ConcordCommunityList | undefined>`): the user's kind 13302 cast. Safe to subscribe to
+- `communityListStatus$` (`Observable<ConcordCommunityListStatus>`): `{ knowledge, pending }` for the kind 33302
+  Community List. `knowledge` is `"unknown"` (no relay has completed the read), `"confirmed-empty"`, `"partial"` (some
+  fragments are missing, or the newest one is still locked) or `"complete"`; `pending` is `true` while a save is held.
+  The shape may gain fields.
+- `memberships$` (`Observable<ConcordMemberships>`) and `memberships()`: the user's Community List as one value.
+  `entries` are the live memberships and carry community key material, like the local mirror, so treat them as secrets;
+  `tombstones` are the permanent leave records; `knowledge` is the same value as `communityListStatus$`; `locked` is
+  `true` while a held fragment is undecrypted; `pending` is `true` while a save is held. Both return copies, so changing
+  them never changes the client, and both are safe before `start()` (they report an empty, unknown list). `memberships$`
+  completes on `dispose()`; subscribing after that emits the current value, then completes. A membership that the
+  client's own repair of an interrupted repack brings back appears in both as soon as the repair finishes. This is the
+  current read surface.
+- `communityList$` (`Observable<ConcordCommunityList | undefined>`): deprecated. It is the user's legacy kind 13302
+  cast, kept to import an old list; the client never publishes or dual-writes a kind 13302 list. Safe to subscribe to
   before `start()` (emits `undefined` until ready).
 - `inviteList$` (`Observable<ConcordInviteList | undefined>`): the user's kind 13303 cast (same as
   `client.invites.event$`).
 - `directInviteWatcher$` (`BehaviorSubject<InviteWatcher | undefined>`): the Direct Invite watcher once started, for
   example to show `pendingCount$` as a badge.
+- `diagnostics$` (`Observable<ConcordDiagnostic>`): typed background failures from the client, its invite manager and
+  Direct Invite watcher, and every community engine it owns (those carry `communityId`; a community's own stream is
+  `community.diagnostics$`). Each value has a `stage`, the original `error`, and optionally `communityId`, `key` (a
+  public identifier such as a channel id or an invite link signer pubkey, never a token), `attempt`, `plane` (for
+  `plane-publish`) or `duty` (for `duty-exhausted`). Stages cover Community List saves, restores, unlocks, reads and
+  held writes (`community-list-save`, `community-list-restore`, `community-list-unlock`, `community-list-read`,
+  `community-list-write-blocked`), fragment sync (`fragment-subscription`, `fragment-reconcile`), stored fragments
+  (`fragment-restore` for a stored record that was dropped, refused or could not be read, `fragment-persist` for a
+  failed or refused write of the record), list-level fields kept on a fragment above zero
+  (`fragment-extension-retained`), repack recovery (`community-list-repair` for a failed repair attempt,
+  `community-list-residue` for leftovers that wait for a save), the local mirror (`mirror-read`, `mirror-write`),
+  invites (`invite-watcher-start`, `invite-refresh`, `invite-list-publish`, `invite-bundle-publish`,
+  `invite-bundle-refresh-publish`, `invite-bundle-refresh-skipped`, `direct-invite-dismissed-persist`,
+  `direct-invite-cursor-persist`), fire-and-forget publishes (`plane-publish`, `channel-rekey-publish`,
+  `channel-grant-publish`; these and `invite-list-publish`, `invite-bundle-publish` and `invite-bundle-refresh-publish`
+  fire when the pool throws or when no relay accepts the event, the latter with a `RequiredPublishError` that carries
+  each relay's response), expired-message sweeps (`expiration-purge`: a channel store, with its channel id as `key`, or
+  the retained wraps could not be swept), Banlist re-heal (`banlist-reheal`: the error is a `BanlistReHealError`, its
+  `key` is the Banlist head hash and its `reason` is `non-convergence` when three re-applications of a ban did not make
+  it stick, `blocked` when the re-application would carry a ban this account cannot vouch for, `rate-limited` when local
+  Banlist writes kept the rate window full through every allowed deferral, or `unban-not-durable` when an `unban()`
+  could not republish the Banlist, so a restart may re-apply the ban), a removed stored Refounding
+  (`refounding-discarded`, not a failure: `discardPendingRefounding()` removed a record `refound()` refuses; its `key`
+  is the rotation id and its `reason` is `blocked`, `other-epoch` or `preparation-changed`) and exhausted background
+  duties (`duty-exhausted`). It completes on `dispose()`, not `stop()`. `community.rotationDiagnostics$` and
+  `client.invites.diagnostics$` are separate streams.
 
 `communities$` emits plain `CommunityState` snapshots, not engines. To get the engine, look it up by id:
 
@@ -172,25 +258,81 @@ client.communities$.subscribe((states) => {
   and joins.
 - `leave(cid)` (returns `Promise<void>`): publishes your Leave, disposes the engine, tombstones the membership and
   publishes the list. A no-op for unknown ids.
-- `saveCommunityList()` (returns `Promise<void>`): encrypts, signs and publishes kind 13302 when its content differs
-  from the last known relay copy, then clears `communityListDirty$`.
+- `memberships()` (returns `ConcordMemberships`): the current Community List, synchronously (see `memberships$`).
+- `saveCommunityList()` (returns `Promise<void>`): encrypts, signs and publishes the kind 33302 fragments that changed
+  when the content differs from the last known relay copy, then clears `communityListDirty$`. It also repairs repack
+  leftovers.
 - `startDirectInviteWatcher()` (returns `void`): starts the Direct Invite watcher if `watchDirectInvites` was off.
+  Throws `ConcordClientDisposedError` after `dispose()`.
 
 Behavior worth knowing:
 
 - **Joins return immediately.** The returned engine has already started, and its epoch walk runs in the background.
   Watch `community.phase$` or `status$` to see when it reaches `"live"`.
-- **Joining twice is safe.** If you're already a member, `joinByLink` and `joinByBundle` return the existing engine and
-  publish nothing.
-- **Join errors** are thrown as `Error`s: the bundle was not found or was revoked, owner verification failed, the invite
-  expired, or the 50-membership cap was reached.
+- **Joining twice is safe, and finishes a failed join.** If you're already a member, `joinByLink` and `joinByBundle`
+  re-publish your guestbook Join, save your Community List and return the existing engine. The guestbook keeps one state
+  per member, and the Join keeps the invite attribution of your existing Join (or this invite's when none has arrived),
+  so calling it again finishes a join whose Join never reached the relays.
+- **Join errors** are thrown as `Error`s: the bundle was not found or was revoked, owner verification failed, or the
+  invite expired. There is no membership cap: a Community List that outgrows one fragment is split across several.
+- **A rejected join or create keeps the membership.** If `joinByLink`, `joinByBundle` or `createNewCommunity` rejects
+  after recording the membership (for example, the signer declines to sign your Join), the community stays in
+  `communities$` and the local mirror, your Community List is still saved (or held until a relay completes the read),
+  and the original error is rethrown. Retry `joinByLink` or `joinByBundle` to publish the missing Join. Retrying
+  `createNewCommunity` founds another community, so `leave()` the half-created one if you want to start over.
+- **Joins and leaves of one community run in call order.** A `joinByLink`, `joinByBundle` or `leave` call for a
+  community waits until earlier calls for that community have settled. A join you call while a leave is publishing joins
+  the community again after the leave, and a leave you call during a join leaves after it. Your guestbook membership and
+  your Community List therefore agree, a failed call never blocks later ones, and a later join or leave always applies.
+  `stop()` and `dispose()` release the queue, so a prompt left unanswered before a restart never blocks the next one.
 - **Use `client.leave(cid)`, not `community.leave()`.** The engine's own `leave()` only publishes the Leave and disposes
   itself. Only the client writes the tombstone that carries the leave to your other devices.
-- **`saveCommunityList()` never throws.** It does nothing when the signer has no NIP-44 support or the content hasn't
-  changed. Failures are logged and passed to `console.warn`, and the relay publish is fire-and-forget.
-- **A locked relay copy defers saves.** While a Community List edition from relays is still encrypted (not yet unlocked
-  and merged), `saveCommunityList()` leaves `communityListDirty$` set and publishes nothing, so it cannot overwrite a
-  newer copy from another device. Unlock the list and the deferred save runs after reconciliation.
+- **Leaving drops the community's keys.** `client.leave(cid)` removes the membership entry, keys included, and the
+  library keeps no other copy, so history from before the leave cannot be decrypted afterwards. If your users expect to
+  keep reading it, read `community.material` (or the entry in `memberships()`) and store it yourself before calling
+  `leave()`. CORD-02 §8 recommends this capture; the library leaves it to the app and accepts it as a residual risk.
+- **`saveCommunityList()` never throws.** It does nothing when the client is not started, the signer has no NIP-44
+  support or the content hasn't changed. Failures are logged and reported on `diagnostics$` as `community-list-save`.
+- **An offline start holds Community List saves.** When `start()` runs offline, no relay completes the Community List
+  read, or a fragment it fetched cannot be loaded (for example, a reconnecting remote signer), `communityListStatus$`
+  reports `knowledge: "unknown"`; such a fragment is loaded again by the next read before that read can count. Fragments
+  loaded before a `stop()` do not count until the next `start()` completes its read. Joins and leaves still apply
+  locally and to the mirror, but nothing is published and `pending` stays `true`, so a fresh fragment can never
+  overwrite a fragmented list. The next `start()` that completes the read publishes, even in a new process: a join or
+  leave recorded in the local mirror that no completed relay copy holds is published once, whatever
+  `autoSaveCommunityList` is set to, while epoch catch-ups still follow `autoSaveCommunityList`. A running client does
+  not wait for a restart: it retries the read after about 5 seconds with jitter, up to three attempts within a minute,
+  and publishes the held change as soon as a relay completes the read, retrying that publish within the same budget when
+  no relay accepts it because of a timeout, a lost connection or an `error:` or `rate-limited:` answer. Every failed
+  publish is reported as `community-list-save`; a signer refusal, a declined relay AUTH prompt, a relay refusal starting
+  with `blocked:`, `restricted:`, `invalid:`, `pow:` or `auth-required:`, or an oversized list is not retried, so a user
+  who declines is not prompted again. An exhausted retry is reported once as `duty-exhausted` on `diagnostics$` and
+  stays quiet until new input: the next `start()`, a relay-set change, a fragment that newly fails to load or that
+  another device writes, or an app call while the list is unknown (a join, leave or `createNewCommunity`,
+  `unlockCommunityListFragments()`, `saveCommunityList()` or a repeated `start()`, even when it changes nothing).
+  Reconnecting relays alone do not restart it. Losing read evidence while the client is started (for example, a failed
+  `unlockCommunityListFragments()`) re-arms the read. Community List reads, unlocks and saves run one at a time per
+  `start()`, so a save requested while `start()` is still reading the list waits for that read. A save first loads every
+  Community List fragment already in the event store, and a save interrupted by another device's fragment or a newer
+  local change runs again afterwards.
+- **Fragments survive restarts.** Every verified fragment is stored on `storage` (see [Storage](./storage)) and restored
+  on the next `start()` before the first relay read. A restored fragment stays locked until
+  `unlockCommunityListFragments()` (or `autoUnlock`) decrypts it, and it never counts as a relay read: `knowledge` still
+  reports what the relays confirmed. A restarted device never demotes its own fragmented list, so an empty relay answer
+  cannot make it publish a smaller list over what it held. A fragment is published only once every earlier accepted
+  fragment is stored, and the signer is asked only after the record caught up. A failed write of the record is reported
+  as `fragment-persist` (a write still unfinished after 10 seconds counts as failed); it pauses repacks and repairs
+  until a write succeeds, or until the next `start()` when the record could not be read at start (the error is then
+  named `FragmentRecordUnreadableError`). A join or leave that would make its fragment too large needs a repack, so it
+  pauses too, before the signer is asked; other joins, leaves and saves still publish. A new device, or one whose
+  storage was wiped, has nothing stored and still relies on the first relay that completes the read; if that relay is
+  wrong the device can briefly see an empty list (a residual risk).
+- **A locked relay copy defers saves.** While a legacy kind 13302 Community List from relays is still encrypted (not yet
+  unlocked and merged), `saveCommunityList()` leaves `communityListDirty$` set and publishes nothing, so it cannot
+  overwrite a newer copy from another device. Unlock the list and the deferred save runs after reconciliation. While the
+  newest kind 33302 fragment is locked, a join or leave is held (`knowledge: "partial"`, `pending: true`) and is
+  published once `unlockCommunityListFragments()` (or `autoUnlock`) decrypts it; after a restart, unlock again to
+  publish it.
 
 ## The Community List
 
@@ -243,7 +385,7 @@ action's current verified permissions, exact Grant citation and strict target ra
 The control `convKey` derives from `community_root`, independently of the held staff signer. For historical reads,
 `buildChain` keeps each epoch's own read root and control address; authentication registers only signers actually held
 at that epoch. A current member descriptor never supplies a historical staff secret. These capabilities follow
-[pinned CORD-02 §5 and Appendix A](https://github.com/concord-protocol/concord/blob/173e97041f0689c9c75e72d7489c5c1d6320478c/02.md).
+[pinned CORD-02 §5 and Appendix A](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/02.md).
 
 Missing signing capability rejects with `control signing capability unavailable` before author signer I/O, local echo,
 relay authentication or publication. If the roster already makes you staff but no signer is held, continue reading while
@@ -370,9 +512,10 @@ The client does not retry an engine in `"error"` on its own. Show `error$` and o
 
 The engine also publishes. Each action is covered in detail on its own page:
 
-- **Messaging:** `sendMessage`, `sendEvent`, `sendThread`, `replyToThread`, `react`, `editMessage`, `deleteMessage`,
-  `leaveChannel`. See [Messaging](./messaging). Sending to a private channel you hold no key for throws
-  `MissingChannelKeyError` (with `.channelId`) before anything is published.
+- **Messaging:** `sendMessage` (pass `{ subject }` for a titled forum post), `sendEvent`, `sendThread` (deprecated in
+  favor of `sendMessage` with `subject`), `replyToThread`, `react`, `editMessage`, `deleteMessage`, `leaveChannel`. See
+  [Messaging](./messaging). Sending to a private channel you hold no key for throws `MissingChannelKeyError` (with
+  `.channelId`) before anything is published.
 - **Administration:** the `community.admin` object (`ConcordCommunityAdmin`) holds every action that needs authority.
   For convenience the engine also exposes flat versions: `editMetadata`, `setCommunityImage`, `removeCommunityImage`,
   `createChannel`, `deleteChannel`, `createRole`, `editRole`, `deleteRole`, `grantRoles`, `kick`, `ban`, `unban`,
@@ -504,11 +647,96 @@ The library logs through applesauce's `debug`-based logger under the `applesauce
 `debug` package's usual switches, for example `localStorage.debug = "applesauce:concord*"` in a browser or
 `DEBUG=applesauce:concord*` in Deno or Node. Client-level sub-namespaces are `:invite` and `:publish`; each community
 logs under `:community:<id prefix>` with its own `:sync`, `:publish` and `:fold` children, and private channels under
-`:community:<id prefix>:channel:<id prefix>`. Relay authentication logs under `applesauce:concord:auth`. To tell several
-clients apart (for example, two accounts in one app), pass each a sub-logger:
+`:community:<id prefix>:channel:<id prefix>`. Relay authentication logs under `applesauce:concord:auth`. Background
+failures are logged there and are no longer printed to the console; subscribe to `diagnostics$` to handle them
+programmatically. To tell several clients apart (for example, two accounts in one app), pass each a sub-logger:
 
 ```ts
 import { ConcordClient, logger } from "@applesauce/concord";
 
 const client = new ConcordClient({ signer, pool, logger: logger.extend("alice") });
 ```
+
+## Fragmented membership synchronization
+
+`ConcordClient` reads a legacy kind `13302` list for import only and writes self-encrypted kind `33302` fragments, with
+decimal `d` indexes. Read memberships from `client.memberships$`; the deprecated `communityList$` cast is only an import
+surface. New fragment state is available through `client.communityListSync.fragments`: `count`, `complete`, `indexes`,
+and the merged `document`. With `autoUnlock: false`, call `await client.unlockCommunityListFragments()` explicitly;
+while the newest copy is locked, writes are held, and the unlock publishes a held join or leave once.
+
+A membership save updates its containing fragments, merging their newest held content first. Missing unrelated fragments
+allow scoped writes but block splits and repacks. Fragment timestamps strictly increase, and the final encrypted signed
+event must fit 65,536 bytes; oversized writes split only when the complete list is available. A shrinking write can
+repair an oversized fragment. There is no membership-count limit. Unknown extensions survive, and repacking collects
+list extensions onto fragment zero and empties dropped indexes before they can become dormant stale state.
+
+List-level fields (the ones that belong to the whole list, not to one entry) are written only on fragment zero, and a
+scoped write to another fragment never copies them there. A field that only a higher fragment carries is moved onto
+fragment zero first, in the same write; if fragment zero is not held and readable, the field stays where it is and the
+write reports `fragment-extension-retained` once per fragment until fragment zero is held. Unknown fields inside
+entries, tombstones and fragments survive every write and repack byte for byte.
+
+For an explicit repack, pass the complete local membership document to
+`await client.communityListSync.repack(document)`. Its publication callback uses the client's relay configuration and
+requires a positive acknowledgment before retaining the write. Repacking publishes in an order where every acknowledged
+step leaves a complete list: the staging copies keep declaring the old count, so a device that stops there still reads
+the old list in full; the count rises only once every index below it is held; then the final fragments are written; then
+the dropped indexes are emptied. Content found in indexes above the declared count (dormant content) is merged into the
+new list before it is emptied, and a locked or partial copy blocks repacks, so nothing is dropped unread. Interrupted
+repacks may leave duplicate memberships, which merge by identity.
+
+Leftovers of an interrupted repack are repaired by the rule described under `autoSaveCommunityList`: automatically when
+it is on, otherwise reported as `community-list-residue` and repaired by the next `saveCommunityList()`, join or leave.
+A repair that keeps failing is retried a bounded number of times, reported once as `duty-exhausted`, and stays quiet
+until the held state changes.
+
+The standalone `ConcordCommunityListSync(signer, publish, options)` also supports authenticated
+`receive(event, unlock?)`, scoped `write(document, communityIds)` and `repack(document)`, plus the persistence and
+recovery seam:
+
+- `restore(events)` re-verifies stored events like a relay arrival and keeps them locked; it never counts as a relay
+  read. That holds the write gate only with `requireCompletedRead`: without it, restored copies count like any held
+  fragment, so once they are decrypted `knowledge` can reach `"complete"` and writes are allowed with no relay read.
+- `locked` and `locked$` report an undecrypted held fragment.
+- The `persist` option receives the verified fragments and the advisory count after every accepted fragment. A write or
+  repack waits for it before its first signer call and before each fragment, so every earlier accepted fragment is
+  stored before the next is published. A rejected `persist` stops a repack before its next fragment and the call
+  rejects. A scoped `write` whose fragments fit still publishes; one that would overflow a fragment runs as a repack and
+  stops before any signer call. Report failures from the callback.
+- The `onDiagnostic` option receives the `fragment-restore`, `fragment-extension-retained` and related diagnostics.
+- `abandon()` releases a serial task parked behind a signer prompt that never settles, when the caller has made that
+  task's work refuse to continue.
+- `client.communityListSync.fragments` offers `residue`, `dormantResidue` and `duplicateResidue` (leftovers of an
+  interrupted repack), `documentAll` (every held version, dormant included), `strandedExtensionKeys(index)` and an
+  optional `scoped` parameter that decides where list-level fields are written.
+
+Await publication failures and retry from the retained state.
+
+`client.communityListSync.write()` and `repack()` wait for the client's other Community List work and first load every
+fragment already in the event store, so they never overwrite another device's fragment that arrived meanwhile. While a
+newer fragment is locked they reject with `CommunityListUnknownError` until you unlock it with
+`unlockCommunityListFragments()`. They need a started client: before `start()` finishes and after `stop()` or
+`dispose()` they reject with `ConcordClientNotStartedError`. A call still waiting or publishing when `stop()` runs
+rejects with it at once, even behind a signer prompt that never settles, and publishes no further fragment; one that had
+not started signing never asks the signer afterwards. Call them again after `start()`.
+
+`client.communityListSync` leaves `beginRead`, `markReadComplete` and `clearReadEvidence` out of its type, because the
+client records read evidence itself, and it leaves out `abandon()` and `restore()`, which the client's Community List
+work owns. All five are standalone-only and throw if called on the client's view. `client.communityListSync.receive()`
+hands the client a fragment you fetched yourself: it waits for the client's other Community List work, checks the
+fragment like a relay arrival, adds it to the client's event store and loads it, so `unlockCommunityListFragments()` can
+decrypt it later. Standalone callers can opt into the same offline safety with
+`new ConcordCommunityListSync(signer, publish,
+{ requireCompletedRead: true })`. Until `markReadComplete(token)` has
+recorded a completed read and the newest held fragment is decrypted, `write` and `repack` reject with
+`CommunityListUnknownError` before any signer call, and `status` and `status$` report `{ knowledge, pending }`.
+Fragments held before the last `beginRead()` or `clearReadEvidence()` read as `"unknown"`, because the relay may hold
+newer ones. Locked ciphertext never permits a write, and a locked newest declaration holds every write, because fragment
+zero would otherwise declare a stale count over the held declarations. Call `const token = sync.beginRead()` before each
+read, then `receive(event, false)` every returned fragment and every fragment in `sync.unreceived`, and call
+`markReadComplete(token)` once a relay has finished the author's kind `33302` query. It returns `false` and records
+nothing when a newer `beginRead()`, a `clearReadEvidence()` or a failed `receive` came after `beginRead()`, or while a
+fragment that failed to be received is still in `unreceived`; such a fragment stays there until a `receive` of it
+succeeds. An empty list then reads as `"confirmed-empty"` and the first fragment may be written. A successful write
+clears `pending`; call `clearPending()` when you skip a held write because the relay copy already carries the change.

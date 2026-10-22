@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 
 import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "../../helpers/guestbook.ts";
 import { CONTROL_KIND } from "../../helpers/control.ts";
-import { REKEY_KIND } from "../../helpers/rekey.ts";
+import { buildRekeyRumors, REKEY_BLOBS_PER_EVENT, REKEY_KIND } from "../../helpers/rekey.ts";
 import { includeInviteAttribution, includeKickTarget, includeSnapshotChunk, setJoinLeave } from "../guestbook.ts";
 import { includeEdition, setDissolution } from "../control.ts";
 import { includeRekeyChunk } from "../rekey.ts";
@@ -55,9 +55,9 @@ describe("control operations", () => {
   });
 
   it("setDissolution writes the vsk 10 tombstone", async () => {
-    const draft = await setDissolution()(blank(CONTROL_KIND));
+    const draft = await setDissolution("ab".repeat(32))(blank(CONTROL_KIND));
     expect(draft.tags).toContainEqual(["vsk", "10"]);
-    expect(draft.tags).toContainEqual(["eid", "00".repeat(32)]);
+    expect(draft.tags).toContainEqual(["eid", "ab".repeat(32)]);
   });
 });
 
@@ -73,6 +73,22 @@ describe("rekey operations", () => {
     expect(draft.tags).toContainEqual(["newepoch", "3"]);
     expect(draft.tags).toContainEqual(["prevepoch", "2"]);
     expect(draft.tags).toContainEqual(["chunk", "1", "1"]);
+  });
+
+  it("includeRekeyChunk stamps created_at and ms from one clock read (CORD-06 §1, D-13)", async () => {
+    const rotation = { scope: { kind: "root" as const }, newEpoch: 3n, prevEpoch: 2n, prevCommit: "cc" };
+    const at = 1_700_000_000_788;
+    const draft = await includeRekeyChunk(rotation, [], 1, 2, at)({ ...blank(REKEY_KIND), created_at: 5 });
+    expect(draft.created_at).toBe(1_700_000_000);
+    expect(draft.tags).toContainEqual(["ms", "788"]);
+
+    const blobs = Array.from({ length: REKEY_BLOBS_PER_EVENT + 1 }, (_, i) => ({ locator: `l${i}`, wrapped: "w" }));
+    const chunks = await Promise.all(buildRekeyRumors(rotation, blobs, at));
+    expect(chunks).toHaveLength(2);
+    for (const chunk of chunks) {
+      expect(chunk.created_at).toBe(1_700_000_000);
+      expect(chunk.tags).toContainEqual(["ms", "788"]);
+    }
   });
 });
 

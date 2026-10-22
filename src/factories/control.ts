@@ -23,12 +23,12 @@ export class EditionFactory extends EventFactory<typeof CONTROL_KIND> {
 /** A factory for the kind 3308 dissolution tombstone (vsk 10, CORD-04). */
 export class DissolutionFactory extends EventFactory<typeof CONTROL_KIND> {
   /** Builds the chainless dissolution tombstone rumor, published at the community's `dissolved_pk`. */
-  static create(): DissolutionFactory {
-    return new DissolutionFactory((res) => res(blankEventTemplate(CONTROL_KIND))).dissolution();
+  static create(communityId: string): DissolutionFactory {
+    return new DissolutionFactory((res) => res(blankEventTemplate(CONTROL_KIND))).dissolution(communityId);
   }
 
   /** Sets the chainless dissolution tombstone (vsk 10), published at dissolved_pk */
-  dissolution(): this {
-    return this.chain(setDissolution());
+  dissolution(communityId: string): this {
+    return this.chain(setDissolution(communityId));
   }
 }
