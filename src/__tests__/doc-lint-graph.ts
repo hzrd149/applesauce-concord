@@ -4,7 +4,7 @@ export interface DeclarationImport {
   reference: boolean;
 }
 
-/** Finds real module references without treating comments or strings as imports. */
+/** Finds imports and module augmentations without treating comments or strings as module references. */
 export function scanDeclarationImports(source: string): DeclarationImport[] {
   const edges: { offset: number; edge: DeclarationImport }[] = [];
   const tokens: { value: string; string: boolean; offset: number }[] = [];
@@ -65,6 +65,13 @@ export function scanDeclarationImports(source: string): DeclarationImport[] {
   };
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
+    if (
+      !token.string && token.value === "declare" && tokens[i + 1]?.value === "module" &&
+      tokens[i + 2]?.string
+    ) {
+      add(i + 2);
+      continue;
+    }
     if (token.string || !["import", "export"].includes(token.value) || tokens[i - 1]?.value === ".") continue;
     if (token.value === "import" && tokens[i + 1]?.value === "(") {
       add(i + 2);

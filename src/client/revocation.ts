@@ -2,6 +2,12 @@ import type { PublishResponse } from "applesauce-relay";
 
 /** Structured failure for a required invite-revocation publication stage. */
 export class InviteRevocationPublishError extends AggregateError {
+  /**
+   * Creates a failure containing the relay responses for a required publication stage.
+   * @param stage The invite-revocation stage that received no successful acknowledgment.
+   * @param responses Relay publication results, also exposed through inherited `errors`.
+   * @param options Optional error cause.
+   */
   constructor(
     public readonly stage: string,
     public readonly responses: PublishResponse[],
