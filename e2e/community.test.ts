@@ -4792,8 +4792,8 @@ describe("terminal dissolution", () => {
         eventStore: store,
       });
       const keys = deriveConcordKeys(genesis.material, []);
-      const { DissolutionFactory } = await import("../../factories/control.ts");
-      const { wrapForTarget } = await import("../../helpers/keys.ts");
+      const { DissolutionFactory } = await import("../src/factories/control.ts");
+      const { wrapForTarget } = await import("../src/helpers/keys.ts");
       const tombstone = await wrapForTarget(
         keys,
         { plane: "dissolved" },
@@ -4859,8 +4859,8 @@ it("dissolution cancels an epoch commit while persistence is awaiting", async ()
   });
   const keys = deriveConcordKeys(genesis.material, []);
   const next = rollForward(keys, generateSecretKey(), 1, pubkey, []);
-  const { wrapForTarget } = await import("../../helpers/keys.ts");
-  const { DissolutionFactory } = await import("../../factories/control.ts");
+  const { wrapForTarget } = await import("../src/helpers/keys.ts");
+  const { DissolutionFactory } = await import("../src/factories/control.ts");
   const { wrap } = await wrapForTarget(
     keys,
     { plane: "dissolved" },
@@ -4888,7 +4888,7 @@ it("dissolution cancels an epoch commit while persistence is awaiting", async ()
 });
 
 it("live receive and low-level publishing enforce plane policy and byte caps", async () => {
-  const { giftWrap } = await import("../../operations/gift-wrap.ts");
+  const { giftWrap } = await import("../src/operations/gift-wrap.ts");
   const { finalizeEvent } = await import("applesauce-core/helpers/event");
   const { nip44 } = await import("applesauce-core/helpers/encryption");
   const signer = new PrivateKeySigner(generateSecretKey());
