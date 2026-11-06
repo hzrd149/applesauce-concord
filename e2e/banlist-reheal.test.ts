@@ -8,12 +8,12 @@ import { stub } from "@std/testing/mock";
 import { getEventHash, type NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner, PrivateKeySigner } from "applesauce-signers";
 
-import { PERM } from "../../types.ts";
-import { BanlistRateLimitError } from "../banlist.ts";
-import { BanlistReHealError } from "../banlist-reheal.ts";
-import type { ConcordCommunity } from "../community.ts";
-import type { ConcordDiagnostic } from "../diagnostics.ts";
-import { RequiredPublishError } from "../revocation.ts";
+import { PERM } from "../src/types.ts";
+import { BanlistRateLimitError } from "../src/client/banlist.ts";
+import { BanlistReHealError } from "../src/client/banlist-reheal.ts";
+import type { ConcordCommunity } from "../src/client/community.ts";
+import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
+import { RequiredPublishError } from "../src/client/revocation.ts";
 import {
   banlistEditions,
   banlistHead,
@@ -31,8 +31,8 @@ import {
   staffMember,
   useDutyClock,
   writerOf,
-} from "./banlist-fixtures.ts";
-import { Gate, gatedSigner, type ManualClock } from "./test-utils.ts";
+} from "../src/client/__tests__/banlist-fixtures.ts";
+import { Gate, gatedSigner, type ManualClock } from "../src/client/__tests__/test-utils.ts";
 
 const BAN_STAFF = PERM.BAN | PERM.MANAGE_ROLES;
 const SLOT = "banlist-reheal";

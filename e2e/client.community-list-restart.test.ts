@@ -9,21 +9,21 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { EventStore } from "applesauce-core";
-import type { ConcordClient } from "../client.ts";
-import type { ConcordCommunityListSync } from "../community-list-sync.ts";
-import type { ConcordDiagnostic } from "../diagnostics.ts";
-import { type ConcordStorage, memoryStorage } from "../storage.ts";
-import { CommunityListFragmentStore } from "../community-list-store.ts";
-import { COMMUNITY_LIST_REPAIR_RETRY } from "../community-list-read.ts";
-import { canonicalJson } from "../../helpers/community-list.ts";
-import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
+import type { ConcordClient } from "../src/client/client.ts";
+import type { ConcordCommunityListSync } from "../src/client/community-list-sync.ts";
+import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
+import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
+import { CommunityListFragmentStore } from "../src/client/community-list-store.ts";
+import { COMMUNITY_LIST_REPAIR_RETRY } from "../src/client/community-list-read.ts";
+import { canonicalJson } from "../src/helpers/community-list.ts";
+import { buildInviteBundle } from "../src/helpers/invite-bundle.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   decodeCommunityListFragment,
   encodeCommunityListFragment,
-} from "../../helpers/community-list-wire.ts";
-import type { CommunityListCommunity } from "../../types.ts";
-import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "./test-utils.ts";
+} from "../src/helpers/community-list-wire.ts";
+import type { CommunityListCommunity } from "../src/types.ts";
+import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "../src/client/__tests__/test-utils.ts";
 import {
   advance,
   dTag,
@@ -38,8 +38,8 @@ import {
   until,
   vault,
   within,
-} from "./community-list-client-fixtures.ts";
-import { recordRepack, signFragment, winners } from "./community-list-prefix.ts";
+} from "../src/client/__tests__/community-list-client-fixtures.ts";
+import { recordRepack, signFragment, winners } from "../src/client/__tests__/community-list-prefix.ts";
 
 const recordKey = (pubkey: string): string => `concord:list-fragments:${pubkey}`;
 

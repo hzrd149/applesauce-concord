@@ -14,22 +14,22 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 
 import { base64urlnopad } from "@scure/base";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { COMMUNITY_LIST_FRAGMENT_KIND } from "../../helpers/community-list-wire.ts";
-import { ConcordClient } from "../client.ts";
-import { type ConcordStorage, memoryStorage } from "../storage.ts";
-import { COMMUNITY_LIST_KIND, mergeCommunities } from "../../helpers/community-list.ts";
-import { INVITE_LIST_KIND } from "../../helpers/invite-list.ts";
-import { buildInviteLink } from "../../helpers/invite-bundle.ts";
-import { createCommunity } from "../../helpers/community.ts";
-import { CORD_ROUND_TRIP_SENTENCE } from "../../__tests__/cord-wire-fixtures.ts";
-import type { InviteListInvite, JoinMaterial } from "../../types.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
+import { ConcordClient } from "../src/client/client.ts";
+import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
+import { COMMUNITY_LIST_KIND, mergeCommunities } from "../src/helpers/community-list.ts";
+import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
+import { buildInviteLink } from "../src/helpers/invite-bundle.ts";
+import { createCommunity } from "../src/helpers/community.ts";
+import { CORD_ROUND_TRIP_SENTENCE } from "../src/__tests__/cord-wire-fixtures.ts";
+import type { InviteListInvite, JoinMaterial } from "../src/types.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 
 // A RelayPool stand-in whose per-relay methods are inert (no sockets) — every fetch
 // (`request`) completes empty, and `publish` records every event so the suite can decrypt
 // whatever ConcordClient/ConcordInviteManager actually put on the wire. Replicated from
-// `client/__tests__/client.test.ts`'s own `fakePool` (not exported, so minimally reproduced
+// `e2e/client.test.ts`'s own `fakePool` (not exported, so minimally reproduced
 // here rather than reached into with a relative import across test directories).
 function fakePool(): { pool: RelayPool; published: NostrEvent[] } {
   const relay = {

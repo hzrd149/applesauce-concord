@@ -18,20 +18,20 @@ import { ChatMessageFactory } from "applesauce-common/factories";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { PublishResponse, Relay, RelayPool } from "applesauce-relay";
 
-import { createCommunity } from "../../helpers/community.ts";
-import { buildChannelRekey, deriveChannelKeys, rollForwardChannel } from "../../helpers/keys.ts";
+import { createCommunity } from "../src/helpers/community.ts";
+import { buildChannelRekey, deriveChannelKeys, rollForwardChannel } from "../src/helpers/keys.ts";
 
-import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
-import { giftWrap, sealRumor, toRumor, wrapSeal } from "../../operations/gift-wrap.ts";
-import { bindToChannel, includeMediaEncryption } from "../../operations/channel.ts";
-import { parseImeta } from "../../helpers/imeta.ts";
-import type { ChannelKey } from "../../types.ts";
-import { ConcordPrivateChannel } from "../private-channel.ts";
+import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../src/helpers/gift-wrap.ts";
+import { giftWrap, sealRumor, toRumor, wrapSeal } from "../src/operations/gift-wrap.ts";
+import { bindToChannel, includeMediaEncryption } from "../src/operations/channel.ts";
+import { parseImeta } from "../src/helpers/imeta.ts";
+import type { ChannelKey } from "../src/types.ts";
+import { ConcordPrivateChannel } from "../src/client/private-channel.ts";
 import {
   missingFixtureTags,
   substituteFixtureTags,
   VOICE_PRESENCE_JOINED_EXAMPLE,
-} from "../../__tests__/cord-wire-fixtures.ts";
+} from "../src/__tests__/cord-wire-fixtures.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 

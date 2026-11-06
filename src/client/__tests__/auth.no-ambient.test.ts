@@ -7,7 +7,7 @@
 // guard that must read the source tree, so it opts into the Deno namespace here
 // rather than widening `lib` for all of `src/`.
 
-import { dirname, fromFileUrl, join } from "@std/path";
+import { dirname, fromFileUrl, join, SEPARATOR } from "@std/path";
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
@@ -17,6 +17,7 @@ import { expect } from "@std/expect";
 // `deno test` from the repository root.
 const SELF = fromFileUrl(import.meta.url);
 const SRC_ROOT = join(dirname(SELF), "..", "..");
+const E2E_ROOT = join(SRC_ROOT, "..", "e2e");
 
 /**
  * Recursively collects every file under `dir` matching one of `extensions`,
@@ -33,10 +34,13 @@ function collectFiles(dir: string, extensions: string[]): string[] {
   return out;
 }
 
-const isTestPath = (path: string): boolean => path.includes("__tests__");
+const isTestPath = (path: string): boolean => path.includes("__tests__") || path.startsWith(E2E_ROOT + SEPARATOR);
 
-/** Every `.ts`/`.tsx` file under `src/` — the shared file list every check below scans. */
-const allFiles = (): string[] => collectFiles(SRC_ROOT, [".ts", ".tsx"]);
+/** Every `.ts`/`.tsx` file under `src/` and `e2e/` — the shared file list every check below scans. */
+const allFiles = (): string[] => [
+  ...collectFiles(SRC_ROOT, [".ts", ".tsx"]),
+  ...collectFiles(E2E_ROOT, [".ts", ".tsx"]),
+];
 
 // The five removed mechanisms — the deleted class name, the driver-authentication
 // method, the old key-registration method name, the status-driven user-auth

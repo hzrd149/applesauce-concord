@@ -601,8 +601,8 @@ describe("MUST/SHOULD conformance ledger (REL-01 skeleton, D-20)", () => {
     // The receive row cites a test of each route that applies the check, so neither can lose it unnoticed.
     const drop = CONFORMANCE_LEDGER.find((entry) => entry.id === "REL-01.forum-binding-drop")!;
     expect(drop.tests.map((test) => test.file).sort()).toEqual([
-      "client/__tests__/community.forum.test.ts",
-      "client/__tests__/private-channel.test.ts",
+      "../e2e/community.forum.test.ts",
+      "../e2e/private-channel.test.ts",
       "helpers/__tests__/chat.test.ts",
     ]);
   });

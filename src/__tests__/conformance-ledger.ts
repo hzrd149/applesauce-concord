@@ -7,7 +7,7 @@
 
 /** One test the ledger cites; `file` is relative to `src/`. */
 export interface LedgerTestRef {
-  /** Path relative to `src/`, for example `client/__tests__/lifecycle.test.ts`. */
+  /** Path relative to `src/`, for example `client/__tests__/lifecycle.test.ts` or `../e2e/community.test.ts`. */
   file: string;
   /** The exact static name passed to `it`, `describe` or `Deno.test`. */
   name: string;
@@ -39,57 +39,57 @@ export interface LedgerEntry {
 }
 
 const LIFECYCLE = "client/__tests__/lifecycle.test.ts";
-const WIRING = "client/__tests__/lifecycle.wiring.test.ts";
-const OFFLINE = "client/__tests__/client.community-list-offline.test.ts";
+const WIRING = "../e2e/lifecycle.wiring.test.ts";
+const OFFLINE = "../e2e/client.community-list-offline.test.ts";
 const READ = "client/__tests__/community-list-read.test.ts";
 const SYNC = "client/__tests__/community-list-sync.test.ts";
-const DIAGNOSTICS = "client/__tests__/diagnostics.test.ts";
-const REQUIRED = "client/__tests__/revocation.required-publish.test.ts";
+const DIAGNOSTICS = "../e2e/diagnostics.test.ts";
+const REQUIRED = "../e2e/revocation.required-publish.test.ts";
 const LINEAGE = "helpers/__tests__/edition-lineage.test.ts";
 const LANE = "client/__tests__/community-list-lane.test.ts";
-const MODEL = "client/__tests__/community-list-sync.model.test.ts";
+const MODEL = "../e2e/community-list-sync.model.test.ts";
 const MODEL_CORE = "client/__tests__/community-list-model-core.test.ts";
 const RUNNER = "client/__tests__/community-list-model-runner.test.ts";
 const PIN_PROJECTION = "helpers/__tests__/pin-projection.test.ts";
 const EDIT = "helpers/__tests__/edit.test.ts";
 const PIN_PROOFS = "helpers/__tests__/pins.test.ts";
 const PINS_MODEL = "models/__tests__/pins.test.ts";
-const PINS = "client/__tests__/pins.test.ts";
+const PINS = "../e2e/pins.test.ts";
 const UPKEEP = "helpers/__tests__/pin-upkeep.test.ts";
 const PERMS = "helpers/__tests__/permissions.test.ts";
 const MAINTAINER = "client/__tests__/pin-maintainer.test.ts";
 const SEALS = "client/__tests__/pin-edit-seals.test.ts";
 const STORE = "client/__tests__/community-list-store.test.ts";
-const RESTART = "client/__tests__/client.community-list-restart.test.ts";
-const MEMBERSHIPS = "client/__tests__/community-list-memberships.test.ts";
+const RESTART = "../e2e/client.community-list-restart.test.ts";
+const MEMBERSHIPS = "../e2e/community-list-memberships.test.ts";
 const EXTENSIONS = "client/__tests__/community-list-sync.extensions.test.ts";
 const EXPORTS = "__tests__/index.test.ts";
 const WIRE = "helpers/__tests__/community-list-wire.test.ts";
 const LIST_HELPERS = "helpers/__tests__/community-list.test.ts";
 const CEILING = "client/__tests__/community-list-sync.ceiling.test.ts";
-const PURGE = "client/__tests__/expiration-purge.test.ts";
-const SCHEDULE = "client/__tests__/expiration-purge.schedule.test.ts";
+const PURGE = "../e2e/expiration-purge.test.ts";
+const SCHEDULE = "../e2e/expiration-purge.schedule.test.ts";
 const EXPIRY = "helpers/__tests__/expiration.test.ts";
 const RECEIVE = "client/__tests__/receive.test.ts";
-const PRIVATE = "client/__tests__/private-channel.test.ts";
+const PRIVATE = "../e2e/private-channel.test.ts";
 const SYNC_WALK = "client/__tests__/sync.test.ts";
 const CHANNEL_WALK = "client/__tests__/channel-sync.test.ts";
 const FORUM_HELPERS = "helpers/__tests__/forum.test.ts";
 const FORUM_OPS = "operations/__tests__/channel.forum.test.ts";
-const FORUM = "client/__tests__/community.forum.test.ts";
+const FORUM = "../e2e/community.forum.test.ts";
 const FACTORY_EDIT = "factories/__tests__/edit.test.ts";
 const FACTORY_MESSAGE = "operations/__tests__/channel.message.test.ts";
 const CHAT_HELPERS = "helpers/__tests__/chat.test.ts";
 const CHAT_OPS = "operations/__tests__/channel.test.ts";
 const BANLIST_HELPERS = "helpers/__tests__/banlist.test.ts";
-const BANLIST = "client/__tests__/banlist.test.ts";
-const REHEAL = "client/__tests__/banlist-reheal.test.ts";
+const BANLIST = "../e2e/banlist.test.ts";
+const REHEAL = "../e2e/banlist-reheal.test.ts";
 const REHEAL_PLAN = "helpers/__tests__/banlist-reheal.test.ts";
-const REFOUND_DISCARD = "client/__tests__/refounding.discard.test.ts";
+const REFOUND_DISCARD = "../e2e/refounding.discard.test.ts";
 const CONTROL = "helpers/__tests__/control.test.ts";
 const GUESTBOOK = "helpers/__tests__/guestbook.test.ts";
 const EDIT_HELPERS = "helpers/__tests__/edit.test.ts";
-const COMMUNITY = "client/__tests__/community.test.ts";
+const COMMUNITY = "../e2e/community.test.ts";
 const MODELS = "models/__tests__/index.test.ts";
 const MODELS_CHAT = "models/__tests__/chat.test.ts";
 const VOICE_KEYS = "helpers/__tests__/crypto.voice-keys.test.ts";

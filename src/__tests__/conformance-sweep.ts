@@ -592,7 +592,7 @@ async function runCited(
     const ran = await runDeno(clone, [
       "test",
       "--no-check",
-      "--allow-read=src",
+      "--allow-read=src,e2e",
       "--allow-env=DEBUG,TERM",
       "--reporter=junit",
       "--filter",

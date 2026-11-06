@@ -11,34 +11,34 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 
-import { channelGroupKey } from "../../helpers/crypto.ts";
+import { channelGroupKey } from "../src/helpers/crypto.ts";
 import {
   channelEpochOf,
   type ConcordKeys,
   deriveConcordKeys,
   planeKeyFor,
   rollForwardChannel,
-} from "../../helpers/keys.ts";
-import type { ChannelKey, ChannelMetadata } from "../../types.ts";
-import { heldChannelPlanes } from "../expiration-purge.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
-import { isAuthorDeleted } from "../../helpers/author-deletion.ts";
+} from "../src/helpers/keys.ts";
+import type { ChannelKey, ChannelMetadata } from "../src/types.ts";
+import { heldChannelPlanes } from "../src/client/expiration-purge.ts";
+import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { isAuthorDeleted } from "../src/helpers/author-deletion.ts";
 import { FakeTime } from "@std/testing/time";
-import { bindToChannel } from "../../operations/channel.ts";
-import { sealRumor, toRumor, wrapSeal } from "../../operations/gift-wrap.ts";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import { rumorExpiration } from "../../helpers/expiration.ts";
-import { ConcordCommunity, type ConcordCommunityOptions } from "../community.ts";
-import type { ConcordDiagnostic } from "../diagnostics.ts";
-import { type DutyReport, DutyScope } from "../lifecycle.ts";
-import { type ConcordStoreFactory, memoryStorage } from "../storage.ts";
+import { bindToChannel } from "../src/operations/channel.ts";
+import { sealRumor, toRumor, wrapSeal } from "../src/operations/gift-wrap.ts";
+import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
+import { rumorExpiration } from "../src/helpers/expiration.ts";
+import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
+import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
+import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
+import { type ConcordStoreFactory, memoryStorage } from "../src/client/storage.ts";
 import {
   type AsyncMemoryDatabase,
   asyncMemoryDatabase,
   type FakeRelayPool,
   fakeRelayPool,
   ManualClock,
-} from "./test-utils.ts";
+} from "../src/client/__tests__/test-utils.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 

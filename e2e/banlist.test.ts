@@ -8,21 +8,21 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 
-import { editionAdditions } from "../../helpers/edition-lineage.ts";
-import { banlistLocator, grantLocator } from "../../helpers/crypto.ts";
-import { computeEditionHash } from "../../helpers/editions.ts";
-import { newestOwnBanlistEdition, parseBanlist } from "../../helpers/banlist.ts";
-import { type CommunityState, type DecodedEvent, PERM, VSK } from "../../types.ts";
+import { editionAdditions } from "../src/helpers/edition-lineage.ts";
+import { banlistLocator, grantLocator } from "../src/helpers/crypto.ts";
+import { computeEditionHash } from "../src/helpers/editions.ts";
+import { newestOwnBanlistEdition, parseBanlist } from "../src/helpers/banlist.ts";
+import { type CommunityState, type DecodedEvent, PERM, VSK } from "../src/types.ts";
 import {
   BanlistHeadChangedError,
   BanlistRateLimitError,
   BanlistWriteBlockedError,
   BanlistWriter,
   BanMembersError,
-} from "../banlist.ts";
-import type { ConcordCommunity } from "../community.ts";
-import type { RefoundingResult } from "../refounding.ts";
-import { RequiredPublishError } from "../revocation.ts";
+} from "../src/client/banlist.ts";
+import type { ConcordCommunity } from "../src/client/community.ts";
+import type { RefoundingResult } from "../src/client/refounding.ts";
+import { RequiredPublishError } from "../src/client/revocation.ts";
 import {
   banlistEditions,
   banlistHead,
@@ -38,7 +38,7 @@ import {
   staffMember,
   useDutyClock,
   writerOf,
-} from "./banlist-fixtures.ts";
+} from "../src/client/__tests__/banlist-fixtures.ts";
 
 const BAN_STAFF = PERM.BAN | PERM.MANAGE_ROLES;
 

@@ -19,25 +19,25 @@ import type { PublishResponse, Relay, RelayPool, RelayStatus } from "applesauce-
 import { getEventHash, kinds, type NostrEvent, type Rumor } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
-import type { ConcordCommunityStatus } from "../../types.ts";
+import type { ConcordCommunityStatus } from "../src/types.ts";
 
-import { JoinLeaveFactory, SnapshotFactory } from "../../factories/guestbook.ts";
-import { EditionFactory } from "../../factories/control.ts";
-import { channelGroupKey, channelRekeyGroupKey, controlGroupKey, grantLocator } from "../../helpers/crypto.ts";
-import { type ConcordKeys, deriveConcordKeys, rollForward } from "../../helpers/keys.ts";
-import { computeEditionHash } from "../../helpers/editions.ts";
-import { unlockDirectInvite } from "../../helpers/direct-invite.ts";
-import { hasPerm } from "../../helpers/permissions.ts";
-import { getInviteBundle, INVITE_BUNDLE_KIND } from "../../helpers/invite-bundle.ts";
+import { JoinLeaveFactory, SnapshotFactory } from "../src/factories/guestbook.ts";
+import { EditionFactory } from "../src/factories/control.ts";
+import { channelGroupKey, channelRekeyGroupKey, controlGroupKey, grantLocator } from "../src/helpers/crypto.ts";
+import { type ConcordKeys, deriveConcordKeys, rollForward } from "../src/helpers/keys.ts";
+import { computeEditionHash } from "../src/helpers/editions.ts";
+import { unlockDirectInvite } from "../src/helpers/direct-invite.ts";
+import { hasPerm } from "../src/helpers/permissions.ts";
+import { getInviteBundle, INVITE_BUNDLE_KIND } from "../src/helpers/invite-bundle.ts";
 
-import { bindToChannel } from "../../operations/channel.ts";
+import { bindToChannel } from "../src/operations/channel.ts";
 
-import { includeMediaEncryption } from "../../operations/channel.ts";
-import { parseImeta } from "../../helpers/imeta.ts";
-import { PERM, type RumorTemplate, VSK } from "../../types.ts";
-import { ConcordCommunity, MissingChannelKeyError } from "../community.ts";
-import { createUserAuthHandler } from "../auth.ts";
-import { type ConcordUploader, memoryStorage, PendingRefoundingStore } from "../storage.ts";
+import { includeMediaEncryption } from "../src/operations/channel.ts";
+import { parseImeta } from "../src/helpers/imeta.ts";
+import { PERM, type RumorTemplate, VSK } from "../src/types.ts";
+import { ConcordCommunity, MissingChannelKeyError } from "../src/client/community.ts";
+import { createUserAuthHandler } from "../src/client/auth.ts";
+import { type ConcordUploader, memoryStorage, PendingRefoundingStore } from "../src/client/storage.ts";
 import {
   CORD_METADATA_CAPS,
   DELETE_KIND5_EXAMPLE,
@@ -50,10 +50,10 @@ import {
   utf8Bytes,
   VOICE_PRESENCE_JOINED_EXAMPLE,
   VOICE_PRESENCE_LEFT_EXAMPLE,
-} from "../../__tests__/cord-wire-fixtures.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
+} from "../src/__tests__/cord-wire-fixtures.ts";
+import { decodeWrap } from "../src/helpers/gift-wrap.ts";
 
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
+import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 
 // The control fold + sync are debounced/async; let them run before asserting.
 const settle = () => new Promise((r) => setTimeout(r, 200));

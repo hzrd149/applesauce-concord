@@ -9,15 +9,15 @@ import { PrivateKeySigner } from "applesauce-signers";
 import "applesauce-common/casts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
-import { ConcordClient } from "../client.ts";
-import { type ConcordInviteLink, ConcordInviteManager } from "../invite-manager.ts";
-import { memoryStorage } from "../storage.ts";
-import { COMMUNITY_LIST_FRAGMENT_KIND } from "../../helpers/community-list-wire.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "../diagnostics.ts";
-import { RequiredPublishError } from "../revocation.ts";
-import { buildInviteLink, INVITE_BUNDLE_KIND, newInviteToken } from "../../helpers/invite-bundle.ts";
-import { INVITE_LIST_KIND } from "../../helpers/invite-list.ts";
-import { type FakeRelayPool, fakeRelayPool } from "./test-utils.ts";
+import { ConcordClient } from "../src/client/client.ts";
+import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invite-manager.ts";
+import { memoryStorage } from "../src/client/storage.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "../src/client/diagnostics.ts";
+import { RequiredPublishError } from "../src/client/revocation.ts";
+import { buildInviteLink, INVITE_BUNDLE_KIND, newInviteToken } from "../src/helpers/invite-bundle.ts";
+import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
+import { type FakeRelayPool, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 
 /** A callable stand-in for a `debug` logger that records every call's arguments. */
 function fakeLogger(): { log: Debugger; calls: unknown[][] } {

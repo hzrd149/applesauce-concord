@@ -34,8 +34,10 @@
     "@scure/base": "npm:@scure/base@^2.2.0"
   },
   "tasks": {
-    "test": "deno test --allow-read=src --allow-env=DEBUG,TERM",
-    "check": "deno check src/",
+    "test": "deno test --allow-read=src,e2e --allow-env=DEBUG,TERM",
+    "test:unit": "deno task test src/",
+    "test:e2e": "deno task test e2e/",
+    "check": "deno check src/ e2e/",
     "lint": "deno lint",
     "fmt": "deno fmt",
     "docs:dev": "deno task --cwd docs dev",
@@ -59,6 +61,7 @@
       ".artifacts/",
       ".claude/",
       "docs/",
+      "e2e/",
       "deno.lock",
       "package.json",
       "AGENTS.md",

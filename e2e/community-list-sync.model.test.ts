@@ -6,8 +6,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { type CommunityListFragment, decodeCommunityListFragment } from "../../helpers/community-list-wire.ts";
-import { COMMUNITY_LIST_READ_RETRY } from "../community-list-read.ts";
+import { type CommunityListFragment, decodeCommunityListFragment } from "../src/helpers/community-list-wire.ts";
+import { COMMUNITY_LIST_READ_RETRY } from "../src/client/community-list-read.ts";
 import {
   buildMemberPool,
   checkModelTrace,
@@ -18,8 +18,8 @@ import {
   type ModelTrace,
   type ModelViolation,
   shrinkOps,
-} from "./community-list-model-core.ts";
-import { ModelHarnessError, modelUserSigner, runModel } from "./community-list-model-runner.ts";
+} from "../src/client/__tests__/community-list-model-core.ts";
+import { ModelHarnessError, modelUserSigner, runModel } from "../src/client/__tests__/community-list-model-runner.ts";
 
 /** Seeds per auto-save mode. 100 is the floor; raise it only when the runtime leaves headroom under the 30 s target. */
 const MODEL_SEEDS_PER_MODE = 100;
@@ -98,7 +98,7 @@ describe("Community List model-based interleavings (D-31)", () => {
     const message = (error as Error).message;
     expect(message).toContain(`Community List model failure (D-31), seed ${seed}`);
     expect(message).toContain(
-      `Replay: set the replay constant in src/client/__tests__/community-list-sync.model.test.ts`,
+      `Replay: set the replay constant in e2e/community-list-sync.model.test.ts`,
     );
     expect(message).toContain("invariant 1 at seq");
     expect(message).toContain("synthetic self-check violation");

@@ -16,23 +16,23 @@ import { EventStore } from "applesauce-core";
 import "applesauce-common/casts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 
-import { ConcordClient } from "../client.ts";
-import { ConcordClientDisposedError } from "../community-list-sync.ts";
-import { ConcordCommunity } from "../community.ts";
-import { type ConcordStorage, memoryStorage } from "../storage.ts";
-import { type DutyReport, DutyScope } from "../lifecycle.ts";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import { COMMUNITY_LIST_KIND } from "../../helpers/community-list.ts";
-import { INVITE_LIST_KIND } from "../../helpers/invite-list.ts";
-import type { ConcordDiagnostic } from "../diagnostics.ts";
+import { ConcordClient } from "../src/client/client.ts";
+import { ConcordClientDisposedError } from "../src/client/community-list-sync.ts";
+import { ConcordCommunity } from "../src/client/community.ts";
+import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
+import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
+import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
+import { COMMUNITY_LIST_KIND } from "../src/helpers/community-list.ts";
+import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
+import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   decodeCommunityListFragment,
   encodeCommunityListFragment,
-} from "../../helpers/community-list-wire.ts";
-import { fakeRelayPool, Gate, gatedSigner, gatedStorage, ManualClock } from "./test-utils.ts";
+} from "../src/helpers/community-list-wire.ts";
+import { fakeRelayPool, Gate, gatedSigner, gatedStorage, ManualClock } from "../src/client/__tests__/test-utils.ts";
 import type { ISigner } from "applesauce-signers";
-import type { InviteBundle, JoinMaterial } from "../../types.ts";
+import type { InviteBundle, JoinMaterial } from "../src/types.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 
@@ -453,7 +453,7 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
 describe("ConcordClient after dispose() (D-32, 01-REVIEW-GAPS WR-03)", () => {
   /** Public member names of the `ConcordClient` class body: methods and getters, `$`-suffixed names included. */
   function publicClientMembers(): Set<string> {
-    const source = Deno.readTextFileSync(new URL("../client.ts", import.meta.url));
+    const source = Deno.readTextFileSync(new URL("../src/client/client.ts", import.meta.url));
     const start = source.indexOf("export class ConcordClient ");
     const end = source.indexOf("\n}\n", start);
     const names = new Set<string>();

@@ -13,19 +13,19 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { firstValueFrom } from "rxjs";
 
-import { MULTIBYTE_ASTRAL_CHAR, tagValues, utf8Bytes } from "../../__tests__/cord-wire-fixtures.ts";
-import { newestValidEdit } from "../../helpers/edit.ts";
-import { displaySubject, getSubject } from "../../helpers/forum.ts";
-import { EditFactory } from "../../factories/edit.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
-import { type ConcordKeys, type PlaneInfo, wrapForTarget } from "../../helpers/keys.ts";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import { bindToChannel } from "../../operations/channel.ts";
-import { ConcordCommunity } from "../community.ts";
-import { type ConcordUploader, memoryStorage } from "../storage.ts";
-import type { ChannelView } from "../community.ts";
-import { VSK } from "../../types.ts";
-import { type FakeRelayPool, fakeRelayPool } from "./test-utils.ts";
+import { MULTIBYTE_ASTRAL_CHAR, tagValues, utf8Bytes } from "../src/__tests__/cord-wire-fixtures.ts";
+import { newestValidEdit } from "../src/helpers/edit.ts";
+import { displaySubject, getSubject } from "../src/helpers/forum.ts";
+import { EditFactory } from "../src/factories/edit.ts";
+import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { type ConcordKeys, type PlaneInfo, wrapForTarget } from "../src/helpers/keys.ts";
+import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
+import { bindToChannel } from "../src/operations/channel.ts";
+import { ConcordCommunity } from "../src/client/community.ts";
+import { type ConcordUploader, memoryStorage } from "../src/client/storage.ts";
+import type { ChannelView } from "../src/client/community.ts";
+import { VSK } from "../src/types.ts";
+import { type FakeRelayPool, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 
 // The control fold + sync are debounced/async; let them run before asserting.
 const settle = () => new Promise((r) => setTimeout(r, 200));

@@ -10,18 +10,18 @@ import { PrivateKeySigner } from "applesauce-signers";
 import "applesauce-common/casts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { ConcordClient } from "../client.ts";
-import { ConcordCommunityAdmin } from "../admin.ts";
-import { memoryStorage } from "../storage.ts";
-import { InviteRevocationPublishError, RequiredPublishError } from "../revocation.ts";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import { banlistLocator } from "../../helpers/crypto.ts";
-import { deriveConcordKeys, wrapForTarget } from "../../helpers/keys.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
-import { foldControl } from "../../helpers/control.ts";
-import { VSK } from "../../types.ts";
-import type { CommunityState, DecodedEvent, RumorTemplate } from "../../types.ts";
-import { fakeRelayPool } from "./test-utils.ts";
+import { ConcordClient } from "../src/client/client.ts";
+import { ConcordCommunityAdmin } from "../src/client/admin.ts";
+import { memoryStorage } from "../src/client/storage.ts";
+import { InviteRevocationPublishError, RequiredPublishError } from "../src/client/revocation.ts";
+import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
+import { banlistLocator } from "../src/helpers/crypto.ts";
+import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
+import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { foldControl } from "../src/helpers/control.ts";
+import { VSK } from "../src/types.ts";
+import type { CommunityState, DecodedEvent, RumorTemplate } from "../src/types.ts";
+import { fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 

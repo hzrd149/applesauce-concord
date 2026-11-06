@@ -12,37 +12,37 @@ import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
 import "applesauce-common/casts";
 import type { RelayPool } from "applesauce-relay";
-import type { ConcordDiagnostic } from "../diagnostics.ts";
+import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
 import { finalizeEvent, type NostrEvent } from "applesauce-core/helpers/event";
 
-import { ConcordClient } from "../client.ts";
+import { ConcordClient } from "../src/client/client.ts";
 import {
   CommunityListUnknownError,
   ConcordClientDisposedError,
   ConcordClientNotStartedError,
-} from "../community-list-sync.ts";
-import type { InviteBundle } from "../../types.ts";
-import type { JoinMaterial } from "../../types.ts";
-import { type ConcordStorage, memoryStorage } from "../storage.ts";
-import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "./test-utils.ts";
-import { type DutyReport, DutyScope } from "../lifecycle.ts";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
+} from "../src/client/community-list-sync.ts";
+import type { InviteBundle } from "../src/types.ts";
+import type { JoinMaterial } from "../src/types.ts";
+import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
+import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "../src/client/__tests__/test-utils.ts";
+import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
+import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   decodeCommunityListFragment,
   encodeCommunityListFragment,
-} from "../../helpers/community-list-wire.ts";
+} from "../src/helpers/community-list-wire.ts";
 import {
   COMMUNITY_LIST_KIND,
   isCommunityLive,
   mergeCommunities,
   parseCommunityList,
-} from "../../helpers/community-list.ts";
-import { foldMembers, JOIN_VERB, LEAVE_VERB } from "../../helpers/guestbook.ts";
-import { rumorMs } from "../../helpers/stream.ts";
-import { ConcordCommunity } from "../community.ts";
-import { buildInviteBundle, buildInviteLink, newInviteToken } from "../../helpers/invite-bundle.ts";
-import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
+} from "../src/helpers/community-list.ts";
+import { foldMembers, JOIN_VERB, LEAVE_VERB } from "../src/helpers/guestbook.ts";
+import { rumorMs } from "../src/helpers/stream.ts";
+import { ConcordCommunity } from "../src/client/community.ts";
+import { buildInviteBundle, buildInviteLink, newInviteToken } from "../src/helpers/invite-bundle.ts";
+import { InviteBundleFactory } from "../src/factories/invite-bundle.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 const settleFlush = () => new Promise((r) => setTimeout(r, 700));

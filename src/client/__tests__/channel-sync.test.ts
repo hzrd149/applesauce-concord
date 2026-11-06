@@ -26,7 +26,7 @@ import type { ChannelKey } from "../../types.ts";
 import { type ChannelSyncContext, syncChannelEpochs } from "../channel-sync.ts";
 
 // Same servingPool shape as client/__tests__/sync.test.ts and
-// client/__tests__/private-channel.test.ts.
+// e2e/private-channel.test.ts.
 function servingPool(events: NostrEvent[]): RelayPool {
   const relay = {
     url: "wss://fake",

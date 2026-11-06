@@ -8,12 +8,12 @@ import { firstValueFrom } from "rxjs";
 import { filter } from "rxjs";
 import { PrivateKeySigner } from "applesauce-signers";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
-import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
-import { COMMUNITY_LIST_KIND } from "../../helpers/community-list.ts";
-import { COMMUNITY_LIST_FRAGMENT_KIND } from "../../helpers/community-list-wire.ts";
-import { fakeRelayPool } from "./test-utils.ts";
-import { memoryStorage } from "../storage.ts";
-import type { ConcordMemberships } from "../community-list-memberships.ts";
+import { buildInviteBundle } from "../src/helpers/invite-bundle.ts";
+import { COMMUNITY_LIST_KIND } from "../src/helpers/community-list.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
+import { fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
+import { memoryStorage } from "../src/client/storage.ts";
+import type { ConcordMemberships } from "../src/client/community-list-memberships.ts";
 import {
   entriesOf,
   fragment,
@@ -27,7 +27,7 @@ import {
   statusOf,
   until,
   vault,
-} from "./community-list-client-fixtures.ts";
+} from "../src/client/__tests__/community-list-client-fixtures.ts";
 
 describe("ConcordClient memberships (LIST-07, D-13)", () => {
   it("memberships() before start() is empty and unknown, and memberships$ emits that value (D-13)", async () => {

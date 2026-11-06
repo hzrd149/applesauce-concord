@@ -15,12 +15,12 @@ import { FakeTime } from "@std/testing/time";
 import { stub } from "@std/testing/mock";
 import type { Subscription } from "rxjs";
 
-import { banlistLocator, channelGroupKey, grantLocator, pinsLocator } from "../../helpers/crypto.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
-import { type ConcordKeys, type PlaneInfo, wrapForTarget } from "../../helpers/keys.ts";
-import { computeEditionHash } from "../../helpers/editions.ts";
-import { classifyEditionLineage } from "../../helpers/edition-lineage.ts";
-import { sealRumor } from "../../operations/gift-wrap.ts";
+import { banlistLocator, channelGroupKey, grantLocator, pinsLocator } from "../src/helpers/crypto.ts";
+import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { type ConcordKeys, type PlaneInfo, wrapForTarget } from "../src/helpers/keys.ts";
+import { computeEditionHash } from "../src/helpers/editions.ts";
+import { classifyEditionLineage } from "../src/helpers/edition-lineage.ts";
+import { sealRumor } from "../src/operations/gift-wrap.ts";
 import {
   createPinProof,
   encodePinList,
@@ -28,19 +28,24 @@ import {
   readPinList,
   type VerifiedPin,
   verifyPinEntry,
-} from "../../helpers/pins.ts";
-import { newestValidEdit } from "../../helpers/edit.ts";
-import { rumorExpiration } from "../../helpers/expiration.ts";
-import { EditionFactory } from "../../factories/control.ts";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import { PERM, VSK } from "../../types.ts";
-import { ConcordCommunity, type ConcordCommunityOptions } from "../community.ts";
-import { CommunityPins, type CommunityPinsHost, PinListNotReadyError, PinVerificationCache } from "../pins.ts";
-import type { ConcordDiagnostic } from "../diagnostics.ts";
-import { DutyScope } from "../lifecycle.ts";
-import { ConcordClient } from "../client.ts";
-import { memoryStorage } from "../storage.ts";
-import { type FakeRelayPool, fakeRelayPool, Gate, ManualClock } from "./test-utils.ts";
+} from "../src/helpers/pins.ts";
+import { newestValidEdit } from "../src/helpers/edit.ts";
+import { rumorExpiration } from "../src/helpers/expiration.ts";
+import { EditionFactory } from "../src/factories/control.ts";
+import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
+import { PERM, VSK } from "../src/types.ts";
+import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
+import {
+  CommunityPins,
+  type CommunityPinsHost,
+  PinListNotReadyError,
+  PinVerificationCache,
+} from "../src/client/pins.ts";
+import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
+import { DutyScope } from "../src/client/lifecycle.ts";
+import { ConcordClient } from "../src/client/client.ts";
+import { memoryStorage } from "../src/client/storage.ts";
+import { type FakeRelayPool, fakeRelayPool, Gate, ManualClock } from "../src/client/__tests__/test-utils.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 

@@ -13,7 +13,7 @@ function collectFiles(directory: string): string[] {
   });
 }
 
-it("test suites live in adjacent __tests__ folders and use their source module's name", () => {
+it("module test suites live in adjacent __tests__ folders and use their source module's name", () => {
   const files = collectFiles(SRC_ROOT);
   const paths = new Set(files);
   const tests = files.filter((path) => /(?:\.test\.ts|\.spec\.ts|_test\.ts)$/.test(path));

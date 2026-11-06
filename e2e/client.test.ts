@@ -17,29 +17,29 @@ import { finalizeEvent, type NostrEvent } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
 
-import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "../../helpers/community-list-wire.ts";
-import { ConcordClient } from "../client.ts";
-import { ConcordClientNotStartedError } from "../community-list-sync.ts";
-import { ConcordCommunity } from "../community.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "../src/helpers/community-list-wire.ts";
+import { ConcordClient } from "../src/client/client.ts";
+import { ConcordClientNotStartedError } from "../src/client/community-list-sync.ts";
+import { ConcordCommunity } from "../src/client/community.ts";
 
-import { ConcordCommunityAdmin } from "../admin.ts";
-import { type ConcordInviteLink, ConcordInviteManager } from "../invite-manager.ts";
-import type { ConcordCommunityList } from "../../casts/index.ts";
-import { memoryStorage } from "../storage.ts";
+import { ConcordCommunityAdmin } from "../src/client/admin.ts";
+import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invite-manager.ts";
+import type { ConcordCommunityList } from "../src/casts/index.ts";
+import { memoryStorage } from "../src/client/storage.ts";
 import {
   COMMUNITY_LIST_KIND,
   communityListByteSize,
   LIST_MAX_BYTES,
   mergeCommunities,
-} from "../../helpers/community-list.ts";
-import { INVITE_LIST_KIND } from "../../helpers/invite-list.ts";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
+} from "../src/helpers/community-list.ts";
+import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
+import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 
-import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../../helpers/keys.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
+import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
+import { decodeWrap } from "../src/helpers/gift-wrap.ts";
 
-import { foldControl } from "../../helpers/control.ts";
-import type { DecodedEvent } from "../../types.ts";
+import { foldControl } from "../src/helpers/control.ts";
+import type { DecodedEvent } from "../src/types.ts";
 import type { Filter } from "applesauce-core/helpers/filter";
 import {
   buildInviteBundle,
@@ -47,15 +47,15 @@ import {
   getInviteBundle,
   INVITE_BUNDLE_KIND,
   newInviteToken,
-} from "../../helpers/invite-bundle.ts";
-import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
+} from "../src/helpers/invite-bundle.ts";
+import { InviteBundleFactory } from "../src/factories/invite-bundle.ts";
 import type {
   CommunityListCommunity,
   CommunityState,
   ConcordClientStatus,
   JoinMaterial,
   RumorTemplate,
-} from "../../types.ts";
+} from "../src/types.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 // Longer than the client's post-sync auto-save debounce, so a single flush has fired.

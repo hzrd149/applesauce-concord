@@ -19,6 +19,7 @@ import { citationsOutsideRegistry, CORD_SECTIONS } from "./cord-wire-fixtures.ts
 // `deno test` from the repository root.
 const SELF = fromFileUrl(import.meta.url);
 const SRC_ROOT = join(dirname(SELF), "..");
+const SCAN_ROOTS = [SRC_ROOT, join(SRC_ROOT, "..", "e2e")];
 
 // Exclude the scanner tests because they contain deliberately invalid citations.
 const FIXTURE_SELF_TEST = join(dirname(SELF), "cord-wire-fixtures.test.ts");
@@ -50,12 +51,12 @@ const CITATION_COUNT_PATTERN = /CORD-\d{2} §[A-Za-z0-9][A-Za-z0-9-]*(?: [A-Z][A
 
 describe("CORD section citation guard (WIRE-12/D-16)", () => {
   it("scans well over fifty .ts files under packages/concord/src (anti-vacuity: a broken glob cannot pass silently)", () => {
-    const files = collectTsFiles(SRC_ROOT);
+    const files = SCAN_ROOTS.flatMap(collectTsFiles);
     expect(files.length).toBeGreaterThan(50);
   });
 
   it("encountered at least one valid CORD-NN §X citation during the walk (anti-vacuity: a scanner matching nothing cannot pass silently)", () => {
-    const files = collectTsFiles(SRC_ROOT);
+    const files = SCAN_ROOTS.flatMap(collectTsFiles);
     let totalCitationMatches = 0;
     for (const file of files) {
       const text = Deno.readTextFileSync(file);
@@ -65,7 +66,7 @@ describe("CORD section citation guard (WIRE-12/D-16)", () => {
   });
 
   it("every CORD-NN §X citation in packages/concord/src names a section that exists", () => {
-    const files = collectTsFiles(SRC_ROOT);
+    const files = SCAN_ROOTS.flatMap(collectTsFiles);
     const offenders: string[] = [];
 
     for (const file of files) {

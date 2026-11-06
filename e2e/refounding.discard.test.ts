@@ -8,11 +8,11 @@ import { expect } from "@std/expect";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 
-import { JoinLeaveFactory } from "../../factories/guestbook.ts";
-import { PERM } from "../../types.ts";
-import { BanMembersError } from "../banlist.ts";
-import type { ConcordCommunity } from "../community.ts";
-import { memoryStorage, type PendingRefoundingStore } from "../storage.ts";
+import { JoinLeaveFactory } from "../src/factories/guestbook.ts";
+import { PERM } from "../src/types.ts";
+import { BanMembersError } from "../src/client/banlist.ts";
+import type { ConcordCommunity } from "../src/client/community.ts";
+import { memoryStorage, type PendingRefoundingStore } from "../src/client/storage.ts";
 import {
   banlistEditions,
   diagnosticsOf,
@@ -21,7 +21,7 @@ import {
   ownerEngine,
   randomMember,
   settle,
-} from "./banlist-fixtures.ts";
+} from "../src/client/__tests__/banlist-fixtures.ts";
 
 /** The engine's stored-Refounding slot, through the private `pendingRefounding` field. */
 const pendingOf = (community: ConcordCommunity): PendingRefoundingStore =>
