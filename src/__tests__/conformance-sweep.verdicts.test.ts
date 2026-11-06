@@ -1644,11 +1644,11 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
     expect(await verdictProblems([killed], mutations, [], repointed)).toHaveLength(1);
     const dropped = [{ ...row("PIN-99.a"), tests: [] }];
     expect(await verdictProblems([killed], mutations, [], dropped)).toHaveLength(1);
-    // A row that cites `__tests__/exports.test.ts` is killed only through that file's citations, as the runner judges it.
+    // A row that cites `__tests__/index.test.ts` is killed only through that file's citations, as the runner judges it.
     const pinned = [{
       ...row("PIN-99.a"),
       tests: [{ file: "helpers/__tests__/sample.test.ts", name: "x" }, {
-        file: "__tests__/exports.test.ts",
+        file: "__tests__/index.test.ts",
         name: "e",
       }],
     }];

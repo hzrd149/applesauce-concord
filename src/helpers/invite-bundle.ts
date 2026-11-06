@@ -304,7 +304,7 @@ export function buildInviteBundle(material: JoinMaterial, opts: BuildInviteBundl
  * for an unbounded pass-through field — a future field that genuinely cannot
  * be bounded must force its author to add a NEW kind here, which is exactly
  * the event {@link INVITE_BUNDLE_FIELD_RULES}'s conformance suite
- * (`invite-bundle-schema.test.ts`) is built to fail on.
+ * (`invite-bundle.schema.test.ts`) is built to fail on.
  */
 export type BundleFieldRule =
   | { kind: "hex-key"; canonical?: boolean; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" }

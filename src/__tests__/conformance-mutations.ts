@@ -8,7 +8,7 @@
 // - Barrels (`index.ts`) re-export with `export *`. Removing a symbol from its source module breaks other modules'
 //   imports at link time, so an export-pinned row is hidden at the barrel instead, with a shadowing
 //   `export const <name> = undefined;` beside the star re-export; such an entry must list only rows that cite a test in
-//   `__tests__/exports.test.ts`, because only that test can fail for the right reason.
+//   `__tests__/index.test.ts`, because only that test can fail for the right reason.
 // - `MUTATION_EXEMPTIONS` may hold only rows the user explicitly approved, relayed by the orchestrator, with the
 //   approval quoted and dated; never an executor's own judgement. The runner counts every exempt row as missing, so an
 //   exemption never lets a group pass on its own (a recorded deviation from ROADMAP SC3).
@@ -4402,7 +4402,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
 /** Rows the user approved to pass without a guard mutation. Empty: only the user may approve one. */
 export const MUTATION_EXEMPTIONS: readonly MutationExemption[] = [];
 
-const EXPORTS_TEST = "__tests__/exports.test.ts";
+const EXPORTS_TEST = "__tests__/index.test.ts";
 
 const occurrences = (text: string, needle: string): number => needle === "" ? 0 : text.split(needle).length - 1;
 
@@ -4410,7 +4410,7 @@ const occurrences = (text: string, needle: string): number => needle === "" ? 0 
  * Returns one message per structural problem: a duplicate mutation id; a row that is unknown, not covered or in no sweep
  * group; a mutation with no sites; a site path that is absolute, contains `..`, sits under `__tests__/` or does not
  * exist; a `find` that is empty, equals its `replace` or does not occur exactly once (sites apply in order within a
- * file); a barrel mutation that lists a row not pinned by `__tests__/exports.test.ts`; and an exemption without a
+ * file); a barrel mutation that lists a row not pinned by `__tests__/index.test.ts`; and an exemption without a
  * reason or an approval, for an unknown row, or for a row that is also mapped.
  */
 export function manifestProblems(

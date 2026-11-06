@@ -25,14 +25,14 @@
 // confirmation re-run kills it again (otherwise `flaky`); a failing sanitizer on the cited describe is `leak`; no
 // matching testcase, a module-link, syntax or type error or any non-assertion failure is `invalid`; a cited testcase
 // that only passes is `survived`; a mutant that exceeds the timeout is `timeout`. A row whose cited tests include
-// `__tests__/exports.test.ts` can be killed only by an assertion in that file. Mutant runs use `--no-check` because
+// `__tests__/index.test.ts` can be killed only by an assertion in that file. Mutant runs use `--no-check` because
 // mutants often trip `noUnusedLocals`; the real gates never do. Exemptions are never approved by this runner or by an
 // executor: only the user can approve one (see MUTATION_EXEMPTIONS), and an exempt row still counts as missing.
 
 /// <reference lib="deno.ns" />
 // Test-only: `deno.json` sets `lib` to ES2022+DOM without `deno.ns`, so library source cannot reach for Deno APIs. This
 // runner lives under `__tests__/` and drives `deno` and `git`, so it opts into the Deno namespace here (see
-// cord-citations.test.ts) rather than widening `lib` for all of `src/`.
+// index.cord-citations.test.ts) rather than widening `lib` for all of `src/`.
 
 import { dirname, fromFileUrl, join, resolve, SEPARATOR } from "@std/path";
 
@@ -225,7 +225,7 @@ function failureKind(failure: string): FailureKind {
   return "other";
 }
 
-const EXPORTS_TEST = "__tests__/exports.test.ts";
+const EXPORTS_TEST = "__tests__/index.test.ts";
 
 const segments = (testcase: JunitCase): string[] => testcase.name.split(" > ");
 
@@ -242,9 +242,9 @@ const matchesRef = (testcase: JunitCase, ref: LedgerTestRef): boolean =>
 
 /**
  * Whether a recorded `failing` testcase name is still one of the row's cited tests, by the rule `rowVerdict` judges kills
- * with: a row citing `__tests__/exports.test.ts` counts only those citations. An empty name never matches, so a verdict
+ * with: a row citing `__tests__/index.test.ts` counts only those citations. An empty name never matches, so a verdict
  * whose cited test was re-pointed or dropped after its sweep no longer vouches for the row. The match is by name only,
- * unlike `matchesRef`, because a recorded verdict carries no file (see conformance-verdicts.test.ts).
+ * unlike `matchesRef`, because a recorded verdict carries no file (see conformance-sweep.verdicts.test.ts).
  */
 export function failingIsCited(failing: string, citedRefs: readonly LedgerTestRef[]): boolean {
   const pinned = citedRefs.filter((ref) => ref.file === EXPORTS_TEST);
@@ -256,7 +256,7 @@ export function failingIsCited(failing: string, citedRefs: readonly LedgerTestRe
  * Judges one row from the testcases of a mutant run and the tests the row cites. `killed`: a case matching a cited name
  * (any segment, so a describe citation covers its steps) fails with an assertion; `leak`: only the sanitizer failed the
  * cited describe; `invalid`: no matching case, or the failure is a module-link, syntax, type or other non-assertion
- * error; `survived`: every matching case passed. A row citing `__tests__/exports.test.ts` is judged by that file's cases
+ * error; `survived`: every matching case passed. A row citing `__tests__/index.test.ts` is judged by that file's cases
  * alone.
  */
 export function rowVerdict(cases: readonly JunitCase[], citedRefs: readonly LedgerTestRef[]): RowOutcome {

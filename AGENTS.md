@@ -22,6 +22,8 @@
   only intended files with `deno fmt <paths>`; use `git diff --check` before committing.
 - Focus tests with `deno task test src/helpers/__tests__/invite-bundle.test.ts`, optionally `--filter "text"`. Tests use
   `@std/testing`/`@std/expect`; keep op/resource sanitizers enabled.
+- Put suites in `__tests__/` beside the tested module and name them `<module>.test.ts` or `<module>.<scenario>.test.ts`;
+  tests of shared test utilities stay beside those utilities in `__tests__/`.
 - The test task grants only `--allow-read=src --allow-env=DEBUG,TERM`, with no network access. Fix leaks and unintended
   I/O rather than broadening permissions or disabling sanitizers.
 - `docs/` is a VitePress workspace (`deno task docs:dev`, `deno task docs:build`). Update the matching guide or
@@ -35,7 +37,7 @@
 - `src/models/` folds RumorStores reactively. `src/client/client.ts` manages multiple communities;
   `src/client/community.ts` wires per-community sync/publish, not independent fold or authority logic.
 - Public imports are the seven `deno.json` barrels: root, `/helpers`, `/operations`, `/factories`, `/casts`, `/models`,
-  `/client`. No public deep wildcard imports. Update `src/__tests__/exports.test.ts` consciously when changing exports.
+  `/client`. No public deep wildcard imports. Update `src/__tests__/index.test.ts` consciously when changing exports.
 - Root `src/index.ts` exposes layer namespaces plus types/client/logger. Preserve its `helpers/register.ts` side effect
   (hidden-content encryption kinds 13302/13303) and cast getter registration in `src/casts/index.ts`.
 - List getter types are explicit `ConcordCommunityListUser`/`ConcordInviteListUser` interfaces, not ambient

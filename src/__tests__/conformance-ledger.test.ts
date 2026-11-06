@@ -1,7 +1,7 @@
 // Guard for the REL-01 conformance ledger: every covered rule must cite tests that exist.
 
 /// <reference lib="deno.ns" />
-// Test-only: this guard reads the source tree, so it opts into the Deno namespace (see cord-citations.test.ts).
+// Test-only: this guard reads the source tree, so it opts into the Deno namespace (see index.cord-citations.test.ts).
 
 import { dirname, fromFileUrl, join } from "@std/path";
 import { describe, it } from "@std/testing/bdd";
@@ -436,7 +436,7 @@ describe("MUST/SHOULD conformance ledger (REL-01 skeleton, D-20)", () => {
       spec: "CORD-07 §1",
     });
     expect(entry!.tests.length).toBe(5);
-    for (const test of entry!.tests) expect(test.file).toBe("helpers/__tests__/voice-keys.test.ts");
+    for (const test of entry!.tests) expect(test.file).toBe("helpers/__tests__/crypto.voice-keys.test.ts");
   });
 
   it("the ledger maps the CORD-02 §8 rules of the Phase 6 spec sweep", () => {
@@ -551,9 +551,9 @@ describe("MUST/SHOULD conformance ledger (REL-01 skeleton, D-20)", () => {
       level: "MUST",
       phase: 6,
     });
-    expect(options!.tests.every((test) => test.file === "__tests__/exports.test.ts")).toBe(true);
+    expect(options!.tests.every((test) => test.file === "__tests__/index.test.ts")).toBe(true);
     const fanOut = CONFORMANCE_LEDGER.find((entry) => entry.id === "EXP-03.client-fan-out")!;
-    expect(fanOut.tests.some((test) => test.file === "__tests__/exports.test.ts")).toBe(false);
+    expect(fanOut.tests.some((test) => test.file === "__tests__/index.test.ts")).toBe(false);
     // The sweep did not remove the Phase 4 rows it leans on: the host-swept and app-store residuals stay recorded.
     for (const id of ["EXP-01.host-swept", "EXP-04.app-store-nip40"]) {
       expect(CONFORMANCE_LEDGER.find((entry) => entry.id === id)?.status).toBe("residual");
@@ -601,7 +601,7 @@ describe("MUST/SHOULD conformance ledger (REL-01 skeleton, D-20)", () => {
     // The receive row cites a test of each route that applies the check, so neither can lose it unnoticed.
     const drop = CONFORMANCE_LEDGER.find((entry) => entry.id === "REL-01.forum-binding-drop")!;
     expect(drop.tests.map((test) => test.file).sort()).toEqual([
-      "client/__tests__/community-forum.test.ts",
+      "client/__tests__/community.forum.test.ts",
       "client/__tests__/private-channel.test.ts",
       "helpers/__tests__/chat.test.ts",
     ]);
@@ -678,7 +678,7 @@ describe("MUST/SHOULD conformance ledger (REL-01 skeleton, D-20)", () => {
       "caps both self-encrypted list operation boundaries without shedding unknown fields",
       "caps encrypted invite bundle plaintext on write and read",
     ]);
-    for (const test of entry!.tests) expect(test.file).toBe("operations/__tests__/envelope-conformance.test.ts");
+    for (const test of entry!.tests) expect(test.file).toBe("operations/__tests__/gift-wrap.conformance.test.ts");
     // An envelope rule outside the A3 to A9 sweep groups: proven by its cited tests, not by the mutation sweep.
     expect(sweepGroupOf(entry!)).toBeUndefined();
   });

@@ -1542,7 +1542,7 @@ export function formatModelFailure(
 ): string {
   const lines = [
     `Community List model failure (D-31), seed ${run.seed}`,
-    `Replay: set the replay constant in src/client/__tests__/community-list-model.test.ts to ${run.seed}`,
+    `Replay: set the replay constant in src/client/__tests__/community-list-sync.model.test.ts to ${run.seed}`,
     `flags: autoSave=${run.autoSave} autoUnlock=${run.autoUnlock}`,
     `template: ${run.template ?? "(none)"}`,
     `initial: fragments=${run.initial.fragments} remoteMembers=[${run.initial.remoteMembers.join(", ")}] ` +

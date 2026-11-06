@@ -1,5 +1,5 @@
 // Shared ConcordClient fixtures for the Phase 3 Community List client tests (restart, repair, aggregate read). Not a
-// test file: it only exports helpers. The same helpers live, unexported, in community-list-offline.test.ts.
+// test file: it only exports helpers. The same helpers live, unexported, in client.community-list-offline.test.ts.
 
 import { expect } from "@std/expect";
 import { filter, firstValueFrom, type Observable, race, timer } from "rxjs";

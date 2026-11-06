@@ -14,15 +14,15 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 
 import { base64urlnopad } from "@scure/base";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { COMMUNITY_LIST_FRAGMENT_KIND } from "../helpers/community-list-wire.ts";
-import { ConcordClient } from "../client/client.ts";
-import { type ConcordStorage, memoryStorage } from "../client/storage.ts";
-import { COMMUNITY_LIST_KIND, mergeCommunities } from "../helpers/community-list.ts";
-import { INVITE_LIST_KIND } from "../helpers/invite-list.ts";
-import { buildInviteLink } from "../helpers/invite-bundle.ts";
-import { createCommunity } from "../helpers/community.ts";
-import { CORD_ROUND_TRIP_SENTENCE } from "./cord-wire-fixtures.ts";
-import type { InviteListInvite, JoinMaterial } from "../types.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND } from "../../helpers/community-list-wire.ts";
+import { ConcordClient } from "../client.ts";
+import { type ConcordStorage, memoryStorage } from "../storage.ts";
+import { COMMUNITY_LIST_KIND, mergeCommunities } from "../../helpers/community-list.ts";
+import { INVITE_LIST_KIND } from "../../helpers/invite-list.ts";
+import { buildInviteLink } from "../../helpers/invite-bundle.ts";
+import { createCommunity } from "../../helpers/community.ts";
+import { CORD_ROUND_TRIP_SENTENCE } from "../../__tests__/cord-wire-fixtures.ts";
+import type { InviteListInvite, JoinMaterial } from "../../types.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 

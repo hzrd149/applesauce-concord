@@ -3,7 +3,7 @@
 // runner does that, only inside scratch clones); it keeps the normal test run honest about what the manifest claims.
 
 /// <reference lib="deno.ns" />
-// Test-only: this guard reads the source tree, so it opts into the Deno namespace (see cord-citations.test.ts).
+// Test-only: this guard reads the source tree, so it opts into the Deno namespace (see index.cord-citations.test.ts).
 
 import { dirname, fromFileUrl, join } from "@std/path";
 import { describe, it } from "@std/testing/bdd";
@@ -33,7 +33,7 @@ function read(file: string): string | undefined {
   }
 }
 
-const EXPORTS = "__tests__/exports.test.ts";
+const EXPORTS = "__tests__/index.test.ts";
 const SAMPLE_TEST = "helpers/__tests__/sample.test.ts";
 
 /** A tiny synthetic source tree for the structural checks. */
@@ -120,7 +120,7 @@ describe("guard mutation manifest (REL-01, D-04)", () => {
       })),
     ).toEqual([]);
 
-    // A barrel mutation must list rows that an exports.test.ts test pins; covered SHOULD rows may sit beside MUST rows.
+    // A barrel mutation must list rows that an index.test.ts test pins; covered SHOULD rows may sit beside MUST rows.
     const barrel = site(
       "helpers/index.ts",
       'export * from "./sample.ts";',

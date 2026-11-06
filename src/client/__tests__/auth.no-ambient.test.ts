@@ -16,7 +16,7 @@ import { expect } from "@std/expect";
 // scan root does not depend on the working directory. The suite runs under
 // `deno test` from the repository root.
 const SELF = fromFileUrl(import.meta.url);
-const SRC_ROOT = join(dirname(SELF), "..");
+const SRC_ROOT = join(dirname(SELF), "..", "..");
 
 /**
  * Recursively collects every file under `dir` matching one of `extensions`,

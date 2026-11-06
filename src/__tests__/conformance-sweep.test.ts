@@ -210,14 +210,14 @@ describe("conformance sweep verdicts (REL-01)", () => {
     // A passing case matches and nothing else failed.
     expect(rowVerdict([pass("d > t")], [{ file: PERMS, name: "t" }]).verdict).toBe("survived");
 
-    // Export-pinned rows are killed only by an assertion in an exports.test.ts case, never by another cited file.
-    const EXPORTS = "__tests__/exports.test.ts";
+    // Export-pinned rows are killed only by an assertion in an index.test.ts case, never by another cited file.
+    const EXPORTS = "__tests__/index.test.ts";
     const refs: LedgerTestRef[] = [{ file: EXPORTS, name: "pinned" }, { file: PERMS, name: "t" }];
     const elsewhere = [fail("d > t", ASSERTION, PERMS), pass("e > pinned", EXPORTS)];
     expect(rowVerdict(elsewhere, refs).verdict).toBe("survived");
     const inExports = [pass("d > t", PERMS), fail("e > pinned", ASSERTION, EXPORTS)];
     expect(rowVerdict(inExports, refs).verdict).toBe("killed");
-    // A non-assertion failure in exports.test.ts is not a kill either.
+    // A non-assertion failure in index.test.ts is not a kill either.
     expect(rowVerdict([fail("e > pinned", "SyntaxError: x", EXPORTS)], refs).verdict).toBe("invalid");
     // Without the exports case there is nothing to judge.
     expect(rowVerdict([fail("d > t", ASSERTION, PERMS)], refs).verdict).toBe("invalid");

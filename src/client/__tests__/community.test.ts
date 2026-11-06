@@ -1813,7 +1813,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const liveKeys = [...stores.keys()];
     // Guard the sample space: a degenerate map (all-observed or all-unobserved)
     // would pass silently below, mirroring the anti-vacuity checks in
-    // cord-citations.test.ts.
+    // index.cord-citations.test.ts.
     expect(liveKeys.some(isObservedPlane)).toBe(true);
     expect(liveKeys.some((key) => !isObservedPlane(key))).toBe(true);
 

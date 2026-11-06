@@ -4,7 +4,7 @@
 
 /// <reference lib="deno.ns" />
 // Test-only: the WR-03 completeness check reads the client source, so it opts into the Deno namespace (see
-// cord-citations.test.ts).
+// index.cord-citations.test.ts).
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";

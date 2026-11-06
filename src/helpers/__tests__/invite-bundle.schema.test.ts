@@ -97,7 +97,7 @@ function hostileValueFor(rule: BundleFieldRule): unknown {
     default: {
       const exhaustive: never = rule;
       throw new Error(
-        `invite-bundle-schema.test.ts has no oversize probe for rule kind '${
+        `invite-bundle.schema.test.ts has no oversize probe for rule kind '${
           (exhaustive as BundleFieldRule).kind
         }' — add one; this throw is load-bearing and must never be softened into a skip (D-17)`,
       );
@@ -342,7 +342,7 @@ function childTableForKind(kind: BundleFieldRule["kind"]): Record<string, Bundle
     default: {
       const exhaustive: never = kind;
       throw new Error(
-        `invite-bundle-schema.test.ts's childTableForKind has no case for rule kind '${exhaustive}' — add one; this throw is load-bearing and must never be softened into a skip (CR4-01)`,
+        `invite-bundle.schema.test.ts's childTableForKind has no case for rule kind '${exhaustive}' — add one; this throw is load-bearing and must never be softened into a skip (CR4-01)`,
       );
     }
   }

@@ -97,7 +97,9 @@ describe("Community List model-based interleavings (D-31)", () => {
     expect(error).toBeInstanceOf(Error);
     const message = (error as Error).message;
     expect(message).toContain(`Community List model failure (D-31), seed ${seed}`);
-    expect(message).toContain(`Replay: set the replay constant in src/client/__tests__/community-list-model.test.ts`);
+    expect(message).toContain(
+      `Replay: set the replay constant in src/client/__tests__/community-list-sync.model.test.ts`,
+    );
     expect(message).toContain("invariant 1 at seq");
     expect(message).toContain("synthetic self-check violation");
     // An always-failing predicate shrinks the run to no ops at all.

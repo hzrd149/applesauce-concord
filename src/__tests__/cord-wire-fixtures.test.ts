@@ -1,5 +1,5 @@
 // Test fixture binding, order-independent tags, spec cap transcription, and
-// citation scanning. cord-citations.test.ts checks the live source tree.
+// citation scanning. index.cord-citations.test.ts checks the live source tree.
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";

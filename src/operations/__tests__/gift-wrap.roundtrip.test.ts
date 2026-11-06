@@ -5,31 +5,31 @@
 // consumers via the receive funnel) is covered by
 // client/__tests__/community.test.ts and client/__tests__/private-channel.test.ts;
 // CORD-07 support is limited to key and transport primitives, proven by
-// helpers/__tests__/voice-keys.test.ts and documented in docs/guide/audio-video.md.
+// helpers/__tests__/crypto.voice-keys.test.ts and documented in docs/guide/audio-video.md.
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { createCommunity, deriveKeys, verifyOwner } from "../helpers/community.ts";
-import { foldControl } from "../helpers/control.ts";
-import { foldMembers } from "../helpers/guestbook.ts";
-import { resolveStanding } from "../helpers/permissions.ts";
-import { giftWrap, sealRumor, toRumor, wrapSeal } from "../operations/gift-wrap.ts";
-import { decodeWrap } from "../helpers/gift-wrap.ts";
+import { createCommunity, deriveKeys, verifyOwner } from "../../helpers/community.ts";
+import { foldControl } from "../../helpers/control.ts";
+import { foldMembers } from "../../helpers/guestbook.ts";
+import { resolveStanding } from "../../helpers/permissions.ts";
+import { giftWrap, sealRumor, toRumor, wrapSeal } from "../gift-wrap.ts";
+import { decodeWrap } from "../../helpers/gift-wrap.ts";
 
 import { ChatMessageFactory } from "applesauce-common/factories";
-import { bindToChannel } from "../operations/channel.ts";
+import { bindToChannel } from "../channel.ts";
 import {
   buildInviteLink,
   decryptBundle,
   encryptBundle,
   newInviteToken,
   parseInviteLink,
-} from "../helpers/invite-bundle.ts";
+} from "../../helpers/invite-bundle.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import type { DecodedEvent, InviteBundle, Role, RumorTemplate } from "../types.ts";
+import type { DecodedEvent, InviteBundle, Role, RumorTemplate } from "../../types.ts";
 
 // `createCommunity` types its genesis rumors as `RumorTemplate` (optional `created_at`), while
 // `giftWrap` takes an `EventTemplate`. The genesis factories always stamp `created_at`, so the

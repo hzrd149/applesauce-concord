@@ -402,7 +402,7 @@ describe("ConcordKeys", () => {
   });
 
   // AUTH-01 (CORD-04 / CORD-06 §3 "in both"): the root path must mirror the
-  // channel path's outrank guard (channel-rekey.test.ts:206-237). Also proves
+  // channel path's outrank guard (keys.channel-rekey.test.ts:206-237). Also proves
   // D-07's fail-closed-on-absence: omitting `canRemoveSelf` entirely must deny
   // the removal, not default-permit it.
   it("readRekey's root path honors removal only from an outranking rotator, and denies it when canRemoveSelf is absent (AUTH-01)", async () => {
