@@ -3,7 +3,7 @@
 // probing different keys; use decodeWrapCached only with the known plane key.
 
 import { safeParse, setCachedValue } from "applesauce-core/helpers";
-import { kinds, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
+import { isRumor, kinds, type NostrEvent, verifyRumor, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { assertEnvelopeCap } from "./caps.ts";
 import { rumorMs } from "./stream.ts";
@@ -55,9 +55,10 @@ export function getWrapSeal(wrap: RawEvent, convKey: Uint8Array): NostrEvent | n
 
 /**
  * Read the rumor out of a seal — plaintext seals carry the rumor JSON verbatim,
- * encrypted seals hide it under `convKey`. Returns `null` on a parse failure or
- * when the rumor's author does not match the key that signed the seal (CORD-01
- * author binding).
+ * encrypted seals hide it under `convKey`. Returns `null` on a parse failure,
+ * when the rumor is not a well-formed unsigned event whose `id` matches its
+ * hash, or when the rumor's author does not match the key that signed the seal
+ * (CORD-01 author binding).
  */
 export function getSealRumor(seal: NostrEvent, convKey: Uint8Array): Rumor | null {
   if (seal.kind !== ENCRYPTED_SEAL_KIND && seal.kind !== PLAINTEXT_SEAL_KIND) return null;
@@ -65,7 +66,9 @@ export function getSealRumor(seal: NostrEvent, convKey: Uint8Array): Rumor | nul
     const json = seal.kind === PLAINTEXT_SEAL_KIND ? seal.content : nip44.decrypt(seal.content, convKey);
     assertEnvelopeCap(json);
     const rumor = safeParse<Rumor>(json);
-    if (!rumor) return null;
+    // Shape and id check (the same gate RumorStore applies on add), so folds that
+    // read decoded rumors directly never see a non-string content or bad tags.
+    if (!isRumor(rumor) || !verifyRumor(rumor)) return null;
     // Author binding: the rumor must be authored by the same key that sealed it.
     if (rumor.pubkey !== seal.pubkey) return null;
     return rumor;

@@ -84,6 +84,7 @@ export function foldMembers(
     if (banlist.has(d.author) && !resolveStanding(d.author).isOwner) continue;
     const r = d.rumor;
     if (r.kind === JOIN_LEAVE_KIND) {
+      if (typeof r.content !== "string") continue;
       const verb = r.content.trim();
       if (verb === JOIN_VERB) consider(d.author, true, d);
       else if (verb === LEAVE_VERB) consider(d.author, false, d);

@@ -34,6 +34,14 @@ describe("guestbook fold", () => {
   const owner = "owner";
   const standing = (m: string) => resolveStanding(m, owner, new Map<string, Role>(), new Map<string, string[]>());
 
+  it("skips a join/leave whose content is not a string without aborting the fold", () => {
+    const good = decoded({ kind: 3306, content: "join", tags: [["ms", "0"]] }, "alice", 1_000);
+    const bad = decoded({ kind: 3306, content: 5 as unknown as string, tags: [["ms", "0"]] }, "mallory", 1_000);
+    const members = foldMembers([bad, good], new Map(), new Set(), standing, 10_000);
+    expect(members.has("alice")).toBe(true);
+    expect(members.has("mallory")).toBe(false);
+  });
+
   it("honors a snapshot only from the epoch's refounder", () => {
     const snap = (author: string, members: string[], ms: number) =>
       decoded(

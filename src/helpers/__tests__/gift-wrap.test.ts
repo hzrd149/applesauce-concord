@@ -5,12 +5,13 @@
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { generateSecretKey } from "applesauce-core/helpers/keys";
+import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { getEventHash } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 
 import { giftWrap } from "../../operations/gift-wrap.ts";
-import { decodeWrapCached, getDecodedWrap } from "../gift-wrap.ts";
+import { decodeWrapCached, getDecodedWrap, getSealRumor, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
 
 // DecodedWrapSymbol is not exported from gift-wrap.ts, but it's registered via
 // Symbol.for, so the same symbol is retrievable from the global registry.
@@ -79,5 +80,51 @@ describe("decodeWrapCached", () => {
     // attempted, by decoding a fresh (never-decoded) instance of the same wrap shape.
     const freshWrap = await buildWrap(convKey);
     expect(decodeWrapCached(freshWrap, convKey)).not.toBeNull();
+  });
+});
+
+describe("getSealRumor", () => {
+  const author = getPublicKey(generateSecretKey());
+  const convKey = generateSecretKey();
+  // getSealRumor reads the rumor and checks author binding; seal signatures are
+  // verified upstream by getWrapSeal, so an unsigned plaintext seal suffices here.
+  const sealOf = (rumor: unknown) =>
+    ({
+      kind: PLAINTEXT_SEAL_KIND,
+      pubkey: author,
+      content: JSON.stringify(rumor),
+      tags: [],
+      created_at: 1_700_000_000,
+      id: "0".repeat(64),
+      sig: "0".repeat(128),
+    }) as NostrEvent;
+  const rumorOf = (fields: Record<string, unknown>) => {
+    const base = {
+      kind: 3306,
+      pubkey: author,
+      content: "join",
+      tags: [["ms", "0"]],
+      created_at: 1_700_000_000,
+      ...fields,
+    };
+    return { ...base, id: getEventHash(base as never) };
+  };
+
+  it("returns a well-formed rumor whose id matches its hash", () => {
+    const rumor = rumorOf({});
+    expect(getSealRumor(sealOf(rumor), convKey)).toEqual(rumor);
+  });
+
+  it("rejects malformed rumor shapes instead of handing them to folds", () => {
+    expect(getSealRumor(sealOf({ ...rumorOf({}), content: 5 }), convKey)).toBeNull();
+    expect(getSealRumor(sealOf({ ...rumorOf({}), tags: [["p", 1]] }), convKey)).toBeNull();
+    expect(getSealRumor(sealOf({ ...rumorOf({}), tags: "x" }), convKey)).toBeNull();
+    expect(getSealRumor(sealOf({ ...rumorOf({}), created_at: 1.5 }), convKey)).toBeNull();
+    expect(getSealRumor(sealOf({ ...rumorOf({}), kind: "3306" }), convKey)).toBeNull();
+    expect(getSealRumor(sealOf("not an object"), convKey)).toBeNull();
+  });
+
+  it("rejects a rumor whose id does not match its hash", () => {
+    expect(getSealRumor(sealOf({ ...rumorOf({}), id: "f".repeat(64) }), convKey)).toBeNull();
   });
 });

@@ -168,6 +168,11 @@
   signature checks, decryption and CPU use in busy communities.
 - The library depends on stable Applesauce `^7` releases, so use stable Applesauce v7 packages alongside it.
 
+### Fixed (patch)
+
+- `decodeWrap`, `getWrapRumor` and `getSealRumor` now return `null` for a malformed rumor, so one bad guestbook entry
+  can no longer stop a community from syncing its member list.
+
 See the [admin](docs/guide/admin.md), [audio and video](docs/guide/audio-video.md), [client](docs/guide/client.md),
 [messaging](docs/guide/messaging.md) and [storage](docs/guide/storage.md) guides for migration and durability
 requirements.
