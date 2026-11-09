@@ -222,15 +222,16 @@ recorded stays, and the next `start()` saves it.
   `channel-grant-publish`; these and `invite-list-publish`, `invite-bundle-publish` and `invite-bundle-refresh-publish`
   fire when the pool throws or when no relay accepts the event, the latter with a `RequiredPublishError` that carries
   each relay's response), expired-message sweeps (`expiration-purge`: a channel store, with its channel id as `key`, or
-  the retained wraps could not be swept), Banlist re-heal (`banlist-reheal`: the error is a `BanlistReHealError`, its
-  `key` is the Banlist head hash and its `reason` is `non-convergence` when three re-applications of a ban did not make
-  it stick, `blocked` when the re-application would carry a ban this account cannot vouch for, `rate-limited` when local
-  Banlist writes kept the rate window full through every allowed deferral, or `unban-not-durable` when an `unban()`
-  could not republish the Banlist, so a restart may re-apply the ban), a removed stored Refounding
-  (`refounding-discarded`, not a failure: `discardPendingRefounding()` removed a record `refound()` refuses; its `key`
-  is the rotation id and its `reason` is `blocked`, `other-epoch` or `preparation-changed`) and exhausted background
-  duties (`duty-exhausted`). It completes on `dispose()`, not `stop()`. `community.rotationDiagnostics$` and
-  `client.invites.diagnostics$` are separate streams.
+  the retained wraps could not be swept), channel keys received through a Direct Invite or dropped after a channel Rekey
+  that could not be saved (`material-persist`, with the channel id as `key` when there is one), Banlist re-heal
+  (`banlist-reheal`: the error is a `BanlistReHealError`, its `key` is the Banlist head hash and its `reason` is
+  `non-convergence` when three re-applications of a ban did not make it stick, `blocked` when the re-application would
+  carry a ban this account cannot vouch for, `rate-limited` when local Banlist writes kept the rate window full through
+  every allowed deferral, or `unban-not-durable` when an `unban()` could not republish the Banlist, so a restart may
+  re-apply the ban), a removed stored Refounding (`refounding-discarded`, not a failure: `discardPendingRefounding()`
+  removed a record `refound()` refuses; its `key` is the rotation id and its `reason` is `blocked`, `other-epoch` or
+  `preparation-changed`) and exhausted background duties (`duty-exhausted`). It completes on `dispose()`, not `stop()`.
+  `community.rotationDiagnostics$` and `client.invites.diagnostics$` are separate streams.
 
 `communities$` emits plain `CommunityState` snapshots, not engines. To get the engine, look it up by id:
 

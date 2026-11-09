@@ -172,6 +172,9 @@
 
 - `decodeWrap`, `getWrapRumor` and `getSealRumor` now return `null` for a malformed rumor, so one bad guestbook entry
   can no longer stop a community from syncing its member list.
+- `createChannel({ private: true })` and `leaveChannel()` now wait for `onMaterialChange` to save the key change and
+  reject when it fails, and a failed save of keys received through a Direct Invite or dropped after a channel Rekey is
+  reported on `diagnostics$` as `material-persist` instead of surfacing as an unhandled rejection.
 
 See the [admin](docs/guide/admin.md), [audio and video](docs/guide/audio-video.md), [client](docs/guide/client.md),
 [messaging](docs/guide/messaging.md) and [storage](docs/guide/storage.md) guides for migration and durability

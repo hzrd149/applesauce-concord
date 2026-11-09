@@ -1063,10 +1063,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "FORUM-03.create-view",
     verdict: "killed",
     mutation: "forum-create-view-validated-after-mint",
-    digest: "d196c52613b4e8471294c02c7c72295198460f5eb65dcccfbce74901f18a8338",
+    digest: "09b28987a2851acab87562a1ad00f0d1ebc71fda01df2c935a60f2761cf4390a",
     failing:
       "channel view mode (FORUM-03, D-05, D-06, D-23) > createChannel rejects an unknown view before minting a key",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "b42ea0441368b65f0ace046a2c4cc980d256cdb6",
   },
   {
     row: "FORUM-03.view-preserved",

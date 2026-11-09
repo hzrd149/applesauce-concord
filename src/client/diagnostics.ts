@@ -37,7 +37,8 @@ export type ConcordDiagnosticStage =
   | "fragment-extension-retained"
   | "community-list-repair"
   | "community-list-residue"
-  | "expiration-purge";
+  | "expiration-purge"
+  | "material-persist";
 
 /** Fields every {@link ConcordDiagnostic} carries. */
 export interface ConcordDiagnosticBase {

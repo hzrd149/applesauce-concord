@@ -104,8 +104,9 @@ export interface ConcordCommunityAdminOptions {
    * Required for staff-result Grants in explicit split material; legacy Grants omit delivery. */
   prepareControlWrap?: (recipient: string) => Promise<string | undefined>;
   /** Mint + persist a private channel's key, before its edition is published — a
-   *  key that never reaches `material` is lost on reload. */
-  mintChannelKey: (channelId: string, name: string) => void;
+   *  key that never reaches `material` is lost on reload. A returned promise is
+   *  awaited, so a failed save rejects `createChannel` before anything is published. */
+  mintChannelKey: (channelId: string, name: string) => void | Promise<void>;
 }
 
 /**
@@ -361,7 +362,7 @@ export class ConcordCommunityAdmin {
     }
     const isPrivate = options.private ?? false;
     const channelId = bytesToHex(generateSecretKey());
-    if (isPrivate) this.opts.mintChannelKey(channelId, name);
+    if (isPrivate) await this.opts.mintChannelKey(channelId, name);
     const content: Record<string, unknown> = { name, private: isPrivate };
     if (options.view === "forum") content.view = "forum";
     await this.publishEdition(VSK.CHANNEL, channelId, JSON.stringify(content));

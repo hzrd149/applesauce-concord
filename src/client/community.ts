@@ -567,11 +567,12 @@ export class ConcordCommunity {
             assertCurrent,
             requiredAckStage: stage ?? "invite registry unregister",
           }),
-        mintChannelKey: (channelId, name) => {
+        mintChannelKey: async (channelId, name) => {
           this.assertActive();
           this.keys = addChannelKey(this.keys, channelId, name);
-          this.onMaterialChange?.(this.keys.material);
+          const saved = this.onMaterialChange?.(this.keys.material);
           this.materialChanged$.next();
+          await saved;
         },
       });
 
@@ -1376,10 +1377,23 @@ export class ConcordCommunity {
     if (fresh.length === 0) return false;
     const channels = [...this.material.channels, ...fresh];
     this.keys = deriveConcordKeys({ ...this.material, channels }, this.state$.value.channels, this.keys);
-    this.onMaterialChange?.(this.keys.material);
+    this.persistMaterialInBackground(this.keys.material);
     this.materialChanged$.next();
     if (this.phase$.value === "live") this.reconcilePrivateChannels(this.state$.value.channels);
     return true;
+  }
+
+  /** Saves a channel-key change from a call site that cannot wait for it, reporting a failed save on
+   *  `diagnostics$` as `material-persist` (with the channel id as `key` when there is one) instead of
+   *  leaving the rejection unhandled. */
+  private persistMaterialInBackground(material: JoinMaterial, key?: string): void {
+    const report = (error: unknown) => this.diagnostics.report({ stage: "material-persist", key, error });
+    try {
+      const saved = this.onMaterialChange?.(material);
+      if (saved) Promise.resolve(saved).catch(report);
+    } catch (error) {
+      report(error);
+    }
   }
 
   /** Starts the sub-engine for one private channel we hold a key for, wiring its authority
@@ -1675,13 +1689,15 @@ export class ConcordCommunity {
   /** A channel Rekey excluded us: drop the sub-engine and our now-stale key (so we
    *  don't respawn an engine that just re-detects removal). Synced messages remain. */
   private onPrivateChannelRemoved(channelId: string): void {
-    this.dropChannelKey(channelId);
+    this.dropChannelKey(channelId).catch((error) =>
+      this.diagnostics.report({ stage: "material-persist", key: channelId, error })
+    );
   }
 
   /** Forget a private channel's key and dispose its sub-engine (idempotent). The
    *  shared teardown behind both an involuntary Rekey removal
    *  ({@link onPrivateChannelRemoved}) and a voluntary {@link leaveChannel}. */
-  private dropChannelKey(channelId: string): void {
+  private async dropChannelKey(channelId: string): Promise<void> {
     const engine = this.privateChannels.get(channelId);
     if (engine) {
       engine.dispose();
@@ -1690,8 +1706,9 @@ export class ConcordCommunity {
     if (!hasChannelKey(this.material, channelId)) return;
     const channels = this.material.channels.filter((c) => c.id !== channelId);
     this.keys = deriveConcordKeys({ ...this.material, channels }, this.state$.value.channels, this.keys);
-    this.onMaterialChange?.(this.keys.material);
+    const saved = this.onMaterialChange?.(this.keys.material);
     this.materialChanged$.next();
+    await saved;
   }
 
   /**
@@ -1700,10 +1717,11 @@ export class ConcordCommunity {
    * the remaining members are undisturbed. Self-exclude via {@link rotateChannel}
    * is impossible (you can never strictly outrank yourself), so a local key-drop
    * is the only self-leave. Messages already synced to cache stay readable; new
-   * channel traffic no longer decodes.
+   * channel traffic no longer decodes. Rejects when `onMaterialChange` fails to
+   * save the change.
    */
   async leaveChannel(channelId: string): Promise<void> {
-    this.dropChannelKey(channelId);
+    await this.dropChannelKey(channelId);
   }
 
   /** Folds the retained root rekey events into an adopt / removed / none decision, gated on

@@ -723,6 +723,53 @@ describe("ConcordCommunity (DI, no network)", () => {
     store.dispose();
   });
 
+  it("waits for channel-key saves and reports background save failures on diagnostics$", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const cause = new Error("material persistence failed");
+    let rejectPersistence = false;
+    const store = new EventStore();
+    const community = new ConcordCommunity({
+      storage: memoryStorage(),
+      material: genesis.material,
+      signer,
+      pubkey,
+      pool: fakePool(),
+      eventStore: store,
+      relays: ["wss://fake"],
+      onMaterialChange: () => (rejectPersistence ? Promise.reject(cause) : undefined),
+    });
+    const diagnostics: { stage: string; key?: string; error: unknown }[] = [];
+    const sub = community.diagnostics$.subscribe((d) => diagnostics.push(d));
+    await community.start();
+    for (const rumor of genesis.controlRumors) {
+      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
+    }
+    await settle();
+
+    // Minting a private channel's key waits for the save: a failed save rejects before the edition is published.
+    rejectPersistence = true;
+    await expect(community.createChannel("secret", { private: true })).rejects.toBe(cause);
+
+    rejectPersistence = false;
+    const channelId = await community.createChannel("secret", { private: true });
+    const key = community.material.channels.find((c) => c.id === channelId)!;
+
+    // leaveChannel resolves only once the key change is saved, and rejects when the save fails.
+    rejectPersistence = true;
+    await expect(community.leaveChannel(channelId)).rejects.toBe(cause);
+
+    // receiveChannelKeys cannot wait: its failed save is a diagnostic, not an unhandled rejection.
+    expect(community.receiveChannelKeys([key])).toBe(true);
+    await settle();
+    expect(diagnostics.filter((d) => d.stage === "material-persist").map((d) => d.error)).toEqual([cause]);
+
+    sub.unsubscribe();
+    community.dispose();
+    store.dispose();
+  });
+
   it("direct-invite grant flow: send succeeds after receiveChannelKeys folds the key (TEST-02 case 5)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();

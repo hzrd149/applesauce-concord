@@ -3387,9 +3387,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       replace: "    if (false) {",
     }, {
       file: "client/admin.ts",
-      find: "    if (isPrivate) this.opts.mintChannelKey(channelId, name);",
+      find: "    if (isPrivate) await this.opts.mintChannelKey(channelId, name);",
       replace:
-        '    if (isPrivate) this.opts.mintChannelKey(channelId, name);\n    if (options.view !== undefined && options.view !== "chat" && options.view !== "forum") {\n      throw new TypeError(\'channel view must be "chat" or "forum"\');\n    }',
+        '    if (isPrivate) await this.opts.mintChannelKey(channelId, name);\n    if (options.view !== undefined && options.view !== "chat" && options.view !== "forum") {\n      throw new TypeError(\'channel view must be "chat" or "forum"\');\n    }',
     }],
     note:
       "The view is validated before a private key is minted (D-23); validating after the mint leaves an orphaned key behind a rejected channel.",
