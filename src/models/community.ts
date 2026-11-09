@@ -34,10 +34,11 @@ export function ConcordCommunityStateModel(
 ): Model<CommunityState, Rumor> {
   return (controlStore) => {
     const control$ = controlStore.model(ConcordControlModel, material, stores.controlVerification);
-    const guestbook$ = stores.guestbook?.timeline([{ kinds: [JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND] }]) ??
-      new Observable<Rumor[]>((sub) => {
-        sub.next([]);
-      });
+    const guestbook$ =
+      stores.guestbook?.timeline([{ kinds: [JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND] }], { batchWindow: false }) ??
+        new Observable<Rumor[]>((sub) => {
+          sub.next([]);
+        });
     const decodedGuestbook$ = guestbook$.pipe(map((rumors) => rumors.map((rumor) => decodedFromRumor(rumor))));
     // Control is NOT counted as observed activity here (D-02/T-06-03): the control
     // store remains the fold host (`controlStore.model(...)` above) but its authors

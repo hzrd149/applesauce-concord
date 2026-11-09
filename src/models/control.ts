@@ -16,7 +16,7 @@ export function ConcordControlModel(
   previous?: ControlVerification,
 ): Model<CommunityState, Rumor> {
   return (store) =>
-    store.timeline([{ kinds: [CONTROL_KIND] }]).pipe(
+    store.timeline([{ kinds: [CONTROL_KIND] }], { batchWindow: false }).pipe(
       scan((state, rumors) =>
         foldControl(
           rumors.map((rumor) => decodedFromRumor(rumor, PLAINTEXT_SEAL_KIND)),

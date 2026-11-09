@@ -1052,7 +1052,7 @@ export class ConcordCommunity {
       controlVerification: this.controlVerification,
     });
     const dissolved$ = dissolved
-      .timeline([{}])
+      .timeline([{}], { batchWindow: false })
       .pipe(
         map((rumors) => this.sealed || rumors.some((r) => isDissolution(r, this.material))),
       );

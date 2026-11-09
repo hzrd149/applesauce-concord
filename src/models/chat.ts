@@ -20,7 +20,12 @@ export function ConcordChatTimelineModel(
   canManageMetadata: Observable<(author: string) => boolean> = of(() => false),
 ): Model<Rumor[], Rumor> {
   return (store) =>
-    combineLatest([store.timeline(filters), bans, canManageMetadata, concat(of(0), interval(1000))]).pipe(
+    combineLatest([
+      store.timeline(filters, { batchWindow: false }),
+      bans,
+      canManageMetadata,
+      concat(of(0), interval(1000)),
+    ]).pipe(
       map(([rumors, currentBans, authorized]) =>
         rumors.filter((rumor) =>
           !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&

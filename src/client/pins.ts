@@ -214,7 +214,7 @@ export class CommunityPins {
       pinList: (id) => this.pinList(id),
       headHash: (id) => this.headHash(id),
       headContent: (id) => this.headContent(id),
-      channelInputs: (id) => host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }]),
+      channelInputs: (id) => host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }),
       verify: (entry, id) => this.verify(entry, id),
       privateChannelKey: (id) => {
         try {

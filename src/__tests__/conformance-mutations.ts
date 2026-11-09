@@ -1386,8 +1386,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "models/pins.ts",
-        find: "combineLatest([store.timeline([{ kinds: [5, EDIT_KIND] }]), list,",
-        replace: "combineLatest([store.timeline([{ kinds: [5, EDIT_KIND].slice(0, 1) }]), list,",
+        find: "store.timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }),\n      list,",
+        replace: "store.timeline([{ kinds: [5, EDIT_KIND].slice(0, 1) }], { batchWindow: false }),\n      list,",
       },
     ],
     note:
@@ -4354,9 +4354,10 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["DEC-04.banned-self-delete"],
     sites: [{
       file: "client/pins.ts",
-      find: "      channelInputs: (id) => host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }]),",
+      find:
+        "      channelInputs: (id) => host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }),",
       replace:
-        "      channelInputs: (id) =>\n        host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }]).pipe(\n          map((rumors) => rumors.filter((rumor) => !host.state().banlist.has(rumor.pubkey))),\n        ),",
+        "      channelInputs: (id) =>\n        host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }).pipe(\n          map((rumors) => rumors.filter((rumor) => !host.state().banlist.has(rumor.pubkey))),\n        ),",
     }],
     note:
       "A banned author's own deletion of a pinned message is still upkept (D-16, self-erasure outranks curation); reading deletions through the ban filter loses it.",

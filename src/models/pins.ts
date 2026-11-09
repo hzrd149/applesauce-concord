@@ -55,7 +55,11 @@ export function ConcordPinsModel(
 ): Model<VerifiedPin[], Rumor> {
   const clock = options.now ?? (() => Date.now() / 1000);
   return (store) =>
-    combineLatest([store.timeline([{ kinds: [5, EDIT_KIND] }]), list, options.bans ?? of(new Set<string>())]).pipe(
+    combineLatest([
+      store.timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }),
+      list,
+      options.bans ?? of(new Set<string>()),
+    ]).pipe(
       switchMap(([rumors, read, bans]) => {
         const compute = (): { pins: VerifiedPin[]; delay?: number } => {
           const now = clock();

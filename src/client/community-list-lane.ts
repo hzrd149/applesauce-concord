@@ -207,7 +207,9 @@ export class CommunityListLane {
     const { eventStore, diagnostics, sync, pool, pubkey, relays$, onAuthRequired } = this.options;
     await this.restoreStored();
     if (this.isClosed) return CANCELLED;
-    this.subscriptions.push(eventStore.timeline(this.filter).subscribe((events) => this.hydrate(events)));
+    this.subscriptions.push(
+      eventStore.timeline(this.filter, { batchWindow: false }).subscribe((events) => this.hydrate(events)),
+    );
     this.subscriptions.push(
       watchUserList({
         relays$,
