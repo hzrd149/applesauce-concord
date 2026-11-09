@@ -489,12 +489,7 @@ export class ConcordCommunityAdmin {
   async registerInviteLink(linkPubkey: string): Promise<void> {
     const eid = inviteLinksLocator(this.communityIdBytes, this.pubkey);
     const existing = await this.latestEdition(eid);
-    let links: string[] = [];
-    try {
-      if (existing) links = JSON.parse(existing.content) as string[];
-    } catch {
-      /* ignore */
-    }
+    const links = existing ? parseInviteRegistry(existing.content) : [];
     if (!links.includes(linkPubkey)) links.push(linkPubkey);
     await this.publishEdition(VSK.INVITE_REGISTRY, eid, JSON.stringify(links));
   }
@@ -504,12 +499,7 @@ export class ConcordCommunityAdmin {
   async unregisterInviteLink(linkPubkey: string): Promise<void> {
     const eid = inviteLinksLocator(this.communityIdBytes, this.pubkey);
     const existing = await this.latestEdition(eid);
-    let links: string[] = [];
-    try {
-      if (existing) links = JSON.parse(existing.content) as string[];
-    } catch {
-      /* ignore */
-    }
+    const links = existing ? parseInviteRegistry(existing.content) : [];
     const next = links.filter((link) => link !== linkPubkey);
     if (next.length === links.length) return;
     await this.publishEdition(VSK.INVITE_REGISTRY, eid, JSON.stringify(next), INVITE_REGISTRY_UNREGISTER_STAGE);
@@ -642,4 +632,19 @@ export class ConcordCommunityAdminInvites {
   revoke(invite: ConcordInviteLink): Promise<ConcordInviteLink> {
     return this.admin.revokeInvite(invite);
   }
+}
+
+/** Reads our invite registry edition (CORD-05 §5) as its list of link signer pubkeys. Throws when the content is not
+ *  a JSON array of strings, so an edit never publishes over a registry it could not read. */
+function parseInviteRegistry(content: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (cause) {
+    throw new Error("invite registry is unreadable: content is not JSON", { cause });
+  }
+  if (!Array.isArray(parsed) || !parsed.every((link) => typeof link === "string")) {
+    throw new Error("invite registry is unreadable: content is not an array of strings");
+  }
+  return parsed;
 }

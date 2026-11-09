@@ -496,9 +496,9 @@ which only folds if you hold `MANAGE_ROLES`.
 
 `community.admin.createInvite(options)` / `revokeInvite(invite)` (also available as `community.admin.invites.create` /
 `.revoke`) mint and retire public invite links; both require `CREATE_INVITE` for the registry edition.
-`registerInviteLink` / `unregisterInviteLink` manage the per-creator link registry that those methods maintain. Prefer
-`client.invites.create` / `client.invites.revoke`, which also keep your private Invite List in sync. See
-[Invites](./invites).
+`registerInviteLink` / `unregisterInviteLink` manage the per-creator link registry that those methods maintain; both
+reject without publishing when your current registry is not a JSON array of strings. Prefer `client.invites.create` /
+`client.invites.revoke`, which also keep your private Invite List in sync. See [Invites](./invites).
 
 ### Low-level helpers
 
