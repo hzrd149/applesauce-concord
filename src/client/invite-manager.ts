@@ -226,6 +226,10 @@ export class ConcordInviteManager {
   /** The id of the newest list event this manager signed that no relay has accepted yet. {@link reconcile} never
    *  adopts it as published, even after a {@link stop} and {@link start} with the same store. */
   private unacknowledgedId?: string;
+  /** The promise tail {@link save} calls queue on, so two saves never sign at once. */
+  private saveTail: Promise<unknown> = Promise.resolve();
+  /** The `created_at` of the newest Invite List this manager signed; the next one is dated after it. */
+  private lastSignedAt = 0;
   private readonly autoUnlocked = new Set<string>();
   private readonly diagnosed = new Set<string>();
 
@@ -427,8 +431,16 @@ export class ConcordInviteManager {
    *  versions, and a save while the same content is still in flight publishes nothing. The
    *  publish itself is fire-and-forget: a pool error or no accepting relay is reported as
    *  `invite-list-publish`, not thrown, and turns {@link dirty$} back to `true`, so the next
-   *  `save()` republishes the same entries and tombstones. Nothing is retried automatically. */
-  async save(): Promise<void> {
+   *  `save()` republishes the same entries and tombstones. Nothing is retried automatically.
+   *  Concurrent calls run one after another, and each signed list is dated after the last. */
+  save(): Promise<void> {
+    const run = this.saveTail.then(() => this.saveStep());
+    this.saveTail = run.catch(() => {});
+    return run;
+  }
+
+  /** One serialized {@link save}: reads the current entries when it runs, not when it was queued. */
+  private async saveStep(): Promise<void> {
     if (!this.signer.nip44) return;
     if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
     const fingerprint = canonicalJson({ entries: this.invites, tombstones: this.tombstones });
@@ -443,8 +455,13 @@ export class ConcordInviteManager {
     assertEnvelopeCap(plaintext);
     const content = await this.signer.nip44.encrypt(this.pubkey, plaintext);
     const previous = this.eventStore.getReplaceable(INVITE_LIST_KIND, this.pubkey);
-    const createdAt = Math.max(Math.floor(Date.now() / 1000), (previous?.created_at ?? 0) + 1);
+    const createdAt = Math.max(
+      Math.floor(Date.now() / 1000),
+      (previous?.created_at ?? 0) + 1,
+      this.lastSignedAt + 1,
+    );
     const signed = await this.signer.signEvent({ kind: INVITE_LIST_KIND, content, tags: [], created_at: createdAt });
+    this.lastSignedAt = Math.max(this.lastSignedAt, signed.created_at);
     setHiddenContentCache(signed, plaintext);
     // Registered before the store add: adding our own list re-runs `reconcile`, which must not
     // take this unacknowledged copy for one a relay holds.

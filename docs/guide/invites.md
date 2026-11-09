@@ -184,7 +184,8 @@ community.inviteLinks$.subscribe((links) => console.log(links.size > 0 ? "Public
 - `record(link)` / `tombstone(link)` / `save()`: low-level list edits. `save()` publishes only when the plaintext
   differs from the last list a relay accepted. If the pool throws or no relay accepts it, `client.diagnostics$` reports
   `invite-list-publish` and `dirty$` turns `true`; nothing is retried on its own, so call `save()` again (for example
-  once relays are reachable) to republish the same links and tombstones.
+  once relays are reachable) to republish the same links and tombstones. Overlapping `save()` calls run one after
+  another, each dated after the last, so the newest list wins.
 
 Each `ConcordInviteLink` has `token`, `signerSk`, `signerPubkey`, `communityId`, `url`, `label?`, `channels?`,
 `createdAt` and `expiresAt?` (both Unix seconds), and `revoked`. `token` and `signerSk` are secrets: never publish them.

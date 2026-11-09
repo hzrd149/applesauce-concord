@@ -179,6 +179,8 @@
   be read, instead of publishing a registry that drops your earlier invite links.
 - `ConcordClient` now applies channel keys from a Direct Invite that arrives before you join its community once you join
   it, instead of ignoring that invite.
+- Overlapping `ConcordInviteManager.save()` calls, including those made by quick successive invite creations and
+  revocations, now publish in order so relays keep your newest Invite List.
 
 See the [admin](docs/guide/admin.md), [audio and video](docs/guide/audio-video.md), [client](docs/guide/client.md),
 [messaging](docs/guide/messaging.md) and [storage](docs/guide/storage.md) guides for migration and durability
