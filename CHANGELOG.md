@@ -177,6 +177,8 @@
   reported on `diagnostics$` as `material-persist` instead of surfacing as an unhandled rejection.
 - `admin.registerInviteLink()` and `admin.unregisterInviteLink()` now reject when your existing invite registry cannot
   be read, instead of publishing a registry that drops your earlier invite links.
+- `ConcordClient` now applies channel keys from a Direct Invite that arrives before you join its community once you join
+  it, instead of ignoring that invite.
 
 See the [admin](docs/guide/admin.md), [audio and video](docs/guide/audio-video.md), [client](docs/guide/client.md),
 [messaging](docs/guide/messaging.md) and [storage](docs/guide/storage.md) guides for migration and durability

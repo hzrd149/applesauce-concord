@@ -425,7 +425,8 @@ with your existing attribution, saves your list and returns the existing communi
 
 The client **never auto-joins** a new community from a Direct Invite. It does handle one case automatically: when a
 decrypted Direct Invite targets a community you are **already in** and carries channel keys, those keys are merged into
-the community (`receiveChannelKeys`) and the private channels start syncing.
+the community (`receiveChannelKeys`) and the private channels start syncing. A Direct Invite that arrives before you
+join its community is applied the same way once you join it in this session.
 
 ### `autoUnlock` interplay
 

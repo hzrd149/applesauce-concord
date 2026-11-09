@@ -591,6 +591,7 @@ export class ConcordClient {
     this.invalidateCommunityListPublication();
     this.listSub?.unsubscribe();
     this.directInviteSub?.unsubscribe();
+    this.handledInvites.clear();
     this.autoSaveSub?.unsubscribe();
     this.autoSaveSub = undefined;
     this.inviteWatcher?.dispose();
@@ -683,15 +684,17 @@ export class ConcordClient {
 
   /** Fold a decoded Direct Invite's channel keys into the granting community. Only
    *  communities we're already in are touched — a direct invite to a NEW community
-   *  is a full-join flow left to the app, not an auto-join here. */
+   *  is a full-join flow left to the app, not an auto-join here. An invite for a
+   *  community we have not joined yet stays unhandled, so {@link addCommunity}
+   *  applies it once that community's engine exists. */
   private onDirectInvite(invite: ConcordDirectInvite): void {
     if (this.handledInvites.has(invite.id) || invite.expired()) return;
     const bundle = invite.bundle;
     if (!bundle) return;
-    this.handledInvites.add(invite.id);
     const community = this.communities.get(bundle.community_id);
     if (!community || !bundle.channels?.length) return;
     community.receiveChannelKeys(bundle.channels);
+    this.handledInvites.add(invite.id);
   }
 
   /** The single-community engine for `cid`, or undefined if not joined. */
@@ -976,6 +979,8 @@ export class ConcordClient {
       material.community_id,
       community.state$.subscribe(() => this.emitCommunities()),
     );
+    // Direct Invites that arrived before this community was joined apply now.
+    for (const invite of this.inviteWatcher?.invites$.value ?? []) this.onDirectInvite(invite);
     void community.start();
     this.purgeSchedules.attach(community);
     this.emitCommunities();
