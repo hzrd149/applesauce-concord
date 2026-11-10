@@ -170,7 +170,7 @@
 
 ### Fixed (patch)
 
-- Concord now depends on applesauce 7.1 packages, and its models (`metadata$`, `channels$`, `roles$`, `members$`, chat
+- Concord now depends on applesauce 7.1.1 packages, and its models (`metadata$`, `channels$`, `roles$`, `members$`, chat
   timelines and pins) still update as soon as a rumor arrives instead of adopting 7.1's batched timeline updates.
 - `decodeWrap`, `getWrapRumor` and `getSealRumor` now return `null` for a malformed rumor, so one bad guestbook entry
   can no longer stop a community from syncing its member list.

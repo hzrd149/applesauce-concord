@@ -15,8 +15,9 @@
     "npm:@noble/curves@^2.2.0": "2.4.0",
     "npm:@noble/hashes@^2.2.0": "2.4.0",
     "npm:@scure/base@^2.2.0": "2.4.0",
-    "npm:applesauce-common@^7.1.0": "7.1.0",
-    "npm:applesauce-core@^7.1.0": "7.1.0",
+    "npm:applesauce-common@^7.1.1": "7.1.1",
+    "npm:applesauce-core@^7.1.1": "7.1.1",
+    "npm:applesauce-extra@^7.1.1": "7.1.1_@capacitor+core@8.6.0",
     "npm:applesauce-loaders@^7.1.0": "7.1.0",
     "npm:applesauce-relay@^7.1.0": "7.1.0",
     "npm:applesauce-signers@^7.1.0": "7.1.0_@capacitor+core@8.6.0",
@@ -422,6 +423,9 @@
       "dependencies": [
         "@noble/hashes@2.4.0"
       ]
+    },
+    "@noble/hashes@1.8.0": {
+      "integrity": "sha512-jCs9ldd7NwzpgXDIf6P3+NrHh9/sD6CQdxHyjQI+h/6rDNo88ypBxxz45UDuZHz9r3tNz7N/VInSVoVdtXEI4A=="
     },
     "@noble/hashes@2.0.1": {
       "integrity": "sha512-XlOlEbQcE9fmuXxrVTXCTlG2nlRXa9Rj3rr5Ue/+tX+nmkgbX720YHh0VR3hBF9xDvwnb8D2shVGOwNx+ulArw=="
@@ -862,8 +866,16 @@
         "color-convert"
       ]
     },
-    "applesauce-common@7.1.0": {
-      "integrity": "sha512-mIXJjCEGVXFcXWvd5tOW1YPt1jiBZRxPvkEHlEBe5WeGrv8IT1mgZlYinW87MK/R56BvqhW3VNd+lmCHXWLK5g==",
+    "applesauce-actions@7.1.1": {
+      "integrity": "sha512-RFotjfJP1lWWWpsGv62MANOykIdkQw/PF/GaaovD0naGO2+kvZuA4PwIKZuaQMAGFPvfj9pAZSJhdQBMUpP4ZQ==",
+      "dependencies": [
+        "applesauce-common",
+        "applesauce-core",
+        "rxjs"
+      ]
+    },
+    "applesauce-common@7.1.1": {
+      "integrity": "sha512-aXiG0CL+mtFN0J+BFqA7RanDRk3pCBndQ7DItP+So1pubmlNpzrlxM2z1tAdkqgsYCSUn2+OPdFKEJBMuCl07w==",
       "dependencies": [
         "@noble/hashes@2.4.0",
         "@scure/base@2.4.0",
@@ -874,14 +886,30 @@
         "rxjs"
       ]
     },
-    "applesauce-core@7.1.0": {
-      "integrity": "sha512-PmksW5Pie+hrmOxitRT9U46vmIk/pHm7mdP9AYAQDFZFPBhRim+HmBzmhjLVFicBMGE0l8NCKRp6Go+5NUODEQ==",
+    "applesauce-core@7.1.1": {
+      "integrity": "sha512-mlf9/BXIIkp+1qhMCqwmwTXoxDA4CNC8XuwT7wlrJ+KqXhK3Q1XDB2CWMl65xI5hW3YoPxPyXVOERB8VblvYcg==",
       "dependencies": [
         "fast-deep-equal",
         "hash-sum",
         "nanoid@6.0.2",
         "nostr-tools",
         "rxjs"
+      ]
+    },
+    "applesauce-extra@7.1.1_@capacitor+core@8.6.0": {
+      "integrity": "sha512-RKK132xvSbEzmUEXouqQb4Rc2iyWlCDU3byQ2lLvwz8svyL5EvGrcehxtooJdbzi7eWlzZ7NS/LKXiKNODrXYg==",
+      "dependencies": [
+        "@noble/hashes@2.4.0",
+        "applesauce-core",
+        "rxjs"
+      ],
+      "optionalDependencies": [
+        "applesauce-actions",
+        "applesauce-common",
+        "applesauce-loaders",
+        "applesauce-relay",
+        "applesauce-signers",
+        "blossom-client-sdk"
       ]
     },
     "applesauce-loaders@7.1.0": {
@@ -931,6 +959,12 @@
     },
     "birpc@2.9.0": {
       "integrity": "sha512-KrayHS5pBi69Xi9JmvoqrIgYGDkD6mcSe/i6YKi3w5kekCLzrX4+nawcXqrj2tIp50Kw/mT/s3p+GVK0A0sKxw=="
+    },
+    "blossom-client-sdk@5.1.0": {
+      "integrity": "sha512-LINszlSe2ehQ9yzFdBbdFYKja+UR0YP//66e2XZaAUFRwexb3faRMQ2PArliqoSlrWY6g5kkaCCL58NUxEFfNA==",
+      "dependencies": [
+        "@noble/hashes@1.8.0"
+      ]
     },
     "brace-expansion@5.0.9": {
       "integrity": "sha512-ScQ4IuvIEF1TMlP7Zt+vjJ//9zlPb2SDcxWxM3bk8s6t6GGdJ7KO1dCcTidOPJKePW30LE/2cT7wCyPho9/Wxg==",
@@ -1865,8 +1899,9 @@
       "npm:@noble/curves@^2.2.0",
       "npm:@noble/hashes@^2.2.0",
       "npm:@scure/base@^2.2.0",
-      "npm:applesauce-common@^7.1.0",
-      "npm:applesauce-core@^7.1.0",
+      "npm:applesauce-common@^7.1.1",
+      "npm:applesauce-core@^7.1.1",
+      "npm:applesauce-extra@^7.1.1",
       "npm:applesauce-loaders@^7.1.0",
       "npm:applesauce-relay@^7.1.0",
       "npm:applesauce-signers@^7.1.0",
