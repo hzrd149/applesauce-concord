@@ -753,9 +753,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-09.reactive-pins",
     verdict: "killed",
     mutation: "pin-model-ignores-edits",
-    digest: "c358b268ea9f473a9db8e06a1e9e8d9e3194ef0e3fc58b01fc8d835ad5fd4258",
+    digest: "a1add145a47c1f9ed23570a9aeca119a939b65b798d9ea0cf32ac5b44e467158",
     failing: "ConcordPinsModel > ConcordPinsModel re-emits when a newer Edit arrives",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "00ceaa38355d6d3cbc1f7c859c0e1d5eae71e841",
   },
   {
     row: "PIN-10.collision-re-heal",
@@ -1308,10 +1308,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "DEC-04.banned-self-delete",
     verdict: "killed",
     mutation: "ban-self-delete-ignored-by-upkeep",
-    digest: "9d6f33282d0cf30cceaa05ba9058baa3bd579d6d301d7da7ce771ad3730a0867",
+    digest: "99dacfff7e8e80176d8dfd68d7b0e4e103dfc8dada515003e447e37fc6c00450",
     failing:
       "banned pinners (DEC-04, D-16) > a banned author's own deletion of a pinned message still hides it and is upkept once (D-16)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "00ceaa38355d6d3cbc1f7c859c0e1d5eae71e841",
   },
   {
     row: "DEC-04.fallback-no-republish",
