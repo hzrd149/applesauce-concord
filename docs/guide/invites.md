@@ -12,7 +12,7 @@ The recommended flow goes through the client and community handles:
 
 - **Create and share a link:** `client.invites.create(communityId, { base, ... })`, then share `invite.url`.
 - **Accept a link:** `client.joinByLink(url)`.
-- **Accept a Direct Invite:** read `client.directInviteWatcher.invites$`, then `client.joinByBundle(invite.bundle)`.
+- **Accept a Direct Invite:** read `client.directInvites$`, then `client.joinByBundle(invite.bundle)`.
 - **Revoke a link:** `client.invites.revoke(tokenOrLink)`, which also works after you have left the community.
 - **Hand private-channel keys to a member:** `community.grantChannelAccess(channelIds, pubkey)`.
 
@@ -239,7 +239,8 @@ them against `unixNow()` or `Math.floor(Date.now() / 1000)`, never against `Date
   rendered.
 - Nothing auto-revokes an expired link. The bundle stays on relays and the entry stays in `live$`. Revoke it if you want
   it gone.
-- `InviteWatcher.invites$` hides expired Direct Invites, and `ConcordDirectInvite.expired(now?)` checks one.
+- `client.directInvites$` keeps expired Direct Invites out of `invites` (they stay in `all`), and
+  `ConcordDirectInvite.expired(now?)` checks one.
 
 ## Refreshing bundles
 
@@ -352,74 +353,60 @@ A Direct Invite is a standard NIP-59 gift wrap (kind `1059`) addressed to the in
 `["p", recipient]` and an index tag `["k", "3313"]`, and may carry a NIP-40 `expiration`. There is no link signer or
 token and nothing to revoke: once sent, the recipient holds the bundle.
 
-### The watcher
+### Reading Direct Invites
 
-`ConcordClient` starts an `InviteWatcher` during `start()` (`watchDirectInvites` defaults to `true`). If you turned that
-off, call `client.startDirectInviteWatcher()`, which is idempotent. Reach the watcher through
-`client.directInviteWatcher` or the reactive `client.directInviteWatcher$`.
+During `start()` the client folds the user's gift wrap inbox into `client.directInvites$`, a `ConcordDirectInvites`
+value:
 
-The watcher reads through an `applesauce-extra` `GiftWrapReceiver`, which loads the inbox history, stays live, answers a
-relay's auth challenge with your key only when that relay refuses a read, and decrypts wraps with a bounded number of
-concurrent signer requests. By default the watcher creates its own receiver that reads your NIP-17 DM relays (kind
-`10050`), your NIP-65 inboxes and the client's `relays`, plus any `extraRelays`. Channel grants from co-members land on
-the community relays, so those fallback relays matter. It requests only `{ kinds: [1059], "#p": [me], "#k": ["3313"] }`,
-and the watcher re-checks every wrap locally and rejects any whose decrypted plaintext exceeds the envelope cap.
+- `pending`: locked wraps indexed as Direct Invites that are not dismissed. Counting them never touches the signer.
+- `invites`: decrypted invites with a valid bundle that are neither dismissed nor expired.
+- `all`: every decrypted valid invite, including dismissed and expired ones.
+- `dismissed`: the dismissed wrap and invite ids.
+
+Reading goes through an `applesauce-extra` `GiftWrapReceiver`, exposed as `client.giftWrapReceiver`. It loads the inbox
+history, stays live, answers a relay's auth challenge with your key only when that relay refuses a read, and bounds
+concurrent signer requests. Unless you share your own receiver (below), the client creates one that reads your NIP-17 DM
+relays (kind `10050`), your NIP-65 inboxes and the client's `relays`, plus any `extraRelays`, requesting only
+`{ kinds: [1059], "#p": [me], "#k": ["3313"] }`. Channel grants from co-members land on the community relays, so the
+client's relays matter. Every wrap is re-checked locally, and one whose decrypted plaintext exceeds the envelope cap is
+never listed. With `watchDirectInvites: false` the receiver is created but not started; call
+`client.giftWrapReceiver.start()` when you want it to read.
 
 ```ts
 import type { ConcordClient } from "@applesauce/concord/client";
-import { getRumorGiftWraps } from "applesauce-common/helpers/gift-wrap";
 
 declare const client: ConcordClient;
 
-client.startDirectInviteWatcher(); // no-op if already running
-const watcher = client.directInviteWatcher!;
-
-// Locked wraps waiting for the user. Counting them never touches the signer.
-watcher.pendingCount$.subscribe((n) => console.log(`${n} invites waiting`));
+client.directInvites$.subscribe(({ pending }) => console.log(`${pending.length} invites waiting`));
 
 // Decrypt them when the user opens the inbox (prompts a NIP-07/NIP-46 signer once per wrap).
-await watcher.readPending();
+await client.readPendingDirectInvites();
 
-watcher.invites$.subscribe(async (invites) => {
+client.directInvites$.subscribe(async ({ invites }) => {
   for (const invite of invites) {
-    const bundle = invite.bundle!; // invites$ only contains valid, unexpired, undismissed invites
+    const bundle = invite.bundle!; // invites only holds valid, unexpired, undismissed invites
     if (client.getCommunity(bundle.community_id)) continue; // already a member
 
-    console.log(`${invite.inviter} invited you to ${bundle.name}`);
-    if (confirm(`Join ${bundle.name}?`)) {
-      await client.joinByBundle(bundle);
-    } else {
-      // dismiss() takes the gift wrap (or its id), not the rumor
-      const wrap = getRumorGiftWraps(invite.rumor)[0];
-      if (wrap) await watcher.dismiss(wrap);
-    }
+    if (confirm(`Join ${bundle.name}?`)) await client.joinByBundle(bundle);
+    else await client.dismissDirectInvite(invite);
   }
 });
 ```
 
-`InviteWatcher` surface:
+Direct Invite methods on the client, all of which need a started client:
 
-- `pending$` / `pendingCount$`: locked, undismissed Direct Invite wraps.
-- `invites$`: decrypted, valid `ConcordDirectInvite`s, minus dismissed and expired ones.
-- `allInvites$`: every decrypted valid invite, including dismissed and expired ones.
-- `wraps$`, `dismissed$`, `relays$`, `status$`: raw wraps, dismissed wrap ids, inbox relays in use, and progress text
-  (`""` when idle).
-- `readPending()`: decrypt every pending wrap. Returns the newly unlocked invites.
-- `decrypt(wrapOrId)` / `decryptAll()`: decrypt one wrap / every wrap including dismissed ones.
-- `lock(wrapOrId)`: drop the plaintext, moving the wrap back to `pending$`. A receiver with a decryption cache can
-  restore it, so use `dismiss` to hide an invite reliably.
-- `dismiss` / `restore` / `clearDismissed` / `isDismissed`: local, persisted hiding (via `ConcordStorage`). Nothing is
-  deleted from relays.
-- `refresh()`, `ingest(event)`, `ingestMany(events)`: reconcile the whole inbox history again / feed wraps from another
-  source.
-- `receiver`: the `GiftWrapReceiver` in use, for its `authRequests$`, `decryptionState$` or `errors$`.
-- `start()` / `stop()` / `dispose()`: lifecycle. `stop()` pauses; `dispose()` is final.
+- `readPendingDirectInvites()`: decrypt every pending wrap, one signer request at a time. Returns the newly unlocked
+  invites; wraps that fail stay pending.
+- `unlockDirectInvite(wrapOrId)`: decrypt one wrap. Returns the invite, or `undefined` when the wrap is not a valid
+  Direct Invite, and rejects when the signer refuses.
+- `dismissDirectInvite(target)` / `restoreDirectInvite(target?)`: hide or show an invite by its wrap, wrap id, invite or
+  invite id, persisted in `ConcordStorage`. Dismissing an invite also hides copies of it in other wraps, and nothing is
+  deleted from relays. `restoreDirectInvite()` without a target restores every dismissal.
 
-A standalone `new InviteWatcher({ signer, pool, ... })` is also available. Its options include `inboxRelays` (to
-override discovery), `relays` (fallbacks), `extraRelays`, `scanUntagged` (also read every `#p=me` wrap for invites sent
-without the `k` tag), `autoDecrypt`, `requestTimeout` (cache and discovery timeout, default 10 s), `cursorKey`,
-`receiver` (a shared receiver, below) and `receiverOptions` (`decryptionCache`, `processingStore`, `cacheRequest`,
-concurrency, timeout and retry settings for the receiver it creates). `overlapSeconds` is deprecated and ignored.
+To fold Direct Invites without the client, use `ConcordDirectInvitesModel(pubkey, dismissed$)` from
+`@applesauce/concord/models` on the store that holds the wraps. It emits validated rumors; cast them with
+`castEvent(rumor, ConcordDirectInvite, store)`. `getDirectInviteRumor(wrap)` from `@applesauce/concord/helpers` checks
+one unlocked wrap.
 
 ### Sharing a gift wrap receiver
 
@@ -435,13 +422,14 @@ const client = new ConcordClient({ signer, pool, eventStore, relays: clientRelay
 await receiver.start();
 ```
 
-The receiver must use the client's `eventStore` and belong to the signer's pubkey. Your app owns it: the watcher never
+The receiver must use the client's `eventStore` and belong to the signer's pubkey. Your app owns it: the client never
 starts, stops or disposes it, and its relays and `autoUnlock` setting apply instead of the client's. Add the client's
-`relays` to its `extraRelays` so channel grants from co-members are read. The watcher picks Direct Invites out of every
-wrap the receiver decrypts, so an invite unlocked by the messages client shows up in `invites$` too.
+`relays` to its `extraRelays` so channel grants from co-members are read. Every wrap the receiver decrypts is checked
+for a Direct Invite, so an invite unlocked by the messages client shows up in `directInvites$` too, even one sent
+without the `k` tag.
 
-`ConcordDirectInvite` (the cast of the unwrapped rumor) exposes `inviter` (the seal author, cryptographically bound),
-`bundle` (validated, or `undefined`), `valid`, `communityId`, `expiresAt` and `expired(now?)`.
+Without a shared receiver, `giftWrapReceiverOptions` configures the client's own, for example a `decryptionCache` or
+`processingStore` so invites are not decrypted again after a reload.
 
 ### Accepting
 
@@ -461,14 +449,15 @@ join its community is applied the same way once you join it in this session.
 
 - **`autoUnlock: false`**
   - Invite List (`client.invites`): stays locked until `client.invites.unlock()`.
-  - Direct Invites (`InviteWatcher`): wraps are fetched but stay in `pending$` until `readPending()` / `decrypt()`.
+  - Direct Invites: wraps are fetched but stay in `directInvites$.pending` until `readPendingDirectInvites()` or
+    `unlockDirectInvite()`.
 - **`autoUnlock: true`**
   - Invite List (`client.invites`): decrypted as it arrives (one attempt per event).
-  - Direct Invites (`InviteWatcher`): decrypted on arrival (`autoDecrypt`), so channel grants apply without any user
-    action.
+  - Direct Invites: decrypted on arrival by the client's own receiver, so channel grants apply without any user action.
+    A shared receiver follows its own `autoUnlock` setting.
 
 With `autoUnlock: false`, channel grants for communities you are already in only take effect after the app unlocks the
-pending wraps. Call `readPending()` at a sensible moment, such as when the user opens the app or the inbox.
+pending wraps. Call `readPendingDirectInvites()` at a sensible moment, such as when the user opens the app or the inbox.
 
 ## Private-channel invites
 

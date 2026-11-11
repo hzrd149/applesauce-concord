@@ -36,7 +36,7 @@ export * from "./sync.ts";
 /** Verified receive boundaries for manual consumers before retaining wire events or decoded rumors. */
 export { decodeReceivedWrap, verifyReceiveEnvelope } from "./receive.ts";
 export * from "./channel-sync.ts";
-export * from "./invite-watcher.ts";
+export type { ConcordDirectInvites, ConcordGiftWrapReceiverOptions } from "./direct-invites.ts";
 export * from "./invite-manager.ts";
 export * from "./private-channel.ts";
 export * from "./admin.ts";

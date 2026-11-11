@@ -38,7 +38,7 @@ import {
   timeout,
 } from "rxjs";
 import { type Debugger, EventStore, mapEventsToTimeline } from "applesauce-core";
-import { castUser, type User } from "applesauce-core/casts";
+import { castEvent, castUser, type User } from "applesauce-core/casts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { unixNow } from "applesauce-core/helpers/time";
 import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
@@ -76,9 +76,18 @@ import {
 import { ExtraRelays, type ExtraRelaysOption } from "../helpers/relays.ts";
 import { joinCommunity, leaveCommunity, refreshCommunity } from "../operations/community-list.ts";
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
-import { InviteWatcher } from "./invite-watcher.ts";
 import type { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
-import type { ConcordDirectInvite } from "../casts/direct-invite.ts";
+import { ConcordDirectInvite } from "../casts/direct-invite.ts";
+import { ConcordDirectInvitesModel } from "../models/direct-invites.ts";
+import { type DirectInviteRumor, getDirectInviteRumor } from "../helpers/direct-invite.ts";
+import {
+  type ConcordDirectInvites,
+  type ConcordGiftWrapReceiverOptions,
+  createDirectInviteReceiver,
+  EMPTY_DIRECT_INVITES,
+  loadDismissedInvites,
+  saveDismissedInvites,
+} from "./direct-invites.ts";
 import { ConcordInviteManager } from "./invite-manager.ts";
 import type {
   CommunityListCommunity,
@@ -131,7 +140,7 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   /** Automatically decrypt (unlock) the user's self-encrypted events with their signer: the
    *  Community fragments and legacy/Invite lists (kind 33302/13302/13303) as they arrive, and incoming Direct Invites.
    *  Defaults to `false` so the signer isn't invoked without intent — the app unlocks on demand
-   *  (`.unlock(signer)` on the exposed cast, {@link InviteWatcher.readPending}). Community-plane
+   *  (`.unlock(signer)` on the exposed cast, {@link ConcordClient.readPendingDirectInvites}). Community-plane
    *  decryptions (derived group keys, no prompt) always happen automatically regardless. */
   autoUnlock?: boolean;
   /** Automatically publish updated kind-33302 fragments after a sync when the community list has
@@ -144,16 +153,19 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
    *  repairs residue an interrupted repack left (duplicate or dormant fragments) once the List is complete and decrypted;
    *  otherwise residue is reported on {@link diagnostics$} and repaired by the next save, join or leave. */
   autoSaveCommunityList?: boolean;
-  /** Watch the user's inbox for CORD-05 Direct Invites (community + private-channel invites) during
-   *  {@link start}. Defaults to `true`. Discovery is read-only — the watcher never touches the user's
-   *  signer unless {@link autoUnlock} is on (which gates its auto-decrypt / NIP-42 auth); otherwise
-   *  invites stay pending until the app calls {@link InviteWatcher.readPending}. */
+  /** Start reading the user's inbox for CORD-05 Direct Invites (community + private-channel invites) during
+   *  {@link start}. Defaults to `true`. Reading never decrypts unless {@link autoUnlock} is on; otherwise invites stay
+   *  pending until the app calls {@link ConcordClient.readPendingDirectInvites}. When off, start the receiver later
+   *  with `client.giftWrapReceiver.start()`. Ignored with a shared {@link giftWrapReceiver}, which the app starts. */
   watchDirectInvites?: boolean;
   /** An app-owned gift wrap receiver for the user's inbox, such as the one an app shares with its NIP-17 messages
    *  client, so Direct Invites are read from it instead of a separate `#k:3313` receiver. The app starts, stops and
    *  configures it, and should add this client's `relays` to its `extraRelays` so channel grants from co-members are
    *  read. It must use this client's `eventStore` and the signer's pubkey. */
   giftWrapReceiver?: GiftWrapReceiver;
+  /** Settings for the receiver the client creates when no {@link giftWrapReceiver} is given, such as a
+   *  `decryptionCache` or `processingStore` so invites are not decrypted again after a reload. */
+  giftWrapReceiverOptions?: ConcordGiftWrapReceiverOptions;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
   logger?: Debugger;
 }
@@ -170,11 +182,7 @@ export class ConcordClient {
    *  `applesauce:concord` module base (D-01/D-02). One client per session, so
    *  no per-instance id suffix at this level (unlike `ConcordCommunity`). */
   private readonly log: Debugger;
-  /** The `:invite` sub-logger, derived ONCE in the constructor and reused at
-   *  every site that hands a logger to the invite manager/watcher — a fixed
-   *  namespace, so a single field replaces what would otherwise be a repeated
-   *  `this.log.extend("invite")` at each construction site (constructor +
-   *  {@link ensureInviteWatcher}). */
+  /** The `:invite` sub-logger, derived ONCE in the constructor and handed to the invite manager. */
   private readonly inviteLog: Debugger;
   private readonly diagnostics: DiagnosticsSink;
   /** Typed background failures from this client, its invite manager and Direct Invite watcher, and every community
@@ -194,14 +202,12 @@ export class ConcordClient {
   /** A flat snapshot of the manager's status (lifecycle + aggregate sync/connection
    *  across every joined community), for UI to react to as one value. */
   readonly status$: Observable<ConcordClientStatus>;
-  /** The active Direct Invite inbox watcher, or `undefined` before it starts. Reactive so UI can
-   *  subscribe to its {@link InviteWatcher.pendingCount$} once it exists (see
-   *  {@link watchDirectInvites} / {@link startDirectInviteWatcher}). It answers a gating inbox
-   *  relay's refusal of one of its own reads with the user's key on demand — there is no
-   *  separate proactive-auth entry point to watch or call. */
-  readonly directInviteWatcher$: BehaviorSubject<InviteWatcher | undefined> = new BehaviorSubject<
-    InviteWatcher | undefined
-  >(undefined);
+  /** The user's CORD-05 §6 Direct Invites, empty until {@link start} and after {@link stop}: locked invites waiting to
+   *  be unlocked, decrypted valid invites and the dismissed ids. Decrypted channel grants for joined communities are
+   *  applied automatically; joining a new community is left to the app ({@link joinByBundle}). */
+  readonly directInvites$: BehaviorSubject<ConcordDirectInvites> = new BehaviorSubject<ConcordDirectInvites>(
+    EMPTY_DIRECT_INVITES,
+  );
   /** The user's public invite-link manager (private kind-13303 list + community invite creation). */
   readonly invites: ConcordInviteManager;
 
@@ -220,8 +226,8 @@ export class ConcordClient {
   private readonly pool: RelayPool;
   /** The user's own auth handler — built ONCE here (never per call, D-08) and threaded
    *  into {@link invites} and every {@link ConcordCommunity} this client constructs
-   *  ({@link addCommunity}). Answers only the resolved user pubkey; `InviteWatcher`
-   *  builds its own SEPARATE instance (D-09) rather than sharing this one. */
+   *  ({@link addCommunity}). Answers only the resolved user pubkey; the Direct Invite receiver
+   *  answers its own reads' refusals itself (D-09) rather than sharing this one. */
   private readonly userOnAuthRequired: RelayAuthHandler;
   private readonly eventStore: EventStore;
   private readonly storage: ConcordStorage;
@@ -243,7 +249,14 @@ export class ConcordClient {
   private readonly autoUnlock: boolean;
   private readonly autoSaveCommunityList: boolean;
   private readonly watchDirectInvites: boolean;
-  private readonly giftWrapReceiver?: GiftWrapReceiver;
+  private readonly giftWrapReceiverOptions?: ConcordGiftWrapReceiverOptions;
+  /** The Direct Invite receiver: the app's shared one, or the client's own once {@link start} knows the pubkey. */
+  private receiver?: GiftWrapReceiver;
+  /** Whether {@link receiver} was created by this client, which then owns its lifecycle. */
+  private readonly ownsReceiver: boolean;
+  private receiverErrorsSub?: Subscription;
+  /** Dismissed Direct Invite wrap and invite ids, restored on {@link start} and persisted on change. */
+  private readonly dismissedInvites = new BehaviorSubject<ReadonlySet<string>>(new Set());
   /** The logged-in user as a cast over the shared event store — the source of the exposed
    *  `communityList$` / `inviteList$` observables. Undefined until {@link start} resolves the
    *  pubkey; the exposed getters switch onto it reactively, so they never throw pre-start. */
@@ -313,12 +326,11 @@ export class ConcordClient {
    *  {@link autoSaveCommunityList} is on (created after hydration in {@link start}). */
   private autoSaveSub?: Subscription;
   private listSub?: Subscription;
-  /** Watches the user's gift-wrap inbox for CORD-05 §6 Direct Invites — the delivery
-   *  channel for private-channel grants ({@link ConcordCommunity.grantChannelAccess}). */
-  private inviteWatcher?: InviteWatcher;
+  /** Folds the user's gift-wrap inbox into {@link directInvites$} — the delivery channel for
+   *  private-channel grants ({@link ConcordCommunity.grantChannelAccess}). */
   private directInviteSub?: Subscription;
   /** Direct-invite rumor ids already folded into a community, so a re-emit (the
-   *  watcher republishes its full list on every change) doesn't re-merge. */
+   *  inbox republishes its full list on every change) doesn't re-merge. */
   private readonly handledInvites = new Set<string>();
   /** List event ids we've already auto-unlocked — the cast re-emits several times per event
    *  (outbox/replaceable churn), so we prompt the user's signer at most once per event id. */
@@ -398,7 +410,9 @@ export class ConcordClient {
     this.autoUnlock = options.autoUnlock ?? false;
     this.autoSaveCommunityList = options.autoSaveCommunityList ?? false;
     this.watchDirectInvites = options.watchDirectInvites ?? true;
-    this.giftWrapReceiver = options.giftWrapReceiver;
+    this.receiver = options.giftWrapReceiver;
+    this.ownsReceiver = !options.giftWrapReceiver;
+    this.giftWrapReceiverOptions = options.giftWrapReceiverOptions;
     // Built ONCE, before the invite manager is constructed, so it can be threaded in —
     // a thunk (never `this.pubkey`, which throws pre-start) so it resolves to `undefined`
     // and no-ops until `start()` sets `this.user$` (D-08).
@@ -524,6 +538,9 @@ export class ConcordClient {
     this.phase$.next("starting");
     this.log("start requested");
     if (!this.user$.value) this.user$.next(castUser(await this.signer.getPublicKey(), this.eventStore));
+    if (this.receiver && this.receiver.pubkey !== this.pubkey) {
+      throw new Error("giftWrapReceiver belongs to another account");
+    }
     // Restore memberships from the local mirror first (instant, offline-safe),
     // then reconcile with the relay-published Community List (kind 13302).
     await this.loadMirror();
@@ -565,9 +582,8 @@ export class ConcordClient {
     if (!live()) return;
     await this.invites.start(this.requireUser());
     if (!live()) return;
-    if (this.watchDirectInvites) {
-      this.startDirectInviteWatcher();
-    }
+    await this.startDirectInvites();
+    if (!live()) return;
     // Epoch catch-ups publish only with autoSave on: the debounced flush is wired once the remote copy is merged,
     // so a dirty flag raised during the sync is replayed to it and flushed once. Whatever autoSave is set to, a
     // join or leave that the completed relay copy lacks (a held save, D-15/D-26) is published once below, and the
@@ -578,11 +594,10 @@ export class ConcordClient {
     this.log("start complete communities=%d", this.communities.size);
   }
 
-  /** Pause: tears down the running community engines and the invite watcher
-   *  instance, restartable via {@link start}. This client's and the invite
-   *  manager's extras holders stay subscribed to the app-supplied `extraRelays`
-   *  source; the invite watcher instance is disposed and rebuilt by the next
-   *  `start()`. {@link dispose} releases the rest. */
+  /** Pause: tears down the running community engines and stops the client's own Direct Invite
+   *  receiver, restartable via {@link start}. This client's and the invite manager's extras
+   *  holders stay subscribed to the app-supplied `extraRelays` source; {@link dispose} releases
+   *  the rest. A shared `giftWrapReceiver` is never stopped. */
   stop(): void {
     this.listDuties.cancelAll("stop");
     this.listLane?.close(); // cancels its read and clears the read evidence: the next lifecycle completes its own
@@ -602,13 +617,13 @@ export class ConcordClient {
     this.invalidateCommunityListPublication();
     this.listSub?.unsubscribe();
     this.directInviteSub?.unsubscribe();
+    this.directInviteSub = undefined;
     this.handledInvites.clear();
+    if (this.ownsReceiver) this.receiver?.stop();
+    this.directInvites$.next(EMPTY_DIRECT_INVITES);
     this.autoSaveSub?.unsubscribe();
     this.autoSaveSub = undefined;
-    this.inviteWatcher?.dispose();
     this.invites.stop();
-    this.inviteWatcher = undefined;
-    this.directInviteWatcher$.next(undefined);
     for (const sub of this.stateSubs.values()) sub.unsubscribe();
     this.stateSubs.clear();
     this.purgeSchedules.detachAll();
@@ -629,23 +644,12 @@ export class ConcordClient {
     this.stop();
     this.purgeSchedules.clear();
     this.listDuties.dispose();
+    if (this.ownsReceiver) this.receiver?.dispose();
+    this.receiverErrorsSub?.unsubscribe();
     this.extras.dispose();
     this.invites.dispose();
     this.diagnostics.complete();
     this.listChanged$.complete(); // memberships$ completes with the client (IN-03)
-  }
-
-  /**
-   * Start watching the user's gift-wrap inbox for CORD-05 §6 Direct Invites and
-   * fold any private-channel grants ({@link ConcordCommunity.grantChannelAccess})
-   * into the matching community. Shares the client's pool/store/auth; listens on
-   * the user's NIP-17 inboxes plus the shared community relays (the fallback),
-   * where a co-member's grant lands. Idempotent (guards against double-start). Throws
-   * {@link ConcordClientDisposedError} after {@link dispose}.
-   */
-  startDirectInviteWatcher(): void {
-    if (this.disposed) throw new ConcordClientDisposedError();
-    this.ensureInviteWatcher();
   }
 
   /**
@@ -659,39 +663,134 @@ export class ConcordClient {
     return this.purgeSchedules.set(options, this.communities.values());
   }
 
-  /** The active direct-invite inbox watcher, if {@link watchDirectInvites} or
-   *  {@link startDirectInviteWatcher} has started it. Prefer {@link directInviteWatcher$} in UI. */
-  get directInviteWatcher(): InviteWatcher | undefined {
-    return this.inviteWatcher;
+  /** The gift wrap receiver Direct Invites are read through: the shared `giftWrapReceiver`, or the client's own
+   *  `#k:3313` receiver once {@link start} has resolved the user. Use it for `authRequests$`, `decryptionState$`,
+   *  `loadHistory()`, or `start()` when {@link watchDirectInvites} was off. */
+  get giftWrapReceiver(): GiftWrapReceiver | undefined {
+    return this.receiver;
   }
 
-  /** Creates the direct-invite watcher on first use and wires its invites into community
-   *  joins. Idempotent, so the auto-start path and an explicit call cannot produce two. */
-  private ensureInviteWatcher(): void {
-    if (this.inviteWatcher) return;
-    this.inviteWatcher = new InviteWatcher({
-      signer: this.signer,
-      pool: this.pool,
-      eventStore: this.eventStore,
-      receiver: this.giftWrapReceiver,
-      storage: this.storage,
-      relays: this.defaultRelays,
-      extraRelays: this.extraRelaysOption,
-      // One gate, mirroring the client's `autoUnlock`: whether incoming Direct Invites are
-      // decrypted automatically. Off by default so the app decrypts on demand via the exposed
-      // watcher (`readPending`). The watcher answers a gating inbox relay's refusal of one of
-      // its own reads with the user's key on demand — there is no separate auth gate here.
-      autoDecrypt: this.autoUnlock,
-      onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
-      logger: this.inviteLog,
-    });
-    this.directInviteSub = this.inviteWatcher.invites$.subscribe((invites) => {
-      for (const invite of invites) this.onDirectInvite(invite);
-    });
-    this.directInviteWatcher$.next(this.inviteWatcher);
-    void this.inviteWatcher.start().catch((error) => {
-      this.diagnostics.report({ stage: "invite-watcher-start", error });
-    });
+  /**
+   * Decrypts one Direct Invite wrap with the user's signer and returns the invite, or `undefined` when the wrap is
+   * not a valid Direct Invite. The invite also appears on {@link directInvites$}.
+   * @throws {ConcordClientNotStartedError} before {@link start} or after {@link stop}
+   * @throws if the receiver cannot decrypt the wrap, for example because the signer refused
+   */
+  async unlockDirectInvite(wrap: NostrEvent | string): Promise<ConcordDirectInvite | undefined> {
+    this.assertStarted();
+    const event = typeof wrap === "string" ? this.eventStore.getEvent(wrap) : wrap;
+    if (!event) return undefined;
+    await this.ensureReceiver().unlock(event);
+    return this.castDirectInvite(getDirectInviteRumor(event));
+  }
+
+  /**
+   * Decrypts every pending Direct Invite, one signer request at a time, so the app can show them for the user to
+   * accept. Wraps that fail to decrypt stay pending. Returns the newly unlocked invites.
+   * @throws {ConcordClientNotStartedError} before {@link start} or after {@link stop}
+   */
+  async readPendingDirectInvites(): Promise<ConcordDirectInvite[]> {
+    this.assertStarted();
+    const invites: ConcordDirectInvite[] = [];
+    for (const wrap of this.directInvites$.value.pending) {
+      try {
+        const invite = await this.unlockDirectInvite(wrap);
+        if (invite) invites.push(invite);
+      } catch (error) {
+        if (!this.started) throw error;
+      }
+    }
+    return invites;
+  }
+
+  /**
+   * Hides a Direct Invite locally by its wrap, wrap id, invite or invite id, and persists that choice. Nothing is
+   * deleted from any relay, and dismissing an invite also hides copies of it in other wraps. A failed write is
+   * reported on {@link diagnostics$} as `direct-invite-dismissed-persist`.
+   * @throws {ConcordClientNotStartedError} before {@link start} or after {@link stop}
+   */
+  async dismissDirectInvite(target: string | { id: string }): Promise<void> {
+    this.assertStarted();
+    const dismissed = new Set(this.dismissedInvites.value);
+    dismissed.add(typeof target === "string" ? target : target.id);
+    await this.saveDismissed(dismissed);
+  }
+
+  /**
+   * Undoes {@link dismissDirectInvite} for the same target, or every dismissal when called without one.
+   * @throws {ConcordClientNotStartedError} before {@link start} or after {@link stop}
+   */
+  async restoreDirectInvite(target?: string | { id: string }): Promise<void> {
+    this.assertStarted();
+    const dismissed = new Set(this.dismissedInvites.value);
+    if (target === undefined) dismissed.clear();
+    else dismissed.delete(typeof target === "string" ? target : target.id);
+    await this.saveDismissed(dismissed);
+  }
+
+  private async saveDismissed(dismissed: ReadonlySet<string>): Promise<void> {
+    this.dismissedInvites.next(dismissed);
+    try {
+      await saveDismissedInvites(this.storage, this.pubkey, dismissed);
+    } catch (error) {
+      this.diagnostics.report({ stage: "direct-invite-dismissed-persist", error });
+    }
+  }
+
+  /** The Direct Invite receiver, creating the client's own on first use once the pubkey is known. */
+  private ensureReceiver(): GiftWrapReceiver {
+    if (!this.receiver) {
+      const receiver = createDirectInviteReceiver({
+        pubkey: this.pubkey,
+        signer: this.signer,
+        pool: this.pool,
+        eventStore: this.eventStore,
+        relays: this.defaultRelays,
+        extraRelays: this.extras.relays$,
+        // Off by default so the app decrypts on demand (readPendingDirectInvites). Relay auth is
+        // answered with the user's key only when one of the receiver's own reads is refused.
+        autoUnlock: this.autoUnlock,
+        options: this.giftWrapReceiverOptions,
+      });
+      this.receiverErrorsSub = receiver.errors$.subscribe(({ error }) =>
+        this.diagnostics.report({ stage: "direct-invite-receive", error })
+      );
+      this.receiver = receiver;
+    }
+    return this.receiver;
+  }
+
+  /** Restores dismissals, folds the user's inbox into {@link directInvites$} and, when watching, starts the client's
+   *  own receiver. A shared receiver is the app's to start. */
+  private async startDirectInvites(): Promise<void> {
+    const pubkey = this.pubkey;
+    this.dismissedInvites.next(await loadDismissedInvites(this.storage, pubkey));
+    const receiver = this.ensureReceiver();
+
+    this.directInviteSub = this.eventStore
+      .model(ConcordDirectInvitesModel, pubkey, this.dismissedInvites)
+      .subscribe((inbox) => {
+        const cast = (rumor: DirectInviteRumor) => castEvent(rumor, ConcordDirectInvite, this.eventStore);
+        const directInvites: ConcordDirectInvites = {
+          pending: inbox.pending,
+          invites: inbox.invites.map(cast),
+          all: inbox.all.map(cast),
+          dismissed: inbox.dismissed,
+        };
+        this.directInvites$.next(directInvites);
+        for (const invite of directInvites.invites) this.onDirectInvite(invite);
+      });
+
+    if (this.ownsReceiver && this.watchDirectInvites) {
+      receiver.start().catch((error) => this.diagnostics.report({ stage: "direct-invite-receive", error }));
+    }
+  }
+
+  /** Casts a validated Direct Invite rumor with this client's store. */
+  private castDirectInvite(rumor: DirectInviteRumor | undefined): ConcordDirectInvite | undefined {
+    if (!rumor) return undefined;
+    const invite = castEvent(rumor, ConcordDirectInvite, this.eventStore);
+    return invite.valid ? invite : undefined;
   }
 
   /** Fold a decoded Direct Invite's channel keys into the granting community. Only
@@ -817,7 +916,7 @@ export class ConcordClient {
   /**
    * Accept a Direct Invite bundle, validating it before joining (CORD-05 §6). For a community already joined it
    * re-publishes the user's guestbook Join, saves the list and returns the existing engine, so calling it again
-   * finishes a failed join (D-34); {@link InviteWatcher} handles channel grants for communities already joined.
+   * finishes a failed join (D-34); {@link directInvites$} handles channel grants for communities already joined.
    */
   async joinByBundle(bundle: InviteBundle): Promise<ConcordCommunity> {
     this.assertStarted();
@@ -992,7 +1091,7 @@ export class ConcordClient {
       community.state$.subscribe(() => this.emitCommunities()),
     );
     // Direct Invites that arrived before this community was joined apply now.
-    for (const invite of this.inviteWatcher?.invites$.value ?? []) this.onDirectInvite(invite);
+    for (const invite of this.directInvites$.value.invites) this.onDirectInvite(invite);
     void community.start();
     this.purgeSchedules.attach(community);
     this.emitCommunities();

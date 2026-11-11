@@ -49,8 +49,8 @@ Use `accessible` to grey out channels the user cannot read or post in. To create
   in one of three ways:
   - in the invite bundle you joined with (see [Invites](./invites)),
   - in a Direct Invite from a member with `MANAGE_CHANNELS` (`community.grantChannelAccess(...)`). `ConcordClient`
-    merges these keys automatically once the invite has been decrypted (with `autoUnlock`, or after the app calls the
-    watcher's `readPending`),
+    merges these keys automatically once the invite has been decrypted (with `autoUnlock`, or after the app calls
+    `client.readPendingDirectInvites()`),
   - by minting it yourself when you create the channel.
 
 The community starts a background sync for each private channel it holds a key for. Private channels follow their own

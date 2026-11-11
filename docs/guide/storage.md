@@ -16,9 +16,9 @@ const client = new ConcordClient({
 
 All three options are optional, and the same three options exist on `ConcordCommunityOptions`. `ConcordClient` passes
 its `storage`, `uploader` and `storeFactory` through to every community it starts. A standalone `ConcordCommunity` uses
-`storage` only for pending Refounding records; the membership mirror and direct-invite cursors are written by
-`ConcordClient` and its `InviteWatcher`. The options are typed by the interfaces below, which are exported from
-`@applesauce/concord` and `@applesauce/concord/client`.
+`storage` only for pending Refounding records; the membership mirror and dismissed Direct Invites are written by
+`ConcordClient`. The options are typed by the interfaces below, which are exported from `@applesauce/concord` and
+`@applesauce/concord/client`.
 
 ## The `Storage` namespace
 
@@ -90,9 +90,10 @@ How the client uses these:
   does not keep an ordinary leave from reaching your other devices. A very large list on a small quota is the case where
   a join is most likely to need a repack, so free storage space to let it through. The key starts with `concord:`, so
   the logout step below removes it. See [Fragments survive restarts](./client#managing-memberships).
-- **Direct-invite keys.** Only dismissed invite ids are stored. The prefix can be overridden with the `cursorKey` option
-  on a standalone `InviteWatcher`. Decryption progress and plaintext are not persisted unless you pass the watcher a
-  `receiverOptions.processingStore` or `receiverOptions.decryptionCache`, or share a receiver that has them.
+- **Dismissed Direct Invites.** Only dismissed wrap and invite ids are stored, under
+  `concord:direct-invites:<pubkey>:dismissed`. Decryption progress and plaintext are not persisted unless you pass the
+  client a `giftWrapReceiverOptions.processingStore` or `giftWrapReceiverOptions.decryptionCache`, or share a receiver
+  that has them.
 - **Pending Refounding.** This record lets an interrupted Refounding resume after a reload. Its key is a hash of
   `pubkey:communityId`, so neither value appears in the key. The record requires a NIP-44-capable signer. See
   [Admin](./admin). Its durable stages are `prepared`, `root-confirmed`, `mandatory-confirmed`, `adopted`, and

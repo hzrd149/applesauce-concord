@@ -129,7 +129,7 @@ if (rumor) {
 }
 ```
 
-The client's `InviteWatcher` does this for you ([invites guide](../guide/invites)).
+`ConcordDirectInvitesModel` and the client's `directInvites$` do this for you ([invites guide](../guide/invites)).
 
 ## `User` getters
 

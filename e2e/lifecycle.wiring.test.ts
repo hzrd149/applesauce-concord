@@ -18,6 +18,7 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 
 import { ConcordClient } from "../src/client/client.ts";
 import { ConcordClientDisposedError } from "../src/client/community-list-sync.ts";
+import { EMPTY_DIRECT_INVITES } from "../src/client/direct-invites.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
 import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
 import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
@@ -502,13 +503,16 @@ describe("ConcordClient after dispose() (D-32, 01-REVIEW-GAPS WR-03)", () => {
         joinByBundle: () => expect(client.joinByBundle({} as InviteBundle)).rejects.toThrow(disposed),
         leave: () => expect(client.leave("00".repeat(32))).rejects.toThrow(disposed),
         unlockCommunityListFragments: () => expect(client.unlockCommunityListFragments()).rejects.toThrow(disposed),
-        startDirectInviteWatcher: () => expect(() => client.startDirectInviteWatcher()).toThrow(disposed),
+        unlockDirectInvite: () => expect(client.unlockDirectInvite("00".repeat(32))).rejects.toThrow(disposed),
+        readPendingDirectInvites: () => expect(client.readPendingDirectInvites()).rejects.toThrow(disposed),
+        dismissDirectInvite: () => expect(client.dismissDirectInvite("00".repeat(32))).rejects.toThrow(disposed),
+        restoreDirectInvite: () => expect(client.restoreDirectInvite()).rejects.toThrow(disposed),
         schedulePurge: () => expect(() => client.schedulePurge()).toThrow(disposed),
         stop: () => expect(() => client.stop()).not.toThrow(),
         dispose: () => expect(() => client.dispose()).not.toThrow(),
         saveCommunityList: async () => expect(await client.saveCommunityList()).toBeUndefined(),
         getCommunity: () => expect(client.getCommunity("00".repeat(32))).toBeUndefined(),
-        directInviteWatcher: () => expect(client.directInviteWatcher).toBeUndefined(),
+        giftWrapReceiver: () => expect(client.giftWrapReceiver).toBeDefined(),
         pubkey: () => expect(typeof client.pubkey).toBe("string"),
         communityList$: async () => void await firstValueFrom(client.communityList$),
         communityListStatus$: async () => void await firstValueFrom(client.communityListStatus$),
@@ -527,7 +531,7 @@ describe("ConcordClient after dispose() (D-32, 01-REVIEW-GAPS WR-03)", () => {
       await settle();
 
       expect(extra.observed).toBe(false);
-      expect(client.directInviteWatcher$.value).toBeUndefined();
+      expect(client.directInvites$.value).toEqual(EMPTY_DIRECT_INVITES);
       expect(requests).toBe(requestsBefore);
       expect(net.published).toHaveLength(publishedBefore);
       expect(internals.listDuties.pending).toBe(0);
@@ -536,7 +540,7 @@ describe("ConcordClient after dispose() (D-32, 01-REVIEW-GAPS WR-03)", () => {
       // Completeness: a public member added to client.ts without a row here fails loudly.
       const scanned = publicClientMembers();
       for (
-        const anchor of ["start", "startDirectInviteWatcher", "communityList$", "communityListStatus$", "inviteList$"]
+        const anchor of ["start", "readPendingDirectInvites", "communityList$", "communityListStatus$", "inviteList$"]
       ) {
         expect(scanned.has(anchor), `the client.ts scan missed ${anchor}`).toBe(true);
       }
@@ -546,7 +550,7 @@ describe("ConcordClient after dispose() (D-32, 01-REVIEW-GAPS WR-03)", () => {
       expect({ missing, extra: extraRows }, `missing rows: ${missing.join(", ")}; extra rows: ${extraRows.join(", ")}`)
         .toEqual({ missing: [], extra: [] });
     } finally {
-      client.stop(); // also disposes a watcher a failing row may have started
+      client.stop(); // also stops a receiver a failing row may have started
       await settle();
       client.dispose();
       store.dispose();

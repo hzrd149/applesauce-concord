@@ -2,7 +2,7 @@
 // The outer k=3313 tag is only an index hint: accept based on the unwrapped
 // rumor kind and validated bundle, including otherwise-valid untagged invites.
 
-import { assertEnvelopeCap } from "./caps.ts";
+import { assertEnvelopeCap, ENVELOPE_MAX_BYTES, utf8ByteLength } from "./caps.ts";
 import {
   type EncryptedContentSigner,
   getEncryptedContent,
@@ -13,7 +13,13 @@ import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
 import { getTagValue, kinds, type KnownEvent, type NostrEvent } from "applesauce-core/helpers/event";
 import type { InviteBundle, Rumor } from "../types.ts";
 import { validateInviteBundle } from "./invite-bundle.ts";
-import { getGiftWrapSeal, isGiftWrapUnlocked, lockGiftWrap, unlockGiftWrap } from "applesauce-common/helpers";
+import {
+  getGiftWrapRumor,
+  getGiftWrapSeal,
+  isGiftWrapUnlocked,
+  lockGiftWrap,
+  unlockGiftWrap,
+} from "applesauce-common/helpers";
 
 /** Concord Direct Invite rumor kind (CORD-02 Appendix B). */
 export const DIRECT_INVITE_KIND = 3313;
@@ -130,4 +136,27 @@ export function getDirectInviteBundle(rumor?: Rumor): InviteBundle | undefined {
     DirectInviteBundleSymbol,
     () => validateInviteBundle(safeParse<InviteBundle>(rumor.content)),
   );
+}
+
+/** Whether an optional decrypted layer stays within the CORD-02 Appendix B plaintext ceiling. */
+function withinEnvelopeCap(plaintext: string | undefined): boolean {
+  return plaintext === undefined || utf8ByteLength(plaintext) <= ENVELOPE_MAX_BYTES;
+}
+
+/**
+ * Returns the kind 3313 rumor of an unlocked Direct Invite gift wrap (CORD-05 §6), or `undefined` when the wrap is
+ * still locked, is not a Direct Invite, or either decrypted layer exceeds the CORD-02 Appendix B plaintext ceiling.
+ * Works for wraps decrypted by any reader, such as a shared gift wrap receiver, and never throws. The outer `k` tag is
+ * not required: an untagged wrap whose rumor is kind 3313 is still an invite.
+ */
+export function getDirectInviteRumor(wrap: NostrEvent): DirectInviteRumor | undefined {
+  if (!isGiftWrapUnlocked(wrap)) return undefined;
+
+  const seal = getGiftWrapSeal(wrap);
+  if (!withinEnvelopeCap(getEncryptedContent(wrap)) || !withinEnvelopeCap(seal && getEncryptedContent(seal))) {
+    return undefined;
+  }
+
+  const rumor = getGiftWrapRumor(wrap);
+  return isValidDirectInviteRumor(rumor) ? rumor : undefined;
 }

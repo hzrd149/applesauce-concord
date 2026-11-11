@@ -2,22 +2,28 @@
 
 ## Unreleased
 
+### Breaking (major)
+
+- `InviteWatcher` is removed: read Direct Invites from `ConcordClient.directInvites$` (`pending`, `invites`, `all`,
+  `dismissed`) and act on them with `readPendingDirectInvites()`, `unlockDirectInvite()`, `dismissDirectInvite()` and
+  `restoreDirectInvite()`, which replace `directInviteWatcher`, `directInviteWatcher$` and `startDirectInviteWatcher()`.
+- Dismissed Direct Invites are stored under `concord:direct-invites:<pubkey>:dismissed` for any client and can be
+  matched by invite id as well as wrap id, there is no `lock()`, and the `invite-watcher-start` and
+  `direct-invite-cursor-persist` diagnostic stages are gone.
+
 ### Added (minor)
 
-- `ConcordClient` accepts a `giftWrapReceiver` and `InviteWatcher` a `receiver`, so an app that already reads the user's
-  gift wrap inbox with an `applesauce-extra` `GiftWrapReceiver` (for example for NIP-17 messages) can share it for
-  Direct Invites instead of opening a second inbox.
-- `InviteWatcher` now loads, authenticates and decrypts through a `GiftWrapReceiver`, exposed as `receiver` and
-  configurable with `receiverOptions` (such as a `decryptionCache` or `processingStore`), so it reconciles the whole
-  invite history without a timestamp cursor, bounds concurrent signer requests, reports read failures on `diagnostics$`
-  as `direct-invite-receive`, and reports `relays$` normalized and sorted; `overlapSeconds` is ignored and
-  `direct-invite-cursor-persist` is no longer emitted.
+- `ConcordClient` reads Direct Invites through an `applesauce-extra` `GiftWrapReceiver`, exposed as `giftWrapReceiver`,
+  and accepts an app's own receiver as the `giftWrapReceiver` option (for example one shared with a NIP-17 messages
+  client) or settings for its own as `giftWrapReceiverOptions`; read failures are reported as `direct-invite-receive`.
+- `ConcordDirectInvitesModel` (models) and `getDirectInviteRumor` (helpers) fold Direct Invites from any store of gift
+  wraps, including invites sent without the `k` index tag once another reader has decrypted them.
 - `ConcordClient.createNewCommunity`, `joinByLink`, `joinByBundle` and `leave` reject with
   `ConcordClientNotStartedError` and change nothing before `start()` or after `stop()`, so start the client before
   changing memberships.
-- A disposed `ConcordClient` cannot be restarted: `start()`, membership changes and `unlockCommunityListFragments()`
-  reject with `ConcordClientDisposedError` (a subclass of `ConcordClientNotStartedError`) and
-  `startDirectInviteWatcher()` throws it, so create a new client instead.
+- A disposed `ConcordClient` cannot be restarted: `start()`, membership changes, `unlockCommunityListFragments()` and
+  the Direct Invite methods reject with `ConcordClientDisposedError` (a subclass of `ConcordClientNotStartedError`), so
+  create a new client instead.
 - A `ConcordClient.start()` that rejects, for example when the signer's `getPublicKey` fails, leaves the client stopped
   so the next `start()` runs normally, and a `start()` cut short by `stop()` or `dispose()` reads and publishes nothing
   afterwards.

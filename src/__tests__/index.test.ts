@@ -14,7 +14,7 @@ import * as client from "../client/index.ts";
 import type { ConcordMemberships, ConcordPurgeScheduleOptions } from "../client/index.ts";
 
 describe("concord exports", () => {
-  it("root barrel exports exactly its 47 pinned symbols", () => {
+  it("root barrel exports exactly its 46 pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",
       "BanMembersError",
@@ -38,7 +38,6 @@ describe("concord exports", () => {
       "Factories",
       "Helpers",
       "InviteRevocationPublishError",
-      "InviteWatcher",
       "MessageAlreadyExpiredError",
       "MissingChannelKeyError",
       "Models",
@@ -66,7 +65,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("helpers barrel exports exactly its 238 pinned symbols", () => {
+  it("helpers barrel exports exactly its 239 pinned symbols", () => {
     expect(Object.keys(helpers).sort()).toEqual([
       "BACKFILL_KINDS",
       "BLOB_POINTER_FIELD_RULES",
@@ -205,6 +204,7 @@ describe("concord exports", () => {
       "getDirectInviteBundle",
       "getDirectInviteExpiration",
       "getDirectInviteRecipient",
+      "getDirectInviteRumor",
       "getEditTarget",
       "getEditText",
       "getInviteBundle",
@@ -381,7 +381,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("models barrel exports exactly its 12 pinned symbols", () => {
+  it("models barrel exports exactly its 13 pinned symbols", () => {
     expect(root.Models.ConcordChatTimelineModel).toBe(models.ConcordChatTimelineModel);
     expect(Object.keys(models).sort()).toEqual([
       "ConcordBanlistModel",
@@ -389,6 +389,7 @@ describe("concord exports", () => {
       "ConcordChatTimelineModel",
       "ConcordCommunityStateModel",
       "ConcordControlModel",
+      "ConcordDirectInvitesModel",
       "ConcordMembersModel",
       "ConcordObservedAuthorsModel",
       "ConcordPinsModel",
@@ -401,7 +402,7 @@ describe("concord exports", () => {
 
   // Rotation and revocation internals stay unexported (only the revocation error class is public). Receive validation and
   // publication evidence are deliberate public consumer contracts.
-  it("client barrel exports exactly its 38 pinned symbols", () => {
+  it("client barrel exports exactly its 37 pinned symbols", () => {
     expect(Object.keys(client).sort()).toEqual([
       "BanMembersError",
       "BanlistHeadChangedError",
@@ -421,7 +422,6 @@ describe("concord exports", () => {
       "ConcordInviteManager",
       "ConcordPrivateChannel",
       "InviteRevocationPublishError",
-      "InviteWatcher",
       "MessageAlreadyExpiredError",
       "MissingChannelKeyError",
       "PinListNotReadyError",

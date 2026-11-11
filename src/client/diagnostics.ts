@@ -8,7 +8,6 @@ import type { PendingRefoundingRefusal } from "./refounding.ts";
  * strings an app can switch on.
  */
 export type ConcordDiagnosticStage =
-  | "invite-watcher-start"
   | "invite-refresh"
   | "mirror-read"
   | "mirror-write"
@@ -27,7 +26,6 @@ export type ConcordDiagnosticStage =
   | "plane-publish"
   | "invite-list-publish"
   | "direct-invite-dismissed-persist"
-  | "direct-invite-cursor-persist"
   | "direct-invite-receive"
   | "duty-exhausted"
   | "pin-upkeep-skipped"

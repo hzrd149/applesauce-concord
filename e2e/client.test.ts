@@ -480,7 +480,8 @@ describe("ConcordClient community list (DI, no network)", () => {
       await client.start();
       await settle();
 
-      expect(client.directInviteWatcher).toBeUndefined();
+      // The client's own receiver exists but never started reading.
+      expect(await firstValueFrom(client.giftWrapReceiver!.lifecycle$)).toBe("idle");
       expect(authenticatedPubkeys).not.toContain(await signer.getPublicKey());
 
       client.stop();

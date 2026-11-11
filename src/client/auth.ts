@@ -178,8 +178,8 @@ export class StreamSigners {
  * off the stream code path entirely. Authenticates only when `missingPubkeys` is
  * `null` (any authenticated user) or contains the resolved user pubkey; this
  * handler owns exactly one identity (T-15-03). `getPubkey` is a thunk rather than
- * a bare string because `InviteWatcher` resolves the user's pubkey asynchronously
- * in `start()` while `ConcordClient` has it earlier — one shape serves both.
+ * a bare string because `ConcordClient` resolves the user's pubkey asynchronously
+ * in `start()`, after the handler is built.
  */
 export function createUserAuthHandler(
   signer: ISigner,

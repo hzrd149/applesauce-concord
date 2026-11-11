@@ -46,10 +46,12 @@ client.dispose();
   signer.
 - `autoSaveCommunityList` (`boolean`, default `false`): republish the Community List after sync-time changes
   (debounced).
-- `watchDirectInvites` (`boolean`, default `true`): start the Direct Invite inbox watcher during `start()`.
+- `watchDirectInvites` (`boolean`, default `true`): start reading the Direct Invite inbox during `start()`.
 - `giftWrapReceiver` (`GiftWrapReceiver`, default none): an app-owned `applesauce-extra/gift-wrap` receiver to read
   Direct Invites from, such as the one your NIP-17 messages client uses. See
   [Sharing a gift wrap receiver](./invites#sharing-a-gift-wrap-receiver).
+- `giftWrapReceiverOptions` (`ConcordGiftWrapReceiverOptions`, default none): settings for the client's own receiver,
+  such as a `decryptionCache` or `processingStore` so invites are not decrypted again after a reload.
 - `pinUpkeep` (`boolean`, default `true`): automatic Pin List upkeep; see [`pinUpkeep`](#pinupkeep).
 - `logger` (`Debugger`, default the `applesauce:concord` logger): debug logger. Sub-namespaces such as `:invite`,
   `:publish` and `:community:<id>` extend from it.
@@ -69,7 +71,7 @@ the signer unless you ask:
   deprecated `client.communityList$` cast with `.unlock(client.signer)`. The client reconciles memberships as soon as
   either is decrypted, no matter who unlocked it.
 - **Invite List:** call `client.invites.unlock()`.
-- **Direct Invites:** call `client.directInviteWatcher?.readPending()`.
+- **Direct Invites:** call `client.readPendingDirectInvites()`.
 
 ```ts
 // Subscribe before start() so a legacy list is unlocked while start() waits for it
@@ -111,17 +113,17 @@ locked or incomplete list is never repaired.
 
 ### `watchDirectInvites`
 
-When enabled, `start()` creates an `InviteWatcher` that reads the user's NIP-17 inbox relays and the client's relays
-through a gift wrap receiver (its own, or `giftWrapReceiver` when given), and exposes it as `directInviteWatcher` /
-`directInviteWatcher$`. Once a Direct Invite is decrypted (automatically with `autoUnlock`, otherwise through
-`readPending()`), the client handles it like this:
+When enabled, `start()` starts the client's own gift wrap receiver, which reads the user's NIP-17 inbox relays and the
+client's relays. Either way the client folds the inbox into `directInvites$`. Once a Direct Invite is decrypted
+(automatically with `autoUnlock`, otherwise through `readPendingDirectInvites()`), the client handles it like this:
 
 - If it grants private-channel keys for a community you're **already in**, the keys are merged into that community
   automatically.
 - If it invites you to a **new** community, nothing happens automatically. Your app decides whether to call
   `client.joinByBundle(invite.bundle)`.
 
-You can start the watcher later with `client.startDirectInviteWatcher()` (idempotent). See [Invites](./invites).
+With it off, the receiver is still created but reads nothing until you call `client.giftWrapReceiver.start()`. A shared
+`giftWrapReceiver` is always yours to start. See [Invites](./invites).
 
 ### `pinUpkeep`
 
@@ -149,12 +151,12 @@ Every engine subscribes on its own, so use a hot source such as a `BehaviorSubje
   Invite watcher and auto-save. Idempotent. It resolves once memberships are reconciled; each community's epoch walk
   keeps running in the background. If it rejects (for example, the signer's `getPublicKey` failed), the client is left
   stopped, so call `start()` again to retry.
-- `stop()`: pauses. Disposes every community engine and the invite watcher, then resets `communities$` to `[]`,
-  `communityListDirty$` to `false` and `phase$` to `"idle"`. `start()` restarts from the mirror with fresh engines, so
-  re-fetch engines with `getCommunity` afterwards.
+- `stop()`: pauses. Disposes every community engine and stops the client's own gift wrap receiver, then resets
+  `communities$` to `[]`, `communityListDirty$` to `false` and `phase$` to `"idle"`. `start()` restarts from the mirror
+  with fresh engines, so re-fetch engines with `getCommunity` afterwards.
 - `dispose()`: `stop()` plus releasing every `extraRelays` subscription and the invite manager. The client **cannot** be
-  restarted afterwards: `start()` rejects with `ConcordClientDisposedError`, so create a new client, and
-  `startDirectInviteWatcher()` throws it.
+  restarted afterwards: `start()` and the Direct Invite methods reject with `ConcordClientDisposedError`, so create a
+  new client.
 - `schedulePurge(options?)`: opts in to a periodic purge of expired messages on every community, including ones joined
   later and the engines a later `start()` rebuilds. It is off by default. `intervalMs` defaults to 300000 (five minutes)
   and must be an integer from 60000 to 2147483647, otherwise the call throws (`RangeError`, or `TypeError` for a
@@ -207,10 +209,12 @@ recorded stays, and the next `start()` saves it.
   before `start()` (emits `undefined` until ready).
 - `inviteList$` (`Observable<ConcordInviteList | undefined>`): the user's kind 13303 cast (same as
   `client.invites.event$`).
-- `directInviteWatcher$` (`BehaviorSubject<InviteWatcher | undefined>`): the Direct Invite watcher once started, for
-  example to show `pendingCount$` as a badge.
+- `directInvites$` (`BehaviorSubject<ConcordDirectInvites>`): the user's Direct Invites as `pending` wraps, decrypted
+  `invites`, `all` invites including dismissed and expired ones, and the `dismissed` ids. Empty before `start()`.
+- `giftWrapReceiver` (`GiftWrapReceiver | undefined`): the receiver Direct Invites are read through, for its
+  `authRequests$`, `decryptionState$` or `loadHistory()`. The client's own exists once `start()` resolved the user.
 - `diagnostics$` (`Observable<ConcordDiagnostic>`): typed background failures from the client, its invite manager and
-  Direct Invite watcher, and every community engine it owns (those carry `communityId`; a community's own stream is
+  gift wrap receiver, and every community engine it owns (those carry `communityId`; a community's own stream is
   `community.diagnostics$`). Each value has a `stage`, the original `error`, and optionally `communityId`, `key` (a
   public identifier such as a channel id or an invite link signer pubkey, never a token), `attempt`, `plane` (for
   `plane-publish`) or `duty` (for `duty-exhausted`). Stages cover Community List saves, restores, unlocks, reads and
@@ -220,10 +224,9 @@ recorded stays, and the next `start()` saves it.
   failed or refused write of the record), list-level fields kept on a fragment above zero
   (`fragment-extension-retained`), repack recovery (`community-list-repair` for a failed repair attempt,
   `community-list-residue` for leftovers that wait for a save), the local mirror (`mirror-read`, `mirror-write`),
-  invites (`invite-watcher-start`, `invite-refresh`, `invite-list-publish`, `invite-bundle-publish`,
-  `invite-bundle-refresh-publish`, `invite-bundle-refresh-skipped`, `direct-invite-dismissed-persist`,
-  `direct-invite-receive` for an inbox read, cache or decryption failure of the watcher's own receiver;
-  `direct-invite-cursor-persist` is no longer emitted), fire-and-forget publishes (`plane-publish`,
+  invites (`invite-refresh`, `invite-list-publish`, `invite-bundle-publish`, `invite-bundle-refresh-publish`,
+  `invite-bundle-refresh-skipped`, `direct-invite-dismissed-persist`, and `direct-invite-receive` for an inbox read,
+  cache or decryption failure of the client's own gift wrap receiver), fire-and-forget publishes (`plane-publish`,
   `channel-rekey-publish`, `channel-grant-publish`; these and `invite-list-publish`, `invite-bundle-publish` and
   `invite-bundle-refresh-publish` fire when the pool throws or when no relay accepts the event, the latter with a
   `RequiredPublishError` that carries each relay's response), expired-message sweeps (`expiration-purge`: a channel
@@ -268,8 +271,9 @@ client.communities$.subscribe((states) => {
 - `saveCommunityList()` (returns `Promise<void>`): encrypts, signs and publishes the kind 33302 fragments that changed
   when the content differs from the last known relay copy, then clears `communityListDirty$`. It also repairs repack
   leftovers.
-- `startDirectInviteWatcher()` (returns `void`): starts the Direct Invite watcher if `watchDirectInvites` was off.
-  Throws `ConcordClientDisposedError` after `dispose()`.
+- `readPendingDirectInvites()` (returns `Promise<ConcordDirectInvite[]>`), `unlockDirectInvite(wrapOrId)`,
+  `dismissDirectInvite(target)` and `restoreDirectInvite(target?)`: decrypt and hide Direct Invites; see
+  [Reading Direct Invites](./invites#reading-direct-invites).
 
 Behavior worth knowing:
 

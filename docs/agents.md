@@ -75,8 +75,7 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
   for NIP-17 messages), pass it as `giftWrapReceiver` instead of letting Concord open a second inbox; it must use the
   client's `eventStore`, the app starts and stops it, and its `extraRelays` should include the client's `relays`.
 - `stop()` pauses syncing; `dispose()` releases every subscription and is terminal: `start()` then rejects with
-  `ConcordClientDisposedError` and `startDirectInviteWatcher()` throws it, so create a new client. Call `dispose()` when
-  the session ends.
+  `ConcordClientDisposedError`, so create a new client. Call `dispose()` when the session ends.
 - Start the client before changing memberships: `createNewCommunity`, `joinByLink`, `joinByBundle` and `leave` reject
   with `ConcordClientNotStartedError` before `start()` and after `stop()`, or its subclass `ConcordClientDisposedError`
   after `dispose()` (as does `unlockCommunityListFragments()`), changing nothing. A started client that is offline

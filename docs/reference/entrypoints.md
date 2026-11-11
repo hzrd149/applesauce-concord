@@ -56,8 +56,9 @@ The engine. Grouped by purpose:
 - **Engines**: `ConcordClient` (multi-community manager, Community List, Direct Invite watching), `ConcordCommunity`
   (one community's stores, state observables and actions), `ConcordPrivateChannel` (one private channel, synced and
   rotated on its own epochs), `ConcordCommunityAdmin` and `ConcordCommunityAdminInvites` (reached as `community.admin`
-  and `community.admin.invites`), `ConcordInviteManager` (the user's Invite List), `InviteWatcher` (the gift-wrap inbox
-  for Direct Invites). See [the client guide](../guide/client), [admin](../guide/admin) and [invites](../guide/invites).
+  and `community.admin.invites`), `ConcordInviteManager` (the user's Invite List). Direct Invites are read through the
+  client's `directInvites$`. See [the client guide](../guide/client), [admin](../guide/admin) and
+  [invites](../guide/invites).
 - **Errors and publication evidence**: `MissingChannelKeyError` (send to a private channel you hold no key for),
   `MessageAlreadyExpiredError` (a send whose message timer ran out before its wrap was finished; nothing was sent; the
   same class `/helpers` exports), `RequiredPublishError` (no relay acknowledged a publication that requires one; `stage`
@@ -71,9 +72,8 @@ The engine. Grouped by purpose:
   by a relay majority), `CommunityListUnknownError` (a Community List write was refused because no completed read backs
   it or the newest held fragment is not decrypted), `ConcordClientNotStartedError` (a join, leave or
   `createNewCommunity` was called while the client was not started, so nothing changed), `ConcordClientDisposedError`
-  (its subclass, thrown by `start()`, those membership changes, `unlockCommunityListFragments()` and
-  `startDirectInviteWatcher()` after `dispose()`), and `evaluateCommonRelayCoverage(publications, relays)`, the majority
-  check behind it.
+  (its subclass, thrown by `start()`, those membership changes, `unlockCommunityListFragments()` and the Direct Invite
+  methods after `dispose()`), and `evaluateCommonRelayCoverage(publications, relays)`, the majority check behind it.
 - **Sync primitives**: `syncEpochs(ctx, material)` walks every epoch to the tip; `syncEpoch` syncs one; `syncAuthors`
   fetches exact stream addresses and verifies each wrap before retention (NIP-77, then paged REQ);
   `buildChain(material)` splits material into per-epoch material for legacy and split history; `planeStoreKey(info)`
@@ -96,14 +96,15 @@ The engine. Grouped by purpose:
   `ConcordSendMessageOptions`, `ChannelView`, `ConcordPrivateChannelOptions`, `ConcordCommunityAdminOptions`,
   `ConcordPurgeScheduleOptions`, `CreateChannelOptions`, `EditionHead`, `BanMembersOptions`, `BanMembersResult`,
   `BanTargetFailure`, `BanTargetFailureReason`, `ConcordInviteManagerOptions`, `CreateInviteOptions`,
-  `ConcordInviteLink`, `InviteListDiagnostic`, `InviteWatcherOptions`, `StreamSignersOptions`), background failure
-  reports (`ConcordDiagnostic`, `ConcordDiagnosticBase`, `ConcordDiagnosticStage`), Community List knowledge
-  (`CommunityListKnowledge`, `ConcordCommunityListStatus`, `ConcordMemberships`, `ConcordCommunityListSyncOptions`),
-  sync results (`SyncContext`, `EpochResult`, `EpochWalkResult`, `EpochTransition`, `ChannelSyncContext`,
-  `ChannelWalkResult`), Refounding records (`RefoundingResult`, `RefoundingWarning`, `RefoundingCoverage`,
-  `RefoundingArtifact`, `RefoundingArtifactKind`, `RefoundingArtifactPublication`, `RefoundingArtifactEvidence`,
-  `RefoundingRelayStatus`, `RefoundingRelayEvidence`, `PendingRefoundingRecord`, `PendingRefoundingStage`,
-  `PendingRefoundingRefusal`) and rotation diagnostics (`RotationDiagnostic`, `RotationDiagnosticReason`).
+  `ConcordInviteLink`, `InviteListDiagnostic`, `ConcordDirectInvites`, `ConcordGiftWrapReceiverOptions`,
+  `StreamSignersOptions`), background failure reports (`ConcordDiagnostic`, `ConcordDiagnosticBase`,
+  `ConcordDiagnosticStage`), Community List knowledge (`CommunityListKnowledge`, `ConcordCommunityListStatus`,
+  `ConcordMemberships`, `ConcordCommunityListSyncOptions`), sync results (`SyncContext`, `EpochResult`,
+  `EpochWalkResult`, `EpochTransition`, `ChannelSyncContext`, `ChannelWalkResult`), Refounding records
+  (`RefoundingResult`, `RefoundingWarning`, `RefoundingCoverage`, `RefoundingArtifact`, `RefoundingArtifactKind`,
+  `RefoundingArtifactPublication`, `RefoundingArtifactEvidence`, `RefoundingRelayStatus`, `RefoundingRelayEvidence`,
+  `PendingRefoundingRecord`, `PendingRefoundingStage`, `PendingRefoundingRefusal`) and rotation diagnostics
+  (`RotationDiagnostic`, `RotationDiagnosticReason`).
 
 Rotation and revocation runtime helpers stay internal. Importing `/client` also loads `/casts`, so it has the same side
 effects as the root.
