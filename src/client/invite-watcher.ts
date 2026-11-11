@@ -1,41 +1,43 @@
 // InviteWatcher — user-inbox reader for CORD-05 §6 Direct Invites.
 //
 // Direct Invites are standard NIP-59 gift wraps addressed to the user's real
-// pubkey, carrying a kind-3313 rumor. This class owns the client-side receive
-// loop: discover inbox relays, authenticate as the user when relays challenge,
-// fetch/live-subscribe gift wraps, optionally decrypt them, and keep local
-// dismissal state so apps can hide invites without deleting relay data.
+// pubkey, carrying a kind-3313 rumor. Loading, relay selection, reactive user
+// authentication and decryption belong to an applesauce GiftWrapReceiver: one
+// the app shares (for example with its NIP-17 messages client) or a narrow
+// `#k:3313` receiver this watcher owns. This class turns the envelopes that
+// receiver loads into validated invites and keeps local dismissal state, so
+// apps can hide invites without deleting relay data.
 
 import type { Debugger } from "applesauce-core";
 import {
   BehaviorSubject,
+  combineLatest,
   distinctUntilChanged,
-  firstValueFrom,
   map,
   type Observable,
-  type Subscription,
-  timeout,
-  toArray,
+  startWith,
+  Subscription,
 } from "rxjs";
 import { EventStore } from "applesauce-core";
 import { castEvent } from "applesauce-core/casts";
-import { kinds, type NostrEvent } from "applesauce-core/helpers";
-import { getGiftWrapRumor } from "applesauce-common/helpers/gift-wrap";
+import { getEncryptedContent, kinds, type NostrEvent, type Rumor } from "applesauce-core/helpers";
+import { getGiftWrapRumor, getGiftWrapSeal, isGiftWrapUnlocked } from "applesauce-common/helpers/gift-wrap";
 import { castUser } from "applesauce-common/casts";
-import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
+import type { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
+import { GiftWrapReceiver, type GiftWrapReceiverOptions } from "applesauce-extra/gift-wrap";
 
 import { logger } from "../logger.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "./diagnostics.ts";
 import { ConcordDirectInvite } from "../casts/direct-invite.ts";
 import {
-  directInviteFilter,
+  DIRECT_INVITE_INDEX,
   isValidDirectInvite,
+  isValidDirectInviteRumor,
   lockDirectInvite,
-  unlockDirectInvite,
 } from "../helpers/direct-invite.ts";
+import { assertEnvelopeCap } from "../helpers/caps.ts";
 import { ExtraRelays, type ExtraRelaysOption } from "../helpers/relays.ts";
-import { createUserAuthHandler } from "./auth.ts";
 import { type ConcordStorage, defaultStorage } from "./storage.ts";
 
 interface DirectInviteRecord {
@@ -44,48 +46,67 @@ interface DirectInviteRecord {
   error?: unknown;
 }
 
+/** Receiver settings an {@link InviteWatcher} passes through to the receiver it owns. */
+export type InviteWatcherReceiverOptions = Pick<
+  GiftWrapReceiverOptions,
+  | "cacheRequest"
+  | "decryptionCache"
+  | "processingStore"
+  | "decryptionConcurrency"
+  | "processingConcurrency"
+  | "decryptionTimeout"
+  | "retryPolicy"
+>;
+
 /** Options for constructing a {@link InviteWatcher}. */
 export interface InviteWatcherOptions {
   /** The logged-in user's signer. Must support NIP-44 decryption for unwraps. */
   signer: ISigner;
-  /** The applesauce RelayPool used for inbox requests/subscriptions. */
+  /** The applesauce RelayPool used for inbox requests/subscriptions. Ignored for loading when `receiver` is set. */
   pool: RelayPool;
-  /** Shared wrap-level store. Defaults to a fresh {@link EventStore}. */
+  /** Shared wrap-level store. Defaults to `receiver.eventStore`, otherwise a fresh {@link EventStore}. */
   eventStore?: EventStore;
-  /** Persistence for cursors and locally dismissed invite ids. */
+  /**
+   * An app-owned gift wrap receiver to read invites from instead of creating one, such as the receiver an app shares
+   * with its NIP-17 messages client. The app owns its lifecycle, relays and auto-unlock setting: this watcher never
+   * starts, stops or disposes it, and `relays`, `inboxRelays`, `extraRelays`, `receiverOptions` and `requestTimeout` do
+   * not apply; `scanUntagged` still selects which of its wraps count as invites. Its pubkey must match the signer. Add the client's relays to the receiver's
+   * `extraRelays` so channel grants from co-members are still read.
+   */
+  receiver?: GiftWrapReceiver;
+  /** Settings passed to the receiver this watcher creates when no `receiver` is given. */
+  receiverOptions?: InviteWatcherReceiverOptions;
+  /** Persistence for locally dismissed invite ids. */
   storage?: ConcordStorage;
-  /** Fallback inbox relays when no 10050/NIP-65 inboxes are known. */
+  /** Fallback inbox relays, always read alongside the user's 10050/NIP-65 inboxes. */
   relays?: string[];
   /** Explicit inbox relays to read from instead of discovering 10050/NIP-65 relays. */
   inboxRelays?: string[];
-  /** Additional transport-only relays unioned onto every request/subscription this
-   *  watcher performs — including the reactive user-AUTH answer a gating relay
-   *  among them triggers on refusal (D-03/D-12). Distinct from both `relays`
-   *  (fallback inboxes) and `inboxRelays` (an explicit inbox override): extras
-   *  are additive transport targets, never a source of discovered inboxes, and
-   *  never written into any published content. Purely additive: with no extras
-   *  configured, {@link ExtraRelays.merge}'s identity fast path returns whatever
-   *  this watcher resolves on its own completely unchanged (D-14). When extras
-   *  ARE configured, the merged transport set is normalized and deduplicated
-   *  (`mergeRelaySets`), which changes the shape of relay-target strings for
-   *  that configuration. */
+  /** Additional transport-only relays read alongside the inbox relays. Distinct from both `relays`
+   *  (fallback inboxes) and `inboxRelays` (an explicit inbox override): extras are additive transport
+   *  targets, never reported on {@link InviteWatcher.relays$}, and never written into any published content. */
   extraRelays?: ExtraRelaysOption;
-  /** Override the storage namespace for cursors/dismissals. */
+  /** Override the storage namespace for dismissals. */
   cursorKey?: string;
   /** Decrypt invites as they arrive instead of exposing them via `pending$`. */
   autoDecrypt?: boolean;
   /** Also scan all `#p=me` gift wraps to catch unindexed kind-3313 rumors. */
   scanUntagged?: boolean;
-  /** Seconds to overlap cursor-based fetches. Defaults to two hours for NIP-59 timestamp randomization. */
+  /** @deprecated Ignored. History is reconciled without a timestamp cursor, so no overlap is needed. */
   overlapSeconds?: number;
-  /** Timeout for one-shot relay requests. Defaults to 10 seconds. */
+  /** Timeout for cache reads and inbox relay discovery. Defaults to 10 seconds. */
   requestTimeout?: number;
-  /** Receives background failures such as unpersisted dismissals or cursors; the owning client forwards them to its
-   *  `diagnostics$`. */
+  /** Receives background failures such as unpersisted dismissals or inbox read failures; the owning client forwards
+   *  them to its `diagnostics$`. */
   onDiagnostic?: (diagnostic: ConcordDiagnostic) => void;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace, extended
    *  with "invite" when threaded from {@link ConcordClient}). */
   logger?: Debugger;
+}
+
+/** Deduplicates a relay list and drops empty entries. */
+function uniqueRelays(relays: readonly (string | undefined)[]): string[] {
+  return [...new Set(relays.filter((relay): relay is string => !!relay))];
 }
 
 /** Watches the user's gift-wrap inbox for Concord Direct Invites. */
@@ -94,8 +115,8 @@ export class InviteWatcher {
   readonly signer: ISigner;
   /** The watched pubkey. Emits `undefined` until {@link start} resolves it from the signer. */
   readonly pubkey$: BehaviorSubject<string | undefined> = new BehaviorSubject<string | undefined>(undefined);
-  /** The inbox relays this watcher reads, as discovered or overridden. Emits on every
-   *  re-resolution; never carries transport-only extras (see `transport`). */
+  /** The inbox relays the receiver reads, as discovered or overridden, while started. Never carries
+   *  transport-only extras. */
   readonly relays$: BehaviorSubject<string[]> = new BehaviorSubject<string[]>([]);
   /** All discovered candidate wrap events. */
   readonly wraps$: BehaviorSubject<NostrEvent[]> = new BehaviorSubject<NostrEvent[]>([]);
@@ -114,98 +135,49 @@ export class InviteWatcher {
   /** Human-readable progress for long fetches, emitted as work starts and `""` when idle. */
   readonly status$: BehaviorSubject<string> = new BehaviorSubject<string>("");
 
-  /** The watcher's debug logger — `options.logger` when threaded from
-   *  {@link ConcordClient}, otherwise the `applesauce:concord:invite` module base
-   *  (D-01/D-02). */
   private readonly log: Debugger;
   private readonly backgroundFailures: DiagnosticsSink;
-  private readonly pool: RelayPool;
+  private readonly options: InviteWatcherOptions;
   private readonly eventStore: EventStore;
   private readonly storage: ConcordStorage;
-  private readonly fallbackRelays: string[];
-  private readonly inboxRelays?: string[];
-  /** This watcher's OWN user-auth handler (D-09) — a separate `createUserAuthHandler`
-   *  instance from `ConcordClient`'s, since the two engines' latency and user-visible
-   *  auth consequences differ even though they resolve the same identity. Answers a
-   *  gating inbox relay's refusal of one of this watcher's own reads with the user's
-   *  key, never proactively (D-01). */
-  private readonly userOnAuthRequired: RelayAuthHandler;
   private readonly autoDecrypt: boolean;
   private readonly scanUntagged: boolean;
-  private readonly overlapSeconds: number;
-  private readonly requestTimeout: number;
-  private readonly cursorKey?: string;
-  /** The per-engine transport-only extras holder (D-04) — merges into every
-   *  network target this watcher dials; the discovered-inbox subject
-   *  (`relays$`) is never fed a merged value (prohibition). */
+  /** The transport-only extras holder, read by the owned receiver. Released only by {@link dispose}. */
   private readonly extras: ExtraRelays;
+  /** Whether this watcher created the receiver and so owns its lifecycle. */
+  private readonly ownsReceiver: boolean;
 
   private readonly records = new Map<string, DirectInviteRecord>();
-  private liveSub?: Subscription;
-  /** Reacts to every later `extraRelays` emission (D-09): re-opens the live
-   *  subscription once one already exists, so a no-op emission before the
-   *  watcher has ever gone live cannot prematurely open its socket, and a real
-   *  later change re-derives the merged set via `openLive()`'s own churn guard. */
-  private extrasSub!: Subscription;
-  /** The signature `openLive()` last opened a subscription for (pubkey plus the
-   *  sorted merged transport set) — guards against tearing down and reopening
-   *  the socket for a no-op re-emission (D-09/Pitfall 4, mirrors private-channel.ts). */
-  private liveSignature = "";
+  private receiverInstance?: GiftWrapReceiver;
+  private receiverPromise?: Promise<GiftWrapReceiver>;
+  /** Store and receiver error subscriptions, held from the receiver's creation until {@link dispose}. */
+  private readonly inboxSubscriptions = new Subscription();
+  private relaysSub?: Subscription;
   private started = false;
+  private disposed = false;
   private pubkey?: string;
-  private cursor = 0;
 
   /** Builds the watcher but performs no I/O — nothing is read or subscribed until
-   *  {@link start}, so an app can construct one before the user is ready to use it. */
+   *  {@link start}, so an app can construct one before the user is ready to use it.
+   *  @throws if `receiver` and `eventStore` are both given but differ. */
   constructor(options: InviteWatcherOptions) {
+    if (options.receiver && options.eventStore && options.receiver.eventStore !== options.eventStore) {
+      throw new Error("InviteWatcher receiver must use the given eventStore");
+    }
+    this.options = options;
     this.log = options.logger ?? logger.extend("invite");
     this.backgroundFailures = new DiagnosticsSink(this.log, options.onDiagnostic);
     this.signer = options.signer;
-    this.pool = options.pool;
-    this.eventStore = options.eventStore ?? new EventStore();
+    this.ownsReceiver = !options.receiver;
+    this.eventStore = options.receiver?.eventStore ?? options.eventStore ?? new EventStore();
     this.storage = options.storage ?? defaultStorage();
-    this.fallbackRelays = options.relays ?? [];
-    this.inboxRelays = options.inboxRelays;
-    // This watcher's OWN instance (D-09) — never shared with ConcordClient's.
-    // `() => this.pubkey` rather than a bare value since this watcher resolves
-    // its pubkey asynchronously in `start()`.
-    this.userOnAuthRequired = createUserAuthHandler(this.signer, () => this.pubkey);
     this.autoDecrypt = options.autoDecrypt ?? false;
-    // Seed extras before later derivations and release them if construction fails.
+    this.scanUntagged = options.scanUntagged ?? false;
     this.extras = new ExtraRelays(options.extraRelays);
-    try {
-      this.pendingCount$ = this.pending$.pipe(
-        map((pending) => pending.length),
-        distinctUntilChanged(),
-      );
-      this.scanUntagged = options.scanUntagged ?? false;
-      this.overlapSeconds = options.overlapSeconds ?? 2 * 60 * 60;
-      this.requestTimeout = options.requestTimeout ?? 10_000;
-      this.cursorKey = options.cursorKey;
-
-      this.subscribeExtras();
-    } catch (err) {
-      this.extras.dispose();
-      throw err;
-    }
-  }
-
-  /**
-   * Reopen live traffic when extras change, restoring this subscription after
-   * `stop()`/`start()`. Reuse the holder referenced by `openLive()` and `transport()`.
-   */
-  private subscribeExtras(): void {
-    this.extrasSub = this.extras.relays$.subscribe(() => {
-      if (this.liveSub) this.openLive();
-    });
-  }
-
-  /** The merged transport target for a given base relay set: `base` unioned
-   *  with the current extras snapshot (D-04) — the ONLY merge point in the
-   *  class. Never fed to the public `relays$` discovered-inbox subject, which
-   *  only ever reports what `resolveRelays()` found (prohibition). */
-  private transport(base: string[]): string[] {
-    return this.extras.merge(base);
+    this.pendingCount$ = this.pending$.pipe(
+      map((pending) => pending.length),
+      distinctUntilChanged(),
+    );
   }
 
   /** The wrap-level store, so an app that let this watcher create its own can still reach it. */
@@ -213,87 +185,79 @@ export class InviteWatcher {
     return this.eventStore;
   }
 
-  /** Resolves the user, restores dismissals and the cursor, fetches history, then goes live.
-   *  Idempotent: a second call while already started is a no-op. */
+  /** The gift wrap receiver this watcher reads from, once created by {@link start} or the first decrypt or ingest —
+   *  for example to show its `authRequests$` or `decryptionState$`. */
+  get receiver(): GiftWrapReceiver | undefined {
+    return this.receiverInstance;
+  }
+
+  /** Resolves the user, restores dismissals, then starts the receiver it owns, which reads the
+   *  inbox history and stays live. Idempotent: a second call while already started is a no-op.
+   *  @throws if the watcher is disposed or a supplied receiver belongs to another account. */
   async start(): Promise<void> {
+    if (this.disposed) throw new Error("InviteWatcher disposed");
     if (this.started) return;
     this.started = true;
     this.log("starting direct invite watcher");
-    // Restart-safe (WR-06): `stop()` closed this subscription (pause-only); a
-    // fresh `start()` after it must re-establish reactivity to LATER
-    // `extraRelays` emissions rather than staying frozen. The very first
-    // `start()` finds it still open (from the constructor) and this is a
-    // no-op.
-    if (this.extrasSub.closed) this.subscribeExtras();
-    this.pubkey = await this.signer.getPublicKey();
-    this.pubkey$.next(this.pubkey);
-    await this.loadDismissed();
-    await this.loadCursor();
-    this.ingestLocalEvents();
-    const relays = await this.resolveRelays();
-    this.relays$.next(relays);
-    await this.refresh();
-    this.openLive();
+
+    try {
+      await this.resolvePubkey();
+      await this.loadDismissed();
+      const receiver = await this.ensureReceiver();
+      if (!this.started) return;
+
+      this.relaysSub = receiver.relays$.subscribe((relays) => this.relays$.next(relays));
+      if (this.ownsReceiver) await receiver.start();
+    } catch (error) {
+      this.started = false;
+      throw error;
+    }
   }
 
-  /** Pause: unsubscribes the live/extras-reactivity subscriptions but
-   *  leaves the extras holder ({@link ExtraRelays}) itself alive and
-   *  subscribed to the app-supplied source — restartable via {@link start},
-   *  which re-establishes the extras reactivity `stop()` closed (WR-06). To
-   *  actually release the app's extras source (e.g. before discarding this
-   *  watcher for good), call {@link dispose} instead. */
+  /** Pause: stops the owned receiver's live reads and pending work. Restartable via {@link start}.
+   *  To release the app's extras source and the receiver for good, call {@link dispose} instead. */
   stop(): void {
     this.log("stopping direct invite watcher");
     this.started = false;
-    this.liveSub?.unsubscribe();
-    this.liveSub = undefined;
-    this.extrasSub.unsubscribe();
+    this.relaysSub?.unsubscribe();
+    this.relaysSub = undefined;
+    if (this.ownsReceiver) this.receiverInstance?.stop();
     this.status$.next("");
   }
 
-  /** Releases this watcher's subscription to the app-supplied `extraRelays`
-   *  source (WR-05) — unlike {@link stop} (pause-only, restartable), the
-   *  watcher is NOT restartable after `dispose()`. */
+  /** Releases the owned receiver, this watcher's store subscriptions and its subscription to the
+   *  app-supplied `extraRelays` source. Unlike {@link stop}, the watcher is not restartable. */
   dispose(): void {
+    if (this.disposed) return;
     this.stop();
-    this.extrasSub.unsubscribe();
+    this.disposed = true;
+    this.inboxSubscriptions.unsubscribe();
+    if (this.ownsReceiver) this.receiverInstance?.dispose();
     this.extras.dispose();
     this.backgroundFailures.complete();
   }
 
-  /** Fetches historical Direct Invite wraps from the current inbox relays. */
+  /** Reconciles the whole inbox history with the inbox relays, for a manual "check again". Failures are reported on
+   *  the owning client's `diagnostics$` rather than thrown. */
   async refresh(): Promise<void> {
-    if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
-    const relays = this.relays$.value.length ? this.relays$.value : await this.resolveRelays();
-    if (relays.length === 0) return;
-    this.relays$.next(relays);
-    const filters = this.filters();
-    const since = this.cursor > 0 ? Math.max(0, this.cursor - this.overlapSeconds) : undefined;
-    const requestFilters = since === undefined ? filters : filters.map((filter) => ({ ...filter, since }));
-
+    const receiver = await this.ensureReceiver();
     this.status$.next("Fetching direct invites...");
-    const events = await firstValueFrom(
-      this.pool
-        .request(this.transport(relays), requestFilters, {
-          waitForAuth: [this.pubkey],
-          onAuthRequired: this.userOnAuthRequired,
-        })
-        .pipe(toArray(), timeout(this.requestTimeout)),
-    ).catch(() => [] as NostrEvent[]);
-
-    for (const event of events) await this.ingest(event);
-    await this.saveCursorFromEvents(events);
-    this.status$.next("");
+    try {
+      await receiver.loadHistory();
+    } catch (error) {
+      this.backgroundFailures.report({ stage: "direct-invite-receive", error });
+    } finally {
+      this.status$.next("");
+    }
   }
 
   /** Adds a raw gift wrap from any source and optionally decrypts it. */
   async ingest(event: NostrEvent): Promise<void> {
-    if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
+    await this.ensureReceiver();
     if (!this.acceptWrap(event)) return;
     const canonical = (this.eventStore.add(event) as NostrEvent | null) ?? event;
+    this.upsert(canonical);
     this.log("received direct invite wrap id=%s", canonical.id.slice(0, 8));
-    if (!this.records.has(canonical.id)) this.records.set(canonical.id, { wrap: canonical });
-    else this.records.get(canonical.id)!.wrap = canonical;
     this.recompute();
     if (this.autoDecrypt) await this.decrypt(canonical);
   }
@@ -303,31 +267,23 @@ export class InviteWatcher {
     for (const event of events) await this.ingest(event);
   }
 
-  /** Decrypts a pending wrap and returns its cast Direct Invite when valid. */
+  /** Decrypts a pending wrap through the receiver and returns its cast Direct Invite when valid. */
   async decrypt(event: NostrEvent | string): Promise<ConcordDirectInvite | undefined> {
+    const receiver = await this.ensureReceiver();
     const wrap = this.resolveWrap(event);
     if (!wrap) return undefined;
-    let record = this.records.get(wrap.id);
-    if (!record) {
-      record = { wrap };
-      this.records.set(wrap.id, record);
-    }
+    const record = this.upsert(wrap);
     if (record.invite) return record.invite;
+
     try {
-      const bundle = await unlockDirectInvite(wrap, this.signer);
-      const rumor = bundle ? getGiftWrapRumor(wrap) : undefined;
-      if (!rumor) return undefined;
-      const invite = castEvent(rumor, ConcordDirectInvite, this.eventStore);
-      if (!invite.valid) return undefined;
-      record.invite = invite;
-      record.error = undefined;
-      this.recompute();
-      return invite;
-    } catch (err) {
-      record.error = err;
-      this.recompute();
-      return undefined;
+      const rumor = await receiver.unlock(wrap);
+      // A receiver that already completed this wrap returns its stored rumor without restoring a re-locked wrap.
+      this.adopt(record, rumor);
+    } catch (error) {
+      record.error = error;
     }
+    this.recompute();
+    return record.invite;
   }
 
   /** Decrypts every known wrap, dismissed ones included — unlike {@link readPending}, which
@@ -358,13 +314,14 @@ export class InviteWatcher {
   }
 
   /** Re-locks a decrypted invite, dropping the plaintext so it returns to {@link pending$} —
-   *  the undo for an accidental unlock. */
+   *  the undo for an accidental unlock. A receiver with a decryption cache may restore the
+   *  plaintext on its next scan; use {@link dismiss} to hide an invite reliably. */
   lock(event: NostrEvent | string): void {
     const wrap = this.resolveWrap(event);
     if (!wrap) return;
-    lockDirectInvite(wrap);
     const record = this.records.get(wrap.id);
     if (record) delete record.invite;
+    lockDirectInvite(wrap);
     this.recompute();
   }
 
@@ -404,56 +361,138 @@ export class InviteWatcher {
     return !!wrap && this.dismissed$.value.has(wrap.id);
   }
 
-  /** Determines which inboxes to read: an explicit override when given, otherwise the
-   *  user's NIP-17/NIP-65 relays unioned with the configured fallbacks. */
-  private async resolveRelays(): Promise<string[]> {
-    if (this.inboxRelays) return this.uniqueRelays(this.inboxRelays);
-    if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
-    const user = castUser(this.pubkey, this.eventStore);
-    const [dmRelays, inboxes] = await Promise.all([
-      user.directMessageRelays$.$first(1_000, undefined),
-      user.inboxes$.$first(1_000, undefined),
-    ]);
-    // Always union the fallback relays with the discovered NIP-17/NIP-65 inboxes:
-    // a Direct Invite can arrive on the user's DM relays OR — a channel grant from
-    // a co-member (CORD-05 §6) — on the shared community relays the app passes as
-    // fallback. Listening only on discovered inboxes would miss the latter.
-    return this.uniqueRelays([...(dmRelays ?? []), ...(inboxes ?? []), ...this.fallbackRelays]);
+  private async resolvePubkey(): Promise<string> {
+    if (!this.pubkey) {
+      this.pubkey = await this.signer.getPublicKey();
+      this.pubkey$.next(this.pubkey);
+    }
+    return this.pubkey;
   }
 
-  /** Opens (or re-opens) the live wrap subscription against the merged transport set.
-   *  Does nothing until a pubkey and at least one relay are known. */
-  private openLive(): void {
-    const relays = this.relays$.value;
-    if (!this.pubkey || relays.length === 0) return;
-    const target = this.transport(relays);
-    // D-09/Pitfall 4: the churn guard's key covers both the pubkey the live
-    // filter targets and the sorted merged transport set, so a no-op
-    // `extraRelays$` re-emission (already de-duped upstream by `ExtraRelays`)
-    // still can't tear down and reopen the live socket if neither changed.
-    const sig = `${this.pubkey}|${[...target].sort().join(",")}`;
-    if (sig === this.liveSignature && this.liveSub) return;
-    this.liveSignature = sig;
-    this.liveSub?.unsubscribe();
-    this.liveSub = this.pool
-      .subscription(target, this.filters(), {
-        waitForAuth: [this.pubkey],
-        onAuthRequired: this.userOnAuthRequired,
-      })
-      .subscribe((event) => void this.ingest(event));
+  /** Creates or adopts the receiver once, then seeds and follows the store's matching wraps. */
+  private ensureReceiver(): Promise<GiftWrapReceiver> {
+    if (this.disposed) return Promise.reject(new Error("InviteWatcher disposed"));
+    this.receiverPromise ??= this.createReceiver().catch((error) => {
+      this.receiverPromise = undefined;
+      throw error;
+    });
+    return this.receiverPromise;
   }
 
-  /** The inbox filters, shared by the historical fetch and the live subscription so both
-   *  see the same events. With `scanUntagged` every `#p=me` gift wrap is pulled, which
-   *  catches invites from senders that omit the kind index tag. */
-  private filters(): Array<{ kinds: number[]; "#p": string[]; "#k"?: string[]; since?: number }> {
-    if (!this.pubkey) return [];
-    return this.scanUntagged ? [{ kinds: [kinds.GiftWrap], "#p": [this.pubkey] }] : [directInviteFilter(this.pubkey)];
+  private async createReceiver(): Promise<GiftWrapReceiver> {
+    const pubkey = await this.resolvePubkey();
+    if (this.disposed) throw new Error("InviteWatcher disposed");
+
+    const supplied = this.options.receiver;
+    if (supplied && supplied.pubkey !== pubkey) throw new Error("InviteWatcher receiver belongs to another account");
+    const receiver = supplied ?? new GiftWrapReceiver({
+      ...this.options.receiverOptions,
+      pubkey,
+      eventStore: this.eventStore,
+      pool: this.options.pool,
+      signer: this.signer,
+      relays: this.inboxRelays(pubkey),
+      extraRelays: this.extras.relays$,
+      filter: this.scanUntagged ? undefined : { "#k": [DIRECT_INVITE_INDEX] },
+      autoUnlock: this.autoDecrypt,
+      // Answer a relay's auth requirement with the user's key, never proactively (D-01).
+      autoAuth: true,
+      timeout: this.options.requestTimeout ?? 10_000,
+      // Read the whole inbox history, not only a recent window: an invite stays useful until it expires.
+      historySpan: Number.MAX_SAFE_INTEGER,
+    });
+    this.receiverInstance = receiver;
+
+    if (this.ownsReceiver) {
+      this.inboxSubscriptions.add(
+        receiver.errors$.subscribe(({ error }) =>
+          this.backgroundFailures.report({ stage: "direct-invite-receive", error })
+        ),
+      );
+    }
+    this.followStore();
+    return receiver;
+  }
+
+  /** The inbox relays to read: an explicit override when given, otherwise the user's NIP-17/NIP-65
+   *  relays unioned with the configured fallbacks. A Direct Invite can arrive on the user's DM relays
+   *  OR — a channel grant from a co-member (CORD-05 §6) — on the shared community relays the app passes
+   *  as fallback, so the fallbacks are always read. */
+  private inboxRelays(pubkey: string): string[] | Observable<string[]> {
+    if (this.options.inboxRelays) return uniqueRelays(this.options.inboxRelays);
+    const user = castUser(pubkey, this.eventStore);
+    const fallback = this.options.relays ?? [];
+    return combineLatest([
+      user.directMessageRelays$.pipe(startWith(undefined)),
+      user.inboxes$.pipe(startWith(undefined)),
+    ]).pipe(map(([dmRelays, inboxes]) => uniqueRelays([...(dmRelays ?? []), ...(inboxes ?? []), ...fallback])));
+  }
+
+  /** Seeds records from wraps already in the store, so a restart shows known invites before any
+   *  relay answers, then follows arrivals, plaintext updates and removals from any source. */
+  private followStore(): void {
+    for (const event of this.eventStore.getByFilters(this.filter())) {
+      if (this.acceptWrap(event)) this.upsert(event);
+    }
+    this.recompute();
+
+    const changed = (event: NostrEvent) => {
+      if (!this.acceptWrap(event)) return;
+      this.upsert(event);
+      this.recompute();
+    };
+    this.inboxSubscriptions.add(this.eventStore.insert$.subscribe(changed));
+    this.inboxSubscriptions.add(this.eventStore.update$.subscribe(changed));
+    this.inboxSubscriptions.add(
+      this.eventStore.remove$.subscribe((event) => {
+        if (this.records.delete(event.id)) this.recompute();
+      }),
+    );
+  }
+
+  /** Records a wrap and adopts its invite when the wrap's plaintext is already available. */
+  private upsert(wrap: NostrEvent): DirectInviteRecord {
+    let record = this.records.get(wrap.id);
+    if (!record) {
+      record = { wrap };
+      this.records.set(wrap.id, record);
+    } else {
+      record.wrap = wrap;
+    }
+    if (!record.invite && isGiftWrapUnlocked(wrap)) this.adopt(record, getGiftWrapRumor(wrap));
+    return record;
+  }
+
+  /** Casts a decrypted rumor into the record's invite after enforcing the envelope cap on every available
+   *  plaintext layer, including a receiver's restored cache. Anything other than a valid invite is ignored. */
+  private adopt(record: DirectInviteRecord, rumor: Rumor | undefined): void {
+    try {
+      const sealJson = getEncryptedContent(record.wrap);
+      if (sealJson !== undefined) assertEnvelopeCap(sealJson);
+      const seal = getGiftWrapSeal(record.wrap);
+      const rumorJson = seal && getEncryptedContent(seal);
+      if (rumorJson !== undefined) assertEnvelopeCap(rumorJson);
+      if (!isValidDirectInviteRumor(rumor)) return;
+      if (rumorJson === undefined) assertEnvelopeCap(JSON.stringify(rumor));
+
+      const invite = castEvent(rumor, ConcordDirectInvite, this.eventStore);
+      if (!invite.valid) return;
+      record.invite = invite;
+      record.error = undefined;
+    } catch (error) {
+      record.error = error;
+    }
+  }
+
+  /** The store query matching the receiver's inbox selection. */
+  private filter(): { kinds: number[]; "#p": string[]; "#k"?: string[] } {
+    const filter = { kinds: [kinds.GiftWrap], "#p": [this.pubkey ?? ""] };
+    return this.scanUntagged ? filter : { ...filter, "#k": [DIRECT_INVITE_INDEX] };
   }
 
   /** Namespaces this watcher's persisted state by user, unless the app supplied its own key. */
   private storagePrefix(): string {
-    return this.cursorKey ?? `concord:direct-invites:${this.pubkey}`;
+    return this.options.cursorKey ?? `concord:direct-invites:${this.pubkey}`;
   }
 
   /** Restores dismissals, falling back to an empty set on unreadable or corrupt state —
@@ -464,6 +503,7 @@ export class InviteWatcher {
       if (!raw) return;
       const parsed = JSON.parse(raw) as { ids?: string[] };
       this.dismissed$.next(new Set((parsed.ids ?? []).filter((id) => typeof id === "string")));
+      this.recompute();
     } catch {
       this.dismissed$.next(new Set());
     }
@@ -482,42 +522,8 @@ export class InviteWatcher {
     }
   }
 
-  /** Restores the fetch cursor, treating anything unreadable as 0 so the next fetch is a
-   *  full one rather than silently skipping history. */
-  private async loadCursor(): Promise<void> {
-    try {
-      const raw = await this.storage.getItem(`${this.storagePrefix()}:cursor`);
-      this.cursor = raw ? Number(raw) || 0 : 0;
-    } catch {
-      this.cursor = 0;
-    }
-  }
-
-  /** Advances the cursor to the newest timestamp seen, never backwards. Fetches re-apply
-   *  `overlapSeconds` on top, because NIP-59 randomizes wrap timestamps into the past. */
-  private async saveCursorFromEvents(events: NostrEvent[]): Promise<void> {
-    const max = events.reduce((latest, event) => Math.max(latest, event.created_at), this.cursor);
-    if (max <= this.cursor) return;
-    this.cursor = max;
-    try {
-      await this.storage.setItem(`${this.storagePrefix()}:cursor`, String(max));
-    } catch (error) {
-      this.backgroundFailures.report({ stage: "direct-invite-cursor-persist", error });
-    }
-  }
-
-  /** Seeds state from wraps already in the shared store, so a restart shows known invites
-   *  before any relay answers. */
-  private ingestLocalEvents(): void {
-    if (!this.pubkey) return;
-    for (const event of this.eventStore.getByFilters(this.filters())) {
-      if (this.acceptWrap(event)) this.records.set(event.id, { wrap: event });
-    }
-    this.recompute();
-  }
-
   /** Re-checks every wrap locally — kind, `p` tag and invite shape — rather than trusting
-   *  that a relay returned only what the filter asked for. */
+   *  that a relay or another store writer supplied only what the filter asked for. */
   private acceptWrap(event: NostrEvent): boolean {
     if (!this.pubkey || event.kind !== kinds.GiftWrap) return false;
     if (!event.tags.some((tag) => tag[0] === "p" && tag[1] === this.pubkey)) return false;
@@ -541,6 +547,7 @@ export class InviteWatcher {
   /** Re-derives all four public subjects from the record map in one pass, so they can never
    *  disagree about the same wrap. */
   private recompute(): void {
+    if (this.disposed) return;
     const records = this.sortedRecords();
     const dismissed = this.dismissed$.value;
     const wraps = records.map((record) => record.wrap);
@@ -557,10 +564,5 @@ export class InviteWatcher {
     this.pending$.next(pending);
     this.allInvites$.next(allInvites);
     this.invites$.next(invites);
-  }
-
-  /** Deduplicates a relay list and drops empty entries. */
-  private uniqueRelays(relays: string[] | undefined): string[] {
-    return [...new Set((relays ?? []).filter(Boolean))];
   }
 }

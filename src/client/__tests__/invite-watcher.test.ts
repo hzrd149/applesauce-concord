@@ -1,9 +1,14 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { BehaviorSubject, EMPTY, firstValueFrom } from "rxjs";
+import { BehaviorSubject, firstValueFrom, NEVER, Observable } from "rxjs";
 import { RelayPool } from "applesauce-relay";
 import { EventStore } from "applesauce-core";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { type EventTemplate, finalizeEvent, type NostrEvent } from "applesauce-core/helpers/event";
+import { nip44 } from "applesauce-core/helpers/encryption";
+import { GiftWrap } from "applesauce-common/operations";
+import { blankEventTemplate } from "applesauce-core/factories";
+import { setDirectInviteBundle } from "../../operations/direct-invite.ts";
 import { PrivateKeySigner } from "applesauce-signers";
 
 import { createCommunity } from "../../helpers/community.ts";
@@ -11,6 +16,7 @@ import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
 import { DirectInviteFactory } from "../../factories/direct-invite.ts";
 import type { InviteBundle } from "../../types.ts";
 import { InviteWatcher } from "../invite-watcher.ts";
+import { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
 
 async function makeInvite(bundle?: InviteBundle, recipient = new PrivateKeySigner(generateSecretKey())) {
   const inviterSk = generateSecretKey();
@@ -196,71 +202,158 @@ describe("InviteWatcher", () => {
     }
   });
 
-  // Plan 15-06: replaces the old proactive-auth-option test, which asserted on
-  // the two removed relay-wide-flag readers. Proves D-01 instead: the watcher
-  // authenticates the user only when an inbox relay refuses one of its own
-  // reads, never ambiently on connect or on a status emission.
-  describe("reactive user auth (D-01/D-09) — the watcher authenticates only when an inbox relay refuses one of its own reads", () => {
-    const AUTH_RELAY = "wss://iw-auth-relay.test";
+  it("rejects an invite whose decrypted envelope exceeds the envelope cap", async () => {
+    const recipient = new PrivateKeySigner(generateSecretKey());
+    const inviter = new PrivateKeySigner(generateSecretKey());
+    const recipientPub = await recipient.getPublicKey();
+    // A valid bundle padded past ENVELOPE_MAX_BYTES, sealed and wrapped by hand because the factories refuse to
+    // build one. Without the cap it would decode into a valid invite.
+    const { bundle } = await makeInvite(undefined, recipient);
+    const draft = await setDirectInviteBundle(bundle)(blankEventTemplate(3313));
+    const content = JSON.stringify({ ...JSON.parse(draft.content), padding: "x".repeat(70_000) });
+    const rumor = await GiftWrap.toRumor(inviter)({ ...draft, created_at: 1, content });
+    const seal = await GiftWrap.sealRumor(recipientPub, inviter)(rumor);
+    const ephemeral = generateSecretKey();
+    const wrap = finalizeEvent({
+      kind: 1059,
+      created_at: 1,
+      tags: [["p", recipientPub], ["k", "3313"]],
+      content: nip44.encrypt(JSON.stringify(seal), nip44.getConversationKey(ephemeral, recipientPub)),
+    }, ephemeral);
+    const store = new EventStore();
+    const w = watcher(recipient, store);
 
-    /** Records the historical `pool.request` and live `pool.subscription` calls'
-     *  `{ filters, options }`, and every `relay.authenticate` call — mirrors
-     *  community.test.ts's publish-answerability oracle pool (15-05 Task 3). */
-    function authAnswerPool(): {
-      pool: RelayPool;
-      authenticateCalls: { pubkey: string; url: string }[];
-      calls: {
-        request?: { filters: unknown; options: Record<string, unknown> };
-        subscription?: { filters: unknown; options: Record<string, unknown> };
-      };
-    } {
-      const authenticateCalls: { pubkey: string; url: string }[] = [];
-      const calls: {
-        request?: { filters: unknown; options: Record<string, unknown> };
-        subscription?: { filters: unknown; options: Record<string, unknown> };
-      } = {};
+    try {
+      await w.ingest(wrap);
+
+      expect(await w.decrypt(wrap)).toBeUndefined();
+      expect(w.pending$.value).toEqual([wrap]);
+      expect(w.allInvites$.value).toEqual([]);
+    } finally {
+      w.dispose();
+      store.dispose();
+    }
+  });
+
+  describe("gift wrap receiver", () => {
+    /** Captures each live subscription's filter without opening anything. */
+    function filterPool(): { pool: RelayPool; filters: Record<string, unknown>[] } {
+      const filters: Record<string, unknown>[] = [];
+      const pool = {
+        relay: () => ({ authenticatedPubkeys$: new BehaviorSubject<string[]>([]) }),
+        subscription: (_relays: string[], filter: Record<string, unknown>) => {
+          filters.push(filter);
+          return NEVER;
+        },
+      } as unknown as RelayPool;
+      return { pool, filters };
+    }
+
+    it("reads only indexed Direct Invites by default, and every gift wrap with scanUntagged", async () => {
+      for (const scanUntagged of [false, true]) {
+        const signer = new PrivateKeySigner(generateSecretKey());
+        const pubkey = await signer.getPublicKey();
+        const { pool, filters } = filterPool();
+        const store = new EventStore();
+        const w = new InviteWatcher({ signer, pool, inboxRelays: ["wss://r.test"], eventStore: store, scanUntagged });
+
+        try {
+          await w.start();
+
+          expect(filters).toHaveLength(1);
+          expect(filters[0].kinds).toEqual([1059]);
+          expect(filters[0]["#p"]).toEqual([pubkey]);
+          expect(filters[0]["#k"]).toEqual(scanUntagged ? undefined : ["3313"]);
+        } finally {
+          w.dispose();
+          store.dispose();
+        }
+      }
+    });
+
+    it("reads invites a shared receiver decrypts and leaves the receiver's lifecycle to the app", async () => {
+      const { wrap, recipient, recipientPub, bundle } = await makeInvite();
+      const store = new EventStore();
+      const pool = new RelayPool();
+      const receiver = new GiftWrapReceiver({ pubkey: recipientPub, signer: recipient, pool, eventStore: store });
+      const w = new InviteWatcher({ signer: recipient, pool, receiver });
+
+      try {
+        await w.start();
+        expect(w.receiver).toBe(receiver);
+        expect(w.eventStoreRef).toBe(store);
+        expect(await firstValueFrom(receiver.lifecycle$)).toBe("idle");
+
+        // Another consumer of the shared inbox, such as a messages client, decrypts the wrap.
+        await receiver.unlock(wrap);
+
+        expect(w.invites$.value[0]?.communityId).toBe(bundle.community_id);
+
+        w.dispose();
+        expect(await firstValueFrom(receiver.lifecycle$)).toBe("idle");
+      } finally {
+        w.dispose();
+        receiver.dispose();
+        store.dispose();
+      }
+    });
+
+    it("refuses a shared receiver that belongs to another account or another store", async () => {
+      const signer = new PrivateKeySigner(generateSecretKey());
+      const store = new EventStore();
+      const pool = new RelayPool();
+      const other = getPublicKey(generateSecretKey());
+      const receiver = new GiftWrapReceiver({ pubkey: other, pool, eventStore: store });
+      const w = new InviteWatcher({ signer, pool, receiver });
+
+      try {
+        await expect(w.start()).rejects.toThrow("another account");
+        expect(() => new InviteWatcher({ signer, pool, receiver, eventStore: new EventStore() })).toThrow(
+          "eventStore",
+        );
+      } finally {
+        w.dispose();
+        receiver.dispose();
+        store.dispose();
+      }
+    });
+  });
+
+  // D-01: the watcher authenticates the user only when an inbox relay refuses one of its own reads, never ambiently
+  // on connect. Its receiver asks every read to wait for the user's own pubkey and answers the refusal itself.
+  describe("reactive user auth (D-01/D-09) — the watcher authenticates only when an inbox relay refuses one of its own reads", () => {
+    const AUTH_RELAY = "wss://iw-auth-relay.test/";
+
+    /** Records each live subscription's options and every AUTH the relay receives, by the signed event's pubkey. */
+    function authAnswerPool() {
+      const authenticated: string[] = [];
+      const subscriptions: Record<string, unknown>[] = [];
+      const authenticatedPubkeys$ = new BehaviorSubject<string[]>([]);
       const relay = {
         url: AUTH_RELAY,
-        isAuthenticated: () => false,
-        authenticate: async (s: { getPublicKey: () => Promise<string> }) => {
-          const pubkey = await s.getPublicKey();
-          authenticateCalls.push({ pubkey, url: AUTH_RELAY });
+        authenticatedPubkeys$,
+        challenge$: new BehaviorSubject<string | null>("challenge"),
+        authenticate: async (signer: { signEvent: (template: EventTemplate) => Promise<NostrEvent> }) => {
+          const event = await signer.signEvent({ kind: 22242, created_at: 0, tags: [], content: "" });
+          authenticated.push(event.pubkey);
+          authenticatedPubkeys$.next([...authenticatedPubkeys$.value, event.pubkey]);
           return { ok: true, from: AUTH_RELAY };
         },
-        getSupported: async () => null,
       };
       const pool = {
         relay: () => relay,
-        request: (_relays: string[], filters: unknown, options: Record<string, unknown> = {}) => {
-          calls.request = { filters, options };
-          return EMPTY;
-        },
-        subscription: (_relays: string[], filters: unknown, options: Record<string, unknown> = {}) => {
-          calls.subscription = { filters, options };
-          return { subscribe: () => ({ unsubscribe: () => {} }) };
+        subscription: (_relays: string[], _filter: unknown, options: Record<string, unknown> = {}) => {
+          subscriptions.push(options);
+          return NEVER;
         },
       } as unknown as RelayPool;
-      return { pool, authenticateCalls, calls };
-    }
-
-    /** Synthesizes a `RelayAuthContext`-shaped value the same way community.test.ts's
-     *  publish-answerability oracle does — the ONLY input this suite feeds a captured handler. */
-    function authRequiredCtx(pool: RelayPool, missingPubkeys: string[] | null) {
-      return {
-        relay: pool.relay(AUTH_RELAY),
-        url: AUTH_RELAY,
-        challenge: null,
-        request: { verb: "REQ" as const, id: "sub-1", filters: [] },
-        requirement: missingPubkeys ?? true,
-        missingPubkeys,
-        reason: "auth-required",
-      };
+      return { pool, relay, authenticated, subscriptions };
     }
 
     it("authenticates the user only when an inbox relay refuses one of its own reads", async () => {
       const signer = new PrivateKeySigner(generateSecretKey());
       const pubkey = await signer.getPublicKey();
-      const { pool, authenticateCalls, calls } = authAnswerPool();
+      const { pool, relay, authenticated, subscriptions } = authAnswerPool();
 
       const store = new EventStore();
       const w = new InviteWatcher({ signer, pool, inboxRelays: [AUTH_RELAY], eventStore: store });
@@ -268,34 +361,25 @@ describe("InviteWatcher", () => {
       try {
         await w.start();
 
-        // D-01: zero ambient authentication before any relay refuses anything —
-        // asserted BEFORE anything else, so this claim is checked first.
-        expect(authenticateCalls).toEqual([]);
+        // Zero ambient authentication before any relay refuses anything — checked first.
+        expect(authenticated).toEqual([]);
 
-        // Both the historical request and the live subscription carry waitForAuth
-        // for the user's own pubkey plus a callable onAuthRequired.
-        expect(calls.request?.options.waitForAuth).toEqual([pubkey]);
-        expect(typeof calls.request?.options.onAuthRequired).toBe("function");
-        expect(calls.subscription?.options.waitForAuth).toEqual([pubkey]);
-        expect(typeof calls.subscription?.options.onAuthRequired).toBe("function");
+        // The live read waits for the user's own pubkey and carries a callable refusal handler.
+        expect(subscriptions).toHaveLength(1);
+        expect(subscriptions[0].waitForAuth).toBe(pubkey);
+        const onAuthRequired = subscriptions[0].onAuthRequired as (context: unknown) => Promise<void>;
+        expect(typeof onAuthRequired).toBe("function");
 
-        // Invoking either captured handler with the user's own pubkey in
-        // missingPubkeys records exactly one AUTH for that pubkey.
-        const requestHandler = calls.request?.options.onAuthRequired as (ctx: unknown) => Promise<void>;
-        await requestHandler(authRequiredCtx(pool, [pubkey]));
-        expect(authenticateCalls).toEqual([{ pubkey, url: AUTH_RELAY }]);
-
-        authenticateCalls.length = 0;
-        const subscriptionHandler = calls.subscription?.options.onAuthRequired as (ctx: unknown) => Promise<void>;
-        await subscriptionHandler(authRequiredCtx(pool, [pubkey]));
-        expect(authenticateCalls).toEqual([{ pubkey, url: AUTH_RELAY }]);
-
-        // An unrelated pubkey in missingPubkeys records nothing — the handler
-        // owns exactly one identity (T-15-03).
-        authenticateCalls.length = 0;
-        const other = await new PrivateKeySigner(generateSecretKey()).getPublicKey();
-        await requestHandler(authRequiredCtx(pool, [other]));
-        expect(authenticateCalls).toEqual([]);
+        // The relay refusing that read for the user's pubkey authenticates exactly once, as the user.
+        await onAuthRequired({
+          relay,
+          url: AUTH_RELAY,
+          challenge: "challenge",
+          requirement: pubkey,
+          missingPubkeys: [pubkey],
+          reason: "auth-required",
+        });
+        expect(authenticated).toEqual([pubkey]);
       } finally {
         w.dispose();
         store.dispose();
@@ -304,38 +388,37 @@ describe("InviteWatcher", () => {
   });
 });
 
-// Plan 12.3-07: mirrors community.test.ts's extras describe block (Task 1) —
-// reactivity, churn-guard, and the discovery-surface transport-free proof
-// (D-08/D-09/D-14), plus the D-01 prohibition that extras never leak onto the
-// public discovered-inbox subject.
+// Extras are transport-only: the receiver reads them alongside the inbox relays, opening and closing only the relays
+// that change, and they never appear on the public discovered-inbox surface (D-01/D-08/D-09/D-14).
 describe("InviteWatcher extras (transport-only relay merge) — reactivity, churn, discovery-surface isolation (D-08/D-09/D-14)", () => {
-  /** Records every `subscription` call's relay-TARGET argument. Local to this
-   *  describe block only — the file's other tests are untouched. */
-  function extrasWatcherPool(): { pool: RelayPool; subscriptionTargets: string[][] } {
-    const subscriptionTargets: string[][] = [];
+  /** Tracks which relays have an open live subscription and how many times each was opened. */
+  function extrasWatcherPool(): { pool: RelayPool; open: Set<string>; opened: string[] } {
+    const open = new Set<string>();
+    const opened: string[] = [];
     const pool = {
-      status$: new BehaviorSubject<Record<string, unknown>>({}),
-      relay: () => ({
-        isAuthenticated: () => true,
-        authenticate: async () => ({ ok: true }),
-      }),
-      request: () => EMPTY,
-      subscription: (relays: string[]) => {
-        subscriptionTargets.push([...relays]);
-        return { subscribe: () => ({ unsubscribe: () => {} }) };
-      },
+      relay: () => ({ authenticatedPubkeys$: new BehaviorSubject<string[]>([]) }),
+      subscription: (relays: string[]) =>
+        new Observable<never>(() => {
+          for (const relay of relays) {
+            open.add(relay);
+            opened.push(relay);
+          }
+          return () => {
+            for (const relay of relays) open.delete(relay);
+          };
+        }),
     } as unknown as RelayPool;
-    return { pool, subscriptionTargets };
+    return { pool, open, opened };
   }
 
-  // Distinct, non-overlapping hostnames so no assertion can pass by coincidence.
-  const INBOX_RELAYS = ["wss://iw-extras-inbox-a.test", "wss://iw-extras-inbox-b.test"];
-  const EXTRA_ONE = "wss://iw-extras-extra-one.test";
-  const EXTRA_TWO = "wss://iw-extras-extra-two.test";
+  // Distinct, non-overlapping hostnames so no assertion can pass by coincidence; normalized as the receiver reports them.
+  const INBOX_RELAYS = ["wss://iw-extras-inbox-a.test/", "wss://iw-extras-inbox-b.test/"];
+  const EXTRA_ONE = "wss://iw-extras-extra-one.test/";
+  const EXTRA_TWO = "wss://iw-extras-extra-two.test/";
 
-  it("a second extras emission changes the live subscription's relay target while the discovered inboxes stay present (D-08/D-09)", async () => {
+  it("a second extras emission swaps the extra relay while the inbox subscriptions stay open (D-08/D-09)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
-    const { pool, subscriptionTargets } = extrasWatcherPool();
+    const { pool, open, opened } = extrasWatcherPool();
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE]);
 
     const store = new EventStore();
@@ -343,23 +426,14 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
 
     try {
       await w.start();
+      expect([...open].sort()).toEqual([...INBOX_RELAYS, EXTRA_ONE].sort());
 
-      const before = subscriptionTargets.at(-1)!;
-      expect(subscriptionTargets.length).toBeGreaterThan(0);
-      expect(before.some((u) => u.includes("extras-extra-one"))).toBe(true);
-      expect(before.some((u) => u.includes("extras-inbox-a"))).toBe(true);
-      expect(before.some((u) => u.includes("extras-inbox-b"))).toBe(true);
-
-      // Push a SECOND, DIFFERENT extras value (D-11) — a first-value-only
-      // resolver would leave the target frozen on EXTRA_ONE forever.
+      // A first-value-only resolver would leave EXTRA_ONE open forever.
       extras$.next([EXTRA_TWO]);
 
-      const after = subscriptionTargets.at(-1)!;
-      expect(after).not.toBe(before);
-      expect(after.some((u) => u.includes("extras-extra-two"))).toBe(true);
-      expect(after.some((u) => u.includes("extras-extra-one"))).toBe(false);
-      expect(after.some((u) => u.includes("extras-inbox-a"))).toBe(true);
-      expect(after.some((u) => u.includes("extras-inbox-b"))).toBe(true);
+      expect([...open].sort()).toEqual([...INBOX_RELAYS, EXTRA_TWO].sort());
+      // The inbox relays were never reopened for an extras change.
+      for (const relay of INBOX_RELAYS) expect(opened.filter((url) => url === relay)).toHaveLength(1);
     } finally {
       w.dispose();
       store.dispose();
@@ -368,7 +442,7 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
 
   it("an equal-content extras re-emission does not open a new live subscription (D-09 churn guard)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
-    const { pool, subscriptionTargets } = extrasWatcherPool();
+    const { pool, opened } = extrasWatcherPool();
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE, EXTRA_TWO]);
 
     const store = new EventStore();
@@ -376,15 +450,13 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
 
     try {
       await w.start();
+      const before = opened.length;
+      expect(before).toBeGreaterThan(0);
 
-      const callCountBefore = subscriptionTargets.length;
-      expect(callCountBefore).toBeGreaterThan(0);
-
-      // Same members, different array instance AND order — must not tear down
-      // and reopen the live socket.
+      // Same members, different array instance AND order.
       extras$.next([EXTRA_TWO, EXTRA_ONE]);
 
-      expect(subscriptionTargets.length).toBe(callCountBefore);
+      expect(opened.length).toBe(before);
     } finally {
       w.dispose();
       store.dispose();
@@ -405,8 +477,7 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
 
       extras$.next([EXTRA_TWO]);
 
-      // Equality (not substring-absence) — this also catches an accidentally
-      // DROPPED discovered inbox, which a substring-absence check would miss.
+      // Equality (not substring-absence) also catches an accidentally DROPPED discovered inbox.
       expect(w.relays$.value).toEqual(INBOX_RELAYS);
     } finally {
       w.dispose();
@@ -414,12 +485,11 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
     }
   });
 
-  // Gap closure (WR-05/WR-06): stop() must be pause-only (restartable, extras
-  // reactivity survives a restart) and dispose() must be the only thing that
-  // actually releases the app-supplied extras source.
+  // stop() is pause-only (restartable, extras reactivity survives a restart) and dispose() alone releases the
+  // app-supplied extras source (WR-05/WR-06).
   it("stopped then started again is fully reactive to a later extras emission — not merged against a frozen snapshot (WR-06)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
-    const { pool, subscriptionTargets } = extrasWatcherPool();
+    const { pool, open } = extrasWatcherPool();
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE]);
 
     const store = new EventStore();
@@ -427,21 +497,16 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
 
     try {
       await w.start();
-      expect(subscriptionTargets.at(-1)!.some((u) => u.includes("extras-extra-one"))).toBe(true);
+      expect(open.has(EXTRA_ONE)).toBe(true);
 
       w.stop();
+      expect(open.size).toBe(0);
       await w.start();
 
-      const countAfterRestart = subscriptionTargets.length;
-
-      // A later emission AFTER the stop()/start() cycle — a frozen (disposed)
-      // holder would never update `.current`, and the live subscription would
-      // never reopen for it.
       extras$.next([EXTRA_TWO]);
 
-      expect(subscriptionTargets.length).toBeGreaterThan(countAfterRestart);
-      expect(subscriptionTargets.at(-1)!.some((u) => u.includes("extras-extra-two"))).toBe(true);
-      expect(subscriptionTargets.at(-1)!.some((u) => u.includes("extras-extra-one"))).toBe(false);
+      expect(open.has(EXTRA_TWO)).toBe(true);
+      expect(open.has(EXTRA_ONE)).toBe(false);
     } finally {
       w.dispose();
       store.dispose();
@@ -450,7 +515,7 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
 
   it("disposed does not react to later extras emissions and holds no subscription to the source (WR-05)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
-    const { pool, subscriptionTargets } = extrasWatcherPool();
+    const { pool, open, opened } = extrasWatcherPool();
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE]);
 
     const store = new EventStore();
@@ -463,13 +528,13 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
       w.dispose();
 
       expect(extras$.observed).toBe(false);
+      expect(open.size).toBe(0);
 
-      const countAfterDispose = subscriptionTargets.length;
+      const countAfterDispose = opened.length;
       extras$.next([EXTRA_TWO]);
-      expect(subscriptionTargets.length).toBe(countAfterDispose); // no reopen after dispose
+      expect(opened.length).toBe(countAfterDispose); // no reopen after dispose
     } finally {
-      // A second dispose() is a no-op here; it keeps teardown unconditional if an assertion
-      // above throws before the one under test runs.
+      // A second dispose() is a no-op; it keeps teardown unconditional if an assertion above throws first.
       w.dispose();
       store.dispose();
     }
@@ -489,7 +554,7 @@ describe("InviteWatcher extras (transport-only relay merge) — reactivity, chur
 
       w.stop();
 
-      // stop() must NOT dispose the holder — only dispose() does.
+      // stop() must NOT release the holder — only dispose() does.
       expect(extras$.observed).toBe(true);
 
       w.dispose();

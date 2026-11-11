@@ -28,6 +28,7 @@ export type ConcordDiagnosticStage =
   | "invite-list-publish"
   | "direct-invite-dismissed-persist"
   | "direct-invite-cursor-persist"
+  | "direct-invite-receive"
   | "duty-exhausted"
   | "pin-upkeep-skipped"
   | "banlist-reheal"

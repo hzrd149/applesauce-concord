@@ -358,9 +358,12 @@ token and nothing to revoke: once sent, the recipient holds the bundle.
 off, call `client.startDirectInviteWatcher()`, which is idempotent. Reach the watcher through
 `client.directInviteWatcher` or the reactive `client.directInviteWatcher$`.
 
-The watcher reads your NIP-17 DM relays (kind `10050`), your NIP-65 inboxes and the client's `relays`. Channel grants
-from co-members land on the community relays, so those fallback relays matter. It filters
-`{ kinds: [1059], "#p": [me], "#k": ["3313"] }` and re-checks every wrap locally.
+The watcher reads through an `applesauce-extra` `GiftWrapReceiver`, which loads the inbox history, stays live, answers a
+relay's auth challenge with your key only when that relay refuses a read, and decrypts wraps with a bounded number of
+concurrent signer requests. By default the watcher creates its own receiver that reads your NIP-17 DM relays (kind
+`10050`), your NIP-65 inboxes and the client's `relays`, plus any `extraRelays`. Channel grants from co-members land on
+the community relays, so those fallback relays matter. It requests only `{ kinds: [1059], "#p": [me], "#k": ["3313"] }`,
+and the watcher re-checks every wrap locally and rejects any whose decrypted plaintext exceeds the envelope cap.
 
 ```ts
 import type { ConcordClient } from "@applesauce/concord/client";
@@ -403,16 +406,39 @@ watcher.invites$.subscribe(async (invites) => {
   (`""` when idle).
 - `readPending()`: decrypt every pending wrap. Returns the newly unlocked invites.
 - `decrypt(wrapOrId)` / `decryptAll()`: decrypt one wrap / every wrap including dismissed ones.
-- `lock(wrapOrId)`: drop the plaintext, moving the wrap back to `pending$`.
+- `lock(wrapOrId)`: drop the plaintext, moving the wrap back to `pending$`. A receiver with a decryption cache can
+  restore it, so use `dismiss` to hide an invite reliably.
 - `dismiss` / `restore` / `clearDismissed` / `isDismissed`: local, persisted hiding (via `ConcordStorage`). Nothing is
   deleted from relays.
-- `refresh()`, `ingest(event)`, `ingestMany(events)`: re-fetch history / feed wraps from another source.
+- `refresh()`, `ingest(event)`, `ingestMany(events)`: reconcile the whole inbox history again / feed wraps from another
+  source.
+- `receiver`: the `GiftWrapReceiver` in use, for its `authRequests$`, `decryptionState$` or `errors$`.
 - `start()` / `stop()` / `dispose()`: lifecycle. `stop()` pauses; `dispose()` is final.
 
 A standalone `new InviteWatcher({ signer, pool, ... })` is also available. Its options include `inboxRelays` (to
-override discovery), `relays` (fallbacks), `scanUntagged` (also scan every `#p=me` wrap for invites sent without the `k`
-tag), `autoDecrypt`, `overlapSeconds` (default 2 hours, to cover NIP-59 timestamp jitter), `requestTimeout` (default 10
-s) and `cursorKey`.
+override discovery), `relays` (fallbacks), `extraRelays`, `scanUntagged` (also read every `#p=me` wrap for invites sent
+without the `k` tag), `autoDecrypt`, `requestTimeout` (cache and discovery timeout, default 10 s), `cursorKey`,
+`receiver` (a shared receiver, below) and `receiverOptions` (`decryptionCache`, `processingStore`, `cacheRequest`,
+concurrency, timeout and retry settings for the receiver it creates). `overlapSeconds` is deprecated and ignored.
+
+### Sharing a gift wrap receiver
+
+If your app already reads the user's gift wrap inbox, for example with `WrappedMessagesClient` from
+`applesauce-extra/messages`, pass that receiver to the client so invites and messages share one set of relay
+subscriptions and one decryption queue:
+
+```ts
+import { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
+
+const receiver = new GiftWrapReceiver({ pubkey, signer, pool, eventStore, extraRelays: clientRelays });
+const client = new ConcordClient({ signer, pool, eventStore, relays: clientRelays, giftWrapReceiver: receiver });
+await receiver.start();
+```
+
+The receiver must use the client's `eventStore` and belong to the signer's pubkey. Your app owns it: the watcher never
+starts, stops or disposes it, and its relays and `autoUnlock` setting apply instead of the client's. Add the client's
+`relays` to its `extraRelays` so channel grants from co-members are read. The watcher picks Direct Invites out of every
+wrap the receiver decrypts, so an invite unlocked by the messages client shows up in `invites$` too.
 
 `ConcordDirectInvite` (the cast of the unwrapped rumor) exposes `inviter` (the seal author, cryptographically bound),
 `bundle` (validated, or `undefined`), `valid`, `communityId`, `expiresAt` and `expired(now?)`.

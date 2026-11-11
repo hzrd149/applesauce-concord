@@ -47,6 +47,9 @@ client.dispose();
 - `autoSaveCommunityList` (`boolean`, default `false`): republish the Community List after sync-time changes
   (debounced).
 - `watchDirectInvites` (`boolean`, default `true`): start the Direct Invite inbox watcher during `start()`.
+- `giftWrapReceiver` (`GiftWrapReceiver`, default none): an app-owned `applesauce-extra/gift-wrap` receiver to read
+  Direct Invites from, such as the one your NIP-17 messages client uses. See
+  [Sharing a gift wrap receiver](./invites#sharing-a-gift-wrap-receiver).
 - `pinUpkeep` (`boolean`, default `true`): automatic Pin List upkeep; see [`pinUpkeep`](#pinupkeep).
 - `logger` (`Debugger`, default the `applesauce:concord` logger): debug logger. Sub-namespaces such as `:invite`,
   `:publish` and `:community:<id>` extend from it.
@@ -108,9 +111,10 @@ locked or incomplete list is never repaired.
 
 ### `watchDirectInvites`
 
-When enabled, `start()` creates an `InviteWatcher` on the user's NIP-17 inbox relays and the client's relays, and
-exposes it as `directInviteWatcher` / `directInviteWatcher$`. Once a Direct Invite is decrypted (automatically with
-`autoUnlock`, otherwise through `readPending()`), the client handles it like this:
+When enabled, `start()` creates an `InviteWatcher` that reads the user's NIP-17 inbox relays and the client's relays
+through a gift wrap receiver (its own, or `giftWrapReceiver` when given), and exposes it as `directInviteWatcher` /
+`directInviteWatcher$`. Once a Direct Invite is decrypted (automatically with `autoUnlock`, otherwise through
+`readPending()`), the client handles it like this:
 
 - If it grants private-channel keys for a community you're **already in**, the keys are merged into that community
   automatically.
@@ -218,20 +222,21 @@ recorded stays, and the next `start()` saves it.
   `community-list-residue` for leftovers that wait for a save), the local mirror (`mirror-read`, `mirror-write`),
   invites (`invite-watcher-start`, `invite-refresh`, `invite-list-publish`, `invite-bundle-publish`,
   `invite-bundle-refresh-publish`, `invite-bundle-refresh-skipped`, `direct-invite-dismissed-persist`,
-  `direct-invite-cursor-persist`), fire-and-forget publishes (`plane-publish`, `channel-rekey-publish`,
-  `channel-grant-publish`; these and `invite-list-publish`, `invite-bundle-publish` and `invite-bundle-refresh-publish`
-  fire when the pool throws or when no relay accepts the event, the latter with a `RequiredPublishError` that carries
-  each relay's response), expired-message sweeps (`expiration-purge`: a channel store, with its channel id as `key`, or
-  the retained wraps could not be swept), channel keys received through a Direct Invite or dropped after a channel Rekey
-  that could not be saved (`material-persist`, with the channel id as `key` when there is one), Banlist re-heal
-  (`banlist-reheal`: the error is a `BanlistReHealError`, its `key` is the Banlist head hash and its `reason` is
-  `non-convergence` when three re-applications of a ban did not make it stick, `blocked` when the re-application would
-  carry a ban this account cannot vouch for, `rate-limited` when local Banlist writes kept the rate window full through
-  every allowed deferral, or `unban-not-durable` when an `unban()` could not republish the Banlist, so a restart may
-  re-apply the ban), a removed stored Refounding (`refounding-discarded`, not a failure: `discardPendingRefounding()`
-  removed a record `refound()` refuses; its `key` is the rotation id and its `reason` is `blocked`, `other-epoch` or
-  `preparation-changed`) and exhausted background duties (`duty-exhausted`). It completes on `dispose()`, not `stop()`.
-  `community.rotationDiagnostics$` and `client.invites.diagnostics$` are separate streams.
+  `direct-invite-receive` for an inbox read, cache or decryption failure of the watcher's own receiver;
+  `direct-invite-cursor-persist` is no longer emitted), fire-and-forget publishes (`plane-publish`,
+  `channel-rekey-publish`, `channel-grant-publish`; these and `invite-list-publish`, `invite-bundle-publish` and
+  `invite-bundle-refresh-publish` fire when the pool throws or when no relay accepts the event, the latter with a
+  `RequiredPublishError` that carries each relay's response), expired-message sweeps (`expiration-purge`: a channel
+  store, with its channel id as `key`, or the retained wraps could not be swept), channel keys received through a Direct
+  Invite or dropped after a channel Rekey that could not be saved (`material-persist`, with the channel id as `key` when
+  there is one), Banlist re-heal (`banlist-reheal`: the error is a `BanlistReHealError`, its `key` is the Banlist head
+  hash and its `reason` is `non-convergence` when three re-applications of a ban did not make it stick, `blocked` when
+  the re-application would carry a ban this account cannot vouch for, `rate-limited` when local Banlist writes kept the
+  rate window full through every allowed deferral, or `unban-not-durable` when an `unban()` could not republish the
+  Banlist, so a restart may re-apply the ban), a removed stored Refounding (`refounding-discarded`, not a failure:
+  `discardPendingRefounding()` removed a record `refound()` refuses; its `key` is the rotation id and its `reason` is
+  `blocked`, `other-epoch` or `preparation-changed`) and exhausted background duties (`duty-exhausted`). It completes on
+  `dispose()`, not `stop()`. `community.rotationDiagnostics$` and `client.invites.diagnostics$` are separate streams.
 
 `communities$` emits plain `CommunityState` snapshots, not engines. To get the engine, look it up by id:
 

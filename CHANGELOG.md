@@ -4,6 +4,14 @@
 
 ### Added (minor)
 
+- `ConcordClient` accepts a `giftWrapReceiver` and `InviteWatcher` a `receiver`, so an app that already reads the user's
+  gift wrap inbox with an `applesauce-extra` `GiftWrapReceiver` (for example for NIP-17 messages) can share it for
+  Direct Invites instead of opening a second inbox.
+- `InviteWatcher` now loads, authenticates and decrypts through a `GiftWrapReceiver`, exposed as `receiver` and
+  configurable with `receiverOptions` (such as a `decryptionCache` or `processingStore`), so it reconciles the whole
+  invite history without a timestamp cursor, bounds concurrent signer requests, reports read failures on `diagnostics$`
+  as `direct-invite-receive`, and reports `relays$` normalized and sorted; `overlapSeconds` is ignored and
+  `direct-invite-cursor-persist` is no longer emitted.
 - `ConcordClient.createNewCommunity`, `joinByLink`, `joinByBundle` and `leave` reject with
   `ConcordClientNotStartedError` and change nothing before `start()` or after `stop()`, so start the client before
   changing memberships.

@@ -71,7 +71,9 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
   the user's relay-published Community List stays locked until you call `.unlock(signer)` on it, so only communities
   already in the local `storage` mirror load, and joins and leaves are held until you call
   `client.unlockCommunityListFragments()`, which then publishes them once.
-- `watchDirectInvites` defaults to `true`.
+- `watchDirectInvites` defaults to `true`. If the app already runs an `applesauce-extra` `GiftWrapReceiver` (for example
+  for NIP-17 messages), pass it as `giftWrapReceiver` instead of letting Concord open a second inbox; it must use the
+  client's `eventStore`, the app starts and stops it, and its `extraRelays` should include the client's `relays`.
 - `stop()` pauses syncing; `dispose()` releases every subscription and is terminal: `start()` then rejects with
   `ConcordClientDisposedError` and `startDirectInviteWatcher()` throws it, so create a new client. Call `dispose()` when
   the session ends.

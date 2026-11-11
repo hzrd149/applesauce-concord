@@ -90,7 +90,9 @@ How the client uses these:
   does not keep an ordinary leave from reaching your other devices. A very large list on a small quota is the case where
   a join is most likely to need a repack, so free storage space to let it through. The key starts with `concord:`, so
   the logout step below removes it. See [Fragments survive restarts](./client#managing-memberships).
-- **Direct-invite keys.** The prefix can be overridden with the `cursorKey` option on a standalone `InviteWatcher`.
+- **Direct-invite keys.** Only dismissed invite ids are stored. The prefix can be overridden with the `cursorKey` option
+  on a standalone `InviteWatcher`. Decryption progress and plaintext are not persisted unless you pass the watcher a
+  `receiverOptions.processingStore` or `receiverOptions.decryptionCache`, or share a receiver that has them.
 - **Pending Refounding.** This record lets an interrupted Refounding resume after a reload. Its key is a hash of
   `pubkey:communityId`, so neither value appears in the key. The record requires a NIP-44-capable signer. See
   [Admin](./admin). Its durable stages are `prepared`, `root-confirmed`, `mandatory-confirmed`, `adopted`, and

@@ -77,6 +77,7 @@ import { ExtraRelays, type ExtraRelaysOption } from "../helpers/relays.ts";
 import { joinCommunity, leaveCommunity, refreshCommunity } from "../operations/community-list.ts";
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import { InviteWatcher } from "./invite-watcher.ts";
+import type { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
 import type { ConcordDirectInvite } from "../casts/direct-invite.ts";
 import { ConcordInviteManager } from "./invite-manager.ts";
 import type {
@@ -148,6 +149,11 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
    *  signer unless {@link autoUnlock} is on (which gates its auto-decrypt / NIP-42 auth); otherwise
    *  invites stay pending until the app calls {@link InviteWatcher.readPending}. */
   watchDirectInvites?: boolean;
+  /** An app-owned gift wrap receiver for the user's inbox, such as the one an app shares with its NIP-17 messages
+   *  client, so Direct Invites are read from it instead of a separate `#k:3313` receiver. The app starts, stops and
+   *  configures it, and should add this client's `relays` to its `extraRelays` so channel grants from co-members are
+   *  read. It must use this client's `eventStore` and the signer's pubkey. */
+  giftWrapReceiver?: GiftWrapReceiver;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
   logger?: Debugger;
 }
@@ -237,6 +243,7 @@ export class ConcordClient {
   private readonly autoUnlock: boolean;
   private readonly autoSaveCommunityList: boolean;
   private readonly watchDirectInvites: boolean;
+  private readonly giftWrapReceiver?: GiftWrapReceiver;
   /** The logged-in user as a cast over the shared event store — the source of the exposed
    *  `communityList$` / `inviteList$` observables. Undefined until {@link start} resolves the
    *  pubkey; the exposed getters switch onto it reactively, so they never throw pre-start. */
@@ -373,6 +380,9 @@ export class ConcordClient {
     });
     this.pool = options.pool;
     this.eventStore = options.eventStore ?? new EventStore();
+    if (options.giftWrapReceiver && options.giftWrapReceiver.eventStore !== this.eventStore) {
+      throw new Error("giftWrapReceiver must use the client's eventStore");
+    }
     this.storage = options.storage ?? defaultStorage();
     this.fragmentStore = new CommunityListFragmentStore(this.storage, {
       report: (error) => this.diagnostics.report({ stage: "fragment-persist", error }),
@@ -388,6 +398,7 @@ export class ConcordClient {
     this.autoUnlock = options.autoUnlock ?? false;
     this.autoSaveCommunityList = options.autoSaveCommunityList ?? false;
     this.watchDirectInvites = options.watchDirectInvites ?? true;
+    this.giftWrapReceiver = options.giftWrapReceiver;
     // Built ONCE, before the invite manager is constructed, so it can be threaded in —
     // a thunk (never `this.pubkey`, which throws pre-start) so it resolves to `undefined`
     // and no-ops until `start()` sets `this.user$` (D-08).
@@ -662,6 +673,7 @@ export class ConcordClient {
       signer: this.signer,
       pool: this.pool,
       eventStore: this.eventStore,
+      receiver: this.giftWrapReceiver,
       storage: this.storage,
       relays: this.defaultRelays,
       extraRelays: this.extraRelaysOption,
