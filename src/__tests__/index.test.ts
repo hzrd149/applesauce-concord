@@ -68,7 +68,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("helpers barrel exports exactly its 252 pinned symbols", () => {
+  it("helpers barrel exports exactly its 262 pinned symbols", () => {
     expect(Object.keys(helpers).sort()).toEqual([
       "BACKFILL_KINDS",
       "BLOB_POINTER_FIELD_RULES",
@@ -85,6 +85,7 @@ describe("concord exports", () => {
       "DESCRIPTION_MAX_BYTES",
       "DIRECT_INVITE_INDEX",
       "DIRECT_INVITE_KIND",
+      "DM_RELAYS_KIND",
       "DirectInviteBundleSymbol",
       "EDIT_KIND",
       "ENCRYPTED_SEAL_KIND",
@@ -127,7 +128,9 @@ describe("concord exports", () => {
       "PLAINTEXT_SEAL_KIND",
       "REKEY_BLOBS_PER_EVENT",
       "REKEY_KIND",
+      "REKEY_RUMOR_MAX_BYTES",
       "RELAY_DICTIONARY",
+      "RELAY_LIST_KIND",
       "ROOT_SCOPE_HEX",
       "RULE_TABLE_SUBJECT_PROOF",
       "SNAPSHOT_CHUNK",
@@ -137,9 +140,12 @@ describe("concord exports", () => {
       "TIMER_NOTICE_KIND",
       "TYPING_KIND",
       "UnsupportedMediaAttachmentAlgorithmError",
+      "VOICE_HEARTBEAT_MS",
       "VOICE_PRESENCE_KIND",
+      "VOICE_STALE_MS",
       "WEBXDC_KIND",
       "activePause",
+      "activeVoiceParticipants",
       "addChannelKey",
       "assertBaseRotationSupported",
       "assertByteCap",
@@ -236,8 +242,10 @@ describe("concord exports", () => {
       "hasGenesisAnchor",
       "hasMalformedMs",
       "hasPerm",
+      "inboxRelaysFrom",
       "inviteBundleExpiryFromSeconds",
       "inviteBundleKey",
+      "inviteDeliveryRelays",
       "inviteLinksLocator",
       "isCommunityListUnlocked",
       "isCommunityLive",
@@ -278,11 +286,13 @@ describe("concord exports", () => {
       "parsePermissions",
       "parseRekey",
       "parseRekeyResult",
+      "parseVoicePresence",
       "permNames",
       "pinsLocator",
       "planeKeyFor",
       "projectPins",
       "readChannelRekey",
+      "readDirectInviteRumor",
       "readPinList",
       "readRekey",
       "rebuildByRules",
@@ -397,7 +407,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("models barrel exports exactly its 13 pinned symbols", () => {
+  it("models barrel exports exactly its 14 pinned symbols", () => {
     expect(root.Models.ConcordChatTimelineModel).toBe(models.ConcordChatTimelineModel);
     expect(Object.keys(models).sort()).toEqual([
       "ConcordBanlistModel",
@@ -412,6 +422,7 @@ describe("concord exports", () => {
       "ConcordRolesModel",
       "decodedFromRumor",
       "mergeObserved",
+      "moderatorDeleted",
       "observedAuthors",
     ]);
   });

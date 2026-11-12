@@ -2,8 +2,9 @@
 // members at the same version collide and one addition is lost (§4); the remedies are bulk bans (every target in one
 // edition), a local rate limit and re-heal. §6 orders a ban: the Banlist edition first, the Grant strip alongside, the
 // Refounding last. This module is the pure part of the local writer: it validates targets and plans the next content
-// from the head content, never from the effective set, so a write can neither drop nor silently re-sign a ban the writer
-// does not outrank (a Banlist entry only takes effect when its signer strictly outranks the target, §2).
+// from the head content plus the carried-forward entries the writer may act on, so a write can neither drop nor
+// silently re-sign a ban the writer does not outrank (a Banlist entry only takes effect when its signer strictly
+// outranks the target, §2).
 //
 // Internal: not part of the helpers barrel. Everything here is total and never throws on input.
 
@@ -131,6 +132,24 @@ export function unvouchedEntries(
   canVouch: (member: string) => boolean,
 ): string[] {
   return content.filter((member) => member !== owner && !canVouch(member));
+}
+
+/**
+ * The head content followed by the honored entries it does not list, in sorted order, that `canVouch` accepts. The
+ * fold carries an entry forward from an earlier edition when the head's author may not act on it (CORD-04 §1), so the
+ * head content is not the whole list: a writer who may act on such an entry would lift the ban by leaving it out.
+ * Entries the writer cannot vouch for carry over on their own and are left out, as is the owner key.
+ */
+export function withCarriedEntries(
+  content: readonly string[],
+  effective: Iterable<string>,
+  owner: string,
+  canVouch: (member: string) => boolean,
+): string[] {
+  const listed = new Set(content.map((entry) => entry.toLowerCase()));
+  const carried = [...effective].map((entry) => entry.toLowerCase())
+    .filter((entry) => entry !== owner.toLowerCase() && !listed.has(entry) && canVouch(entry)).sort();
+  return [...content, ...carried];
 }
 
 /**

@@ -612,12 +612,10 @@ describe("readRekeyScoped convergence — ROTATE-05/06/07 (D-06/D-10)", () => {
     expect(outcome.kind).toBe("none");
   });
 
-  // ROTATE-07 / D-10: two authorized, complete, continuity-matched rotations
-  // race to the same epoch. We can decrypt fork A (we're a recipient) but hold
-  // no blob at all for fork B (a competing fork we cannot rank). Per D-10 we
-  // must defer — neither adopt fork A's key (can't prove it's the true
-  // global-lowest) nor self-evict.
-  it("a decryptable candidate coexisting with an opaque competing fork defers (none), never adopts (ROTATE-07, D-10)", async () => {
+  // ROTATE-07: two authorized, complete, continuity-matched rotations race to the same epoch. We can decrypt fork A
+  // (we're a recipient) but hold no blob at all for fork B. Like Armada we adopt fork A rather than staying on the old
+  // epoch, and never self-evict.
+  it("a decryptable candidate coexisting with a competing fork that excludes us is adopted (ROTATE-07)", async () => {
     const { material } = await genesis();
     const rotatorA = new PrivateKeySigner(generateSecretKey());
     const rotatorAPub = await rotatorA.getPublicKey();
@@ -628,11 +626,13 @@ describe("readRekeyScoped convergence — ROTATE-05/06/07 (D-06/D-10)", () => {
     const victimKeys = deriveConcordKeys(material, []);
 
     // Fork A includes the victim — decryptable.
+    const rootA = generateSecretKey();
     const planA = await historicalBaseRotation(deriveConcordKeys(material, []), rotatorA, {
       recipients: [rotatorAPub, victimPub],
       self: rotatorAPub,
       heads: [],
       channels: [],
+      newRoot: rootA,
     });
     // Fork B excludes the victim entirely — no blob, opaque.
     const planB = await historicalBaseRotation(deriveConcordKeys(material, []), rotatorB, {
@@ -644,10 +644,9 @@ describe("readRekeyScoped convergence — ROTATE-05/06/07 (D-06/D-10)", () => {
     const isAuthorized = (rotator: string) => rotator === rotatorAPub || rotator === rotatorBPub;
     const events = decodeRekey(victimKeys, [...planA.rekeyWraps, ...planB.rekeyWraps]);
 
-    // EXPECTED: {kind: "none"} — D-10's deliberate deferral, not adopt(A) and
-    // not removed.
     const outcome = await readRekey(victimKeys, events, isAuthorized, victimPub, victim, []);
-    expect(outcome.kind).toBe("none");
+    expect(outcome.kind).toBe("adopt");
+    if (outcome.kind === "adopt") expect(outcome.next.material.community_root).toBe(bytesToHex(rootA));
   });
 
   // ROTATE-06/07 / D-03: two decryptable authorized forks with no opaque

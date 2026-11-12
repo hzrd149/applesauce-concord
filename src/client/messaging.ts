@@ -177,23 +177,27 @@ export class CommunityMessaging {
   editMessage(channelId: string, target: string | Pick<Rumor, "id" | "kind">, text: string): Promise<void> {
     return this.publishBound(channelId, async () => {
       const id = typeof target === "string" ? target : target.id;
-      const kind = typeof target === "string"
-        ? (await this.host.channelStore(channelId).getEvent(target))?.kind
-        : target.kind;
-      return EditFactory.create(id, text, kind);
+      const original = await this.host.channelStore(channelId).getEvent(id);
+      const kind = typeof target === "string" ? original?.kind : target.kind;
+      const template = await EditFactory.create(id, text, kind);
+      // The edit expires with the message it replaces (Armada does the same).
+      const expiration = original?.tags.find((tag) => tag[0] === "expiration")?.[1];
+      return expiration ? { ...template, tags: [...template.tags, ["expiration", expiration]] } : template;
     });
   }
 
   /** Request deletion of a message. A request, not an erasure — relays and peers that
    *  already hold the rumor decide whether to honour it. */
-  deleteMessage(channelId: string, target: Rumor): Promise<void> {
+  deleteMessage(channelId: string, target: Rumor, vac?: [string, string, string]): Promise<void> {
     return this.publishBound(channelId, async () => {
       // A Concord Rumor never carries a `sig`, so `setDeleteEvents`' `isEvent(event)`
       // branch never fires for it and no "k" tag would be emitted. Pass only the id
       // (the bare-string branch) and apply `ensureKTag` explicitly with the target's
       // real kind on the awaited template before binding it to the channel.
       const template = await DeleteFactory.fromEvents([target.id]);
-      return { ...template, tags: ensureKTag(template.tags, target.kind) };
+      // A moderator deleting someone else's message cites the Grant it acts under, as Armada does.
+      const tags = ensureKTag(template.tags, target.kind);
+      return { ...template, tags: vac ? [...tags, ["vac", ...vac]] : tags };
     });
   }
 }

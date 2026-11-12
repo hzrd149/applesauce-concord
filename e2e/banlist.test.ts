@@ -31,10 +31,14 @@ import {
   grantEditions,
   injectBanlist,
   memberEngine,
+  type OwnerEngine,
   ownerEngine,
   randomMember,
+  relayInto,
   retainedControl,
   settle,
+  staffEngine,
+  type StaffMember,
   staffMember,
   useDutyClock,
   writerOf,
@@ -382,40 +386,42 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
 
   it("unban of a lost own ban republishes the head unchanged so the ban cannot be revived (D-12, D-21)", async () => {
     const owner = await ownerEngine();
+    // A staff member's ban that the owner's sibling displaces: a sibling from the banner's own key would itself be the
+    // newest own edition, leaving no lost own ban for the unban to cancel.
+    const staff = await staffEngine(owner, { position: 4, permissions: BAN_STAFF });
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       // The re-heal must not act on real timers: one firing inside the injection's settle window makes its own edition
-      // the head, and the injection then never sees the sibling as the head and keeps grinding nonces.
-      useDutyClock(owner.community);
+      // the head, and the injection then never sees the sibling as the head.
+      useDutyClock(staff.community);
       const lost = randomMember();
       const winner = randomMember();
-      await owner.community.ban(lost);
+      await staff.community.ban(lost);
       await settle();
-      const own = banlistEditions(owner.community, owner.net)[0];
-      // A sibling admin's edition at the same version beats the owner's; its content omits the owner's ban.
-      const sibling = await injectBanlist(owner.community, staff, {
+      const own = banlistEditions(staff.community, staff.net)[0];
+      // The owner publishes a sibling at the same version that beats this one on authority; its content omits the ban.
+      const sibling = await injectBanlist(staff.community, owner, {
         content: JSON.stringify([winner]),
         version: 1,
         beat: getEventHash(own.rumor),
       });
-      expect(banlistHead(owner.community)?.hash).toBe(sibling.hash);
-      expect(owner.community.state$.value.banlist.has(lost)).toBe(false);
+      expect(banlistHead(staff.community)?.hash).toBe(sibling.hash);
+      expect(staff.community.state$.value.banlist.has(lost)).toBe(false);
 
-      await owner.community.unban(lost);
+      await staff.community.unban(lost);
       await settle();
 
-      const editions = banlistEditions(owner.community, owner.net);
+      const editions = banlistEditions(staff.community, staff.net);
       expect(editions).toHaveLength(2);
       expect(editions[1].version).toBe(2);
       expect(editions[1].prevHash).toBe(sibling.hash);
       expect(editions[1].content).toBe(JSON.stringify([winner]));
-      const eid = banlistEid(owner.community);
-      const newest = newestOwnBanlistEdition(retainedControl(owner.community), eid, owner.pubkey);
+      const eid = banlistEid(staff.community);
+      const newest = newestOwnBanlistEdition(retainedControl(staff.community), eid, staff.pubkey);
       expect(newest?.rumor.tags.find((tag) => tag[0] === "ev")?.[1]).toBe("2");
-      expect(editionAdditions(newest!, retainedControl(owner.community), parseBanlist).added).toEqual([]);
-      expect(owner.community.state$.value.banlist.has(winner)).toBe(true);
+      expect(editionAdditions(newest!, retainedControl(staff.community), parseBanlist).added).toEqual([]);
+      expect(staff.community.state$.value.banlist.has(winner)).toBe(true);
     } finally {
-      await disposeAll(owner);
+      await disposeAll(owner, staff);
     }
   });
 });
@@ -576,6 +582,75 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
       expect(lifted!.seq).toBeGreaterThan(banned!.seq);
     } finally {
       await disposeAll(owner);
+    }
+  });
+
+  /** The owner bans MID (position 3) at version 1; a junior (position 4) then writes version 2 without MID. */
+  async function carriedBanSetup(engine: ConcordCommunity, owner: OwnerEngine, junior: StaffMember, mid: StaffMember) {
+    const by = randomMember();
+    const base = await injectBanlist(engine, owner, { content: JSON.stringify([mid.pubkey]), version: 1 });
+    const head = await injectBanlist(engine, junior, {
+      content: JSON.stringify([by]),
+      version: 2,
+      prevHash: base.hash,
+    });
+    expect(banlistHead(engine)?.hash).toBe(head.hash);
+    // The junior cannot act on MID, so the fold carries the owner's ban past the junior's head content.
+    expect(engine.state$.value.banlist.has(mid.pubkey)).toBe(true);
+    expect(engine.state$.value.banlist.has(by)).toBe(true);
+    return { by };
+  }
+
+  // Non-vacuity: planning from the head content alone, the owner's ban would leave MID out and lift the ban the fold
+  // carried past the junior's head, and the owner's unban of MID would find nothing to remove and publish nothing.
+  it("a write keeps, and an unban lifts, a ban the fold carried past the head content (CORD-04 §1)", async () => {
+    const owner = await ownerEngine();
+    try {
+      useDutyClock(owner.community);
+      const junior = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
+      const mid = await staffMember(owner.community, { position: 3, permissions: PERM.PIN_MESSAGES });
+      const { by } = await carriedBanSetup(owner.community, owner, junior, mid);
+
+      const target = randomMember();
+      await owner.community.ban(target);
+      await settle();
+      const editions = banlistEditions(owner.community, owner.net);
+      expect(editions).toHaveLength(1);
+      expect(JSON.parse(editions[0].content)).toEqual([by, mid.pubkey, target]);
+      for (const member of [by, mid.pubkey, target]) {
+        expect(owner.community.state$.value.banlist.has(member)).toBe(true);
+      }
+
+      await owner.community.unban(mid.pubkey);
+      await settle();
+      const after = banlistEditions(owner.community, owner.net);
+      expect(after).toHaveLength(2);
+      expect(JSON.parse(after[1].content)).toEqual([by, target]);
+      expect(owner.community.state$.value.banlist.has(mid.pubkey)).toBe(false);
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+
+  // Non-vacuity: without the carried check the junior's unban of MID would resolve with nothing published, as if MID
+  // were not banned, while the fold keeps honoring the owner's ban.
+  it("an unban of a carried ban the writer does not outrank is refused (D-19)", async () => {
+    const owner = await ownerEngine();
+    const junior = await staffEngine(owner, { position: 4, permissions: BAN_STAFF });
+    const mid = await staffMember(owner.community, { position: 3, permissions: PERM.PIN_MESSAGES });
+    try {
+      useDutyClock(junior.community);
+      await relayInto(owner.net, junior.community);
+      await carriedBanSetup(junior.community, owner, junior, mid);
+
+      const error = await rejection(junior.community.unban(mid.pubkey));
+      expect(error).toBeInstanceOf(BanlistWriteBlockedError);
+      expect((error as BanlistWriteBlockedError).reason).toBe("not-outranked");
+      expect((error as BanlistWriteBlockedError).members).toEqual([mid.pubkey]);
+      expect(banlistEditions(junior.community, junior.net)).toHaveLength(0);
+      expect(junior.community.state$.value.banlist.has(mid.pubkey)).toBe(true);
+    } finally {
+      await disposeAll(owner, junior);
     }
   });
 });

@@ -71,8 +71,10 @@ longer decrypt.
 
 Use `community.channelTimeline(channelId, filters = [{}])` for public and private channel rendering. It emits
 **decrypted, author-verified rumors** that passed the channel and epoch binding check, excluding currently banned
-authors from every requested kind. Current bans refilter cached history even when no new chat arrives. With no filters,
-every kind is included; request all kinds needed by your projection, including edits, reactions and deletion requests.
+authors from every requested kind. Current bans refilter cached history even when no new chat arrives. It also drops
+messages removed by a moderator delete: a kind 5 carrying a `vac` Grant citation from a member with `MANAGE_MESSAGES`
+who strictly outranks the author (the form Armada sends). With no filters, every kind is included; request all kinds
+needed by your projection, including edits, reactions and deletion requests.
 
 `community.channelStore(channelId)` remains the raw `ConcordRumorStore` (an applesauce `RumorStore` or
 `AsyncRumorStore`) for diagnostics/history. Its standard `timeline(filters)`, `model(...)` and `getTimeline(...)` APIs
@@ -91,7 +93,11 @@ The library does not include a chat fold, so you choose which kinds to render:
 - **Kind `1111`** (sent by `replyToThread`): threaded reply / comment (NIP-22).
 - **Kind `7`** (sent by `react`): reaction (NIP-25).
 - **Kind `3302`** (`EDIT_KIND`, sent by `editMessage`): replacement text for one of the author's own messages.
-- **Kind `5`** (sent by `deleteMessage`): delete request (NIP-09 shape), with an `e` tag and a `k` tag.
+- **Kind `5`** (sent by `deleteMessage`): delete request (NIP-09 shape), with an `e` tag and a `k` tag, plus a `vac` tag
+  when a moderator deletes someone else's message.
+- Armada also sends kinds this library does not fold (private zaps `9735`, on-chain zaps `8333`, polls `1068`/`1018`,
+  calendar events `31922`/`31923` and RSVPs `31925`); they arrive in the timeline unchanged. Armada's RSVPs carry no `d`
+  tag, so the store keeps only one per member; render calendar data with care.
 - **Kind `3310`** (`WEBXDC_KIND`, sent by `sendEvent`): webxdc application message. The payload is opaque to the
   library.
 - **Kind `23311`** (`TYPING_KIND`, sent by `sendEvent(..., { ephemeral: true })`): typing indicator. Sent in an
@@ -281,8 +287,11 @@ Only `sendEvent` returns the new rumor id. All the other send methods resolve to
 - `editMessage(channelId, target: Rumor | string, text)`: publishes a kind 3302 edit of your own message. Pass the
   message or its id. The edit carries a `k` tag with the message's kind (9, 1111, or 11 for an old thread root) when it
   is known, which for an id means the message is in the channel store. Readers ignore `k`, so an edit without it still
-  applies.
+  applies. When the original is in the store and carries a future `expiration`, the edit keeps that expiration instead
+  of restarting the disappearing-message timer.
 - `deleteMessage(channelId, target: Rumor)`: publishes a kind 5 delete request with a `k` tag set to `target.kind`.
+  Deleting someone else's message needs `MANAGE_MESSAGES` and a strictly higher rank than the author; it carries your
+  Grant citation and throws otherwise.
 - `sendEvent(channelId, template, opts?)` (returns `Promise<string>`): publishes any event template or factory promise.
 
 ### `sendMessage`

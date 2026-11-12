@@ -169,3 +169,56 @@ describe("direct-invite helpers", () => {
     expect(getDirectInviteBundle({ kind: DIRECT_INVITE_KIND, content: "not json" } as any)).toBeUndefined();
   });
 });
+
+describe("Armada-shaped Direct Invites", () => {
+  /** Seal and wrap a kind 3313 rumor the way Armada does: the rumor carries no `id`. */
+  async function armadaWrap(rumorExtra: Record<string, unknown> = {}) {
+    const { finalizeEvent, getEventHash } = await import("applesauce-core/helpers/event");
+    const { nip44 } = await import("applesauce-core/helpers/encryption");
+    const inviterSk = generateSecretKey();
+    const recipientSk = generateSecretKey();
+    const inviter = getPublicKey(inviterSk);
+    const recipient = getPublicKey(recipientSk);
+    const { material } = await createCommunity({ ownerPubkey: inviter, name: "Armada", relays: ["wss://r"] });
+    const rumor = {
+      kind: DIRECT_INVITE_KIND,
+      content: JSON.stringify(buildInviteBundle(material)),
+      tags: [],
+      created_at: 1_700_000_000,
+      pubkey: inviter,
+      ...rumorExtra,
+    };
+    const seal = finalizeEvent({
+      kind: 13,
+      content: nip44.encrypt(JSON.stringify(rumor), nip44.getConversationKey(inviterSk, recipient)),
+      tags: [],
+      created_at: 1_700_000_000,
+    }, inviterSk);
+    const ephemeral = generateSecretKey();
+    const wrap = finalizeEvent({
+      kind: GIFT_WRAP_KIND,
+      content: nip44.encrypt(JSON.stringify(seal), nip44.getConversationKey(ephemeral, recipient)),
+      tags: [["p", recipient], ["k", DIRECT_INVITE_INDEX]],
+      created_at: 1_700_000_000,
+    }, ephemeral);
+    const { PrivateKeySigner } = await import("applesauce-signers");
+    return { wrap, signer: new PrivateKeySigner(recipientSk), material, expectedId: getEventHash(rumor) };
+  }
+
+  it("unlocks an id-less invite rumor and computes its id", async () => {
+    const { unlockDirectInvite, readDirectInviteRumor } = await import("../direct-invite.ts");
+    const { wrap, signer, material, expectedId } = await armadaWrap();
+    const bundle = await unlockDirectInvite(wrap, signer);
+    expect(bundle?.community_id).toBe(material.community_id);
+    expect(readDirectInviteRumor(wrap)?.id).toBe(expectedId);
+  });
+
+  it("still refuses a rumor whose id is present but wrong, or whose author is not the seal's", async () => {
+    const { unlockDirectInvite, readDirectInviteRumor } = await import("../direct-invite.ts");
+    const wrong = await armadaWrap({ id: "00".repeat(32) });
+    await expect(unlockDirectInvite(wrong.wrap, wrong.signer)).rejects.toThrow();
+    expect(readDirectInviteRumor(wrong.wrap)).toBeUndefined();
+    const forged = await armadaWrap({ pubkey: getPublicKey(generateSecretKey()) });
+    await expect(unlockDirectInvite(forged.wrap, forged.signer)).rejects.toThrow();
+  });
+});

@@ -45,6 +45,11 @@ describe("disappearing Chat", () => {
     expect(stampMessageExpiration(rumor(), 30).tags).toEqual([["expiration", "31"]]);
     for (const kind of [5, 1740, 23311, 23313]) expect(stampMessageExpiration(rumor(kind), 30).tags).toEqual([]);
     expect(stampMessageExpiration(rumor(), 30, true).tags).toEqual([]);
+    // An edit keeps the expiration it inherited from its target instead of restarting the timer (Armada parity).
+    expect(stampMessageExpiration(rumor(3302, 9), 30).tags).toEqual([["expiration", "9"]]);
+    expect(stampMessageExpiration({ ...rumor(3302), tags: [] }, 30).tags).toEqual([["expiration", "31"]]);
+    // A past inherited value (here equal to created_at) is restamped from the timer.
+    expect(stampMessageExpiration(rumor(3302, 1), 30).tags).toEqual([["expiration", "31"]]);
     for (const value of [undefined, null, "30", -1, 1.5, NaN, Infinity]) expect(messageExpiration(value)).toBe(0);
     expect(isRumorExpired(rumor(), 1)).toBe(false);
     expect(isRumorExpired(rumor(), 2)).toBe(true);

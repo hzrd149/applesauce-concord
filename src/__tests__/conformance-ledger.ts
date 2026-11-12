@@ -3342,12 +3342,12 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     requirement: "BAN-05",
     level: "MUST",
     rule:
-      "A senior re-applies its ban when a junior's sibling wins the tie and re-signs a junior head that carried its ban without vouching for it, content unchanged; a junior whose lost ban sits under a senior's head publishes nothing and reports BanlistReHealError blocked once (D-19).",
+      "A senior re-applies its ban when a higher authority's sibling wins and re-signs a junior head that carried its ban without vouching for it, content unchanged; a junior whose lost ban sits under a senior's head publishes nothing and reports BanlistReHealError blocked once (D-19).",
     phase: 5,
     status: "covered",
     tests: refs(
       REHEAL,
-      "a senior re-applies its ban when a junior's sibling wins the tie (mixed rank)",
+      "a senior re-applies its ban when a higher authority's sibling wins (mixed rank)",
       "a senior re-signs a junior head that carried its ban without vouching for it, content unchanged (mixed rank)",
       "a junior whose lost ban sits under a senior's head is blocked and reports BanlistReHealError (mixed rank)",
     ),

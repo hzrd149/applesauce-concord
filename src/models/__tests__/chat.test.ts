@@ -10,7 +10,7 @@ import { RumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { BehaviorSubject } from "rxjs";
 
-import { ConcordChatTimelineModel } from "../chat.ts";
+import { ConcordChatTimelineModel, moderatorDeleted } from "../chat.ts";
 
 const BANNED = "bb".repeat(32);
 const MEMBER = "aa".repeat(32);
@@ -45,5 +45,33 @@ describe("the ban-aware channel timeline (CORD-04 §4)", () => {
       store.dispose();
       time.restore();
     }
+  });
+});
+
+describe("moderator deletes (Armada parity)", () => {
+  const MOD = "cc".repeat(32);
+  const deletion = (author: string, target: string, vac = true): Rumor => {
+    const event = {
+      id: "",
+      pubkey: author,
+      created_at: 6,
+      kind: 5,
+      tags: [["e", target], ["k", "9"], ...(vac ? [["vac", "dd".repeat(32), "1", "ee".repeat(32)]] : [])],
+      content: "",
+    };
+    event.id = getEventHash(event);
+    return event;
+  };
+
+  // Non-vacuity: the same delete is honoured once the authority predicate allows it.
+  it("removes a message only for a cited delete the authority predicate accepts", () => {
+    const message = rumor(MEMBER, 9);
+    const del = deletion(MOD, message.id);
+    expect(moderatorDeleted([message, del], () => false).size).toBe(0);
+    expect([
+      ...moderatorDeleted([message, del], (mod, author, vac) => mod === MOD && author === MEMBER && vac[1] === "1"),
+    ]).toEqual([message.id]);
+    // Without a citation the delete is not a moderator delete at all.
+    expect(moderatorDeleted([message, deletion(MOD, message.id, false)], () => true).size).toBe(0);
   });
 });

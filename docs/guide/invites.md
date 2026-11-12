@@ -70,7 +70,9 @@ Codec helpers, all from `@applesauce/concord/helpers`:
   `base` is stripped).
 - `encodeFragment(token, relays)` / `decodeFragment(frag)`: raw fragment codec. Decoding rejects any other version and
   any token that is not 16 bytes.
-- `isSafeInviteRelayURL(url)`: the gate applied to every relay taken from a link or bundle: `wss://` only, no `ws://`.
+- `isSafeInviteRelayURL(url)`: the gate applied to every relay taken from a link or bundle: `wss://`, or `ws://` on a
+  non-loopback host (Armada communities may run on a plain `ws://` relay, for example on a LAN). Loopback hosts such as
+  `localhost` and `127.0.0.1` are always refused.
 - `newInviteToken()`: 16 random bytes.
 
 `parseInviteLink` throws `"invite link missing fragment"`, `"invalid invite naddr"`,
@@ -381,9 +383,9 @@ Reading goes through an `applesauce-extra` `GiftWrapReceiver`, exposed as `clien
 history, stays live, answers a relay's auth challenge with your key only when that relay refuses a read, and bounds
 concurrent signer requests. Unless you share your own receiver (below), the client creates one that reads your NIP-17 DM
 relays (kind `10050`), your NIP-65 inboxes and the client's `relays`, plus any `extraRelays`, requesting only
-`{ kinds: [1059], "#p": [me], "#k": ["3313"] }`. Channel grants from co-members land on the community relays, so the
-client's relays matter. Every wrap is re-checked locally, and one whose decrypted plaintext exceeds the envelope cap is
-never listed. With `watchDirectInvites: false` the receiver is created but not started; call
+`{ kinds: [1059], "#p": [me], "#k": ["3313"] }`. This library delivers channel grants to your inbox relays and the
+community relays, so the client's relays matter. Every wrap is re-checked locally, and one whose decrypted plaintext
+exceeds the envelope cap is never listed. With `watchDirectInvites: false` the receiver is created but not started; call
 `client.giftWrapReceiver.start()` when you want it to read.
 
 ```ts
@@ -419,8 +421,9 @@ Direct Invite methods on the client, all of which need a started client:
 
 To fold Direct Invites without the client, use `ConcordDirectInvitesModel(pubkey, dismissed$)` from
 `@applesauce/concord/models` on the store that holds the wraps. It emits validated rumors; cast them with
-`castEvent(rumor, ConcordDirectInvite, store)`. `getDirectInviteRumor(wrap)` from `@applesauce/concord/helpers` checks
-one unlocked wrap.
+`castEvent(rumor, ConcordDirectInvite, store)`. `readDirectInviteRumor(wrap)` from `@applesauce/concord/helpers` checks
+one unlocked wrap, including Armada's invites, whose sealed rumor has no `id` (the id is computed from its contents);
+`getDirectInviteRumor(wrap)` reads only rumors that carry their id.
 
 ### Sharing a gift wrap receiver
 
@@ -498,7 +501,8 @@ if (secret) await community.grantChannelAccess(secret.channel_id, memberPubkey);
 - requires `MANAGE_CHANNELS` (throws `"need MANAGE_CHANNELS to grant channel access"`) and at least one channel id;
 - builds a bundle with **only** the requested channels (your other private channels are never included) and sends it as
   a Direct Invite signed by you;
-- publishes to the community relays, best-effort. Publish failures are logged, not thrown;
+- publishes to the recipient's inbox (their kind `10050` relays, else their NIP-65 read relays, else the stock relays,
+  as CORD-05 §6 and Armada expect) and to the community relays, best-effort. Publish failures are logged, not thrown;
 - does not rotate keys or bump an epoch. Use `community.admin.rotateChannel` to remove access (see [Admin](./admin)).
 
 The recipient's client merges the keys automatically if it is already a member (see

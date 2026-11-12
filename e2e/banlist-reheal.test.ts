@@ -23,11 +23,14 @@ import {
   injectBanlist,
   lostBan,
   memberEngine,
+  type OwnerEngine,
   ownerEngine,
   randomMember,
   relayInto,
   restartEngine,
   settle as settleNet,
+  type StaffEngine,
+  staffEngine,
   staffMember,
   useDutyClock,
   writerOf,
@@ -85,9 +88,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   it("a ban lost to a concurrent sibling is re-applied once on the winning head (BAN-03)", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
-      const { lost, winner, sibling } = await lostBan(owner, staff);
+      const { lost, winner, sibling } = await lostBan(owner);
       expect(owner.community.state$.value.banlist.has(lost)).toBe(false);
       expect(owner.community.state$.value.banlist.has(winner)).toBe(true);
       expect(duties.slotPending(SLOT)).toBe(true);
@@ -115,7 +117,6 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   it("a ban lost to a sibling that arrives while its acknowledgment is pending is re-applied (BAN-03)", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock } = useDutyClock(owner.community);
       const pool = owner.net.pool as unknown as { publish(relays: string[], event: NostrEvent): Promise<unknown> };
       const original = pool.publish.bind(pool);
@@ -136,7 +137,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       expect(parked).toBe(true);
       const own = banlistEditions(owner.community, owner.net)[0];
       const winner = randomMember();
-      const sibling = await injectBanlist(owner.community, staff, {
+      const sibling = await injectBanlist(owner.community, owner, {
         content: JSON.stringify([winner]),
         version: 1,
         beat: getEventHash(own.rumor),
@@ -162,9 +163,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   it("a replayed head publishes no second heal", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock } = useDutyClock(owner.community);
-      await lostBan(owner, staff);
+      await lostBan(owner);
       await advance(owner.community, clock, SESSION_DELAY_MS);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(2);
 
@@ -181,26 +181,28 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // fire-time re-plan sees the unban intent and drops it.
   it("a later unban is never revived by a waiting heal (D-12)", async () => {
     const owner = await ownerEngine();
+    // A staff healer whose ban the owner's sibling displaces: with the owner's other device as the sibling, that
+    // sibling would be the newest own edition and the unban would have no lost own ban to republish over (D-21).
+    const healer = await staffEngine(owner, { position: 4, permissions: BAN_STAFF });
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
-      const { clock, duties } = useDutyClock(owner.community);
-      const { lost, winner } = await lostBan(owner, staff);
+      const { clock, duties } = useDutyClock(healer.community);
+      const { lost, winner } = await lostBan(healer, owner);
       expect(duties.slotPending(SLOT)).toBe(true);
 
-      await owner.community.unban(lost);
-      await settle(owner.community);
-      await advance(owner.community, clock, 120_000);
+      await healer.community.unban(lost);
+      await settle(healer.community);
+      await advance(healer.community, clock, 120_000);
 
-      const healing = banlistEditions(owner.community, owner.net).slice(1);
+      const healing = banlistEditions(healer.community, healer.net).slice(1);
       // The unban republishes the head unchanged (05-03); no edition after the first may list the lost member.
       expect(healing.length).toBeGreaterThan(0);
       expect(healing.every((edition) => !(JSON.parse(edition.content) as string[]).includes(lost))).toBe(true);
-      expect(owner.community.state$.value.banlist.has(lost)).toBe(false);
-      expect(owner.community.state$.value.banlist.has(winner)).toBe(true);
+      expect(healer.community.state$.value.banlist.has(lost)).toBe(false);
+      expect(healer.community.state$.value.banlist.has(winner)).toBe(true);
       expect(duties.slotPending(SLOT)).toBe(false);
       expect(duties.pending).toBe(0);
     } finally {
-      await disposeAll(owner);
+      await disposeAll(owner, healer);
     }
   });
 
@@ -208,21 +210,22 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // in place when the relay refuses it, and the waiting heal would then re-ban the member the admin tried to unban.
   it("a refused unban never lets a waiting heal revive the ban (D-12)", async () => {
     const owner = await ownerEngine();
+    // A staff healer, so its displaced ban stays its newest own edition and the unban must republish (and is refused).
+    const healer = await staffEngine(owner, { position: 4, permissions: BAN_STAFF });
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
-      const { clock, duties } = useDutyClock(owner.community);
-      const { lost } = await lostBan(owner, staff);
-      owner.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked" }]);
-      expect(await rejection(owner.community.unban(lost))).toBeInstanceOf(RequiredPublishError);
-      owner.net.setPublishOutcome();
-      expect(writerOf(owner.community).intents().get(lost)?.action).toBe("unban");
+      const { clock, duties } = useDutyClock(healer.community);
+      const { lost } = await lostBan(healer, owner);
+      healer.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked" }]);
+      expect(await rejection(healer.community.unban(lost))).toBeInstanceOf(RequiredPublishError);
+      healer.net.setPublishOutcome();
+      expect(writerOf(healer.community).intents().get(lost)?.action).toBe("unban");
 
-      await advance(owner.community, clock, 120_000);
-      expect(banlistEditions(owner.community, owner.net)).toHaveLength(1);
-      expect(owner.community.state$.value.banlist.has(lost)).toBe(false);
+      await advance(healer.community, clock, 120_000);
+      expect(banlistEditions(healer.community, healer.net)).toHaveLength(1);
+      expect(healer.community.state$.value.banlist.has(lost)).toBe(false);
       expect(duties.pending).toBe(0);
     } finally {
-      await disposeAll(owner);
+      await disposeAll(owner, healer);
     }
   });
 
@@ -231,9 +234,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   it("a rate-limited unban never lets a deferred heal revive the ban (D-11, D-12)", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
-      const { lost } = await lostBan(owner, staff);
+      const { lost } = await lostBan(owner);
       for (let i = 0; i < 9; i++) await owner.community.ban(randomMember());
       expect(await rejection(owner.community.unban(lost))).toBeInstanceOf(BanlistRateLimitError);
       expect(writerOf(owner.community).intents().get(lost)?.action).toBe("unban");
@@ -254,9 +256,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   it("an unban called while a heal waits in the write queue cancels that heal (D-12)", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
-      const { lost, winner } = await lostBan(owner, staff);
+      const { lost, winner } = await lostBan(owner);
       const parked = parkNextPublishThenRefuse(owner.net);
       const banning = rejection(owner.community.ban(randomMember()));
       await settleNet();
@@ -286,9 +287,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   it("a rate-limited unban cancels a heal already waiting in the write queue (D-11, D-12)", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
-      const { lost } = await lostBan(owner, staff);
+      const { lost } = await lostBan(owner);
       for (let i = 0; i < 7; i++) await owner.community.ban(randomMember());
       await settleNet();
       const before = banlistEditions(owner.community, owner.net).length;
@@ -320,13 +320,12 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   it("a heal cancelled by an unban of one member still re-applies the other lost members (D-12)", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
       const [unbanned, kept] = [randomMember(), randomMember()];
       await owner.community.banMembers([unbanned, kept]);
       await settleNet();
       const own = banlistEditions(owner.community, owner.net)[0];
-      await injectBanlist(owner.community, staff, {
+      await injectBanlist(owner.community, owner, {
         content: JSON.stringify([randomMember()]),
         version: 1,
         beat: getEventHash(own.rumor),
@@ -364,10 +363,9 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     const parkedSigner = { current: undefined as ReturnType<typeof parkable> | undefined };
     const owner = await ownerEngine({}, (inner) => (parkedSigner.current = parkable(inner)).signer);
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
       const gates = parkedSigner.current!;
-      const { lost, winner } = await lostBan(owner, staff);
+      const { lost, winner } = await lostBan(owner);
 
       gates.parking.sign = true;
       clock.tick(SESSION_DELAY_MS);
@@ -423,9 +421,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     const owner = await ownerEngine();
     const reports = diagnosticsOf(owner.community);
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock } = useDutyClock(owner.community);
-      const { sibling } = await lostBan(owner, staff);
+      const { sibling } = await lostBan(owner);
       let attempts = 0;
       owner.net.setPublishOutcome(() => {
         attempts++;
@@ -467,9 +464,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     const owner = await ownerEngine();
     const reports = diagnosticsOf(owner.community);
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock } = useDutyClock(owner.community);
-      const { lost, winner } = await lostBan(owner, staff);
+      const { lost, winner } = await lostBan(owner);
 
       for (let round = 1; round <= 3; round++) {
         await advance(owner.community, clock, SESSION_DELAY_MS);
@@ -477,8 +473,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
         expect(editions).toHaveLength(round + 1);
         const heal = editions[round];
         expect(JSON.parse(heal.content)).toContain(lost);
-        // The staff member's edition at the same version wins the tiebreak against this heal.
-        await injectBanlist(owner.community, staff, {
+        // The owner's other device wins the same-version tiebreak against this heal by rumor id.
+        await injectBanlist(owner.community, owner, {
           content: JSON.stringify([winner, randomMember()]),
           version: heal.version,
           prevHash: heal.prevHash,
@@ -577,9 +573,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     for (const ending of ["dissolve", "dispose"] as const) {
       const owner = await ownerEngine();
       try {
-        const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
         const { clock, duties } = useDutyClock(owner.community);
-        await lostBan(owner, staff);
+        await lostBan(owner);
         expect(duties.slotPending(SLOT)).toBe(true);
 
         if (ending === "dissolve") await owner.community.dissolve();
@@ -601,9 +596,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   it("a Refounding adoption cancels the heal and clears this session's intents (D-15)", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
-      await lostBan(owner, staff);
+      await lostBan(owner);
       expect(duties.slotPending(SLOT)).toBe(true);
       expect(writerOf(owner.community).intents().size).toBe(1);
       const epoch = owner.community.material.root_epoch;
@@ -719,7 +713,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       gates.parking.encrypt = true;
       const refounding = rejection(owner.community.refound({ keep: [owner.pubkey, staff.pubkey] }));
       const call = await gates.encrypt.next();
-      const sibling = await injectBanlist(owner.community, staff, {
+      const sibling = await injectBanlist(owner.community, owner, {
         content: JSON.stringify([randomMember()]),
         version: 1,
         beat: getEventHash(own.rumor),
@@ -754,7 +748,6 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     const owner = await ownerEngine();
     const reports = diagnosticsOf(owner.community);
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
       const members = Array.from({ length: 10 }, () => randomMember());
       for (const member of members.slice(0, 9)) await owner.community.ban(member);
@@ -763,7 +756,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       await settle(owner.community);
       const own = banlistEditions(owner.community, owner.net)[9];
       const winner = randomMember();
-      await injectBanlist(owner.community, staff, {
+      await injectBanlist(owner.community, owner, {
         content: JSON.stringify([...members.slice(0, 9), winner]),
         version: 10,
         prevHash: head.hash,
@@ -794,9 +787,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     const owner = await ownerEngine();
     const reports = diagnosticsOf(owner.community);
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
-      const { lost } = await lostBan(owner, staff);
+      const { lost } = await lostBan(owner);
       const full = stub(
         writerOf(owner.community) as unknown as { rateLimitDelay(): number },
         "rateLimitDelay",
@@ -828,9 +820,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     const owner = await ownerEngine();
     const reports = diagnosticsOf(owner.community);
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
-      const { lost, winner } = await lostBan(owner, staff);
+      const { lost, winner } = await lostBan(owner);
       const writer = writerOf(owner.community) as unknown as { rateLimitDelay(): number };
       const deferThrice = async () => {
         const full = stub(writer, "rateLimitDelay", () => 60_000);
@@ -847,7 +838,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       await deferThrice();
       const heal = banlistEditions(owner.community, owner.net)[1];
       expect(JSON.parse(heal.content)).toContain(lost);
-      await injectBanlist(owner.community, staff, {
+      await injectBanlist(owner.community, owner, {
         content: JSON.stringify([winner, randomMember()]),
         version: heal.version,
         prevHash: heal.prevHash,
@@ -876,7 +867,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock } = useDutyClock(owner.community);
       const gates = parked.current!;
-      const { lost, winner, sibling } = await lostBan(owner, staff);
+      const { lost, winner, sibling } = await lostBan(owner);
 
       gates.parking.sign = true;
       clock.tick(SESSION_DELAY_MS);
@@ -910,19 +901,33 @@ function healsOf(community: ConcordCommunity, net: Parameters<typeof banlistEdit
   return banlistEditions(community, net).filter((edition) => edition.version > 1);
 }
 
+/**
+ * A restart of `staff`'s account: a fresh engine over the owner's history, everything `staff`'s engine published and
+ * `extraWraps` (such as a sibling only ever delivered to the first engine).
+ */
+function restartStaff(owner: OwnerEngine, staff: StaffEngine, extraWraps: NostrEvent[] = []) {
+  return restartEngine(
+    { net: owner.net, signer: staff.signer, pubkey: staff.pubkey },
+    owner.community.material,
+    [...staff.net.published, ...extraWraps],
+  );
+}
+
 describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-19, D-21)", () => {
   // Non-vacuity: without the retained-history seed (newest own edition, D-21) a restarted engine has no session
-  // intent, so the lost ban would never come back; with it exactly one heal appears after the retained window.
+  // intent, so the lost ban would never come back; with it exactly one heal appears after the retained window. The
+  // healer is staff whose ban the owner's sibling displaces: a sibling from the healer's own key would itself be the
+  // newest own edition, which drops the ban on purpose.
   it("a restarted engine heals a lost newest own ban once (D-21)", async () => {
     const owner = await ownerEngine();
+    const staff = await staffEngine(owner, { position: 4, permissions: BAN_STAFF });
     let restarted: Awaited<ReturnType<typeof restartEngine>> | undefined;
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
-      useDutyClock(owner.community);
-      const { lost, winner, sibling } = await lostBan(owner, staff);
-      owner.community.dispose();
+      useDutyClock(staff.community);
+      const { lost, winner, sibling } = await lostBan(staff, owner);
+      staff.community.dispose();
 
-      restarted = await restartEngine(owner, owner.community.material, [sibling.wrap]);
+      restarted = await restartStaff(owner, staff, [sibling.wrap]);
       expect(restarted.engine.state$.value.banlist.has(lost)).toBe(false);
       expect(restarted.duties.slotPending(SLOT)).toBe(true);
       expect(writerOf(restarted.engine).intents().size).toBe(0);
@@ -941,25 +946,25 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
       await advance(restarted.engine, restarted.clock, 60_000);
       expect(banlistEditions(restarted.engine, restarted.net)).toHaveLength(1);
     } finally {
-      await disposeAll(owner, ...(restarted ? [{ community: restarted.engine, store: restarted.store }] : []));
+      await disposeAll(owner, staff, ...(restarted ? [{ community: restarted.engine, store: restarted.store }] : []));
     }
   });
 
-  // Non-vacuity: if the unban did not republish the head unchanged, the owner's newest own edition would still add the
-  // member and the restarted engine would revive the ban the user cancelled.
+  // Non-vacuity: if the unban did not republish the head unchanged, the staff member's newest own edition would still
+  // add the member and the restarted engine would revive the ban the user cancelled.
   it("a restarted engine never revives a ban its later own unban cancelled (D-21)", async () => {
     const owner = await ownerEngine();
+    const staff = await staffEngine(owner, { position: 4, permissions: BAN_STAFF });
     let restarted: Awaited<ReturnType<typeof restartEngine>> | undefined;
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
-      useDutyClock(owner.community);
-      const { lost, winner, sibling } = await lostBan(owner, staff);
-      await owner.community.unban(lost);
-      await dutiesSettled(owner.community);
-      expect(banlistEditions(owner.community, owner.net).length).toBeGreaterThan(1);
-      owner.community.dispose();
+      useDutyClock(staff.community);
+      const { lost, winner, sibling } = await lostBan(staff, owner);
+      await staff.community.unban(lost);
+      await dutiesSettled(staff.community);
+      expect(banlistEditions(staff.community, staff.net).length).toBeGreaterThan(1);
+      staff.community.dispose();
 
-      restarted = await restartEngine(owner, owner.community.material, [sibling.wrap]);
+      restarted = await restartStaff(owner, staff, [sibling.wrap]);
       expect(restarted.engine.state$.value.banlist.has(lost)).toBe(false);
       expect(restarted.engine.state$.value.banlist.has(winner)).toBe(true);
       await advance(restarted.engine, restarted.clock, 60_000);
@@ -967,41 +972,43 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
       expect(restarted.engine.state$.value.banlist.has(lost)).toBe(false);
       expect(restarted.duties.pending).toBe(0);
     } finally {
-      await disposeAll(owner, ...(restarted ? [{ community: restarted.engine, store: restarted.store }] : []));
+      await disposeAll(owner, staff, ...(restarted ? [{ community: restarted.engine, store: restarted.store }] : []));
     }
   });
 
   // Non-vacuity: without the head-keyed eligibility and the fire-time re-plan the second device would also publish its
   // retained-sourced heal after the first device's heal arrived, giving two heal editions.
+  // The signer is staff's, with the owner's sibling displacing its ban, so the displaced ban stays the account's newest
+  // own edition and the second engine has a retained-sourced heal armed.
   it("two engines with one signer publish at most one heal between them", async () => {
     const owner = await ownerEngine();
+    const staff = await staffEngine(owner, { position: 4, permissions: BAN_STAFF });
     let second: Awaited<ReturnType<typeof restartEngine>> | undefined;
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
-      const first = useDutyClock(owner.community);
-      const { lost, sibling } = await lostBan(owner, staff);
-      second = await restartEngine(owner, owner.community.material, [sibling.wrap]);
+      const first = useDutyClock(staff.community);
+      const { lost, sibling } = await lostBan(staff, owner);
+      second = await restartStaff(owner, staff, [sibling.wrap]);
       expect(second.duties.slotPending(SLOT)).toBe(true);
 
-      const from = owner.net.published.length;
-      await advance(owner.community, first.clock, SESSION_DELAY_MS);
-      expect(healsOf(owner.community, owner.net)).toHaveLength(1);
-      await relayInto(owner.net, second.engine, from);
+      const from = staff.net.published.length;
+      await advance(staff.community, first.clock, SESSION_DELAY_MS);
+      expect(healsOf(staff.community, staff.net)).toHaveLength(1);
+      await relayInto(staff.net, second.engine, from);
       await dutiesSettled(second.engine);
       expect(second.engine.state$.value.banlist.has(lost)).toBe(true);
 
       await advance(second.engine, second.clock, 30_000);
-      await advance(owner.community, first.clock, 60_000);
+      await advance(staff.community, first.clock, 60_000);
       await advance(second.engine, second.clock, 60_000);
-      expect(healsOf(owner.community, owner.net).length + healsOf(second.engine, second.net).length).toBe(1);
+      expect(healsOf(staff.community, staff.net).length + healsOf(second.engine, second.net).length).toBe(1);
       expect(second.duties.pending).toBe(0);
     } finally {
-      await disposeAll(owner, ...(second ? [{ community: second.engine, store: second.store }] : []));
+      await disposeAll(owner, staff, ...(second ? [{ community: second.engine, store: second.store }] : []));
     }
   });
 
-  // Non-vacuity: if retained candidates ignored the seal author (D-14), the holder would take the owner's displaced
-  // edition, the newest record in its history, for its own and re-apply the ban the owner wrote.
+  // Non-vacuity: if retained candidates ignored the seal author (D-14), the holder would take the rival's displaced
+  // edition, the newest record in its history, for its own and re-apply the ban the rival wrote.
   it("another BAN holder never re-applies a ban it did not write (D-14)", async () => {
     const owner = await ownerEngine();
     let holder: Awaited<ReturnType<typeof restartEngine>> | undefined;
@@ -1010,14 +1017,14 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
       const rival = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const lost = randomMember();
       const winner = randomMember();
-      // The sibling wins the tie; the owner's displaced edition is written a second later so it is the newest record.
-      const sibling = await injectBanlist(owner.community, rival, { content: JSON.stringify([winner]), version: 1 });
-      await new Promise((resolve) => setTimeout(resolve, 1_100));
-      const displaced = await injectBanlist(owner.community, { signer: owner.signer, pubkey: owner.pubkey }, {
-        content: JSON.stringify([lost]),
+      // The owner's sibling wins on authority; the rival's displaced edition is written a second later so it is the
+      // newest record.
+      const sibling = await injectBanlist(owner.community, { signer: owner.signer, pubkey: owner.pubkey }, {
+        content: JSON.stringify([winner]),
         version: 1,
-        lose: sibling.rumorId,
       });
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+      const displaced = await injectBanlist(owner.community, rival, { content: JSON.stringify([lost]), version: 1 });
 
       // The staff member's engine starts over the whole history, so it plans with the displaced edition retained.
       holder = await restartEngine({ net: owner.net, ...staff }, owner.community.material, [
@@ -1038,64 +1045,71 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     }
   });
 
-  // Non-vacuity: without the owner's re-apply a junior sibling's tie win would silently drop the owner's ban; the
-  // heal puts it back on the winner and both entries are honored.
-  it("a senior re-applies its ban when a junior's sibling wins the tie (mixed rank)", async () => {
+  // Non-vacuity: without the senior's re-apply the owner's sibling, which wins on authority whatever the rumor ids
+  // (CORD-04 §1), would silently drop the senior's ban of a member ranked between them; the heal puts it back on the
+  // owner's head and both entries are honored.
+  it("a senior re-applies its ban when a higher authority's sibling wins (mixed rank)", async () => {
     const owner = await ownerEngine();
+    const mid = await staffMember(owner.community, { position: 3, permissions: PERM.PIN_MESSAGES });
+    const senior = await staffEngine(owner, { position: 2, permissions: BAN_STAFF });
     try {
-      const junior = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
-      const mid = await staffMember(owner.community, { position: 3, permissions: PERM.PIN_MESSAGES });
-      const { clock } = useDutyClock(owner.community);
-      const { lost, winner, sibling } = await lostBan(owner, junior, mid.pubkey);
-      expect(owner.community.state$.value.banlist.has(mid.pubkey)).toBe(false);
-      expect(owner.community.state$.value.banlist.has(winner)).toBe(true);
+      const { clock } = useDutyClock(senior.community);
+      const { lost, winner, sibling } = await lostBan(senior, owner, mid.pubkey);
+      expect(banlistHead(senior.community)?.hash).toBe(sibling.hash);
+      expect(senior.community.state$.value.banlist.has(mid.pubkey)).toBe(false);
+      expect(senior.community.state$.value.banlist.has(winner)).toBe(true);
 
-      await advance(owner.community, clock, SESSION_DELAY_MS);
-      const heals = healsOf(owner.community, owner.net);
+      await advance(senior.community, clock, SESSION_DELAY_MS);
+      const heals = healsOf(senior.community, senior.net);
       expect(heals).toHaveLength(1);
       expect(heals[0].prevHash).toBe(sibling.hash);
       expect(heals[0].content).toBe(JSON.stringify([winner, lost]));
-      expect(owner.community.state$.value.banlist.has(mid.pubkey)).toBe(true);
-      expect(owner.community.state$.value.banlist.has(winner)).toBe(true);
+      expect(senior.community.state$.value.banlist.has(mid.pubkey)).toBe(true);
+      expect(senior.community.state$.value.banlist.has(winner)).toBe(true);
     } finally {
-      await disposeAll(owner);
+      await disposeAll(owner, senior);
     }
   });
 
   // Non-vacuity: if the planner only looked at members missing from the head content, the senior would leave a head
   // that carries its ban but is dropped by rank; the unvouched guard is what lets it re-sign the content unchanged.
+  // The senior's own ban lost to the owner's version 1, so the junior's version 2 lists it without carrying it forward.
   it("a senior re-signs a junior head that carried its ban without vouching for it, content unchanged (mixed rank)", async () => {
     const owner = await ownerEngine();
+    const junior = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
+    const mid = await staffMember(owner.community, { position: 3, permissions: PERM.PIN_MESSAGES });
+    const senior = await staffEngine(owner, { position: 2, permissions: BAN_STAFF });
     try {
-      const junior = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
-      const mid = await staffMember(owner.community, { position: 3, permissions: PERM.PIN_MESSAGES });
-      const { clock } = useDutyClock(owner.community);
+      const { clock } = useDutyClock(senior.community);
       const by = randomMember();
-      const base = await injectBanlist(owner.community, { signer: owner.signer, pubkey: owner.pubkey }, {
-        content: JSON.stringify([mid.pubkey]),
+      // The senior's own edition from another device, then the owner's version 1 that wins on authority without it.
+      await injectBanlist(senior.community, senior, { content: JSON.stringify([mid.pubkey]), version: 1 });
+      expect(senior.community.state$.value.banlist.has(mid.pubkey)).toBe(true);
+      const base = await injectBanlist(senior.community, { signer: owner.signer, pubkey: owner.pubkey }, {
+        content: JSON.stringify([]),
         version: 1,
       });
-      expect(owner.community.state$.value.banlist.has(mid.pubkey)).toBe(true);
-      const carried = await injectBanlist(owner.community, junior, {
+      expect(banlistHead(senior.community)?.hash).toBe(base.hash);
+      const carried = await injectBanlist(senior.community, junior, {
         content: JSON.stringify([mid.pubkey, by]),
         version: 2,
         prevHash: base.hash,
       });
-      expect(banlistHead(owner.community)?.hash).toBe(carried.hash);
-      expect(owner.community.state$.value.banlist.has(by)).toBe(true);
-      expect(owner.community.state$.value.banlist.has(mid.pubkey)).toBe(false);
-      expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);
+      expect(banlistHead(senior.community)?.hash).toBe(carried.hash);
+      expect(senior.community.state$.value.banlist.has(by)).toBe(true);
+      expect(senior.community.state$.value.banlist.has(mid.pubkey)).toBe(false);
+      expect(banlistEditions(senior.community, senior.net)).toHaveLength(0);
 
-      await advance(owner.community, clock, 30_000);
-      const heals = banlistEditions(owner.community, owner.net);
+      await advance(senior.community, clock, 30_000);
+      const heals = banlistEditions(senior.community, senior.net);
       expect(heals).toHaveLength(1);
       expect(heals[0].version).toBe(3);
       expect(heals[0].prevHash).toBe(carried.hash);
       expect(heals[0].content).toBe(JSON.stringify([mid.pubkey, by]));
-      expect(owner.community.state$.value.banlist.has(mid.pubkey)).toBe(true);
-      expect(owner.community.state$.value.banlist.has(by)).toBe(true);
+      expect(senior.community.state$.value.banlist.has(mid.pubkey)).toBe(true);
+      expect(senior.community.state$.value.banlist.has(by)).toBe(true);
     } finally {
-      await disposeAll(owner);
+      await disposeAll(owner, senior);
     }
   });
 
@@ -1181,9 +1195,8 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
   it("unban after a Refounding never republishes for an own edition from the old epoch (D-15)", async () => {
     const owner = await ownerEngine();
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       useDutyClock(owner.community);
-      const { lost } = await lostBan(owner, staff);
+      const { lost } = await lostBan(owner);
       const epoch = owner.community.material.root_epoch;
       await owner.community.refound({ keep: [owner.pubkey] });
       await dutiesSettled(owner.community);
@@ -1245,9 +1258,8 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     const owner = await ownerEngine();
     let restarted: Awaited<ReturnType<typeof restartEngine>> | undefined;
     try {
-      const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { duties } = useDutyClock(owner.community);
-      const { lost, sibling } = await lostBan(owner, staff);
+      const { lost, sibling } = await lostBan(owner);
       expect(duties.slotPending(SLOT)).toBe(true);
       const epoch = owner.community.material.root_epoch;
       await owner.community.refound({ keep: [owner.pubkey] });

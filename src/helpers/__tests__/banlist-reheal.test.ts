@@ -248,6 +248,28 @@ describe("planBanlistReHeal (CORD-04 §4, BAN-03, D-12..D-15, D-19, D-21)", () =
     expect(result.content).not.toContain(OWNER);
   });
 
+  it("a heal keeps an honored entry the fold carried forward past the head content (CORD-04 §1, D-19)", () => {
+    // Non-vacuity: planning from the head content alone would leave MID out, and since this client may act on MID its
+    // heal would lift the ban the head's author could not. An entry this client cannot act on carries on its own.
+    const own = edition(1, undefined, [A], SELF);
+    const winner = edition(1, undefined, [B], OTHER);
+    const effective = new Set([B, MID, C]);
+    const intents = new Map([[A, ban(own)]]);
+    expect(plan(winner, [own, winner], { effective, intents })).toEqual({
+      kind: "heal",
+      members: [A],
+      content: [B, C, MID, A],
+      source: "session",
+    });
+    const canBan = (member: string) => member !== C;
+    expect(plan(winner, [own, winner], { effective, intents, canBan })).toEqual({
+      kind: "heal",
+      members: [A],
+      content: [B, MID, A],
+      source: "session",
+    });
+  });
+
   it("planBanlistReHeal is total on garbage input", () => {
     // Non-vacuity: an unguarded planner would throw on any of these.
     const own = edition(1, undefined, [A], SELF);

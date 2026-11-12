@@ -1,3 +1,4 @@
+import type { NostrEvent } from "applesauce-core/helpers/event";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
 import {
   BehaviorSubject,
@@ -11,6 +12,7 @@ import {
 } from "rxjs";
 
 import { logger } from "../logger.ts";
+import { STOCK_RELAYS } from "./invite-bundle.ts";
 
 /** Module-scope debug logger for this file, derived once from the package
  *  logger (D-16) — never `.extend()`d again at an individual log call site. */
@@ -130,4 +132,30 @@ export class ExtraRelays {
     this.subscription.unsubscribe();
     this.subject.complete();
   }
+}
+
+/** NIP-17 DM inbox relay list kind, which Concord reuses for Direct Invite delivery (CORD-05 §6). */
+export const DM_RELAYS_KIND = 10050;
+/** NIP-65 relay list kind. */
+export const RELAY_LIST_KIND = 10002;
+
+/**
+ * A recipient's Direct Invite inbox from their relay lists (CORD-05 §6): the `relay` tags of their newest kind 10050,
+ * else the read relays (unmarked or `read`) of their newest NIP-65 list, else empty. Capped at 5 relays.
+ */
+export function inboxRelaysFrom(events: readonly NostrEvent[]): string[] {
+  const newest = (kind: number) =>
+    events.filter((event) => event.kind === kind).sort((a, b) => b.created_at - a.created_at)[0];
+  const isRelay = (url: string | undefined): url is string => !!url && /^wss?:\/\//.test(url);
+  const dm = (newest(DM_RELAYS_KIND)?.tags ?? []).filter((tag) => tag[0] === "relay").map((tag) => tag[1]);
+  if (dm.some(isRelay)) return [...new Set(dm.filter(isRelay))].slice(0, 5);
+  const reads = (newest(RELAY_LIST_KIND)?.tags ?? [])
+    .filter((tag) => tag[0] === "r" && tag[2] !== "write")
+    .map((tag) => tag[1]);
+  return [...new Set(reads.filter(isRelay))].slice(0, 5);
+}
+
+/** Where a Direct Invite is delivered: the recipient's inbox, else the stock relay set (CORD-05 §6). */
+export function inviteDeliveryRelays(inbox: readonly string[]): string[] {
+  return inbox.length > 0 ? [...inbox] : [...STOCK_RELAYS];
 }

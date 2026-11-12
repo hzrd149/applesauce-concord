@@ -18,19 +18,47 @@ export function ConcordChatTimelineModel(
   bans: Observable<ReadonlySet<string>>,
   filters: Filter[] = [{}],
   canManageMetadata: Observable<(author: string) => boolean> = of(() => false),
+  canModerate: Observable<ModerationAuthority> = of(() => false),
 ): Model<Rumor[], Rumor> {
   return (store) =>
     combineLatest([
       store.timeline(filters, { batchWindow: false }),
       bans,
       canManageMetadata,
+      canModerate,
       concat(of(0), interval(1000)),
     ]).pipe(
-      map(([rumors, currentBans, authorized]) =>
-        rumors.filter((rumor) =>
-          !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&
+      map(([rumors, currentBans, authorized, moderates]) => {
+        const removed = moderatorDeleted(rumors, moderates);
+        return rumors.filter((rumor) =>
+          !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) && !removed.has(rumor.id) &&
           (rumor.kind !== TIMER_NOTICE_KIND || authorized(rumor.pubkey))
-        )
-      ),
+        );
+      }),
     );
+}
+
+/**
+ * Whether `moderator` may delete a message by `author` under the cited Grant `vac` (Armada's moderator delete: a kind 5
+ * carrying `["vac", eid, version, hash]` from a MANAGE_MESSAGES holder who strictly outranks the author).
+ */
+export type ModerationAuthority = (moderator: string, author: string, vac: [string, string, string]) => boolean;
+
+/** The ids of rumors removed by an authorized moderator's kind 5 (an author's own deletes are the store's job). */
+export function moderatorDeleted(rumors: readonly Rumor[], canModerate: ModerationAuthority): Set<string> {
+  const authors = new Map<string, string>();
+  for (const rumor of rumors) authors.set(rumor.id, rumor.pubkey);
+  const removed = new Set<string>();
+  for (const rumor of rumors) {
+    if (rumor.kind !== 5 || !Array.isArray(rumor.tags)) continue;
+    const vac = rumor.tags.find((tag) => Array.isArray(tag) && tag[0] === "vac");
+    if (!vac || vac.length < 4) continue;
+    for (const tag of rumor.tags) {
+      if (!Array.isArray(tag) || tag[0] !== "e" || typeof tag[1] !== "string") continue;
+      const author = authors.get(tag[1]);
+      if (author === undefined || author === rumor.pubkey) continue;
+      if (canModerate(rumor.pubkey, author, [vac[1], vac[2], vac[3]])) removed.add(tag[1]);
+    }
+  }
+  return removed;
 }

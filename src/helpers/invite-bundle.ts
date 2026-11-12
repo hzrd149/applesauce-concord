@@ -2,7 +2,7 @@
 // `$BASE/invite/<naddr>#<fragment>` locates a kind-33301 bundle; the fragment
 // carries bootstrap relays and a 16-byte token deriving its decrypt key.
 
-import { assertEnvelopeCap } from "./caps.ts";
+import { assertEnvelopeCap, DESCRIPTION_MAX_BYTES } from "./caps.ts";
 import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
 import { getCachedValue, getOrComputeCachedValue } from "applesauce-core/helpers/cache";
@@ -70,13 +70,22 @@ export function encodeFragment(token: Uint8Array, relays: string[]): string {
 }
 
 /**
- * Accept only well-formed `wss://` relays from untrusted invite fragments and
- * bundles. No plaintext loopback exception: invites must not plant local
- * `ws://` targets. Trusted app configuration and `extraRelays` bypass this gate.
+ * Accept well-formed `wss://` relays, and `ws://` relays on a non-loopback host, from untrusted invite fragments and
+ * bundles. Armada lets a community run on a plain `ws://` relay (for example on a LAN) and writes it into its links,
+ * so dropping those would leave the joiner with no relays; loopback hosts stay refused so a link cannot point this
+ * client at services on the user's own machine. Trusted app configuration and `extraRelays` bypass this gate.
  */
 export function isSafeInviteRelayURL(entry: unknown): entry is string {
-  if (typeof entry !== "string") return false;
-  return entry.startsWith("wss://") && isSafeRelayURL(entry);
+  if (typeof entry !== "string" || !isSafeRelayURL(entry)) return false;
+  if (entry.startsWith("wss://")) return true;
+  if (!entry.startsWith("ws://")) return false;
+  try {
+    const host = new URL(entry).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return !(host === "localhost" || host.endsWith(".localhost") || host === "::1" || host.startsWith("127.") ||
+      host === "0.0.0.0" || host.startsWith("::ffff:127."));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -155,13 +164,23 @@ export interface ParsedInvite {
 /** Split a `$BASE/invite/<naddr>#<fragment>` link into its {@link ParsedInvite}
  *  halves. Throws when the fragment or the naddr is absent or unreadable. */
 export function parseInviteLink(url: string): ParsedInvite {
-  const hashIndex = url.indexOf("#");
+  const trimmed = url.trim();
+  const hashIndex = trimmed.indexOf("#");
   if (hashIndex < 0) throw new Error("invite link missing fragment");
-  const fragment = url.slice(hashIndex + 1);
-  const path = url.slice(0, hashIndex);
-  const naddr = path.slice(path.lastIndexOf("/") + 1);
+  const fragment = trimmed.slice(hashIndex + 1);
+  // Drop any query string, then take the last path segment (a bare `naddr#fragment` is its own segment).
+  const path = trimmed.slice(0, hashIndex).split("?")[0];
+  let naddr = path.slice(path.lastIndexOf("/") + 1);
+  try {
+    naddr = decodeURIComponent(naddr);
+  } catch {
+    throw new Error("invalid invite naddr");
+  }
   const decoded = decodePointer(naddr);
-  if (decoded.type !== "naddr") throw new Error("invalid invite naddr");
+  // CORD-05 §2: the link names the bundle's addressable coordinate, kind 33301 with an empty `d`.
+  if (decoded.type !== "naddr" || decoded.data.kind !== INVITE_BUNDLE_KIND || decoded.data.identifier !== "") {
+    throw new Error("invalid invite naddr");
+  }
   const { token, relays } = decodeFragment(fragment);
   return { linkSigner: decoded.data.pubkey, token, bootstrapRelays: relays };
 }
@@ -242,6 +261,10 @@ export interface BuildInviteBundleOptions {
   name?: string;
   /** Preview icon rendered before joining. */
   icon?: BlobPointer;
+  /** Preview banner rendered before joining (Armada carries it too). */
+  banner?: BlobPointer;
+  /** Preview description rendered before joining (Armada carries it too). */
+  description?: string;
   /** Attribution echoed in the joiner's Guestbook Join (CORD-05 §1). */
   creator_npub?: string;
   /** The inviter's own note for this link — bookkeeping, never presented to the
@@ -300,6 +323,8 @@ export function buildInviteBundle(material: JoinMaterial, opts: BuildInviteBundl
     relays: material.relays,
     name: opts.name ?? material.name,
     icon: opts.icon,
+    ...(opts.banner !== undefined ? { banner: opts.banner } : {}),
+    ...(opts.description !== undefined ? { description: opts.description } : {}),
     creator_npub: opts.creator_npub,
     label: opts.label,
     expires_at: opts.expires_at,
@@ -485,6 +510,15 @@ export const INVITE_BUNDLE_FIELD_RULES: ExhaustiveBundleRules<InviteBundle> = {
   // Bounds LENGTH only (via the blob table below); which URL schemes/hosts an
   // app may render remains a blob-surface policy question, still deferred.
   icon: { kind: "blob-pointer", onInvalid: "drop", onAbsent: "omit" },
+  // Armada's join preview fields: bounded like the community metadata they copy (CORD-02 §6); a bad one drops alone.
+  banner: { kind: "blob-pointer", onInvalid: "drop", onAbsent: "omit" },
+  description: {
+    kind: "bounded-text",
+    max: DESCRIPTION_MAX_BYTES,
+    unit: "bytes",
+    onInvalid: "drop",
+    onAbsent: "omit",
+  },
 } satisfies ExhaustiveBundleRules<InviteBundle>;
 
 /** Exhaustive rules for channel entries, typed directly from the public bundle shape. */
@@ -515,6 +549,8 @@ export const HELD_KEY_FIELD_RULES: ExhaustiveBundleRules<NonNullable<InviteBundl
   // mirroring the top-level `refounder` field: it is attribution-only, and an
   // over-length value here does not need to sink the whole entry.
   refounder: { kind: "hex-key", onInvalid: "drop", onAbsent: "omit" },
+  // Armada's read cutoff for a retired key; attribution-grade, so a bad value drops alone.
+  retired_at: { kind: "safe-integer", onInvalid: "drop", onAbsent: "omit" },
 } satisfies ExhaustiveBundleRules<BundleHeldRootEntry>;
 
 /** Bound every icon field's length; a malformed field drops the icon, not the bundle. */

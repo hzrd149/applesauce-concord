@@ -221,3 +221,24 @@ it("the receive boundary refuses an already-expired Chat rumor whatever its oute
     });
   }
 });
+
+// Non-vacuity: the same wrap decodes on a plane without a cutoff, and on one whose cutoff is at or after it.
+it("drops a message sealed under a retired channel plane after the rotation (Armada parity)", async () => {
+  const signer = new PrivateKeySigner(generateSecretKey());
+  const owner = await signer.getPublicKey();
+  const { material, controlRumors } = await createCommunity({ ownerPubkey: owner, name: "test", relays: [] });
+  const state = foldControl(controlRumors.map((rumor) => decoded(rumor, owner)), material);
+  const keys = deriveConcordKeys(material, state.channels);
+  const channelId = state.channels[0].channel_id;
+  const bound = await bindToChannel(channelId, channelEpochOf(keys, channelId))({
+    kind: 9,
+    content: "late",
+    tags: [],
+    created_at: 0,
+  });
+  const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId }, signer, bound);
+  const info = keys.planes.get(wrap.pubkey)!;
+  const sent = decodeReceivedWrap(wrap, info)!.rumor.created_at;
+  expect(decodeReceivedWrap(wrap, { ...info, retiredAt: sent })).not.toBeNull();
+  expect(decodeReceivedWrap(wrap, { ...info, retiredAt: sent - 1 })).toBeNull();
+});

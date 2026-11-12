@@ -9,8 +9,8 @@ import { combineLatest, map, type Observable, of } from "rxjs";
 import {
   type DirectInviteRumor,
   getDirectInviteBundle,
-  getDirectInviteRumor,
   isValidDirectInvite,
+  readDirectInviteRumor,
 } from "../helpers/direct-invite.ts";
 
 /** The user's CORD-05 §6 Direct Invites, folded from the gift wraps addressed to them. */
@@ -60,12 +60,13 @@ export function ConcordDirectInvitesModel(
 
         for (const wrap of [...wraps].sort(newestFirst)) {
           // A locked wrap waits for an unlock; an unlocked one that is not a valid invite never becomes one.
-          if (!isGiftWrapUnlocked(wrap)) {
+          // Armada's id-less invite rumors leave applesauce's unlock flag unset even once both layers are open.
+          const rumor = readDirectInviteRumor(wrap);
+          if (!rumor && !isGiftWrapUnlocked(wrap)) {
             if (isValidDirectInvite(wrap) && !hidden.has(wrap.id)) pending.push(wrap);
             continue;
           }
 
-          const rumor = getDirectInviteRumor(wrap);
           if (!rumor || seen.has(rumor.id)) continue;
           const bundle = getDirectInviteBundle(rumor);
           if (!bundle) continue;

@@ -132,10 +132,12 @@ Run on the control store; emits `Role[]`. `state.roles`, sorted by position (tie
 
 Run on the control store; emits `Set<string>`. `state.banlist`.
 
-### `ConcordChatTimelineModel(bans, filters?)`
+### `ConcordChatTimelineModel(bans, filters?, canManageMetadata?, canModerate?)`
 
-Run on a channel store; emits retained rumors whose authors are absent from the current resolved bans. Its explicit
-signature is:
+Run on a channel store; emits retained rumors whose authors are absent from the current resolved bans, dropping messages
+removed by a moderator delete that `canModerate` (a `ModerationAuthority`, `(moderator, author, vac) => boolean`)
+accepts. `moderatorDeleted(rumors, canModerate)` returns those removed ids for custom folds. Its explicit signature
+(without the optional authority streams) is:
 
 ```ts
 import type { Model } from "applesauce-core/event-store";

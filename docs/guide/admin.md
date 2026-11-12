@@ -99,7 +99,8 @@ strip a more senior member, even though an empty `role_ids` hands out nothing. E
 cases skip rule 3 because there is no seniority to protect:
 
 - **Self-targeting Grants**, for example dropping your own roles. Rules 1 and 2 still apply, so a member without
-  `MANAGE_ROLES` cannot even revoke their own roles.
+  `MANAGE_ROLES` cannot even revoke their own roles. Armada drops every self-targeting Grant a non-owner signs, so
+  `grantRoles` refuses to write one; the fold still accepts them from other clients.
 - **Grants to a member with no roles.** Their standing is the roleless position, which any role-holder outranks.
 
 The owner bypasses all three rules. Nobody, the owner included, can issue a Grant targeting the owner; the writer
@@ -139,6 +140,13 @@ strict target rank and bans before writing.
 Every action that targets a member requires the bit **and** strict outranking:
 
 - **Ban:** each banlist entry is honored only if its signer outranks that entry's target. The owner can never be banned.
+  The banlist carries forward across versions: an editor rewrites only the entries it outranks, so leaving out a ban set
+  by someone more senior does not lift it, and a banned member cannot edit the list. `ban` and `unban` write from the
+  effective banlist, so they keep those carried entries, and `unban` of one you do not outrank rejects with
+  `BanlistWriteBlockedError`. `CommunityState.bannedAt` records when each member was last banned; after an unban, their
+  earlier Join and activity no longer make them a member until they rejoin or post again.
+- **Moderator deletes:** `deleteMessage` on someone else's message needs `MANAGE_MESSAGES` and strict outranking, and
+  carries your Grant citation (`vac`) so this library and Armada both honour it in the channel timeline.
 - **Kick:** honored only if the signer holds `KICK` and outranks the target.
 - **Exclusions** in `rotateChannel` and `refound`: checked locally before anything is published.
 
@@ -151,8 +159,10 @@ documented exception.
 ### Verified editions and local write checks
 
 Relays can return anything, including editions signed by members who lack the bit, forged coordinates, and malformed
-JSON. The fold is total: it drops unauthorized or malformed candidates before resolving same-version ID ties. A valid
-owner edition survives an unauthorized competitor even when the competitor's rumor ID sorts first.
+JSON. The fold is total: it drops unauthorized or malformed candidates, and editions whose names exceed the CORD-02 §6
+caps (64-byte names, 10,000-byte descriptions, or an empty channel name), before resolving same-version ties. Two
+authorized editions at the same version resolve by authority first (the owner, then the lower role position) and only
+then by the lower rumor ID (CORD-04 §1), as Armada does, so a staff edition never displaces the owner's.
 
 Admin writers check current permissions and strict target rank before publication. They derive outgoing `ev`, `ep` and
 `vac` from selected verified heads, so a higher raw rumor cannot change the version or citation. Suspended entities,
@@ -253,6 +263,10 @@ as flat aliases (`community.createChannel`, `community.ban`, ...) that delegate 
   uploader. Throws if none is configured.
 - `removeCommunityImage("icon" | "banner")` (requires `MANAGE_METADATA`): drops the pointer only; the blob is not
   deleted from its host.
+- `setPause(paused, until?)` (requires `MANAGE_CHANNELS`): publishes Armada's `pause` Community Signal (vsk 12). While
+  `activePause(state, nowSeconds)` returns a pause, hide messages from non-staff members created at or after its
+  `since`; `until` (unix seconds, at most 30 days ahead) ends it automatically. `CommunityState.pause` holds the folded
+  signal, and Refoundings carry it into the new epoch.
 
 ```ts
 import type { ConcordCommunity } from "@applesauce/concord/client";
@@ -309,8 +323,9 @@ covered in [Invites](./invites).
   is a `bigint`; `scope` defaults to `{ kind: "server" }`; `color` is set to `0`.
 - `editRole(roleId, patch)` (requires `MANAGE_ROLES`): merges `patch`; keeps the id. Throws `"role not found"` for an
   unknown role.
-- `deleteRole(roleId)` (requires `MANAGE_ROLES`): flags it `deleted`. Grants are untouched. Undo with
-  `editRole(id, { deleted: false })`.
+- `deleteRole(roleId)` (requires `MANAGE_ROLES`): flags it `deleted` and clears its permissions, so clients that ignore
+  `deleted` (Armada) also treat it as inert. Grants are untouched. Undo with
+  `editRole(id, { deleted: false, permissions })`.
 - `grantRoles(member, roleIds)` (requires `MANAGE_ROLES`): **replaces** the member's entire role set. `[]` revokes
   everything.
 
@@ -702,11 +717,14 @@ material commit. Prepared, confirmed and adopted repair stages retry the same si
 or winning evidence blocks stale recovery. The encrypted original parent and completed repairs are archived before the
 pending slot is cleared. See [pending storage](./storage#what-the-client-writes).
 
-If the lowest read root carries conflicting valid control pairs, the library **parks that class**, retains prior
-complete material, authenticated evidence and held reads, and reports `paired-control-conflict`. It does not bypass the
-conflict by choosing a higher root. If the root is already held, its complete pair is preserved and conflicting
-replacement or signer enrichment is refused. A strictly lower unambiguous pair may still win. This is the library's
-accepted defensive policy (D-13); CORD-06 §3 supplies no control-key tie-break, and control keys are never compared.
+If the lowest read root carries conflicting valid control pairs, the library adopts the pair with the lowest control
+address and reports each other pair as a rejected `paired-control-conflict`, so every reader lands on one pair instead
+of staying on the old epoch while Armada members move on. If the root is already held, its complete pair is preserved
+and conflicting replacement or signer enrichment is refused.
+
+When one complete rotation includes you and a competing one excludes you, you adopt the lowest root you can decrypt, as
+Armada does. Only a failure of your own signer to open your blob makes the library wait, since that blob may hold a
+lower root.
 
 Disposing the engine retires in-flight work before further batches or key exposure; signed artifacts already sent to
 relays remain there. The protected pending record remains available for a later authorized retry. There is no separate

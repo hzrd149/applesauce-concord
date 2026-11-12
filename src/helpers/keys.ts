@@ -115,6 +115,9 @@ export interface PlaneInfo {
    *  Guestbook (CORD-02 §5), channels, and rekey addresses. Control and
    *  dissolved carry none. */
   epoch?: number;
+  /** For a retired root's channel planes: unix seconds after which a message sealed there is dropped (the rotation's
+   *  publish time, {@link HeldKeyEntry.retired_at}). */
+  retiredAt?: number;
 }
 
 /**
@@ -315,7 +318,13 @@ export function deriveConcordKeys(
       planes.set(derived.guestbook.pk, { type: "guestbook", convKey: derived.guestbook.convKey, epoch: held.epoch });
       for (const channel of channels.filter((channel) => !channel.private)) {
         const key = channelKeyMemo(archived, channel)!;
-        planes.set(key.pk, { type: "channel", convKey: key.convKey, channelId: channel.channel_id, epoch: held.epoch });
+        planes.set(key.pk, {
+          type: "channel",
+          convKey: key.convKey,
+          channelId: channel.channel_id,
+          epoch: held.epoch,
+          ...(Number.isSafeInteger(held.retired_at) ? { retiredAt: held.retired_at } : {}),
+        });
       }
     } catch { /* A malformed saved descriptor cannot interrupt current reads. */ }
   }
@@ -457,6 +466,7 @@ export function rollForward(
   refounder: string,
   channels: ChannelMetadata[],
   control?: { control_pk: string; control_root?: string },
+  retiredAt?: number,
 ): ConcordKeys {
   const priorRoots = Array.isArray(keys.material.held_roots) ? keys.material.held_roots : [];
   const { control_pk: _priorPk, control_root: _priorRoot, ...priorMaterial } = keys.material;
@@ -487,6 +497,8 @@ export function rollForward(
         ...(keys.material.refounder !== undefined ? { refounder: keys.material.refounder } : {}),
         ...(keys.material.control_pk !== undefined ? { control_pk: keys.material.control_pk } : {}),
         ...(keys.material.control_root !== undefined ? { control_root: keys.material.control_root } : {}),
+        // The rotation's publish time: messages sealed under the old root after it are dropped, as Armada does.
+        ...(retiredAt !== undefined ? { retired_at: retiredAt } : {}),
       },
       ...priorRoots,
     ],
@@ -649,7 +661,7 @@ export async function buildRefounding(
   const next = rollForward(keys, newRoot, newEpoch, opts.self, opts.channels, {
     control_pk: newSigner.pk,
     control_root: bytesToHex(newControlRoot),
-  });
+  }, Math.floor(Date.now() / 1000));
   const newControl = next.control;
   const compactionWraps: NostrEvent[] = [];
   for (const head of opts.heads) {
@@ -898,6 +910,7 @@ export async function readRekey(
           ...(scoped.base.control_root ? { control_root: bytesToHex(scoped.base.control_root) } : {}),
         }
         : undefined,
+      scoped.publishedAt,
     );
     if (
       heldNext && sameIdentity(heldNext) && heldNext.community_root === next.material.community_root &&
@@ -983,6 +996,7 @@ type ScopedRekeyOutcome =
     base?: BaseRekeyMaterial;
     rotator: string;
     epoch: number;
+    publishedAt?: number;
     diagnostics?: RekeyCandidateDiagnostic[];
     candidates?: ValidatedRekeyCandidate[];
   }
@@ -995,6 +1009,8 @@ interface ValidatedRekeyCandidate {
   rotator: string;
   candidateId: string;
   vac?: [string, string, string];
+  /** Unix seconds the rotation was published (its newest chunk's `ms`): the retired epoch's read cutoff. */
+  publishedAt?: number;
 }
 
 /**
@@ -1081,7 +1097,6 @@ async function readRekeyScoped(
   const targetEpoch = held.heldEpoch + 1;
   const decryptable: ValidatedRekeyCandidate[] = [...(held.retained ?? [])];
   const noBlobRotators: string[] = []; // genuinely excluded from these sets — removal candidates
-  let opaqueCompetitor = false; // no-blob OR decrypt-threw set: cannot be ranked
   let decryptThrew = false; // a blob at OUR locator decrypted-threw: positive keep-evidence, defer removal (D-06)
 
   for (const set of rotations) {
@@ -1091,7 +1106,6 @@ async function readRekeyScoped(
       // No blob for us anywhere in this complete authorized+continuity set: a
       // competing fork we cannot rank, and — if it turns out to be the only
       // kind of set in play — the classic removal case.
-      opaqueCompetitor = true;
       noBlobRotators.push(set.rotator);
       continue;
     }
@@ -1100,7 +1114,6 @@ async function readRekeyScoped(
       plain = await signer.nip44!.decrypt(set.rotator, blob.wrapped);
     } catch {
       // A signer rejection is opaque keep-evidence, never absence (CORD-06 §2).
-      opaqueCompetitor = true;
       decryptThrew = true;
       diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "decrypt-failed" });
       continue;
@@ -1110,12 +1123,16 @@ async function readRekeyScoped(
       if (bytesToBase64(bytes) !== plain) throw new Error("noncanonical wrapped key encoding");
       const base = held.communityId ? decodeBaseWrappedKey(bytes, set.newEpoch, held.communityId) : undefined;
       const newKey = base ? base.community_root : decodeWrappedKey(bytes, held.scopeId, set.newEpoch);
+      const publishedMs = Math.max(...[...set.chunks.values()].map((chunk) => chunk.ms));
       decryptable.push({
         key: newKey,
         ...(base ? { base } : {}),
         rotator: set.rotator,
         candidateId: set.candidateId,
         ...(set.vac ? { vac: set.vac } : {}),
+        ...(Number.isSafeInteger(publishedMs) && publishedMs > 0
+          ? { publishedAt: Math.floor(publishedMs / 1000) }
+          : {}),
       });
     } catch {
       // Successfully opened but invalid plaintext is deterministic rejection
@@ -1135,27 +1152,35 @@ async function readRekeyScoped(
         candidate.base!.control_pk
           ? bytesToHex(candidate.base!.control_pk)
           : controlGroupKey(candidate.key, held.communityId!, targetEpoch).pk;
-      // CORD-06 §3 orders read roots; accepted 04-CONTEXT D-13 parks
-      // an ambiguous lowest class. There is no control-key comparator.
-      if (new Set(lowest.map(controlPk)).size > 1) {
+      // CORD-06 §3 orders read roots only. Where one lowest root arrives with two control addresses, take the lowest
+      // address so every reader lands on one, rather than parking and stranding the member on the old epoch while
+      // Armada members move on.
+      const pks = [...new Set(lowest.map(controlPk))].sort();
+      const paired = lowest.filter((candidate) => controlPk(candidate) === pks[0]);
+      if (pks.length > 1) {
         for (const candidate of lowest) {
-          diagnostics.push({ candidateId: candidate.candidateId, status: "parked", reason: "paired-control-conflict" });
+          if (paired.includes(candidate)) continue;
+          diagnostics.push({
+            candidateId: candidate.candidateId,
+            status: "rejected",
+            reason: "paired-control-conflict",
+          });
         }
-        return withDiagnostics({ kind: "none" as const, candidates: decryptable });
       }
       // A validated full record enriches only its exact matching coordinate.
-      winner = lowest.find((candidate) => candidate.base!.control_root !== undefined) ?? lowest[0];
+      winner = paired.find((candidate) => candidate.base!.control_root !== undefined) ?? paired[0];
     }
-    // D-10: an opaque competing fork means we cannot prove our decryptable
-    // winner is the true global-lowest — defer rather than adopt a candidate
-    // that might not be the winner.
-    if (opaqueCompetitor) return withDiagnostics({ kind: "none" as const, candidates: decryptable });
+    // A signer that failed to open our own blob may be hiding a lower key meant for us, so wait for it to recover. A
+    // competing rotation that simply has no blob for us cannot be ours to adopt: like Armada, take the lowest root we
+    // can read rather than staying on the old epoch.
+    if (decryptThrew) return withDiagnostics({ kind: "none" as const, candidates: decryptable });
     return withDiagnostics({
       kind: "adopt" as const,
       newKey: winner.key,
       ...(winner.base ? { base: winner.base } : {}),
       rotator: winner.rotator,
       epoch: targetEpoch,
+      ...(winner.publishedAt !== undefined ? { publishedAt: winner.publishedAt } : {}),
       candidates: decryptable,
     });
   }

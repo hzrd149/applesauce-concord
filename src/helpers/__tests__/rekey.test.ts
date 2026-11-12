@@ -1,6 +1,9 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { bytesToHex } from "@noble/hashes/utils.js";
+import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
+import { nip44 } from "applesauce-core/helpers/encryption";
+import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { assertEnvelopeCap } from "../caps.ts";
 import { blankEventTemplate } from "applesauce-core/factories";
 
 import type { RumorTemplate } from "../../types.ts";
@@ -15,6 +18,7 @@ import {
   parseRekey,
   parseRekeyResult,
   REKEY_KIND,
+  REKEY_RUMOR_MAX_BYTES,
   type RekeyRotation,
   rekeyScopeId,
 } from "../rekey.ts";
@@ -227,6 +231,34 @@ describe("rekey codec", () => {
     expect(forward.complete).toBe(false);
   });
 
+  // Armada retries a partly published rotation under the same key with a fresh ms on every chunk.
+  it("completes a rotation whose chunks come from two generations, keeping the newest per index", () => {
+    const scope = bytesToHex(rekeyScopeId({ kind: "root" }));
+    const rumor = (index: number, ms: string, locator: string): RumorTemplate => ({
+      kind: 3303,
+      content: JSON.stringify([{ locator, wrapped: "w" }]),
+      tags: [
+        ["scope", scope],
+        ["newepoch", "3"],
+        ["prevepoch", "2"],
+        ["prevcommit", "ab".repeat(32)],
+        ["chunk", String(index), "2"],
+        ["ms", ms],
+      ],
+    });
+    const chunks = [
+      parseRekey(decoded(rumor(1, "100", "old"), "rotator", 1_100))!,
+      parseRekey(decoded(rumor(1, "900", "new"), "rotator", 9_900))!,
+      parseRekey(decoded(rumor(2, "900", "two"), "rotator", 9_900))!,
+    ];
+    for (const order of [chunks, [...chunks].reverse()]) {
+      const [set] = groupRotations(order);
+      expect(set.inconsistencies).toEqual(["generation"]);
+      expect(set.complete).toBe(true);
+      expect(set.chunks.get(1)!.blobs[0].locator).toBe("new");
+    }
+  });
+
   it("reports bounded inconsistency reason enums independent of arrival order", () => {
     const scope = bytesToHex(rekeyScopeId({ kind: "root" }));
     const rumor = (count: number, prevEpoch: string, ms: string, vacHash: string): RumorTemplate => ({
@@ -269,6 +301,40 @@ describe("rekey codec", () => {
     expect(rumors[1].tags).toContainEqual(["chunk", "2", "2"]);
     expect(JSON.parse(rumors[0].content)).toHaveLength(120);
     expect(JSON.parse(rumors[1].content)).toHaveLength(1);
+  });
+
+  // Non-vacuity: chunking by count alone puts 120 of these blobs in one rumor, whose seal overflows the wrap.
+  it("buildRekeyRumors keeps every chunk of real-size base blobs inside the envelope caps", async () => {
+    const recipient = getPublicKey(generateSecretKey());
+    const pairKey = nip44.getConversationKey(generateSecretKey(), recipient);
+    for (const width of [72, 104, 136]) {
+      const blobs = Array.from({ length: 500 }, () => ({
+        locator: bytesToHex(randomBytes(32)),
+        wrapped: nip44.encrypt(btoa(String.fromCharCode(...randomBytes(width))), pairKey),
+      }));
+      const rumors = await Promise.all(
+        buildRekeyRumors(
+          { scope: { kind: "root" }, newEpoch: 1n, prevEpoch: 0n, prevCommit: "cc".repeat(32) },
+          blobs,
+        ),
+      );
+      expect(rumors.flatMap((r) => JSON.parse(r.content))).toHaveLength(500);
+      for (const rumor of rumors) {
+        const rumorJson = JSON.stringify({ ...rumor, id: "00".repeat(32), pubkey: recipient });
+        expect(new TextEncoder().encode(rumorJson).length).toBeLessThanOrEqual(REKEY_RUMOR_MAX_BYTES);
+        // The seal carries the encrypted rumor, and the wrap encrypts the seal: both plaintexts must fit NIP-44.
+        const seal = JSON.stringify({
+          id: "00".repeat(32),
+          pubkey: recipient,
+          created_at: 1,
+          kind: 20013,
+          tags: [],
+          content: nip44.encrypt(rumorJson, pairKey),
+          sig: "00".repeat(64),
+        });
+        expect(() => assertEnvelopeCap(seal)).not.toThrow();
+      }
+    }
   });
 
   it("buildRekeyRumors emits one empty chunk for an empty blob set", async () => {

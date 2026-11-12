@@ -92,6 +92,11 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
   step does, possibly with the engine's error. Nothing either does after `stop()` takes effect in a later lifecycle, but
   a membership change it already recorded stays and the next `start()` saves it.
 - One `ConcordClient` per signed-in user.
+- Communities are shared with Armada, the other Concord client, and the library follows its behaviour where the two
+  differ: same-version Control editions resolve by authority before rumor id, `deleteMessage` on another member's
+  message is a cited moderator delete, `admin.setPause()`/`activePause()` handle Armada's pause signal (hide non-staff
+  messages from `since` while it is active), and `grantRoles` refuses a non-owner editing their own Grant. Armada's
+  extra channel kinds (zaps, polls, calendar) pass through `channelTimeline` unfolded.
 
 ## Where to look
 

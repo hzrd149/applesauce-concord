@@ -151,14 +151,14 @@ describe("validateInviteBundle (INVITE-02/D-10)", () => {
   // configured relays, every isSafeInviteRelayURL call site is
   // attacker-controlled, so the carve-out only granted a remote invite the
   // ability to plant a loopback endpoint the client would then dial.
-  it("drops BOTH a remote and a loopback ws:// entry — the carve-out no longer exists (WR-02)", () => {
+  it("drops a loopback ws:// entry but keeps a remote one, as Armada links may carry (WR-02)", () => {
     const bundle = {
       ...validOwnerFields,
       channels: [],
-      relays: ["ws://evil.example.com", "ws://localhost:4869", "wss://legit.example.com"],
+      relays: ["ws://lan.example.com", "ws://localhost:4869", "wss://legit.example.com"],
     } as InviteBundle;
     const result = validateInviteBundle(bundle);
-    expect(result?.relays).toEqual(["wss://legit.example.com"]);
+    expect(result?.relays).toEqual(["ws://lan.example.com", "wss://legit.example.com"]);
     // Non-vacuity: pre-fix (12.3-11/12.3-12), a loopback ws:// entry survived
     // this filter via the (now-removed) LOOPBACK_PLAINTEXT_WS carve-out. An
     // app's own local cache relay is unaffected by this removal: it travels as
@@ -391,7 +391,7 @@ describe("validateInviteBundle cardinality and text bounds (12.3-12)", () => {
       "wss://a.example.com",
       "wss://a.example.com",
       "wss://b.example.com",
-      "ws://bad.example.com",
+      "ws://localhost:1",
       "wss://c.example.com",
     ]
       .concat(["wss://d.example.com", "wss://e.example.com", "wss://f.example.com"]);
@@ -708,9 +708,11 @@ describe("isSafeInviteRelayURL (WR-02, 12.3-13: loopback carve-out removed)", ()
     // predicate never sees.
   });
 
-  it("rejects a plaintext ws:// URL for a remote host", () => {
-    expect(isSafeInviteRelayURL("ws://evil.example.com")).toBe(false);
-    expect(isSafeInviteRelayURL("ws://relay.example.com:4869")).toBe(false);
+  it("accepts a plaintext ws:// URL for a remote host, which Armada communities may use", () => {
+    expect(isSafeInviteRelayURL("ws://relay.example.com")).toBe(true);
+    expect(isSafeInviteRelayURL("ws://192.168.1.20:4869")).toBe(true);
+    expect(isSafeInviteRelayURL("ws://foo.localhost")).toBe(false);
+    expect(isSafeInviteRelayURL("http://relay.example.com")).toBe(false);
   });
 
   it("accepts an encrypted wss:// URL for a remote host", () => {
@@ -783,14 +785,17 @@ describe("decodeFragment (INVITE-05/D-12)", () => {
     return base64urlnopad.encode(new Uint8Array(bytes));
   }
 
-  it("drops a hostile fragment entry carrying a plaintext-scheme remote URL (0xff lead, CR-01)", () => {
+  it("drops a hostile fragment entry carrying a plaintext-scheme loopback URL but keeps a remote ws:// relay (0xff lead, CR-01)", () => {
     const token = new Uint8Array(16).fill(9);
-    const encoded = buildHostileFragment([{ kind: "raw", text: "ws://evil.example.com" }], token);
+    const encoded = buildHostileFragment([
+      { kind: "raw", text: "ws://127.0.0.1:4869" },
+      { kind: "raw", text: "ws://lan.example.com" },
+    ], token);
     const decoded = decodeFragment(encoded);
-    expect(decoded.relays).toEqual([]);
+    expect(decoded.relays).toEqual(["ws://lan.example.com"]);
     expect(decoded.token).toEqual(token);
     // Non-vacuity: pre-fix, decodeFragment's terminal filter was
-    // `relays.filter(Boolean)`, which keeps any non-empty string — this hostile
+    // `relays.filter(Boolean)`, which keeps any non-empty string — the loopback
     // URL would have survived straight into ParsedInvite.bootstrapRelays.
   });
 
@@ -808,7 +813,7 @@ describe("decodeFragment (INVITE-05/D-12)", () => {
       [
         { kind: "raw", text: "wss://legit.example.com" },
         { kind: "dict", id: 1 },
-        { kind: "raw", text: "ws://evil.example.com" }, // dropped
+        { kind: "raw", text: "ws://localhost" }, // dropped
       ],
       token,
     );
@@ -941,5 +946,34 @@ describe("getInviteBundleLocator coordinate (TEST-01/D-13)", () => {
     expect(locator.kind).toBe(33301);
     expect(locator.pubkey).toBe(expectedPubkey);
     expect(locator.identifier).toBe("");
+  });
+});
+
+describe("Armada interop for invite links and bundles", () => {
+  it("parses Armada-style links with an app scheme, a query or a bare naddr, and refuses other coordinates", async () => {
+    const { buildInviteLink, parseInviteLink, INVITE_BUNDLE_KIND } = await import("../invite-bundle.ts");
+    const { naddrEncode } = await import("applesauce-core/helpers/pointers");
+    const signer = "ab".repeat(32);
+    const token = new Uint8Array(16).fill(1);
+    const link = buildInviteLink("https://armada.example", signer, token, []);
+    const [, tail] = link.split("/invite/");
+    for (const form of [link, `app://armada/invite/${tail}`, `  ${link}  `, tail, link.replace("#", "?ref=x#")]) {
+      expect(parseInviteLink(form).linkSigner).toBe(signer);
+    }
+    const fragment = tail.split("#")[1];
+    const otherKind = naddrEncode({ kind: 30023, pubkey: signer, identifier: "" });
+    const otherD = naddrEncode({ kind: INVITE_BUNDLE_KIND, pubkey: signer, identifier: "x" });
+    expect(() => parseInviteLink(`${otherKind}#${fragment}`)).toThrow("invalid invite naddr");
+    expect(() => parseInviteLink(`${otherD}#${fragment}`)).toThrow("invalid invite naddr");
+  });
+
+  it("keeps Armada's banner and description preview fields, dropping an over-cap description", () => {
+    const banner = { url: "https://b", key: "k", nonce: "n", hash: "h" };
+    const kept = validateInviteBundle({ ...validOwnerFields, banner, description: "about" } as InviteBundle);
+    expect(kept?.description).toBe("about");
+    expect(kept?.banner).toEqual(banner);
+    const long = validateInviteBundle({ ...validOwnerFields, description: "x".repeat(10_001) } as InviteBundle);
+    expect(long).toBeDefined();
+    expect(long?.description).toBeUndefined();
   });
 });

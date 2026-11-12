@@ -43,6 +43,11 @@ export function decodeReceivedWrap(event: NostrEvent, info: PlaneInfo): DecodedE
         !isDissolution(decoded.rumor, { community_id: info.communityId, owner: info.owner }))
     ) return null;
     if (info.type === "channel" && isRumorExpired(decoded.rumor)) return null;
+    // A retired root's rotation time is a hard cutoff: holding the old key must not let an excluded member keep
+    // posting into it (Armada drops these too).
+    if (info.type === "channel" && info.retiredAt !== undefined && decoded.rumor.created_at > info.retiredAt) {
+      return null;
+    }
     return decoded;
   } catch {
     return null;
@@ -90,6 +95,7 @@ export function createReceiveDecoder(): (event: NostrEvent, info: PlaneInfo) => 
         info.owner,
         info.channelId,
         info.epoch,
+        info.retiredAt,
         Array.from(info.convKey),
       ]);
       if (cache.has(key)) {

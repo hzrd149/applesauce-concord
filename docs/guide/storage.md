@@ -184,6 +184,13 @@ members keep read roots and split `control_pk` addresses; staff also keep valida
 material without split fields keeps its historical read/signing derivation. Do not build a private vault through
 `buildInviteBundle`: ordinary invite projection deliberately strips staff roots.
 
+The relay copy (kind 33302 fragments) is shared with Armada, so it uses Armada's history fields: settled `held_roots`
+(hex keys with `refounder`, `control_pk` and `retired_at`, but never provisional candidate evidence), the current
+`refounder`, and each Private Channel's prior keys as `priors`. Fragments that omit empty `relays`, `channels`,
+`entries` or `tombstones` read as empty. Armada's per-membership `channel_cuts` (the highest wins and drops keys below
+it) and `excluded_at_epoch` (the highest wins while it is ahead of `current`) merge field by field, and two same-epoch
+copies of a membership union their Private Channel keys.
+
 Same-epoch device merges preserve a valid held staff root only when community identity, owner proof, community read
 root, epoch and `control_pk` all match. They validate that the root derives the held public address; a conflicting or
 malformed root cannot supply a signing capability. Both merge orders, local refreshes and matching `seed`/`current`

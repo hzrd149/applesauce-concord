@@ -519,7 +519,8 @@ injected raw store available; unsubscribe view subscriptions when the view close
   community and its private channels. A `"transition-failed"` diagnostic carries the original local persistence failure
   in `cause`, while the held pair and live reads remain available. Storage recovery allows the identical candidate to
   retry. A startup storage failure sets `phase$` to `"error"`; `start()` retries after storage recovers.
-  `"paired-control-conflict"` reports the parked lowest-root class without exposing root values or decrypted data.
+  `"paired-control-conflict"` (status `"rejected"`) reports a candidate dropped because the same lowest root arrived
+  with a lower control address, without exposing root values or decrypted data.
 
 When a Refounding removes you, the engine switches to `"removed"`, disposes itself, and the client tombstones the
 membership and marks the list dirty.

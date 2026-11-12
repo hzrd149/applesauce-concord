@@ -239,6 +239,8 @@ export interface HeldKeyEntry {
   key: string;
   /** The npub whose Refounding minted this epoch; only ever set on `held_roots`. */
   refounder?: string;
+  /** Unix seconds this key was retired (the rotation's publish time); messages sealed under it later are dropped. */
+  retired_at?: number;
 }
 
 /**
@@ -320,6 +322,10 @@ export interface InviteBundle
   held_roots?: HeldKeyEntry[];
   /** The community icon, so a join preview can render before the invitee joins. */
   icon?: BlobPointer;
+  /** The community banner, for the join preview (Armada writes it). */
+  banner?: BlobPointer;
+  /** The community description, for the join preview (Armada writes it). */
+  description?: string;
   /** Optional unix-milliseconds expiry (CORD-05 §1); past it the preview still renders but joining refuses. Read it
    *  through `getInviteBundleExpiry`, which also accepts legacy unix-seconds values. */
   expires_at?: number;

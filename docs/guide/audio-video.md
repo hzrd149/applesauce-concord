@@ -22,6 +22,10 @@ derivations are proven by offline tests that recompute them independently.
   their track. The identity is hashed and the epoch is omitted, because the media key already carries it (CORD-07 §3).
 - `VOICE_PRESENCE_KIND` (`23313`) is the kind of the presence rumor (CORD-07 §4). It is exported from
   `@applesauce/concord/helpers`, with the four functions above.
+- `parseVoicePresence(rumor)` reads one presence rumor into a `VoicePresence` (`status`, primary `identity`, every
+  announced `identities` including Armada's screen-share publisher, `broker`, Armada's raised `hand`, `ms`), and
+  `activeVoiceParticipants(rumors, nowMs?)` keeps each author's latest presence and drops `left` and stale `joined`
+  entries (older than `VOICE_STALE_MS`, 90 seconds). Re-send `joined` every `VOICE_HEARTBEAT_MS` (30 seconds).
 - Transport for presence: `community.sendEvent(channelId, template, { ephemeral: true })` seals and wraps the rumor in a
   kind 21059 wrap with the channel, epoch and `ms` binding, and relays do not store it. Presence rumors that other
   members send arrive in the channel store once they pass the channel binding check; read them with

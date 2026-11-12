@@ -48,7 +48,7 @@ export type WrapOptions = {
   expiration?: number;
   /** Emit an ephemeral kind 21059 wrap instead of the durable kind 1059 one. */
   ephemeral?: boolean;
-  /** Override the wrap's `created_at` (unix seconds); defaults to the seal's own time. */
+  /** Override the wrap's `created_at` (unix seconds); defaults to the time of wrapping. */
   created_at?: number;
   /**
    * Supply the wrap's decoy `p` tag secret key instead of generating a fresh one.
@@ -103,7 +103,9 @@ function buildWrap(seal: NostrEvent, streamSk: Uint8Array, convKey: Uint8Array, 
         ["p", decoyPubkey],
         ...(!opts.ephemeral && opts.expiration !== undefined ? [["expiration", String(opts.expiration)]] : []),
       ],
-      created_at: opts.created_at ?? seal.created_at,
+      // Stamped when wrapped, never backdated to the rumor's bind time: Armada pages relays with `since` cursors, so a
+      // wrap older than one it has already passed would be skipped until its next full sweep.
+      created_at: opts.created_at ?? unixNow(),
     },
     streamSk,
   );

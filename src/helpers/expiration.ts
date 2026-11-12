@@ -36,7 +36,12 @@ export function stampMessageExpiration(
   const seconds = messageExpiration(timer);
   const createdAt = rumor.created_at;
   if (createdAt === undefined) throw new Error("Expiration stamping requires the final created_at");
-  if (
+  // An edit inherits the still-future expiration of the message it replaces (as Armada writes it), so it never
+  // outlives it; a past or malformed one is restamped from the timer like any message.
+  const inherited = rumor.kind === 3302 ? Number(rumor.tags.find((tag) => tag[0] === "expiration")?.[1]) : Number.NaN;
+  if (!ephemeral && Number.isSafeInteger(inherited) && inherited > createdAt) {
+    tags.push(["expiration", String(inherited)]);
+  } else if (
     !ephemeral && seconds && rumor.kind !== 5 && rumor.kind !== TIMER_NOTICE_KIND &&
     !(rumor.kind >= 20000 && rumor.kind < 30000)
   ) {

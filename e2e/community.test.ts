@@ -2730,7 +2730,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     store.dispose();
   });
 
-  it("editMetadata rejects an icon-only patch when the current (pre-existing) name is already over cap — the merge bypass D-03 names", async () => {
+  it("an over-cap metadata name arriving on the wire never folds, so an icon-only patch republishes the last valid name", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const owner = await signer.getPublicKey();
     const pool = fakePool();
@@ -2776,20 +2776,19 @@ describe("ConcordCommunity permissions + granular reads", () => {
     });
     community.controlStore.add(rumorFromTemplate(legacyEdition, owner, 2_000));
     await settle();
-    expect(community.state$.value.metadata?.name).toBe(overCapName);
+    // Read-side caps drop the over-cap edition, as Armada does, so both clients keep the last valid name.
+    expect(community.state$.value.metadata?.name).toBe("Test");
 
-    // The icon-only patch re-publishes the MERGED document, which still
-    // carries the pre-existing over-cap `name` — asserting against `patch`
-    // alone would miss this; asserting against the merged `next` catches it.
-    await expect(
-      community.admin.editMetadata({ icon: { url: "https://x", key: "k", nonce: "n", hash: "h" } }),
-    ).rejects.toThrow(new RegExp(`${utf8Bytes(overCapName)}\\D+${CORD_METADATA_CAPS.nameBytes}`));
+    await community.admin.editMetadata({ icon: { url: "https://x", key: "k", nonce: "n", hash: "h" } });
+    await settle();
+    expect(community.state$.value.metadata?.name).toBe("Test");
+    expect(community.state$.value.metadata?.icon?.url).toBe("https://x");
 
     community.dispose();
     store.dispose();
   });
 
-  it("an over-cap channel name arriving via an authorized edition still folds into channel state verbatim — D-04's deliberate read-path non-guarantee", async () => {
+  it("an over-cap channel name arriving via an authorized edition is dropped on read, matching Armada (CORD-02 §6)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const owner = await signer.getPublicKey();
     const pool = fakePool();
@@ -2811,17 +2810,9 @@ describe("ConcordCommunity permissions + granular reads", () => {
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    // This is D-04's DELIBERATE override of ROADMAP criterion 1's "and
-    // defensively on read" clause: the fold's only rejection idiom is
-    // `continue`, and applying it to an over-cap name would drop the channel
-    // entirely, converting a caps bug into a channel-availability bug — the
-    // fold is the sole source of channel state. Truncating on read was also
-    // rejected, since it would make two clients disagree about a channel's
-    // name. verify-phase scores WIRE-06/criterion-1 on write-side enforcement
-    // alone (Task 2), not on an absent read guard. `createChannel` cannot be
-    // used to construct this fixture (it now enforces the cap itself), so an
-    // authorized CHANNEL edition is fed directly into `controlStore`,
-    // bypassing the write path exactly like Test 7's legacy metadata edition.
+    // Armada drops an over-cap channel edition on read, so this library does too: otherwise the two clients would
+    // disagree about which channels exist. `createChannel` refuses the cap itself, so an authorized CHANNEL edition
+    // is fed directly into `controlStore`, bypassing the write path.
     const overCapName = multiByteStringOverBytes(CORD_METADATA_CAPS.nameBytes);
     const channelId = "cd".repeat(32);
     const channelEdition = await EditionFactory.create({
@@ -2834,8 +2825,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     await settle();
 
     const folded = community.state$.value.channels.find((c) => c.channel_id === channelId);
-    expect(folded).toBeDefined();
-    expect(folded!.name).toBe(overCapName);
+    expect(folded).toBeUndefined();
 
     community.dispose();
     store.dispose();

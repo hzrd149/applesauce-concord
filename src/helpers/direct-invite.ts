@@ -7,10 +7,11 @@ import {
   type EncryptedContentSigner,
   getEncryptedContent,
   getExpirationTimestamp,
+  isEncryptedContentUnlocked,
   safeParse,
 } from "applesauce-core/helpers";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
-import { getTagValue, kinds, type KnownEvent, type NostrEvent } from "applesauce-core/helpers/event";
+import { getEventHash, getTagValue, kinds, type KnownEvent, type NostrEvent } from "applesauce-core/helpers/event";
 import type { InviteBundle, Rumor } from "../types.ts";
 import { validateInviteBundle } from "./invite-bundle.ts";
 import {
@@ -100,7 +101,14 @@ export async function unlockDirectInvite(
       },
     },
   };
-  const rumor = await unlockGiftWrap(event, bounded);
+  let rumor: Rumor | undefined;
+  try {
+    rumor = await unlockGiftWrap(event, bounded);
+  } catch (error) {
+    // Both layers may be open with a rumor applesauce refuses only for its missing id (Armada); recover that one.
+    rumor = getIdlessDirectInviteRumor(event);
+    if (!rumor) throw error;
+  }
   // Also enforce on already-unlocked dependency caches, without reserializing signed bytes.
   const sealJson = getEncryptedContent(event);
   if (sealJson !== undefined) assertEnvelopeCap(sealJson);
@@ -159,4 +167,46 @@ export function getDirectInviteRumor(wrap: NostrEvent): DirectInviteRumor | unde
 
   const rumor = getGiftWrapRumor(wrap);
   return isValidDirectInviteRumor(rumor) ? rumor : undefined;
+}
+
+/** Symbol caching the rumor recovered from a seal whose rumor carries no `id`. */
+const IdlessRumorSymbol: unique symbol = Symbol.for("concord-direct-invite-idless-rumor");
+
+/**
+ * Armada seals its kind 3313 rumor without an `id`, which applesauce's gift wrap reader drops. Once both layers are
+ * decrypted, recover such a rumor from the verified seal: it must be kind 3313, authored by the seal's signer, and
+ * have no `id` at all (a wrong `id` is still refused); the id is computed from its contents.
+ */
+function getIdlessDirectInviteRumor(wrap: NostrEvent): DirectInviteRumor | undefined {
+  if (!isEncryptedContentUnlocked(wrap) || !withinEnvelopeCap(getEncryptedContent(wrap))) return undefined;
+  const seal = getGiftWrapSeal(wrap);
+  if (!seal || !isEncryptedContentUnlocked(seal)) return undefined;
+  const json = getEncryptedContent(seal);
+  if (json === undefined || !withinEnvelopeCap(json)) return undefined;
+  return getOrComputeCachedValue(seal, IdlessRumorSymbol, () => {
+    const raw = safeParse<Record<string, unknown>>(json);
+    if (
+      !raw || typeof raw !== "object" || raw.id !== undefined || raw.kind !== DIRECT_INVITE_KIND ||
+      raw.pubkey !== seal.pubkey || typeof raw.content !== "string" || !Number.isSafeInteger(raw.created_at) ||
+      !Array.isArray(raw.tags) || !raw.tags.every((tag) =>
+        Array.isArray(tag) && tag.every((v) => typeof v === "string")
+      )
+    ) return undefined;
+    const rumor = {
+      kind: DIRECT_INVITE_KIND,
+      pubkey: raw.pubkey as string,
+      created_at: raw.created_at as number,
+      tags: raw.tags as string[][],
+      content: raw.content,
+    };
+    return { ...rumor, id: getEventHash(rumor) } as DirectInviteRumor;
+  });
+}
+
+/**
+ * The Direct Invite rumor of a wrap, also accepting Armada's id-less rumors (see {@link getDirectInviteRumor}).
+ * Returns `undefined` while the wrap is locked.
+ */
+export function readDirectInviteRumor(wrap: NostrEvent): DirectInviteRumor | undefined {
+  return getDirectInviteRumor(wrap) ?? getIdlessDirectInviteRumor(wrap);
 }

@@ -136,6 +136,21 @@ export async function memberEngine(
   return { community, net, store };
 }
 
+/** A staff member's own started engine: the member's keys and Role together with its {@link MemberEngine}. */
+export interface StaffEngine extends StaffMember, MemberEngine {}
+
+/**
+ * A fresh staff member (see {@link staffMember}) with its own engine over the owner's published events, for a healer
+ * that can lose a same-version tie to a higher authority (the owner or a senior) where the owner itself never can.
+ */
+export async function staffEngine(
+  owner: Pick<OwnerEngine, "community" | "net">,
+  options: { position: number; permissions: bigint },
+): Promise<StaffEngine> {
+  const staff = await staffMember(owner.community, options);
+  return { ...staff, ...await memberEngine(owner, staff) };
+}
+
 /** Wait for the engine's duty scope to go idle, then settle. */
 export async function dutiesSettled(community: ConcordCommunity): Promise<void> {
   await settle();
@@ -167,9 +182,10 @@ export function banlistHead(community: ConcordCommunity): VerifiedControlHead | 
  * Deliver a Banlist edition authored by `author` straight into the engine's receive path, as a sibling admin's edition
  * arriving from a relay. A non-owner author cites their own verified Grant as `vac`. When `beat` names a rumor id the
  * edition is ground with a tag nonce until its rumor id is lower and it is the folded head (the equal-version
- * tiebreak). When `lose` names a rumor id the edition is ground until its rumor id is higher, so it loses the tiebreak
- * against an equal-version edition with that id and is delivered but not the folded head. Returns the delivered rumor
- * id, edition hash and the delivered wrap, which a restarted engine can be served.
+ * tiebreak, which only decides between equal authorities: it throws after three delivered lower ids that lost on
+ * authority). When `lose` names a rumor id the edition is ground until its rumor id is higher, so it loses the tiebreak
+ * against an equal-version edition of equal authority with that id and is delivered but not the folded head. Returns
+ * the delivered rumor id, edition hash and the delivered wrap, which a restarted engine can be served.
  */
 export async function injectBanlist(
   community: ConcordCommunity,
@@ -210,6 +226,7 @@ export async function injectBanlist(
     await settle();
     return { rumorId, hash, wrap };
   }
+  let delivered = 0;
   for (let nonce = 0; nonce < 20_000; nonce++) {
     const tagged = { ...template, tags: [...template.tags, ["nonce", String(nonce)]] };
     const { wrap, rumorId } = await wrapForTarget(keysOf(community), { plane: "control" }, author.signer, tagged, {
@@ -220,6 +237,8 @@ export async function injectBanlist(
     await settle();
     if (options.beat === undefined) return { rumorId, hash, wrap };
     if (banlistHead(community)?.edition.rumor.id === rumorId) return { rumorId, hash, wrap };
+    // A lower id that still is not the head lost on authority (CORD-04 §1), which no nonce can change.
+    if (++delivered >= 3) break;
   }
   throw new Error("could not make the injected Banlist edition the folded head");
 }
@@ -379,33 +398,37 @@ export function diagnosticsOf(community: ConcordCommunity): { seen: ConcordDiagn
 
 /** What {@link lostBan} set up. */
 export interface LostBan {
-  /** The member the owner banned and a sibling then displaced. */
+  /** The member the banner banned and a sibling then displaced. */
   lost: string;
   /** The member only the winning sibling lists. */
   winner: string;
-  /** The owner's own (displaced) version 1 edition. */
+  /** The banner's own (displaced) version 1 edition. */
   own: PublishedEdition;
   /** The sibling's rumor id, edition hash and delivered wrap; it is the folded head. */
   sibling: { rumorId: string; hash: string; wrap: NostrEvent };
 }
 
 /**
- * The common setup of a lost ban: the owner bans `member` (version 1), then `staff` delivers a different version 1
- * Banlist edition that wins the equal-version tiebreak, so `member` drops out of the folded Banlist.
+ * The common setup of a lost ban: `banner` bans `member` (version 1), then `sibling` delivers a different version 1
+ * Banlist edition that wins the equal-version tiebreak, so `member` drops out of the folded Banlist. By default the
+ * sibling is the banner's other device, which wins by the lower rumor id. A sibling of another account must hold
+ * higher authority (the owner, or a lower Role position) or the same rank, since a junior never beats a senior
+ * (CORD-04 §1). With the banner's own key the sibling is also the banner's newest own edition, so a restart or an
+ * `unban` that reads retained own history sees the ban as given up; use another account for those paths (D-21).
  */
 export async function lostBan(
-  owner: Pick<OwnerEngine, "community" | "net">,
-  staff: { signer: ISigner; pubkey: string },
+  banner: Pick<OwnerEngine, "community" | "net" | "signer" | "pubkey">,
+  sibling: { signer: ISigner; pubkey: string } = banner,
   member: string = randomMember(),
 ): Promise<LostBan> {
-  await owner.community.ban(member);
+  await banner.community.ban(member);
   await settle();
-  const own = banlistEditions(owner.community, owner.net)[0];
+  const own = banlistEditions(banner.community, banner.net)[0];
   const winner = randomMember();
-  const sibling = await injectBanlist(owner.community, staff, {
+  const injected = await injectBanlist(banner.community, sibling, {
     content: JSON.stringify([winner]),
     version: 1,
     beat: getEventHash(own.rumor),
   });
-  return { lost: member, winner, own, sibling };
+  return { lost: member, winner, own, sibling: injected };
 }

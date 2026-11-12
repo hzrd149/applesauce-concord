@@ -25,6 +25,15 @@ export const REKEY_KIND = 3303;
 /** Per-recipient blobs per rekey event (CORD-06 §1). */
 export const REKEY_BLOBS_PER_EVENT = 120;
 
+/**
+ * Byte ceiling on one serialized rekey rumor, alongside the 120-blob cap, matching Armada: 120 base-rekey blobs (104
+ * or 136 bytes each) push the sealed rumor past the 65,535-byte NIP-44 plaintext limit, so wide blobs chunk smaller.
+ */
+export const REKEY_RUMOR_MAX_BYTES = 40_960;
+
+/** Bytes reserved for a rekey rumor's id, pubkey, tags and JSON scaffolding (generous; only makes chunks smaller). */
+const REKEY_RUMOR_ENVELOPE_BYTES = 1_024;
+
 const ZERO32 = new Uint8Array(32);
 /** The root-rotation scope id (a Refounding): all-zeroes, never a channel id. */
 export const ROOT_SCOPE_HEX: string = "0".repeat(64);
@@ -198,7 +207,7 @@ export interface RekeyRotation {
 
 /**
  * Build the chunked kind 3303 rekey rumors for one rotation (CORD-06 §1): the
- * blobs are split into events of at most {@link REKEY_BLOBS_PER_EVENT}, each
+ * blobs are split into events of at most {@link REKEY_BLOBS_PER_EVENT} and {@link REKEY_RUMOR_MAX_BYTES}, each
  * stamped with the rotation-machinery tags via {@link includeRekeyChunk}. An
  * empty blob set still yields one (empty) chunk so a COMPLETE rotation is always
  * publishable. Returns unsigned rumor templates for the caller to seal + wrap at
@@ -210,8 +219,23 @@ export function buildRekeyRumors(
   blobs: RekeyBlob[],
   ms: number = Date.now(),
 ): Promise<EventTemplate>[] {
+  const budget = REKEY_RUMOR_MAX_BYTES - REKEY_RUMOR_ENVELOPE_BYTES;
+  const encoder = new TextEncoder();
   const chunks: RekeyBlob[][] = [];
-  for (let i = 0; i < blobs.length; i += REKEY_BLOBS_PER_EVENT) chunks.push(blobs.slice(i, i + REKEY_BLOBS_PER_EVENT));
+  let current: RekeyBlob[] = [];
+  let used = 2; // the content's own "[]"
+  for (const blob of blobs) {
+    // A blob's bytes inside the rumor JSON, where the content array is itself an escaped string.
+    const cost = encoder.encode(JSON.stringify(JSON.stringify(blob))).length - 2;
+    if (current.length > 0 && (current.length >= REKEY_BLOBS_PER_EVENT || used + 1 + cost > budget)) {
+      chunks.push(current);
+      current = [];
+      used = 2;
+    }
+    used += cost + (current.length > 0 ? 1 : 0);
+    current.push(blob);
+  }
+  if (current.length > 0) chunks.push(current);
   if (chunks.length === 0) chunks.push([]);
   const n = chunks.length;
   return chunks.map((chunk, i) =>
@@ -386,8 +410,8 @@ export type RekeyInconsistencyReason = "chunk-count" | "prev-epoch" | "vac" | "g
  * Bucket parsed chunks into candidate rotations by the (rotator, scope,
  * newEpoch, prevCommit) correlation tuple (CORD-06 §2), then settle each
  * bucket's `consistent`/`complete` flags. Two Rotators racing the same epoch
- * never merge; a resumed rotation that reuses the same tuple is surfaced as an
- * inconsistency instead of being allowed to complete on a stale generation.
+ * never merge; a resumed rotation that reuses the same tuple is reported as a
+ * `generation` difference, with the newest chunk per index kept, and may still complete.
  */
 export function groupRotations(parsed: ParsedRekey[]): RekeyRotationSet[] {
   const byKey = new Map<string, RekeyRotationSet>();
@@ -429,11 +453,11 @@ export function groupRotations(parsed: ParsedRekey[]): RekeyRotationSet[] {
     prevEpochs.get(key)!.add(p.prevEpoch);
     vacs.get(key)!.add(JSON.stringify(p.vac ?? null));
     generations.get(key)!.add(p.ms);
-    // Keep every chunk — even one from a disagreeing generation — so the
-    // disagreement is detectable below. Silently dropping a disagreeing chunk
-    // (the old `if (p.chunkCount === set.chunkCount)` guard) is exactly what let
-    // a stale first-arriving generation complete on its own.
-    set.chunks.set(p.chunkIndex, p);
+    // Keep every index — even one from a disagreeing generation — so a chunk-count disagreement is detectable below.
+    // Armada re-stamps `ms` when it retries a rotation under the same key, so where two generations carry one index the
+    // newest wins (the lower wrap id on a tie, since chunks are visited in wrap-id order).
+    const held = set.chunks.get(p.chunkIndex);
+    if (!held || p.ms > held.ms) set.chunks.set(p.chunkIndex, p);
   }
   for (const [key, set] of byKey) {
     const reasons: RekeyInconsistencyReason[] = [];
@@ -442,7 +466,8 @@ export function groupRotations(parsed: ParsedRekey[]): RekeyRotationSet[] {
     if (vacs.get(key)!.size !== 1) reasons.push("vac");
     if (generations.get(key)!.size !== 1) reasons.push("generation");
     set.inconsistencies = reasons;
-    set.consistent = reasons.length === 0;
+    // A mixed generation alone is reported but does not block completion: Armada's retries reuse the rotation key.
+    set.consistent = reasons.every((reason) => reason === "generation");
     for (const count of chunkCounts.get(key)!) set.chunkCount = Math.max(set.chunkCount, count);
     for (const epoch of prevEpochs.get(key)!) if (epoch < set.prevEpoch) set.prevEpoch = epoch;
     // CORD-06 §2: validated indexes in [1,n] and a consistent n make distinct

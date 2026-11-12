@@ -1841,7 +1841,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
     // lead/length/UTF-8 bytes, then the 16-byte token.
     const mintedLink = buildInviteLink("https://app.example", linkPub, token, genesis.material.relays);
     const hostileEntries: Array<{ text: string }> = [
-      { text: "ws://evil.example.com" }, // plaintext-scheme remote URL
+      { text: "ws://127.0.0.1:7777" }, // plaintext-scheme loopback URL
       { text: "not-a-relay-blob" }, // non-URL blob
     ];
     const hostileBytes: number[] = [4, 0x00, hostileEntries.length];

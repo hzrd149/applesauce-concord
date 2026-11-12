@@ -18,6 +18,7 @@ import {
   parseBanlist,
   planBanlistWrite,
   unvouchedEntries,
+  withCarriedEntries,
 } from "../helpers/banlist.ts";
 import { banlistLocator } from "../helpers/crypto.ts";
 import { computeEditionHash } from "../helpers/editions.ts";
@@ -293,11 +294,12 @@ export class BanlistWriter {
    * Lift a ban (CORD-04 §4). Needs `BAN` and strict rank over the member (the owner can unban anyone); otherwise it
    * rejects with {@link BanlistWriteBlockedError} and publishes nothing. The unban intent is recorded when the call is
    * made, before anything can fail, so even a rejected, refused or rate-limited unban stops this session from re-healing
-   * the member (D-12). A member absent from the head content needs no edition, unless this client's newest own Banlist
-   * edition at the current epoch still adds the member, in which case the head content is republished unchanged so a
-   * restart cannot revive the ban. When that republish would carry a ban this account cannot vouch for (D-19), nothing
-   * is published, the call still resolves, and a `BanlistReHealError` (`unban-not-durable`) on `diagnostics$` reports
-   * that a restart may re-apply the ban.
+   * the member (D-12). A ban the fold carried forward from an earlier edition is lifted like a listed one, and rejects
+   * the same way without rank over it. A member not banned at all needs no edition, unless this client's newest own
+   * Banlist edition at the current epoch still adds the member, in which case the head content is republished unchanged
+   * so a restart cannot revive the ban. When that republish would carry a ban this account cannot vouch for (D-19),
+   * nothing is published, the call still resolves, and a `BanlistReHealError` (`unban-not-durable`) on `diagnostics$`
+   * reports that a restart may re-apply the ban.
    */
   async unban(member: string): Promise<void> {
     if (typeof member !== "string" || !isHexKey(member)) {
@@ -316,6 +318,10 @@ export class BanlistWriter {
       }
       const edition = await this.commit(slot, (base, eid, headHash) => {
         const inHead = base.some((entry) => entry.toLowerCase() === key);
+        // An honored ban missing from the base was carried forward under a rank this client does not outrank.
+        if (!inHead && host.state().banlist.has(key)) {
+          return this.planned({ kind: "blocked", members: [key], reason: "not-outranked" });
+        }
         const force = !inHead && this.stillListed(key, eid);
         if (!inHead && !force) return { kind: "unchanged" };
         const plan = planBanlistWrite({
@@ -505,7 +511,10 @@ export class BanlistWriter {
     const eid = banlistLocator(hexToBytes(host.state().material.community_id));
     for (let attempt = 0; attempt < 2; attempt++) {
       const head = await host.latestEdition(eid);
-      const plan = planFor(parseBanlist(head?.content ?? "[]") ?? [], eid, head?.hash);
+      // The fold carries forward entries the head's author could not act on, so plan from those too (CORD-04 §1).
+      const listed = parseBanlist(head?.content ?? "[]") ?? [];
+      const base = withCarriedEntries(listed, host.state().banlist, host.state().material.owner, this.vouch());
+      const plan = planFor(base, eid, head?.hash);
       if (plan.kind !== "write") return undefined;
       const content = JSON.stringify(plan.content);
       try {

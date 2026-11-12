@@ -315,7 +315,10 @@ number-based reader rejects values above `Number.MAX_SAFE_INTEGER` before hashin
   cite.
 - `resolveEditionPin(editions, pin: EditionPin): EditionPinResult`: Resolve a `[eid, version, hash]` citation:
   `matched`, `missing`, `mismatch` or `malformed`.
-- `MAX_ROLES`: 100: only the 100 lowest `role_id`s fold.
+- `MAX_ROLES`: 100: only the 100 lowest `role_id`s among the authorized Roles fold.
+- `PAUSE_SIGNAL_ID`, `MAX_PAUSE_SECONDS`, `activePause(state, nowSeconds)`, `signalLocator(communityId, signalId)`:
+  Armada's community pause (vsk 12, `VSK.SIGNALS`), folded into `CommunityState.pause` when signed by a
+  `MANAGE_CHANNELS` holder; `activePause` returns it while `paused` and before `until`.
 - `CHANNEL_METADATA_FOLD_RULES`, `CHANNEL_KEY_FOLD_DISPOSITION`, `CHANNEL_KEY_STRIPPED_FIELDS`: Per-field channel
   validation tables. Unknown channel fields are preserved; key-material fields (`id`, `key`, `epoch`, `held`) are
   stripped.
@@ -411,11 +414,14 @@ before publication.
 
 ## Guestbook fold
 
-- `foldMembers(guestbook, observed, banlist, resolveStanding, nowMs?, refounder?, verifyVac?): Set<string>`: Joins,
-  leaves and authorized kicks, latest by ms. Snapshots honored only from `refounder`. Entries more than one hour ahead
-  of `nowMs` are ignored. Banned authors cannot contribute joins, leaves, kicks or snapshots. Observed activity
-  re-admits; banned members are removed (never the owner). Non-owner kicks require `verifyVac` to accept the exact
-  historical Grant citation plus current permission and strict rank; omitting that optional verifier denies staff kicks.
+- `foldMembers(guestbook, observed, banlist, resolveStanding, nowMs?, refounder?, verifyVac?, bannedAt?): Set<string>`:
+  Joins, leaves and authorized kicks, latest by ms. Snapshots (hex members only) are honored only from `refounder`, a
+  pubkey or the set `snapshotAuthorities(material)` returns (every held epoch's refounder). With `bannedAt`
+  (`CommunityState.bannedAt`), a Join or activity at or before a member's latest ban is stale. Entries more than one
+  hour ahead of `nowMs` are ignored. Banned authors cannot contribute joins, leaves, kicks or snapshots. Observed
+  activity re-admits; banned members are removed (never the owner). Non-owner kicks require `verifyVac` to accept the
+  exact historical Grant citation plus current permission and strict rank; omitting that optional verifier denies staff
+  kicks.
 - `JOIN_VERB` / `LEAVE_VERB`: `"join"` / `"leave"`: the kind 3306 content.
 - `SNAPSHOT_CHUNK`: 400 members per snapshot event.
 - `JoinLeaveVerb` (type): `"join" | "leave"`.
@@ -428,8 +434,11 @@ accepts 64 lowercase hex keys written by earlier clients, and moves `channels` e
 known but not held) into the runtime `unheld_channels` field, which the encoder writes back. Both throw on malformed key
 encodings. The encoder writes `channels` in raw id order, omits a zero `rev`, rewrites seed cosmetics from current,
 omits equal seeds (a same-epoch seed with a lower `rev` converges onto current) and tombstone-covered entries, and
-excludes local intermediate key history and invite-only fields. Unknown fields at every level remain opaque.
-`encodeCommunityListSnapshot(material)` encodes a standalone snapshot with its own community identity.
+excludes `prev_root`, provisional rotation evidence and invite-only fields. Settled `held_roots`, `refounder` and
+channel history (runtime `held`, written as Armada's `priors`) travel as hex extensions so Armada devices keep
+pre-Refounding history; the decoder reads them back and treats missing `relays`, `channels`, `entries` or `tombstones`
+as empty. Unknown fields at every level remain opaque. `encodeCommunityListSnapshot(material)` encodes a standalone
+snapshot with its own community identity.
 
 `COMMUNITY_LIST_FRAGMENT_KIND` is `33302`; `LEGACY_COMMUNITY_LIST_KIND` is `13302`. `decodeLegacyCommunityList(json)`
 reads retired plaintext separately, preserving its existing hex representation. These pure codecs do not publish or
@@ -544,7 +553,11 @@ never comes back.
 - `directInviteFilter(recipient)`: `{ kinds: [1059], "#p": [recipient], "#k": ["3313"] }`.
 - `isValidDirectInvite(event)`: Kind 1059 with the `k:3313` index tag and a hex `p` tag.
 - `unlockDirectInvite(event, signer): Promise<InviteBundle | undefined>`: Unwrap (standard NIP-59) and return the
-  validated bundle.
+  validated bundle. Accepts Armada's rumors without an `id`; a present but wrong `id` is still refused.
+- `readDirectInviteRumor(wrap)`: The kind 3313 rumor of an unlocked wrap, including id-less Armada rumors.
+- `inboxRelaysFrom(events)` / `inviteDeliveryRelays(inbox)`: A recipient's inbox from their kind 10050
+  (`DM_RELAYS_KIND`) or NIP-65 (`RELAY_LIST_KIND`) lists, and where a Direct Invite goes (that inbox, else the stock
+  relays).
 - `isDirectInviteUnlocked(event)` / `lockDirectInvite(event)`: Gift-wrap unlock state.
 - `isValidDirectInviteRumor(rumor)` / `getDirectInviteBundle(rumor)`: Rumor kind check; parsed and validated bundle
   (memoized). Returns `undefined` on an invalid bundle.
@@ -613,14 +626,17 @@ continuity.
 - `classifyRotationAuthority(rotator, vac, owner, controlEditions, isCurrentlyAuthorized, opts)`: Rate a rotator's
   citation: `eligible`, `parked`, `unauthorized`, `rejected`, `malformed`.
 - `buildRekeyRumors(rotation, blobs, ms?): Promise<EventTemplate>[]`: One pending kind 3303 rumor template per chunk (at
-  most `REKEY_BLOBS_PER_EVENT` = 120 blobs each). Every chunk stamps `created_at` and its `ms` tag from the one `ms`
-  clock reading (default now), and the rotation wraps keep that `created_at`; rekey chunks are wrapped at the rekey
+  most `REKEY_BLOBS_PER_EVENT` = 120 blobs and `REKEY_RUMOR_MAX_BYTES` = 40,960 serialized bytes each, matching Armada,
+  so wide base-rekey blobs stay inside the NIP-44 limit). Every chunk stamps `created_at` and its `ms` tag from the one
+  `ms` clock reading (default now); the outer wraps are stamped when wrapped. Rekey chunks are wrapped at the rekey
   address, not through `wrapForTarget`.
 - `parseRekey(d)` / `parseRekeyResult(d)` / `groupRotations(parsed)` / `findBlob(set, locatorHex)`: Parse chunks, bucket
   them into rotations, find your blob. Chunk indexes/counts must be exact safe positive decimal integers; malformed
   numeric metadata is discarded. Grouping proves completeness from distinct observed indexes, and `missingIndexes`
   samples at most the first 128 absent indexes. This diagnostic bound does not limit complete rotation sizes or
-  determine removal; a partial set always remains incomplete.
+  determine removal; a partial set always remains incomplete. Chunks of one rotation published at different `ms` (as
+  Armada's retries do) are reported as a `generation` inconsistency but still complete, keeping the newest chunk per
+  index.
 - `checkContinuity(set, heldEpoch, heldKey)`: `{ ok: true }` or `{ ok: false, reason: "gap" | "fork" }`.
 - `encodeBaseWrappedKey(newEpoch, newRoot, controlPk, controlRoot?): Uint8Array`: Emit the 104-byte member or 136-byte
   staff form. Roots and public keys are bytes; epochs are `bigint` safe nonnegative integers.
@@ -783,4 +799,5 @@ Caps are enforced on writes only. Folds keep over-cap values so existing data st
 `GIFT_WRAP_KIND`, `EPHEMERAL_GIFT_WRAP_KIND`, `ENCRYPTED_SEAL_KIND`, `PLAINTEXT_SEAL_KIND`, `CONTROL_KIND`,
 `JOIN_LEAVE_KIND`, `KICK_KIND`, `SNAPSHOT_KIND`, `EDIT_KIND`, `REKEY_KIND`, `WEBXDC_KIND`, `TYPING_KIND`,
 `VOICE_PRESENCE_KIND`, `DIRECT_INVITE_KIND`, `COMMUNITY_LIST_KIND`, `INVITE_LIST_KIND`, `INVITE_BUNDLE_KIND`. See
-[kinds](./kinds).
+[kinds](./kinds). Voice presence is read with `parseVoicePresence` and `activeVoiceParticipants` (see
+[audio and video](../guide/audio-video)).

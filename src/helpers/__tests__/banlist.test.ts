@@ -15,6 +15,7 @@ import {
   parseBanlist,
   planBanlistWrite,
   unvouchedEntries,
+  withCarriedEntries,
 } from "../banlist.ts";
 import { createCommunity } from "../community.ts";
 import { foldControl } from "../control.ts";
@@ -185,6 +186,18 @@ describe("Banlist write planning (CORD-04 §§4, 6, BAN-01, D-09, D-19)", () => 
     expect(
       planBanlistWrite({ base: [MID, TARGET], owner: OWNER, remove: [TARGET], canVouch: () => true }),
     ).toEqual({ kind: "write", content: [MID] });
+  });
+
+  it("withCarriedEntries adds the honored entries the head content omits that the writer may act on (CORD-04 §1)", () => {
+    // Non-vacuity: a base of the head content alone would let a write by a writer who outranks OTHER lift its carried
+    // ban; MID, which the writer cannot act on, carries over without being re-signed.
+    const canVouch = (member: string) => member !== MID;
+    expect(withCarriedEntries([TARGET], new Set([OTHER, TARGET, MID, OWNER, SENIOR]), OWNER, canVouch)).toEqual([
+      TARGET,
+      SENIOR,
+      OTHER,
+    ]);
+    expect(withCarriedEntries([TARGET], [], OWNER, canVouch)).toEqual([TARGET]);
   });
 
   it("planBanlistWrite blocks a write that would carry an entry the writer cannot vouch for (D-19)", () => {

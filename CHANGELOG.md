@@ -4,6 +4,15 @@
 
 ### Breaking (major)
 
+- Rotation adoption now follows Armada: a member adopts the lowest root it can decrypt even when a competing rotation
+  excludes it (it still waits when its own signer failed to decrypt), and a lowest root announced with two control
+  addresses resolves to the lower address instead of parking with `paired-control-conflict`.
+- Outer gift wraps are stamped with the time of wrapping rather than the rumor's bind time, so `WrapOptions.created_at`
+  now defaults to now.
+- Invite links and bundles now keep `ws://` relays on non-loopback hosts, which Armada communities may use, and
+  `parseInviteLink()` refuses an naddr that is not kind 33301 with an empty `d`.
+- `ConcordCommunity.deleteMessage()` on someone else's message is now a moderator delete that needs MANAGE_MESSAGES and
+  a higher rank than the author, and throws otherwise.
 - Control editions at the same version now resolve by authority first (the owner, then the lower role position) and only
   then by the lower rumor id, matching Armada, so a staff edition no longer replaces the owner's at the same version and
   `CommunityState` heads can differ from earlier releases.
@@ -33,6 +42,12 @@
 
 ### Added (minor)
 
+- Moderator deletes (kind 5 carrying the moderator's `vac` Grant citation) are honoured in `channelTimeline()` and sent
+  by `deleteMessage()`, with `moderatorDeleted()` (models) for custom timelines.
+- `parseVoicePresence()`, `activeVoiceParticipants()`, `VOICE_HEARTBEAT_MS` and `VOICE_STALE_MS` (helpers) read CORD-07
+  call presence, including Armada's screen-share identities and raised hands.
+- Invite bundles carry the community `banner` and `description` for join previews, and `readDirectInviteRumor()`,
+  `inboxRelaysFrom()` and `inviteDeliveryRelays()` (helpers) expose the Direct Invite reading and delivery rules.
 - `admin.setPause()`, `CommunityState.pause` and `activePause()` read and write Armada's community pause signal (vsk 12,
   `VSK.SIGNALS`, `signalLocator()`), and Refoundings keep it.
 - `snapshotAuthorities()` (helpers) returns every held epoch's refounder, and `foldMembers()` accepts that set plus the
@@ -211,6 +226,19 @@
 
 ### Fixed (patch)
 
+- `ban()` and `unban()` keep bans the banlist carries forward past its newest edition, so banning someone else no longer
+  lifts them and `unban()` can lift them, rejecting with `BanlistWriteBlockedError` (`not-outranked`) when you do not
+  outrank that member; ban re-heal never drops them either.
+- Direct Invites sent by Armada, whose sealed rumor has no `id`, now unlock and appear in `directInvites$`.
+- `grantChannelAccess()` now delivers the Direct Invite to the recipient's kind 10050 or NIP-65 read relays (else the
+  stock relays) as well as the community relays, so Armada users receive it.
+- Rekeys and Refoundings of communities with more than about 100 members no longer fail with an envelope-size error,
+  because rekey rumors are now split by size (`REKEY_RUMOR_MAX_BYTES`) as well as by count.
+- A rotation whose chunks were published twice with different timestamps, as Armada's retries do, now completes instead
+  of parking as inconsistent.
+- Messages posted under a retired epoch after its rotation are dropped, matching Armada, and retired roots record
+  `retired_at` in the Community List.
+- Edits keep the expiration of the message they replace instead of restarting the disappearing-message timer.
 - Community List fragments written by Armada now decode even when they omit empty `relays`, `channels`, `entries` or
   `tombstones`, and rewrites keep Armada's `held_roots`, `refounder`, channel `priors`, `channel_cuts` and
   `excluded_at_epoch` instead of dropping or rolling them back.

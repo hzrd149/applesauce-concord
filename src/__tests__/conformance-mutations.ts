@@ -2379,8 +2379,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/receive.ts",
-        find: '    if (info.type === "channel" && isRumorExpired(decoded.rumor)) return null;\n    return decoded;',
-        replace: "    return decoded;",
+        find: '    if (info.type === "channel" && isRumorExpired(decoded.rumor)) return null;\n',
+        replace: "",
       },
       {
         file: "client/receive.ts",
@@ -2989,8 +2989,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "      this.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),\n    );",
-        replace: "      this.state$.pipe(map((_state) => (_author: string) => true)),\n    );",
+        find: "      this.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),\n",
+        replace: "      this.state$.pipe(map((_state) => (_author: string) => true)),\n",
       },
     ],
     note:

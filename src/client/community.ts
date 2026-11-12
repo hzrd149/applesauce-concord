@@ -11,6 +11,7 @@ import {
   BehaviorSubject,
   combineLatest,
   distinctUntilChanged,
+  lastValueFrom,
   map,
   type Observable,
   shareReplay,
@@ -18,8 +19,9 @@ import {
   Subject,
   type Subscription,
   switchMap,
+  timeout,
 } from "rxjs";
-import { type Debugger, EventStore, RumorStore } from "applesauce-core";
+import { type Debugger, EventStore, mapEventsToTimeline, RumorStore } from "applesauce-core";
 import {
   type EventTemplate,
   finalizeEvent,
@@ -49,7 +51,14 @@ import {
   type RefoundingResult,
   type RefoundingWarning,
 } from "./refounding.ts";
-import { ExtraRelays, type ExtraRelaysOption } from "../helpers/relays.ts";
+import {
+  DM_RELAYS_KIND,
+  ExtraRelays,
+  type ExtraRelaysOption,
+  inboxRelaysFrom,
+  inviteDeliveryRelays,
+  RELAY_LIST_KIND,
+} from "../helpers/relays.ts";
 import {
   addChannelKey,
   buildChannelRekey,
@@ -98,7 +107,14 @@ import {
 import { resolveEditionPin } from "../helpers/editions.ts";
 import { checkChatBinding } from "../helpers/chat.ts";
 import { retainChannelInput } from "./channel-input.ts";
-import { isCurrentStaff, refoundAuthority, type Standing, vacVerifier } from "../helpers/permissions.ts";
+import {
+  canActOn,
+  isCurrentStaff,
+  refoundAuthority,
+  resolveStanding,
+  type Standing,
+  vacVerifier,
+} from "../helpers/permissions.ts";
 import {
   buildInviteBundle,
   buildInviteLink,
@@ -114,7 +130,7 @@ import { InviteBundleFactory } from "../factories/invite-bundle.ts";
 import { DirectInviteFactory } from "../factories/direct-invite.ts";
 import { bindToChannel } from "../operations/channel.ts";
 import { ConcordCommunityStateModel } from "../models/community.ts";
-import { ConcordChatTimelineModel } from "../models/chat.ts";
+import { ConcordChatTimelineModel, type ModerationAuthority } from "../models/chat.ts";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { decodedFromRumor } from "../models/utils.ts";
 import {
@@ -1005,6 +1021,7 @@ export class ConcordCommunity {
       this.banlist$,
       filters,
       this.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),
+      this.state$.pipe(map((state) => moderationAuthority(state))),
     );
   }
 
@@ -1967,9 +1984,18 @@ export class ConcordCommunity {
     return this.messaging.editMessage(channelId, target, text);
   }
 
-  /** Request deletion of a message; a request, not an erasure. */
-  deleteMessage(channelId: string, target: Rumor): Promise<void> {
-    return this.messaging.deleteMessage(channelId, target);
+  /**
+   * Request deletion of a message; a request, not an erasure. Deleting someone else's message is a moderator delete:
+   * it needs MANAGE_MESSAGES and a strictly higher rank than the author, and carries the caller's Grant citation so
+   * this library and Armada both honour it.
+   * @throws when deleting another member's message without that authority
+   */
+  async deleteMessage(channelId: string, target: Rumor): Promise<void> {
+    if (target.pubkey === this.pubkey) return this.messaging.deleteMessage(channelId, target);
+    const vac = await this.admin.vacFor(this.pubkey);
+    const allowed = moderationAuthority(this.state$.value)(this.pubkey, target.pubkey, vac ?? ["", "", ""]);
+    if (!allowed) throw new Error("need MANAGE_MESSAGES and a higher rank than the author to delete their message");
+    return this.messaging.deleteMessage(channelId, target, vac);
   }
 
   //
@@ -2171,6 +2197,8 @@ export class ConcordCommunity {
     const bundle = buildInviteBundle(this.material, {
       name: state.metadata?.name,
       icon: state.metadata?.icon,
+      banner: state.metadata?.banner,
+      description: state.metadata?.description,
       creator_npub: this.pubkey,
       label: options.label,
       expires_at: inviteBundleExpiryFromSeconds(options.expiresAt),
@@ -2335,11 +2363,30 @@ export class ConcordCommunity {
     // connection's authenticated identity, so this ONE site waits on any authenticated
     // user and answers with the user's own handler. No other publish in this class
     // takes this shape — every other one names its own author.
+    // CORD-05 §6: deliver to the recipient's inbox (kind 10050, else NIP-65 read relays, else the stock set), which is
+    // where Armada looks, and to the community relays, which this library's receivers also read.
+    const inbox = await this.recipientInboxRelays(member);
+    const targets = [...new Set([...inviteDeliveryRelays(inbox), ...this.transport()])];
     await reportUnacknowledgedPublish(
       "channel-grant-publish",
-      this.pool.publish(this.transport(), wrap, { waitForAuth: true, onAuthRequired: this.userOnAuthRequired }),
+      this.pool.publish(targets, wrap, { waitForAuth: true, onAuthRequired: this.userOnAuthRequired }),
       (error) => this.diagnostics.report({ stage: "channel-grant-publish", error }),
     );
+  }
+
+  /** A member's inbox relays: their newest kind 10050 list, else their NIP-65 read relays; empty when they publish
+   *  neither or the lookup fails. Looked up on the community relays and the stock set. */
+  private async recipientInboxRelays(member: string): Promise<string[]> {
+    const events = await lastValueFrom(
+      this.pool
+        .request([...new Set([...this.transport(), ...STOCK_RELAYS])], [{
+          kinds: [DM_RELAYS_KIND, RELAY_LIST_KIND],
+          authors: [member],
+        }])
+        .pipe(mapEventsToTimeline(), timeout(6000)),
+      { defaultValue: [] as NostrEvent[] },
+    ).catch(() => [] as NostrEvent[]);
+    return inboxRelaysFrom(events);
   }
 
   /**
@@ -3275,4 +3322,20 @@ export class ConcordCommunity {
       distinctUntilChanged(),
     );
   }
+}
+
+/**
+ * Who may delete whose messages: a MANAGE_MESSAGES holder (or the owner) who strictly outranks the author, citing the
+ * Grant it acts under, as Armada's moderator deletes do.
+ */
+function moderationAuthority(state: CommunityState): ModerationAuthority {
+  const owner = state.material.owner;
+  const roles = new Map(state.roles.map((role) => [role.role_id, role]));
+  const standing = (member: string) => resolveStanding(member, owner, roles, state.grants);
+  const verify = vacVerifier(state, PERM.MANAGE_MESSAGES);
+  return (moderator, author, vac) => {
+    const target = standing(author);
+    return !target.isOwner && canActOn(standing(moderator), target, PERM.MANAGE_MESSAGES) &&
+      (moderator === owner || verify(moderator, vac, author));
+  };
 }

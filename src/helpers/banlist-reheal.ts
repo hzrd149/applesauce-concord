@@ -10,7 +10,13 @@
 import { isHexKey } from "applesauce-core/helpers/string";
 
 import { type DecodedEvent, type VerifiedControlHead, VSK } from "../types.ts";
-import { type BanlistIntent, newestOwnBanlistEdition, parseBanlist, unvouchedEntries } from "./banlist.ts";
+import {
+  type BanlistIntent,
+  newestOwnBanlistEdition,
+  parseBanlist,
+  unvouchedEntries,
+  withCarriedEntries,
+} from "./banlist.ts";
 import {
   classifyEditionLineage,
   DEFAULT_EDITION_LINEAGE_DEPTH,
@@ -84,18 +90,21 @@ function refOf(record: DecodedEvent, eid: string): EditionRef | undefined {
  * chain at or after the edition below its own and was later removed by anyone (a deliberate removal is never revived).
  * A member still in the head content but not effective was dropped by rank, so it is healed with the content unchanged.
  *
- * The heal content is the verified head content without the owner key followed by the lost members; it never removes
- * any other entry, so a heal cannot lift a ban (D-19). When that content would carry an entry this client cannot vouch
- * for the plan is `blocked`. Pure and total: any failure yields `none`.
+ * The heal content is the verified head content without the owner key, then the honored entries the fold carried
+ * forward that this client may act on, then the lost members; it never removes any other entry, so a heal cannot lift
+ * a ban (D-19). When that content would carry an entry this client cannot vouch for the plan is `blocked`. Pure and
+ * total: any failure yields `none`.
  */
 export function planBanlistReHeal(input: BanlistReHealInput): BanlistReHealPlan {
   try {
     const { head, self, owner } = input;
     if (!head || input.suspended || head.vsk !== VSK.BANLIST) return NONE;
-    const headContent = parseBanlist(head.edition.rumor.content);
-    if (!headContent) return NONE;
+    const listed = parseBanlist(head.edition.rumor.content);
+    if (!listed) return NONE;
     const retained: DecodedEvent[] = [head.edition, ...input.retained];
     const ownerKey = owner.toLowerCase();
+    // The fold carries forward entries the head's author could not act on (CORD-04 §1); a heal keeps those it may.
+    const headContent = withCarriedEntries(listed, input.effective, ownerKey, input.canBan);
 
     // Session candidates: the last intent per member, when it is a ban that published an edition (D-13).
     const candidates = new Map<string, Candidate>();
@@ -153,7 +162,8 @@ export function planBanlistReHeal(input: BanlistReHealInput): BanlistReHealPlan 
     }
     if (!healed.length) return NONE;
 
-    // Head content without the owner key, then the lost members; no other head entry is ever removed (D-19).
+    // Head content without the owner key, plus the carried entries a heal would otherwise lift, then the lost members;
+    // no other honored entry is ever removed (D-19).
     const content = headContent.filter((entry) => entry.toLowerCase() !== ownerKey);
     const members = [...new Set(healed)].sort();
     for (const member of members) if (!headSet.has(member)) content.push(member);

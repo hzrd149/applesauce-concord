@@ -82,7 +82,7 @@ import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import type { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
 import { ConcordDirectInvite } from "../casts/direct-invite.ts";
 import { ConcordDirectInvitesModel } from "../models/direct-invites.ts";
-import { type DirectInviteRumor, getDirectInviteRumor } from "../helpers/direct-invite.ts";
+import { type DirectInviteRumor, readDirectInviteRumor } from "../helpers/direct-invite.ts";
 import {
   type ConcordDirectInvites,
   type ConcordGiftWrapReceiverOptions,
@@ -683,8 +683,15 @@ export class ConcordClient {
     this.assertStarted();
     const event = typeof wrap === "string" ? this.eventStore.getEvent(wrap) : wrap;
     if (!event) return undefined;
-    await this.ensureReceiver().unlock(event);
-    return this.castDirectInvite(getDirectInviteRumor(event));
+    try {
+      await this.ensureReceiver().unlock(event);
+    } catch (error) {
+      // Armada's id-less rumors fail the receiver's rumor check after both layers are open; read those directly.
+      const rumor = readDirectInviteRumor(event);
+      if (!rumor) throw error;
+      return this.castDirectInvite(rumor);
+    }
+    return this.castDirectInvite(readDirectInviteRumor(event));
   }
 
   /**
