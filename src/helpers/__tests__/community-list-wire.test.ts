@@ -1,9 +1,9 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
 import { controlSignerGroupKey } from "../crypto.ts";
-import { mergeCommunities, mergeCommunityTombstones } from "../community-list.ts";
+import { mergeCommunities, mergeCommunityTombstones, reviseSnapshot } from "../community-list.ts";
 import type { CommunityListCommunity, JoinMaterial } from "../../types.ts";
 import {
   decodeCommunityListFragment,
@@ -222,10 +222,14 @@ describe("CORD-02 §8 fragment wire boundary", () => {
     ).toThrow("identity mismatch");
   });
 
-  it("keeps legacy hex decoding separate and rejects padded, malformed and noncanonical keys", () => {
+  it("reads 64 lowercase hex as earlier writers wrote it and rejects padded, malformed and noncanonical keys (CORD-02 §8)", () => {
     expect(decodeLegacyCommunityList(JSON.stringify({ entries: [entry] })).entries[0].current).toEqual(material);
     const wire = JSON.parse(encodeCommunityListFragment({ frags: 1, entries: [entry], tombstones: [] }));
-    for (const bad of [material.community_id, "A".repeat(43) + "=", "A".repeat(42) + "B"]) {
+    const hex = decodeCommunityListFragment(
+      JSON.stringify({ ...wire, entries: [{ ...wire.entries[0], community_id: material.community_id.toLowerCase() }] }),
+    );
+    expect(hex.entries[0].community_id).toBe(material.community_id.toLowerCase());
+    for (const bad of ["AB".repeat(32), "A".repeat(43) + "=", "A".repeat(42) + "B"]) {
       expect(() =>
         decodeCommunityListFragment(JSON.stringify({ ...wire, entries: [{ ...wire.entries[0], community_id: bad }] }))
       ).toThrow();
@@ -234,16 +238,64 @@ describe("CORD-02 §8 fragment wire boundary", () => {
 });
 
 describe("snapshot merge convergence", () => {
-  it("chooses base64url wire bytes rather than internal hex spelling", () => {
+  it("compares the decoded hex form, not the base64url spelling (CORD-02 §8)", () => {
     const a = { ...material, community_root: "00".repeat(32) };
     const b = { ...material, community_root: "fb".repeat(32) };
     const entries = [a, b].map((current) => ({ ...entry, current, seed: current }));
-    // '+'/'-' sorts before 'A', whereas hex 00 sorts before fb.
+    // hex 00 sorts before fb, whereas base64url '+'/'-' would sort after 'A'.
     for (const order of [entries, [...entries].reverse()]) {
       const result = mergeCommunities([], order);
-      expect(result[0].current.community_root).toBe(b.community_root);
-      expect(result[0].seed.community_root).toBe(b.community_root);
+      expect(result[0].current.community_root).toBe(a.community_root);
+      expect(result[0].seed.community_root).toBe(a.community_root);
     }
+  });
+
+  it("lets the higher revision win within one epoch before the bytes are compared (CORD-02 §8)", () => {
+    const low = { ...material, community_root: "00".repeat(32) };
+    const revised = { ...material, community_root: "fb".repeat(32), rev: 2 };
+    const entries = [low, revised].map((current) => ({ ...entry, current, seed: current }));
+    for (const order of [entries, [...entries].reverse()]) {
+      expect(mergeCommunities([], order)[0].current.rev).toBe(2);
+    }
+    // A revision past 2^53 − 1 reads as 0.
+    const huge = { ...revised, rev: 2 ** 60 };
+    const [merged] = mergeCommunities([], [low, huge].map((current) => ({ ...entry, current, seed: current })));
+    expect(merged.current.community_root).toBe(low.community_root);
+  });
+
+  it("reads a keyless Private Channel entry and writes channels in raw id order (CORD-02 §8)", () => {
+    const channels = [
+      { id: "ff".repeat(32), key: "11".repeat(32), epoch: 1, name: "late" },
+      { id: "01".repeat(32), key: "22".repeat(32), epoch: 1, name: "early" },
+    ];
+    const keyed = { ...material, channels };
+    const wire = JSON.parse(encodeCommunityListFragment({
+      frags: 1,
+      entries: [{ ...entry, current: keyed, seed: keyed }],
+      tombstones: [],
+    }));
+    const ids = wire.entries[0].current.channels.map((c: { id: string }) => c.id);
+    expect(ids).toEqual([
+      base64urlnopad.encode(hexToBytes("01".repeat(32))),
+      base64urlnopad.encode(hexToBytes("ff".repeat(32))),
+    ]);
+    const unheldId = base64urlnopad.encode(hexToBytes("aa".repeat(32)));
+    wire.entries[0].current.channels.push({ id: unheldId, epoch: 2, name: "known", x: 1 });
+    const decoded = decodeCommunityListFragment(JSON.stringify(wire));
+    expect(decoded.entries[0].current.channels.map((c) => c.id)).toEqual(["01".repeat(32), "ff".repeat(32)]);
+    expect(decoded.entries[0].current.unheld_channels).toEqual([{
+      id: "aa".repeat(32),
+      epoch: 2,
+      name: "known",
+      x: 1,
+    }]);
+    const again = JSON.parse(encodeCommunityListFragment(decoded));
+    expect(again.entries[0].current.channels).toEqual(wire.entries[0].current.channels.toSorted(
+      (a: { id: string }, b: { id: string }) => {
+        const x = bytesToHex(base64urlnopad.decode(a.id)), y = bytesToHex(base64urlnopad.decode(b.id));
+        return x < y ? -1 : x > y ? 1 : 0;
+      },
+    ));
   });
 
   it("keeps the lower-epoch seed and the higher-epoch current in either merge order (CORD-02 §8)", () => {
@@ -299,4 +351,52 @@ it("unions opaque entry and tombstone extensions independently of input order", 
   const y = { community_id: entry.community_id, removed_at: 4, onlyB: 2 };
   expect(mergeCommunityTombstones([x], [y])).toEqual(mergeCommunityTombstones([y], [x]));
   expect(mergeCommunityTombstones([x], [y])[0]).toMatchObject({ onlyA: 1, onlyB: 2 });
+});
+
+describe("snapshot revisions (CORD-02 §8)", () => {
+  it("takes the revision one past the copy read when the content changes, and keeps it when nothing changed", () => {
+    const read = { ...material, rev: 3 };
+    expect(reviseSnapshot(read, { ...material, name: "renamed" }).rev).toBe(4);
+    expect(reviseSnapshot(read, { ...material }).rev).toBe(3);
+    expect(reviseSnapshot(undefined, { ...material }).rev).toBeUndefined();
+    expect(reviseSnapshot({ ...material }, { ...material }).rev).toBeUndefined(); // 0 is never written
+  });
+
+  it("takes one past the replaced copy at a newer epoch and leaves an older snapshot alone", () => {
+    const read = { ...material, rev: 2 };
+    expect(reviseSnapshot(read, { ...material, root_epoch: 1, community_root: "88".repeat(32) }).rev).toBe(3);
+    const older = { ...material, root_epoch: 0 };
+    expect(reviseSnapshot({ ...material, root_epoch: 4, rev: 9 }, older)).toBe(older);
+  });
+
+  it("carries forward unknown fields, unheld channels and the control_root for the same control_pk", () => {
+    const read = { ...material, rev: 1, x_ext: { a: 1 }, unheld_channels: [{ id: "aa".repeat(32), epoch: 1 }] };
+    const { control_root: _root, ...next } = material;
+    const revised = reviseSnapshot(read, next);
+    expect((revised as unknown as Record<string, unknown>).x_ext).toEqual({ a: 1 });
+    expect(revised.unheld_channels).toEqual(read.unheld_channels);
+    expect(revised.control_root).toBe(material.control_root);
+    expect(revised.rev).toBe(1); // carried back to the content it read, so nothing changed
+    const moved = reviseSnapshot(read, { ...next, control_pk: "99".repeat(32) });
+    expect(moved.control_root).toBeUndefined();
+  });
+
+  it("writes no rev for 0 and lets a re-revised seed converge onto current", () => {
+    const current = { ...material, name: "renamed", rev: 1 };
+    const wire = JSON.parse(encodeCommunityListFragment({
+      frags: 1,
+      entries: [{ ...entry, current, seed: material }],
+      tombstones: [],
+    }));
+    expect(wire.entries[0].current.rev).toBe(1);
+    expect(wire.entries[0].seed).toBeUndefined();
+    const plain = JSON.parse(
+      encodeCommunityListFragment({
+        frags: 1,
+        entries: [{ ...entry, current: { ...material, rev: 0 } }],
+        tombstones: [],
+      }),
+    );
+    expect("rev" in plain.entries[0].current).toBe(false);
+  });
 });

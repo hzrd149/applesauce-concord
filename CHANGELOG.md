@@ -199,6 +199,12 @@
 
 ### Fixed (patch)
 
+- Community List snapshots now carry the CORD-02 §8 revision (`rev`), so a same-epoch update such as your first private
+  Channel key or a rename wins on every device. Equal snapshots are compared by their decoded hex bytes as other clients
+  do, entries written with hex keys or with keyless Private Channel entries now decode, and `channels` are written in id
+  order. `/helpers` adds `reviseSnapshot()`, `snapshotRevision()` and `canonicalSnapshotBytes()`, and `JoinMaterial`
+  gains the optional `rev` and `unheld_channels` fields.
+
 - `validateInviteBundle()` now accepts bundles with no `channels` or `relays`, reads an invalid `control_pk` as absent,
   keeps the first 5 distinct relays, and drops a `label` over 64 bytes or a `creator_npub` that is not a hex key, so
   invites minted by other Concord clients open and hostile ones cannot bloat your Join.

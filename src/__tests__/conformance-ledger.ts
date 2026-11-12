@@ -1929,7 +1929,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
         "uses base64url, inherits identity, elides equal seeds and preserves staff roots",
         "writes every named 32-byte value as unpadded base64url at any depth, including each channels entry (CORD-02 §8)",
         "keeps case-significant keys distinct and rejects mismatched embedded runtime identity",
-        "chooses base64url wire bytes rather than internal hex spelling",
+        "compares the decoded hex form, not the base64url spelling (CORD-02 §8)",
       ),
     ],
   },
@@ -2015,7 +2015,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(LIST_HELPERS, "community merge is commutative and idempotent"),
       ...refs(
         WIRE,
-        "chooses base64url wire bytes rather than internal hex spelling",
+        "compares the decoded hex form, not the base64url spelling (CORD-02 §8)",
         "keeps the lower-epoch seed and the higher-epoch current in either merge order (CORD-02 §8)",
         "ignores local history when choosing equal-epoch wire snapshots",
         "retains valid staff secrets through all input permutations and repeated merges",

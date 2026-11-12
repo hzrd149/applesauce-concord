@@ -13,6 +13,7 @@ import {
   mergeCommunityTombstones,
   parseCommunityList,
   type ParsedCommunityList,
+  reviseSnapshot,
 } from "../helpers/community-list.ts";
 import type { CommunityListCommunity, CommunityTombstone, JoinMaterial } from "../types.ts";
 import type { ConcordCommunityListStatus } from "./community-list-sync.ts";
@@ -155,7 +156,8 @@ export function describeCommunityListSize(list: CommunityListCommunity[], tombst
 /**
  * Merge a community's rolled-forward material into its existing membership entry (CORD-02 §8): the entry's newer
  * read of the root wins, a `control_root` the changed material lacks is carried only while the community coordinates
- * match, and `held_roots` are unioned. Pure: the caller stages and persists the result.
+ * match, `held_roots` are unioned, and the result carries the revision it owes (CORD-02 §8). Pure: the caller stages
+ * and persists the result.
  */
 export function mergeMaterialChange(previous: CommunityListCommunity, changed: JoinMaterial): JoinMaterial {
   const sameRead = previous.current.root_epoch === changed.root_epoch &&
@@ -183,5 +185,6 @@ export function mergeMaterialChange(previous: CommunityListCommunity, changed: J
   if (merged.control_root && coordinates.every((field) => changed[field] === merged[field])) {
     current = { ...current, control_root: merged.control_root };
   }
-  return current;
+  // CORD-02 §8: a changed snapshot takes the revision one past the copy it replaces, so it wins outright.
+  return reviseSnapshot(previous.current, current);
 }

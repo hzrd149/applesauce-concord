@@ -848,10 +848,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "helpers/community-list-wire.ts",
-        find:
-          "    const result: Record<string, unknown> = { ...channel, id: key(channel.id, encode), key: key(channel.key, encode) };",
-        replace:
-          "    const result: Record<string, unknown> = { id: key(channel.id, encode), key: key(channel.key, encode), epoch: channel.epoch, name: channel.name };",
+        find: "        const result: Record<string, unknown> = { ...channel, id };",
+        replace: "        const result: Record<string, unknown> = { id, epoch: channel.epoch, name: channel.name };",
       },
     ],
     note:
@@ -963,9 +961,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "helpers/community-list-wire.ts",
-        find:
-          "    const result: Record<string, unknown> = { ...channel, id: key(channel.id, encode), key: key(channel.key, encode) };",
-        replace: "    const result: Record<string, unknown> = { ...channel };",
+        find: "        if (channel.key !== undefined) result.key = key(channel.key, true);",
+        replace: "        if (channel.key !== undefined) result.key = channel.key;",
       },
     ],
     note:
@@ -1092,9 +1089,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/community-list.ts",
         find:
-          "  if (a.root_epoch !== b.root_epoch) return a.root_epoch > b.root_epoch ? a : b;\n  const selected = compareSnapshot(a, b) <= 0 ? a : b;",
+          "  if (a.root_epoch !== b.root_epoch) return a.root_epoch > b.root_epoch ? a : b;\n  const selected = sameEpochWinner(a, b);",
         replace:
-          "  if (a.root_epoch !== b.root_epoch) return a.root_epoch > b.root_epoch ? a : b;\n  const selected = compareSnapshot(a, b) >= 0 ? a : b;",
+          "  if (a.root_epoch !== b.root_epoch) return a.root_epoch > b.root_epoch ? a : b;\n  const selected = sameEpochWinner(a, b) === a ? b : a;",
       },
     ],
     note:
@@ -1108,9 +1105,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/community-list.ts",
         find:
-          "  if (a.root_epoch !== b.root_epoch) return a.root_epoch < b.root_epoch ? a : b;\n  const selected = compareSnapshot(a, b) <= 0 ? a : b;",
+          "  if (a.root_epoch !== b.root_epoch) return a.root_epoch < b.root_epoch ? a : b;\n  const selected = sameEpochWinner(a, b);",
         replace:
-          "  if (a.root_epoch !== b.root_epoch) return a.root_epoch < b.root_epoch ? a : b;\n  const selected = compareSnapshot(a, b) >= 0 ? a : b;",
+          "  if (a.root_epoch !== b.root_epoch) return a.root_epoch < b.root_epoch ? a : b;\n  const selected = sameEpochWinner(a, b) === a ? b : a;",
       },
     ],
     note:

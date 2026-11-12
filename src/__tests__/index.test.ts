@@ -68,7 +68,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("helpers barrel exports exactly its 244 pinned symbols", () => {
+  it("helpers barrel exports exactly its 247 pinned symbols", () => {
     expect(Object.keys(helpers).sort()).toEqual([
       "BACKFILL_KINDS",
       "BLOB_POINTER_FIELD_RULES",
@@ -153,6 +153,7 @@ describe("concord exports", () => {
       "bytesToBase64",
       "canActOn",
       "canonicalJson",
+      "canonicalSnapshotBytes",
       "channelEpochOf",
       "channelGroupKey",
       "channelKeyFor",
@@ -288,12 +289,14 @@ describe("concord exports", () => {
       "rekeyScopeId",
       "resolveEditionPin",
       "resolveStanding",
+      "reviseSnapshot",
       "rollForward",
       "rollForwardChannel",
       "rumorExpiration",
       "rumorMs",
       "sameRelaySet",
       "sha256Hex",
+      "snapshotRevision",
       "splitTime",
       "stampMessageExpiration",
       "toRelaysObservable",

@@ -304,10 +304,16 @@ export interface JoinMaterial {
   held_roots?: HeldRootEntry[];
   /** The npub whose Refounding minted the current `root_epoch` (CORD-06). */
   refounder?: string;
+  /** The Community List snapshot revision (CORD-02 §8): within one epoch the higher revision wins. Absent means 0. */
+  rev?: number;
+  /** Community List `channels` entries for Private Channels known but not held (no `key`), kept so they round-trip
+   *  (CORD-02 §8). Never used to derive keys. */
+  unheld_channels?: Record<string, unknown>[];
 }
 
 /** The join material an invite link hands over, plus the link's own presentation and limits (CORD-05 §1). */
-export interface InviteBundle extends Omit<JoinMaterial, "control_root" | "held_roots" | "prev_root"> {
+export interface InviteBundle
+  extends Omit<JoinMaterial, "control_root" | "held_roots" | "prev_root" | "rev" | "unheld_channels"> {
   /** Legacy member-safe history accepted on input; ordinary producers grant the current epoch only. */
   held_roots?: HeldKeyEntry[];
   /** The community icon, so a join preview can render before the invitee joins. */

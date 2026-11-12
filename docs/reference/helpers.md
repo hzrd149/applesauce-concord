@@ -423,10 +423,13 @@ before publication.
 ## Community List fragment codecs (kind 33302)
 
 `encodeCommunityListFragment(fragment)` converts runtime hex keys to unpadded base64url and returns key-sorted JSON;
-`decodeCommunityListFragment(json)` restores hex keys, inherited snapshot identity and an omitted seed. Both throw on
-malformed key encodings. The encoder rewrites seed cosmetics from current, omits equal seeds and tombstone-covered
-entries, and excludes local intermediate key history and invite-only fields. Unknown fields at every level remain
-opaque. `encodeCommunityListSnapshot(material)` encodes a standalone snapshot with its own community identity.
+`decodeCommunityListFragment(json)` restores hex keys, inherited snapshot identity and an omitted seed. The decoder also
+accepts 64 lowercase hex keys written by earlier clients, and moves `channels` entries without a `key` (Private Channels
+known but not held) into the runtime `unheld_channels` field, which the encoder writes back. Both throw on malformed key
+encodings. The encoder writes `channels` in raw id order, omits a zero `rev`, rewrites seed cosmetics from current,
+omits equal seeds (a same-epoch seed with a lower `rev` converges onto current) and tombstone-covered entries, and
+excludes local intermediate key history and invite-only fields. Unknown fields at every level remain opaque.
+`encodeCommunityListSnapshot(material)` encodes a standalone snapshot with its own community identity.
 
 `COMMUNITY_LIST_FRAGMENT_KIND` is `33302`; `LEGACY_COMMUNITY_LIST_KIND` is `13302`. `decodeLegacyCommunityList(json)`
 reads retired plaintext separately, preserving its existing hex representation. These pure codecs do not publish or
@@ -445,9 +448,16 @@ A per-user CRDT document: `entries` (memberships with `seed`/`current` `JoinMate
   `undefined` while locked.
 - `isValidCommunityList(event)`: Kind check, narrowing to `CommunityListEvent`.
 - `parseCommunityList(json): ParsedCommunityList`: Parse, defaulting `entries`/`tombstones` to `[]`; unknown keys
-  preserved. Equal-epoch snapshots are ordered by canonical UTF-8 wire bytes with named keys encoded as base64url; local
-  recovery history does not influence this selection, and valid held staff roots survive merges at the same control
-  coordinate.
+  preserved. Equal-epoch snapshots are ordered by revision (`rev`, higher wins), then by the lowest canonical bytes of
+  the decoded snapshot (CORD-02 §8); local recovery history does not influence this selection, and valid held staff
+  roots survive merges at the same control coordinate.
+- `canonicalSnapshotBytes(material): string`: The snapshot's canonical bytes for that tie-break: sorted-key JSON with
+  `community_id` present, named 32-byte values as lowercase hex, channels in raw id order and a zero `rev` omitted.
+- `snapshotRevision(material): number`: The snapshot's `rev`, or 0 when absent, malformed or past 2^53 − 1.
+- `reviseSnapshot(read, next): JoinMaterial`: Stamp the revision a writer owes when `next` replaces `read`: one past
+  `read`'s when the content changed at the same epoch (or the epoch advanced), `read`'s own when nothing changed. At the
+  same epoch it first carries forward `read`'s unknown fields, unheld channels and its `control_root` for the same
+  `control_pk`. The client applies it to every material refresh and re-join.
 
 - `mergeCommunities(a, b, preserveCurrent?)` / `mergeCommunityTombstones(a, b)`: Default document merges are commutative
   and idempotent, keyed by `community_id`. The optional `preserveCurrent` mode retains the first array's established

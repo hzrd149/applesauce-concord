@@ -59,12 +59,26 @@ export interface CommunityListFragment extends ParsedCommunityList {
 
 import { canonicalWire } from "./community-list-canonical.ts";
 
+/** A snapshot's revision (CORD-02 §8): a positive safe integer, else 0 (absent, malformed or past 2^53 − 1). */
+export function snapshotRevision(material: { rev?: unknown }): number {
+  const rev = material.rev;
+  return typeof rev === "number" && Number.isSafeInteger(rev) && rev > 0 ? rev : 0;
+}
+
+/** Order two 32-byte ids, given as hex, by their raw bytes. */
+function compareIdBytes(a: string, b: string): number {
+  const x = a.toLowerCase(), y = b.toLowerCase();
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
 function key(value: unknown, encode: boolean): string {
   if (typeof value !== "string") throw new Error("Expected a 32-byte Community List key");
   if (encode) {
     if (!/^[\da-fA-F]{64}$/.test(value)) throw new Error("Expected a hex Community List key");
     return base64urlnopad.encode(hexToBytes(value));
   }
+  // CORD-02 §8: earlier writers used 64 lowercase hex characters, which a reader still accepts.
+  if (/^[\da-f]{64}$/.test(value)) return value;
   if (!/^[\w-]{43}$/.test(value)) throw new Error("Expected an unpadded base64url Community List key");
   const bytes = base64urlnopad.decode(value);
   if (bytes.length !== 32 || base64urlnopad.encode(bytes) !== value) throw new Error("Noncanonical Community List key");
@@ -90,11 +104,49 @@ function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boo
   if (embedded) delete out.community_id;
   else out.community_id = key(out.community_id, encode);
   if (!Array.isArray(out.channels)) throw new Error("Invalid Community List channels");
-  out.channels = out.channels.map((channel: Record<string, unknown>) => {
-    const result: Record<string, unknown> = { ...channel, id: key(channel.id, encode), key: key(channel.key, encode) };
+  // CORD-02 §8: a revision of 0 (or one past 2^53 − 1, which reads as 0) is never written.
+  if (snapshotRevision(out) === 0) delete out.rev;
+  if (encode) {
+    // A Private Channel known but not held rides beside the held ones, keyless; a held key supersedes it.
+    const held = new Set(
+      (out.channels as Record<string, unknown>[]).map((channel) => String(channel.id).toLowerCase()),
+    );
+    const unheld = ((out.unheld_channels ?? []) as Record<string, unknown>[])
+      .filter((channel) => typeof channel?.id === "string" && !held.has(channel.id.toLowerCase()))
+      .map((channel) => {
+        const { key: _key, ...rest } = channel;
+        return rest;
+      });
+    delete out.unheld_channels;
+    // Written in raw id byte order, never by the base64url spelling, so two devices write one byte string.
+    out.channels = [...(out.channels as Record<string, unknown>[]), ...unheld]
+      .map((channel) => ({ channel, id: key(channel.id, true) }))
+      .sort((a, b) => compareIdBytes(String(a.channel.id), String(b.channel.id)))
+      .map(({ channel, id }) => {
+        const result: Record<string, unknown> = { ...channel, id };
+        if (channel.key !== undefined) result.key = key(channel.key, true);
+        delete result.held;
+        return result;
+      });
+    return out;
+  }
+  const channels: Record<string, unknown>[] = [];
+  const unheld: Record<string, unknown>[] = [];
+  for (const channel of out.channels as Record<string, unknown>[]) {
+    if (!channel || typeof channel !== "object") throw new Error("Invalid Community List channel");
+    const id = key(channel.id, false);
+    // CORD-02 §8: a reader MUST accept a Private Channel known but not held (no `key`).
+    if (channel.key === undefined) {
+      unheld.push({ ...channel, id });
+      continue;
+    }
+    const result: Record<string, unknown> = { ...channel, id, key: key(channel.key, false) };
     delete result.held;
-    return result;
-  });
+    channels.push(result);
+  }
+  out.channels = channels;
+  if (unheld.length) out.unheld_channels = unheld;
+  else delete out.unheld_channels;
   return out;
 }
 
@@ -113,7 +165,13 @@ export function encodeCommunityListFragment(fragment: CommunityListFragment): st
         throw new Error("Community List snapshot identity mismatch");
       }
       const current = snapshot(entry.current as unknown as Record<string, unknown>, true, true);
-      const seed = snapshot(entry.seed as unknown as Record<string, unknown>, true, true);
+      // CORD-02 §8: within one epoch the higher revision wins for `seed` too, so a seed revised past at its own
+      // epoch converges onto `current` instead of riding beside it.
+      const seedSource = entry.seed.root_epoch === entry.current.root_epoch &&
+          snapshotRevision(entry.seed) < snapshotRevision(entry.current)
+        ? entry.current
+        : entry.seed;
+      const seed = snapshot(seedSource as unknown as Record<string, unknown>, true, true);
       seed.name = current.name;
       seed.relays = current.relays;
       seed.channels = (seed.channels as Record<string, unknown>[]).map((channel) => {

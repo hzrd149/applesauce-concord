@@ -63,6 +63,7 @@ import {
   mergeCommunities,
   mergeCommunityTombstones,
   type ParsedCommunityList,
+  reviseSnapshot,
 } from "../helpers/community-list.ts";
 import {
   getInviteBundle,
@@ -1060,10 +1061,13 @@ export class ConcordClient {
   /** Record an explicit join after engine construction succeeds (CORD-02 §8 has no membership cap). */
   private recordJoin(material: JoinMaterial): ConcordCommunity {
     const addedAt = Date.now();
+    // A re-join replaces a retained snapshot, so it owes that snapshot's next revision (CORD-02 §8).
+    const previous = this.list.find((entry) => entry.community_id === material.community_id);
+    const revised = reviseSnapshot(previous?.current, material);
     const prospective: CommunityListCommunity = {
       community_id: material.community_id,
-      seed: material,
-      current: material,
+      seed: revised,
+      current: revised,
       added_at: addedAt,
     };
     const community = this.addCommunity(material);

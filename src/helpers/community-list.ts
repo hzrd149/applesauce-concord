@@ -14,7 +14,7 @@ import {
 
 import type { CommunityListCommunity, CommunityTombstone, HeldRootEntry, JoinMaterial } from "../types.ts";
 import { canonicalWire, mergeOpaque } from "./community-list-canonical.ts";
-import { encodeCommunityListSnapshot } from "./community-list-wire.ts";
+import { snapshotRevision } from "./community-list-wire.ts";
 import { controlKeyFor } from "./crypto.ts";
 
 /** Concord community list kind (CORD-02 §8). */
@@ -92,37 +92,98 @@ export function canonicalJson(value: unknown): string {
   return canonicalWire(value);
 }
 
-/** Wire snapshot bytes alone choose coordinates; local recovery caches never vote. */
-function snapshotBytes(material: JoinMaterial): string {
-  try {
-    const { community_id: _id, ...wire } = encodeCommunityListSnapshot(material);
-    return canonicalWire(wire);
-  } catch {
-    // Legacy local mirrors may contain malformed material. Keep the fold total.
-    return "\uffff" + canonicalWire(material);
+/** Fields of join material that are local recovery state or invite-only, never part of a membership snapshot. */
+const LOCAL_SNAPSHOT_FIELDS = ["held_roots", "prev_root", "refounder", "icon", "expires_at", "creator_npub", "label"];
+/** The 32-byte fields of a snapshot that CORD-02 §8 names, compared as lowercase hex. */
+const NAMED_KEY_FIELDS = ["community_id", "owner", "owner_salt", "community_root", "control_pk", "control_root"];
+
+/**
+ * A snapshot's canonical bytes for the CORD-02 §8 tie-break: sorted-key JSON over the snapshot as decoded, with its
+ * `community_id` present, every named 32-byte value as 64 lowercase hex, Channels (held and known-but-unheld) in raw id
+ * order, a zero revision omitted, and unknown fields as carried. Local recovery caches never vote.
+ */
+export function canonicalSnapshotBytes(material: JoinMaterial): string {
+  const out: Record<string, unknown> = { ...material };
+  for (const field of LOCAL_SNAPSHOT_FIELDS) delete out[field];
+  for (const field of NAMED_KEY_FIELDS) {
+    if (typeof out[field] === "string") out[field] = (out[field] as string).toLowerCase();
   }
+  if (snapshotRevision(material) === 0) delete out.rev;
+  else out.rev = snapshotRevision(material);
+  const held = Array.isArray(material.channels) ? material.channels : [];
+  const heldIds = new Set(held.map((channel) => String(channel?.id).toLowerCase()));
+  const unheld = (material.unheld_channels ?? []).filter((channel) => !heldIds.has(String(channel?.id).toLowerCase()));
+  delete out.unheld_channels;
+  out.channels = [
+    ...held.map((channel) => {
+      const { held: _held, ...rest } = channel ?? {};
+      return { ...rest, id: String(rest.id).toLowerCase(), key: String(rest.key).toLowerCase() };
+    }),
+    ...unheld.map((channel) => {
+      const { key: _key, ...rest } = channel;
+      return { ...rest, id: String(rest.id).toLowerCase() };
+    }),
+  ].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return canonicalWire(out);
 }
 
 function compareSnapshot(a: JoinMaterial, b: JoinMaterial): number {
-  const x = new TextEncoder().encode(snapshotBytes(a));
-  const y = new TextEncoder().encode(snapshotBytes(b));
+  const x = new TextEncoder().encode(canonicalSnapshotBytes(a));
+  const y = new TextEncoder().encode(canonicalSnapshotBytes(b));
   for (let i = 0; i < Math.min(x.length, y.length); i++) {
     if (x[i] !== y[i]) return x[i] - y[i];
   }
   return x.length - y.length;
 }
 
-/** Higher root_epoch wins; tie → lexicographically-lowest canonical bytes. */
+/** Within one epoch: the higher revision wins, then the lowest canonical bytes (CORD-02 §8). */
+function sameEpochWinner(a: JoinMaterial, b: JoinMaterial): JoinMaterial {
+  const ra = snapshotRevision(a), rb = snapshotRevision(b);
+  if (ra !== rb) return ra > rb ? a : b;
+  return compareSnapshot(a, b) <= 0 ? a : b;
+}
+
+/** Higher root_epoch wins; within one epoch the higher revision, then the lowest canonical bytes. */
 function freshest(a: JoinMaterial, b: JoinMaterial): JoinMaterial {
   if (a.root_epoch !== b.root_epoch) return a.root_epoch > b.root_epoch ? a : b;
-  const selected = compareSnapshot(a, b) <= 0 ? a : b;
+  const selected = sameEpochWinner(a, b);
   return preserveHeldControl(selected, selected === a ? b : a);
 }
-/** Lower root_epoch wins; tie → lowest canonical bytes (the backfill anchor). */
+/** Lower root_epoch wins (the backfill anchor); within one epoch the same order as {@link freshest}. */
 function earliest(a: JoinMaterial, b: JoinMaterial): JoinMaterial {
   if (a.root_epoch !== b.root_epoch) return a.root_epoch < b.root_epoch ? a : b;
-  const selected = compareSnapshot(a, b) <= 0 ? a : b;
+  const selected = sameEpochWinner(a, b);
   return preserveHeldControl(selected, selected === a ? b : a);
+}
+
+/** Snapshot content compared for a revision: its canonical bytes with the revision itself left out. */
+function snapshotContent(material: JoinMaterial): string {
+  const { rev: _rev, ...rest } = material;
+  return canonicalSnapshotBytes(rest);
+}
+
+/**
+ * Stamp the revision a writer owes when it replaces `read` with `next` (CORD-02 §8). At the same epoch, `next` carries
+ * forward what `read` holds that it lacks — the `control_root` for the same `control_pk`, Channels known but unheld,
+ * and unknown fields — and takes `rev` one past `read`'s when its content changed, or keeps `read`'s when it did not.
+ * At a newer epoch it takes `rev` one past the copy it replaced. An older `next` is returned unchanged.
+ */
+export function reviseSnapshot(read: JoinMaterial | undefined, next: JoinMaterial): JoinMaterial {
+  if (!read || read.community_id !== next.community_id || next.root_epoch < read.root_epoch) return next;
+  const readRev = snapshotRevision(read);
+  const { rev: _rev, ...base } = next;
+  if (next.root_epoch > read.root_epoch) return { ...base, rev: readRev + 1 };
+  const carried: Record<string, unknown> = {};
+  for (const [field, value] of Object.entries(read)) {
+    if (field === "rev" || LOCAL_SNAPSHOT_FIELDS.includes(field) || Object.hasOwn(base, field)) continue;
+    if (field === "control_root" && read.control_pk !== next.control_pk) continue;
+    carried[field] = value;
+  }
+  const merged = { ...carried, ...base } as JoinMaterial;
+  if (snapshotContent(merged) === snapshotContent(read)) {
+    return readRev === 0 ? merged : { ...merged, rev: readRev };
+  }
+  return { ...merged, rev: readRev + 1 };
 }
 
 /** CORD-02 §5/§8: retain a held staff root only for the exact same split coordinate. */
