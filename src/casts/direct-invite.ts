@@ -7,6 +7,7 @@ import { EventCast } from "applesauce-core/casts";
 import { unixNow } from "applesauce-core/helpers/time";
 import type { DirectInviteRumor } from "../helpers/direct-invite.ts";
 import { getDirectInviteBundle, isValidDirectInviteRumor } from "../helpers/direct-invite.ts";
+import { getInviteBundleExpiry } from "../helpers/invite-bundle.ts";
 import type { InviteBundle, Rumor } from "../types.ts";
 
 /** A cast for a CORD-05 §6 Direct Invite (an unwrapped kind 3313 rumor). */
@@ -50,9 +51,10 @@ export class ConcordDirectInvite extends EventCast<DirectInviteRumor> {
     return this.bundle?.community_id;
   }
 
-  /** Optional unix-seconds expiry (D-05); past it the preview still renders but joining refuses (CORD-05 §1). */
+  /** Optional expiry in unix seconds, converted from the bundle's unix-milliseconds `expires_at`; past it the
+   *  preview still renders but joining refuses (CORD-05 §1). */
   get expiresAt(): number | undefined {
-    return this.bundle?.expires_at;
+    return this.bundle ? getInviteBundleExpiry(this.bundle) : undefined;
   }
 
   /** Whether the invite has expired as of `now` (unix seconds). Always false when no expiry is set. */

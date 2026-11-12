@@ -10,6 +10,12 @@
 - Dismissed Direct Invites are stored under `concord:direct-invites:<pubkey>:dismissed` for any client and can be
   matched by invite id as well as wrap id, there is no `lock()`, and the `invite-watcher-start` and
   `direct-invite-cursor-persist` diagnostic stages are gone.
+- Invite bundles now write `expires_at` in Unix milliseconds as CORD-05 requires, so read a bundle's expiry with the new
+  `getInviteBundleExpiry()` (Unix seconds, also accepting older seconds-valued bundles), `isInviteBundleExpired()` or
+  `inviteBundleExpiryFromSeconds()` instead of comparing `bundle.expires_at` to `unixNow()`, while `createInvite`'s
+  `expiresAt` and every other API field stay in seconds.
+- `validateInviteBundle()` now refuses a bundle without a `name`, and `decodeFragment()` refuses a fragment that names
+  more than 3 relays or carries bytes after its token.
 
 ### Added (minor)
 
@@ -183,6 +189,12 @@
 - The library depends on stable Applesauce `^7` releases, so use stable Applesauce v7 packages alongside it.
 
 ### Fixed (patch)
+
+- `validateInviteBundle()` now accepts bundles with no `channels` or `relays`, reads an invalid `control_pk` as absent,
+  keeps the first 5 distinct relays, and drops a `label` over 64 bytes or a `creator_npub` that is not a hex key, so
+  invites minted by other Concord clients open and hostile ones cannot bloat your Join.
+- `joinByLink()` fetches an invite bundle by kind and author only, so relays that index an empty `d` tag inconsistently
+  no longer hide the bundle.
 
 - Concord now depends on applesauce 7.1.1 packages, and its models (`metadata$`, `channels$`, `roles$`, `members$`, chat
   timelines and pins) still update as soon as a rumor arrives instead of adopting 7.1's batched timeline updates.

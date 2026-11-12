@@ -66,6 +66,7 @@ import {
 import {
   getInviteBundle,
   INVITE_BUNDLE_KIND,
+  isInviteBundleExpired,
   isInviteBundleRevoked,
   isSafeInviteRelayURL,
   isValidInviteBundle,
@@ -878,14 +879,14 @@ export class ConcordClient {
     // `firstValueFrom` would resolve with that synchronous `[]` before any relay
     // replies — the invite bundle would never be fetched. `lastValueFrom` waits for
     // completion and yields the fully-accumulated timeline.
-    // INVITE-01/D-02: scope to the empty `d` identifier so a sibling coordinate
-    // (same author+kind, different `d`) can never pollute the union.
+    // CORD-05 §2: relays index an empty `d` inconsistently, so filter by kind and
+    // author only; `isAtCoordinate` below checks the empty `d` itself.
     // D-16/D-17: we hold no key for the link signer at this moment — fetching the
     // bundle IS how we'd learn it — so the only identity that can satisfy a gating
     // bootstrap relay here is the user's own.
     const events = await lastValueFrom(
       this.pool
-        .request(requestRelays, [{ kinds: [INVITE_BUNDLE_KIND], authors: [parsed.linkSigner], "#d": [""] }], {
+        .request(requestRelays, [{ kinds: [INVITE_BUNDLE_KIND], authors: [parsed.linkSigner] }], {
           waitForAuth: true,
           onAuthRequired: this.userOnAuthRequired,
         })
@@ -937,9 +938,8 @@ export class ConcordClient {
     this.assertLifecycle(lifecycle); // a joinByLink() fetch may span a restart: never renew or queue a later lifecycle
     this.renewListRead();
     this.log("join requested community=%s", bundle.community_id.slice(0, 8));
-    // INVITE-04/D-05: expires_at is unix SECONDS end-to-end — compare against unixNow() (seconds), never Date.now()
-    // (JS's epoch clock, a different scale). See helpers/__tests__/invite-bundle.test.ts for the dual citation.
-    if (bundle.expires_at && unixNow() > bundle.expires_at) throw new Error("invite expired");
+    // CORD-05 §1: the bundle's expires_at is unix ms (legacy seconds still read); compare in seconds.
+    if (isInviteBundleExpired(bundle, unixNow())) throw new Error("invite expired");
 
     const material: JoinMaterial = {
       community_id: bundle.community_id,

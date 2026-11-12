@@ -14,6 +14,7 @@ import {
   buildInviteBundle,
   decodeFragment,
   encodeFragment,
+  getInviteBundleExpiry,
   INVITE_BUNDLE_KIND,
   INVITE_BUNDLE_MAX_CHANNELS,
   INVITE_BUNDLE_MAX_HELD_CHANNEL_KEYS,
@@ -21,6 +22,8 @@ import {
   INVITE_BUNDLE_MAX_RELAY_URL_LENGTH,
   INVITE_BUNDLE_MAX_TEXT_LENGTH,
   INVITE_BUNDLE_RELAY_CAP,
+  inviteBundleExpiryFromSeconds,
+  isInviteBundleExpired,
   isInviteBundleRevoked,
   isSafeInviteRelayURL,
   RELAY_DICTIONARY,
@@ -354,12 +357,52 @@ describe("validateInviteBundle cardinality and text bounds (12.3-12)", () => {
     expect(validateInviteBundle(bundle)).toBeUndefined();
   });
 
-  it("validates a bundle with no name at all, normalizing name to an empty string", () => {
+  it("refuses a bundle with no name at all, since name is required (CORD-05 §1)", () => {
     const { name: _drop, ...rest } = validOwnerFields;
     const bundle = { ...rest, channels: [], relays: [] } as unknown as InviteBundle;
-    const result = validateInviteBundle(bundle);
+    expect(validateInviteBundle(bundle)).toBeUndefined();
+  });
+
+  it("reads absent channels and relays as empty (CORD-05 §1)", () => {
+    const result = validateInviteBundle({ ...validOwnerFields } as unknown as InviteBundle);
+    expect(result?.channels).toEqual([]);
+    expect(result?.relays).toEqual([]);
+  });
+
+  it("reads a control_pk that isn't 64 lowercase hex as absent, keeping the bundle (CORD-05 §1)", () => {
+    const result = validateInviteBundle(
+      { ...validOwnerFields, channels: [], relays: [], control_pk: "AB".repeat(32) } as InviteBundle,
+    );
     expect(result).toBeDefined();
-    expect(result?.name).toBe("");
+    expect(result && "control_pk" in result).toBe(false);
+  });
+
+  it("caps label at 64 UTF-8 bytes and drops a creator_npub that isn't 64 hex (CORD-05 §1)", () => {
+    const base = { ...validOwnerFields, channels: [], relays: [] };
+    expect(validateInviteBundle({ ...base, label: "é".repeat(32) } as InviteBundle)?.label).toBe("é".repeat(32));
+    expect(validateInviteBundle({ ...base, label: "é".repeat(33) } as InviteBundle)?.label).toBeUndefined();
+    const npub = validateInviteBundle({ ...base, creator_npub: "npub1notahexkey" } as InviteBundle);
+    expect(npub).toBeDefined();
+    expect(npub?.creator_npub).toBeUndefined();
+  });
+
+  it("keeps the first 5 distinct relays (CORD-05 §1, CORD-02 §6)", () => {
+    const relays = [
+      "wss://a.example.com",
+      "wss://a.example.com",
+      "wss://b.example.com",
+      "ws://bad.example.com",
+      "wss://c.example.com",
+    ]
+      .concat(["wss://d.example.com", "wss://e.example.com", "wss://f.example.com"]);
+    const result = validateInviteBundle({ ...validOwnerFields, channels: [], relays } as InviteBundle);
+    expect(result?.relays).toEqual([
+      "wss://a.example.com",
+      "wss://b.example.com",
+      "wss://c.example.com",
+      "wss://d.example.com",
+      "wss://e.example.com",
+    ]);
   });
 
   it("validates with an over-cap or non-string label dropped, rest of the bundle intact", () => {
@@ -766,12 +809,30 @@ describe("decodeFragment (INVITE-05/D-12)", () => {
         { kind: "raw", text: "wss://legit.example.com" },
         { kind: "dict", id: 1 },
         { kind: "raw", text: "ws://evil.example.com" }, // dropped
-        { kind: "raw", text: "not-a-relay-at-all" }, // dropped
       ],
       token,
     );
     const decoded = decodeFragment(encoded);
     expect(decoded.relays).toEqual(["wss://legit.example.com", RELAY_DICTIONARY[1]]);
+    expect(decoded.token).toEqual(token);
+  });
+
+  it("refuses a fragment naming more than 3 relays (CORD-05 §3)", () => {
+    const token = new Uint8Array(16).fill(5);
+    const encoded = base64urlnopad.encode(new Uint8Array([4, 0x00, 4, 1, 2, 3, 4, ...token]));
+    expect(() => decodeFragment(encoded)).toThrow(/more than 3 relays/);
+  });
+
+  it("refuses a fragment with bytes left after its token (CORD-05 §3)", () => {
+    const token = new Uint8Array(16).fill(5);
+    const encoded = base64urlnopad.encode(new Uint8Array([4, 0x01, ...token, 0]));
+    expect(() => decodeFragment(encoded)).toThrow(/after its unlock token/);
+  });
+
+  it("skips an unknown dictionary id while keeping the rest (CORD-05 §3)", () => {
+    const token = new Uint8Array(16).fill(5);
+    const decoded = decodeFragment(base64urlnopad.encode(new Uint8Array([4, 0x00, 2, 200, 1, ...token])));
+    expect(decoded.relays).toEqual([RELAY_DICTIONARY[1]]);
     expect(decoded.token).toEqual(token);
   });
 
@@ -831,28 +892,31 @@ describe("getInviteBundleVsk / isInviteBundleRevoked (INVITE-01/D-04)", () => {
   });
 });
 
-describe("expires_at unit (INVITE-04/D-05, seconds round-trip)", () => {
-  it("round-trips expires_at as SECONDS (10-digit magnitude), not ms (13-digit)", () => {
-    // Expiry uses seconds per CORD-05 §4's example, despite §1's "unix ms"
-    // annotation. The invite guide documents the Unix-seconds convention.
-    const secondsExpiry = 1722400000; // hand-derived from CORD-05 §4's own example value
-    const bundle = {
-      ...validOwnerFields,
-      channels: [],
-      relays: ["wss://ok"],
-      expires_at: secondsExpiry,
-    } as InviteBundle;
+describe("expires_at unit (CORD-05 §1: the bundle's is unix ms)", () => {
+  it("round-trips a milliseconds expires_at unchanged and reads it back as seconds", () => {
+    const msExpiry = 1_735_689_600_000; // CORD-05 examples.md: the bundle's expires_at in unix ms
+    const result = validateInviteBundle(
+      { ...validOwnerFields, channels: [], relays: ["wss://ok"], expires_at: msExpiry } as InviteBundle,
+    );
+    expect(result?.expires_at).toBe(msExpiry);
+    expect(getInviteBundleExpiry(result!)).toBe(1_735_689_600);
+  });
 
-    const result = validateInviteBundle(bundle);
-    expect(result?.expires_at).toBe(secondsExpiry);
-    expect(String(secondsExpiry).length).toBe(10);
+  it("reads a legacy unix-seconds expires_at as seconds", () => {
+    expect(getInviteBundleExpiry({ expires_at: 1_722_400_000 })).toBe(1_722_400_000);
+    expect(getInviteBundleExpiry({})).toBeUndefined();
+  });
 
-    // Non-vacuity: the SAME instant expressed in ms is a genuinely different,
-    // 13-digit number -- proving expires_at round-trips as seconds, not silently
-    // reinterpreted or truncated to/from ms anywhere in validateInviteBundle.
-    const msMagnitudeOfSameInstant = secondsExpiry * 1000;
-    expect(String(msMagnitudeOfSameInstant).length).toBe(13);
-    expect(result?.expires_at).not.toBe(msMagnitudeOfSameInstant);
+  it("judges expiry in seconds for both spellings", () => {
+    expect(isInviteBundleExpired({ expires_at: 1_000_000_000_000 }, 1_000_000_001)).toBe(true);
+    expect(isInviteBundleExpired({ expires_at: 1_000_000_000_000 }, 999_999_999)).toBe(false);
+    expect(isInviteBundleExpired({ expires_at: 1_000_000_000 }, 1_000_000_001)).toBe(true);
+    expect(isInviteBundleExpired({}, 1_000_000_001)).toBe(false);
+  });
+
+  it("converts a seconds expiry to the ms wire value", () => {
+    expect(inviteBundleExpiryFromSeconds(1_722_400_000)).toBe(1_722_400_000_000);
+    expect(inviteBundleExpiryFromSeconds(undefined)).toBeUndefined();
   });
 });
 

@@ -1573,53 +1573,6 @@ describe("ConcordClient.joinByLink (DI, async-served bundle)", () => {
   });
 });
 
-// A pool stand-in that honors NIP-01 tag filters (e.g. "#d") the way an honest
-// relay would — unlike `asyncServingPool` above, which serves every matching
-// kind/author event regardless of tags (representing "some relay in the pool
-// has this event", the union-forming behavior of a real multi-relay
-// `RelayPool.request`). This stricter variant proves the request-level `#d`
-// scope (D-02) actually withholds a sibling-`d` edition, not merely that the
-// outgoing filter carries the key.
-function filteringAsyncServingPool(events: NostrEvent[]): RelayPool {
-  const matchesFilter = (e: NostrEvent, f: { kinds?: number[]; authors?: string[]; [tag: string]: unknown }) => {
-    if (f.kinds && !f.kinds.includes(e.kind)) return false;
-    if (f.authors && !f.authors.includes(e.pubkey)) return false;
-    for (const key of Object.keys(f)) {
-      if (!key.startsWith("#")) continue;
-      const tagName = key.slice(1);
-      const values = f[key] as string[];
-      if (!e.tags.some((t) => t[0] === tagName && values.includes(t[1]))) return false;
-    }
-    return true;
-  };
-  const serve = (filters: unknown) => {
-    const fs = (Array.isArray(filters) ? filters : [filters]) as Array<{
-      kinds?: number[];
-      authors?: string[];
-      [tag: string]: unknown;
-    }>;
-    const match = events.filter((e) => fs.some((f) => matchesFilter(e, f)));
-    return from(match).pipe(delay(0));
-  };
-  const relay = {
-    url: "wss://fake",
-    challenge: null,
-    challenge$: new BehaviorSubject<string | null>(null),
-    isAuthenticated: () => false,
-    authenticate: async () => ({ ok: true, from: "wss://fake" }),
-    getSupported: async () => null,
-    sync: () => EMPTY,
-    request: (filters: unknown) => serve(filters),
-  };
-  return {
-    status$: new Subject(),
-    relay: () => relay,
-    subscription: () => NEVER,
-    request: (_relays: string[], filters: unknown) => serve(filters),
-    publish: async () => [],
-  } as unknown as RelayPool;
-}
-
 // A pool stand-in for a MISBEHAVING / compromised relay: it serves every event
 // it holds regardless of the requested `kinds`/`authors`/tag filter. Unlike
 // `asyncServingPool` (which still honors kinds+authors, modeling an honest relay
@@ -1713,9 +1666,9 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
     }
   });
 
-  // INVITE-01/D-02: the pool.request filter must scope to the empty `d` so a
-  // sibling-`d` coordinate can never pollute the union.
-  it("scopes the pool.request filter to the empty d tag", async () => {
+  // CORD-05 §2: relays index an empty `d` inconsistently, so the fetch filters by
+  // kind and author only and checks the empty `d` locally.
+  it("filters the bundle fetch by kind and author without a #d scope", async () => {
     const { token, linkSk, linkPub, bundle, link } = await mintLinkAndCommunity();
 
     const template = await InviteBundleFactory.create(bundle, token);
@@ -1742,9 +1695,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
           expect.arrayContaining([
             [
               expect.anything(),
-              expect.arrayContaining([
-                expect.objectContaining({ kinds: [INVITE_BUNDLE_KIND], authors: [linkPub], "#d": [""] }),
-              ]),
+              expect.arrayContaining([{ kinds: [INVITE_BUNDLE_KIND], authors: [linkPub] }]),
               expect.objectContaining({ waitForAuth: true, onAuthRequired: expect.any(Function) }),
             ],
           ]),
@@ -1761,8 +1712,8 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
   });
 
   // INVITE-01/D-02: a decoy event at a sibling `d` coordinate (same author+kind,
-  // newer created_at) must be ignored — proven end-to-end against an honest
-  // relay stand-in that actually applies the "#d": [""] scope server-side.
+  // newer created_at) must be ignored. The fetch carries no `#d` scope
+  // (CORD-05 §2), so the local empty-`d` check alone keeps the decoy out.
   it("ignores a newer decoy event carrying a non-empty d tag (D-02)", async () => {
     const { cid, token, linkSk, bundle, link } = await mintLinkAndCommunity();
     const now = Math.floor(Date.now() / 1000);
@@ -1773,8 +1724,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
 
     // A decoy at a SIBLING coordinate (same author+kind, non-empty d), minted
     // LATER (higher created_at) so an unscoped collapse would incorrectly pick
-    // it as "newest" -- only the request-level `#d` scope keeps it out of the
-    // union at all.
+    // it as "newest" -- only the local coordinate check keeps it out.
     const decoyTemplate = await InviteBundleFactory.create(bundle, token).created(now + 1000);
     const decoyEvent = finalizeEvent(
       { ...decoyTemplate, tags: decoyTemplate.tags.map((t) => (t[0] === "d" ? ["d", "decoy"] : t)) },
@@ -1786,9 +1736,8 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
     const store = new EventStore();
     const client = new ConcordClient({
       signer: joiner,
-      // The stricter, tag-honoring pool stand-in: withholds the decoy server-side
-      // exactly like an honest relay applying "#d": [""] would.
-      pool: filteringAsyncServingPool([liveEvent, decoyEvent]),
+      // A relay serving both: nothing server-side scopes by `d`.
+      pool: asyncServingPool([liveEvent, decoyEvent]),
       eventStore: store,
       storage: memoryStorage(),
     });
@@ -1817,7 +1766,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
 
     // A wrong-author kind-33301 event with garbage content, minted LATER so it
     // wins any unguarded created_at race. A misbehaving relay serves it even
-    // though the request scoped `authors: [linkPub], "#d": [""]`.
+    // though the request scoped `authors: [linkPub]`.
     const attackerSk = generateSecretKey();
     const injected = finalizeEvent(
       { kind: INVITE_BUNDLE_KIND, created_at: now + 1000, tags: [["d", ""]], content: "not-a-valid-encrypted-bundle" },
@@ -1937,14 +1886,14 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
   });
 });
 
-describe("ConcordClient.joinByLink (INVITE-04 expires_at seconds join-time check, D-05)", () => {
+describe("ConcordClient.joinByLink (CORD-05 §1 expires_at join-time check)", () => {
   async function mintExpiringInviteEvent(expiresAt: number | undefined) {
     const owner = new PrivateKeySigner(generateSecretKey());
     const ownerPub = await owner.getPublicKey();
     const genesis = await createLegacyCommunity({
       ownerPubkey: ownerPub,
       name: "Expiring",
-      description: "expires_at (seconds) join-time check",
+      description: "expires_at join-time check",
       relays: ["wss://fake"],
     });
     const cid = genesis.material.community_id;
@@ -1963,11 +1912,7 @@ describe("ConcordClient.joinByLink (INVITE-04 expires_at seconds join-time check
     return { cid, bundleEvent, link };
   }
 
-  // INVITE-04/D-05: joinFromBundle's expiry check must compare unixNow() (seconds)
-  // against bundle.expires_at (seconds) -- a past SECONDS value refuses.
-  it("refuses to join when expires_at (unix seconds) is in the past", async () => {
-    const { bundleEvent, link } = await mintExpiringInviteEvent(unixNow() - 100);
-
+  async function joinWith(bundleEvent: NostrEvent) {
     const joiner = new PrivateKeySigner(generateSecretKey());
     const store = new EventStore();
     const client = new ConcordClient({
@@ -1976,55 +1921,48 @@ describe("ConcordClient.joinByLink (INVITE-04 expires_at seconds join-time check
       eventStore: store,
       storage: memoryStorage(),
     });
+    await client.start();
+    return {
+      client,
+      dispose() {
+        client.stop();
+        client.dispose();
+        store.dispose();
+      },
+    };
+  }
+
+  // CORD-05 §1: the bundle's expires_at is unix MILLISECONDS; a past one refuses.
+  it("refuses to join when expires_at (unix ms) is in the past", async () => {
+    const { bundleEvent, link } = await mintExpiringInviteEvent((unixNow() - 100) * 1000);
+    const joined = await joinWith(bundleEvent);
     try {
-      await client.start();
-
-      await expect(client.joinByLink(link)).rejects.toThrow(/invite expired/);
-
-      client.stop();
+      await expect(joined.client.joinByLink(link)).rejects.toThrow(/invite expired/);
     } finally {
-      client.dispose();
-      store.dispose();
+      joined.dispose();
     }
   });
 
-  // The seconds-vs-seconds sibling of the above: a future SECONDS value joins.
-  it("joins when expires_at (unix seconds) is in the future", async () => {
-    const { cid, bundleEvent, link } = await mintExpiringInviteEvent(unixNow() + 100_000);
-
-    const joiner = new PrivateKeySigner(generateSecretKey());
-    const store = new EventStore();
-    const client = new ConcordClient({
-      signer: joiner,
-      pool: asyncServingPool([bundleEvent]),
-      eventStore: store,
-      storage: memoryStorage(),
-    });
+  it("joins when expires_at (unix ms) is in the future", async () => {
+    const { cid, bundleEvent, link } = await mintExpiringInviteEvent((unixNow() + 100_000) * 1000);
+    const joined = await joinWith(bundleEvent);
     try {
-      await client.start();
-
-      const community = await client.joinByLink(link);
+      const community = await joined.client.joinByLink(link);
       expect(community.communityId).toBe(cid);
-
-      client.stop();
     } finally {
-      client.dispose();
-      store.dispose();
+      joined.dispose();
     }
   });
 
-  // Non-vacuity (D-13): a correctly-SECONDS-encoded far-future expiry (~10 digits)
-  // is what the pre-fix `Date.now() > bundle.expires_at` (ms vs seconds) comparison
-  // would have misread as already-expired -- Date.now() (~13-digit ms) is always
-  // numerically larger than any 10-digit seconds value, so EVERY seconds-encoded
-  // expiry (past or future) would have refused under the removed ms comparison.
-  // The fixed unixNow() (seconds) vs seconds comparison reads the same value
-  // correctly. This proves the unit fix is not vacuous -- it changes real behavior,
-  // not just documentation.
-  it("demonstrates the unit change is not vacuous: Date.now() (ms) vs a seconds expires_at misreads a valid future expiry as already-past", () => {
-    const futureSeconds = unixNow() + 100_000;
-    expect(Date.now() > futureSeconds).toBe(true); // pre-fix comparison: wrongly "expired"
-    expect(unixNow() > futureSeconds).toBe(false); // fixed comparison: correctly not yet expired
+  // Links minted before the switch wrote unix seconds; those keep their dates.
+  it("still refuses a legacy unix-seconds expires_at in the past", async () => {
+    const { bundleEvent, link } = await mintExpiringInviteEvent(unixNow() - 100);
+    const joined = await joinWith(bundleEvent);
+    try {
+      await expect(joined.client.joinByLink(link)).rejects.toThrow(/invite expired/);
+    } finally {
+      joined.dispose();
+    }
   });
 });
 

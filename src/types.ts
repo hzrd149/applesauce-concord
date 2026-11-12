@@ -312,7 +312,8 @@ export interface InviteBundle extends Omit<JoinMaterial, "control_root" | "held_
   held_roots?: HeldKeyEntry[];
   /** The community icon, so a join preview can render before the invitee joins. */
   icon?: BlobPointer;
-  /** Optional unix-seconds expiry (D-05); past it the preview still renders but joining refuses. */
+  /** Optional unix-milliseconds expiry (CORD-05 §1); past it the preview still renders but joining refuses. Read it
+   *  through `getInviteBundleExpiry`, which also accepts legacy unix-seconds values. */
   expires_at?: number;
   /** The npub that minted the link, for join attribution. */
   creator_npub?: string;

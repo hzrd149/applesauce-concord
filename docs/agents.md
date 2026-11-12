@@ -59,7 +59,8 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
   with `reason` `non-convergence`, `blocked`, `rate-limited` or `unban-not-durable`) and `duty-exhausted` with `duty`
   `banlist-reheal` on `diagnostics$`.
 - Rumors are never signed. Signing happens only at the seal/wrap boundary. Do not call `signer.signEvent` on a rumor.
-- `expires_at` on invites is in Unix **seconds**, not milliseconds.
+- An invite bundle's wire `expires_at` is Unix **milliseconds** (CORD-05 §1); read it with `getInviteBundleExpiry`,
+  which returns seconds. Invite List entries, `ConcordInviteLink.expiresAt` and every other API field use Unix seconds.
 - Audio and video: the library derives call keys (`voiceKeysFor`) and carries presence as ephemeral channel events. The
   broker, SFU, frame encryption, presence fold and rendezvous are the app's job. See
   [Audio and video](./guide/audio-video).

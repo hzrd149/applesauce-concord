@@ -3,6 +3,7 @@ import { kinds, type NostrEvent } from "applesauce-core/helpers/event";
 import { unixNow } from "applesauce-core/helpers/time";
 import { watchEventsUpdates } from "applesauce-core/observable";
 import { isGiftWrapUnlocked } from "applesauce-common/helpers/gift-wrap";
+import { isInviteBundleExpired } from "../helpers/invite-bundle.ts";
 import { combineLatest, map, type Observable, of } from "rxjs";
 
 import {
@@ -72,7 +73,7 @@ export function ConcordDirectInvitesModel(
 
           all.push(rumor);
           const isDismissed = hidden.has(wrap.id) || hidden.has(rumor.id);
-          const isExpired = bundle.expires_at !== undefined && now > bundle.expires_at;
+          const isExpired = isInviteBundleExpired(bundle, now);
           if (!isDismissed && !isExpired) invites.push(rumor);
         }
 

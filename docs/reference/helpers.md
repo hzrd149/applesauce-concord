@@ -90,6 +90,8 @@ that once supplied a permission cannot authorize an actor who has since lost it.
 import {
   buildInviteBundle,
   buildInviteLink,
+  inviteBundleExpiryFromSeconds,
+  isInviteBundleExpired,
   newInviteToken,
   parseInviteLink,
   STOCK_RELAYS,
@@ -108,7 +110,10 @@ declare const bundleEvent: NostrEvent; // kind 33301 by parsed.linkSigner, d = "
 // Mint: the bundle is signed by a throwaway link_signer key, not the member
 const token = newInviteToken();
 const linkSk = generateSecretKey();
-const bundle = buildInviteBundle(material, { label: "friends", expires_at: unixNow() + 7 * 86400 });
+const bundle = buildInviteBundle(material, {
+  label: "friends",
+  expires_at: inviteBundleExpiryFromSeconds(unixNow() + 7 * 86400), // the wire field is Unix ms
+});
 const signed = finalizeEvent(await InviteBundleFactory.create(bundle, token), linkSk);
 const url = buildInviteLink("https://app.example.com", getPublicKey(linkSk), token, STOCK_RELAYS);
 
@@ -116,7 +121,7 @@ const url = buildInviteLink("https://app.example.com", getPublicKey(linkSk), tok
 const parsed = parseInviteLink(url);
 const valid = validateInviteBundle(unlockInviteBundle(bundleEvent, parsed.token));
 if (!valid) throw new Error("invalid invite");
-if (valid.expires_at !== undefined && valid.expires_at < unixNow()) throw new Error("invite expired");
+if (isInviteBundleExpired(valid, unixNow())) throw new Error("invite expired");
 ```
 
 A link only makes the community Public once the creator also registers the `link_signer` pubkey in their invite registry
@@ -485,8 +490,12 @@ never comes back.
 ## Invite bundles and links (kind 33301)
 
 - `buildInviteBundle(material, opts?: BuildInviteBundleOptions): InviteBundle`: Bundle from your material. `opts`:
-  `name`, `icon`, `creator_npub`, `label`, `expires_at` (Unix seconds), `channels` (private channel ids). Throws for a
-  channel you hold no key for. Never carries `held_roots`.
+  `name`, `icon`, `creator_npub`, `label`, `expires_at` (Unix milliseconds, CORD-05 §1), `channels` (private channel
+  ids). Throws for a channel you hold no key for. Never carries `held_roots`.
+- `getInviteBundleExpiry(bundle): number | undefined`: The bundle's expiry in Unix seconds. A value below 1e11 is read
+  as a legacy Unix-seconds expiry.
+- `isInviteBundleExpired(bundle, now): boolean`: Whether that expiry has passed at `now` (Unix seconds).
+- `inviteBundleExpiryFromSeconds(seconds): number | undefined`: Convert a Unix-seconds expiry to the wire value.
 - `validateInviteBundle(bundle): InviteBundle | undefined`: Bound every field and verify the owner proof. Use on every
   decrypted bundle.
 - `newInviteToken(): Uint8Array`: Fresh 16-byte unlock token.

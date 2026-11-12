@@ -32,10 +32,12 @@ presentation fields:
   but receive no `control_root` or control signing secret. Legacy bundles without split fields retain their historical
   derivation.
 - `channels`: keys for the private channels the invite explicitly grants (empty unless you pass `channels`).
-- `relays`: the community's relay set (capped at 5 on validation).
+- `relays`: the community's relay set (validation keeps the first 5 distinct entries; may be absent).
 - `name`, `icon`: preview data rendered before joining.
-- `creator_npub`, `label`: attribution echoed in the joiner's guestbook Join.
-- `expires_at`: optional expiry in **Unix seconds**. Joining is refused after it.
+- `creator_npub`, `label`: attribution echoed in the joiner's guestbook Join. A `label` over 64 UTF-8 bytes or a
+  `creator_npub` that is not 64 hex characters is dropped on validation.
+- `expires_at`: optional expiry in **Unix milliseconds** (CORD-05 §1). Joining is refused after it. Read it with
+  `getInviteBundleExpiry(bundle)`, which returns Unix seconds and also accepts bundles minted with a seconds value.
 
 Anyone holding the bundle can read the community at its current epoch, so treat invite URLs and Direct Invites as
 secrets.
@@ -232,8 +234,10 @@ have. When the community belongs to a `ConcordClient`, they also record the tomb
 
 ## Expiry
 
-`expires_at` / `expiresAt` are **Unix seconds** everywhere: the bundle, the Invite List and `ConcordInviteLink`. Compare
-them against `unixNow()` or `Math.floor(Date.now() / 1000)`, never against `Date.now()`.
+The bundle's wire `expires_at` is **Unix milliseconds** (CORD-05 §1). Everything else is **Unix seconds**: the
+`expiresAt` option and field on `ConcordInviteLink`, the Invite List entry's `expires_at`, and the Direct Invite cast's
+`expiresAt`. `createInvite` converts for you. When reading a bundle yourself, use `getInviteBundleExpiry(bundle)` (Unix
+seconds) or `isInviteBundleExpired(bundle, unixNow())`; both read a value below 1e11 as legacy Unix seconds.
 
 - Joining (`joinByLink` or `joinByBundle`) throws `"invite expired"` once `now > expires_at`. A preview can still be
   rendered.
@@ -497,7 +501,8 @@ There is no client method for a plain "invite this npub" Direct Invite without c
 ```ts
 import type { ConcordCommunity } from "@applesauce/concord/client";
 import { DirectInviteFactory } from "@applesauce/concord/factories";
-import { buildInviteBundle } from "@applesauce/concord/helpers";
+import { buildInviteBundle, getInviteBundleExpiry, inviteBundleExpiryFromSeconds } from "@applesauce/concord/helpers";
+import { unixNow } from "applesauce-core/helpers/time";
 import type { RelayPool } from "applesauce-relay";
 
 declare const community: ConcordCommunity;
@@ -510,10 +515,10 @@ const bundle = buildInviteBundle(community.material, {
   name: state.metadata?.name,
   icon: state.metadata?.icon,
   creator_npub: community.pubkey,
-  expires_at: Math.floor(Date.now() / 1000) + 3 * 24 * 60 * 60, // Unix seconds
+  expires_at: inviteBundleExpiryFromSeconds(unixNow() + 3 * 24 * 60 * 60), // the bundle field is Unix ms
 });
 const wrap = await DirectInviteFactory.create(bundle, recipient, community.signer, {
-  expiration: bundle.expires_at, // optional NIP-40 hint so relays may prune it
+  expiration: getInviteBundleExpiry(bundle), // optional NIP-40 hint (Unix seconds) so relays may prune it
 });
 await pool.publish(recipientInboxRelays, wrap);
 ```

@@ -99,7 +99,13 @@ import { resolveEditionPin } from "../helpers/editions.ts";
 import { checkChatBinding } from "../helpers/chat.ts";
 import { retainChannelInput } from "./channel-input.ts";
 import { isCurrentStaff, refoundAuthority, type Standing, vacVerifier } from "../helpers/permissions.ts";
-import { buildInviteBundle, buildInviteLink, newInviteToken, STOCK_RELAYS } from "../helpers/invite-bundle.ts";
+import {
+  buildInviteBundle,
+  buildInviteLink,
+  inviteBundleExpiryFromSeconds,
+  newInviteToken,
+  STOCK_RELAYS,
+} from "../helpers/invite-bundle.ts";
 import { DissolutionFactory } from "../factories/control.ts";
 import { JoinLeaveFactory, KickFactory } from "../factories/guestbook.ts";
 import { InviteBundleFactory } from "../factories/invite-bundle.ts";
@@ -2136,7 +2142,7 @@ export class ConcordCommunity {
       icon: state.metadata?.icon,
       creator_npub: this.pubkey,
       label: options.label,
-      expires_at: options.expiresAt,
+      expires_at: inviteBundleExpiryFromSeconds(options.expiresAt),
       channels: options.channels,
     });
 
@@ -2202,7 +2208,7 @@ export class ConcordCommunity {
           icon: state.metadata?.icon,
           creator_npub: this.pubkey,
           label: link.label,
-          expires_at: link.expiresAt,
+          expires_at: inviteBundleExpiryFromSeconds(link.expiresAt),
           channels: link.channels,
         });
         // D-16: register this link's signer key before publishing so this holder can

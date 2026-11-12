@@ -101,6 +101,8 @@ export function decodeFragment(fragment: string): { token: Uint8Array; relays: s
     relays.push(...STOCK_RELAYS);
   } else {
     const count = bytes[i++];
+    // CORD-05 §3: a fragment names at most 3 bootstrap relays.
+    if (count === undefined || count > 3) throw new Error("invite fragment names more than 3 relays");
     for (let n = 0; n < count; n++) {
       const lead = bytes[i++];
       if (lead >= 1 && lead <= 254) {
@@ -125,6 +127,8 @@ export function decodeFragment(fragment: string): { token: Uint8Array; relays: s
   // unrelated message. Assert the token is exactly 16 bytes here, at the
   // boundary that actually produced the short slice.
   if (token.length !== 16) throw new Error("invite fragment truncated: expected a 16-byte unlock token");
+  // CORD-05 §3: the token ends the fragment; refuse bytes left after it.
+  if (i + 16 !== bytes.length) throw new Error("invite fragment carries bytes after its unlock token");
   // CR-01: filter through the single isSafeInviteRelayURL predicate — not just
   // truthiness — so the lead === 0xff branch (arbitrary decoded string), the
   // lead === 0x00 host-reassembly branch, and the dictionary branch's miss-
@@ -181,6 +185,13 @@ export function newInviteToken(): Uint8Array {
 // is attacker-crafted input reached by following a link or unwrapping a giftwrap,
 // so a client MUST bound it before use (CORD-05 §1).
 
+/** The byte cap on a bundle's `label`, like every name (CORD-05 §1). */
+export const INVITE_BUNDLE_MAX_LABEL_BYTES = 64;
+
+function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
 /** A sane channel ceiling — a bundle carrying more is refused (CORD-05 §1). */
 export const INVITE_BUNDLE_MAX_CHANNELS = 256;
 /** Relay-set cap: a bundle's join-time relay snapshot is truncated (CORD-02 §6). */
@@ -236,7 +247,7 @@ export interface BuildInviteBundleOptions {
   /** The inviter's own note for this link — bookkeeping, never presented to the
    *  joiner as authority. */
   label?: string;
-  /** Optional unix-seconds expiry (D-05); past it the preview renders but joining refuses. */
+  /** Optional unix-milliseconds expiry (CORD-05 §1); past it the preview renders but joining refuses. */
   expires_at?: number;
   /** Private channels this bundle grants, by channel id. Omit to grant none. */
   channels?: string[];
@@ -308,10 +319,17 @@ export function buildInviteBundle(material: JoinMaterial, opts: BuildInviteBundl
  */
 export type BundleFieldRule =
   | { kind: "hex-key"; canonical?: boolean; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" }
-  | { kind: "bounded-text"; max: number; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" | "empty-string" }
+  | {
+    kind: "bounded-text";
+    max: number;
+    /** Measure `max` in UTF-8 bytes rather than UTF-16 code units. */
+    unit?: "bytes";
+    onInvalid: "reject" | "drop";
+    onAbsent: "reject" | "omit" | "empty-string";
+  }
   | { kind: "safe-integer"; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" }
-  | { kind: "relay-list"; countCap: number; urlMax: number; onInvalid: "reject"; onAbsent: "reject" }
-  | { kind: "channel-list"; countCap: number; onInvalid: "reject"; onAbsent: "reject" }
+  | { kind: "relay-list"; countCap: number; urlMax: number; onInvalid: "reject"; onAbsent: "reject" | "empty-array" }
+  | { kind: "channel-list"; countCap: number; onInvalid: "reject"; onAbsent: "reject" | "empty-array" }
   | { kind: "held-list"; countCap: number; onInvalid: "reject" | "drop"; onAbsent: "reject" | "omit" }
   | { kind: "blob-pointer"; onInvalid: "drop"; onAbsent: "omit" };
 
@@ -406,26 +424,32 @@ export const INVITE_BUNDLE_FIELD_RULES: ExhaustiveBundleRules<InviteBundle> = {
   owner: { kind: "hex-key", onInvalid: "reject", onAbsent: "reject" },
   owner_salt: { kind: "hex-key", onInvalid: "reject", onAbsent: "reject" },
   community_root: { kind: "hex-key", onInvalid: "reject", onAbsent: "reject" },
-  // CORD-02 §5 / CORD-05 §1: ordinary bundles carry the read address, never its staff root.
-  control_pk: { kind: "hex-key", canonical: true, onInvalid: "reject", onAbsent: "omit" },
+  // CORD-02 §5 / CORD-05 §1: ordinary bundles carry the read address, never its staff root. A
+  // `control_pk` that isn't 64 lowercase hex characters reads as absent (CORD-05 §1).
+  control_pk: { kind: "hex-key", canonical: true, onInvalid: "drop", onAbsent: "omit" },
   root_epoch: { kind: "safe-integer", onInvalid: "reject", onAbsent: "reject" },
-  // Unchanged allocation bound: a non-array or over-count array rejects the
-  // whole bundle; a malformed individual entry is dropped (channel-list's own
-  // per-entry policy, see the walker below).
-  channels: { kind: "channel-list", countCap: INVITE_BUNDLE_MAX_CHANNELS, onInvalid: "reject", onAbsent: "reject" },
+  // Allocation bound: a non-array or over-count array rejects the whole
+  // bundle; a malformed individual entry is dropped (channel-list's own
+  // per-entry policy, see the walker below). `channels` and `relays` may be
+  // absent (CORD-05 §1) and then read as empty.
+  channels: {
+    kind: "channel-list",
+    countCap: INVITE_BUNDLE_MAX_CHANNELS,
+    onInvalid: "reject",
+    onAbsent: "empty-array",
+  },
   // Non-array rejects; the per-entry length cap closes isSafeRelayURL's
-  // unbounded path group (CR-01) beside the existing count cap.
+  // unbounded path group (CR-01) beside the count cap on distinct entries.
   relays: {
     kind: "relay-list",
     countCap: INVITE_BUNDLE_RELAY_CAP,
     urlMax: INVITE_BUNDLE_MAX_RELAY_URL_LENGTH,
     onInvalid: "reject",
-    onAbsent: "reject",
+    onAbsent: "empty-array",
   },
-  // JoinMaterial.name is a REQUIRED string — it cannot be dropped to undefined
-  // the way an optional field can, so an over-cap/non-string value rejects the
-  // whole bundle; an ABSENT one normalizes to "" (unchanged pre-D-17 behavior).
-  name: { kind: "bounded-text", max: INVITE_BUNDLE_MAX_TEXT_LENGTH, onInvalid: "reject", onAbsent: "empty-string" },
+  // `name` is required (CORD-05 §1): an absent, non-string or over-cap value
+  // rejects the whole bundle.
+  name: { kind: "bounded-text", max: INVITE_BUNDLE_MAX_TEXT_LENGTH, onInvalid: "reject", onAbsent: "reject" },
   // buildInviteBundle NEVER emits held_roots (see its own doc comment) — a
   // bundle carrying one is, by definition, not one this codebase minted. A
   // non-array, an over-cap array, or an entry whose identity-bearing
@@ -445,10 +469,18 @@ export const INVITE_BUNDLE_FIELD_RULES: ExhaustiveBundleRules<InviteBundle> = {
   // rollForward) — the pre-D-17 bare string check admitted any length. Drop
   // (not reject) on invalid: it is attribution-only, mirroring label/creator_npub.
   refounder: { kind: "hex-key", onInvalid: "drop", onAbsent: "omit" },
-  label: { kind: "bounded-text", max: INVITE_BUNDLE_MAX_TEXT_LENGTH, onInvalid: "drop", onAbsent: "omit" },
-  creator_npub: { kind: "bounded-text", max: INVITE_BUNDLE_MAX_TEXT_LENGTH, onInvalid: "drop", onAbsent: "omit" },
-  // A non-number silently no-ops joinFromBundle's bare relational comparison
-  // against unixNow() (IN-02) — drop rather than let a bypassable expiry stand.
+  // CORD-05 §1: a label over 64 bytes, or a `creator_npub` that isn't a 64-hex
+  // key, reads as absent so a hostile link can't bloat its joiners' Joins.
+  label: {
+    kind: "bounded-text",
+    max: INVITE_BUNDLE_MAX_LABEL_BYTES,
+    unit: "bytes",
+    onInvalid: "drop",
+    onAbsent: "omit",
+  },
+  creator_npub: { kind: "hex-key", canonical: true, onInvalid: "drop", onAbsent: "omit" },
+  // Unix milliseconds (CORD-05 §1). A non-number silently no-ops the join-time
+  // comparison (IN-02) — drop rather than let a bypassable expiry stand.
   expires_at: { kind: "safe-integer", onInvalid: "drop", onAbsent: "omit" },
   // Bounds LENGTH only (via the blob table below); which URL schemes/hosts an
   // app may render remains a blob-surface policy question, still deferred.
@@ -521,25 +553,31 @@ function checkKind(rule: BundleFieldRule, raw: unknown): { valid: true; value: u
       return typeof raw === "string" && (rule.canonical ? /^[0-9a-f]{64}$/.test(raw) : isHexKey(raw))
         ? { valid: true, value: raw }
         : { valid: false };
-    case "bounded-text":
-      return typeof raw === "string" && raw.length <= rule.max ? { valid: true, value: raw } : { valid: false };
+    case "bounded-text": {
+      if (typeof raw !== "string") return { valid: false };
+      const size = rule.unit === "bytes" ? utf8Length(raw) : raw.length;
+      return size <= rule.max ? { valid: true, value: raw } : { valid: false };
+    }
     case "safe-integer":
       return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0
         ? { valid: true, value: raw }
         : { valid: false };
     case "relay-list": {
-      // Cap FIRST on the RAW array (unchanged allocation bound), then filter
-      // every surviving entry through isSafeInviteRelayURL plus the new
+      // Keep the first `countCap` DISTINCT usable entries (CORD-02 §6,
+      // CORD-05 §1), filtering each through isSafeInviteRelayURL plus the
       // per-URL length cap. Always "valid" once the shape is an array — a
       // bundle whose relays are entirely junk still validates (falls back to
-      // the joining client's own default relays); dropping junk relays is not,
-      // by itself, grounds to reject the whole bundle. Entries are filtered,
-      // never normalized, so this stays a shape validator (D-01).
+      // the joining client's own default relays). Entries are filtered, never
+      // normalized, so this stays a shape validator (D-01). The walk stops at
+      // the cap, so a long array allocates nothing beyond it.
       if (!Array.isArray(raw)) return { valid: false };
-      const filtered = raw
-        .slice(0, rule.countCap)
-        .filter((entry): entry is string => isSafeInviteRelayURL(entry) && entry.length <= rule.urlMax);
-      return { valid: true, value: filtered };
+      const kept: string[] = [];
+      for (const entry of raw) {
+        if (kept.length >= rule.countCap) break;
+        if (!isSafeInviteRelayURL(entry) || entry.length > rule.urlMax || kept.includes(entry)) continue;
+        kept.push(entry);
+      }
+      return { valid: true, value: kept };
     }
     case "channel-list": {
       // The count cap MUST run on the RAW array, before any per-entry
@@ -604,6 +642,8 @@ function applyFieldRule(rule: BundleFieldRule, raw: unknown): FieldOutcome {
         return { outcome: "omit" };
       case "empty-string":
         return { outcome: "value", value: "" };
+      case "empty-array":
+        return { outcome: "value", value: [] };
     }
   }
   const checked = checkKind(rule, raw);
@@ -651,6 +691,31 @@ export function validateInviteBundle(bundle: InviteBundle | undefined): InviteBu
   }
   if (expected !== rebuilt.community_id) return undefined;
   return rebuilt;
+}
+
+/** Bundle `expires_at` values below this are legacy unix seconds, not milliseconds: a millisecond timestamp only
+ *  drops under it for dates before March 1973. */
+const LEGACY_SECONDS_EXPIRY_LIMIT = 100_000_000_000;
+
+/**
+ * A bundle's expiry in unix SECONDS, or `undefined` when it sets none. The wire field is unix milliseconds
+ * (CORD-05 §1); a value below 1e11 is read as legacy unix seconds so links minted before the change keep their dates.
+ */
+export function getInviteBundleExpiry(bundle: Pick<InviteBundle, "expires_at">): number | undefined {
+  const raw = bundle.expires_at;
+  if (raw === undefined) return undefined;
+  return raw < LEGACY_SECONDS_EXPIRY_LIMIT ? raw : Math.floor(raw / 1000);
+}
+
+/** Whether a bundle's expiry has passed as of `now` (unix seconds). Always false when it sets none. */
+export function isInviteBundleExpired(bundle: Pick<InviteBundle, "expires_at">, now: number): boolean {
+  const expiry = getInviteBundleExpiry(bundle);
+  return expiry !== undefined && now > expiry;
+}
+
+/** Convert a unix-seconds expiry into the bundle's unix-milliseconds wire value (CORD-05 §1). */
+export function inviteBundleExpiryFromSeconds(seconds: number | undefined): number | undefined {
+  return seconds === undefined ? undefined : seconds * 1000;
 }
 
 /** NIP-44-encrypt a bundle under the key the link's unlock token derives. The
