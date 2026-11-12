@@ -470,10 +470,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.list-snapshot-membership-subset",
     verdict: "killed",
     mutation: "list-wire-local-fields-written",
-    digest: "a0c630f41cecf26a557c09c62c6fc9a703b47001dd141a5df641fccaa889d924",
+    digest: "3074b2357746785de9d6b3b5b62647ca7397794328e25c63b629c0c76e5983e6",
     failing:
       "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "2d985abfbc40370d20ddd957ee93272fa87b50d2",
   },
   {
     row: "REL-01.list-snapshot-merge-order",
@@ -1378,9 +1378,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.ban-owner-unbannable",
     verdict: "killed",
     mutation: "ban-fold-owner-bannable",
-    digest: "cdf6bb77072f536ad51a207c42f6b1d0dd0b7d8ec1ed28718ee9f349217d9d5d",
+    digest: "ebc93dacec0c67d1a75ba6f360b3803c0321da18e2607467fe650877e95ff6ef",
     failing: "Banlist fold (CORD-04 §§1, 3, 4, 5) > never bans the owner, whoever signs the list (CORD-04 §2)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "2d985abfbc40370d20ddd957ee93272fa87b50d2",
   },
   {
     row: "REL-01.ban-same-version-converges",
@@ -1403,10 +1403,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.ban-strict-outrank",
     verdict: "killed",
     mutation: "ban-fold-rank-not-strict",
-    digest: "e2132ffafe5ca18ea7ebb6360dccc2d57108545b4b5ddbf5a699db50546d6e37",
+    digest: "2f54a037c8ca917f82bf8c47a8490d7b75b52b84460ff7a999975025f374ac13",
     failing:
       "Banlist fold (CORD-04 §§1, 3, 4, 5) > honors a Banlist entry only when its signer strictly outranks the target: a peer is not banned (CORD-04 §3)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "2d985abfbc40370d20ddd957ee93272fa87b50d2",
   },
   {
     row: "REL-01.ban-wire-lowercase-hex",

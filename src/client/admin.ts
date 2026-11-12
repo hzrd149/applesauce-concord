@@ -434,7 +434,7 @@ export class ConcordCommunityAdmin {
   }
 
   /**
-   * Pause or resume the community (the `pause` Community Signal, CORD-04 §8). While paused, readers hide non-staff
+   * Pause or resume the community (the `pause` Community Signal, an Armada extension). While paused, readers hide non-staff
    * messages sent from the pause on; `until` (unix seconds, at most 30 days ahead) ends it automatically. Requires
    * MANAGE_CHANNELS.
    */

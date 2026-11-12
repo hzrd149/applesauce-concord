@@ -26,7 +26,7 @@ export const VSK = {
   INVITE_REGISTRY: 8,
   DISSOLVED: 10,
   PINS: 11,
-  /** Community Signals (Armada's CORD-04 §8 draft): one edition per `signal_id`, at {@link signalLocator}. */
+  /** Community Signals (an Armada extension): one edition per `signal_id`, at {@link signalLocator}. */
   SIGNALS: 12,
 } as const;
 
@@ -449,7 +449,7 @@ export interface ControlVerification {
   removals: Map<string, VerifiedControlHead>;
 }
 
-/** The folded `pause` Community Signal: while active, non-staff messages from `since` on are hidden (CORD-04 §8). */
+/** The folded `pause` Community Signal: while active, non-staff messages from `since` on are hidden (an Armada extension). */
 export interface CommunityPauseSignal {
   /** Whether the signal pauses the community; `false` lifts an earlier pause. */
   paused: boolean;

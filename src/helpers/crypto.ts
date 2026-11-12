@@ -287,7 +287,7 @@ export function pinsLocator(communityId: Uint8Array, channelId: string): string 
 
 /**
  * A Community Signal's coordinate: `hkdf(community_id, "concord/signal", sha256(utf8(signal_id)))`, keyless and
- * epoch-free so it survives Refoundings (Armada's CORD-04 §8 draft).
+ * epoch-free so it survives Refoundings (an Armada extension).
  */
 export function signalLocator(communityId: Uint8Array, signalId: string): string {
   return bytesToHex(concordHkdf(communityId, "concord/signal", sha256(utf8ToBytes(signalId))));

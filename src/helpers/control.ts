@@ -51,7 +51,7 @@ export function isDissolution(rumor: Rumor, material: Pick<JoinMaterial, "commun
   }
 }
 
-/** The `signal_id` of the community pause (CORD-04 §8). */
+/** The `signal_id` of the community pause (an Armada extension). */
 export const PAUSE_SIGNAL_ID = "pause";
 
 /** The furthest a pause's `until` may sit past its own `created_at` (30 days), catching milliseconds-for-seconds. */
@@ -59,7 +59,7 @@ export const MAX_PAUSE_SECONDS: number = 30 * 24 * 60 * 60;
 
 /**
  * The community pause in force at `nowSeconds`, or undefined. While a pause is active, a reader hides non-staff
- * messages created at or after `since`; a pause with `until` lapses on its own (CORD-04 §8).
+ * messages created at or after `since`; a pause with `until` lapses on its own (an Armada extension).
  */
 export function activePause(
   state: Pick<CommunityState, "pause"> | undefined,
