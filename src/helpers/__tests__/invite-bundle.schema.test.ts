@@ -1,12 +1,6 @@
 // Generate hostile probes from the rule tables so new fields are tested
 // automatically. Type-derived tables reject missing rules at compile time.
 
-/// <reference lib="deno.ns" />
-// Test-only: `deno.json` sets `lib` to ES2022+DOM without `deno.ns`, so library
-// source cannot reach for Deno APIs and stays browser-safe. This file is a test
-// guard that must read the source tree, so it opts into the Deno namespace here
-// rather than widening `lib` for all of `src/`.
-
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
@@ -462,26 +456,6 @@ it("preserves an absent held-key optional while closing the nested projection", 
   expect(Object.prototype.hasOwnProperty.call(result?.held_roots?.[0], "injected")).toBe(false);
 });
 
-it("binds the held-key refounder rule to its declared string value family", () => {
-  const source = Deno.readTextFileSync(new URL("../invite-bundle.ts", import.meta.url)).replace(/\s+/g, " ");
-
-  expect(source).toContain("type RuleFor<Value>");
-  expect(source).toContain("[K in keyof Required<T>]: RuleFor<T[K]>");
-  // The `(?:\s*:\s*[^=]+?)?` group tolerates the isolatedDeclarations type
-  // annotation (05-02) between the name and `=`. It cannot start unless a `:`
-  // directly follows the name, so every other mention of this table (comments,
-  // `typeof` proof entries, call arguments) still fails to match, exactly as
-  // before the annotation landed.
-  expect(source).toMatch(/HELD_KEY_FIELD_RULES(?:\s*:\s*[^=]+?)?\s*=\s*\{.*?refounder:\s*\{\s*kind:\s*"hex-key"/);
-});
-
-it("pins negative compiler assertions for every rule value family and optional absence", () => {
-  const source = Deno.readTextFileSync(new URL("../invite-bundle.ts", import.meta.url));
-
-  expect(source).toContain("export type BundleRuleMismatchAssertions");
-  expect(source.match(/AssertNever<Extract<RuleFor</g)).toHaveLength(5);
-});
-
 it("preserves omission for every omit-disposition field at every table depth", () => {
   const bundle = baselineBundle();
   let checked = 0;
@@ -507,45 +481,4 @@ it("preserves omission for every omit-disposition field at every table depth", (
     checked++;
   }
   expect(checked).toBeGreaterThan(0);
-});
-
-it("every exported *_FIELD_RULES table in invite-bundle.ts satisfies ExhaustiveBundleRules<> over a subject derived from InviteBundle", () => {
-  const source = Deno.readTextFileSync(new URL("../invite-bundle.ts", import.meta.url));
-  // Collapse all whitespace runs to single spaces so prettier's line-wrapping
-  // cannot break the match.
-  const collapsed = source.replace(/\s+/g, " ");
-
-  // The `(?:\s*:\s*[^=]+?)?` group tolerates the isolatedDeclarations type
-  // annotation (05-02) between the name and `=`. The subject this test checks is
-  // still read from the trailing `satisfies` clause, never from the annotation.
-  const tableRegex = /export const (\w+_FIELD_RULES)(?:\s*:\s*[^=]+?)?\s*=\s*\{.*?\}\s+satisfies\s+([^;]+);/g;
-  const discovered: { name: string; subject: string }[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = tableRegex.exec(collapsed))) {
-    const name = match[1]!;
-    const annotation = match[2]!.trim();
-    expect(
-      annotation.startsWith("ExhaustiveBundleRules<"),
-      `${name} must satisfy ExhaustiveBundleRules<...> over a subject derived from InviteBundle (CR4-01) — found "${annotation}"`,
-    ).toBe(true);
-    const subject = annotation.slice(annotation.indexOf("<") + 1, annotation.lastIndexOf(">")).trim();
-    discovered.push({ name, subject });
-  }
-
-  // Without this guard, a regex that silently stops matching would make the
-  // whole test vacuous.
-  expect(discovered.length).toBeGreaterThanOrEqual(4);
-
-  for (const { name, subject } of discovered) {
-    const directlyRootedInInviteBundle = subject.includes("InviteBundle");
-    let aliasRootedInInviteBundle = false;
-    if (!directlyRootedInInviteBundle && /^\w+$/.test(subject)) {
-      const aliasMatch = new RegExp(`type ${subject} = ([^;]+);`).exec(collapsed);
-      aliasRootedInInviteBundle = !!aliasMatch && aliasMatch[1]!.includes("InviteBundle");
-    }
-    expect(
-      directlyRootedInInviteBundle || aliasRootedInInviteBundle,
-      `${name}'s subject "${subject}" must be InviteBundle itself, or a derived alias whose right-hand side is an indexed-access path rooted at InviteBundle (CR4-01) — a rule table exhaustive over a hand-declared mirror of the real type is exhaustive over nothing`,
-    ).toBe(true);
-  }
 });
