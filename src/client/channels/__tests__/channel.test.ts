@@ -1,6 +1,6 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { AsyncRumorStore, EventStore, RumorStore } from "applesauce-core";
+import { AsyncRumorStore, EventStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import { firstValueFrom } from "rxjs";
@@ -27,9 +27,9 @@ async function setup() {
     pool: fakeRelayPool().pool,
     eventStore,
     storage: memoryStorage(),
-    storeFactory: (_community, plane) => {
+    databaseFactory: (_community, plane) => {
       opened.push(plane);
-      return plane.startsWith("channel:") ? new AsyncRumorStore({ database: asyncMemoryDatabase() }) : new RumorStore();
+      return plane.startsWith("channel:") ? asyncMemoryDatabase() : undefined;
     },
   });
   community.state$.next({

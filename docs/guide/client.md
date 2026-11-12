@@ -54,7 +54,7 @@ messages.unsubscribe();
 - `grantAccess(member)`, `rotate({ keep, exclude })` and `leave()` operate on private channels, using the community's
   existing authority and key-persistence checks; calling them on a public channel rejects.
 
-Public handles share `community.rumorStore`; private handles use dedicated stores supplied by `storeFactory`. These raw
+Public handles share `community.rumorStore`; private handles use dedicated stores backed by `databaseFactory`. These raw
 stores include diagnostic inputs; use channel observations for rendering. A handle keeps its identity across metadata
 and privacy changes, and its timeline includes retained history from both storage locations. The community owns sync and
 disposal; disposing it completes channel observations. `ConcordPrivateChannel` remains the lower-level independent
@@ -76,8 +76,9 @@ handles yet; a channel object does not imply support for restricted posting.
   available, otherwise memory.
 - `uploader` (`ConcordUploader`, default none): encrypts and uploads media. Required for file attachments and community
   icons/banners.
-- `storeFactory` (`ConcordStoreFactory`, default an in-memory `RumorStore` per plane):
-  `(communityId, planeKey) => RumorStore | AsyncRumorStore`. Return a persistent store to cache decrypted rumors.
+- `databaseFactory` (`ConcordDatabaseFactory`, default an in-memory `RumorStore` per plane):
+  `(communityId, planeKey) => IAsyncEventDatabase<Rumor> | undefined`. Return an isolated database partition to persist
+  decrypted rumors; Concord constructs the store. Return `undefined` to keep a plane in memory.
 - `relays` (`string[]`, default built-in stock relays): fallback relays for communities that define none and for the
   user's lists. An empty array also falls back.
 - `extraRelays` (`string[] | Observable<string[]>`, default none): extra transport targets added to every request and
@@ -96,7 +97,7 @@ handles yet; a channel object does not imply support for restricted posting.
 - `logger` (`Debugger`, default the `applesauce:concord` logger): debug logger. Sub-namespaces such as `:invite`,
   `:publish` and `:community:<id>` extend from it.
 
-`Storage`, `ConcordStorage`, `ConcordStoreFactory` and `ConcordUploader` are covered in [Storage](./storage).
+`Storage`, `ConcordStorage`, `ConcordDatabaseFactory` and `ConcordUploader` are covered in [Storage](./storage).
 
 ### `autoUnlock`
 

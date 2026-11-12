@@ -52,8 +52,8 @@ import type { ISigner } from "applesauce-signers";
 import { logger } from "../logger.ts";
 import { createUserAuthHandler } from "./runtime/auth.ts";
 import {
+  type ConcordDatabaseFactory,
   type ConcordStorage,
-  type ConcordStoreFactory,
   type ConcordUploader,
   defaultStorage,
 } from "./runtime/storage.ts";
@@ -147,8 +147,8 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
    * Call {@link ConcordClient.dispose} to release all subscriptions; `stop()` only pauses.
    */
   extraRelays?: ExtraRelaysOption;
-  /** Per-plane store factory (persistent cache), passed through to every community. */
-  storeFactory?: ConcordStoreFactory;
+  /** App-owned per-plane databases, passed to every community; undefined partitions stay in memory. */
+  databaseFactory?: ConcordDatabaseFactory;
   /** Automatically decrypt (unlock) the user's self-encrypted events with their signer: the
    *  Community fragments and legacy/Invite lists (kind 33302/13302/13303) as they arrive, and incoming Direct Invites.
    *  Defaults to `false` so the signer isn't invoked without intent — the app unlocks on demand
@@ -257,7 +257,7 @@ export class ConcordClient {
    *  point for this class's own pool calls, via {@link transport}. Never merged into signed
    *  or published content. */
   private readonly extras: ExtraRelays;
-  private readonly storeFactory?: ConcordStoreFactory;
+  private readonly databaseFactory?: ConcordDatabaseFactory;
   private readonly autoUnlock: boolean;
   private readonly autoSaveCommunityList: boolean;
   private readonly watchDirectInvites: boolean;
@@ -418,7 +418,7 @@ export class ConcordClient {
     this.pinUpkeep = options.pinUpkeep;
     this.extras = new ExtraRelays(options.extraRelays);
     this.log("extras configured=%s", options.extraRelays !== undefined);
-    this.storeFactory = options.storeFactory;
+    this.databaseFactory = options.databaseFactory;
     this.autoUnlock = options.autoUnlock ?? false;
     this.autoSaveCommunityList = options.autoSaveCommunityList ?? false;
     this.watchDirectInvites = options.watchDirectInvites ?? true;
@@ -1120,9 +1120,7 @@ export class ConcordClient {
       extraRelays: this.extraRelaysOption,
       pinUpkeep: this.pinUpkeep,
       storage: this.storage,
-      storeFactory: this.storeFactory
-        ? (_cid, planeKey) => this.storeFactory!(material.community_id, planeKey)
-        : undefined,
+      databaseFactory: this.databaseFactory,
       // Threaded through so the one NIP-59 Direct-Invite grant publish (D-16/D-17
       // exception) has a handler — see ConcordCommunityOptions.userOnAuthRequired.
       userOnAuthRequired: this.userOnAuthRequired,

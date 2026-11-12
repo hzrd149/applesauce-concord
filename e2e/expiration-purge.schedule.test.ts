@@ -4,7 +4,7 @@
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { AsyncRumorStore, EventStore, RumorStore } from "applesauce-core";
+import { EventStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
@@ -15,7 +15,7 @@ import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/co
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import { CommunityExpiration, type CommunityExpirationHost } from "../src/client/channels/expiration-purge.ts";
 import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
-import { type ConcordRumorStore, type ConcordStoreFactory, memoryStorage } from "../src/client/runtime/storage.ts";
+import { type ConcordDatabaseFactory, type ConcordRumorStore, memoryStorage } from "../src/client/runtime/storage.ts";
 import { ConcordClientDisposedError } from "../src/client/community-list/sync.ts";
 import {
   type AsyncMemoryDatabase,
@@ -33,7 +33,7 @@ const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 
 /** Persistent channel stores whose reads a test can hold, fail or count, as a slow or failing disk would. */
 interface HookedStores {
-  factory: ConcordStoreFactory;
+  factory: ConcordDatabaseFactory;
   database(channelId: string): AsyncMemoryDatabase;
   /** Reads of each channel store so far. */
   reads: Map<string, number>;
@@ -51,19 +51,17 @@ function hookedStores(): HookedStores {
       return db;
     },
     factory: (_communityId, planeKey) => {
-      if (planeKey !== "channels" && !planeKey.startsWith("channel:")) return new RumorStore();
+      if (planeKey !== "channels" && !planeKey.startsWith("channel:")) return undefined;
       const channelId = planeKey === "channels" ? "channels" : planeKey.slice("channel:".length);
       const db = state.database(channelId);
-      return new AsyncRumorStore({
-        database: {
-          ...db,
-          getTimeline: async (filters: Parameters<AsyncMemoryDatabase["getTimeline"]>[0]) => {
-            state.reads.set(channelId, (state.reads.get(channelId) ?? 0) + 1);
-            await state.hook?.(channelId);
-            return db.getTimeline(filters);
-          },
+      return {
+        ...db,
+        getTimeline: async (filters: Parameters<AsyncMemoryDatabase["getTimeline"]>[0]) => {
+          state.reads.set(channelId, (state.reads.get(channelId) ?? 0) + 1);
+          await state.hook?.(channelId);
+          return db.getTimeline(filters);
         },
-      });
+      };
     },
   };
   return state;
@@ -200,7 +198,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
 
   it("schedulePurge sweeps at once, then once per interval", async () => {
     const stores = hookedStores();
-    const { community, store, pubkey, generalId } = await ownerCommunity({ storeFactory: stores.factory });
+    const { community, store, pubkey, generalId } = await ownerCommunity({ databaseFactory: stores.factory });
     try {
       community.channelStore(generalId);
       await settle();
@@ -231,7 +229,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
 
   it("a schedule armed before the engine is live sweeps again once sync reaches live", async () => {
     const stores = hookedStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory });
+    const first = await ownerCommunity({ databaseFactory: stores.factory });
     // Serve only the non-channel wraps, so nothing but a purge opens the channel store of the rebuilt engine.
     const planes = (first.community as unknown as { keys: ConcordKeys }).keys.planes;
     first.net.setEvents(first.net.published.filter((wrap) => planes.get(wrap.pubkey)?.type !== "channel"));
@@ -247,7 +245,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       pool: first.net.pool,
       eventStore: store,
       relays: ["wss://fake"],
-      storeFactory: stores.factory,
+      databaseFactory: stores.factory,
       pinUpkeep: false,
     });
     try {
@@ -277,7 +275,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
 
   it("a scheduled sweep never overlaps another sweep", async () => {
     const stores = hookedStores();
-    const { community, store, generalId } = await ownerCommunity({ storeFactory: stores.factory });
+    const { community, store, generalId } = await ownerCommunity({ databaseFactory: stores.factory });
     try {
       community.channelStore(generalId);
       await settle();
@@ -439,7 +437,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
 
   it("a failed scheduled sweep is reported as expiration-purge and the next tick retries", async () => {
     const stores = hookedStores();
-    const { community, store, generalId } = await ownerCommunity({ storeFactory: stores.factory });
+    const { community, store, generalId } = await ownerCommunity({ databaseFactory: stores.factory });
     const seen: ConcordDiagnostic[] = [];
     const subscription = community.diagnostics$.subscribe((d) => seen.push(d));
     try {

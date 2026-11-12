@@ -1,22 +1,22 @@
 # Storage and media
 
 `ConcordClient` stays I/O-agnostic through three injectable interfaces. `storage` is a key/value store for membership
-state and cursors, `storeFactory` creates the per-plane caches of decrypted rumors, and `uploader` encrypts and uploads
-media. This page explains what each one holds, what to protect, and how to write your own.
+state and cursors, `databaseFactory` supplies per-plane databases for decrypted rumors, and `uploader` encrypts and
+uploads media. This page explains what each one holds, what to protect, and how to write your own.
 
 ```ts
 const client = new ConcordClient({
   signer,
   pool,
   storage, // ConcordStorage: membership + key material mirror, cursors
-  storeFactory, // ConcordStoreFactory: per-plane rumor caches
+  databaseFactory, // ConcordDatabaseFactory: per-plane rumor databases
   uploader, // ConcordUploader: encrypt + upload attachments and community images
 });
 ```
 
 All three options are optional, and the same three options exist on `ConcordCommunityOptions`. `ConcordClient` passes
-its `storage`, `uploader` and `storeFactory` through to every community it starts. A standalone `ConcordCommunity` uses
-`storage` only for pending Refounding records; the membership mirror and dismissed Direct Invites are written by
+its `storage`, `uploader` and `databaseFactory` through to every community it starts. A standalone `ConcordCommunity`
+uses `storage` only for pending Refounding records; the membership mirror and dismissed Direct Invites are written by
 `ConcordClient`. The options are typed by the interfaces below, which are exported from `@applesauce/concord` and
 `@applesauce/concord/client`.
 
@@ -29,7 +29,7 @@ its `storage`, `uploader` and `storeFactory` through to every community it start
 - `PendingRefoundingStore`: self-encrypted, durable record of an in-progress Refounding. Used internally.
 - `MAX_CHANNEL_CACHE`: `300`. A suggested limit on cached rumors per channel. The engine does not enforce it.
 - `CachedEntry`, `CachePlane`: types describing a decoded-rumor cache entry. The engine does not use them.
-- `ConcordStorage`, `ConcordStoreFactory`, `ConcordRumorStore`, `ConcordUploader`, `ConcordUploadOptions`,
+- `ConcordStorage`, `ConcordDatabaseFactory`, `ConcordRumorStore`, `ConcordUploader`, `ConcordUploadOptions`,
   `ConcordUploadProgress`: the interfaces covered below.
 
 **Default:** if you omit `storage`, the client uses `defaultStorage()`. In a browser, that means **plaintext
@@ -315,18 +315,52 @@ Rules for any implementation:
   broken storage therefore means no offline start rather than a crash. A failure while persisting a key change is
   different: it propagates, and the new key is not adopted.
 
-## Rumor stores: `ConcordStoreFactory`
+## Browser IndexedDB
+
+Use the built-in account-scoped factory to persist decrypted rumors in a browser:
+
+```ts
+import { ConcordClient, createIndexedDBDatabaseFactory } from "@applesauce/concord/client";
+
+const databaseFactory = createIndexedDBDatabaseFactory(await signer.getPublicKey());
+const client = new ConcordClient({ signer, databaseFactory });
+await client.start();
+
+// At account teardown, release clients before their database connections.
+client.dispose();
+await databaseFactory.close();
+```
+
+The factory returns database adapters synchronously and opens IndexedDB lazily. It uses `nostr-idb`'s schema and indexed
+queries, with a separate database for each account/community/plane tuple. All planes persist by default, including
+private channels discovered later. An optional `{ prefix: "my-app:concord:rumors:v1" }` separates applications sharing
+an origin; use the same prefix and account to reopen history after a reload. Public keys are normalized to lowercase.
+
+`close()` waits for pending operations and closes connections without erasing data. The closed factory and its adapters
+cannot be reused; create a new factory to reconnect. Disposing a community only releases its reactive stores and leaves
+the factory usable for other communities. Browser version-change requests release old connections automatically.
+
+Writes resolve after their transaction completes. Replaceable versions and deletion inputs are retained for Concord's
+folds; filtering and removal stay within the selected partition. Queries support ids, authors, kinds, tags, time ranges
+and per-filter limits, including empty filters for a full history; full-text `search` is unsupported and returns no
+rows. The adapter does not broadcast cross-tab changes into another tab's reactive stores.
+
+This is plaintext device storage, not encryption at rest. The browser controls quota and eviction; failures reject the
+database operation. Original authenticated seals/wraps are not included in rumor-field persistence (see
+[Control history and verification](#control-history-and-verification)).
+
+## Rumor databases: `ConcordDatabaseFactory`
 
 ```ts
 type ConcordRumorStore = RumorStore | AsyncRumorStore; // from applesauce-core
-type ConcordStoreFactory = (communityId: string, planeKey: string) => ConcordRumorStore;
+type ConcordDatabaseFactory = (communityId: string, planeKey: string) => IAsyncEventDatabase<Rumor> | undefined;
 ```
 
-Each community keeps one rumor store per plane. The factory is called the first time each plane is needed, and the
-result lives until the community is disposed. The default factory is `() => new RumorStore()`, which keeps everything in
-memory, so history is synced again from relays after every reload. The community's state observations and
-`channelTimeline` run on these stores (see [Client](./client)), and `community.controlStore`, `community.guestbookStore`
-and `community.channelStore(id)` expose them.
+Each community constructs and keeps one rumor store per plane. The factory is called the first time each plane is
+needed, and Concord wraps its database in an `AsyncRumorStore`. Omitting the factory or returning `undefined` creates an
+in-memory `RumorStore`, so history is synced again from relays after every reload. The community's state observations
+and `channelTimeline` run on these stores (see [Client](./client)), and `community.controlStore`,
+`community.guestbookStore` and `community.channelStore(id)` expose them.
 
 The `planeKey` values are:
 
@@ -339,27 +373,35 @@ The `planeKey` values are:
 - `dissolved`: the owner's Dissolution tombstone, if any.
 - `rekey`: root rekey events, used to follow Refoundings.
 
-To keep history across reloads, return an `AsyncRumorStore` backed by an `IAsyncEventDatabase<Rumor>` from
-applesauce-core:
+To keep history across reloads, return an `IAsyncEventDatabase<Rumor>` from applesauce-core:
 
 ```ts
-import { AsyncRumorStore, type IAsyncEventDatabase, RumorStore } from "applesauce-core";
+import type { IAsyncEventDatabase } from "applesauce-core";
 import type { Rumor } from "applesauce-core/helpers/event";
-import type { ConcordStoreFactory } from "@applesauce/concord";
+import type { ConcordDatabaseFactory } from "@applesauce/concord";
 
 declare function openRumorDatabase(name: string): IAsyncEventDatabase<Rumor>; // your IndexedDB/SQLite adapter
+declare const accountPubkey: string;
 
-const storeFactory: ConcordStoreFactory = (communityId, planeKey) => {
+const databaseFactory: ConcordDatabaseFactory = (communityId, planeKey) => {
   // Persist chat. Keep the small protocol planes in memory, since they re-sync quickly.
   if (planeKey === "channels" || planeKey.startsWith("channel:")) {
-    return new AsyncRumorStore({ database: openRumorDatabase(`concord/${communityId}/${planeKey}`) });
+    return openRumorDatabase(`concord/${accountPubkey}/${communityId}/${planeKey}`);
   }
-  return new RumorStore();
+  return undefined;
 };
 ```
 
 Things to know:
 
+- **The app owns the databases; Concord owns the stores.** Community disposal releases reactive stores, without closing
+  app-owned database connections or erasing data. Reopening a community creates fresh stores over the same partitions.
+- **Partition every operation by account, community and plane.** A shared physical connection is fine, but each adapter
+  must isolate reads, writes and removals. Capture the account in the factory closure.
+- **The factory returns synchronously.** Open connections before constructing the client, or return an adapter whose
+  async methods await initialization internally; the factory itself cannot return a promise.
+- **Migration:** replace `storeFactory` with `databaseFactory` and return the database previously passed to
+  `new AsyncRumorStore({ database })`; return `undefined` where you previously returned `new RumorStore()`.
 - **Stored rumors are decrypted plaintext.** They are the message bodies themselves, plus `imeta` tags that hold
   per-file decryption keys. A persistent rumor database is as sensitive as the messages, so encrypt it at rest if the
   device is not trusted.
@@ -391,10 +433,10 @@ the timer itself.
 What the engine sweeps:
 
 - The store of every channel the community still lists, public or private. That includes private channels you left with
-  `leaveChannel`, whose history stays in place, and stores your `storeFactory` persisted in an earlier session: the
+  `leaveChannel`, whose history stays in place, and databases your `databaseFactory` used in an earlier session: the
   engine opens them through the factory to sweep them, even if nothing else opened them this session. After a restart a
-  private channel you left looks the same as one you never held, so a purge also asks `storeFactory` for the store of a
-  private channel you never held, and may create an empty one; keep store creation cheap or lazy if that matters.
+  private channel you left looks the same as one you never held, so a purge also asks `databaseFactory` for the database
+  of a private channel you never held, and may create an empty one; keep store creation cheap or lazy if that matters.
 - The shared wrap cache for those channels, decrypted with every key the engine holds: the current epoch, the
   community's held roots and a private channel's held epochs.
 - The expired messages a channel store already held, when the store opens: the first `channelStore(id)` or
@@ -405,7 +447,7 @@ What the engine sweeps:
 
 What your app must sweep:
 
-- Caches outside `storeFactory` that mirror decrypted messages, such as search indexes, notification previews and
+- Caches outside `databaseFactory` that mirror decrypted messages, such as search indexes, notification previews and
   exports.
 - The stores of deleted channels, which the engine never opens.
 - The channel stores of communities you left, were removed from or were excluded from by a Refounding: the client
@@ -553,7 +595,7 @@ const client = new ConcordClient({
   pool: new RelayPool(),
   eventStore: new EventStore(),
   storage: encryptedStorage(Storage.defaultStorage(), atRestKey),
-  storeFactory,
+  databaseFactory,
   uploader: blossomUploader,
   relays: ["wss://relay.example.com"],
 });

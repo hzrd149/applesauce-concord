@@ -92,9 +92,11 @@ The engine. Grouped by purpose:
 - **Relay authentication**: `StreamSigners`, a per-scope map of held stream keys that answers NIP-42 challenges only for
   the wrap addresses it holds signers for.
 - **`Storage` namespace**: `memoryStorage()`, `defaultStorage()` (wrapped `localStorage`, else memory),
-  `MAX_CHANNEL_CACHE`, and the adapter types. `ConcordStorage`, `ConcordStoreFactory`, `ConcordRumorStore`,
+  `MAX_CHANNEL_CACHE`, and the adapter types. `ConcordStorage`, `ConcordDatabaseFactory`, `ConcordRumorStore`,
   `ConcordUploader`, `ConcordUploadOptions` and `ConcordUploadProgress` are also exported as top-level types. See
   [storage](../guide/storage).
+- **`createIndexedDBDatabaseFactory(accountPubkey, options?)`**: browser rumor persistence partitioned by account,
+  community and plane, with explicit `close()`; see [Browser IndexedDB](../guide/storage#browser-indexeddb).
 - **Types**: options and views for each engine (`ConcordClientOptions`, `ConcordCommunityOptions`,
   `ConcordSendMessageOptions`, `ChannelView`, `ConcordPrivateChannelOptions`, `ConcordCommunityAdminOptions`,
   `ConcordPurgeScheduleOptions`, `CreateChannelOptions`, `EditionHead`, `BanMembersOptions`, `BanMembersResult`,

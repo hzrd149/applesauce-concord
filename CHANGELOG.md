@@ -7,11 +7,15 @@ communities on Nostr with applesauce v7. It replaces the unpublished npm package
 
 ### Changed (major)
 
+- Replaced `storeFactory` with `databaseFactory` on clients and communities so apps supply database partitions while
+  Concord constructs and manages rumor stores.
 - Removed the `/models` entrypoint and root `Models` namespace; use client, community and channel observations for
   reactive reads.
 
 ### Added (minor)
 
+- `createIndexedDBDatabaseFactory()` provides account-scoped browser rumor persistence with isolated community/plane
+  databases, retained history and explicit connection teardown.
 - `ConcordCommunity.getChannel()` and `channels$` provide stable channel objects with reactive messages, metadata, pins
   and scoped actions, using shared public storage and app-configurable private stores; metadata records are available
   through `channelViews$`.
@@ -39,7 +43,7 @@ communities on Nostr with applesauce v7. It replaces the unpublished npm package
 - Voice and video call presence helpers for apps that build calls on the CORD-07 key and transport primitives.
 - Background failures, such as a publish no relay accepted, are reported as typed values on `diagnostics$` instead of
   being printed, and actions that cannot proceed safely reject with named error classes.
-- Pluggable `storage`, per-channel `storeFactory` caches and a media `uploader`, with in-memory and `localStorage`
+- Pluggable `storage`, per-plane `databaseFactory` caches and a media `uploader`, with in-memory and `localStorage`
   storage built in.
 - Works alongside other Concord clients such as Armada, including their invites, Direct Invites, Community Lists,
   rotations and moderation.

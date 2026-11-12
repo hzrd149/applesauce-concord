@@ -23,7 +23,7 @@ import {
   takeUntil,
   timeout,
 } from "rxjs";
-import { type Debugger, EventStore, mapEventsToTimeline, RumorStore } from "applesauce-core";
+import { AsyncRumorStore, type Debugger, EventStore, mapEventsToTimeline, RumorStore } from "applesauce-core";
 import { TimelineModel } from "applesauce-core/models";
 import {
   type EventTemplate,
@@ -174,9 +174,9 @@ import type { BanMembersOptions, BanMembersResult } from "./administration/banli
 import { ConcordPrivateChannel } from "./channels/private-channel.ts";
 import { CommunityMessaging, type ConcordSendMessageOptions } from "./channels/messaging.ts";
 import {
+  type ConcordDatabaseFactory,
   type ConcordRumorStore,
   type ConcordStorage,
-  type ConcordStoreFactory,
   type ConcordUploader,
   defaultStorage,
   PendingRefoundingStore,
@@ -215,8 +215,8 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
    *  Never persisted or counted toward Refounding quorum, which uses only
    *  normalized, deduplicated protocol relays. */
   extraRelays?: ExtraRelaysOption;
-  /** Per-plane store factory (persistent cache). Defaults to in-memory stores. */
-  storeFactory?: ConcordStoreFactory;
+  /** App-owned per-plane databases; omitted or undefined partitions use in-memory stores. */
+  databaseFactory?: ConcordDatabaseFactory;
   /** Durable storage for protected in-flight Refounding operations. */
   storage?: ConcordStorage;
   /** Persists replacement material and refreshes the Community List. Base transitions
@@ -405,7 +405,7 @@ export class ConcordCommunity {
   private readonly eventStore: EventStore;
   private readonly uploader?: ConcordCommunityOptions["uploader"];
   private readonly defaultRelays: string[];
-  private readonly storeFactory: ConcordStoreFactory;
+  private readonly databaseFactory?: ConcordDatabaseFactory;
   private readonly pendingRefounding: PendingRefoundingStore;
   private readonly onMaterialChange?: (material: JoinMaterial) => void | Promise<void>;
   private readonly onRemoved?: (communityId: string) => void;
@@ -504,7 +504,7 @@ export class ConcordCommunity {
     this.eventStore = options.eventStore ?? new EventStore();
     this.uploader = options.uploader;
     this.defaultRelays = options.relays?.length ? options.relays : STOCK_RELAYS;
-    this.storeFactory = options.storeFactory ?? (() => new RumorStore());
+    this.databaseFactory = options.databaseFactory;
     this.storage = options.storage ?? defaultStorage();
     this.pendingRefounding = new PendingRefoundingStore(
       this.storage,
@@ -1148,7 +1148,8 @@ export class ConcordCommunity {
   private storeFor(planeKey: string, rewire = true): ConcordRumorStore {
     let store = this.stores.get(planeKey);
     if (!store) {
-      store = this.storeFactory(this.communityId, planeKey);
+      const database = this.databaseFactory?.(this.communityId, planeKey);
+      store = database === undefined ? new RumorStore() : new AsyncRumorStore({ database });
       this.stores.set(planeKey, store);
       if (planeKey.startsWith("channel:")) this.expiry.hydrate(planeKey.slice("channel:".length), store);
       else if (planeKey === "channels") this.expiry.hydrate("channels", store);

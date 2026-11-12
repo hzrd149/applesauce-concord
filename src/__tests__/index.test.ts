@@ -11,9 +11,16 @@ import * as factories from "../factories/index.ts";
 import * as casts from "../casts/index.ts";
 import * as client from "../client/index.ts";
 import type { ConcordMemberships, ConcordPurgeScheduleOptions } from "../client/index.ts";
+import type { ConcordDatabaseFactory as RootDatabaseFactory } from "../index.ts";
+import type { ConcordDatabaseFactory } from "../client/index.ts";
 
 describe("concord exports", () => {
-  it("root barrel exports exactly its 49 pinned symbols", () => {
+  it("exports the database factory type through root and client barrels", () => {
+    const factory: ConcordDatabaseFactory = () => undefined;
+    const rootFactory: RootDatabaseFactory = factory;
+    expect(rootFactory("community", "control")).toBeUndefined();
+  });
+  it("root barrel exports exactly its 50 pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",
       "BanMembersError",
@@ -54,6 +61,7 @@ describe("concord exports", () => {
       "bundleMatchesHeld",
       "channelLiveAuthors",
       "communityListFragmentIndex",
+      "createIndexedDBDatabaseFactory",
       "decodeReceivedWrap",
       "evaluateCommonRelayCoverage",
       "logger",
@@ -408,7 +416,7 @@ describe("concord exports", () => {
 
   // Rotation and revocation internals stay unexported (only the revocation error class is public). Receive validation and
   // publication evidence are deliberate public consumer contracts.
-  it("client barrel exports exactly its 41 pinned symbols", () => {
+  it("client barrel exports exactly its 42 pinned symbols", () => {
     expect(Object.keys(client).sort()).toEqual([
       "BanMembersError",
       "BanlistHeadChangedError",
@@ -442,6 +450,7 @@ describe("concord exports", () => {
       "bundleMatchesHeld",
       "channelLiveAuthors",
       "communityListFragmentIndex",
+      "createIndexedDBDatabaseFactory",
       "decodeReceivedWrap",
       "evaluateCommonRelayCoverage",
       "planeStoreKey",

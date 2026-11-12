@@ -2198,7 +2198,7 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       eventStore: store,
       storage,
       relays: ["wss://fake"],
-      storeFactory: () => {
+      databaseFactory: () => {
         throw new Error("store factory boom");
       },
     });

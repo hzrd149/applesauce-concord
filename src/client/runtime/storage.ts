@@ -1,6 +1,7 @@
 // Pluggable persistence + media upload for ConcordClient.
 
-import type { AsyncRumorStore, RumorStore } from "applesauce-core";
+import type { AsyncRumorStore, IAsyncEventDatabase, RumorStore } from "applesauce-core";
+import type { Rumor } from "applesauce-core/helpers/event";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
@@ -50,12 +51,17 @@ export interface ConcordUploadOptions {
  *  {@link AsyncRumorStore} backed by an async event database. */
 export type ConcordRumorStore = RumorStore | AsyncRumorStore;
 
-/** Creates a {@link ConcordRumorStore} for a community — the persistent
- *  cache seam. Return an {@link AsyncRumorStore} backed by an async event database to
- *  persist decrypted rumors across reloads; the default is a fresh in-memory
- *  {@link RumorStore}. The `channels` key holds public-channel inputs together;
- *  `channel:<id>` holds a private channel independently. Control and guestbook use their own keys. */
-export type ConcordStoreFactory = (communityId: string, planeKey: string) => ConcordRumorStore;
+/** Supplies an isolated database partition for decrypted rumors, or `undefined` for an in-memory store.
+ * Concord constructs and disposes the reactive stores; the app owns database connections and data retention.
+ * Return an adapter synchronously: initialize connections beforehand or await readiness inside adapter methods.
+ * Capture the account namespace in the factory and isolate every read, write and removal by community and plane.
+ * Keys are `control`, `guestbook@<epoch>`, `channels` (shared public chat), `channel:<id>` (private chat),
+ * `dissolved` and `rekey`. Reopening a community must reconnect to the same durable partitions.
+ */
+export type ConcordDatabaseFactory = (
+  communityId: string,
+  planeKey: string,
+) => IAsyncEventDatabase<Rumor> | undefined;
 
 /** Async key/value storage for Concord membership/key material and sync cursors. */
 export interface ConcordStorage {

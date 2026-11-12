@@ -135,7 +135,7 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
   and saves run one step at a time per `start()`. A `start()` that rejects leaves the client stopped; call it again.
 - Render Chat through the community/private-channel timeline to enforce signed expiration and timer-notice authority.
   For physical local cleanup opt in with `client.schedulePurge()` (or `community.schedulePurge()`) and keep the returned
-  disposer; sweep caches outside `storeFactory` yourself (see [Expired messages](./guide/storage#expired-messages)).
+  disposer; sweep caches outside `databaseFactory` yourself (see [Expired messages](./guide/storage#expired-messages)).
   Watch `expiration-purge` on `diagnostics$`.
 - Render pins through `pins$`/`pins()` and never present `VerifiedPin.edit` as proof bytes; republish `entry`. Build
   `setPins` input only from `pins(channelId, { showBanned: true })` (or `pins$` with that option), never from a default

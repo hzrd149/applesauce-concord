@@ -25,13 +25,18 @@ export * as Storage from "./runtime/storage.ts";
 // Export types referenced by public options explicitly for `deno doc`;
 // namespace exports alone do not make them public. No runtime exports are added.
 export type {
+  ConcordDatabaseFactory,
   ConcordRumorStore,
   ConcordStorage,
-  ConcordStoreFactory,
   ConcordUploader,
   ConcordUploadOptions,
   ConcordUploadProgress,
 } from "./runtime/storage.ts";
+export {
+  type ConcordIndexedDBDatabaseFactory,
+  type ConcordIndexedDBOptions,
+  createIndexedDBDatabaseFactory,
+} from "./storage/indexeddb.ts";
 export * from "./sync/sync.ts";
 /** Verified receive boundaries for manual consumers before retaining wire events or decoded rumors. */
 export { decodeReceivedWrap, verifyReceiveEnvelope } from "./sync/receive.ts";

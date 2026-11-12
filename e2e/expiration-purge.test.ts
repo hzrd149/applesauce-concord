@@ -4,7 +4,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { firstValueFrom } from "rxjs";
-import { AsyncRumorStore, EventStore, RumorStore } from "applesauce-core";
+import { EventStore } from "applesauce-core";
 import { ChatMessageFactory } from "applesauce-common/factories";
 import { getEventHash, type NostrEvent, type Rumor } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
@@ -31,7 +31,7 @@ import { rumorExpiration } from "../src/helpers/expiration.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
-import { type ConcordStoreFactory, memoryStorage } from "../src/client/runtime/storage.ts";
+import { type ConcordDatabaseFactory, memoryStorage } from "../src/client/runtime/storage.ts";
 import {
   type AsyncMemoryDatabase,
   asyncMemoryDatabase,
@@ -186,10 +186,10 @@ describe("forged outer expiration tags (CORD-08 §2, D-06)", () => {
   });
 });
 
-/** A `ConcordStoreFactory` that persists every channel plane in a shared in-memory async database. */
+/** A `ConcordDatabaseFactory` that persists every channel plane in a shared in-memory async database. */
 interface PersistentStores {
   /** The factory to hand to a community; each `channel:` key gets an `AsyncRumorStore` over one database per key. */
-  factory: ConcordStoreFactory;
+  factory: ConcordDatabaseFactory;
   /** The database behind a channel's persistent store, created on first use. */
   database(channelId: string): AsyncMemoryDatabase;
   /** Every plane key the factory has been asked for, in order. */
@@ -210,9 +210,9 @@ function persistentStores(): PersistentStores {
     }
     return db;
   };
-  const factory: ConcordStoreFactory = (_communityId, planeKey) => {
+  const factory: ConcordDatabaseFactory = (_communityId, planeKey) => {
     requested.push(planeKey);
-    if (planeKey !== "channels" && !planeKey.startsWith("channel:")) return new RumorStore();
+    if (planeKey !== "channels" && !planeKey.startsWith("channel:")) return undefined;
     const channelId = planeKey === "channels" ? "channels" : planeKey.slice("channel:".length);
     const db = database(channelId);
     const reads = {
@@ -220,7 +220,7 @@ function persistentStores(): PersistentStores {
       getTimeline: (filters: Parameters<AsyncMemoryDatabase["getTimeline"]>[0]) =>
         failing.has(channelId) ? Promise.reject(new Error("disk read failed")) : db.getTimeline(filters),
     };
-    return new AsyncRumorStore({ database: reads });
+    return reads;
   };
   return { factory, database, requested, failing };
 }
@@ -247,7 +247,7 @@ const nowSeconds = (): number => Math.floor(Date.now() / 1000);
  */
 async function restarted(
   first: { community: ConcordCommunity; net: FakeRelayPool; signer: ISigner; pubkey: string },
-  options: { storeFactory: ConcordStoreFactory; eventStore: EventStore; serve: "all" | "non-channel" },
+  options: { databaseFactory: ConcordDatabaseFactory; eventStore: EventStore; serve: "all" | "non-channel" },
 ): Promise<ConcordCommunity> {
   const material = first.community.material;
   const planes = (first.community as unknown as { keys: ConcordKeys }).keys.planes;
@@ -264,7 +264,7 @@ async function restarted(
     pool: first.net.pool,
     eventStore: options.eventStore,
     relays: ["wss://fake"],
-    storeFactory: options.storeFactory,
+    databaseFactory: options.databaseFactory,
     pinUpkeep: false,
   });
   await community.start();
@@ -315,9 +315,9 @@ async function withTimeAhead<T>(ms: number, body: () => Promise<T>): Promise<T> 
 describe("purge reach (EXP-01, CORD-08 §3)", () => {
   it("purge sweeps a persistent channel store never opened this session", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = new EventStore();
-    const community = await restarted(first, { storeFactory: stores.factory, eventStore, serve: "non-channel" });
+    const community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "non-channel" });
     try {
       const { generalId, pubkey } = first;
       const db = stores.database("channels");
@@ -351,7 +351,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
 
   it("purge judges expiry on the injected duty clock (D-07)", async () => {
     const stores = persistentStores();
-    const { community, store, generalId } = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const { community, store, generalId } = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     try {
       await community.setMessageExpiration(60);
       await settle();
@@ -377,7 +377,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
 
   it("purge sweeps the store of a private channel the user left (D-18)", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = first.store;
     let community: ConcordCommunity | undefined;
     try {
@@ -393,7 +393,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
       expect((await db.getTimeline({ kinds: [9] })).map((r) => r.content)).toContain("left behind");
       const expiry = rumorExpiration((await db.getTimeline({ kinds: [9] }))[0])!;
 
-      community = await restarted(first, { storeFactory: stores.factory, eventStore, serve: "all" });
+      community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "all" });
       useDutyClock(community, clockAt(expiry + 120));
       // Non-vacuity: a purge that skips channels whose key is no longer held leaves this row in the database.
       expect(await community.purgeExpiredMessages()).toBeGreaterThanOrEqual(1);
@@ -408,7 +408,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
 
   it("purge removes expired wraps under an older private epoch after a restart (D-02, D-18)", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = first.store;
     let community: ConcordCommunity | undefined;
     try {
@@ -430,7 +430,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
       await first.community.rotateChannel(id, { keep: [first.pubkey] });
       await settle();
 
-      community = await restarted(first, { storeFactory: stores.factory, eventStore, serve: "all" });
+      community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "all" });
       // Precondition: a fresh derive holds only the current private epoch, while the shared EventStore keeps the wrap.
       const fresh = (community as unknown as { keys: ConcordKeys }).keys.planes;
       expect(fresh.has(oldWrap.pubkey)).toBe(false);
@@ -450,7 +450,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
 
   it("purge never opens a deleted channel's store (D-03)", async () => {
     const stores = persistentStores();
-    const { community, store } = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const { community, store } = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     try {
       const id = await community.createChannel("gone");
       await community.deleteChannel(id);
@@ -469,7 +469,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
   it("a failing channel store is reported as expiration-purge and the sweep continues", async () => {
     const stores = persistentStores();
     const { community, store, generalId, pubkey } = await ownerCommunity({
-      storeFactory: stores.factory,
+      databaseFactory: stores.factory,
       pinUpkeep: false,
     });
     const reports: ConcordDiagnostic[] = [];
@@ -502,19 +502,19 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
 
   it("a store factory that throws for one channel is reported with its id and the other channels are still swept", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const sideId = await first.community.createChannel("side", { private: true });
     await settle();
     await first.community.leaveChannel(sideId);
     let broken = "";
-    const factory: ConcordStoreFactory = (communityId, planeKey) => {
+    const factory: ConcordDatabaseFactory = (communityId, planeKey) => {
       if (planeKey === (broken === first.generalId ? "channels" : `channel:${broken}`)) {
         throw new Error("store factory failed");
       }
       return stores.factory(communityId, planeKey);
     };
     const eventStore = new EventStore();
-    const community = await restarted(first, { storeFactory: factory, eventStore, serve: "non-channel" });
+    const community = await restarted(first, { databaseFactory: factory, eventStore, serve: "non-channel" });
     const reports: ConcordDiagnostic[] = [];
     const sub = community.diagnostics$.subscribe((report) => reports.push(report));
     try {
@@ -606,7 +606,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
 
   it("purge after dispose resolves 0 and opens no store", async () => {
     const stores = persistentStores();
-    const { community, store } = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const { community, store } = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     try {
       community.dispose();
       stores.requested.length = 0;
@@ -675,9 +675,9 @@ async function closeAll(
 describe("cache hydration (EXP-02, CORD-08 §3)", () => {
   it("an expired cached rumor is never displayed and is removed from the database when its store opens", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = new EventStore();
-    const community = await restarted(first, { storeFactory: stores.factory, eventStore, serve: "non-channel" });
+    const community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "non-channel" });
     try {
       const { generalId, pubkey } = first;
       const db = stores.database("channels");
@@ -716,9 +716,9 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
 
   it("live cached rumors and timer notices survive the open-time sweep", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = new EventStore();
-    const community = await restarted(first, { storeFactory: stores.factory, eventStore, serve: "non-channel" });
+    const community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "non-channel" });
     try {
       const { generalId, pubkey } = first;
       const db = stores.database("channels");
@@ -751,7 +751,7 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
 
   it("a private channel's cached expired rumor is removed when its engine opens the store", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = first.store;
     let community: ConcordCommunity | undefined;
     try {
@@ -768,7 +768,7 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
       );
       db.mem.add(expired);
 
-      community = await restarted(first, { storeFactory: stores.factory, eventStore, serve: "all" });
+      community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "all" });
       await settle();
 
       // Non-vacuity: without the open-time sweep the private engine opens the store and leaves the row on disk.
@@ -783,9 +783,9 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
 
   it("purge counts rows the open-time sweep removed", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = new EventStore();
-    const community = await restarted(first, { storeFactory: stores.factory, eventStore, serve: "non-channel" });
+    const community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "non-channel" });
     try {
       const { generalId, pubkey } = first;
       const db = stores.database("channels");
@@ -812,9 +812,9 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
     // Counts the expiry sweep's full-timeline reads. The observed-authors fold reads the same filter when a store joins
     // it, so a read counts as a sweep only when it comes from the expiration module.
     const sweeps = new Map<string, number>();
-    const factory: ConcordStoreFactory = (communityId, planeKey) => {
+    const factory: ConcordDatabaseFactory = (communityId, planeKey) => {
       const store = inner.factory(communityId, planeKey);
-      if (!planeKey.startsWith("channel:")) return store;
+      if (!store || !planeKey.startsWith("channel:")) return store;
       const original = store.getTimeline.bind(store);
       store.getTimeline = ((filters: Parameters<typeof original>[0]) => {
         if (JSON.stringify(filters) === "[{}]" && new Error().stack?.includes("expiration-purge.ts")) {
@@ -824,7 +824,7 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
       }) as typeof store.getTimeline;
       return store;
     };
-    const { community, store } = await ownerCommunity({ storeFactory: factory, pinUpkeep: false });
+    const { community, store } = await ownerCommunity({ databaseFactory: factory, pinUpkeep: false });
     try {
       sweeps.clear();
       const fresh = "ab".repeat(32);
@@ -853,9 +853,9 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
   it("a failing open-time sweep is reported as expiration-purge with the channel id and never thrown", async () => {
     const inner = persistentStores();
     // Only the sweep's own read fails: the observed-authors fold reads the same store and would otherwise error too.
-    const factory: ConcordStoreFactory = (communityId, planeKey) => {
+    const factory: ConcordDatabaseFactory = (communityId, planeKey) => {
       const store = inner.factory(communityId, planeKey);
-      if (!planeKey.startsWith("channel:")) return store;
+      if (!store || !planeKey.startsWith("channel:")) return store;
       const original = store.getTimeline.bind(store);
       store.getTimeline =
         ((filters: Parameters<typeof original>[0]) =>
@@ -864,7 +864,7 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
             : original(filters)) as typeof store.getTimeline;
       return store;
     };
-    const { community, store } = await ownerCommunity({ storeFactory: factory, pinUpkeep: false });
+    const { community, store } = await ownerCommunity({ databaseFactory: factory, pinUpkeep: false });
     const reports: ConcordDiagnostic[] = [];
     const sub = community.diagnostics$.subscribe((report) => reports.push(report));
     try {
@@ -887,7 +887,7 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
 
   it("retained deletion tombstones survive purge and hydration and a purged target is never resurrected (D-15)", async () => {
     const stores = persistentStores();
-    const first = await ownerCommunity({ storeFactory: stores.factory, pinUpkeep: false });
+    const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = new EventStore();
     let community: ConcordCommunity | undefined;
     try {
@@ -928,7 +928,7 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
       })!;
       expect(targetWrap).toBeDefined();
 
-      community = await restarted(first, { storeFactory: stores.factory, eventStore, serve: "non-channel" });
+      community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "non-channel" });
       community.channelStore(generalId);
       await settle();
       expect(await tombstones()).toBe(3);
