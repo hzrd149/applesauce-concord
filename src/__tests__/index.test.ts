@@ -14,7 +14,7 @@ import * as client from "../client/index.ts";
 import type { ConcordMemberships, ConcordPurgeScheduleOptions } from "../client/index.ts";
 
 describe("concord exports", () => {
-  it("root barrel exports exactly its 46 pinned symbols", () => {
+  it("root barrel exports exactly its 49 pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",
       "BanMembersError",
@@ -26,6 +26,7 @@ describe("concord exports", () => {
       "Casts",
       "CommunityListFragments",
       "CommunityListUnknownError",
+      "CommunityRootUnverifiedError",
       "ConcordClient",
       "ConcordClientDisposedError",
       "ConcordClientNotStartedError",
@@ -36,6 +37,7 @@ describe("concord exports", () => {
       "ConcordInviteManager",
       "ConcordPrivateChannel",
       "Factories",
+      "HeldCommunityMismatchError",
       "Helpers",
       "InviteRevocationPublishError",
       "MessageAlreadyExpiredError",
@@ -50,6 +52,7 @@ describe("concord exports", () => {
       "StreamSigners",
       "VSK",
       "buildChain",
+      "bundleMatchesHeld",
       "channelLiveAuthors",
       "communityListFragmentIndex",
       "decodeReceivedWrap",
@@ -65,7 +68,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("helpers barrel exports exactly its 239 pinned symbols", () => {
+  it("helpers barrel exports exactly its 244 pinned symbols", () => {
     expect(Object.keys(helpers).sort()).toEqual([
       "BACKFILL_KINDS",
       "BLOB_POINTER_FIELD_RULES",
@@ -96,6 +99,7 @@ describe("concord exports", () => {
       "INVITE_BUNDLE_MAX_CHANNELS",
       "INVITE_BUNDLE_MAX_HELD_CHANNEL_KEYS",
       "INVITE_BUNDLE_MAX_HELD_ROOTS",
+      "INVITE_BUNDLE_MAX_LABEL_BYTES",
       "INVITE_BUNDLE_MAX_RELAY_URL_LENGTH",
       "INVITE_BUNDLE_MAX_TEXT_LENGTH",
       "INVITE_BUNDLE_RELAY_CAP",
@@ -209,6 +213,7 @@ describe("concord exports", () => {
       "getEditText",
       "getInviteBundle",
       "getInviteBundleContent",
+      "getInviteBundleExpiry",
       "getInviteBundleLocator",
       "getInviteBundlePointer",
       "getInviteBundleVsk",
@@ -224,8 +229,10 @@ describe("concord exports", () => {
       "groupRotations",
       "guestbookGroupKey",
       "hasChannelKey",
+      "hasGenesisAnchor",
       "hasMalformedMs",
       "hasPerm",
+      "inviteBundleExpiryFromSeconds",
       "inviteBundleKey",
       "inviteLinksLocator",
       "isCommunityListUnlocked",
@@ -233,6 +240,7 @@ describe("concord exports", () => {
       "isCurrentStaff",
       "isDirectInviteUnlocked",
       "isDissolution",
+      "isInviteBundleExpired",
       "isInviteBundleRevoked",
       "isInviteBundleUnlocked",
       "isInviteListUnlocked",
@@ -402,7 +410,7 @@ describe("concord exports", () => {
 
   // Rotation and revocation internals stay unexported (only the revocation error class is public). Receive validation and
   // publication evidence are deliberate public consumer contracts.
-  it("client barrel exports exactly its 37 pinned symbols", () => {
+  it("client barrel exports exactly its 40 pinned symbols", () => {
     expect(Object.keys(client).sort()).toEqual([
       "BanMembersError",
       "BanlistHeadChangedError",
@@ -412,6 +420,7 @@ describe("concord exports", () => {
       "COMMUNITY_LIST_EVENT_MAX_BYTES",
       "CommunityListFragments",
       "CommunityListUnknownError",
+      "CommunityRootUnverifiedError",
       "ConcordClient",
       "ConcordClientDisposedError",
       "ConcordClientNotStartedError",
@@ -421,6 +430,7 @@ describe("concord exports", () => {
       "ConcordCommunityListSync",
       "ConcordInviteManager",
       "ConcordPrivateChannel",
+      "HeldCommunityMismatchError",
       "InviteRevocationPublishError",
       "MessageAlreadyExpiredError",
       "MissingChannelKeyError",
@@ -430,6 +440,7 @@ describe("concord exports", () => {
       "Storage",
       "StreamSigners",
       "buildChain",
+      "bundleMatchesHeld",
       "channelLiveAuthors",
       "communityListFragmentIndex",
       "decodeReceivedWrap",

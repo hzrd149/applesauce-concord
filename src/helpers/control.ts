@@ -105,6 +105,32 @@ function parseEdition(d: DecodedEvent): Edition | null {
 }
 
 /**
+ * Whether authenticated Control Plane events carry the genesis anchor that proves a delivered `community_root` belongs
+ * to this Community (CORD-05 §1). Pass only events already opened under the delivered keys. At epoch 0 the anchor is
+ * the owner's own metadata edition (`vsk 0`, `eid` the `community_id`). On a rotated plane compaction may leave no
+ * owner-signed metadata head, so the anchor is a Community-bound metadata edition plus at least one owner-signed
+ * edition. The verdict is drawn from absence: callers must only trust it after a complete read.
+ */
+export function hasGenesisAnchor(
+  material: Pick<JoinMaterial, "community_id" | "owner" | "root_epoch">,
+  events: Iterable<DecodedEvent>,
+): boolean {
+  let metadata = false;
+  let ownerMetadata = false;
+  let ownerEdition = false;
+  for (const event of events) {
+    const edition = parseEdition(event);
+    if (!edition) continue;
+    const byOwner = edition.author === material.owner;
+    const bound = edition.vsk === VSK.METADATA && edition.eid === material.community_id;
+    if (bound) metadata = true;
+    if (bound && byOwner) ownerMetadata = true;
+    if (byOwner) ownerEdition = true;
+  }
+  return material.root_epoch === 0 ? ownerMetadata : metadata && ownerEdition;
+}
+
+/**
  * Eligible per-version winners, highest first. CORD-04 §1 permits a fresh fold
  * to bootstrap the highest authority-verified head despite a dangling ep.
  * Only eligible editions reach this selector; tracking continuity is separate.

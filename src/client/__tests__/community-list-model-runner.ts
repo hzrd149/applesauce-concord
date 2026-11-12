@@ -293,6 +293,7 @@ export async function runModel(run: ModelRun, env: ModelEnv): Promise<ModelTrace
   const worldEvents = () => [...world.entries()].sort(([a], [b]) => a - b).map(([, event]) => event);
 
   const store = new EventStore();
+  for (const anchor of env.pool.anchors) store.add(anchor);
   let inserts = 0;
   const subscriptions: Subscription[] = [store.insert$.subscribe(() => inserts++)];
   const listFilter = [{ kinds: [COMMUNITY_LIST_FRAGMENT_KIND], authors: [pubkey] }];

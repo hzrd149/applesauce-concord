@@ -108,6 +108,8 @@ import {
 } from "../helpers/invite-bundle.ts";
 import { DissolutionFactory } from "../factories/control.ts";
 import { JoinLeaveFactory, KickFactory } from "../factories/guestbook.ts";
+import { JOIN_LEAVE_KIND, JOIN_VERB } from "../helpers/guestbook.ts";
+import { rumorMs } from "../helpers/stream.ts";
 import { InviteBundleFactory } from "../factories/invite-bundle.ts";
 import { DirectInviteFactory } from "../factories/direct-invite.ts";
 import { bindToChannel } from "../operations/channel.ts";
@@ -955,6 +957,35 @@ export class ConcordCommunity {
    *  epoch reads a fresh store; see {@link guestbookPlaneKey}. */
   get guestbookStore(): ConcordRumorStore {
     return this.storeFor(this.guestbookPlaneKey());
+  }
+
+  /**
+   * Re-send our own standing Join, if one stands in the current-epoch Guestbook, instead of minting another (CORD-02 §5:
+   * a client never publishes a Join while one of its own stands, and retries one by re-sending the same signed event).
+   * Resolves `false` when none of ours stands, so the caller publishes a fresh Join. Reads the local Guestbook, so call
+   * it once the engine has synced for a complete answer.
+   */
+  async resendStandingJoin(): Promise<boolean> {
+    await this.terminalReady;
+    const own = await this.guestbookStore.getTimeline([{ kinds: [JOIN_LEAVE_KIND], authors: [this.pubkey] }]);
+    const newest = own.reduce<(typeof own)[number] | undefined>((best, rumor) => {
+      if (!best) return rumor;
+      const order = rumorMs(rumor) - rumorMs(best);
+      return order > 0 || (order === 0 && rumor.id < best.id) ? rumor : best;
+    }, undefined);
+    if (newest?.content.trim() !== JOIN_VERB) return false;
+    const { pk, convKey } = this.keys.guestbook;
+    const wrap = this.eventStore.getByFilters({ kinds: [GIFT_WRAP_KIND], authors: [pk] })
+      .find((event) => decodeWrap(structuredClone(event), convKey)?.rumor.id === newest.id);
+    // A standing Join whose wrap we no longer hold still stands: publish nothing rather than a second Join.
+    if (!wrap) return true;
+    this.assertActive();
+    reportUnacknowledgedPublish(
+      "plane-publish",
+      this.pool.publish(this.transport(), wrap, this.streamPublishOptions(wrap)),
+      (error) => this.diagnostics.report({ stage: "plane-publish", plane: "guestbook", error }),
+    );
+    return true;
   }
 
   /** A channel's raw diagnostic {@link RumorStore}, including banned authors.

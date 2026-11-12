@@ -262,9 +262,10 @@ client.communities$.subscribe((states) => {
   genesis (metadata plus a public `#general` channel) and your Join, then publishes the list. `relays: []` uses the
   client's relays.
 - `joinByLink(url)` (returns `Promise<ConcordCommunity>`): fetches the newest bundle at the link's coordinate, refuses
-  revoked, expired or unverifiable bundles, then joins.
-- `joinByBundle(bundle)` (returns `Promise<ConcordCommunity>`): validates a bundle (for example from a Direct Invite)
-  and joins.
+  revoked, expired or unverifiable bundles, authenticates the delivered root against the community's genesis anchor,
+  then joins.
+- `joinByBundle(bundle)` (returns `Promise<ConcordCommunity>`): validates a bundle (for example from a Direct Invite),
+  authenticates its root and joins.
 - `leave(cid)` (returns `Promise<void>`): publishes your Leave, disposes the engine, tombstones the membership and
   publishes the list. A no-op for unknown ids.
 - `memberships()` (returns `ConcordMemberships`): the current Community List, synchronously (see `memberships$`).
@@ -280,11 +281,19 @@ Behavior worth knowing:
 - **Joins return immediately.** The returned engine has already started, and its epoch walk runs in the background.
   Watch `community.phase$` or `status$` to see when it reaches `"live"`.
 - **Joining twice is safe, and finishes a failed join.** If you're already a member, `joinByLink` and `joinByBundle`
-  re-publish your guestbook Join, save your Community List and return the existing engine. The guestbook keeps one state
-  per member, and the Join keeps the invite attribution of your existing Join (or this invite's when none has arrived),
-  so calling it again finishes a join whose Join never reached the relays.
-- **Join errors** are thrown as `Error`s: the bundle was not found or was revoked, owner verification failed, or the
-  invite expired. There is no membership cap: a Community List that outgrows one fragment is split across several.
+  re-send your standing guestbook Join (the same signed event: a client never publishes a second Join while one of its
+  own stands, CORD-02 §5), or publish one with this invite's attribution when none stands, save your Community List and
+  return the existing engine. Calling it again therefore finishes a join whose Join never reached the relays. The bundle
+  must keep the base you hold (`community_root`, `control_pk`, `root_epoch`), or the call throws
+  `HeldCommunityMismatchError`; a matching one may only add Channel keys you lack.
+- **A new join authenticates the root first.** Before anything is recorded, the owner's genesis metadata edition must
+  open under the delivered keys (CORD-05 §1). An anchor already in the client's event store counts; otherwise the client
+  reads the Control Plane. When no relay completes that read, the plane is empty, or it holds no anchor, the join throws
+  `CommunityRootUnverifiedError` (`reason`: `"unreachable"`, `"empty"` or `"no-anchor"`) and records and publishes
+  nothing, so an offline join of a community you have never seen waits until you can retry online.
+- **Join errors** are thrown as `Error`s: the bundle was not found or was revoked, owner verification failed, the invite
+  expired, the root could not be authenticated, or the bundle does not match a held community. There is no membership
+  cap: a Community List that outgrows one fragment is split across several.
 - **A rejected join or create keeps the membership.** If `joinByLink`, `joinByBundle` or `createNewCommunity` rejects
   after recording the membership (for example, the signer declines to sign your Join), the community stays in
   `communities$` and the local mirror, your Community List is still saved (or held until a relay completes the read),

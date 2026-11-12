@@ -59,21 +59,25 @@ The engine. Grouped by purpose:
   and `community.admin.invites`), `ConcordInviteManager` (the user's Invite List). Direct Invites are read through the
   client's `directInvites$`. See [the client guide](../guide/client), [admin](../guide/admin) and
   [invites](../guide/invites).
-- **Errors and publication evidence**: `MissingChannelKeyError` (send to a private channel you hold no key for),
-  `MessageAlreadyExpiredError` (a send whose message timer ran out before its wrap was finished; nothing was sent; the
-  same class `/helpers` exports), `RequiredPublishError` (no relay acknowledged a publication that requires one; `stage`
-  and `responses` say which step failed and what each relay answered), `InviteRevocationPublishError` (its subclass, for
-  a required invite-revocation stage), `BanMembersError` (a batch ban was refused before anything was published;
-  `failures` lists each member and why), `BanlistRateLimitError` (more than 10 Banlist editions per minute;
-  `retryAfterMs`), `BanlistWriteBlockedError` (a Banlist write would carry or lift a ban the writer does not outrank;
-  `members` and `reason`), `BanlistHeadChangedError` (the Banlist head kept changing during a write; retry),
-  `BanlistReHealError` (reported on `diagnostics$` when an automatic ban re-heal gives up or is blocked, or an unban
-  only holds for this session; `reason` and `members`), `RefoundingPublicationError` (Refounding artifacts not accepted
-  by a relay majority), `CommunityListUnknownError` (a Community List write was refused because no completed read backs
-  it or the newest held fragment is not decrypted), `ConcordClientNotStartedError` (a join, leave or
-  `createNewCommunity` was called while the client was not started, so nothing changed), `ConcordClientDisposedError`
-  (its subclass, thrown by `start()`, those membership changes, `unlockCommunityListFragments()` and the Direct Invite
-  methods after `dispose()`), and `evaluateCommonRelayCoverage(publications, relays)`, the majority check behind it.
+- **Errors and publication evidence**: `CommunityRootUnverifiedError` (a join could not authenticate the delivered root
+  against the community's genesis anchor; `reason` is `"unreachable"`, `"empty"` or `"no-anchor"`; nothing was
+  recorded), `HeldCommunityMismatchError` (a bundle for a community you hold names a different root, `control_pk` or
+  epoch; nothing changed) and `bundleMatchesHeld(held, bundle)` (the check behind it), `MissingChannelKeyError` (send to
+  a private channel you hold no key for), `MessageAlreadyExpiredError` (a send whose message timer ran out before its
+  wrap was finished; nothing was sent; the same class `/helpers` exports), `RequiredPublishError` (no relay acknowledged
+  a publication that requires one; `stage` and `responses` say which step failed and what each relay answered),
+  `InviteRevocationPublishError` (its subclass, for a required invite-revocation stage), `BanMembersError` (a batch ban
+  was refused before anything was published; `failures` lists each member and why), `BanlistRateLimitError` (more than
+  10 Banlist editions per minute; `retryAfterMs`), `BanlistWriteBlockedError` (a Banlist write would carry or lift a ban
+  the writer does not outrank; `members` and `reason`), `BanlistHeadChangedError` (the Banlist head kept changing during
+  a write; retry), `BanlistReHealError` (reported on `diagnostics$` when an automatic ban re-heal gives up or is
+  blocked, or an unban only holds for this session; `reason` and `members`), `RefoundingPublicationError` (Refounding
+  artifacts not accepted by a relay majority), `CommunityListUnknownError` (a Community List write was refused because
+  no completed read backs it or the newest held fragment is not decrypted), `ConcordClientNotStartedError` (a join,
+  leave or `createNewCommunity` was called while the client was not started, so nothing changed),
+  `ConcordClientDisposedError` (its subclass, thrown by `start()`, those membership changes,
+  `unlockCommunityListFragments()` and the Direct Invite methods after `dispose()`), and
+  `evaluateCommonRelayCoverage(publications, relays)`, the majority check behind it.
 - **Sync primitives**: `syncEpochs(ctx, material)` walks every epoch to the tip; `syncEpoch` syncs one; `syncAuthors`
   fetches exact stream addresses and verifies each wrap before retention (NIP-77, then paged REQ);
   `buildChain(material)` splits material into per-epoch material for legacy and split history; `planeStoreKey(info)`

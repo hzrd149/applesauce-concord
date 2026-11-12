@@ -6,7 +6,7 @@ import { PERM, VSK } from "../../types.ts";
 import { EditionFactory } from "../../factories/control.ts";
 import { computeEditionHash } from "../editions.ts";
 import { channelKeyFor, createCommunity } from "../community.ts";
-import { CHANNEL_KEY_STRIPPED_FIELDS, CHANNEL_METADATA_FOLD_RULES, foldControl } from "../control.ts";
+import { CHANNEL_KEY_STRIPPED_FIELDS, CHANNEL_METADATA_FOLD_RULES, foldControl, hasGenesisAnchor } from "../control.ts";
 import { banlistLocator, grantLocator, inviteLinksLocator, pinsLocator } from "../crypto.ts";
 import { resolveStanding } from "../permissions.ts";
 
@@ -1422,4 +1422,31 @@ it("requires current PIN_MESSAGES and an exact authorized Grant citation for sta
   });
   const demoted = foldControl([...events, authorized, decoded(demotion, OWNER, 3000)], genesis.material);
   expect(demoted.controlVerification?.heads.get(eid)?.version).toBe(1);
+});
+
+describe("hasGenesisAnchor (CORD-05 §1)", () => {
+  const owner = "a".repeat(64);
+  const other = "b".repeat(64);
+  const cid = "c".repeat(64);
+  const metadata = (eid: string, author: string) =>
+    EditionFactory.create({ vsk: VSK.METADATA, eid, version: 1, content: "{}" }).then((r) => decoded(r, author));
+  const channel = (author: string) =>
+    EditionFactory.create({ vsk: VSK.CHANNEL, eid: "d".repeat(64), version: 1, content: "{}" }).then((r) =>
+      decoded(r, author)
+    );
+
+  it("at epoch 0 needs the owner's own metadata edition bound to the community", async () => {
+    const material = { community_id: cid, owner, root_epoch: 0 };
+    expect(hasGenesisAnchor(material, [await metadata(cid, owner)])).toBe(true);
+    expect(hasGenesisAnchor(material, [await metadata(cid, other), await channel(owner)])).toBe(false);
+    expect(hasGenesisAnchor(material, [await metadata("e".repeat(64), owner)])).toBe(false);
+    expect(hasGenesisAnchor(material, [])).toBe(false);
+  });
+
+  it("on a rotated plane needs a community-bound metadata edition plus any owner-signed edition", async () => {
+    const material = { community_id: cid, owner, root_epoch: 3 };
+    expect(hasGenesisAnchor(material, [await metadata(cid, other), await channel(owner)])).toBe(true);
+    expect(hasGenesisAnchor(material, [await metadata(cid, other)])).toBe(false);
+    expect(hasGenesisAnchor(material, [await channel(owner)])).toBe(false);
+  });
 });

@@ -13,7 +13,7 @@ import { ConcordClient } from "../src/client/client.ts";
 import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
 import { DirectInviteFactory } from "../src/factories/direct-invite.ts";
 import { buildInviteBundle } from "../src/helpers/invite-bundle.ts";
-import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
+import { createLegacyCommunity, genesisControlWraps } from "../src/helpers/__tests__/test-utils.ts";
 import { fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 import type { ChannelKey, InviteBundle } from "../src/types.ts";
 
@@ -26,7 +26,9 @@ async function directInvite(recipient: string, channels: ChannelKey[] = []) {
   const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Later", relays: ["wss://fake"] });
   const bundle: InviteBundle = { ...buildInviteBundle(genesis.material), channels };
   const wrap = await DirectInviteFactory.create(bundle, recipient, new PrivateKeySigner(ownerKey));
-  return { genesis, bundle, wrap };
+  // CORD-05 §1: the Control Plane wraps a joiner authenticates the delivered root against.
+  const anchor = await genesisControlWraps(genesis, new PrivateKeySigner(ownerKey));
+  return { genesis, bundle, wrap, anchor };
 }
 
 /** A client on a fake pool whose live subscriptions record the relays and filter they were opened with. */
@@ -145,11 +147,12 @@ describe("Direct Invites", () => {
       epoch: 0,
       name: "secret",
     };
-    const { genesis, wrap } = await directInvite(await signer.getPublicKey(), [key]);
+    const { genesis, wrap, anchor } = await directInvite(await signer.getPublicKey(), [key]);
     const cid = genesis.material.community_id;
 
     try {
       await concord.start();
+      for (const event of anchor) store.add(event);
       store.add(wrap);
       await concord.unlockDirectInvite(wrap);
       expect(concord.getCommunity(cid)).toBeUndefined();

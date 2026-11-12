@@ -290,20 +290,30 @@ community.state$.subscribe((state) => console.log("joined", state.metadata?.name
 `joinByLink(url)` verifies before it joins:
 
 1. Parses the link and keeps only safe `wss://` bootstrap relays. If none survive, it uses the client's `relays`.
-2. Fetches kind `33301` from those relays (plus `extraRelays`) for `authors: [linkSigner]`, `#d: [""]`, waiting up to 10
-   seconds.
-3. Discards any returned event that is not at the exact coordinate, since relay filters are not proof. It then picks the
-   newest event (ties go to the lowest id) **before** checking revocation, so a stale relay copy cannot beat a
-   tombstone.
+2. Fetches kind `33301` from those relays (plus `extraRelays`) for `authors: [linkSigner]`, waiting up to 10 seconds.
+   The filter carries no `#d`, because relays index an empty `d` inconsistently (CORD-05 §2).
+3. Discards any returned event that is not at the exact coordinate (empty `d` included), since relay filters are not
+   proof. It then picks the newest event (ties go to the lowest id) **before** checking revocation, so a stale relay
+   copy cannot beat a tombstone.
 4. Throws `"invite bundle not found or revoked"` if there is no winner or the winner is `vsk: 9`.
 5. Decrypts with the token. A wrong token throws from NIP-44 decryption.
-6. Runs `validateInviteBundle`: it bounds every field (channels at most 256, relays at most 5, text at most 256 chars,
-   and so on), drops unknown keys and checks the owner proof. Failure throws `"invite failed owner verification"`.
+6. Runs `validateInviteBundle`: it bounds every field (channels at most 256, the first 5 distinct relays, a `label` of
+   at most 64 bytes, and so on), drops unknown keys and checks the owner proof. Failure throws
+   `"invite failed owner verification"`.
 7. Throws `"invite expired"` if expired.
-8. If you are already a member, it re-publishes your guestbook Join with your existing attribution, saves your Community
-   List and returns the existing `ConcordCommunity`, so calling it again finishes a failed join. Otherwise it records
-   the membership, starts the engine, publishes a guestbook Join (attributed to `creator_npub`/`label`) and publishes
-   your Community List.
+8. If you are already a member, the bundle's `community_root`, `control_pk` and `root_epoch` must match the ones you
+   hold, or it throws `HeldCommunityMismatchError` and changes nothing (CORD-05 §1). A matching bundle adds any Channel
+   keys you lack, re-sends your standing guestbook Join (the same signed event, never a second Join, CORD-02 §5) or
+   publishes one when none stands, saves your Community List and returns the existing `ConcordCommunity`, so calling it
+   again finishes a failed join.
+9. Otherwise it authenticates the delivered root before recording anything: the owner's genesis metadata edition must
+   open under the delivered keys (on a rotated epoch, a metadata edition bound to the community plus an owner-signed
+   edition). An anchor already in your event store counts; otherwise it reads the Control Plane from the community's
+   relays. A read that no relay completes, an empty plane or a plane without the anchor throws
+   `CommunityRootUnverifiedError` (with `reason` `"unreachable"`, `"empty"` or `"no-anchor"`), and nothing is recorded
+   or published, so you can retry later.
+10. It then records the membership, starts the engine, publishes a guestbook Join (attributed to `creator_npub`/`label`)
+    and publishes your Community List.
 
 The joined community uses the bundle's `relays`, or the bootstrap relays if the bundle has none.
 
@@ -438,9 +448,10 @@ Without a shared receiver, `giftWrapReceiverOptions` configures the client's own
 ### Accepting
 
 `client.joinByBundle(bundle)` runs `validateInviteBundle` (bounds plus owner proof, throwing
-`"invite failed validation"`) and the expiry check, then joins exactly like `joinByLink`. It falls back to the client's
-`relays` if the bundle lists none. Revocation does not apply. If you are already a member, it re-publishes your Join
-with your existing attribution, saves your list and returns the existing community.
+`"invite failed validation"`) and the expiry check, then joins exactly like `joinByLink`, root authentication and the
+held-community check included. It falls back to the client's `relays` if the bundle lists none. Revocation does not
+apply. If you are already a member, it adds the bundle's missing Channel keys, re-sends your standing Join (or publishes
+one when none stands), saves your list and returns the existing community.
 
 The client **never auto-joins** a new community from a Direct Invite. It does handle one case automatically: when a
 decrypted Direct Invite targets a community you are **already in** and carries channel keys, those keys are merged into

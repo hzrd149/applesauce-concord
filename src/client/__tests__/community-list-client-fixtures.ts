@@ -14,7 +14,18 @@ import type { CommunityListCommunity } from "../../types.ts";
 import { type ConcordStorage, memoryStorage } from "../storage.ts";
 import type { ManualClock } from "./test-utils.ts";
 import { type DutyReport, DutyScope } from "../lifecycle.ts";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
+import { anchoredLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
+
+/** Genesis anchors of every fixture community, seeded into each harness store so joins authenticate the delivered
+ *  root offline (CORD-05 §1). */
+const anchors: NostrEvent[] = [];
+/** The stores of harness clients still running, which receive anchors minted after the client was built. */
+const liveStores = new Set<EventStore>();
+
+function addAnchors(events: NostrEvent[]): void {
+  anchors.push(...events);
+  for (const store of liveStores) for (const event of events) store.add(event);
+}
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   type CommunityListFragment,
@@ -59,7 +70,9 @@ export async function vault(
 ): Promise<Vault> {
   const signer = new PrivateKeySigner(generateSecretKey());
   const pubkey = await signer.getPublicKey();
-  const a = (await createLegacyCommunity({ ownerPubkey: pubkey, name: "A", relays: ["wss://fake"] })).material;
+  const genesisA = await anchoredLegacyCommunity(signer, { name: "A", relays: ["wss://fake"] });
+  addAnchors(genesisA.anchor);
+  const a = genesisA.material;
   const material = { ...a, held_roots: a.held_roots ?? [] };
   const entries = options.entries ?? mergeCommunities([], [{
     community_id: material.community_id,
@@ -107,10 +120,14 @@ export interface Harness {
 export function harness(): Harness {
   const clients: ConcordClient[] = [];
   const stores: EventStore[] = [];
+  const owned: EventStore[] = [];
   return {
     stores,
     client(signer, pool, storage, extra = {}) {
       const store = new EventStore();
+      const effective = extra.eventStore ?? store;
+      for (const anchor of anchors) effective.add(anchor);
+      liveStores.add(effective);
       stores.push(store);
       const client = new ConcordClient({
         signer,
@@ -122,6 +139,7 @@ export function harness(): Harness {
         ...extra,
       });
       clients.push(client);
+      owned.push(effective);
       return client;
     },
     async teardown() {
@@ -130,6 +148,7 @@ export function harness(): Harness {
         client.stop();
         client.dispose();
       }
+      for (const store of owned) liveStores.delete(store);
       for (const store of stores) store.dispose();
       await settle();
     },
@@ -185,9 +204,15 @@ export async function advance(internals: DutyInternals, clock: ManualClock, ms: 
 export const idsOf = (doc: { entries: Array<{ community_id: string }> }): string[] =>
   doc.entries.map((e) => e.community_id);
 
-/** A fresh membership owned by `pubkey`, in join-material form. */
-export async function membership(pubkey: string, name: string): Promise<JoinMaterial> {
-  const material = (await createLegacyCommunity({ ownerPubkey: pubkey, name, relays: ["wss://fake"] })).material;
+/** A fresh membership in join-material form, owned by a throwaway key whose genesis anchor {@link harness} seeds. The
+ *  member's own `pubkey` no longer owns it, since the anchor must carry the owner's signature (CORD-05 §1). */
+export async function membership(_pubkey: string, name: string): Promise<JoinMaterial> {
+  const genesis = await anchoredLegacyCommunity(new PrivateKeySigner(generateSecretKey()), {
+    name,
+    relays: ["wss://fake"],
+  });
+  addAnchors(genesis.anchor);
+  const material = genesis.material;
   return { ...material, held_roots: material.held_roots ?? [] };
 }
 

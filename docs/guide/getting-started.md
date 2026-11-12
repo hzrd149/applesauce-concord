@@ -91,9 +91,9 @@ public `#general` channel). It also publishes your Join and saves the updated Co
 const community = await client.joinByLink("https://example.com/invite/naddr1...#...");
 ```
 
-`joinByLink` fetches the invite bundle and verifies the owner. It refuses expired or revoked links, then joins: it
-publishes your Join and saves your Community List. To accept a Direct Invite instead, use `client.joinByBundle(bundle)`.
-See [Invites](./invites).
+`joinByLink` fetches the invite bundle, verifies the owner and authenticates the delivered root against the community's
+genesis edition. It refuses expired or revoked links, then joins: it publishes your Join and saves your Community List.
+To accept a Direct Invite instead, use `client.joinByBundle(bundle)`. See [Invites](./invites).
 
 Ordinary invites give members read access to the control plane but not its staff signing key, so members can sync, read
 community state and chat, while administrative writes refuse with `control signing capability unavailable` until a staff

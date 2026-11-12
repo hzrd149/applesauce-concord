@@ -47,6 +47,8 @@ export type { RotationDiagnostic, RotationDiagnosticReason } from "./rotation.ts
 /** Thrown when no relay accepts a required stage; `RequiredPublishError` is the base class for required-acknowledgment
  *  publication failures and `InviteRevocationPublishError` is its invite-revocation subclass; catch with `instanceof`. */
 export { InviteRevocationPublishError, RequiredPublishError } from "./revocation.ts";
+/** Thrown when a join cannot authenticate the delivered root, or a bundle would move a held Community's base (CORD-05 §1). */
+export { bundleMatchesHeld, CommunityRootUnverifiedError, HeldCommunityMismatchError } from "./root-authentication.ts";
 
 /**
  * Thrown when a Banlist write is refused: the rate limit, an unbannable target, a ban the writer cannot vouch for, or a

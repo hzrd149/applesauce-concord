@@ -24,6 +24,7 @@ import {
   unlockStoredFragments,
 } from "./community-list-lane.ts";
 import { CommunityMotions, heldJoinAttribution } from "./community-motions.ts";
+import { assertBundleMatchesHeld, authenticateCommunityRoot, bundleMatchesHeld } from "./root-authentication.ts";
 import {
   BehaviorSubject,
   debounceTime,
@@ -805,6 +806,11 @@ export class ConcordClient {
     if (!bundle) return;
     const community = this.communities.get(bundle.community_id);
     if (!community || !bundle.channels?.length) return;
+    // CORD-05 §1: a bundle whose base differs from the held one is refused for that Community.
+    if (!bundleMatchesHeld(community.material, bundle)) {
+      this.handledInvites.add(invite.id);
+      return;
+    }
     community.receiveChannelKeys(bundle.channels);
     this.handledInvites.add(invite.id);
   }
@@ -850,10 +856,12 @@ export class ConcordClient {
     return community;
   }
 
-  /** Join via an invite link: resolve its bundle, take the membership material, and start
-   *  the community. The link fragment is untrusted input, so its bootstrap relays are
-   *  filtered here as well as at decode time. For a community already joined it re-publishes
-   *  the user's guestbook Join and saves the list, so calling it again finishes a failed join (D-34). */
+  /** Join via an invite link: resolve its bundle, authenticate its root against the Community's genesis anchor
+   *  (rejecting with `CommunityRootUnverifiedError` when that cannot be done yet), take the membership material,
+   *  and start the community. The link fragment is untrusted input, so its bootstrap relays are filtered here as well
+   *  as at decode time. For a community already joined the bundle must match the held base
+   *  (`HeldCommunityMismatchError` otherwise); it re-sends the user's standing Join, or publishes one when none
+   *  stands, and saves the list, so calling it again finishes a failed join (D-34). */
   async joinByLink(url: string): Promise<ConcordCommunity> {
     this.assertStarted();
     const lifecycle = this.listLifecycle; // the fetch below may span a stop() and start()
@@ -915,9 +923,10 @@ export class ConcordClient {
   }
 
   /**
-   * Accept a Direct Invite bundle, validating it before joining (CORD-05 §6). For a community already joined it
-   * re-publishes the user's guestbook Join, saves the list and returns the existing engine, so calling it again
-   * finishes a failed join (D-34); {@link directInvites$} handles channel grants for communities already joined.
+   * Accept a Direct Invite bundle, validating it and authenticating its root before joining (CORD-05 §1, §6); see
+   * {@link joinByLink} for the errors. For a community already joined it adds the bundle's missing Channel keys,
+   * re-sends the user's standing Join (or publishes one when none stands), saves the list and returns the existing
+   * engine, so calling it again finishes a failed join (D-34).
    */
   async joinByBundle(bundle: InviteBundle): Promise<ConcordCommunity> {
     this.assertStarted();
@@ -927,9 +936,9 @@ export class ConcordClient {
   }
 
   /** The shared tail of {@link joinByLink} / {@link joinByBundle}: turn an already-validated §1 bundle into a joined
-   *  community (add engine, persist, publish our attributed Join, republish the list). An already-joined community
-   *  gets its Join re-published with the standing attribution. A rejection after recording keeps the membership and
-   *  still saves the list (D-34). */
+   *  community (authenticate the root, add engine, persist, publish our attributed Join, republish the list). An
+   *  already-joined community re-sends its standing Join, or gets a fresh one with the standing attribution when none
+   *  stands. A rejection after recording keeps the membership and still saves the list (D-34). */
   private async joinFromBundle(
     bundle: InviteBundle,
     fallbackRelays: string[],
@@ -965,18 +974,38 @@ export class ConcordClient {
 
     const invite = bundle.creator_npub ? { creator: bundle.creator_npub, label: bundle.label } : undefined;
     return this.motions.run(material.community_id, lifecycle, async (assertLive) => {
+      // CORD-05 §1: a bundle for a Community already held may only fill gaps, so check it before anything else; a new
+      // Community's root must open its genesis anchor before the join is persisted.
+      const held = this.communities.get(material.community_id);
+      if (held) assertBundleMatchesHeld(held.material, material);
+      else {
+        await authenticateCommunityRoot({
+          pool: this.pool,
+          relays: this.transport(material.relays),
+          signer: this.signer,
+          self: this.pubkey,
+          logger: this.log,
+          eventStore: this.eventStore,
+        }, material);
+      }
       // One lane step decides, so concurrent joins of one community build one engine (D-34).
       const { community, added } = await this.mutateCommunityList(async () => {
         assertLive();
         const existing = this.communities.get(material.community_id);
-        if (existing) return { community: existing, added: false };
+        if (existing) {
+          assertBundleMatchesHeld(existing.material, material);
+          return { community: existing, added: false };
+        }
         const recorded = this.recordJoin(material);
         await this.writeMirror();
         return { community: recorded, added: true };
       });
-      // Our attributed Join (CORD-05 §1), re-published for a joined community (CORD-02 §5 coalesces it), then the list
-      // save, an explicit mutation that always publishes, even when the Join rejected (D-34).
+      // A matching bundle may vend Channel keys the member lacks, which is all it can add (CORD-05 §1).
+      if (!added) community.receiveChannelKeys(material.channels);
+      // Our attributed Join (CORD-05 §1), then the list save, an explicit mutation that always publishes, even when the
+      // Join rejected (D-34). For a joined community a standing Join of ours is re-sent, never re-minted (CORD-02 §5).
       await this.publishThenSave(async () => {
+        if (!added && await community.resendStandingJoin()) return;
         const attribution = added ? invite : await heldJoinAttribution(community.guestbookStore, this.pubkey, invite);
         await community.publishToPlane(
           { plane: "guestbook" },
@@ -984,7 +1013,7 @@ export class ConcordClient {
           {},
         );
       }, assertLive);
-      this.log(added ? "joined community=%s" : "join re-published community=%s", community.communityId.slice(0, 8));
+      this.log(added ? "joined community=%s" : "join re-sent community=%s", community.communityId.slice(0, 8));
       return community;
     });
   }

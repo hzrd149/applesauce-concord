@@ -50,7 +50,10 @@ const withChannels = deriveConcordKeys(material, state.channels, keys);
 `foldControl` leaves `members` empty and `dissolved` false. Members come from `foldMembers` over the Guestbook. The
 dissolved flag comes from the dissolved plane. `isDissolution(rumor, material)` checks the exact chainless binding of an
 already authenticated owner-signed tombstone; use `decodeReceivedWrap` to authenticate the envelope first.
-`ConcordCommunityStateModel` combines the control and guestbook folds ([models](./models)).
+`hasGenesisAnchor(material, events)` reports whether authenticated Control Plane events prove the delivered root
+(CORD-05 §1): the owner's metadata edition bound to the community at epoch 0, or a bound metadata edition plus an
+owner-signed edition on a rotated plane. Trust a `false` only after a complete read. `ConcordCommunityStateModel`
+combines the control and guestbook folds ([models](./models)).
 
 For a custom relay loader, verification must guard the loader's store insertion before emission. The public
 `syncAuthors(ctx, authors, planes)` does this for NIP-77 and paged REQ. For a manual request without canonical wire

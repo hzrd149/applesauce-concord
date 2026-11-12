@@ -14,10 +14,19 @@
   `getInviteBundleExpiry()` (Unix seconds, also accepting older seconds-valued bundles), `isInviteBundleExpired()` or
   `inviteBundleExpiryFromSeconds()` instead of comparing `bundle.expires_at` to `unixNow()`, while `createInvite`'s
   `expiresAt` and every other API field stay in seconds.
+- Joining a community you have not joined before now authenticates the invite's `community_root` against the community's
+  genesis edition and rejects with the new `CommunityRootUnverifiedError` (recording nothing) when no relay completes
+  that read or the anchor is missing, so an offline join of an unseen community must be retried online.
+- `joinByLink()` and `joinByBundle()` for a community you already hold reject with the new `HeldCommunityMismatchError`
+  when the bundle names a different root, `control_pk` or epoch, and otherwise re-send your standing guestbook Join
+  instead of publishing a new one.
 - `validateInviteBundle()` now refuses a bundle without a `name`, and `decodeFragment()` refuses a fragment that names
   more than 3 relays or carries bytes after its token.
 
 ### Added (minor)
+
+- `/helpers` exports `hasGenesisAnchor()` and `/client` exports `bundleMatchesHeld()`, the checks behind root
+  authentication and the held-community guard, for apps that accept invites without `ConcordClient`.
 
 - `ConcordClient` reads Direct Invites through an `applesauce-extra` `GiftWrapReceiver`, exposed as `giftWrapReceiver`,
   and accepts an app's own receiver as the `giftWrapReceiver` option (for example one shared with a NIP-17 messages
@@ -193,6 +202,8 @@
 - `validateInviteBundle()` now accepts bundles with no `channels` or `relays`, reads an invalid `control_pk` as absent,
   keeps the first 5 distinct relays, and drops a `label` over 64 bytes or a `creator_npub` that is not a hex key, so
   invites minted by other Concord clients open and hostile ones cannot bloat your Join.
+- A Direct Invite for a community you already hold is ignored when its base differs from yours, and one that matches
+  adds its missing Channel keys through `joinByBundle()` as well as automatically.
 - `joinByLink()` fetches an invite bundle by kind and author only, so relays that index an empty `d` tag inconsistently
   no longer hide the bundle.
 

@@ -26,7 +26,7 @@ import type { JoinMaterial } from "../src/types.ts";
 import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
 import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "../src/client/__tests__/test-utils.ts";
 import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
-import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
+import { anchoredLegacyCommunity, createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   decodeCommunityListFragment,
@@ -49,11 +49,17 @@ const settleFlush = () => new Promise((r) => setTimeout(r, 700));
 
 const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
 
+/** Genesis anchors of every fixture community, seeded into each harness store so joins authenticate the delivered
+ *  root offline (CORD-05 §1). */
+const anchors: NostrEvent[] = [];
+
 /** The vault: community A on a device whose relays hold two old fragments (`frags: 2`). */
 async function vault(options: { relayVault?: boolean } = {}) {
   const signer = new PrivateKeySigner(generateSecretKey());
   const pubkey = await signer.getPublicKey();
-  const a = (await createLegacyCommunity({ ownerPubkey: pubkey, name: "A", relays: ["wss://fake"] })).material;
+  const genesisA = await anchoredLegacyCommunity(signer, { name: "A", relays: ["wss://fake"] });
+  anchors.push(...genesisA.anchor);
+  const a = genesisA.material;
   const material = { ...a, held_roots: a.held_roots ?? [] };
   const entries = mergeCommunities([], [{
     community_id: material.community_id,
@@ -90,6 +96,7 @@ function harness() {
       extra: Partial<ConstructorParameters<typeof ConcordClient>[0]> = {},
     ): ConcordClient {
       const store = new EventStore();
+      for (const anchor of anchors) (extra.eventStore ?? store).add(anchor);
       stores.push(store);
       const client = new ConcordClient({
         signer,
@@ -413,9 +420,15 @@ async function advance(internals: DutyInternals, clock: ManualClock, ms: number)
 
 const idsOf = (doc: { entries: Array<{ community_id: string }> }) => doc.entries.map((e) => e.community_id);
 
-/** A fresh membership owned by `pubkey`, in join-material form. */
-async function membership(pubkey: string, name: string): Promise<JoinMaterial> {
-  const material = (await createLegacyCommunity({ ownerPubkey: pubkey, name, relays: ["wss://fake"] })).material;
+/** A fresh membership in join-material form, owned by a throwaway key whose genesis anchor the harness seeds. The
+ *  member's own `pubkey` no longer owns it, since the anchor must carry the owner's signature. */
+async function membership(_pubkey: string, name: string): Promise<JoinMaterial> {
+  const genesis = await anchoredLegacyCommunity(new PrivateKeySigner(generateSecretKey()), {
+    name,
+    relays: ["wss://fake"],
+  });
+  anchors.push(...genesis.anchor);
+  const material = genesis.material;
   return { ...material, held_roots: material.held_roots ?? [] };
 }
 
@@ -2390,8 +2403,12 @@ describe("Resumable joins (D-34)", () => {
       const client = h.client(held.signer, net.pool, storage);
       await client.start();
       await settle();
-      await client.joinByBundle(buildInviteBundle(c, { name: "C" })); // a complete join
-      await settleFlush();
+      // A leave needs a complete join first. A repeated join re-sends the standing Join without a prompt (CORD-02 §5),
+      // so a join racing a leave is the first join.
+      if (first === "leave") {
+        await client.joinByBundle(buildInviteBundle(c, { name: "C" }));
+        await settleFlush();
+      }
 
       held.hold(true);
       let settled = 0;
@@ -2415,7 +2432,9 @@ describe("Resumable joins (D-34)", () => {
       expect(left).toBe("ok");
       expect("engine" in (joined as object)).toBe(true); // the join resolved
       const verbs = recorder.motions.filter((m) => m.ok).sort((x, y) => x.ms - y.ms).map((m) => m.verb);
-      expect(verbs.slice(1)).toEqual(first === "leave" ? [LEAVE_VERB, JOIN_VERB] : [JOIN_VERB, LEAVE_VERB]);
+      expect(first === "leave" ? verbs.slice(1) : verbs).toEqual(
+        first === "leave" ? [LEAVE_VERB, JOIN_VERB] : [JOIN_VERB, LEAVE_VERB],
+      );
       await expectAgreed(client, { real, storage, net }, recorder.motions, c.community_id, first === "leave");
       if (first === "leave") expect((joined as { engine: unknown }).engine).toBe(client.getCommunity(c.community_id));
     } finally {
@@ -2431,7 +2450,7 @@ describe("Resumable joins (D-34)", () => {
   it("a join called while a leave is publishing, both prompts answered in one tick: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)", () =>
     expectCallOrder("leave", "in-order"));
 
-  it("a leave called while a repeated join is publishing, the newest prompt answered first: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)", () =>
+  it("a leave called while a first join is publishing, the newest prompt answered first: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)", () =>
     expectCallOrder("join", "newest-first"));
 
   it("after a join raced a leave, a later leave() and a later join still publish their motion and agree (D-34, 01-REVIEW-GAPS-3 CR-02)", async () => {
@@ -2578,12 +2597,11 @@ describe("Resumable joins (D-34)", () => {
       const client = h.client(held.signer, net.pool, memoryStorage());
       await client.start();
       await settle();
-      await client.joinByBundle(buildInviteBundle(c, { name: "C" }));
-      await settleFlush();
 
+      // A first join is the slow one: a repeated join re-sends its standing Join without a prompt (CORD-02 §5).
       held.hold(true);
       const rejoin = client.joinByBundle(buildInviteBundle(c, { name: "C" })).catch(() => {});
-      await until(() => held.parked.length === 1); // the repeated Join waits on the signer
+      await until(() => held.parked.length === 1); // the Join waits on the signer
       held.hold(false);
       const leaving = client.leave(c.community_id).then(() => "ok", (error: unknown) => error);
       client.stop(); // the app pauses: nothing called before this may take effect afterwards (D-30)

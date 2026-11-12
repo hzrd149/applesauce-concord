@@ -80,14 +80,17 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
 - Start the client before changing memberships: `createNewCommunity`, `joinByLink`, `joinByBundle` and `leave` reject
   with `ConcordClientNotStartedError` before `start()` and after `stop()`, or its subclass `ConcordClientDisposedError`
   after `dispose()` (as does `unlockCommunityListFragments()`), changing nothing. A started client that is offline
-  applies them locally and holds the save until a relay completes the read. A `createNewCommunity`, `joinByLink` or
-  `joinByBundle` that rejects after recording the membership keeps it and still saves the Community List; call
-  `joinByLink` or `joinByBundle` again to finish a failed join (a repeated call re-publishes your guestbook Join). Joins
-  and leaves of one community take effect in call order, so overlapping calls never leave the guestbook and the
-  Community List disagreeing. A call still queued when `stop()` or `dispose()` runs rejects at once with that error; a
-  call already in progress (waiting on its own signer prompt or a relay) settles when that step does, possibly with the
-  engine's error. Nothing either does after `stop()` takes effect in a later lifecycle, but a membership change it
-  already recorded stays and the next `start()` saves it.
+  applies them locally and holds the save until a relay completes the read, except that joining a community whose
+  genesis anchor is not already in the event store needs a completed Control Plane read and otherwise rejects with
+  `CommunityRootUnverifiedError` (CORD-05 §1). A `createNewCommunity`, `joinByLink` or `joinByBundle` that rejects after
+  recording the membership keeps it and still saves the Community List; call `joinByLink` or `joinByBundle` again to
+  finish a failed join (a repeated call re-sends your standing guestbook Join, or publishes one when none stands). A
+  bundle for a held community must match its root, `control_pk` and epoch, or the call rejects with
+  `HeldCommunityMismatchError`. Joins and leaves of one community take effect in call order, so overlapping calls never
+  leave the guestbook and the Community List disagreeing. A call still queued when `stop()` or `dispose()` runs rejects
+  at once with that error; a call already in progress (waiting on its own signer prompt or a relay) settles when that
+  step does, possibly with the engine's error. Nothing either does after `stop()` takes effect in a later lifecycle, but
+  a membership change it already recorded stays and the next `start()` saves it.
 - One `ConcordClient` per signed-in user.
 
 ## Where to look

@@ -97,7 +97,8 @@ function fakePool(): {
     isAuthenticated: () => false,
     authenticate: async () => ({ ok: true, from: "wss://fake" }),
     getSupported: async () => null,
-    request: () => EMPTY,
+    // The sync loader reads through the relay, so it serves the publish log too (CORD-05 §1 root authentication).
+    request: (filters: unknown) => serve(filters),
     sync: () => EMPTY,
   };
 

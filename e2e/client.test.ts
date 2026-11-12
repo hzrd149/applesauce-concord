@@ -20,6 +20,7 @@ import { base64urlnopad } from "@scure/base";
 import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "../src/helpers/community-list-wire.ts";
 import { ConcordClient } from "../src/client/client.ts";
 import { ConcordClientNotStartedError } from "../src/client/community-list-sync.ts";
+import { HeldCommunityMismatchError } from "../src/client/root-authentication.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
 
 import { ConcordCommunityAdmin } from "../src/client/admin.ts";
@@ -33,7 +34,7 @@ import {
   mergeCommunities,
 } from "../src/helpers/community-list.ts";
 import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
-import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
+import { anchoredLegacyCommunity, createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 
 import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
@@ -1531,8 +1532,7 @@ describe("ConcordClient.joinByLink (DI, async-served bundle)", () => {
   it("waits for the relay reply and joins from the fetched bundle", async () => {
     const owner = new PrivateKeySigner(generateSecretKey());
     const ownerPub = await owner.getPublicKey();
-    const genesis = await createLegacyCommunity({
-      ownerPubkey: ownerPub,
+    const genesis = await anchoredLegacyCommunity(owner, {
       name: "Async",
       description: "served after a tick",
       relays: ["wss://fake"],
@@ -1554,7 +1554,7 @@ describe("ConcordClient.joinByLink (DI, async-served bundle)", () => {
     const store = new EventStore();
     const client = new ConcordClient({
       signer: joiner,
-      pool: asyncServingPool([bundleEvent]),
+      pool: asyncServingPool([bundleEvent, ...genesis.anchor]),
       eventStore: store,
       storage: memoryStorage(),
     });
@@ -1605,8 +1605,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
   async function mintLinkAndCommunity() {
     const owner = new PrivateKeySigner(generateSecretKey());
     const ownerPub = await owner.getPublicKey();
-    const genesis = await createLegacyCommunity({
-      ownerPubkey: ownerPub,
+    const genesis = await anchoredLegacyCommunity(owner, {
       name: "Lagging",
       description: "revocation must win across a lagging relay",
       relays: ["wss://fake"],
@@ -1618,13 +1617,13 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
     const linkPub = getPublicKey(linkSk);
     const bundle = buildInviteBundle(genesis.material, { name: "Lagging", creator_npub: ownerPub });
     const link = buildInviteLink("https://app.example", linkPub, token, genesis.material.relays);
-    return { cid, token, linkSk, linkPub, bundle, link };
+    return { cid, token, linkSk, linkPub, bundle, link, anchor: genesis.anchor };
   }
 
   // INVITE-01: a fresher tombstone must close the link even when another relay
   // still serves a stale live edition at the SAME coordinate (33301, link_signer, "").
   it("rejects when a fresher tombstone coexists with a stale live bundle from a lagging relay", async () => {
-    const { cid: _cid, token, linkSk, bundle, link } = await mintLinkAndCommunity();
+    const { cid: _cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
     const now = Math.floor(Date.now() / 1000);
 
     // The stale edition a lagging relay is still serving (vsk 6, live, older).
@@ -1642,7 +1641,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
       signer: joiner,
       // `asyncServingPool` models the union RelayPool.request() would already
       // present from multiple relays — both editions land in one merged timeline.
-      pool: asyncServingPool([staleLiveEvent, freshTombstoneEvent]),
+      pool: asyncServingPool([staleLiveEvent, freshTombstoneEvent, ...anchor]),
       eventStore: store,
       storage: memoryStorage(),
     });
@@ -1669,12 +1668,12 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
   // CORD-05 §2: relays index an empty `d` inconsistently, so the fetch filters by
   // kind and author only and checks the empty `d` locally.
   it("filters the bundle fetch by kind and author without a #d scope", async () => {
-    const { token, linkSk, linkPub, bundle, link } = await mintLinkAndCommunity();
+    const { token, linkSk, linkPub, bundle, link, anchor } = await mintLinkAndCommunity();
 
     const template = await InviteBundleFactory.create(bundle, token);
     const bundleEvent = finalizeEvent(template, linkSk) as NostrEvent;
 
-    const pool = asyncServingPool([bundleEvent]);
+    const pool = asyncServingPool([bundleEvent, ...anchor]);
     const requestSpy = spy(pool, "request");
     try {
       const joiner = new PrivateKeySigner(generateSecretKey());
@@ -1715,7 +1714,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
   // newer created_at) must be ignored. The fetch carries no `#d` scope
   // (CORD-05 §2), so the local empty-`d` check alone keeps the decoy out.
   it("ignores a newer decoy event carrying a non-empty d tag (D-02)", async () => {
-    const { cid, token, linkSk, bundle, link } = await mintLinkAndCommunity();
+    const { cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
     const now = Math.floor(Date.now() / 1000);
 
     // The real bundle at the correct coordinate (d: "").
@@ -1737,7 +1736,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
     const client = new ConcordClient({
       signer: joiner,
       // A relay serving both: nothing server-side scopes by `d`.
-      pool: asyncServingPool([liveEvent, decoyEvent]),
+      pool: asyncServingPool([liveEvent, decoyEvent, ...anchor]),
       eventStore: store,
       storage: memoryStorage(),
     });
@@ -1757,7 +1756,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
   // A relay ignoring filters must not let a newer wrong-author event shadow
   // the valid invite coordinate and deny the join.
   it("ignores an off-coordinate event injected by a filter-ignoring relay, so one bad relay can't deny a join (CR-01)", async () => {
-    const { cid, token, linkSk, linkPub, bundle, link } = await mintLinkAndCommunity();
+    const { cid, token, linkSk, linkPub, bundle, link, anchor } = await mintLinkAndCommunity();
     const now = Math.floor(Date.now() / 1000);
 
     // The real bundle at the correct coordinate (author = link signer, d = "").
@@ -1782,7 +1781,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
       // Misbehaving-relay pool: serves the injected off-coordinate event despite
       // the scoped `authors`/`#d` request -- a compromised/non-compliant relay is
       // not trusted to honor the outgoing filter (that is the whole CR-01 threat).
-      pool: unfilteredServingPool([liveEvent, injected]),
+      pool: unfilteredServingPool([liveEvent, injected, ...anchor]),
       eventStore: store,
       storage: memoryStorage(),
     });
@@ -1815,8 +1814,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
   it("CR-01: a hostile link (junk bundle relays + hostile fragment) joins with neither an attacker URL nor a junk blob in community.material.relays", async () => {
     const owner = new PrivateKeySigner(generateSecretKey());
     const ownerPub = await owner.getPublicKey();
-    const genesis = await createLegacyCommunity({
-      ownerPubkey: ownerPub,
+    const genesis = await anchoredLegacyCommunity(owner, {
       name: "Hostile",
       description: "CR-01 regression",
       relays: ["wss://fake"],
@@ -1859,7 +1857,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
     const store = new EventStore();
     const client = new ConcordClient({
       signer: joiner,
-      pool: asyncServingPool([bundleEvent]),
+      pool: asyncServingPool([bundleEvent, ...genesis.anchor]),
       eventStore: store,
       storage: memoryStorage(),
       relays: ["wss://joiner-default.example.com"],
@@ -1890,8 +1888,7 @@ describe("ConcordClient.joinByLink (CORD-05 §1 expires_at join-time check)", ()
   async function mintExpiringInviteEvent(expiresAt: number | undefined) {
     const owner = new PrivateKeySigner(generateSecretKey());
     const ownerPub = await owner.getPublicKey();
-    const genesis = await createLegacyCommunity({
-      ownerPubkey: ownerPub,
+    const genesis = await anchoredLegacyCommunity(owner, {
       name: "Expiring",
       description: "expires_at join-time check",
       relays: ["wss://fake"],
@@ -1909,15 +1906,15 @@ describe("ConcordClient.joinByLink (CORD-05 §1 expires_at join-time check)", ()
     const template = await InviteBundleFactory.create(bundle, token);
     const bundleEvent = finalizeEvent(template, linkSk) as NostrEvent;
     const link = buildInviteLink("https://app.example", linkPub, token, genesis.material.relays);
-    return { cid, bundleEvent, link };
+    return { cid, bundleEvent: [bundleEvent, ...genesis.anchor], link };
   }
 
-  async function joinWith(bundleEvent: NostrEvent) {
+  async function joinWith(served: NostrEvent[]) {
     const joiner = new PrivateKeySigner(generateSecretKey());
     const store = new EventStore();
     const client = new ConcordClient({
       signer: joiner,
-      pool: asyncServingPool([bundleEvent]),
+      pool: asyncServingPool(served),
       eventStore: store,
       storage: memoryStorage(),
     });
@@ -2160,12 +2157,13 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       };
       await expect(client.joinByBundle(hostileBundle)).rejects.toThrow();
 
-      const genesisLegit = await createLegacyCommunity({
-        ownerPubkey: pubkey,
+      const genesisLegit = await anchoredLegacyCommunity(signer, {
         name: "Legit",
         description: "should still join",
         relays: ["wss://fake"],
       });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesisLegit.anchor) store.add(wrap);
       const legitBundle = buildInviteBundle(genesisLegit.material, { name: "Legit" });
       await client.joinByBundle(legitBundle);
 
@@ -2207,12 +2205,13 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
     try {
       await client.start();
 
-      const genesis = await createLegacyCommunity({
-        ownerPubkey: pubkey,
+      const genesis = await anchoredLegacyCommunity(signer, {
         name: "Valid",
         description: "WR-06 atomicity",
         relays: ["wss://fake"],
       });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
       const validBundle = buildInviteBundle(genesis.material, { name: "Valid" });
 
       await expect(client.joinByBundle(validBundle)).rejects.toThrow(/store factory boom/);
@@ -2533,7 +2532,6 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
 
   it("joinByBundle given a bundle whose relays are entirely junk strings joins with none of them in material.relays", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
     const { pool } = fakePool();
     const store = new EventStore();
     const client = new ConcordClient({
@@ -2546,12 +2544,13 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
     try {
       await client.start();
 
-      const genesis = await createLegacyCommunity({
-        ownerPubkey: pubkey,
+      const genesis = await anchoredLegacyCommunity(signer, {
         name: "JunkRelays",
         description: "WR-02 regression",
         relays: ["wss://fake"],
       });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
       const bundle = buildInviteBundle({ ...genesis.material, relays: ["junk1", "junk2"] }, { name: "JunkRelays" });
 
       // Non-vacuity: pre-fix, joinByBundle handed `bundle` straight to
@@ -2575,7 +2574,6 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
 
   it("joinByBundle given a valid bundle still joins exactly as before (regression)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
     const { pool } = fakePool();
     const store = new EventStore();
     const client = new ConcordClient({
@@ -2588,12 +2586,13 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
     try {
       await client.start();
 
-      const genesis = await createLegacyCommunity({
-        ownerPubkey: pubkey,
+      const genesis = await anchoredLegacyCommunity(signer, {
         name: "Valid",
         description: "regression guard",
         relays: ["wss://fake"],
       });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
       const bundle = buildInviteBundle(genesis.material, { name: "Valid" });
       const community = await client.joinByBundle(bundle);
       expect(community.communityId).toBe(genesis.material.community_id);
@@ -2611,7 +2610,6 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
   // wss://) must survive a join by bundle whose own relays are empty.
   it("WR-03: a client configured with a LAN plaintext relay joins by bundle with empty bundle relays, and material.relays carries the configured relay", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
     const { pool } = fakePool();
     const lanRelay = "ws://192.168.1.10:4869";
     const store = new EventStore();
@@ -2625,12 +2623,13 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
     try {
       await client.start();
 
-      const genesis = await createLegacyCommunity({
-        ownerPubkey: pubkey,
+      const genesis = await anchoredLegacyCommunity(signer, {
         name: "Lan",
         description: "WR-03 regression",
         relays: [lanRelay],
       });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
       const bundle = { ...buildInviteBundle(genesis.material, { name: "Lan" }), relays: [] };
 
       // Non-vacuity: pre-fix, joinFromBundle's fallback branch filtered
@@ -3070,7 +3069,6 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
 
   it("IN-04: after a join whose bundle carries no relays, material.relays is not the same array reference as the client's configured default relay array", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
     const { pool } = fakePool();
     const defaultRelays = ["wss://joiner-default.example.com"];
     const store = new EventStore();
@@ -3084,12 +3082,13 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
     try {
       await client.start();
 
-      const genesis = await createLegacyCommunity({
-        ownerPubkey: pubkey,
+      const genesis = await anchoredLegacyCommunity(signer, {
         name: "NoRelays",
         description: "IN-04 regression",
         relays: ["wss://fake"],
       });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
       const bundle = buildInviteBundle({ ...genesis.material, relays: [] }, { name: "NoRelays" });
       const community = await client.joinByBundle(bundle);
 
@@ -3303,6 +3302,68 @@ describe("ConcordClient handleRemoved — an involuntary removal prunes the dead
     } finally {
       client.dispose();
       store.dispose();
+    }
+  });
+});
+
+describe("ConcordClient joins of a held community (CORD-05 §1, CORD-02 §5)", () => {
+  async function joinedOwner() {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    await client.start();
+    const community = await client.createNewCommunity("Held", "already joined", ["wss://fake"]);
+    await settle();
+    return {
+      client,
+      community,
+      published,
+      dispose() {
+        client.stop();
+        client.dispose();
+        store.dispose();
+      },
+    };
+  }
+
+  it("refuses a bundle that would move a held community's root and changes nothing", async () => {
+    const held = await joinedOwner();
+    try {
+      const before = held.community.material;
+      const bundle = buildInviteBundle(held.community.material, { name: "Held" });
+      const moved = { ...bundle, community_root: bytesToHex(generateSecretKey()) };
+      await expect(held.client.joinByBundle(moved)).rejects.toThrow(HeldCommunityMismatchError);
+      expect(held.client.getCommunity(held.community.communityId)!.material.community_root).toBe(
+        before.community_root,
+      );
+    } finally {
+      held.dispose();
+    }
+  });
+
+  it("re-sends the standing Join's own signed wrap instead of minting another", async () => {
+    const held = await joinedOwner();
+    try {
+      const keys = deriveConcordKeys(held.community.material, []);
+      const joins = () => held.published.filter((event) => event.pubkey === keys.guestbook.pk);
+      const first = joins();
+      expect(first.length).toBe(1);
+
+      await held.client.joinByBundle(buildInviteBundle(held.community.material, { name: "Held" }));
+      await settle();
+      const after = joins();
+      expect(after.length).toBe(2);
+      expect(after[1].id).toBe(first[0].id); // the same signed event, re-sent
+    } finally {
+      held.dispose();
     }
   });
 });

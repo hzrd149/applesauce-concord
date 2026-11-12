@@ -6,7 +6,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
+import { createLegacyCommunity, genesisControlWraps } from "../../helpers/__tests__/test-utils.ts";
 import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
@@ -480,6 +480,8 @@ export interface MemberPool {
   materials: JoinMaterial[];
   /** The matching invite bundles, as `join` takes them. */
   bundles: InviteBundle[];
+  /** Genesis Control Plane wraps the runner seeds into its store, so joins authenticate the root (CORD-05 §1). */
+  anchors: NostrEvent[];
 }
 
 /** Build `count` memberships owned by a fixed key on `wss://fake`; build it once per test file (it is slow). */
@@ -488,14 +490,17 @@ export async function buildMemberPool(count: number): Promise<MemberPool> {
   const ownerPubkey = await owner.getPublicKey();
   const materials: JoinMaterial[] = [];
   const bundles: InviteBundle[] = [];
+  const anchors: NostrEvent[] = [];
   for (let i = 0; i < count; i++) {
     const name = `M${i}`;
-    const created = (await createLegacyCommunity({ ownerPubkey, name, relays: ["wss://fake"] })).material;
+    const genesis = await createLegacyCommunity({ ownerPubkey, name, relays: ["wss://fake"] });
+    const created = genesis.material;
     const material = { ...created, held_roots: created.held_roots ?? [] };
     materials.push(material);
     bundles.push(buildInviteBundle(material, { name }));
+    anchors.push(...await genesisControlWraps(genesis, owner));
   }
-  return { materials, bundles };
+  return { materials, bundles, anchors };
 }
 
 /** Another device's kind-33302 fragment at `index`, self-encrypted and signed by `signer`. */

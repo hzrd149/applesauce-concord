@@ -5,7 +5,8 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { baseRekeyGroupKey, epochKeyCommitment } from "../crypto.ts";
 import { buildRekeyRumors, bytesToBase64, encodeWrappedKey, rekeyLocator, ROOT_SCOPE_HEX } from "../rekey.ts";
-import { type ConcordKeys, type RefoundingPlan, rollForward } from "../keys.ts";
+import { type ConcordKeys, deriveConcordKeys, type RefoundingPlan, rollForward, wrapForTarget } from "../keys.ts";
+import type { NostrEvent } from "applesauce-core/helpers/event";
 import { giftWrap } from "../../operations/gift-wrap.ts";
 
 /** Independently authored historical peer base event; deliberately bypasses the compliant writer.
@@ -55,6 +56,28 @@ export async function createLegacyCommunity(opts: Parameters<typeof createCommun
   const genesis = await createCommunity(opts);
   const { control_pk: _pk, control_root: _root, ...material } = genesis.material;
   return { ...genesis, material };
+}
+
+/**
+ * Owner-signed genesis Control Plane wraps for a fixture community, so a joiner's root authentication (CORD-05 §1)
+ * finds the genesis anchor. Serve them from the joiner's pool beside the invite bundle.
+ */
+export async function genesisControlWraps(genesis: Genesis, owner: ISigner): Promise<NostrEvent[]> {
+  const keys = deriveConcordKeys(genesis.material, []);
+  const wraps: NostrEvent[] = [];
+  for (const rumor of genesis.controlRumors) {
+    wraps.push((await wrapForTarget(keys, { plane: "control" }, owner, rumor)).wrap);
+  }
+  return wraps;
+}
+
+/** {@link createLegacyCommunity} plus its {@link genesisControlWraps}, signed by `owner`. */
+export async function anchoredLegacyCommunity(
+  owner: ISigner,
+  opts: Omit<Parameters<typeof createCommunity>[0], "ownerPubkey">,
+): Promise<Genesis & { anchor: NostrEvent[] }> {
+  const genesis = await createLegacyCommunity({ ...opts, ownerPubkey: await owner.getPublicKey() });
+  return { ...genesis, anchor: await genesisControlWraps(genesis, owner) };
 }
 
 /** A synthetic decoded plane event for fold tests — no envelope required. */
