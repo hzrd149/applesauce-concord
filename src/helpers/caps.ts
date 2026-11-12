@@ -8,6 +8,8 @@ export const NAME_MAX_BYTES = 64;
 /** The 10000-byte description cap (CORD-02 §6). */
 export const DESCRIPTION_MAX_BYTES = 10000;
 
+const encoder = new TextEncoder();
+
 /**
  * UTF-8 byte length of `value`. This is the single reason this module exists:
  * JavaScript's `String.length` counts UTF-16 code units, not bytes, and the
@@ -17,7 +19,7 @@ export const DESCRIPTION_MAX_BYTES = 10000;
  * deliberately no code-unit variant of this function.
  */
 export function utf8ByteLength(value: string): number {
-  return new TextEncoder().encode(value).length;
+  return encoder.encode(value).length;
 }
 
 /**
@@ -31,6 +33,9 @@ export function utf8ByteLength(value: string): number {
  * message never carries the offending string itself.
  */
 export function assertByteCap(value: string, maxBytes: number, field: string): void {
+  // A UTF-16 code unit encodes to at most 3 UTF-8 bytes, so short values pass without encoding (every
+  // envelope layer runs through here, usually far under its cap).
+  if (value.length * 3 <= maxBytes) return;
   const bytes = utf8ByteLength(value);
   if (bytes > maxBytes) throw new Error(`${field} is too large (${bytes} bytes > ${maxBytes}-byte cap)`);
 }

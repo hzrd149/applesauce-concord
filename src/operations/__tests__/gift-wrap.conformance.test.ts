@@ -136,3 +136,11 @@ it("caps encrypted invite bundle plaintext on write and read", async () => {
     }
   }
 });
+
+it("refuses to seal a rumor for an author other than the signer (CORD-01 Stream Event)", async () => {
+  const signer = new PrivateKeySigner(generateSecretKey());
+  const other = await new PrivateKeySigner(generateSecretKey()).getPublicKey();
+  await expect(sealRumor(generateSecretKey(), signer)(sizedRumor(other, 200))).rejects.toThrow(
+    "Signer modified pubkey",
+  );
+});

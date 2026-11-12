@@ -80,9 +80,9 @@ export function sealRumor(
     assertEnvelopeCap(rumorJson);
     const kind = opts.plaintext ? PLAINTEXT_SEAL_KIND : ENCRYPTED_SEAL_KIND;
     const content = opts.plaintext ? rumorJson : nip44.encrypt(rumorJson, convKey);
-    const seal: EventTemplate = { kind, content, tags: [], created_at: rumor.created_at };
-
-    // Sign the seal
+    // Carrying the rumor's pubkey makes `sign` reject a signer whose key differs, so an author-binding mismatch
+    // (CORD-01 Stream Event: a reader drops a rumor whose pubkey isn't the seal's) fails here instead of on every reader.
+    const seal: UnsignedEvent = { kind, content, tags: [], created_at: rumor.created_at, pubkey: rumor.pubkey };
     return sign(signer)(seal);
   };
 }
@@ -115,8 +115,9 @@ function buildWrap(seal: NostrEvent, streamSk: Uint8Array, convKey: Uint8Array, 
  * Wrap a seal in a durable (kind 1059) or ephemeral (kind 21059) Stream event
  * addressed at the plane's `streamPk`: the seal is NIP-44-encrypted under
  * `convKey`, the outer `p` tag is a fresh decoy key, and the whole wrap is signed
- * by the plane's stream key. `created_at` defaults to the seal's time. The final
- * step of the pipeline. No async work — resolves synchronously.
+ * by the plane's stream key. `created_at` defaults to the time of wrapping (the
+ * seal keeps the rumor's). The final step of the pipeline. No async work —
+ * resolves synchronously.
  */
 export function wrapSeal(
   streamSk: Uint8Array,
@@ -155,5 +156,5 @@ export function giftWrap(
  */
 export function rewrapSeal(seal: NostrEvent, targetStreamSk: Uint8Array, targetConvKey: Uint8Array): NostrEvent {
   if (seal.kind !== PLAINTEXT_SEAL_KIND) throw new Error("only plaintext seals survive a re-wrap");
-  return buildWrap(seal, targetStreamSk, targetConvKey, { created_at: unixNow() });
+  return buildWrap(seal, targetStreamSk, targetConvKey, {});
 }

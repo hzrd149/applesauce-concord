@@ -4,6 +4,7 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { sealRumor } from "../../operations/gift-wrap.ts";
+import { ENCRYPTED_SEAL_KIND } from "../gift-wrap.ts";
 import { createPinProof, describePinList, encodePinList, type PinEntry, readPinList, verifyPinEntry } from "../pins.ts";
 import { verifiedPins } from "../pin-projection.ts";
 
@@ -95,7 +96,15 @@ async function bundle(over: BundleOverrides = {}) {
     created_at: 1,
   };
   rumor.id = over.id ?? getEventHash(rumor);
-  const seal = await sealRumor(key, signer)(rumor);
+  // sealRumor refuses an author mismatch, so a forged rumor author is sealed by hand.
+  const seal = over.rumorPubkey
+    ? await signer.signEvent({
+      kind: ENCRYPTED_SEAL_KIND,
+      content: nip44.encrypt(JSON.stringify(rumor), key),
+      tags: [],
+      created_at: rumor.created_at,
+    })
+    : await sealRumor(key, signer)(rumor);
   return { rumor, seal, entry: createPinProof(seal, key) as PinEntry };
 }
 
