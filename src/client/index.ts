@@ -75,6 +75,7 @@ export { BanlistReHealError } from "./administration/banlist-reheal.ts";
 export type { BanTargetFailure, BanTargetFailureReason } from "../helpers/banlist.ts";
 /** Thrown by `setPins` when a Pin List write cannot be planned safely; `reason` says why and whether to retry. */
 export { PinListNotReadyError, type PinListNotReadyReason } from "./pins/pins.ts";
+export type { PinDisplayOptions } from "./pins/observe.ts";
 /**
  * Thrown by a `ConcordCommunity` send (public or private channel) whose message timer ran out before its wrap was
  * finished; nothing is published. The same class `/helpers` exports, so one `instanceof` check covers both.

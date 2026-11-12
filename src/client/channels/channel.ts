@@ -2,14 +2,14 @@ import type { Emoji } from "applesauce-core/factories";
 import type { EventTemplate, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { BehaviorSubject, defer, distinctUntilChanged, map, type Observable, shareReplay, takeUntil } from "rxjs";
-import { channelMessages, type ConcordChannelMessage } from "../../models/channel.ts";
+import { channelMessages, type ConcordChannelMessage } from "./messages.ts";
 import type { PinEntry, VerifiedPin } from "../../helpers/pins.ts";
 import type { ConcordCommunity } from "../community.ts";
 import type { ConcordRumorStore } from "../runtime/storage.ts";
 import type { ChannelView } from "./channel-view.ts";
 import type { ConcordSendMessageOptions } from "./messaging.ts";
 
-export type { ConcordChannelMessage } from "../../models/channel.ts";
+export type { ConcordChannelMessage } from "./messages.ts";
 
 /** Named arguments for a channel-scoped message send. */
 export interface ConcordChannelSendOptions extends ConcordSendMessageOptions {

@@ -9,10 +9,9 @@ Importing this barrel has side effects: it registers NIP-44 hidden-content encry
 and `concordInviteList$` getters to `User`. See [entrypoints](./entrypoints#import-side-effects).
 
 Casts are applesauce v7 `EventCast`s: they wrap an event that lives in an applesauce `EventStore` and use that store for
-their reactive getters. They are not models, and they do not touch the per-plane rumor stores described in
-[Models](./models). With `ConcordClient`, you normally get the Invite List ready-made from `client.inviteList$`; read
-the user's current Community List from `client.memberships$` instead of the legacy `client.communityList$` cast (see
-[the client guide](../guide/client)).
+their reactive getters. Community and channel state are exposed by [the client](../guide/client). With `ConcordClient`,
+you normally get the Invite List ready-made from `client.inviteList$`; read the user's current Community List from
+`client.memberships$` instead of the legacy `client.communityList$` cast (see [the client guide](../guide/client)).
 
 Use the explicit `ConcordCommunityListUser` and `ConcordInviteListUser` interfaces for these getters; importing the
 barrel does not augment the published `User` type. Community List material may retain `control_pk` for reading while

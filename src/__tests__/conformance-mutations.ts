@@ -1381,7 +1381,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["PIN-09.reactive-pins", "PIN-01.apply-newest-edit"],
     sites: [
       {
-        file: "models/pins.ts",
+        file: "client/pins/observe.ts",
         find: "store.timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false })",
         replace: "store.timeline([{ kinds: [5, EDIT_KIND].slice(0, 1) }], { batchWindow: false })",
       },
@@ -1409,7 +1409,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.pin-moderation-suppression"],
     sites: [
       {
-        file: "models/pins.ts",
+        file: "client/pins/observe.ts",
         find: "showBanned: options.showBanned,",
         replace: "showBanned: options.showBanned && false,",
       },
@@ -1423,7 +1423,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.pin-moderation-suppression"],
     sites: [
       {
-        file: "models/pins.ts",
+        file: "client/pins/observe.ts",
         find: "isBanned: (pubkey) => bans.has(pubkey),",
         replace: "isBanned: (pubkey) => bans.has(pubkey) && false,",
       },
@@ -1451,7 +1451,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["DEC-01.expired-hidden-reader-side"],
     sites: [
       {
-        file: "models/pins.ts",
+        file: "client/pins/observe.ts",
         find: "delay: upcoming.length ?",
         replace: "delay: upcoming.length && false ?",
       },
@@ -2306,7 +2306,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["EXP-02.never-displayed"],
     sites: [
       {
-        file: "models/chat.ts",
+        file: "client/channels/timeline.ts",
         find: "!currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&",
         replace: "!currentBans.has(rumor.pubkey) && !(isRumorExpired(rumor) && false) &&",
       },
@@ -2320,7 +2320,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["EXP-02.never-displayed"],
     sites: [
       {
-        file: "models/chat.ts",
+        file: "client/channels/timeline.ts",
         find: "concat(of(0), interval(1000))",
         replace: "concat(of(0), interval(2_147_483_647))",
       },
@@ -2974,7 +2974,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.exp-notice-gated"],
     sites: [
       {
-        file: "models/chat.ts",
+        file: "client/channels/timeline.ts",
         find: "(rumor.kind !== TIMER_NOTICE_KIND || authorized(rumor.pubkey))",
         replace: "(rumor.kind !== TIMER_NOTICE_KIND || true)",
       },
@@ -3722,7 +3722,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     group: "A9",
     rows: ["REL-01.ban-drops-chat-events"],
     sites: [{
-      file: "models/chat.ts",
+      file: "client/channels/timeline.ts",
       find: "!currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&",
       replace: "!isRumorExpired(rumor) &&",
     }],

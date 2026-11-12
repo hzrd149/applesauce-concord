@@ -4,15 +4,16 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { EditionFactory } from "../../factories/control.ts";
-import { JoinLeaveFactory, KickFactory } from "../../factories/guestbook.ts";
-import type { RumorTemplate } from "../../types.ts";
-import { VSK } from "../../types.ts";
-import { createCommunity } from "../../helpers/community.ts";
-import { banlistLocator } from "../../helpers/crypto.ts";
-import { JOIN_VERB, LEAVE_VERB } from "../../helpers/guestbook.ts";
-import { VOICE_PRESENCE_JOINED_EXAMPLE } from "../../__tests__/cord-wire-fixtures.ts";
-import { ConcordCommunityStateModel, ConcordControlModel } from "../index.ts";
+import { EditionFactory } from "../../../factories/control.ts";
+import { JoinLeaveFactory, KickFactory } from "../../../factories/guestbook.ts";
+import type { RumorTemplate } from "../../../types.ts";
+import { VSK } from "../../../types.ts";
+import { createCommunity } from "../../../helpers/community.ts";
+import { banlistLocator } from "../../../helpers/crypto.ts";
+import { JOIN_VERB, LEAVE_VERB } from "../../../helpers/guestbook.ts";
+import { VOICE_PRESENCE_JOINED_EXAMPLE } from "../../../__tests__/cord-wire-fixtures.ts";
+import { ConcordCommunityStateModel } from "../community.ts";
+import { ConcordControlModel } from "../control.ts";
 
 const OWNER = "ab".repeat(32);
 const ALICE = "11".repeat(32);
@@ -43,7 +44,7 @@ function add(store: RumorStore, rumor: Rumor): void {
   if (!added) throw new Error("invalid test rumor");
 }
 
-describe("Concord models", () => {
+describe("Concord community state", () => {
   it("folds a control rumor store", async () => {
     const genesis = await createCommunity({ ownerPubkey: OWNER, name: "Test", description: "d", relays: ["wss://r"] });
     const control = new RumorStore();

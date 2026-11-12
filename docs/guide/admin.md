@@ -14,7 +14,7 @@ admin surface does not cover:
 
 - `@applesauce/concord/helpers` (`resolveStanding`, `canActOn`, `hasPerm`, `permNames`, `foldControl`) for pure
   authority math over state you already hold.
-- `@applesauce/concord/models` to fold your own RumorStores; see [Models](../reference/models).
+- `community.state$` and granular observations for reactive reads; see [Client](./client#reading-community-state).
 - `@applesauce/concord/factories` (`EditionFactory`, `KickFactory`) plus `community.publishToPlane` for documents the
   admin surface does not write; see [Publishing raw plane rumors](#publishing-raw-plane-rumors).
 

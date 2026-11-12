@@ -104,9 +104,8 @@ kicks, key rotation, Direct Invites and media uploads. See the guides below.
 Import only from these seven barrels; there are no deep imports.
 
 - `@applesauce/concord`: everything from `/client`, protocol types and constants (`PERM`, `VSK`, `ADMIN_PERMS`), and
-  each lower layer as a namespace (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`)
+  each lower layer as a namespace (`Helpers`, `Operations`, `Factories`, `Casts`)
 - `@applesauce/concord/client`: `ConcordClient`, `ConcordCommunity`, sync, administration, invites and `Storage`
-- `@applesauce/concord/models`: RxJS models that fold plane rumor stores into community state
 - `@applesauce/concord/casts`: accessors for the Community List, Invite List, invite bundles and Direct Invites
 - `@applesauce/concord/factories`: rumor factories for each plane and document type
 - `@applesauce/concord/operations`: composable event operations, including the seal and wrap envelope

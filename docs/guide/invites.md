@@ -419,11 +419,9 @@ Direct Invite methods on the client, all of which need a started client:
   invite id, persisted in `ConcordStorage`. Dismissing an invite also hides copies of it in other wraps, and nothing is
   deleted from relays. `restoreDirectInvite()` without a target restores every dismissal.
 
-To fold Direct Invites without the client, use `ConcordDirectInvitesModel(pubkey, dismissed$)` from
-`@applesauce/concord/models` on the store that holds the wraps. It emits validated rumors; cast them with
-`castEvent(rumor, ConcordDirectInvite, store)`. `readDirectInviteRumor(wrap)` from `@applesauce/concord/helpers` checks
-one unlocked wrap, including Armada's invites, whose sealed rumor has no `id` (the id is computed from its contents);
-`getDirectInviteRumor(wrap)` reads only rumors that carry their id.
+The client owns the reactive Direct Invite inbox. For manual processing, `readDirectInviteRumor(wrap)` from
+`@applesauce/concord/helpers` checks one unlocked wrap, including Armada's invites, whose sealed rumor has no `id` (the
+id is computed from its contents); `getDirectInviteRumor(wrap)` reads only rumors that carry their id.
 
 ### Sharing a gift wrap receiver
 

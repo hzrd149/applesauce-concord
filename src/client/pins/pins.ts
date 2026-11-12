@@ -1,5 +1,5 @@
 // CORD-04 §7 Pins: the community's pin surface. Reads project through the pure projection (display rules live in
-// helpers/pin-projection.ts and models/pins.ts); this module only wires state, stores and publication. Internal: it is
+// helpers/pin-projection.ts and ./observe.ts); this module only wires state, stores and publication. Internal: it is
 // not exported from any barrel.
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
@@ -28,7 +28,7 @@ import {
   pinWriteReadiness,
   withoutEdit,
 } from "../../helpers/pin-upkeep.ts";
-import { observePins, type PinDisplayOptions } from "../../models/pins.ts";
+import { observePins, type PinDisplayOptions } from "./observe.ts";
 import { type CommunityState, type ConcordSyncPhase, type DecodedEvent, type JoinMaterial, VSK } from "../../types.ts";
 import type { EditionGuard } from "../administration/admin.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
@@ -406,6 +406,7 @@ export class CommunityPins {
     if (info.type !== "channel" || !info.channelId || rumor.kind !== 5) return false;
     const targets = rumor.tags.filter((tag) => tag[0] === "e");
     if (!targets.length || rumor.tags.some((tag) => tag[0] === "a")) return false;
+    // A deletion can target many messages; index this snapshot once for the whole request.
     const retained = new Map(
       (await firstValueFrom(this.host.channelInputs(info.channelId))).map((event) => [event.id, event]),
     );

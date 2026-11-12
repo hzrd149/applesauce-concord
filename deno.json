@@ -9,7 +9,6 @@
     "./operations": "./src/operations/index.ts",
     "./factories": "./src/factories/index.ts",
     "./casts": "./src/casts/index.ts",
-    "./models": "./src/models/index.ts",
     "./client": "./src/client/index.ts"
   },
   "workspace": ["./docs"],

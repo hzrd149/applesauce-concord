@@ -90,7 +90,7 @@ import { joinCommunity, leaveCommunity, refreshCommunity } from "../operations/c
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import type { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
 import { ConcordDirectInvite } from "../casts/direct-invite.ts";
-import { ConcordDirectInvitesModel } from "../models/direct-invites.ts";
+import { ConcordDirectInvitesModel } from "./invites/inbox.ts";
 import { type DirectInviteRumor, readDirectInviteRumor } from "../helpers/direct-invite.ts";
 import {
   type ConcordDirectInvites,

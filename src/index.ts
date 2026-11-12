@@ -4,7 +4,7 @@
  * Install with `deno add jsr:@applesauce/concord`.
  *
  * Exports layer namespaces, protocol types, the client, and logger. Import
- * `/helpers`, `/operations`, `/factories`, `/casts`, or `/models` directly to
+ * `/helpers`, `/operations`, `/factories`, or `/casts` directly to
  * avoid the client layer's relay, signer, and loader runtime dependencies.
  * This entrypoint registers self-encryption for Community and Invite Lists
  * (kinds 13302 and 13303) at import time.
@@ -27,8 +27,6 @@ export * as Operations from "./operations/index.ts";
 export * as Factories from "./factories/index.ts";
 /** `EventCast` accessors over the community documents outside the envelope. */
 export * as Casts from "./casts/index.ts";
-/** RxJS models folding plane rumor stores into derived community state. */
-export * as Models from "./models/index.ts";
 
 export * from "./types.ts";
 export * from "./client/index.ts";

@@ -324,9 +324,9 @@ type ConcordStoreFactory = (communityId: string, planeKey: string) => ConcordRum
 
 Each community keeps one rumor store per plane. The factory is called the first time each plane is needed, and the
 result lives until the community is disposed. The default factory is `() => new RumorStore()`, which keeps everything in
-memory, so history is synced again from relays after every reload. The community's `ConcordCommunityStateModel` and
-`channelTimeline` run on these stores (see [Models](../reference/models)), and `community.controlStore`,
-`community.guestbookStore` and `community.channelStore(id)` expose them.
+memory, so history is synced again from relays after every reload. The community's state observations and
+`channelTimeline` run on these stores (see [Client](./client)), and `community.controlStore`, `community.guestbookStore`
+and `community.channelStore(id)` expose them.
 
 The `planeKey` values are:
 

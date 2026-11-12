@@ -23,7 +23,7 @@ import {
   stampMessageExpiration,
   TIMER_NOTICE_KIND,
 } from "../expiration.ts";
-import { ConcordChatTimelineModel } from "../../models/chat.ts";
+import { ConcordChatTimelineModel } from "../../client/channels/timeline.ts";
 import { retainChannelInput } from "../../client/channels/channel-input.ts";
 import type { ConcordRumorStore } from "../../client/runtime/storage.ts";
 

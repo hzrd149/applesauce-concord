@@ -1,4 +1,4 @@
-// Pin the runtime exports of all seven JSR entrypoints; public API changes
+// Pin the runtime exports of all six JSR entrypoints; public API changes
 // require an explicit update to these lists.
 
 import { describe, it } from "@std/testing/bdd";
@@ -9,12 +9,11 @@ import * as helpers from "../helpers/index.ts";
 import * as operations from "../operations/index.ts";
 import * as factories from "../factories/index.ts";
 import * as casts from "../casts/index.ts";
-import * as models from "../models/index.ts";
 import * as client from "../client/index.ts";
 import type { ConcordMemberships, ConcordPurgeScheduleOptions } from "../client/index.ts";
 
 describe("concord exports", () => {
-  it("root barrel exports exactly its 50 pinned symbols", () => {
+  it("root barrel exports exactly its 49 pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",
       "BanMembersError",
@@ -43,7 +42,6 @@ describe("concord exports", () => {
       "InviteRevocationPublishError",
       "MessageAlreadyExpiredError",
       "MissingChannelKeyError",
-      "Models",
       "Operations",
       "PERM",
       "PinListNotReadyError",
@@ -405,26 +403,6 @@ describe("concord exports", () => {
       "ConcordDirectInvite",
       "ConcordInviteBundle",
       "ConcordInviteList",
-    ]);
-  });
-
-  it("models barrel exports exactly its 14 pinned symbols", () => {
-    expect(root.Models.ConcordChatTimelineModel).toBe(models.ConcordChatTimelineModel);
-    expect(Object.keys(models).sort()).toEqual([
-      "ConcordBanlistModel",
-      "ConcordChannelsModel",
-      "ConcordChatTimelineModel",
-      "ConcordCommunityStateModel",
-      "ConcordControlModel",
-      "ConcordDirectInvitesModel",
-      "ConcordMembersModel",
-      "ConcordObservedAuthorsModel",
-      "ConcordPinsModel",
-      "ConcordRolesModel",
-      "decodedFromRumor",
-      "mergeObserved",
-      "moderatorDeleted",
-      "observedAuthors",
     ]);
   });
 

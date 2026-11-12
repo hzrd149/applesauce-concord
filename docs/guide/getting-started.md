@@ -33,7 +33,7 @@ objects it hands to the client, so add the ones you use directly:
 > break at runtime.
 
 If you only need the protocol layer (key derivation, folds, codecs), import `@applesauce/concord/helpers`,
-`/operations`, `/factories`, `/casts` or `/models`. Those don't pull in `applesauce-relay`, `applesauce-signers` or
+`/operations`, `/factories` or `/casts`. Those don't pull in `applesauce-relay`, `applesauce-signers` or
 `applesauce-loaders`. Only the root and `/client` entrypoints do. See [Entrypoints](../reference/entrypoints).
 
 ## A minimal client

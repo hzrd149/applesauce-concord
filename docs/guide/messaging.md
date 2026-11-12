@@ -79,8 +79,8 @@ needed by your projection, including edits, reactions and deletion requests.
 `community.channelStore(channelId)` remains the raw `ConcordRumorStore` (an applesauce `RumorStore` or
 `AsyncRumorStore`) for diagnostics/history. Its standard `timeline(filters)`, `model(...)` and `getTimeline(...)` APIs
 include banned authors. Do not feed raw effects into a renderer or destructively remove raw history in response to their
-deletion requests. `channelTimeline` is `channelStore(id).model(ConcordChatTimelineModel, community.banlist$, filters)`;
-use that model from `/models` directly if you fold a channel store of your own (see [Models](../reference/models)).
+deletion requests. `channelTimeline` scopes retained history to the requested channel before applying display rules and
+caller filters; public channels share raw storage. Prefer `community.getChannel(id).messages$` for message rendering.
 
 Subscriptions to `channelTimeline` stay open until you unsubscribe, so tear them down when the channel view closes or
 the community is left.

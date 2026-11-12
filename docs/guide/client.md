@@ -636,7 +636,7 @@ subscription. A sub-engine is spawned for every private channel you hold a key f
 through a Direct Invite.
 
 Every decrypted wrap goes through one path: it is decoded with the plane's conversation key, checked against the
-channel/epoch binding for chat planes, and added to the plane's rumor store. The folds in `/models` turn those stores
+channel/epoch binding for chat planes, and added to the plane's rumor store. Client-owned observations turn those stores
 into `state$`. The engine has no fold logic of its own.
 
 If your signer lacks NIP-44, the walk stops at the last epoch it can read (`"cannot-follow"`) instead of failing.

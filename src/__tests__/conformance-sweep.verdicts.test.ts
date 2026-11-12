@@ -518,10 +518,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "DEC-01.expired-hidden-reader-side",
     verdict: "killed",
     mutation: "pin-model-no-expiry-boundary",
-    digest: "52004df46bdbccce988435f2e7b2206e6c4e687a4eaf77c5a94e9b2f298b58d7",
+    digest: "b19f5bac5b48d9c9d44b613a54f0537378a4be279340603a8ac61714ec067408",
     failing:
       "ConcordPinsModel > ConcordPinsModel re-emits at the next expiry boundary and leaves no timer after unsubscribe",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "0adb90c57503376efce6baf030f02db2e315fd7c",
   },
   {
     row: "DEC-01.no-publication-on-expiry",
@@ -756,9 +756,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-09.reactive-pins",
     verdict: "killed",
     mutation: "pin-model-ignores-edits",
-    digest: "a1add145a47c1f9ed23570a9aeca119a939b65b798d9ea0cf32ac5b44e467158",
+    digest: "650c0a6f96669648e4fffa461efa3d88d2fe22054f3266ef515589ed52fd2ba9",
     failing: "ConcordPinsModel > ConcordPinsModel re-emits when a newer Edit arrives",
-    sweptAt: "00ceaa38355d6d3cbc1f7c859c0e1d5eae71e841",
+    sweptAt: "0adb90c57503376efce6baf030f02db2e315fd7c",
   },
   {
     row: "PIN-10.collision-re-heal",
@@ -1311,10 +1311,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "DEC-04.banned-self-delete",
     verdict: "killed",
     mutation: "ban-self-delete-ignored-by-upkeep",
-    digest: "562ab48ebd62e40986c1d89904a0f732a933f06ffc427128ef8bca3fff9cff08",
+    digest: "8f31c21e1140272c3286527dc13332d8029ae1337dfc840afab490cd39d0375d",
     failing:
       "banned pinners (DEC-04, D-16) > a banned author's own deletion of a pinned message still hides it and is upkept once (D-16)",
-    sweptAt: "00ceaa38355d6d3cbc1f7c859c0e1d5eae71e841",
+    sweptAt: "0adb90c57503376efce6baf030f02db2e315fd7c",
   },
   {
     row: "DEC-04.fallback-no-republish",
@@ -1354,10 +1354,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.ban-drops-chat-events",
     verdict: "killed",
     mutation: "ban-timeline-keeps-banned",
-    digest: "18f7ee27392d540ab5ec8685379e00419474bd99b6b8338501d25980fdb12ffb",
+    digest: "009bfb5071d2ec51153c744fb32743a512db0785a5b37dc9742a73e1d0a2b31f",
     failing:
       "the ban-aware channel timeline (CORD-04 §4) > drops a banned author's message, reaction, edit and comment, and keeps everyone else's",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "0adb90c57503376efce6baf030f02db2e315fd7c",
   },
   {
     row: "REL-01.ban-head-replaces-list",

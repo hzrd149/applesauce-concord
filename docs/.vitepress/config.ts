@@ -39,7 +39,6 @@ export default defineConfig({
           { text: "Helpers", link: "/reference/helpers" },
           { text: "Operations and factories", link: "/reference/operations-factories" },
           { text: "Casts", link: "/reference/casts" },
-          { text: "Models", link: "/reference/models" },
         ],
       },
       { text: "For AI agents", link: "/agents" },

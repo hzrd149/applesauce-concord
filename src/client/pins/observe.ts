@@ -6,9 +6,9 @@ import type { Rumor } from "applesauce-core/helpers/event";
 import { combineLatest, distinctUntilChanged, EMPTY, expand, map, of, switchMap, timer } from "rxjs";
 import type { Observable } from "rxjs";
 
-import { EDIT_KIND } from "../helpers/edit.ts";
-import { projectPins } from "../helpers/pin-projection.ts";
-import type { PinEntry, PinListRead, VerifiedPin } from "../helpers/pins.ts";
+import { EDIT_KIND } from "../../helpers/edit.ts";
+import { projectPins } from "../../helpers/pin-projection.ts";
+import type { PinEntry, PinListRead, VerifiedPin } from "../../helpers/pins.ts";
 
 /** Longest delay a single timer may carry (the 32-bit signed millisecond limit). */
 const MAX_TIMER_MS = 2_147_483_647;

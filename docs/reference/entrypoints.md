@@ -1,6 +1,6 @@
 # Entrypoints
 
-`@applesauce/concord` publishes seven import specifiers. Each one is a barrel for a single layer. There are no other
+`@applesauce/concord` publishes six import specifiers. Each one is a barrel for a single layer. There are no other
 public paths.
 
 The library targets CORD revision `f84d55523593688c70c1b1a1b765992103157f1b`, covering CORD-01 to CORD-08. CORD-07 is
@@ -17,30 +17,29 @@ Each layer builds on the ones before it. Lower layers never import higher ones.
    envelope (`giftWrap`, `sealRumor`, `wrapSeal`).
 3. **Factories** (`/factories`): `EventFactory` classes that chain operations onto a blank template for each Concord
    rumor or document.
-4. **Casts and models** (`/casts`, `/models`): the read side. Casts wrap the outside-the-envelope documents (lists,
-   invite bundles, Direct Invites); models fold plane `RumorStore`s into reactive community state.
+4. **Casts** (`/casts`): accessors for outside-the-envelope documents (lists, invite bundles, Direct Invites).
 5. **Client** (`/client`): the engine. It syncs epochs from relays, verifies and decodes wraps into per-plane stores,
-   runs the models, builds and publishes rumors with the factories, enforces authority and rank before writing, and
-   persists key material.
+   derives reactive state, builds and publishes rumors with the factories, enforces authority and rank before writing,
+   and persists key material.
 
 When to use which:
 
 - **Building an app**: use `ConcordClient` and `ConcordCommunity` from the root or `/client`. They cover joining,
   sending, admin, invites, rekeys and Refoundings, and handle versions, `vac` citations, relay authentication and
   durable key commits for you. Start with [the client guide](../guide/client).
-- **Rendering state you already have**: use `/models` and `/casts` over your own `EventStore` or `RumorStore`s.
+- **Rendering state**: use community and channel observations; use `/casts` for lists and invites.
 - **Custom pipelines, bots, tests or protocol tooling**: use `/factories` and `/operations` to build a rumor or
   document, and `/helpers` to derive keys, wrap it for a plane and decode what comes back. You then own sync order,
   authority checks and persistence; see [manual consumers](../guide/client#relay-authentication).
 
-## The seven specifiers
+## The six specifiers
 
 Each specifier below lists its extra runtime dependencies, beyond `applesauce-core`, `applesauce-common`, `rxjs` and the
 noble libraries.
 
 ### `@applesauce/concord`
 
-Layer namespaces (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`), the shared protocol types and constants
+Layer namespaces (`Helpers`, `Operations`, `Factories`, `Casts`), the shared protocol types and constants
 ([below](#where-the-shared-types-and-constants-live)), everything from `/client`, and `logger` (the `applesauce:concord`
 debug namespace; call `logger.extend("myapp")` to pass a child as a client `logger` option).
 
@@ -115,10 +114,6 @@ effects as the root.
 
 Extra runtime dependencies: `applesauce-signers`, `applesauce-loaders`.
 
-### `@applesauce/concord/models`
-
-RxJS `Model`s that fold plane `RumorStore`s into community state ([models](./models)). Extra runtime dependencies: none.
-
 ### `@applesauce/concord/casts`
 
 `EventCast` classes for the Community List, Invite List, invite bundle and Direct Invite ([casts](./casts)). Extra
@@ -160,13 +155,12 @@ someone in a keep list does not grant staff authority or a control signing secre
 ### Pure barrels and the client
 
 The `/client` option types also reference `applesauce-relay` (you pass a `RelayPool`), so an app using the client
-installs it as well. The five pure barrels never touch the network. Use them on their own when you want the protocol
-layer without the client engine.
+installs it as well. The four lower-level barrels never touch the network. Use them on their own when you want the
+protocol layer without the client engine.
 
 ```ts
 // Pure protocol layer only: no client, signers or loaders are loaded
 import { deriveConcordKeys, foldControl } from "@applesauce/concord/helpers";
-import { ConcordCommunityStateModel } from "@applesauce/concord/models";
 
 // The full engine
 import { ConcordClient, Storage } from "@applesauce/concord";
@@ -194,9 +188,9 @@ re-exported from `/helpers`:
 
 ## No deep imports
 
-Only the seven specifiers above are in `deno.json` `exports`. Paths like `@applesauce/concord/helpers/keys.ts` or
+Only the six specifiers above are in `deno.json` `exports`. Paths like `@applesauce/concord/helpers/keys.ts` or
 `@applesauce/concord/src/...` are not public and will not resolve from JSR. Every public symbol can be reached through a
-barrel. The root also re-exports each layer as a namespace (`Helpers.foldControl`, `Models.ConcordControlModel`, ...).
+barrel. The root also re-exports lower layers as namespaces (`Helpers.foldControl`, `Factories.EditionFactory`, ...).
 
 ## Import side effects
 
@@ -216,8 +210,8 @@ Importing any of these barrels registers both kinds with applesauce-core's
 - `@applesauce/concord/operations`
 
 applesauce's hidden-content helpers (`unlockHiddenContent` and the functions built on it) need this registration.
-`/helpers` and `/models` do **not** register it. If you call `unlockCommunityList` or `unlockInviteList` from `/helpers`
-without one of the barrels above, import `/casts` or `/factories` too, or register the kinds yourself:
+`/helpers` does **not** register it. If you call `unlockCommunityList` or `unlockInviteList` from `/helpers` without one
+of the barrels above, import `/casts` or `/factories` too, or register the kinds yourself:
 
 ```ts
 import { setHiddenContentEncryptionMethod } from "applesauce-core/helpers";

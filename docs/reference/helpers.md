@@ -52,8 +52,8 @@ dissolved flag comes from the dissolved plane. `isDissolution(rumor, material)` 
 already authenticated owner-signed tombstone; use `decodeReceivedWrap` to authenticate the envelope first.
 `hasGenesisAnchor(material, events)` reports whether authenticated Control Plane events prove the delivered root
 (CORD-05 §1): the owner's metadata edition bound to the community at epoch 0, or a bound metadata edition plus an
-owner-signed edition on a rotated plane. Trust a `false` only after a complete read. `ConcordCommunityStateModel`
-combines the control and guestbook folds ([models](./models)).
+owner-signed edition on a rotated plane. Trust a `false` only after a complete read. `ConcordCommunity.state$` combines
+the control and guestbook folds ([client](../guide/client#reading-community-state)).
 
 For a custom relay loader, verification must guard the loader's store insertion before emission. The public
 `syncAuthors(ctx, authors, planes)` does this for NIP-77 and paged REQ. For a manual request without canonical wire
@@ -407,10 +407,10 @@ Target rank is checked only when its Grant and all granted Roles have verified u
 history does not become roleless standing. `vacVerifier`'s returned predicate accepts a third optional target argument;
 `foldMembers` supplies it for each Kick so Guestbook removals use the same readiness and strict rank rule.
 
-Folds do no I/O. Models carry verification between emissions, while the client performs bounded, deduplicated evidence
-refetches across held epochs. A refetch cannot invent evidence that every relay has pruned. Original authenticated
-plaintext seals remain necessary for verbatim compaction; an unavailable selected seal aborts Refounding preparation
-before publication.
+Folds do no I/O. Client observations carry verification between emissions, while sync performs bounded, deduplicated
+evidence refetches across held epochs. A refetch cannot invent evidence that every relay has pruned. Original
+authenticated plaintext seals remain necessary for verbatim compaction; an unavailable selected seal aborts Refounding
+preparation before publication.
 
 ## Guestbook fold
 
@@ -735,8 +735,7 @@ A forum post is a kind 9 chat message with a `subject` tag (CORD-03 §3); the gu
 
 ## Proven pins
 
-Pin List codecs and the pure projection behind `community.pins$` (CORD-04 §7). The reactive wrapper is
-[`ConcordPinsModel`](./models#concordpinsmodel-channelid-list-options); the guide is
+Pin List codecs and the pure projection behind the client-owned `community.pins$` observation (CORD-04 §7); see
 [Proven pins](../guide/messaging#proven-pins).
 
 - `createPinProof(originalSeal, epochConversationKey): PinProof`: Discloses one message's NIP-44 key expansion with its

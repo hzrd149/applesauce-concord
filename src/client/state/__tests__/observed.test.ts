@@ -4,7 +4,7 @@ import { RumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { ConcordObservedAuthorsModel } from "../observed.ts";
 import { ConcordCommunityStateModel } from "../community.ts";
-import { createCommunity } from "../../helpers/community.ts";
+import { createCommunity } from "../../../helpers/community.ts";
 
 const author = "11".repeat(32);
 function rumor(time: number, kind = 9): Rumor {

@@ -18,8 +18,8 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
 
 **Imports**
 
-- Import only from the seven barrels: `@applesauce/concord`, `/helpers`, `/operations`, `/factories`, `/casts`,
-  `/models`, `/client`. Deep paths such as `@applesauce/concord/helpers/keys` do not exist.
+- Import only from the six barrels: `@applesauce/concord`, `/helpers`, `/operations`, `/factories`, `/casts`, `/client`.
+  Deep paths such as `@applesauce/concord/helpers/keys` do not exist.
 - The root and `/client` barrels load `applesauce-signers` and `applesauce-loaders`, and the client needs an
   `applesauce-relay` `RelayPool`. Use the other barrels for pure protocol work. `PERM`, `VSK`, `ADMIN_PERMS` and the
   protocol types are exported only from the root; import types with `import type` to avoid loading the client.
@@ -109,7 +109,7 @@ docs from the source JSDoc: [jsr.io/@applesauce/concord](https://jsr.io/@applesa
 - [Storage and media](./guide/storage): persistence and media upload.
 - [Audio and video](./guide/audio-video): CORD-07 key and transport primitives, and what your app must add.
 - [Entrypoints](./reference/entrypoints): what each barrel exports.
-- [Models](./reference/models) and [Casts](./reference/casts): reactive folds and list accessors.
+- [Client](./guide/client) and [Casts](./reference/casts): reactive state and list accessors.
 - [Event kinds](./reference/kinds): event kind numbers.
 - [Helpers](./reference/helpers): low-level codecs, folds and envelope helpers.
 - [Operations and factories](./reference/operations-factories): building rumors by hand.

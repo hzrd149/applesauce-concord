@@ -5,13 +5,18 @@
 First release of `@applesauce/concord`, a Concord protocol (CORD-01 to CORD-08) client for building end-to-end-encrypted
 communities on Nostr with applesauce v7. It replaces the unpublished npm package `applesauce-concord`.
 
+### Changed (major)
+
+- Removed the `/models` entrypoint and root `Models` namespace; use client, community and channel observations for
+  reactive reads.
+
 ### Added (minor)
 
 - `ConcordCommunity.getChannel()` and `channels$` provide stable channel objects with reactive messages, metadata, pins
   and scoped actions, using shared public storage and app-configurable private stores; metadata records are available
   through `channelViews$`.
-- Deno-native TypeScript published to JSR, imported through seven entrypoints: the root and `/client`, `/models`,
-  `/casts`, `/factories`, `/operations` and `/helpers`.
+- Deno-native TypeScript published to JSR, imported through six entrypoints: the root and `/client`, `/casts`,
+  `/factories`, `/operations` and `/helpers`.
 - `ConcordClient` manages a user's communities: create them with `createNewCommunity()`, join them with `joinByLink()`
   or `joinByBundle()`, leave them with `leave()`, and list them with `communities$` and `memberships$`.
 - The user's memberships and keys are saved to an encrypted Community List on relays and restored on every device that

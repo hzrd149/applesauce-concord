@@ -52,7 +52,7 @@ import type { ConcordRumorStore } from "../runtime/storage.ts";
 import { syncAuthors } from "../sync/sync.ts";
 import { channelLiveAuthors, type ChannelSyncContext, syncChannelEpochs } from "../sync/channel-sync.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "../administration/rotation.ts";
-import { ConcordChatTimelineModel, type ModerationAuthority } from "../../models/chat.ts";
+import { ConcordChatTimelineModel, type ModerationAuthority } from "./timeline.ts";
 
 /** Options for a {@link ConcordPrivateChannel}, wired by {@link ConcordCommunity}. */
 export interface ConcordPrivateChannelOptions {

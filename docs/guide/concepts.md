@@ -173,9 +173,9 @@ the same heads. When two admins edit the Banlist at the same version, one editio
 own lost bans on top of the winner (CORD-04 §4); see [Ban re-heal](./admin#ban-re-heal).
 
 Folds in this library are **total**: a malformed or unauthorized event is dropped and never aborts the fold. The pure
-folds live in `/helpers` (`foldControl`, `foldMembers`). The `/models` entrypoint wraps them as reactive models over
-rumor stores, and `ConcordCommunity.state$` is the output of `ConcordCommunityStateModel`. See
-[Models](../reference/models).
+folds live in `/helpers` (`foldControl`, `foldMembers`). The client owns reactive observations over rumor stores and
+exposes their combined result as `ConcordCommunity.state$`. See
+[Reading community state](./client#reading-community-state).
 
 Pins are the clearest example of an entity edition that carries proof. A channel's Pin List is an edition on the control
 plane whose entries each bundle the pinned message's sealed bytes and a key expansion, so readers verify the text
@@ -262,15 +262,15 @@ rejected. Configured durable `storage` retains the signed proof for restart reco
 - **Factories** (`@applesauce/concord/factories`): build unsigned rumors for each plane and document type.
 - **Casts** (`@applesauce/concord/casts`): accessors for the Community List, Invite List, invite bundles, Direct
   Invites.
-- **Models** (`@applesauce/concord/models`): reactive folds from plane rumor stores into community state.
-- **Client** (`@applesauce/concord/client`): relay I/O, epoch-walking sync, publishing, multi-community management.
+- **Client** (`@applesauce/concord/client`): reactive state, relay I/O, epoch-walking sync, publishing, multi-community
+  management.
 
 Most apps only need the client, and the layers fit together like this:
 
 - `ConcordClient` owns the session: the user's Community List, one `ConcordCommunity` engine per membership, and the
   invite manager (`client.invites`) and Direct Invite watcher.
-- `ConcordCommunity` syncs one community into per-plane rumor stores and runs the `/models` folds over them, exposing
-  `state$`, `metadata$`, `channels$`, `roles$`, `members$` and `channelTimeline(...)`.
+- `ConcordCommunity` syncs one community into rumor stores and observes their state, exposing `state$`, `metadata$`,
+  `channels$`, `roles$`, `members$` and `channelTimeline(...)`.
 - Its write methods (`sendMessage`, `community.admin.*`, ...) build rumors with `/factories` and `/operations`, then
   seal, wrap and publish them.
 - `/casts` wrap the documents outside the envelope; the client exposes the Invite List as `client.inviteList$`, the

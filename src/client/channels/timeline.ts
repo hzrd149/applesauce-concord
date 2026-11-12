@@ -1,7 +1,7 @@
 import type { Model } from "applesauce-core/event-store";
 import type { Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { isRumorExpired, TIMER_NOTICE_KIND } from "../helpers/expiration.ts";
+import { isRumorExpired, TIMER_NOTICE_KIND } from "../../helpers/expiration.ts";
 import { combineLatest, concat, interval, map, of } from "rxjs";
 import type { Observable } from "rxjs";
 

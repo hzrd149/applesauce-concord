@@ -86,7 +86,7 @@ import {
 } from "../helpers/crypto.ts";
 import type { PinEntry, PinListRead, VerifiedPin } from "../helpers/pins.ts";
 import { rejectedChainBase } from "../helpers/pin-upkeep.ts";
-import type { PinDisplayOptions } from "../models/pins.ts";
+import type { PinDisplayOptions } from "./pins/observe.ts";
 import type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 import { CommunityPins, hasRetainedEdition, privateChannelKeyOf } from "./pins/pins.ts";
 import { hasChannelKey } from "../helpers/community.ts";
@@ -132,12 +132,12 @@ import { rumorMs } from "../helpers/stream.ts";
 import { InviteBundleFactory } from "../factories/invite-bundle.ts";
 import { DirectInviteFactory } from "../factories/direct-invite.ts";
 import { bindToChannel } from "../operations/channel.ts";
-import { ConcordCommunityStateModel } from "../models/community.ts";
-import { chatTimeline, type ModerationAuthority } from "../models/chat.ts";
+import { ConcordCommunityStateModel } from "./state/community.ts";
+import { chatTimeline, type ModerationAuthority } from "./channels/timeline.ts";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { scopedChannelInputs, selectChannelInputs } from "../models/channel.ts";
+import { scopedChannelInputs, selectChannelInputs } from "./channels/messages.ts";
 import { ConcordChannel } from "./channels/channel.ts";
-import { decodedFromRumor } from "../models/utils.ts";
+import { decodedFromRumor } from "./state/decoded.ts";
 import {
   type ChannelKey,
   type CommunityMetadata,
@@ -308,7 +308,7 @@ function emptyState(material: JoinMaterial): CommunityState {
 /**
  * The reactive engine for one community: derives per-epoch keys, routes decoded wraps into
  * per-plane stores, runs the epoch-atomic sync walk, follows Refoundings, and publishes.
- * It owns no fold logic — every `*$` surface here is folded by the models layer from the
+ * It owns no fold logic — reactive state is composed by client subsystems from the
  * stores this engine fills.
  */
 export class ConcordCommunity {
@@ -988,8 +988,7 @@ export class ConcordCommunity {
     this.stores.clear();
   }
 
-  /** The Control Plane {@link RumorStore} — fold it with `ConcordControlModel` &
-   *  friends, or read editions directly with `.timeline([{ kinds: [3308] }])`. */
+  /** Raw control editions for diagnostics; prefer state$ and its granular observations for application reads. */
   get controlStore(): ConcordRumorStore {
     return this.storeFor("control");
   }
@@ -1095,11 +1094,9 @@ export class ConcordCommunity {
     const privateHistory = this.material.channels.some((key) => key.id === channelId)
       ? this.storeFor(`channel:${channelId}`)
       : this.stores.get(`channel:${channelId}`);
-    return [
-      ...new Set([current, this.rumorStore, privateHistory].filter(
-        (store): store is ConcordRumorStore => !!store,
-      )),
-    ];
+    return [current, this.rumorStore, privateHistory].filter(
+      (store, index, stores): store is ConcordRumorStore => !!store && stores.indexOf(store) === index,
+    );
   }
 
   /** Open a verified Pin List; an absent head or unavailable private epoch is not an empty list. */

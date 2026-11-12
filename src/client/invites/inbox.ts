@@ -3,7 +3,7 @@ import { kinds, type NostrEvent } from "applesauce-core/helpers/event";
 import { unixNow } from "applesauce-core/helpers/time";
 import { watchEventsUpdates } from "applesauce-core/observable";
 import { isGiftWrapUnlocked } from "applesauce-common/helpers/gift-wrap";
-import { isInviteBundleExpired } from "../helpers/invite-bundle.ts";
+import { isInviteBundleExpired } from "../../helpers/invite-bundle.ts";
 import { combineLatest, map, type Observable, of } from "rxjs";
 
 import {
@@ -11,7 +11,7 @@ import {
   getDirectInviteBundle,
   isValidDirectInvite,
   readDirectInviteRumor,
-} from "../helpers/direct-invite.ts";
+} from "../../helpers/direct-invite.ts";
 
 /** The user's CORD-05 §6 Direct Invites, folded from the gift wraps addressed to them. */
 export interface DirectInviteInbox {
