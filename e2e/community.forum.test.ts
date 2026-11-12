@@ -109,7 +109,15 @@ async function rumorWithContent(fixture: Fixture, kind: number, content: string)
 describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
   it("sendMessage with a subject publishes kind 9 with one subject tag and the channel binding (CORD-03 §3)", async () => {
     await withFixture(async (f) => {
-      await f.community.sendMessage(f.channelId, "post body", { subject: "Release plan" });
+      const channel = f.community.getChannel(f.channelId)!;
+      const sending: boolean[] = [];
+      const sub = channel.sending$.subscribe((value) => sending.push(value));
+      try {
+        await channel.sendMessage({ text: "post body", subject: "Release plan" });
+        expect(sending).toEqual([false, true, false]);
+      } finally {
+        sub.unsubscribe();
+      }
       await settle();
 
       const post = await rumorWithContent(f, kinds.ChatMessage, "post body");
@@ -119,6 +127,7 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
       expect(tagValues(post.tags, "epoch")).toEqual([String(f.community.material.root_epoch)]);
       expect(post.tags.filter((t) => t[0] === "ms")).toHaveLength(1);
       expect(post.kind).not.toBe(11);
+      expect((await firstValueFrom(channel.lastMessage$))?.rumor.id).toBe(post.id);
     });
   });
 
@@ -362,7 +371,7 @@ function publishedChannelEditions(fixture: Fixture, channelId: string): Record<s
 /** Collect every `channels$` emission until the returned `stop` is called. */
 function collectChannels(fixture: Fixture): { seen: ChannelView[][]; stop(): void } {
   const seen: ChannelView[][] = [];
-  const sub = fixture.community.channels$.subscribe((channels) => seen.push(channels));
+  const sub = fixture.community.channelViews$.subscribe((channels) => seen.push(channels));
   return { seen, stop: () => sub.unsubscribe() };
 }
 
@@ -374,7 +383,7 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
       const editions = publishedChannelEditions(f, id);
       expect(editions).toHaveLength(1);
       expect(editions[0].view).toBe("forum");
-      const channels = await firstValueFrom(f.community.channels$);
+      const channels = await firstValueFrom(f.community.channelViews$);
       expect(channels.find((c) => c.channel_id === id)?.view).toBe("forum");
     });
   });
@@ -389,7 +398,7 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
         expect(editions).toHaveLength(1);
         expect("view" in editions[0]).toBe(false);
       }
-      const channels = await firstValueFrom(f.community.channels$);
+      const channels = await firstValueFrom(f.community.channelViews$);
       expect(channels.find((c) => c.channel_id === plain)?.view).toBe("chat");
       expect(channels.find((c) => c.channel_id === explicit)?.view).toBe("chat");
     });
@@ -419,7 +428,7 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
 
         const folded = f.community.state$.value.channels.find((c) => c.channel_id === id);
         expect(folded?.view).toEqual(view);
-        const shown = (await firstValueFrom(f.community.channels$)).find((c) => c.channel_id === id);
+        const shown = (await firstValueFrom(f.community.channelViews$)).find((c) => c.channel_id === id);
         expect(shown?.view).toBe("chat");
 
         await f.community.deleteChannel(id);

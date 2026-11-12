@@ -53,40 +53,48 @@ export function ConcordPinsModel(
   list: Observable<PinListRead>,
   options: ConcordPinsModelOptions = {},
 ): Model<VerifiedPin[], Rumor> {
-  const clock = options.now ?? (() => Date.now() / 1000);
   return (store) =>
-    combineLatest([
-      store.timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }),
-      list,
-      options.bans ?? of(new Set<string>()),
-    ]).pipe(
-      switchMap(([rumors, read, bans]) => {
-        const compute = (): { pins: VerifiedPin[]; delay?: number } => {
-          const now = clock();
-          // One projection serves display and boundary: a pin is expired exactly when its expiresAt (the earlier
-          // of the original's and the shown Edit's) has passed.
-          const all = projectPins(read, channelId, {
-            rumors,
-            now,
-            showExpired: true,
-            isBanned: (pubkey) => bans.has(pubkey),
-            showBanned: options.showBanned,
-            verify: options.verify,
-          });
-          const pins = options.showExpired ? all : all.filter((p) => p.expiresAt === undefined || p.expiresAt > now);
-          const upcoming = all.flatMap((p) => p.expiresAt !== undefined && p.expiresAt > now ? [p.expiresAt] : []);
-          return {
-            pins,
-            delay: upcoming.length
-              ? Math.min(MAX_TIMER_MS, Math.ceil((Math.min(...upcoming) - now) * 1000))
-              : undefined,
-          };
+    observePins(channelId, store.timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }), list, options);
+}
+
+/** Project pins over scoped inputs that may span multiple retained storage eras. */
+export function observePins(
+  channelId: string,
+  inputs: Observable<Rumor[]>,
+  list: Observable<PinListRead>,
+  options: ConcordPinsModelOptions = {},
+): Observable<VerifiedPin[]> {
+  const clock = options.now ?? (() => Date.now() / 1000);
+  return combineLatest([
+    inputs,
+    list,
+    options.bans ?? of(new Set<string>()),
+  ]).pipe(
+    switchMap(([rumors, read, bans]) => {
+      const compute = (): { pins: VerifiedPin[]; delay?: number } => {
+        const now = clock();
+        // One projection serves display and boundary: a pin is expired exactly when its expiresAt (the earlier
+        // of the original's and the shown Edit's) has passed.
+        const all = projectPins(read, channelId, {
+          rumors: rumors.filter((rumor) => rumor.tags.find((tag) => tag[0] === "channel")?.[1] === channelId),
+          now,
+          showExpired: true,
+          isBanned: (pubkey) => bans.has(pubkey),
+          showBanned: options.showBanned,
+          verify: options.verify,
+        });
+        const pins = options.showExpired ? all : all.filter((p) => p.expiresAt === undefined || p.expiresAt > now);
+        const upcoming = all.flatMap((p) => p.expiresAt !== undefined && p.expiresAt > now ? [p.expiresAt] : []);
+        return {
+          pins,
+          delay: upcoming.length ? Math.min(MAX_TIMER_MS, Math.ceil((Math.min(...upcoming) - now) * 1000)) : undefined,
         };
-        return of(compute()).pipe(
-          expand(({ delay }) => delay === undefined ? EMPTY : timer(delay).pipe(map(compute))),
-          map(({ pins }) => pins),
-        );
-      }),
-      distinctUntilChanged(samePins),
-    );
+      };
+      return of(compute()).pipe(
+        expand(({ delay }) => delay === undefined ? EMPTY : timer(delay).pipe(map(compute))),
+        map(({ pins }) => pins),
+      );
+    }),
+    distinctUntilChanged(samePins),
+  );
 }

@@ -51,8 +51,8 @@ function hookedStores(): HookedStores {
       return db;
     },
     factory: (_communityId, planeKey) => {
-      if (!planeKey.startsWith("channel:")) return new RumorStore();
-      const channelId = planeKey.slice("channel:".length);
+      if (planeKey !== "channels" && !planeKey.startsWith("channel:")) return new RumorStore();
+      const channelId = planeKey === "channels" ? "channels" : planeKey.slice("channel:".length);
       const db = state.database(channelId);
       return new AsyncRumorStore({
         database: {
@@ -207,14 +207,14 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       const { clock, duties } = useDutyClock(community);
       const purge = watchPurge(community);
       const expired = expiredRow(pubkey, generalId, "gone soon");
-      stores.database(generalId).mem.add(expired);
+      stores.database("channels").mem.add(expired);
 
       const stop = community.schedulePurge({ intervalMs: 60_000 });
       // Nothing runs until the duty clock fires the zero-delay first tick.
       expect(purge.calls).toBe(0);
       await advance(clock, duties, 0);
       expect(purge.calls).toBe(1);
-      expect(stores.database(generalId).mem.hasEvent(expired.id)).toBe(false);
+      expect(stores.database("channels").mem.hasEvent(expired.id)).toBe(false);
 
       await advance(clock, duties, 59_999);
       expect(purge.calls).toBe(1);
@@ -237,7 +237,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
     first.net.setEvents(first.net.published.filter((wrap) => planes.get(wrap.pubkey)?.type !== "channel"));
     first.community.dispose();
     const expired = expiredRow(first.pubkey, first.generalId, "left over");
-    stores.database(first.generalId).mem.add(expired);
+    stores.database("channels").mem.add(expired);
     const store = new EventStore();
     const community = new ConcordCommunity({
       storage: memoryStorage(),
@@ -257,14 +257,14 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       await advance(clock, duties, 0);
       expect(purge.calls).toBe(1);
       // The first sweep ran before sync folded any channel, so the row is still on disk.
-      expect(stores.database(first.generalId).mem.hasEvent(expired.id)).toBe(true);
+      expect(stores.database("channels").mem.hasEvent(expired.id)).toBe(true);
 
       await community.start();
       await settle();
       // Non-vacuity: without a sweep on reaching live the row stays until the next interval.
       await advance(clock, duties, 0);
       expect(purge.calls).toBe(2);
-      expect(stores.database(first.generalId).mem.hasEvent(expired.id)).toBe(false);
+      expect(stores.database("channels").mem.hasEvent(expired.id)).toBe(false);
       await advance(clock, duties, 59_999);
       expect(purge.calls).toBe(2);
       await advance(clock, duties, 1);
@@ -290,26 +290,26 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       const stop = community.schedulePurge({ intervalMs: 60_000 });
       clock.tick(0);
       await new Promise((r) => setTimeout(r, 50));
-      expect(stores.reads.get(generalId)).toBe(1);
+      expect(stores.reads.get("channels")).toBe(1);
       expect(purge.calls).toBe(1);
 
       // Non-vacuity: a tick armed before the sweep ended would call the purge a second time here.
       clock.tick(60_000 * 5);
       await new Promise((r) => setTimeout(r, 50));
-      expect(stores.reads.get(generalId)).toBe(1);
+      expect(stores.reads.get("channels")).toBe(1);
       expect(purge.calls).toBe(1);
       const manual = community.purgeExpiredMessages();
       await new Promise((r) => setTimeout(r, 50));
-      expect(stores.reads.get(generalId)).toBe(1);
+      expect(stores.reads.get("channels")).toBe(1);
 
       stores.hook = undefined;
       held.resolve();
       await manual;
       await duties.idle();
       expect(duties.slotPending(SLOT)).toBe(true);
-      const readsAfter = stores.reads.get(generalId)!;
+      const readsAfter = stores.reads.get("channels")!;
       await advance(clock, duties, 60_000);
-      expect(stores.reads.get(generalId)).toBeGreaterThan(readsAfter);
+      expect(stores.reads.get("channels")).toBeGreaterThan(readsAfter);
       stop();
     } finally {
       await finish(community, store);

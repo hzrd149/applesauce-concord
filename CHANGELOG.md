@@ -7,6 +7,9 @@ communities on Nostr with applesauce v7. It replaces the unpublished npm package
 
 ### Added (minor)
 
+- `ConcordCommunity.getChannel()` and `channels$` provide stable channel objects with reactive messages, metadata, pins
+  and scoped actions, using shared public storage and app-configurable private stores; metadata records are available
+  through `channelViews$`.
 - Deno-native TypeScript published to JSR, imported through seven entrypoints: the root and `/client`, `/models`,
   `/casts`, `/factories`, `/operations` and `/helpers`.
 - `ConcordClient` manages a user's communities: create them with `createNewCommunity()`, join them with `joinByLink()`

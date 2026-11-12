@@ -20,22 +20,31 @@ export function ConcordChatTimelineModel(
   canManageMetadata: Observable<(author: string) => boolean> = of(() => false),
   canModerate: Observable<ModerationAuthority> = of(() => false),
 ): Model<Rumor[], Rumor> {
-  return (store) =>
-    combineLatest([
-      store.timeline(filters, { batchWindow: false }),
-      bans,
-      canManageMetadata,
-      canModerate,
-      concat(of(0), interval(1000)),
-    ]).pipe(
-      map(([rumors, currentBans, authorized, moderates]) => {
-        const removed = moderatorDeleted(rumors, moderates);
-        return rumors.filter((rumor) =>
-          !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) && !removed.has(rumor.id) &&
-          (rumor.kind !== TIMER_NOTICE_KIND || authorized(rumor.pubkey))
-        );
-      }),
-    );
+  return (store) => chatTimeline(store.timeline(filters, { batchWindow: false }), bans, canManageMetadata, canModerate);
+}
+
+/** Shared projection for store models and channel-scoped merged history. */
+export function chatTimeline(
+  inputs: Observable<Rumor[]>,
+  bans: Observable<ReadonlySet<string>>,
+  canManageMetadata: Observable<(author: string) => boolean>,
+  canModerate: Observable<ModerationAuthority>,
+): Observable<Rumor[]> {
+  return combineLatest([
+    inputs,
+    bans,
+    canManageMetadata,
+    canModerate,
+    concat(of(0), interval(1000)),
+  ]).pipe(
+    map(([rumors, currentBans, authorized, moderates]) => {
+      const removed = moderatorDeleted(rumors, moderates);
+      return rumors.filter((rumor) =>
+        !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) && !removed.has(rumor.id) &&
+        (rumor.kind !== TIMER_NOTICE_KIND || authorized(rumor.pubkey))
+      );
+    }),
+  );
 }
 
 /**

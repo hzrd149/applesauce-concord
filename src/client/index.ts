@@ -39,6 +39,7 @@ export * from "./sync/channel-sync.ts";
 export type { ConcordDirectInvites, ConcordGiftWrapReceiverOptions } from "./invites/direct-invites.ts";
 export * from "./invites/invite-manager.ts";
 export * from "./channels/private-channel.ts";
+export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
 export * from "./administration/admin.ts";
 export * from "./community.ts";
 export * from "./administration/refounding.ts";

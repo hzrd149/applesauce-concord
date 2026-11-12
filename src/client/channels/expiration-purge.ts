@@ -348,6 +348,7 @@ export class CommunityExpiration {
     // Snapshot before any await: a store opened just now has its open-time sweep pending, and one that finishes while an
     // earlier store is swept must still be joined and counted rather than missed and swept twice.
     const joined = opened.map((entry) => "store" in entry ? this.hydrations.get(entry.store) : undefined);
+    const swept = new Set<ConcordRumorStore>();
     for (let i = 0; i < opened.length; i++) {
       if (host.disposed()) return removed;
       const entry = opened[i];
@@ -355,6 +356,8 @@ export class CommunityExpiration {
         host.diagnostics.report({ stage: "expiration-purge", key: ids[i], error: entry.error });
         continue;
       }
+      if (swept.has(entry.store)) continue;
+      swept.add(entry.store);
       try {
         const pending = joined[i];
         removed += pending ? await pending : await sweepExpired(entry.store, now, () => !host.disposed());

@@ -14,14 +14,17 @@ import {
   lastValueFrom,
   map,
   type Observable,
+  ReplaySubject,
   shareReplay,
   startWith,
   Subject,
   type Subscription,
   switchMap,
+  takeUntil,
   timeout,
 } from "rxjs";
 import { type Debugger, EventStore, mapEventsToTimeline, RumorStore } from "applesauce-core";
+import { TimelineModel } from "applesauce-core/models";
 import {
   type EventTemplate,
   finalizeEvent,
@@ -130,8 +133,10 @@ import { InviteBundleFactory } from "../factories/invite-bundle.ts";
 import { DirectInviteFactory } from "../factories/direct-invite.ts";
 import { bindToChannel } from "../operations/channel.ts";
 import { ConcordCommunityStateModel } from "../models/community.ts";
-import { ConcordChatTimelineModel, type ModerationAuthority } from "../models/chat.ts";
+import { chatTimeline, type ModerationAuthority } from "../models/chat.ts";
 import type { Filter } from "applesauce-core/helpers/filter";
+import { scopedChannelInputs, selectChannelInputs } from "../models/channel.ts";
+import { ConcordChannel } from "./channels/channel.ts";
 import { decodedFromRumor } from "../models/utils.ts";
 import {
   type ChannelKey,
@@ -307,6 +312,10 @@ function emptyState(material: JoinMaterial): CommunityState {
  * stores this engine fills.
  */
 export class ConcordCommunity {
+  private readonly disposedSignal = new ReplaySubject<void>(1);
+  /** Completes channel-owned observations when the community is disposed. */
+  readonly disposed$: Observable<void> = this.disposedSignal.asObservable();
+  private readonly channelHandles = new Map<string, ConcordChannel>();
   /** The logged-in user's signer, used for sealing, publishing and NIP-42 auth. */
   readonly signer: ISigner;
   /** The logged-in user's hex pubkey — the identity authority checks resolve against. */
@@ -322,7 +331,9 @@ export class ConcordCommunity {
    *  out-of-band key grant/drop (`receiveChannelKeys`/`persistChannelKey`/
    *  `dropChannelKey`/`mintChannelKey`), with no simultaneous control-plane fold
    *  required — the reactivity gap this stream exists to close. */
-  readonly channels$: Observable<ChannelView[]>;
+  readonly channelViews$: Observable<ChannelView[]>;
+  /** Stable channel objects; metadata and access changes emit on each object's metadata$. */
+  readonly channels$: Observable<ConcordChannel[]>;
   /** The community's roles, ordered by position (highest authority first). */
   readonly roles$: Observable<Role[]>;
   /** member → role_ids. */
@@ -532,9 +543,15 @@ export class ConcordCommunity {
       // key grant/drop ALONE — combineLatest with materialChanged$ so a Direct
       // Invite delivering a key with no simultaneous control-plane fold still
       // re-emits (the reactivity gap RESEARCH.md surfaced).
-      this.channels$ = combineLatest([slice((s) => s.channels), this.materialChanged$.pipe(startWith(undefined))]).pipe(
-        map(([channels]) => channelViews(channels, (c) => !c.private || hasChannelKey(this.material, c.channel_id))),
-        distinctUntilChanged(sameChannelViews),
+      this.channelViews$ = combineLatest([slice((s) => s.channels), this.materialChanged$.pipe(startWith(undefined))])
+        .pipe(
+          map(([channels]) => channelViews(channels, (c) => !c.private || hasChannelKey(this.material, c.channel_id))),
+          distinctUntilChanged(sameChannelViews),
+          takeUntil(this.disposed$),
+        );
+      this.channels$ = this.channelViews$.pipe(
+        map((channels) => channels.map((channel) => this.getChannel(channel.channel_id)!)),
+        distinctUntilChanged((a, b) => a.length === b.length && a.every((channel, i) => channel === b[i])),
       );
       this.roles$ = slice((s) => s.roles);
       this.grants$ = slice((s) => s.grants);
@@ -627,7 +644,13 @@ export class ConcordCommunity {
         requireChannelKey: (id) => this.requireChannelKey(id),
         assertChannel: (id) => void planeKeyFor(this.keys, { plane: "channel", channelId: id }),
         channelEpoch: (id) => this.channelEpoch(id),
-        channelStore: (id) => this.channelStore(id),
+        channelRumor: async (channelId, id) => {
+          for (const store of this.channelHistoryStores(channelId)) {
+            const rumor = await store.getEvent(id);
+            if (rumor) return rumor;
+          }
+          return undefined;
+        },
         publish: (channelId, rumor) => this.publishToPlane({ plane: "channel", channelId }, rumor, {}),
       });
 
@@ -636,7 +659,7 @@ export class ConcordCommunity {
         channels: () => this.state$.value.channels,
         channelStores: (ids) => {
           const before = this.stores.size;
-          const opened = openEach(ids, (id) => this.storeFor(`channel:${id}`, false));
+          const opened = openEach(ids, (id) => this.channelStore(id));
           if (this.started && this.stores.size !== before) this.rewireState();
           return opened;
         },
@@ -651,13 +674,13 @@ export class ConcordCommunity {
       });
 
       this.pinning = new CommunityPins({
+        channelInputs: (id) => this.channelInputs(id),
         communityId: () => this.communityId,
         state: () => this.state$.value,
         state$: this.state$,
         materialChanged$: this.materialChanged$,
         material: () => this.material,
         banlist$: this.banlist$,
-        channelStore: (id) => this.channelStore(id),
         canPin: () => this.canDo(PERM.PIN_MESSAGES),
         privateChannelKey: (id) => privateChannelKeyOf(this.keys, id),
         phase: () => this.phase$.value,
@@ -943,6 +966,9 @@ export class ConcordCommunity {
   /** Tears the community down: subscriptions, private-channel sub-engines and plane stores.
    *  Not restartable — the client builds a fresh engine on rejoin. */
   dispose(): void {
+    this.disposedSignal.next();
+    this.disposedSignal.complete();
+    this.channelHandles.clear();
     this.disposed = true;
     this.pinning.dispose();
     this.banlist.dispose();
@@ -1007,7 +1033,30 @@ export class ConcordCommunity {
   /** A channel's raw diagnostic {@link RumorStore}, including banned authors.
    * Use {@link channelTimeline} for ban-aware inputs to rendering and effect folds. */
   channelStore(channelId: string): ConcordRumorStore {
-    return this.storeFor(`channel:${channelId}`);
+    if (this.disposed) throw new Error("Community is disposed");
+    const channel = this.state$.value.channels.find((channel) => channel.channel_id === channelId);
+    return (channel ? channel.private : this.material.channels.some((key) => key.id === channelId))
+      ? this.storeFor(`channel:${channelId}`)
+      : this.rumorStore;
+  }
+
+  /** Shared raw message inputs for public channels; channel handles provide scoped views. */
+  get rumorStore(): ConcordRumorStore {
+    if (this.disposed) throw new Error("Community is disposed");
+    return this.storeFor("channels");
+  }
+
+  /** Obtain the stable handle for a currently listed channel, without starting network work. */
+  getChannel(channelId: string): ConcordChannel | undefined {
+    if (this.disposed || !this.state$.value.channels.some((channel) => channel.channel_id === channelId)) {
+      return undefined;
+    }
+    let channel = this.channelHandles.get(channelId);
+    if (!channel) {
+      channel = new ConcordChannel(this, channelId);
+      this.channelHandles.set(channelId, channel);
+    }
+    return channel;
   }
 
   /** Ban-aware retained channel inputs, refiltered whenever current bans change.
@@ -1016,13 +1065,41 @@ export class ConcordCommunity {
    * @param filters Nostr filters, defaulting to every kind.
    */
   channelTimeline(channelId: string, filters: Filter[] = [{}]): Observable<Rumor[]> {
-    return this.channelStore(channelId).model(
-      ConcordChatTimelineModel,
+    return chatTimeline(
+      this.channelInputs(channelId),
       this.banlist$,
-      filters,
       this.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),
       this.state$.pipe(map((state) => moderationAuthority(state))),
+    ).pipe(
+      map((rumors) => selectChannelInputs(rumors, filters)),
+      takeUntil(this.disposed$),
     );
+  }
+
+  /** Raw scoped history for internal effect folds, including authors currently banned. */
+  private channelInputs(channelId: string): Observable<Rumor[]> {
+    return this.state$.pipe(
+      map(() => this.channelHistoryStores(channelId)),
+      distinctUntilChanged((a, b) => a.length === b.length && a.every((store, i) => store === b[i])),
+      // Channel observations own their subscriptions; bypass store.model's keep-warm timers.
+      switchMap((stores) =>
+        combineLatest(stores.map((store) => TimelineModel<Rumor>([{}], { batchWindow: false })(store)))
+      ),
+      map((histories) => scopedChannelInputs(channelId, histories)),
+      takeUntil(this.disposed$),
+    );
+  }
+
+  private channelHistoryStores(channelId: string): ConcordRumorStore[] {
+    const current = this.channelStore(channelId);
+    const privateHistory = this.material.channels.some((key) => key.id === channelId)
+      ? this.storeFor(`channel:${channelId}`)
+      : this.stores.get(`channel:${channelId}`);
+    return [
+      ...new Set([current, this.rumorStore, privateHistory].filter(
+        (store): store is ConcordRumorStore => !!store,
+      )),
+    ];
   }
 
   /** Open a verified Pin List; an absent head or unavailable private epoch is not an empty list. */
@@ -1077,6 +1154,7 @@ export class ConcordCommunity {
       store = this.storeFactory(this.communityId, planeKey);
       this.stores.set(planeKey, store);
       if (planeKey.startsWith("channel:")) this.expiry.hydrate(planeKey.slice("channel:".length), store);
+      else if (planeKey === "channels") this.expiry.hydrate("channels", store);
       // A newly-discovered channel store must join the observed-authors set.
       if (this.started && rewire) this.rewireState();
     }
@@ -1099,7 +1177,9 @@ export class ConcordCommunity {
     // chat history); a removed member's OLD public-channel activity is a known
     // residual DEFERRED to Phase 7 (channel epoch-keying) — see 06-RESEARCH.md
     // Open Question 1 and the community.test.ts regression test that pins it.
-    const observed = [...this.stores.entries()].filter(([key]) => key.startsWith("channel:")).map(([, s]) => s);
+    const observed = [...this.stores.entries()].filter(([key]) => key === "channels" || key.startsWith("channel:")).map(
+      ([, s]) => s,
+    );
     const state$ = control.model(ConcordCommunityStateModel, this.material, {
       guestbook,
       observed,
@@ -1249,7 +1329,7 @@ export class ConcordCommunity {
     // `.add` is sync for an in-memory store and a Promise for an async-database one. Folded state derives from the
     // store's order-independent `insert$`; await to surface async-database errors. An Edit's seal is noted only once
     // retention judged it live (CORD-08 §3); the index also drops it by signed expiry, which the store rounds (D-21).
-    const store = this.storeFor(planeStoreKey(info));
+    const store = info.type === "channel" ? this.channelStore(info.channelId!) : this.storeFor(planeStoreKey(info));
     if (info.type === "channel") {
       await retainChannelInput(store, decoded.rumor, () => this.pinning.noteChannelInput(info, decoded));
     } else await store.add(decoded.rumor);
@@ -1468,6 +1548,7 @@ export class ConcordCommunity {
       store: this.storeFor(`channel:${channelKey.id}`),
       bans: this.banlist$,
       canManageMetadata: this.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),
+      canModerate: this.state$.pipe(map((state) => moderationAuthority(state))),
       relays: this.relays(),
       // Pass the ORIGINAL (unresolved) option through — not a resolved snapshot
       // (D-13) — so the sub-engine builds its own holder and stays reactive.

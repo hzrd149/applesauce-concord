@@ -19,7 +19,7 @@ import {
   type MediaEncryption,
 } from "../../operations/channel.ts";
 import type { Rumor } from "../../types.ts";
-import type { ConcordRumorStore, ConcordUploader, ConcordUploadProgress } from "../runtime/storage.ts";
+import type { ConcordUploader, ConcordUploadProgress } from "../runtime/storage.ts";
 
 /** Options for {@link ConcordCommunity.sendMessage}. */
 export interface ConcordSendMessageOptions {
@@ -50,8 +50,8 @@ export interface CommunityMessagingHost {
   assertChannel(channelId: string): void;
   /** The epoch a channel's outgoing messages bind to. */
   channelEpoch(channelId: string): number;
-  /** The channel's raw rumor store, used to look up the kind of an edit target given by id. */
-  channelStore(channelId: string): ConcordRumorStore;
+  /** Look up an edit target across the channel's current and retained storage. */
+  channelRumor(channelId: string, id: string): Promise<Rumor | undefined>;
   /** Seal, wrap and publish a bound rumor on the channel plane. */
   publish(channelId: string, rumor: ChannelRumor): Promise<string>;
 }
@@ -182,7 +182,10 @@ export class CommunityMessaging {
   editMessage(channelId: string, target: string | Pick<Rumor, "id" | "kind">, text: string): Promise<void> {
     return this.publishBound(channelId, async () => {
       const id = typeof target === "string" ? target : target.id;
-      const original = await this.host.channelStore(channelId).getEvent(id);
+      const original = await this.host.channelRumor(channelId, id);
+      if (original && original.tags.find((tag) => tag[0] === "channel")?.[1] !== channelId) {
+        throw new Error("Message belongs to another channel");
+      }
       const kind = typeof target === "string" ? original?.kind : target.kind;
       const template = await EditFactory.create(id, text, kind);
       // The edit expires with the message it replaces (Armada does the same).

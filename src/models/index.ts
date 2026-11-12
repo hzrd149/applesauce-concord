@@ -17,11 +17,11 @@
  * @module
  */
 
-export * from "./chat.ts";
+export { ConcordChatTimelineModel, type ModerationAuthority, moderatorDeleted } from "./chat.ts";
 export * from "./community.ts";
 export * from "./control.ts";
 export * from "./direct-invites.ts";
 export * from "./members.ts";
 export * from "./observed.ts";
-export * from "./pins.ts";
+export { ConcordPinsModel, type ConcordPinsModelOptions, type PinDisplayOptions } from "./pins.ts";
 export * from "./utils.ts";

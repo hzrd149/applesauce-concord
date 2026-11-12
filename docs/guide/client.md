@@ -23,6 +23,46 @@ sub.unsubscribe();
 client.dispose();
 ```
 
+## Channel objects
+
+`community.channels$` emits stable `ConcordChannel` objects. `community.getChannel(id)` returns the same object for a
+listed channel, or `undefined` for an unknown channel. Looking up a channel does not allocate a message store or start
+network work. Use `community.channelViews$` when you only need metadata records.
+
+```ts
+const channel = community.getChannel(channelId);
+if (!channel) throw new Error("Unknown channel");
+
+const metadata = channel.metadata$.subscribe(renderChannelMetadata);
+const messages = channel.messages$.subscribe(renderMessages);
+await channel.sendMessage({ text: "Hello", subject: "Optional post title" });
+
+metadata.unsubscribe();
+messages.unsubscribe();
+```
+
+- `metadata$` emits current metadata and key accessibility, or `undefined` after the channel disappears.
+- `accessible$` reports whether locally held keys allow reading current traffic; it is not a posting-permission check.
+- `messages$` emits messages and threaded replies with bans, expiration, deletions and edits applied; each entry keeps
+  the authenticated `rumor`, optional `edit`, and display `content` separate.
+- `lastMessage$` emits the newest locally retained visible message or reply, not a guarantee of complete relay history.
+- `timeline$(filters?)` exposes scoped, ban- and moderation-aware inputs, including edits, reactions and deletion
+  events. Limits apply after scoping to the channel; display effects are judged before the caller's filters.
+- `pins$` exposes verified displayable pins, and `sending$` tracks active `sendMessage` calls on the handle.
+- `sendEvent`, `replyToThread`, `react`, `editMessage`, `deleteMessage`, `setPins` and `delete` scope actions to this
+  channel; message-target actions reject a target from another channel.
+- `grantAccess(member)`, `rotate({ keep, exclude })` and `leave()` operate on private channels, using the community's
+  existing authority and key-persistence checks; calling them on a public channel rejects.
+
+Public handles share `community.rumorStore`; private handles use dedicated stores supplied by `storeFactory`. These raw
+stores include diagnostic inputs; use channel observations for rendering. A handle keeps its identity across metadata
+and privacy changes, and its timeline includes retained history from both storage locations. The community owns sync and
+disposal; disposing it completes channel observations. `ConcordPrivateChannel` remains the lower-level independent
+private sync engine, rather than the UI handle.
+
+Restricted-channel writer ledgers, keys and certificates from newer upstream CORD-03 are not implemented by these
+handles yet; a channel object does not imply support for restricted posting.
+
 ## Options
 
 `new ConcordClient(options: ConcordClientOptions)`. The constructor does no network or storage I/O.
@@ -459,8 +499,10 @@ history. See [competing rotations](./admin#competing-rotations-and-losing-channe
   only when their slice changes.
 - `metadata$` (`Observable<CommunityMetadata | undefined>`): name, description, relays, `blossom_servers`, icon, banner,
   `custom`.
-- `channels$` (`Observable<ChannelView[]>`): live (non-deleted) channels with a client-side `accessible` flag: `false`
-  for a private channel you hold no key for.
+- `channels$` (`Observable<ConcordChannel[]>`): stable handles for live channels; see
+  [Channel objects](#channel-objects).
+- `channelViews$` (`Observable<ChannelView[]>`): live channel metadata with a client-side `accessible` flag: `false` for
+  a private channel you hold no key for.
 - `roles$` (`Observable<Role[]>`): roles, highest authority first.
 - `grants$` (`Observable<Map<string, string[]>>`): member pubkey to role ids.
 - `banlist$` (`Observable<Set<string>>`): banned pubkeys.
@@ -474,8 +516,9 @@ history. See [competing rotations](./admin#competing-rotations-and-losing-channe
 - `guestbookStore` (`RumorStore | AsyncRumorStore`): current-epoch guestbook rumors (Join, Leave, Kick, Snapshot).
 - `channelTimeline(id, filters = [{}])` (`Observable<Rumor[]>`): public or private channel inputs excluding currently
   banned authors from every requested kind. Use this before message/edit/reaction/delete projections.
-- `channelStore(id)` (`RumorStore | AsyncRumorStore`): raw decrypted channel data for diagnostics and retained history,
-  including banned authors. Query it with any applesauce filter or model.
+- `rumorStore` (`RumorStore | AsyncRumorStore`): shared raw inputs for public channels, including banned authors.
+- `channelStore(id)` (`RumorStore | AsyncRumorStore`): the shared public store or a private channel's dedicated store;
+  public-channel results are not scoped to the requested id. Use `getChannel(id).timeline$()` for scoped reads.
 
 Stores hold decrypted, verified **rumors**: unsigned inner events whose `pubkey` is the real author.
 

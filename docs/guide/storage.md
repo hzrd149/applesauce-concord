@@ -333,7 +333,9 @@ The `planeKey` values are:
 - `control`: control-plane editions (metadata, channels, roles, grants, banlist, invite registry).
 - `guestbook@<epoch>`: joins, leaves, kicks and snapshots for one root epoch. After a Refounding, the community disposes
   and drops the stores of epochs it no longer holds a root for.
-- `channel:<id>`: one channel's chat (public or private). Returned by `community.channelStore(id)`.
+- `channels`: shared chat inputs for public channels, exposed as `community.rumorStore`; channel objects provide
+  filtered views.
+- `channel:<id>`: a private channel's dedicated chat store, exposed by its handle's `rumorStore`.
 - `dissolved`: the owner's Dissolution tombstone, if any.
 - `rekey`: root rekey events, used to follow Refoundings.
 
@@ -349,7 +351,7 @@ declare function openRumorDatabase(name: string): IAsyncEventDatabase<Rumor>; //
 
 const storeFactory: ConcordStoreFactory = (communityId, planeKey) => {
   // Persist chat. Keep the small protocol planes in memory, since they re-sync quickly.
-  if (planeKey.startsWith("channel:")) {
+  if (planeKey === "channels" || planeKey.startsWith("channel:")) {
     return new AsyncRumorStore({ database: openRumorDatabase(`concord/${communityId}/${planeKey}`) });
   }
   return new RumorStore();

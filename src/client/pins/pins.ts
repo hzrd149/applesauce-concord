@@ -4,12 +4,11 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { Rumor } from "applesauce-core/helpers/event";
-import { combineLatest, distinctUntilChanged, map, startWith } from "rxjs";
+import { combineLatest, distinctUntilChanged, firstValueFrom, map, startWith } from "rxjs";
 import type { Observable } from "rxjs";
 
 import { isAuthorDeleted } from "../../helpers/author-deletion.ts";
 import { channelGroupKey, pinsLocator } from "../../helpers/crypto.ts";
-import { EDIT_KIND } from "../../helpers/edit.ts";
 import { channelEpochOf, type ConcordKeys, type PlaneInfo, planeKeyFor } from "../../helpers/keys.ts";
 import { projectPins } from "../../helpers/pin-projection.ts";
 import {
@@ -29,13 +28,12 @@ import {
   pinWriteReadiness,
   withoutEdit,
 } from "../../helpers/pin-upkeep.ts";
-import { ConcordPinsModel, type PinDisplayOptions } from "../../models/pins.ts";
+import { observePins, type PinDisplayOptions } from "../../models/pins.ts";
 import { type CommunityState, type ConcordSyncPhase, type DecodedEvent, type JoinMaterial, VSK } from "../../types.ts";
 import type { EditionGuard } from "../administration/admin.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
 import { PinMaintainer } from "./pin-maintainer.ts";
-import type { ConcordRumorStore } from "../runtime/storage.ts";
 
 /**
  * Bounded memo of {@link verifyPinEntry}, keyed by channel and the exact entry bytes (CORD-04 §7 caching). It keeps its
@@ -156,8 +154,8 @@ export interface CommunityPinsHost {
   material(): JoinMaterial;
   /** Current community bans. */
   banlist$: Observable<Set<string>>;
-  /** The raw store of a channel. */
-  channelStore(channelId: string): ConcordRumorStore;
+  /** Raw, channel-scoped inputs spanning retained public and private history. */
+  channelInputs(channelId: string): Observable<Rumor[]>;
   /** Whether the local user may pin messages now. */
   canPin(): boolean;
   /** Epoch and conversation key sealing a private channel's Pin List. */
@@ -214,7 +212,7 @@ export class CommunityPins {
       pinList: (id) => this.pinList(id),
       headHash: (id) => this.headHash(id),
       headContent: (id) => this.headContent(id),
-      channelInputs: (id) => host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }),
+      channelInputs: (id) => host.channelInputs(id),
       verify: (entry, id) => this.verify(entry, id),
       privateChannelKey: (id) => {
         try {
@@ -284,7 +282,7 @@ export class CommunityPins {
   async pins(channelId: string, options: PinDisplayOptions = {}): Promise<VerifiedPin[]> {
     const state = this.host.state();
     return projectPins(this.pinList(channelId), channelId, {
-      rumors: await this.host.channelStore(channelId).getTimeline([{ kinds: [5, EDIT_KIND] }]),
+      rumors: await firstValueFrom(this.host.channelInputs(channelId)),
       now: Date.now() / 1000,
       showExpired: options.showExpired,
       showBanned: options.showBanned,
@@ -308,12 +306,12 @@ export class CommunityPins {
     );
     // Invoked directly, not through store.model(): that cache hashes its arguments (observables and functions here)
     // and keeps an unsubscribed model warm on a timer that would outlive the caller.
-    return ConcordPinsModel(channelId, list$, {
+    return observePins(channelId, this.host.channelInputs(channelId), list$, {
       bans: this.host.banlist$,
       showExpired: options.showExpired,
       showBanned: options.showBanned,
       verify: (entry, id) => this.cache.verify(entry, id),
-    })(this.host.channelStore(channelId));
+    });
   }
 
   /**
@@ -330,7 +328,7 @@ export class CommunityPins {
     const channel = this.host.state().channels.find((value) => value.channel_id === channelId);
     if (!channel) throw new Error("Unknown channel");
     if (entries.some((entry) => !verifyPinEntry(entry, channelId))) throw new Error("Invalid pin proof");
-    const rumors = await this.host.channelStore(channelId).getTimeline([{ kinds: [5] }]);
+    const rumors = await firstValueFrom(this.host.channelInputs(channelId));
     // D-31: a kept copy whose bundled Edit its author deleted is published without that bundle, never republished.
     const collapsed = collapsePinEntries(entries, channelId, {
       rumors,
@@ -408,10 +406,12 @@ export class CommunityPins {
     if (info.type !== "channel" || !info.channelId || rumor.kind !== 5) return false;
     const targets = rumor.tags.filter((tag) => tag[0] === "e");
     if (!targets.length || rumor.tags.some((tag) => tag[0] === "a")) return false;
-    const store = this.host.channelStore(info.channelId);
+    const retained = new Map(
+      (await firstValueFrom(this.host.channelInputs(info.channelId))).map((event) => [event.id, event]),
+    );
     let pinned: Set<string> | undefined;
     for (const tag of targets) {
-      const target = await store.getEvent(tag[1]);
+      const target = retained.get(tag[1]);
       if (target) {
         if (
           target.pubkey !== rumor.pubkey || target.kind === 5 ||

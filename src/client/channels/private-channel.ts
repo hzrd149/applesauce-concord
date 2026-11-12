@@ -52,7 +52,7 @@ import type { ConcordRumorStore } from "../runtime/storage.ts";
 import { syncAuthors } from "../sync/sync.ts";
 import { channelLiveAuthors, type ChannelSyncContext, syncChannelEpochs } from "../sync/channel-sync.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "../administration/rotation.ts";
-import { ConcordChatTimelineModel } from "../../models/chat.ts";
+import { ConcordChatTimelineModel, type ModerationAuthority } from "../../models/chat.ts";
 
 /** Options for a {@link ConcordPrivateChannel}, wired by {@link ConcordCommunity}. */
 export interface ConcordPrivateChannelOptions {
@@ -78,6 +78,8 @@ export interface ConcordPrivateChannelOptions {
   bans?: Observable<ReadonlySet<string>>;
   /** Current metadata authority for displaying timer notices; omitted means no notices are trusted. */
   canManageMetadata?: Observable<(author: string) => boolean>;
+  /** Current authority for moderator deletions. Omission trusts no moderator deletions. */
+  canModerate?: Observable<ModerationAuthority>;
   /** The channel's protocol relay set. Keeps its exact current meaning — never
    *  mutated, reassigned, or widened by `extraRelays` (D-14). */
   relays: string[];
@@ -285,7 +287,13 @@ export class ConcordPrivateChannel {
    * @param filters Nostr filters, defaulting to every kind.
    */
   timeline(filters: Filter[] = [{}]): Observable<Rumor[]> {
-    return this.store.model(ConcordChatTimelineModel, this.bans, filters, this.opts.canManageMetadata).pipe(
+    return this.store.model(
+      ConcordChatTimelineModel,
+      this.bans,
+      filters,
+      this.opts.canManageMetadata,
+      this.opts.canModerate,
+    ).pipe(
       takeUntil(this.timelineDisposed$),
     );
   }

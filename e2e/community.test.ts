@@ -574,7 +574,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     expect(community.state$.value.channels.some((c) => c.channel_id === channelId)).toBe(true);
 
     const views: boolean[] = [];
-    const sub = community.channels$.subscribe((v) => {
+    const sub = community.channelViews$.subscribe((v) => {
       const entry = v.find((c) => c.channel_id === channelId);
       views.push(entry?.accessible ?? false);
     });
@@ -1855,7 +1855,8 @@ describe("ConcordCommunity (DI, no network)", () => {
     // current-epoch-scoped on purpose (ROTATE-04 / D-01/D-02) — a stale-epoch
     // guestbook store is NOT an observed input.
     const currentGuestbookKey = `guestbook@${community.epoch$.value}`;
-    const isObservedPlane = (key: string) => key.startsWith("channel:") || key === currentGuestbookKey;
+    const isObservedPlane = (key: string) =>
+      key === "channels" || key.startsWith("channel:") || key === currentGuestbookKey;
 
     const liveKeys = [...stores.keys()];
     // Guard the sample space: a degenerate map (all-observed or all-unobserved)
@@ -2475,7 +2476,7 @@ describe("wire conformance", () => {
 
     // 2. Render parity — `channels$` applies no `deleted` filter (:414-424).
     let views: { channel_id: string }[] = [];
-    const viewSub = community.channels$.subscribe((v) => (views = v));
+    const viewSub = community.channelViews$.subscribe((v) => (views = v));
     viewSub.unsubscribe();
     expect(views.some((c) => c.channel_id === hostileId)).toBe(true);
     expect(views.some((c) => c.channel_id === liveId)).toBe(true);

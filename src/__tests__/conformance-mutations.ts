@@ -1382,8 +1382,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "models/pins.ts",
-        find: "store.timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }),\n      list,",
-        replace: "store.timeline([{ kinds: [5, EDIT_KIND].slice(0, 1) }], { batchWindow: false }),\n      list,",
+        find: "store.timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false })",
+        replace: "store.timeline([{ kinds: [5, EDIT_KIND].slice(0, 1) }], { batchWindow: false })",
       },
     ],
     note:
@@ -1410,8 +1410,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "models/pins.ts",
-        find: "            showBanned: options.showBanned,",
-        replace: "            showBanned: options.showBanned && false,",
+        find: "showBanned: options.showBanned,",
+        replace: "showBanned: options.showBanned && false,",
       },
     ],
     note:
@@ -1424,8 +1424,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "models/pins.ts",
-        find: "            isBanned: (pubkey) => bans.has(pubkey),",
-        replace: "            isBanned: (pubkey) => bans.has(pubkey) && false,",
+        find: "isBanned: (pubkey) => bans.has(pubkey),",
+        replace: "isBanned: (pubkey) => bans.has(pubkey) && false,",
       },
     ],
     note:
@@ -1452,8 +1452,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "models/pins.ts",
-        find: "            delay: upcoming.length\n",
-        replace: "            delay: upcoming.length && false\n",
+        find: "delay: upcoming.length ?",
+        replace: "delay: upcoming.length && false ?",
       },
     ],
     note:
@@ -3045,9 +3045,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "          const opened = openEach(ids, (id) => this.storeFor(`channel:${id}`, false));",
+        find: "          const opened = openEach(ids, (id) => this.channelStore(id));",
         replace:
-          "          const opened = openEach(ids.filter((id) => this.stores.has(`channel:${id}`)), (id) => this.storeFor(`channel:${id}`, false));",
+          '          const opened = openEach(ids.filter((id) => this.stores.has(`channel:${id}`) || this.stores.has("channels")), (id) => this.channelStore(id));',
       },
     ],
     note:
@@ -3723,8 +3723,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-drops-chat-events"],
     sites: [{
       file: "models/chat.ts",
-      find: "          !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&",
-      replace: "          !isRumorExpired(rumor) &&",
+      find: "!currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&",
+      replace: "!isRumorExpired(rumor) &&",
     }],
     note:
       "The ban-aware channel timeline drops every rumor of a banned author (CORD-04 §4); without the filter their messages, reactions and edits reach every fold.",
@@ -4354,10 +4354,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["DEC-04.banned-self-delete"],
     sites: [{
       file: "client/pins/pins.ts",
-      find:
-        "      channelInputs: (id) => host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }),",
+      find: "      channelInputs: (id) => host.channelInputs(id),",
       replace:
-        "      channelInputs: (id) =>\n        host.channelStore(id).timeline([{ kinds: [5, EDIT_KIND] }], { batchWindow: false }).pipe(\n          map((rumors) => rumors.filter((rumor) => !host.state().banlist.has(rumor.pubkey))),\n        ),",
+        "      channelInputs: (id) => host.channelInputs(id).pipe(map((rumors) => rumors.filter((rumor) => !host.state().banlist.has(rumor.pubkey)))),",
     }],
     note:
       "A banned author's own deletion of a pinned message is still upkept (D-16, self-erasure outranks curation); reading deletions through the ban filter loses it.",

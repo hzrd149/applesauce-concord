@@ -50,10 +50,11 @@ export interface ConcordUploadOptions {
  *  {@link AsyncRumorStore} backed by an async event database. */
 export type ConcordRumorStore = RumorStore | AsyncRumorStore;
 
-/** Creates the per-plane {@link ConcordRumorStore} for a community — the persistent
+/** Creates a {@link ConcordRumorStore} for a community — the persistent
  *  cache seam. Return an {@link AsyncRumorStore} backed by an async event database to
  *  persist decrypted rumors across reloads; the default is a fresh in-memory
- *  {@link RumorStore}. */
+ *  {@link RumorStore}. The `channels` key holds public-channel inputs together;
+ *  `channel:<id>` holds a private channel independently. Control and guestbook use their own keys. */
 export type ConcordStoreFactory = (communityId: string, planeKey: string) => ConcordRumorStore;
 
 /** Async key/value storage for Concord membership/key material and sync cursors. */

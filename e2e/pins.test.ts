@@ -13,7 +13,7 @@ import { unixNow } from "applesauce-core/helpers/time";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { FakeTime } from "@std/testing/time";
 import { stub } from "@std/testing/mock";
-import type { Subscription } from "rxjs";
+import { firstValueFrom, type Subscription } from "rxjs";
 
 import { banlistLocator, channelGroupKey, grantLocator, pinsLocator } from "../src/helpers/crypto.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
@@ -1430,7 +1430,7 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["secret era"]);
       // The owner deletes the pinned message: a sealed list on a public channel must not be re-formed as public.
-      const original = (await community.channelStore(id).getTimeline([{ kinds: [9] }]))
+      const original = (await firstValueFrom(community.channelTimeline(id, [{ kinds: [9] }])))
         .find((rumor) => rumor.id === messageId)!;
       await community.deleteMessage(id, original);
       await dutiesSettled(community);
