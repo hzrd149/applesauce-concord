@@ -1,9 +1,25 @@
 # @applesauce/concord
 
-A [Concord protocol](https://github.com/concord-protocol/concord) (CORD-01 to CORD-08; CORD-07 key and transport
-primitives only) implementation for [applesauce](https://hzrd149.github.io/applesauce/). Use it to build Discord-style,
-end-to-end-encrypted communities over Nostr. Every community document travels inside a gift wrap keyed from the
-community root, so relays only ever store opaque wraps.
+Build Discord-style, end-to-end-encrypted communities on Nostr. This library implements the
+[Concord protocol](https://github.com/concord-protocol/concord) (CORD-01 to CORD-08; CORD-07 key and transport
+primitives only) on top of [applesauce](https://hzrd149.github.io/applesauce/), and gives you one reactive client that
+handles keys, sync, encryption and authority so your app only deals with communities, channels and messages.
+
+## How it works
+
+- **Relays only see gift wraps.** Every community document (metadata, channels, roles, joins, messages) is a rumor that
+  is sealed and gift-wrapped with a key derived from the community root. Relays store opaque kind 1059 events and never
+  learn who is talking or what was said. A relay filter on an inner kind such as chat (9) matches nothing.
+- **Planes split a community.** The control plane holds metadata, channels, roles and bans; the guestbook plane holds
+  membership; each channel has its own plane. Private channels have their own keys.
+- **State is folded, not trusted.** The client decrypts each plane into a local rumor store and folds it into state.
+  Admin edits only count when the author holds the right permission and outranks the target, traced back to the owner.
+- **Epochs handle removals.** Kicks, bans and rotations advance a plane to a new epoch with a new key. The client walks
+  epochs in order and then subscribes live at the tip.
+- **Your memberships follow you.** The user's Community List is stored encrypted on relays, so any device with the same
+  signer restores the same communities.
+
+[Concepts](./docs/guide/concepts.md) explains each of these in depth.
 
 ## Install
 
@@ -13,104 +29,115 @@ deno add jsr:@applesauce/concord
 npx jsr add @applesauce/concord
 ```
 
-## Quick start
+Your app also constructs a few applesauce objects: an `EventStore` (`applesauce-core`), a `RelayPool`
+(`applesauce-relay`) and a signer with NIP-44 support (`applesauce-signers`). Use the same applesauce versions this
+package depends on.
+
+## Build a simple chat app
+
+The whole app is one `ConcordClient` per signed-in user. It hands out a `ConcordCommunity` handle for each community,
+and you read state from observables and act through methods. The sketch below is pseudocode for the UI parts (`render`,
+`showInvite`, ...); the Concord calls are real.
 
 ```ts
 import { EventStore } from "applesauce-core";
 import { RelayPool } from "applesauce-relay";
-import { ConcordClient, Storage } from "@applesauce/concord";
+import { ExtensionSigner } from "applesauce-signers";
+import { ConcordClient, PERM, Storage } from "@applesauce/concord";
 
+// 1. One client per signed-in user
 const client = new ConcordClient({
-  signer, // any applesauce ISigner with NIP-44 support
+  signer: new ExtensionSigner(), // any NIP-44 capable applesauce signer
   pool: new RelayPool(),
-  eventStore: new EventStore(), // optional: defaults to a fresh store
-  storage: Storage.memoryStorage(), // optional: defaults to localStorage when present, else memory
-  relays: ["wss://relay.example.com"],
-  autoUnlock: true, // decrypt the user's community and invite lists as they arrive
+  eventStore: new EventStore(),
+  storage: Storage.memoryStorage(), // use durable storage in a real app
+  relays: ["wss://relay.example.com"], // fallback relays
+  autoUnlock: true, // decrypt the user's Community and Invite Lists as they arrive
 });
 
-// Restores the user's memberships and starts one sync engine per community
+// 2. Restore memberships and start syncing every community
 await client.start();
 
-// Join a community from an invite link, then chat in one of its channels
-const community = await client.joinByLink(inviteUrl);
-community.channels$.subscribe((channels) => console.log(channels.map((c) => c.name)));
+// 3. Sidebar: the user's communities
+client.communities$.subscribe((states) => {
+  renderSidebar(states.map((s) => ({ id: s.material.community_id, name: s.metadata?.name })));
+});
 
-const channelId = "…"; // a channel_id from channels$
-community.channelTimeline(channelId, [{ kinds: [9] }]).subscribe((messages) => render(messages));
-await community.sendMessage(channelId, "hello");
+// 4. Create a community, or join one from an invite link
+const community = inviteUrl
+  ? await client.joinByLink(inviteUrl)
+  : await client.createNewCommunity("My community", "A place to talk", ["wss://relay.example.com"]);
+// later: client.getCommunity(communityId)
 
-// Or create your own
-const mine = await client.createNewCommunity("My community", "A place to talk", ["wss://relay.example.com"]);
+// 5. Channel list and messages
+community.channels$.subscribe((channels) => renderChannelList(channels)); // channel_id, name, ...
+
+function openChannel(channelId: string) {
+  return community
+    .channelTimeline(channelId, [{ kinds: [9] }]) // decrypted chat rumors, banned authors removed
+    .subscribe((messages) => renderMessages(messages));
+}
+
+onSend((channelId, text) => community.sendMessage(channelId, text));
+
+// 6. Admin controls, gated on computed permissions
+community.can$(PERM.MANAGE_CHANNELS).subscribe((allowed) => showNewChannelButton(allowed));
+onNewChannel((name) => community.admin.createChannel(name));
+
+community.can$(PERM.CREATE_INVITE).subscribe((allowed) => showInviteButton(allowed));
+onInvite(async () => {
+  const invite = await community.createInvite({ base: "https://myapp.example/invite" });
+  showInvite(invite.url);
+});
+
+// 7. Status and shutdown
+client.status$.subscribe((s) => renderConnection(s.connected));
+onBackground(() => client.stop()); // pause; start() resumes
+onLogout(() => client.dispose()); // release everything
 ```
 
-`ConcordClient` manages the user's memberships; each joined community is a `ConcordCommunity` handle (from `joinByLink`,
-`createNewCommunity` or `client.getCommunity(communityId)`) that exposes folded state as observables, decrypted rumor
-stores per plane, and methods for sending and administration (`community.admin`). Call `client.stop()` to pause syncing
-and `client.dispose()` to release all subscriptions.
+Beyond this sketch, the same handle covers replies, reactions, edits, forum posts, pins, private channels, roles, bans,
+kicks, key rotation, Direct Invites and media uploads. See the guides below.
 
 ## Entrypoints
 
-- `@applesauce/concord`: everything from `/client`, the protocol types and constants (`PERM`, `VSK`, `ADMIN_PERMS`),
-  `logger`, and every pure layer as a namespace (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`)
-- `@applesauce/concord/client`: the reactive engine: `ConcordClient`, `ConcordCommunity`, sync, admin actions, invites,
-  `Storage`
+Import only from these seven barrels; there are no deep imports.
+
+- `@applesauce/concord`: everything from `/client`, protocol types and constants (`PERM`, `VSK`, `ADMIN_PERMS`), and each lower layer as a namespace (`Helpers`, `Operations`, `Factories`, `Casts`, `Models`)
+- `@applesauce/concord/client`: `ConcordClient`, `ConcordCommunity`, sync, administration, invites and `Storage`
 - `@applesauce/concord/models`: RxJS models that fold plane rumor stores into community state
-- `@applesauce/concord/casts`: `EventCast` accessors for the Community List, Invite List, invite bundles and Direct
-  Invites
-- `@applesauce/concord/factories`: event factories for each plane and document type
-- `@applesauce/concord/operations`: composable `EventOperation`s, including the seal/wrap envelope
-- `@applesauce/concord/helpers`: pure protocol code: key derivation, permissions, folds, invite bundles
+- `@applesauce/concord/casts`: accessors for the Community List, Invite List, invite bundles and Direct Invites
+- `@applesauce/concord/factories`: rumor factories for each plane and document type
+- `@applesauce/concord/operations`: composable event operations, including the seal and wrap envelope
+- `@applesauce/concord/helpers`: pure protocol code such as key derivation, permissions, folds and invite bundles
 
-There are no deep imports; use these barrels. Only the root and `/client` entrypoints load `applesauce-signers` and
-`applesauce-loaders` at runtime (and the client needs an `applesauce-relay` `RelayPool`). If you only need the protocol
-layer, import the other barrels directly.
+Most apps only need the root import. Only the root and `/client` load `applesauce-signers`, `applesauce-loaders` and
+need a `RelayPool`; use the other barrels for protocol work without the client.
 
-## Typing the `User` getters
+## For AI agents
 
-Importing `@applesauce/concord/casts` adds `concordCommunityList$` and `concordInviteList$` getters to applesauce's
-`User`. JSR does not allow published type augmentation, so cast to the exported interfaces:
-
-```ts
-import type { ConcordCommunityListUser } from "@applesauce/concord/casts";
-
-const list$ = (user as ConcordCommunityListUser).concordCommunityList$;
-```
-
-`ConcordInviteListUser` works the same way for `concordInviteList$`. You can also declare the augmentation in your own
-code:
-
-```ts
-import type { ChainableObservable } from "applesauce-core/observable";
-import type { ConcordCommunityList, ConcordInviteList } from "@applesauce/concord/casts";
-
-declare module "applesauce-core/casts" {
-  interface User {
-    readonly concordCommunityList$: ChainableObservable<ConcordCommunityList | undefined>;
-    readonly concordInviteList$: ChainableObservable<ConcordInviteList | undefined>;
-  }
-}
-```
+Read [`docs/agents.md`](./docs/agents.md) before writing code against this library. It lists the rules that are easy to
+get wrong, such as reading messages from `channelTimeline` instead of relay filters, getting community handles from the
+client, and the unit of each `expiresAt` field. The docs build also emits `llms.txt` and `llms-full.txt`.
 
 ## Documentation
 
-Guides and API reference live in [`docs/`](./docs), a VitePress site. Run it locally with `deno task docs:dev`. The
-build also emits `llms.txt` and `llms-full.txt` for AI agents.
+Guides and API reference live in [`docs/`](./docs), a VitePress site (`deno task docs:dev`):
 
-## Releasing
+- [Getting started](./docs/guide/getting-started.md)
+- [Concepts](./docs/guide/concepts.md)
+- [The client](./docs/guide/client.md)
+- [Messaging](./docs/guide/messaging.md)
+- [Invites](./docs/guide/invites.md)
+- [Administration](./docs/guide/admin.md)
+- [Storage](./docs/guide/storage.md)
 
-1. Move the `Unreleased` changelog entries into a dated version section and update `version` in `deno.json`.
-2. Commit the release changes.
-3. Run `deno task release:check`.
-4. Run `deno task publish` when authorized to publish.
+## Development
 
-Run `deno install` first on a fresh checkout. The release check runs type checking, lint, formatting, tests, the
-VitePress build, and `deno publish --dry-run`. It stops on the first failure and does not publish. The dry run requires
-a clean working tree and checks the seven public entrypoints, package contents, and JSR type requirements.
-
-Keep public API JSDoc current when changing code. Standalone `deno doc --lint` is not a release gate because it reports
-private-type errors through installed dependency declarations; we do not maintain a custom declaration resolver to work
-around those errors.
+Run `deno install` on a fresh checkout. `deno task check`, `deno task lint`, `deno fmt --check` and `deno task test` are
+the library gates; `deno task release:check` runs them all plus the docs build and a publish dry run. To release, move
+the `Unreleased` changelog entries into a dated version section, bump `version` in `deno.json`, commit, run
+`deno task release:check`, then `deno task publish`.
 
 ## License
 
