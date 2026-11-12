@@ -949,9 +949,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-05.forged-outer-revive",
     verdict: "killed",
     mutation: "exp-ingest-accepts-expired",
-    digest: "3ad28c05c043fcd0a5ccf99f518c4c195e35689bf0f9324edbfa96247a4703ac",
+    digest: "fe649903b7e781f60f2f83fc9147def618a09d331dc946ce22ecc9f8b02d88c4",
     failing: "the receive boundary refuses an already-expired Chat rumor whatever its outer tag says (CORD-08 §2, §3)",
-    sweptAt: "5f3b586e195d3214ac176b96a71557f5a7dfe3e6",
+    sweptAt: "02e5c7651346e962c501187e3177638a7509ee47",
   },
   {
     row: "EXP-05.non-retroactive",
@@ -1010,10 +1010,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.exp-notice-gated",
     verdict: "killed",
     mutation: "exp-notice-authority-open",
-    digest: "3334d91d486307c454008b4ff96ce207d5e7ee3992343fe890a48425949596ba",
+    digest: "b4e7c42d87a6d462ff2f7c14a9491b47e9fc3e5990243677bce85de502592604",
     failing:
       "the timer and its notices (CORD-08 §1, §4) > a timer notice is displayed only when its author holds MANAGE_METADATA in the fold (CORD-08 §4)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "02e5c7651346e962c501187e3177638a7509ee47",
   },
   {
     row: "DEC-03.send-thread-alias",
