@@ -4,6 +4,14 @@
 
 ### Breaking (major)
 
+- Control editions at the same version now resolve by authority first (the owner, then the lower role position) and only
+  then by the lower rumor id, matching Armada, so a staff edition no longer replaces the owner's at the same version and
+  `CommunityState` heads can differ from earlier releases.
+- The banlist now carries entries forward across versions, so an editor who does not outrank a banned member cannot lift
+  that ban by leaving it out, and an unban no longer restores members whose Join or activity predates the ban.
+- `admin.grantRoles()` refuses a non-owner editing their own Grant (Armada drops those editions), and the Control fold
+  now drops metadata, channel and role editions whose names break the CORD-02 §6 caps instead of only refusing to write
+  them.
 - `InviteWatcher` is removed: read Direct Invites from `ConcordClient.directInvites$` (`pending`, `invites`, `all`,
   `dismissed`) and act on them with `readPendingDirectInvites()`, `unlockDirectInvite()`, `dismissDirectInvite()` and
   `restoreDirectInvite()`, which replace `directInviteWatcher`, `directInviteWatcher$` and `startDirectInviteWatcher()`.
@@ -25,6 +33,10 @@
 
 ### Added (minor)
 
+- `admin.setPause()`, `CommunityState.pause` and `activePause()` read and write Armada's community pause signal (vsk 12,
+  `VSK.SIGNALS`, `signalLocator()`), and Refoundings keep it.
+- `snapshotAuthorities()` (helpers) returns every held epoch's refounder, and `foldMembers()` accepts that set plus the
+  new `CommunityState.bannedAt` map.
 - `/helpers` exports `hasGenesisAnchor()` and `/client` exports `bundleMatchesHeld()`, the checks behind root
   authentication and the held-community guard, for apps that accept invites without `ConcordClient`.
 
@@ -199,6 +211,14 @@
 
 ### Fixed (patch)
 
+- Community List fragments written by Armada now decode even when they omit empty `relays`, `channels`, `entries` or
+  `tombstones`, and rewrites keep Armada's `held_roots`, `refounder`, channel `priors`, `channel_cuts` and
+  `excluded_at_epoch` instead of dropping or rolling them back.
+- Merging two copies of a Community List membership now unions their Private Channel keys, so a partial copy cannot drop
+  a key the other device holds.
+- Compacted Refoundings no longer park staff editions whose cited Grant version was superseded, and the 100-role cap now
+  applies only to authorized roles, so role spam cannot push out real roles.
+- `admin.deleteRole()` also clears the role's permissions so clients that ignore `deleted` (Armada) treat it as inert.
 - Community List snapshots now carry the CORD-02 §8 revision (`rev`), so a same-epoch update such as your first private
   Channel key or a rename wins on every device. Equal snapshots are compared by their decoded hex bytes as other clients
   do, entries written with hex keys or with keyless Private Channel entries now decode, and `channels` are written in id

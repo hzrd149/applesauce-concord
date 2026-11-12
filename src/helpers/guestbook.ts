@@ -6,7 +6,7 @@
 // the Banlist, yields the Complete Memberlist.
 
 import { PERM } from "../types.ts";
-import type { DecodedEvent } from "../types.ts";
+import type { DecodedEvent, JoinMaterial } from "../types.ts";
 import { canActOn } from "./permissions.ts";
 import type { Standing } from "./permissions.ts";
 import { hasMalformedMs } from "./stream.ts";
@@ -40,12 +40,25 @@ interface Coalesced {
 }
 
 /**
+ * The npubs whose Refoundings minted the epochs a member holds — the Guestbook snapshot authorities (CORD-02 §5).
+ * Genesis and epochs without a recorded refounder add none, so an unknown minter seeds nobody.
+ */
+export function snapshotAuthorities(
+  material: Pick<JoinMaterial, "root_epoch" | "refounder" | "held_roots">,
+): Set<string> {
+  const out = new Set<string>();
+  for (const held of material.held_roots ?? []) if (held.epoch > 0 && held.refounder) out.add(held.refounder);
+  if (material.root_epoch > 0 && material.refounder) out.add(material.refounder);
+  return out;
+}
+
+/**
  * Fold the Guestbook into a member set.
  *
  * @param observed  author npub -> latest ms seen publishing anywhere in the community
  * @param resolveStanding  roster lookup used to authorise Kicks
- * @param refounder  the npub whose Refounding minted the current epoch; only its
- *   snapshots (kind 3312) are honored (CORD-02 §5). Omit to honor none.
+ * @param refounder  the npub (or set of npubs, see {@link snapshotAuthorities}) whose Refoundings minted the held
+ *   epochs; only their snapshots (kind 3312) are honored (CORD-02 §5). Omit to honor none.
  * @param verifyVac  vac verification against the folded Roster (CORD-04 D-08/
  *   D-12, AUTH-08): a non-owner Kick must cite the Grant it acts under,
  *   structurally resolving to `grantLocator` AND still holding `PERM.KICK` in
@@ -54,6 +67,9 @@ interface Coalesced {
  *   owner Kicks remain intrinsically authorized (CORD-04 §§1, 5).
  *   The predicate receives the Kick target as its third argument; it must deny
  *   suspended target support. {@link vacVerifier} supplies this check.
+ * @param bannedAt  member → unix seconds of the newest Banlist edition that named them
+ *   ({@link CommunityState.bannedAt}). A Join or activity at or before it is stale, so lifting a ban does not
+ *   restore a member until they rejoin or post again.
  */
 export function foldMembers(
   guestbook: DecodedEvent[],
@@ -61,10 +77,16 @@ export function foldMembers(
   banlist: Set<string>,
   resolveStanding: (member: string) => Standing,
   nowMs: number = Date.now(),
-  refounder?: string,
+  refounder?: string | ReadonlySet<string>,
   verifyVac?: (rotator: string, vac: [string, string, string] | undefined, target?: string) => boolean,
+  bannedAt?: ReadonlyMap<string, number>,
 ): Set<string> {
   const state = new Map<string, Coalesced>();
+  const authorities = typeof refounder === "string" ? new Set([refounder]) : refounder ?? new Set<string>();
+  const stalePreBan = (member: string, ms: number): boolean => {
+    const at = bannedAt?.get(member);
+    return at !== undefined && ms <= at * 1000;
+  };
 
   const consider = (subject: string, present: boolean, d: DecodedEvent) => {
     // Drop malformed entries (an ms tag outside 0..999) and ones dated more than
@@ -110,13 +132,15 @@ export function foldMembers(
     } else if (r.kind === SNAPSHOT_KIND) {
       // Snapshot: secondhand seed, honored ONLY from the epoch's refounder and
       // only when well-formed, held to the same clock/ms guards as any entry.
-      if (refounder === undefined || d.author !== refounder) continue;
+      if (!authorities.has(d.author)) continue;
       if (hasMalformedMs(r)) continue;
       if (d.ms > nowMs + ONE_HOUR_MS) continue;
       try {
         const members: unknown = JSON.parse(r.content);
         if (!Array.isArray(members) || !members.every((pk: unknown) => typeof pk === "string")) continue;
-        for (const pk of members as string[]) {
+        for (const raw of members as string[]) {
+          if (!/^[\da-fA-F]{64}$/.test(raw)) continue;
+          const pk = raw.toLowerCase();
           const prev = state.get(pk);
           // Seeds present-state; any firsthand entry at ≥ its time overrides it.
           if (!prev || d.ms > prev.ms) state.set(pk, { present: true, ms: d.ms, rumorId: r.id, snapshot: true });
@@ -128,11 +152,12 @@ export function foldMembers(
   }
 
   const members = new Set<string>();
-  for (const [npub, c] of state) if (c.present) members.add(npub);
+  for (const [npub, c] of state) if (c.present && !stalePreBan(npub, c.ms)) members.add(npub);
 
   // Observation counts forward only: an author re-enters on activity newer than
   // their latest departure.
   for (const [author, lastMs] of observed) {
+    if (stalePreBan(author, lastMs)) continue;
     const c = state.get(author);
     if (!c || c.present || lastMs > c.ms) members.add(author);
   }

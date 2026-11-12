@@ -1045,13 +1045,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "helpers/community-list-wire.ts",
-        find:
-          '  for (const field of ["held_roots", "prev_root", "refounder", "icon", "expires_at", "creator_npub", "label"]) {',
-        replace: "  for (const field of [] as string[]) {",
+        find: '  for (const field of ["prev_root", "icon", "expires_at", "creator_npub", "label"]) delete out[field];',
+        replace: "  for (const field of [] as string[]) delete out[field];",
       },
     ],
     note:
-      "A snapshot is the membership subset only, never the icon, link fields or local history (CORD-02 §8); writing them spends bytes on every device and leaks invite attribution.",
+      "A snapshot is the membership subset plus Armada's held_roots, never the icon, link fields or transition state (CORD-02 §8); writing them spends bytes on every device and leaks invite attribution.",
   },
   {
     id: "list-merge-current-keeps-lower-epoch",
@@ -3656,10 +3655,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-strict-outrank"],
     sites: [{
       file: "helpers/control.ts",
-      find:
-        "if (target !== owner && (s.isOwner || (ready && s.position < standing(target).position))) banlist.add(target);",
-      replace:
-        "if (target !== owner && (s.isOwner || (ready && s.position <= standing(target).position))) banlist.add(target);",
+      find: "return ready && s.position < standing(target).position;",
+      replace: "return ready && s.position <= standing(target).position;",
     }],
     note:
       "The signer must strictly outrank the target (CORD-04 §3, equal cannot act on equal); a non-strict comparison lets a peer ban a peer.",
@@ -3670,9 +3667,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-strict-outrank"],
     sites: [{
       file: "helpers/control.ts",
-      find:
-        "if (target !== owner && (s.isOwner || (ready && s.position < standing(target).position))) banlist.add(target);",
-      replace: "if (target !== owner && (s.isOwner || ready)) banlist.add(target);",
+      find: "return ready && s.position < standing(target).position;",
+      replace: "return ready;",
     }],
     note:
       "The signer must strictly outrank the target (CORD-04 §3); dropping the rank comparison lets a junior ban a senior.",
@@ -3683,9 +3679,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-owner-unbannable"],
     sites: [{
       file: "helpers/control.ts",
-      find:
-        "if (target !== owner && (s.isOwner || (ready && s.position < standing(target).position))) banlist.add(target);",
-      replace: "if ((s.isOwner || (ready && s.position < standing(target).position))) banlist.add(target);",
+      find: "          if (target === owner) return false;",
+      replace: "          if (false) return false;",
     }],
     note:
       "The owner is supreme and unremovable (CORD-04 §2); without the owner exception the owner's own list bans the owner.",

@@ -6,7 +6,8 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 
 import { EditionFactory } from "../factories/control.ts";
 import { assertByteCap, DESCRIPTION_MAX_BYTES, NAME_MAX_BYTES } from "../helpers/caps.ts";
-import { grantLocator, inviteLinksLocator } from "../helpers/crypto.ts";
+import { grantLocator, inviteLinksLocator, signalLocator } from "../helpers/crypto.ts";
+import { MAX_PAUSE_SECONDS, PAUSE_SIGNAL_ID } from "../helpers/control.ts";
 import { computeEditionHash } from "../helpers/editions.ts";
 import {
   canActOn,
@@ -197,7 +198,7 @@ export class ConcordCommunityAdmin {
       ? PERM.PIN_MESSAGES
       : vsk === VSK.METADATA
       ? PERM.MANAGE_METADATA
-      : vsk === VSK.CHANNEL
+      : vsk === VSK.CHANNEL || vsk === VSK.SIGNALS
       ? PERM.MANAGE_CHANNELS
       : vsk === VSK.ROLE || vsk === VSK.GRANT
       ? PERM.MANAGE_ROLES
@@ -222,10 +223,12 @@ export class ConcordCommunityAdmin {
     } else if (vsk === VSK.GRANT) {
       const grant = JSON.parse(content) as { member: string; role_ids: string[] };
       if (eid !== grantLocator(this.communityIdBytes, grant.member)) throw new Error("Grant coordinate mismatch");
+      // Armada refuses every Grant a non-owner signs for themselves, so stepping down is not writable here.
+      if (grant.member === this.pubkey && !actor.isOwner) throw new Error("cannot edit your own Grant");
       if (
-        grant.member === this.material.owner || (grant.member !== this.pubkey &&
-          (!actor.isOwner && !stateTargetSupportReady(this.opts.state(), grant.member) ||
-            !canActOn(actor, this.standingOf(grant.member), PERM.MANAGE_ROLES)))
+        grant.member === this.material.owner ||
+        (!actor.isOwner && !stateTargetSupportReady(this.opts.state(), grant.member) ||
+          !canActOn(actor, this.standingOf(grant.member), PERM.MANAGE_ROLES))
       ) {
         throw new Error("cannot grant to a member you do not outrank");
       }
@@ -421,12 +424,29 @@ export class ConcordCommunityAdmin {
    * Retire a Role (CORD-04). The role stays in {@link CommunityState.roles} flagged
    * `deleted` — so it remains visible and compactable — but confers no permissions
    * or rank, stripping its authority from every grant-holder. Reverse with
-   * `editRole(roleId, { deleted: false })`. Existing grants are left untouched.
+   * `editRole(roleId, { deleted: false, permissions })`. Existing grants are left untouched. The deleted role is also
+   * written with no permissions, so clients that do not read `deleted` (Armada) still treat it as inert.
    */
   async deleteRole(roleId: string): Promise<void> {
     const current = this.opts.state().roles.find((r) => r.role_id === roleId);
     if (!current) return;
-    await this.publishEdition(VSK.ROLE, roleId, JSON.stringify({ ...current, deleted: true }));
+    await this.publishEdition(VSK.ROLE, roleId, JSON.stringify({ ...current, permissions: "0", deleted: true }));
+  }
+
+  /**
+   * Pause or resume the community (the `pause` Community Signal, CORD-04 §8). While paused, readers hide non-staff
+   * messages sent from the pause on; `until` (unix seconds, at most 30 days ahead) ends it automatically. Requires
+   * MANAGE_CHANNELS.
+   */
+  async setPause(paused: boolean, until?: number): Promise<void> {
+    if (until !== undefined) {
+      const now = Math.floor(Date.now() / 1000);
+      if (!Number.isSafeInteger(until) || until <= now || until > now + MAX_PAUSE_SECONDS) {
+        throw new RangeError("pause `until` must be unix seconds within the next 30 days");
+      }
+    }
+    const eid = signalLocator(this.communityIdBytes, PAUSE_SIGNAL_ID);
+    await this.publishEdition(VSK.SIGNALS, eid, JSON.stringify({ paused, ...(until !== undefined ? { until } : {}) }));
   }
 
   /** Replace `member`'s role set wholesale (CORD-04 §3). Split staff-result Grants deliver the

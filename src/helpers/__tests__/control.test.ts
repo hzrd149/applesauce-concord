@@ -6,8 +6,14 @@ import { PERM, VSK } from "../../types.ts";
 import { EditionFactory } from "../../factories/control.ts";
 import { computeEditionHash } from "../editions.ts";
 import { channelKeyFor, createCommunity } from "../community.ts";
-import { CHANNEL_KEY_STRIPPED_FIELDS, CHANNEL_METADATA_FOLD_RULES, foldControl, hasGenesisAnchor } from "../control.ts";
-import { banlistLocator, grantLocator, inviteLinksLocator, pinsLocator } from "../crypto.ts";
+import {
+  activePause,
+  CHANNEL_KEY_STRIPPED_FIELDS,
+  CHANNEL_METADATA_FOLD_RULES,
+  foldControl,
+  hasGenesisAnchor,
+} from "../control.ts";
+import { banlistLocator, grantLocator, inviteLinksLocator, pinsLocator, signalLocator } from "../crypto.ts";
 import { resolveStanding } from "../permissions.ts";
 
 import type { Role } from "../../types.ts";
@@ -1448,5 +1454,123 @@ describe("hasGenesisAnchor (CORD-05 §1)", () => {
     expect(hasGenesisAnchor(material, [await metadata(cid, other), await channel(owner)])).toBe(true);
     expect(hasGenesisAnchor(material, [await metadata(cid, other)])).toBe(false);
     expect(hasGenesisAnchor(material, [await channel(owner)])).toBe(false);
+  });
+});
+
+describe("Armada-compatible control fold", () => {
+  const STAFF = "cd".repeat(32);
+  const ROLE_ID = "0a".repeat(32);
+  /** Genesis plus a MANAGE_CHANNELS | MANAGE_METADATA staff role granted to STAFF, and the citation STAFF uses. */
+  const staffWorld = async () => {
+    const genesis = await newCommunity();
+    const cid = hexToBytes(genesis.material.community_id);
+    const role = {
+      role_id: ROLE_ID,
+      name: "staff",
+      position: 2,
+      permissions: (PERM.MANAGE_CHANNELS | PERM.MANAGE_METADATA).toString(),
+      scope: { kind: "server" },
+      color: 0,
+    };
+    const grantEid = grantLocator(cid, STAFF);
+    const grantContent = JSON.stringify({ member: STAFF, role_ids: [ROLE_ID] });
+    const events = [
+      ...genesis.controlRumors.map((r) => decoded(r, OWNER)),
+      decoded(
+        await EditionFactory.create({ vsk: VSK.ROLE, eid: ROLE_ID, version: 1, content: JSON.stringify(role) }),
+        OWNER,
+      ),
+      decoded(await EditionFactory.create({ vsk: VSK.GRANT, eid: grantEid, version: 1, content: grantContent }), OWNER),
+    ];
+    const vac: [string, string, string] = [
+      grantEid,
+      "1",
+      computeEditionHash({ vsk: VSK.GRANT, eid: grantEid, version: 1, content: grantContent }),
+    ];
+    return { genesis, cid, events, vac };
+  };
+
+  it("folds a staff pause signal and lets it lapse at `until`", async () => {
+    const { cid, events, genesis, vac } = await staffWorld();
+    const eid = signalLocator(cid, "pause");
+    const pause = await EditionFactory.create({
+      vsk: VSK.SIGNALS,
+      eid,
+      version: 1,
+      content: JSON.stringify({ paused: true, until: 5_000 }),
+      vac,
+    });
+    const state = foldControl([...events, decoded(pause, STAFF, 2_000_000)], genesis.material);
+    expect(state.pause).toEqual({ paused: true, until: 5_000, since: 2_000, by: STAFF });
+    expect(activePause(state, 4_999)).toEqual(state.pause);
+    expect(activePause(state, 5_000)).toBeUndefined();
+  });
+
+  it("drops a pause from a member without MANAGE_CHANNELS, an unknown signal and an over-long `until`", async () => {
+    const { cid, events, genesis } = await staffWorld();
+    const pause = (content: object, eid = signalLocator(cid, "pause")) =>
+      EditionFactory.create({ vsk: VSK.SIGNALS, eid, version: 1, content: JSON.stringify(content) });
+    const state = foldControl([
+      ...events,
+      decoded(await pause({ paused: true }), "ee".repeat(32), 2_000_000),
+      decoded(await pause({ paused: true }, signalLocator(cid, "slowmode")), OWNER, 2_000_000),
+    ], genesis.material);
+    expect(state.pause).toBeUndefined();
+    const tooLong = foldControl([
+      ...events,
+      decoded(await pause({ paused: true, until: 2_000 + 31 * 86_400 }), OWNER, 2_000_000),
+    ], genesis.material);
+    expect(tooLong.pause).toBeUndefined();
+  });
+
+  // Non-vacuity: with the ids swapped the staff edition has the lower rumor id and would win an id-only tie-break.
+  it("keeps the owner's metadata over a staff edition at the same version, whatever the rumor ids", async () => {
+    const { events, genesis, vac } = await staffWorld();
+    const head = genesis.controlRumors.find((r) =>
+      r.tags.some((t) => t[0] === "vsk" && t[1] === String(VSK.METADATA))
+    )!;
+    const prevHash = computeEditionHash({
+      vsk: VSK.METADATA,
+      eid: genesis.material.community_id,
+      version: 1,
+      content: head.content,
+    });
+    const edit = (name: string, extra: { vac?: [string, string, string] } = {}) =>
+      EditionFactory.create({
+        vsk: VSK.METADATA,
+        eid: genesis.material.community_id,
+        version: 2,
+        prevHash,
+        content: JSON.stringify({ ...JSON.parse(head.content), name }),
+        ...extra,
+      });
+    const ownerEdit = decoded(await edit("owner"), OWNER, 3_000, "ff".repeat(32));
+    const staffEdit = decoded(await edit("staff", { vac }), STAFF, 3_000, "00".repeat(32));
+    expect(foldControl([...events, staffEdit, ownerEdit], genesis.material).metadata?.name).toBe("owner");
+    expect(foldControl([...events, ownerEdit, staffEdit], genesis.material).metadata?.name).toBe("owner");
+  });
+
+  it("drops over-cap and empty names on read (CORD-02 §6)", async () => {
+    const { cid: _cid, events, genesis } = await staffWorld();
+    const channelId = "0b".repeat(32);
+    const channel = (name: string) =>
+      EditionFactory.create({
+        vsk: VSK.CHANNEL,
+        eid: channelId,
+        version: 1,
+        content: JSON.stringify({ name, private: false }),
+      });
+    expect(
+      foldControl([...events, decoded(await channel(""), OWNER, 2_000)], genesis.material).channels
+        .some((c) => c.channel_id === channelId),
+    ).toBe(false);
+    expect(
+      foldControl([...events, decoded(await channel("x".repeat(65)), OWNER, 2_000)], genesis.material).channels
+        .some((c) => c.channel_id === channelId),
+    ).toBe(false);
+    expect(
+      foldControl([...events, decoded(await channel("x".repeat(64)), OWNER, 2_000)], genesis.material).channels
+        .some((c) => c.channel_id === channelId),
+    ).toBe(true);
   });
 });

@@ -454,7 +454,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "list-wire-seed-name-not-rewritten",
     digest: "33fec524089ac5fc1f39c63d4e1c6cafca479c295ab471bc5f812f1ca7fdcad9",
     failing:
-      "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and strips local history without modifying recovery state",
+      "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
     sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
   },
   {
@@ -472,7 +472,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "list-wire-local-fields-written",
     digest: "a0c630f41cecf26a557c09c62c6fc9a703b47001dd141a5df641fccaa889d924",
     failing:
-      "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and strips local history without modifying recovery state",
+      "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
     sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
   },
   {
@@ -1388,7 +1388,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "ban-tie-higher-rumor-id",
     digest: "93d3be5a4cc9f89f36723da6bdbb2f373ad64a988a5845d5906ed307dbea74ea",
     failing:
-      "Banlist fold (CORD-04 §§1, 3, 4, 5) > keeps one of two same-version Banlist editions, the lower rumor id, and drops the other's addition (CORD-04 §1, §4)",
+      "Banlist fold (CORD-04 §§1, 3, 4, 5) > keeps the higher-ranked of two same-version Banlist editions and drops the other's addition (CORD-04 §1, §4)",
     sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
   },
   {

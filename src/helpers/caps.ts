@@ -1,6 +1,6 @@
 // CORD-02 §6 UTF-8 caps: names 64 bytes, descriptions 10000 bytes.
-// Enforce on writes only; rejecting over-cap fields during folds could make
-// existing channels unavailable. Read values remain unchanged for convergence.
+// Enforced on writes, and by the Control fold on reads (an over-cap edition is
+// dropped), matching Armada so both clients converge on the same heads.
 
 /** The uniform 64-byte name cap (CORD-02 §6) — communities, channels, and roles all share it. */
 export const NAME_MAX_BYTES = 64;

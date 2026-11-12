@@ -12,7 +12,14 @@ import {
   unlockHiddenContent,
 } from "applesauce-core/helpers";
 
-import type { CommunityListCommunity, CommunityTombstone, HeldRootEntry, JoinMaterial } from "../types.ts";
+import type {
+  ChannelKey,
+  CommunityListCommunity,
+  CommunityTombstone,
+  HeldKeyEntry,
+  HeldRootEntry,
+  JoinMaterial,
+} from "../types.ts";
 import { canonicalWire, mergeOpaque } from "./community-list-canonical.ts";
 import { snapshotRevision } from "./community-list-wire.ts";
 import { controlKeyFor } from "./crypto.ts";
@@ -303,13 +310,93 @@ function mergeCommunity(
     // A seed without history remains the original backfill anchor.
     return { ...selected, held_roots: history };
   };
-  return {
+  const cuts = mergeChannelCuts(x.channel_cuts, y.channel_cuts);
+  let mergedCurrent = retainHistory(conflictingHeldPair ? current : preserveHeldControl(current, seed));
+  if (x.current.root_epoch === y.current.root_epoch && x.current.community_id === y.current.community_id) {
+    mergedCurrent = { ...mergedCurrent, channels: unionChannelKeys(x.current.channels, y.current.channels) };
+  }
+  if (cuts) mergedCurrent = { ...mergedCurrent, channels: applyChannelCuts(mergedCurrent.channels, cuts) };
+  const merged: CommunityListCommunity = {
     ...mergeOpaque(x, y),
     community_id: x.community_id,
-    current: retainHistory(conflictingHeldPair ? current : preserveHeldControl(current, seed)),
+    current: mergedCurrent,
     seed: retainHistory(preserveHeldControl(seed, current), true),
     added_at: Math.max(x.added_at, y.added_at),
   };
+  if (cuts) merged.channel_cuts = cuts;
+  else delete merged.channel_cuts;
+  // Armada's exclusion marker: the higher epoch wins, and it lapses once `current` reaches it.
+  const excluded = [x.excluded_at_epoch, y.excluded_at_epoch].filter((e): e is number => Number.isSafeInteger(e));
+  const excludedAt = excluded.length ? Math.max(...excluded) : undefined;
+  if (excludedAt !== undefined && excludedAt > mergedCurrent.root_epoch) merged.excluded_at_epoch = excludedAt;
+  else delete merged.excluded_at_epoch;
+  return merged;
+}
+
+/** A per-channel removal floor written by Armada (`channel_cuts`): channel keys below the epoch are dropped. */
+interface ChannelCut {
+  id: string;
+  epoch: number;
+}
+
+/** Merge per-channel cut floors, the higher epoch winning, so a removal never rolls back. */
+function mergeChannelCuts(a: unknown, b: unknown): ChannelCut[] | undefined {
+  const byId = new Map<string, number>();
+  for (const cut of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+    if (!cut || typeof cut.id !== "string" || !Number.isSafeInteger(cut.epoch)) continue;
+    const id = cut.id.toLowerCase();
+    const prev = byId.get(id);
+    if (prev === undefined || cut.epoch > prev) byId.set(id, cut.epoch);
+  }
+  if (!byId.size) return undefined;
+  return [...byId].map(([id, epoch]) => ({ id, epoch })).sort((p, q) => (p.id < q.id ? -1 : p.id > q.id ? 1 : 0));
+}
+
+/** Drop held channel keys a cut has floored out. */
+function applyChannelCuts(channels: ChannelKey[], cuts: ChannelCut[]): ChannelKey[] {
+  const floor = new Map(cuts.map((c) => [c.id, c.epoch]));
+  return channels.filter((channel) => {
+    const cut = floor.get(String(channel?.id).toLowerCase());
+    return cut === undefined || channel.epoch >= cut;
+  });
+}
+
+/**
+ * Union two copies' Private Channel keys by id so a partial copy never displaces a held key: the higher channel epoch
+ * wins, ties go to the lower canonical bytes, and the losing key is kept as a prior so its history stays readable.
+ */
+function unionChannelKeys(a: ChannelKey[] | undefined, b: ChannelKey[] | undefined): ChannelKey[] {
+  const byId = new Map<string, ChannelKey>();
+  for (const raw of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+    if (!raw || typeof raw.id !== "string") continue;
+    const channel = { ...raw, id: raw.id.toLowerCase() };
+    const prev = byId.get(channel.id);
+    if (!prev) {
+      byId.set(channel.id, channel);
+      continue;
+    }
+    const channelWins = channel.epoch !== prev.epoch
+      ? channel.epoch > prev.epoch
+      : canonicalJson(channel) < canonicalJson(prev);
+    const [winner, loser] = channelWins ? [channel, prev] : [prev, channel];
+    if (winner.key === loser.key && winner.epoch === loser.epoch) {
+      byId.set(channel.id, winner);
+      continue;
+    }
+    const held = new Map<string, HeldKeyEntry>();
+    for (const prior of [...(winner.held ?? []), { epoch: loser.epoch, key: loser.key }, ...(loser.held ?? [])]) {
+      if (!prior || typeof prior.key !== "string" || (prior.epoch === winner.epoch && prior.key === winner.key)) {
+        continue;
+      }
+      const id = `${prior.epoch}:${prior.key}`;
+      if (!held.has(id)) held.set(id, prior);
+    }
+    byId.set(channel.id, {
+      ...winner,
+      held: [...held.values()].sort((p, q) => q.epoch - p.epoch || (p.key < q.key ? -1 : p.key > q.key ? 1 : 0)),
+    });
+  }
+  return [...byId.values()].sort((p, q) => (p.id < q.id ? -1 : p.id > q.id ? 1 : 0));
 }
 
 /**

@@ -21,7 +21,7 @@ import {
 import { foldControl, isDissolution } from "../helpers/control.ts";
 import { decodeReceivedWrap } from "./receive.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
-import { foldMembers } from "../helpers/guestbook.ts";
+import { foldMembers, snapshotAuthorities } from "../helpers/guestbook.ts";
 import { refoundAuthority, resolveStanding, vacVerifier } from "../helpers/permissions.ts";
 import { shouldAdoptRotation } from "./rotation.ts";
 import {
@@ -400,8 +400,9 @@ async function syncEpochWithAttempt(
     state0.banlist,
     (m) => resolveStanding(m, epochMaterial.owner, rolesMap, state0.grants),
     Date.now(),
-    epochMaterial.refounder,
+    snapshotAuthorities(epochMaterial),
     vacVerifier(state0, PERM.KICK),
+    state0.bannedAt,
   );
   const state: CommunityState = { ...state0, members };
 

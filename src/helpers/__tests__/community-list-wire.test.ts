@@ -41,7 +41,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
     expect(encodeCommunityListSnapshot(material).community_id).toBe("A".repeat(43));
   });
 
-  it("rewrites seed cosmetics and strips local history without modifying recovery state", () => {
+  it("rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state", () => {
     const seed = { ...material, name: "old", relays: [], channels: [{ ...material.channels[0], name: "old" }] };
     const current = {
       ...material,
@@ -49,8 +49,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
       prev_root: material.community_root,
     };
     const json = encodeCommunityListFragment({ frags: 1, entries: [{ ...entry, current, seed }], tombstones: [] });
-    expect(JSON.parse(json).entries[0].seed).toBeUndefined();
-    expect(json).not.toContain("held_roots");
+    expect(JSON.parse(json).entries[0].current.held_roots).toEqual([{ epoch: 0, key: material.community_root }]);
     expect(json).not.toContain("prev_root");
     expect(seed.name).toBe("old");
     expect(current.held_roots).toHaveLength(1);
@@ -128,7 +127,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
     }
   });
 
-  it("never writes the icon, invite-link fields or local history into a membership snapshot (CORD-02 §8)", () => {
+  it("never writes the icon, invite-link fields or transition state into a membership snapshot (CORD-02 §8)", () => {
     const current = {
       ...material,
       icon: "https://example.com/icon.png",
@@ -143,10 +142,11 @@ describe("CORD-02 §8 fragment wire boundary", () => {
       encodeCommunityListFragment({ frags: 1, entries: [{ ...entry, current, seed: current }], tombstones: [] }),
     );
     for (
-      const field of ["icon", "expires_at", "creator_npub", "label", "refounder", "held_roots", "prev_root"]
+      const field of ["icon", "expires_at", "creator_npub", "label", "prev_root"]
     ) {
       expect(wire.entries[0].current).not.toHaveProperty(field);
     }
+    expect(wire.entries[0].current.refounder).toBe(material.owner);
     expect(wire.entries[0].current.control_root).toBe(base64urlnopad.encode(hexToBytes(material.control_root!)));
     expect(wire.entries[0].current.community_root).toBe(base64urlnopad.encode(hexToBytes(material.community_root)));
   });
@@ -398,5 +398,83 @@ describe("snapshot revisions (CORD-02 §8)", () => {
       }),
     );
     expect("rev" in plain.entries[0].current).toBe(false);
+  });
+});
+
+describe("Armada-written fragments", () => {
+  const b64 = (hex: string) => base64urlnopad.encode(hexToBytes(hex));
+  const armadaMaterial = {
+    owner: b64(material.owner),
+    owner_salt: b64(material.owner_salt),
+    community_root: b64(material.community_root),
+    root_epoch: 1,
+    name: "armada",
+  };
+
+  it("reads a fragment with no entries or tombstones", () => {
+    const decoded = decodeCommunityListFragment('{"frags":1}');
+    expect(decoded.entries).toEqual([]);
+    expect(decoded.tombstones).toEqual([]);
+  });
+
+  it("reads snapshots that omit empty relays and channels", () => {
+    const json = JSON.stringify({
+      frags: 1,
+      entries: [{ community_id: b64(material.community_id), current: armadaMaterial, added_at: 5 }],
+    });
+    const decoded = decodeCommunityListFragment(json);
+    expect(decoded.entries[0].current.relays).toEqual([]);
+    expect(decoded.entries[0].current.channels).toEqual([]);
+    expect(decoded.entries[0].current.community_root).toBe(material.community_root);
+  });
+
+  it("keeps Armada's hex held_roots, refounder and channel priors through a library rewrite", () => {
+    const prior = "99".repeat(32);
+    const json = JSON.stringify({
+      frags: 1,
+      entries: [{
+        community_id: b64(material.community_id),
+        current: {
+          ...armadaMaterial,
+          channels: [{
+            id: b64(material.channels[0].id),
+            key: b64(material.channels[0].key),
+            epoch: 2,
+            name: "secret",
+            priors: [{ key: prior, epoch: 1, retired_at: 7 }],
+          }],
+          held_roots: [{ epoch: 0, key: prior, retired_at: 9, refounder: material.owner }],
+          refounder: material.owner,
+        },
+        added_at: 5,
+        channel_cuts: [{ id: material.channels[0].id, epoch: 1 }],
+      }],
+    });
+    const decoded = decodeCommunityListFragment(json);
+    const current = decoded.entries[0].current;
+    expect(current.held_roots).toEqual([{ epoch: 0, key: prior, retired_at: 9, refounder: material.owner }]);
+    expect(current.refounder).toBe(material.owner);
+    expect(current.channels[0].held).toEqual([{ key: prior, epoch: 1, retired_at: 7 }]);
+
+    const rewritten = JSON.parse(encodeCommunityListFragment(decoded)).entries[0];
+    expect(rewritten.current.held_roots).toEqual([{ epoch: 0, key: prior, retired_at: 9, refounder: material.owner }]);
+    expect(rewritten.current.refounder).toBe(material.owner);
+    expect(rewritten.current.channels[0].priors).toEqual([{ key: prior, epoch: 1, retired_at: 7 }]);
+    expect(rewritten.current.channels[0].held).toBeUndefined();
+    expect(rewritten.channel_cuts).toEqual([{ id: material.channels[0].id, epoch: 1 }]);
+  });
+
+  it("never writes provisional rotation evidence into held_roots", () => {
+    const current = {
+      ...material,
+      held_roots: [
+        { epoch: 0, key: material.community_root },
+        { epoch: 1, key: material.owner, candidate_id: "aa".repeat(32) },
+      ],
+    };
+    const wire = JSON.parse(
+      encodeCommunityListFragment({ frags: 1, entries: [{ ...entry, current, seed: current }], tombstones: [] }),
+    );
+    expect(wire.entries[0].current.held_roots).toEqual([{ epoch: 0, key: material.community_root }]);
   });
 });

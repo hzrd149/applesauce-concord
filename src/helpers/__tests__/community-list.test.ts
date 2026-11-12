@@ -302,3 +302,60 @@ describe("community-list event helpers", () => {
     });
   });
 });
+
+describe("merging Armada's Community List extensions", () => {
+  const base: JoinMaterial = {
+    community_id: "00".repeat(32),
+    owner: "11".repeat(32),
+    owner_salt: "22".repeat(32),
+    community_root: "33".repeat(32),
+    root_epoch: 1,
+    name: "c",
+    relays: [],
+    channels: [],
+  };
+  const entry = (current: JoinMaterial, extra: Record<string, unknown> = {}): CommunityListCommunity => ({
+    community_id: base.community_id,
+    current,
+    seed: current,
+    added_at: 1,
+    ...extra,
+  });
+
+  it("keeps the highest channel cut per channel and drops keys below it", () => {
+    const channel = { id: "aa".repeat(32), key: "bb".repeat(32), epoch: 2, name: "x" };
+    const [merged] = mergeCommunities(
+      [entry({ ...base, channels: [channel] }, { channel_cuts: [{ id: channel.id, epoch: 12 }] })],
+      [entry(base, { channel_cuts: [{ id: channel.id, epoch: 3 }] })],
+    );
+    expect(merged.channel_cuts).toEqual([{ id: channel.id, epoch: 12 }]);
+    expect(merged.current.channels).toEqual([]);
+  });
+
+  it("keeps the higher exclusion epoch only while it is ahead of the current root", () => {
+    const [ahead] = mergeCommunities(
+      [entry(base, { excluded_at_epoch: 3 })],
+      [entry(base, { excluded_at_epoch: 12 })],
+    );
+    expect(ahead.excluded_at_epoch).toBe(12);
+    const [lapsed] = mergeCommunities(
+      [entry({ ...base, root_epoch: 12 }, { excluded_at_epoch: 12 })],
+      [entry({ ...base, root_epoch: 12 })],
+    );
+    expect(lapsed.excluded_at_epoch).toBeUndefined();
+  });
+
+  it("unions Private Channel keys across same-epoch copies, keeping a superseded key as a prior", () => {
+    const a = { id: "aa".repeat(32), key: "01".repeat(32), epoch: 1, name: "a" };
+    const aNext = { ...a, key: "02".repeat(32), epoch: 2 };
+    const b = { id: "cc".repeat(32), key: "03".repeat(32), epoch: 1, name: "b" };
+    const [merged] = mergeCommunities(
+      [entry({ ...base, name: "x", channels: [a, b] })],
+      [entry({ ...base, name: "y", channels: [aNext] })],
+    );
+    expect(merged.current.channels).toEqual([
+      { ...aNext, held: [{ epoch: 1, key: a.key }] },
+      b,
+    ]);
+  });
+});

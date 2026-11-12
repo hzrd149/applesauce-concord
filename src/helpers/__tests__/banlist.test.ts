@@ -332,14 +332,33 @@ describe("Banlist fold (CORD-04 §§1, 3, 4, 5)", () => {
     expect([...fold(second.event, first.event)]).toEqual([TARGET]);
   });
 
-  // Non-vacuity: the winner is the lower rumor id in both delivery orders, not the first or the last delivered.
-  it("keeps one of two same-version Banlist editions, the lower rumor id, and drops the other's addition (CORD-04 §1, §4)", async () => {
+  // Non-vacuity: the winner is the higher-ranked author even with the higher rumor id, in both delivery orders.
+  it("keeps the higher-ranked of two same-version Banlist editions and drops the other's addition (CORD-04 §1, §4)", async () => {
     const world = await staffWorld();
     const low = await banEdition(world, JUNIOR, [TARGET], { id: "01".repeat(32) });
     const high = await banEdition(world, SENIOR, [OTHER], { id: "02".repeat(32) });
     const fold = (...events: DecodedEvent[]) => foldControl([...world.events, ...events], world.material).banlist;
-    expect([...fold(low.event, high.event)]).toEqual([TARGET]);
+    expect([...fold(low.event, high.event)]).toEqual([OTHER]);
+    expect([...fold(high.event, low.event)]).toEqual([OTHER]);
+  });
+
+  // Non-vacuity: equal authority falls back to the lower rumor id.
+  it("breaks a same-version tie between equal authorities by the lower rumor id (CORD-04 §1)", async () => {
+    const world = await staffWorld();
+    const low = await banEdition(world, BAN_ONLY, [TARGET], { id: "01".repeat(32) });
+    const high = await banEdition(world, JUNIOR, [OTHER], { id: "02".repeat(32) });
+    const fold = (...events: DecodedEvent[]) => foldControl([...world.events, ...events], world.material).banlist;
     expect([...fold(high.event, low.event)]).toEqual([TARGET]);
+  });
+
+  // Non-vacuity: reading only the head's own list would lift the senior's ban of MID, which the junior cannot touch.
+  it("carries forward entries a later editor may not act on (CORD-04 §4)", async () => {
+    const world = await staffWorld();
+    const first = await banEdition(world, SENIOR, [MID, TARGET], { version: 1, id: "a1" });
+    // JUNIOR (5) does not outrank MID (3), so omitting MID does not lift that ban; omitting TARGET does.
+    const second = await banEdition(world, JUNIOR, [OTHER], { version: 2, prev: first.hash, id: "a2" });
+    const banlist = foldControl([...world.events, first.event, second.event], world.material).banlist;
+    expect([...banlist].sort()).toEqual([MID, OTHER].sort());
   });
 });
 
@@ -371,9 +390,10 @@ describe("a banned npub vanishes from membership (CORD-04 §4)", () => {
         author,
         ms,
       );
-    const entries = [snapshot("refounder", ["frank"], 1_000)];
+    const frank = "0f".repeat(32);
+    const entries = [snapshot("refounder", [frank], 1_000)];
     const open = foldMembers(entries, new Map(), new Set(), standing, 10_000, "refounder");
-    expect([...open]).toEqual(["frank"]);
+    expect([...open]).toEqual([frank]);
     const banned = foldMembers(entries, new Map(), new Set(["refounder"]), standing, 10_000, "refounder");
     expect([...banned]).toEqual([]);
   });

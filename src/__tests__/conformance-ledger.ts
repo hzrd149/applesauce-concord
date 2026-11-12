@@ -1963,7 +1963,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(
         WIRE,
         "uses base64url, inherits identity, elides equal seeds and preserves staff roots",
-        "rewrites seed cosmetics and strips local history without modifying recovery state",
+        "rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
       ),
     ],
   },
@@ -1979,7 +1979,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     tests: [
       ...refs(
         WIRE,
-        "rewrites seed cosmetics and strips local history without modifying recovery state",
+        "rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
         "retains an older seed anchor and rewrites matching channel names without serializing channel history",
       ),
     ],
@@ -1990,15 +1990,15 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     spec: "CORD-02 §8",
     level: "MUST",
     rule:
-      "A snapshot carries the membership subset plus control_root when the member holds it, and never the icon, the invite-link fields or local history.",
+      "A snapshot carries the membership subset plus control_root when the member holds it, and never the icon, the invite-link fields or transition state (prior roots ride as hex `held_roots` for Armada).",
     phase: 6,
     status: "covered",
     tests: [
       ...refs(
         WIRE,
         "uses base64url, inherits identity, elides equal seeds and preserves staff roots",
-        "rewrites seed cosmetics and strips local history without modifying recovery state",
-        "never writes the icon, invite-link fields or local history into a membership snapshot (CORD-02 §8)",
+        "rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
+        "never writes the icon, invite-link fields or transition state into a membership snapshot (CORD-02 §8)",
       ),
     ],
   },
@@ -2959,12 +2959,13 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     spec: "CORD-04 §4",
     level: "MUST",
     rule:
-      "Two authorized Banlist editions at the same version converge on one: the fold keeps the lower rumor id in every delivery order and the other edition's addition drops until it is re-applied.",
+      "Two authorized Banlist editions at the same version converge on one: the fold keeps the higher authority, then the lower rumor id, in every delivery order and the other edition's addition drops until it is re-applied.",
     phase: 6,
     status: "covered",
     tests: refs(
       BANLIST_HELPERS,
-      "keeps one of two same-version Banlist editions, the lower rumor id, and drops the other's addition (CORD-04 §1, §4)",
+      "keeps the higher-ranked of two same-version Banlist editions and drops the other's addition (CORD-04 §1, §4)",
+      "breaks a same-version tie between equal authorities by the lower rumor id (CORD-04 §1)",
     ),
   },
   {

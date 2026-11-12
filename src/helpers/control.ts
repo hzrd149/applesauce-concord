@@ -13,6 +13,7 @@ import type {
   ChannelKey,
   ChannelMetadata,
   CommunityMetadata,
+  CommunityPauseSignal,
   CommunityState,
   ControlPendingEvidence,
   ControlVerification,
@@ -25,9 +26,10 @@ import type {
 } from "../types.ts";
 import { hasPerm, resolveStanding } from "./permissions.ts";
 import { targetSupportReady } from "./authority-support.ts";
+import { DESCRIPTION_MAX_BYTES, NAME_MAX_BYTES, utf8ByteLength } from "./caps.ts";
 import { isHexKey } from "applesauce-core/helpers/string";
 import { hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { banlistLocator, editionHash, grantLocator, inviteLinksLocator, pinsLocator } from "./crypto.ts";
+import { banlistLocator, editionHash, grantLocator, inviteLinksLocator, pinsLocator, signalLocator } from "./crypto.ts";
 import { type EditionPin, resolveEditionPin } from "./editions.ts";
 
 /** Concord control-plane edition kind (CORD-04). */
@@ -47,6 +49,26 @@ export function isDissolution(rumor: Rumor, material: Pick<JoinMaterial, "commun
   } catch {
     return false;
   }
+}
+
+/** The `signal_id` of the community pause (CORD-04 §8). */
+export const PAUSE_SIGNAL_ID = "pause";
+
+/** The furthest a pause's `until` may sit past its own `created_at` (30 days), catching milliseconds-for-seconds. */
+export const MAX_PAUSE_SECONDS: number = 30 * 24 * 60 * 60;
+
+/**
+ * The community pause in force at `nowSeconds`, or undefined. While a pause is active, a reader hides non-staff
+ * messages created at or after `since`; a pause with `until` lapses on its own (CORD-04 §8).
+ */
+export function activePause(
+  state: Pick<CommunityState, "pause"> | undefined,
+  nowSeconds: number,
+): CommunityPauseSignal | undefined {
+  const pause = state?.pause;
+  if (!pause?.paused) return undefined;
+  if (pause.until !== undefined && nowSeconds >= pause.until) return undefined;
+  return pause;
 }
 
 /** A Community folds only the 100 lowest `role_id`s, ignoring the rest (CORD-04 §2). */
@@ -190,6 +212,11 @@ export type ChannelFieldRule<V> =
 export type ChannelMetadataFoldRules = {
   [K in keyof ChannelMetadataDeclared]: ChannelFieldRule<ChannelMetadataDeclared[K]>;
 };
+
+/** A present name over the 64-byte cap (CORD-02 §6). */
+function overNameCap(value: unknown): boolean {
+  return typeof value === "string" && utf8ByteLength(value) > NAME_MAX_BYTES;
+}
 
 function isStringValue(value: unknown): value is string {
   return typeof value === "string";
@@ -345,6 +372,7 @@ interface Candidate {
   channel?: ChannelMetadata;
   metadata?: CommunityMetadata;
   values?: string[];
+  signal?: { paused: boolean; until?: number };
   pin?: EditionPin;
   pins: Candidate[];
 }
@@ -484,8 +512,8 @@ export function foldControl(
       .map((head) => head.edition)
     : [];
   const parsed = [...events, ...restored].map(parseEdition).filter((e): e is Edition => e !== null);
-  const roleIds = [...new Set(parsed.filter((e) => e.vsk === VSK.ROLE).map((e) => e.eid))]
-    .sort().slice(0, MAX_ROLES);
+  const roleIds = [...new Set(parsed.filter((e) => e.vsk === VSK.ROLE).map((e) => e.eid))];
+  const pauseLocator = signalLocator(cid, PAUSE_SIGNAL_ID);
   const retained = new Map<string, Candidate>();
   for (const edition of parsed) {
     let body: unknown;
@@ -503,7 +531,7 @@ export function foldControl(
         }
         break;
       case VSK.ROLE:
-        if (!roleIds.includes(edition.eid) || !isCustomRecord(body)) continue;
+        if (!roleIds.includes(edition.eid) || !isCustomRecord(body) || overNameCap(body.name)) continue;
         c.role = roleDocument(body, edition.eid);
         if (!c.role) continue;
         break;
@@ -516,12 +544,19 @@ export function foldControl(
         c.grant = { member: body.member, role_ids: body.role_ids };
         break;
       case VSK.METADATA:
-        if (edition.eid !== material.community_id || !isCustomRecord(body)) continue;
+        // CORD-02 §6 caps are read-side rules too, so every client drops the same over-cap edition.
+        if (
+          edition.eid !== material.community_id || !isCustomRecord(body) || typeof body.name !== "string" ||
+          overNameCap(body.name) ||
+          (body.description !== undefined &&
+            (typeof body.description !== "string" || utf8ByteLength(body.description) > DESCRIPTION_MAX_BYTES))
+        ) continue;
         c.metadata = body as unknown as CommunityMetadata;
         break;
       case VSK.CHANNEL:
         if (!isCustomRecord(body)) continue;
         // A deletion document is terminal even without display metadata.
+        if (body.deleted !== true && (typeof body.name !== "string" || !body.name || overNameCap(body.name))) continue;
         c.channel = body.deleted === true
           ? { channel_id: edition.eid, name: "", private: false, deleted: true }
           : foldChannelEdition(body, edition.eid);
@@ -531,6 +566,18 @@ export function foldControl(
         if (edition.eid !== banlistLocator(cid) || !Array.isArray(body) || !body.every(isKey)) continue;
         c.values = body;
         break;
+      case VSK.SIGNALS: {
+        // Only known signal ids have a coordinate, so unknown ones stay invisible.
+        if (edition.eid !== pauseLocator || !isCustomRecord(body) || typeof body.paused !== "boolean") continue;
+        const until = body.until;
+        if (
+          until !== undefined &&
+          (typeof until !== "number" || !Number.isSafeInteger(until) || until <= 0 ||
+            until > edition.source.rumor.created_at + MAX_PAUSE_SECONDS)
+        ) continue;
+        c.signal = { paused: body.paused, ...(until !== undefined ? { until } : {}) };
+        break;
+      }
       case VSK.INVITE_REGISTRY:
         if (
           edition.eid !== inviteLinksLocator(cid, edition.author) ||
@@ -561,6 +608,17 @@ export function foldControl(
         g.edition.eid === grantLocator(cid, c.edition.author) &&
         g.edition.eid === c.pin![0] && g.edition.version === Number(c.pin![1]) &&
         g.edition.selfHash === c.pin![2]
+      );
+    }
+    if (
+      !c.pins.length && c.pin && c.pin[0] === grantLocator(cid, c.edition.author) &&
+      !grantCandidates.some((g) => g.edition.eid === c.pin![0] && g.edition.version === Number(c.pin![1]))
+    ) {
+      // A compacted plane keeps only Grant heads: a citation of a superseded Grant version that is no longer held is
+      // answered by the author's later retained Grants, as Armada does. Current standing still decides authority.
+      c.pins = grantCandidates.filter((g) =>
+        g.grant!.member === c.edition.author && g.edition.eid === c.pin![0] &&
+        g.edition.version > Number(c.pin![1])
       );
     }
     if (!c.pins.length) {
@@ -598,8 +656,9 @@ export function foldControl(
   const canCompete = (c: Candidate): boolean => {
     if (c.channel?.deleted) return true;
     const head = ownerHeads.get(entityKey(c.edition));
+    // CORD-04 §1: authority first, so at the owner's version only the owner's own lowest-id edition competes.
     return !head || c.edition.version > head.version ||
-      (c.edition.version === head.version && c.edition.rumorId <= head.rumorId);
+      (c.edition.version === head.version && c.edition.author === owner && c.edition.rumorId <= head.rumorId);
   };
   // A lower staff edition can be the required link to a higher owner edition.
   // Verify that link with its own dependencies instead of discarding it merely
@@ -648,6 +707,7 @@ export function foldControl(
       case VSK.METADATA:
         return PERM.MANAGE_METADATA;
       case VSK.CHANNEL:
+      case VSK.SIGNALS:
         return PERM.MANAGE_CHANNELS;
       case VSK.BANLIST:
         return PERM.BAN;
@@ -751,6 +811,7 @@ export function foldControl(
   const roles = new Map<string, Role>();
   const grants = new Map<string, string[]>();
   const banlist = new Set<string>();
+  const bannedAt = new Map<string, number>();
   const selected = new Map<string, Candidate>();
   const historical = new Set<Candidate>();
   const verifiedRoles = new Set<Candidate>();
@@ -860,6 +921,7 @@ export function foldControl(
       case VSK.METADATA:
         return hasPerm(s.permissions, PERM.MANAGE_METADATA);
       case VSK.CHANNEL:
+      case VSK.SIGNALS:
         return hasPerm(s.permissions, PERM.MANAGE_CHANNELS);
       case VSK.BANLIST:
         return hasPerm(s.permissions, PERM.BAN);
@@ -868,6 +930,19 @@ export function foldControl(
       default:
         return false;
     }
+  };
+  // CORD-04 §1: equal-version siblings resolve by authority (owner, then the lower position), then the lower rumor id.
+  const rankOf = (author: string): number => author === owner ? -1 : standing(author).position;
+  const authorityHead = (editions: Edition[]): Edition | undefined => {
+    let head: Edition | undefined;
+    for (const e of editions) {
+      if (
+        !head || e.version > head.version ||
+        (e.version === head.version &&
+          (rankOf(e.author) - rankOf(head.author) || e.rumorId.localeCompare(head.rumorId)) < 0)
+      ) head = e;
+    }
+    return head;
   };
   for (const component of dependencyComponents(graph)) {
     const internal = new Set(component);
@@ -901,7 +976,7 @@ export function foldControl(
       const deletions = eligible.filter((c) => c.channel?.deleted);
       const head = deletions.length
         ? deletions.sort((a, b) => a.edition.rumorId.localeCompare(b.edition.rumorId))[0].edition
-        : headCandidates(eligible.map((c) => c.edition))[0];
+        : authorityHead(eligible.map((c) => c.edition));
       let winner = eligible.find((c) => c.edition === head);
       if (!winner) {
         if (
@@ -935,7 +1010,7 @@ export function foldControl(
             linked.add(c);
           }
         }
-        const reachableHead = headCandidates([...linked].map((c) => c.edition))[0];
+        const reachableHead = authorityHead([...linked].map((c) => c.edition));
         anchor = [...linked].find((c) => c.edition === reachableHead)!;
         const anchorVersion = anchor.edition.version;
         const higher = eligible.filter((c) => c.edition.version > anchorVersion);
@@ -980,18 +1055,43 @@ export function foldControl(
         if (!winner.grant.role_ids.length) removals.set(winner.edition.eid, verified(winner));
       }
       if (winner.edition.vsk === VSK.BANLIST && !suspended.has(winner.edition.eid)) {
-        const s = standing(winner.edition.author);
-        for (const target of winner.values!) {
-          const eid = grantLocator(cid, target);
+        const entitled = (author: string, target: string): boolean => {
+          if (target === owner) return false;
+          const s = standing(author);
+          if (s.isOwner) return true;
           const ready = targetSupportReady(
             // Only settled Grants and verified suspensions are rank evidence.
             // An unauthorized raw candidate cannot immunize an absent target.
-            !suspended.has(eid),
+            !suspended.has(grantLocator(cid, target)),
             grants.get(target),
             (rid) => roles.has(rid) && !suspended.has(rid),
           );
-          if (target !== owner && (s.isOwner || (ready && s.position < standing(target).position))) banlist.add(target);
+          return ready && s.position < standing(target).position;
+        };
+        // Walk the chain's versions upward carrying the standing list: an edition rewrites only the entries its author
+        // may act on and the rest carry over, and an author the standing list bans cannot edit it.
+        const byVersion = new Map<number, Candidate[]>();
+        for (const c of eligible) {
+          if (c.edition.vsk !== VSK.BANLIST || c.edition.version > winner.edition.version) continue;
+          byVersion.set(c.edition.version, [...(byVersion.get(c.edition.version) ?? []), c]);
         }
+        let standingList = new Set<string>();
+        for (const version of [...byVersion.keys()].sort((a, b) => a - b)) {
+          const group = byVersion.get(version)!.sort((a, b) =>
+            rankOf(a.edition.author) - rankOf(b.edition.author) || a.edition.rumorId.localeCompare(b.edition.rumorId)
+          );
+          const editor = version === winner.edition.version
+            ? winner
+            : group.find((c) => !standingList.has(c.edition.author));
+          if (!editor || standingList.has(editor.edition.author)) continue;
+          const next = new Set(editor.values!.filter((target) => entitled(editor.edition.author, target)));
+          for (const target of next) {
+            bannedAt.set(target, Math.max(bannedAt.get(target) ?? 0, editor.edition.source.rumor.created_at));
+          }
+          for (const target of standingList) if (!entitled(editor.edition.author, target)) next.add(target);
+          standingList = next;
+        }
+        for (const target of standingList) banlist.add(target);
       }
       if (winner.channel?.deleted) removals.set(winner.edition.eid, verified(winner));
     }
@@ -1002,6 +1102,7 @@ export function foldControl(
   const channels: ChannelMetadata[] = [];
   const inviteLinks = new Set<string>();
   let metadata: CommunityMetadata | undefined;
+  let pause: CommunityPauseSignal | undefined;
   const displayRoles: Role[] = [];
   const displayGrants = new Map<string, string[]>();
   for (const [, c] of [...selected].sort(([a], [b]) => a.localeCompare(b))) {
@@ -1010,6 +1111,9 @@ export function foldControl(
     if (c.role) displayRoles.push(c.role);
     if (c.grant) displayGrants.set(c.grant.member, [...c.grant.role_ids]);
     if (c.metadata) metadata = c.metadata;
+    if (c.signal) {
+      pause = { ...c.signal, since: c.edition.source.rumor.created_at, by: c.edition.author };
+    }
     if (c.channel && !c.channel.deleted) channels.push(c.channel);
     if (c.edition.vsk === VSK.INVITE_REGISTRY) { for (const value of c.values!) inviteLinks.add(value); }
   }
@@ -1045,12 +1149,16 @@ export function foldControl(
     material,
     metadata,
     channels,
-    roles: displayRoles.sort((a, b) => a.position - b.position || a.role_id.localeCompare(b.role_id)),
+    // CORD-04 §2: only the 100 lowest role_ids among the authorized Roles fold, so unauthorized spam cannot evict one.
+    roles: displayRoles.sort((a, b) => (a.role_id < b.role_id ? -1 : a.role_id > b.role_id ? 1 : 0)).slice(0, MAX_ROLES)
+      .sort((a, b) => a.position - b.position || a.role_id.localeCompare(b.role_id)),
     grants: new Map([...displayGrants].sort(([a], [b]) => a.localeCompare(b))),
     banlist,
+    bannedAt,
     inviteLinks,
     members: new Set(),
     dissolved: false,
+    ...(pause ? { pause } : {}),
     heads,
     controlVerification: {
       communityId: material.community_id,

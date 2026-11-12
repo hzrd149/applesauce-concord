@@ -2,7 +2,7 @@ import type { Model } from "applesauce-core/event-store";
 import type { Rumor } from "applesauce-core/helpers/event";
 import { map } from "rxjs";
 
-import { foldMembers, JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "../helpers/guestbook.ts";
+import { foldMembers, JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND, snapshotAuthorities } from "../helpers/guestbook.ts";
 import { resolveStanding, vacVerifier } from "../helpers/permissions.ts";
 import { PERM } from "../types.ts";
 import type { CommunityState, JoinMaterial, Role } from "../types.ts";
@@ -27,8 +27,9 @@ export function ConcordMembersModel(
           control.banlist,
           standing,
           nowMs,
-          material.refounder,
+          snapshotAuthorities(material),
           vacVerifier(control, PERM.KICK),
+          control.bannedAt,
         );
       }),
     );

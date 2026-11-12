@@ -68,7 +68,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("helpers barrel exports exactly its 247 pinned symbols", () => {
+  it("helpers barrel exports exactly its 252 pinned symbols", () => {
     expect(Object.keys(helpers).sort()).toEqual([
       "BACKFILL_KINDS",
       "BLOB_POINTER_FIELD_RULES",
@@ -116,10 +116,12 @@ describe("concord exports", () => {
       "LEAVE_VERB",
       "LEGACY_COMMUNITY_LIST_KIND",
       "LIST_MAX_BYTES",
+      "MAX_PAUSE_SECONDS",
       "MAX_ROLES",
       "MediaAttachmentError",
       "MessageAlreadyExpiredError",
       "NAME_MAX_BYTES",
+      "PAUSE_SIGNAL_ID",
       "PIN_LIST_MAX_BYTES",
       "PIN_LIST_MAX_ENTRIES",
       "PLAINTEXT_SEAL_KIND",
@@ -137,6 +139,7 @@ describe("concord exports", () => {
       "UnsupportedMediaAttachmentAlgorithmError",
       "VOICE_PRESENCE_KIND",
       "WEBXDC_KIND",
+      "activePause",
       "addChannelKey",
       "assertBaseRotationSupported",
       "assertByteCap",
@@ -296,6 +299,8 @@ describe("concord exports", () => {
       "rumorMs",
       "sameRelaySet",
       "sha256Hex",
+      "signalLocator",
+      "snapshotAuthorities",
       "snapshotRevision",
       "splitTime",
       "stampMessageExpiration",

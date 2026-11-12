@@ -285,6 +285,14 @@ export function pinsLocator(communityId: Uint8Array, channelId: string): string 
   return bytesToHex(concordHkdf(communityId, "concord/pins", hexToBytes(channelId)));
 }
 
+/**
+ * A Community Signal's coordinate: `hkdf(community_id, "concord/signal", sha256(utf8(signal_id)))`, keyless and
+ * epoch-free so it survives Refoundings (Armada's CORD-04 §8 draft).
+ */
+export function signalLocator(communityId: Uint8Array, signalId: string): string {
+  return bytesToHex(concordHkdf(communityId, "concord/signal", sha256(utf8ToBytes(signalId))));
+}
+
 /** Public-invite decrypt key. secret = token, id = 0..0. */
 export function inviteBundleKey(token: Uint8Array): Uint8Array {
   return concordHkdf(token, "concord/invite-key", ZERO_32);

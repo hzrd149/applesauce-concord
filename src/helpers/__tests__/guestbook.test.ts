@@ -5,7 +5,7 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import { PERM } from "../../types.ts";
 import type { CommunityState, JoinMaterial, Role } from "../../types.ts";
 import { grantLocator } from "../crypto.ts";
-import { foldMembers } from "../guestbook.ts";
+import { foldMembers, snapshotAuthorities } from "../guestbook.ts";
 import { resolveStanding, vacVerifier } from "../permissions.ts";
 import { decoded } from "./test-utils.ts";
 
@@ -43,6 +43,8 @@ describe("guestbook fold", () => {
   });
 
   it("honors a snapshot only from the epoch's refounder", () => {
+    const VICTIM = "0e".repeat(32);
+    const DAVE = "0d".repeat(32);
     const snap = (author: string, members: string[], ms: number) =>
       decoded(
         {
@@ -59,32 +61,33 @@ describe("guestbook fold", () => {
 
     // From an arbitrary member: ignored.
     const forged = foldMembers(
-      [snap("mallory", ["victim"], 1_000)],
+      [snap("mallory", [VICTIM], 1_000)],
       new Map(),
       new Set(),
       standing,
       10_000,
       "refounder",
     );
-    expect(forged.has("victim")).toBe(false);
+    expect(forged.has(VICTIM)).toBe(false);
 
     // From the refounder: seeds present members.
     const honored = foldMembers(
-      [snap("refounder", ["dave"], 1_000)],
+      [snap("refounder", [DAVE], 1_000)],
       new Map(),
       new Set(),
       standing,
       10_000,
       "refounder",
     );
-    expect(honored.has("dave")).toBe(true);
+    expect(honored.has(DAVE)).toBe(true);
   });
 
   it("drops a snapshot's seed once its subject self-signs a newer leave", () => {
+    const dave = "0d".repeat(32);
     const snap = decoded(
       {
         kind: 3312,
-        content: JSON.stringify(["dave"]),
+        content: JSON.stringify([dave]),
         tags: [
           ["snap", "s1", "1", "1"],
           ["ms", "0"],
@@ -93,9 +96,10 @@ describe("guestbook fold", () => {
       "refounder",
       1_000,
     );
-    const leave = decoded({ kind: 3306, content: "leave", tags: [["ms", "5"]] }, "dave", 2_000);
+    const leave = decoded({ kind: 3306, content: "leave", tags: [["ms", "5"]] }, dave, 2_000);
+    expect(foldMembers([snap], new Map(), new Set(), standing, 10_000, "refounder").has(dave)).toBe(true);
     const members = foldMembers([snap, leave], new Map(), new Set(), standing, 10_000, "refounder");
-    expect(members.has("dave")).toBe(false);
+    expect(members.has(dave)).toBe(false);
   });
 
   it("drops an entry whose ms tag is out of range (malformed)", () => {
@@ -295,5 +299,51 @@ describe("D-14 owner exemption in the banlist-delete loop", () => {
     const neverOwnerStanding = (m: string) => ({ ...ownerExemptStanding(m), isOwner: false });
     const members = foldMembers([join(owner, 1_000)], new Map(), new Set([owner]), neverOwnerStanding, 10_000);
     expect(members.has(owner)).toBe(false);
+  });
+});
+
+describe("guestbook fold, Armada parity", () => {
+  const A = "a1".repeat(32);
+  const B = "b2".repeat(32);
+  const R1 = "c3".repeat(32);
+  const R2 = "d4".repeat(32);
+  const standing = (m: string) => resolveStanding(m, "owner", new Map(), new Map());
+  const join = (pk: string, ms: number) =>
+    decoded({ kind: 3306, content: "join", tags: [["ms", String(ms % 1000)]] }, pk, ms);
+  const snapshot = (author: string, members: string[], ms: number) =>
+    decoded(
+      { kind: 3312, content: JSON.stringify(members), tags: [["snap", "s", "1", "1"], ["ms", String(ms % 1000)]] },
+      author,
+      ms,
+    );
+
+  // Non-vacuity: without bannedAt the same Join and activity keep A a member after the unban.
+  it("treats a Join and activity from before the latest ban as stale once unbanned", () => {
+    const observed = new Map([[A, 4_000], [B, 9_000]]);
+    const open = foldMembers([join(A, 1_000)], observed, new Set(), standing, 20_000);
+    expect(open.has(A)).toBe(true);
+    const bannedAt = new Map([[A, 5], [B, 5]]);
+    const after = foldMembers([join(A, 1_000)], observed, new Set(), standing, 20_000, undefined, undefined, bannedAt);
+    expect(after.has(A)).toBe(false);
+    // B posted after the ban, which counts as a genuine return.
+    expect(after.has(B)).toBe(true);
+  });
+
+  it("honors snapshots from every held epoch's refounder and only hex members", () => {
+    const authorities = snapshotAuthorities({
+      root_epoch: 2,
+      refounder: R2,
+      held_roots: [{ epoch: 1, key: "00".repeat(32), refounder: R1 }, { epoch: 0, key: "11".repeat(32), refounder: A }],
+    });
+    expect([...authorities].sort()).toEqual([R1, R2].sort());
+    const members = foldMembers(
+      [snapshot(R1, [A.toUpperCase(), "not-a-key"], 1_000), snapshot(B, [B], 1_000)],
+      new Map(),
+      new Set(),
+      standing,
+      20_000,
+      authorities,
+    );
+    expect([...members]).toEqual([A]);
   });
 });

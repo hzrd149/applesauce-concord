@@ -85,19 +85,64 @@ function key(value: unknown, encode: boolean): string {
   return bytesToHex(bytes);
 }
 
+/** A key inside a history extension: 64 hex characters (Armada's spelling), or base64url read back to hex. */
+function historyKey(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  if (/^[\da-fA-F]{64}$/.test(value)) return value.toLowerCase();
+  try {
+    return key(value, false);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Normalize retained prior keys (`held_roots`, or a channel's `priors`/`held`) for the wire or for local use: keys are
+ * hex, malformed records are skipped, and provisional rotation evidence (a `candidate_id` or `vac`) is never
+ * written. Records are sorted newest epoch first.
+ */
+function historyEntries(value: unknown, encode: boolean, roots = true): Record<string, unknown>[] {
+  if (!Array.isArray(value)) return [];
+  const out: Record<string, unknown>[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = { ...(raw as Record<string, unknown>) };
+    const k = historyKey(entry.key);
+    if (k === undefined || !Number.isSafeInteger(entry.epoch) || (entry.epoch as number) < 0) continue;
+    if (encode && roots && (entry.candidate_id !== undefined || entry.vac !== undefined)) continue;
+    entry.key = k;
+    for (const field of ["control_pk", "control_root", "prev_root"]) {
+      if (entry[field] === undefined) continue;
+      const v = historyKey(entry[field]);
+      if (v === undefined) delete entry[field];
+      else entry[field] = v;
+    }
+    if (encode) delete entry.prev_root;
+    out.push(entry);
+  }
+  return out.sort((a, b) => (b.epoch as number) - (a.epoch as number) || String(a.key).localeCompare(String(b.key)));
+}
+
 function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boolean): Record<string, unknown> {
   const out = { ...value };
   for (const field of ["owner", "owner_salt", "community_root"]) key(out[field], encode);
+  // Armada omits empty `relays` and `channels` arrays; a missing one reads as empty.
+  if (out.relays === undefined) out.relays = [];
+  if (out.channels === undefined) out.channels = [];
   if (
     !Number.isSafeInteger(out.root_epoch) || (out.root_epoch as number) < 0 ||
     typeof out.name !== "string" || !Array.isArray(out.relays) || out.relays.some((r) => typeof r !== "string")
   ) {
     throw new Error("Invalid Community List snapshot");
   }
-  // CORD-02 §8: local history and invite-only fields never enter membership snapshots.
-  for (const field of ["held_roots", "prev_root", "refounder", "icon", "expires_at", "creator_npub", "label"]) {
-    delete out[field];
-  }
+  // CORD-02 §8: invite-only fields and transition-local state never enter membership snapshots.
+  for (const field of ["prev_root", "icon", "expires_at", "creator_npub", "label"]) delete out[field];
+  // Prior roots and their refounders ride as hex extensions, the shape Armada writes, so a device restoring from the
+  // list can still read pre-Refounding history. Provisional candidate evidence stays local.
+  const heldRoots = historyEntries(out.held_roots, encode);
+  if (heldRoots.length) out.held_roots = heldRoots;
+  else delete out.held_roots;
+  if (typeof out.refounder !== "string") delete out.refounder;
   for (const field of ["owner", "owner_salt", "community_root", "control_pk", "control_root"]) {
     if (out[field] !== undefined) out[field] = key(out[field], encode);
   }
@@ -125,7 +170,11 @@ function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boo
       .map(({ channel, id }) => {
         const result: Record<string, unknown> = { ...channel, id };
         if (channel.key !== undefined) result.key = key(channel.key, true);
+        // Prior channel keys travel as Armada's hex `priors`, newest first.
+        const priors = historyEntries(channel.held ?? channel.priors, true, false);
         delete result.held;
+        if (priors.length) result.priors = priors;
+        else delete result.priors;
         return result;
       });
     return out;
@@ -141,7 +190,10 @@ function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boo
       continue;
     }
     const result: Record<string, unknown> = { ...channel, id, key: key(channel.key, false) };
-    delete result.held;
+    const held = historyEntries(channel.priors ?? channel.held, false, false);
+    delete result.priors;
+    if (held.length) result.held = held;
+    else delete result.held;
     channels.push(result);
   }
   out.channels = channels;
@@ -199,6 +251,11 @@ export function encodeCommunityListFragment(fragment: CommunityListFragment): st
 /** Decode a strict §8 fragment; malformed documents throw without altering retained state. */
 export function decodeCommunityListFragment(json: string): CommunityListFragment {
   const doc = JSON.parse(json) as CommunityListWireFragment;
+  // Armada omits empty `entries` and `tombstones` arrays; a missing one reads as empty.
+  if (doc && typeof doc === "object") {
+    doc.entries ??= [];
+    doc.tombstones ??= [];
+  }
   if (
     !Number.isSafeInteger(doc.frags) || doc.frags < 1 || !Array.isArray(doc.entries) || !Array.isArray(doc.tombstones)
   ) {

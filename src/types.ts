@@ -26,6 +26,8 @@ export const VSK = {
   INVITE_REGISTRY: 8,
   DISSOLVED: 10,
   PINS: 11,
+  /** Community Signals (Armada's CORD-04 §8 draft): one edition per `signal_id`, at {@link signalLocator}. */
+  SIGNALS: 12,
 } as const;
 
 /**
@@ -447,6 +449,18 @@ export interface ControlVerification {
   removals: Map<string, VerifiedControlHead>;
 }
 
+/** The folded `pause` Community Signal: while active, non-staff messages from `since` on are hidden (CORD-04 §8). */
+export interface CommunityPauseSignal {
+  /** Whether the signal pauses the community; `false` lifts an earlier pause. */
+  paused: boolean;
+  /** Optional unix-seconds end of the pause; at or past it the pause lapses on its own. */
+  until?: number;
+  /** Unix seconds the signal was enacted (its edition's `created_at`). */
+  since: number;
+  /** The staff member (or owner) who signed it. */
+  by: string;
+}
+
 /** A community's complete derived state — the output of folding its control and guestbook planes. */
 export interface CommunityState {
   /** The key material and identity this state was folded against. */
@@ -461,6 +475,9 @@ export interface CommunityState {
   grants: Map<string, string[]>; // member -> role_ids
   /** Banned members; they are barred from rejoining, not merely removed. */
   banlist: Set<string>;
+  /** Member → unix seconds of the newest admissible Banlist edition naming them, even after they were unbanned. Joins
+   *  and activity at or before it are stale in the member fold. */
+  bannedAt?: Map<string, number>;
   /** Aggregate live invite-link coordinates (link_signer pubkeys) folded from
    *  every authorized creator's Registry; non-empty ⇒ the Community is Public
    *  (CORD-05 §5). */
@@ -469,6 +486,9 @@ export interface CommunityState {
   members: Set<string>;
   /** Whether the owner has published the dissolution tombstone (vsk 10). */
   dissolved: boolean;
+  /** The folded `pause` Community Signal (vsk 12), absent when none is held. Read whether it is in force with
+   *  `activePause`. */
+  pause?: CommunityPauseSignal;
   /** Selected display heads (eid → decoded), including retained floors during gaps.
    * Enforcement and CORD-06 compaction additionally require unsuspended verified identities. */
   heads?: Map<string, DecodedEvent>;
