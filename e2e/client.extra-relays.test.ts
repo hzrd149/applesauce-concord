@@ -14,7 +14,7 @@ import type { RelayPool } from "applesauce-relay";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { ConcordClient } from "../src/client/client.ts";
-import { memoryStorage } from "../src/client/storage.ts";
+import { memoryStorage } from "../src/client/runtime/storage.ts";
 import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "../src/helpers/community-list-wire.ts";
 import { getInviteBundle, INVITE_BUNDLE_KIND, parseInviteLink } from "../src/helpers/invite-bundle.ts";
 

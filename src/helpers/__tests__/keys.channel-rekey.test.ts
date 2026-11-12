@@ -287,8 +287,8 @@ describe("channel-scoped rekey", () => {
   });
 
   // D-04 (ROTATE-06/07, channel scope): the same down-only re-heal mechanism the
-  // root scope relies on (client/sync.ts's `syncEpochs` re-read cascade,
-  // client/channel-sync.ts's backward `channel.held` walk) — a later full
+  // root scope relies on (client/sync/sync.ts's `syncEpochs` re-read cascade,
+  // client/sync/channel-sync.ts's backward `channel.held` walk) — a later full
   // read that sees a strictly-lower sibling must converge DOWN to it, never
   // staying pinned to an already-seen higher candidate.
   it("re-reading with a late-arriving lower sibling heals down to the CORD-06 §3 minimum (D-04 down-only re-heal)", async () => {

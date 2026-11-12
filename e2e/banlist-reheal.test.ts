@@ -9,11 +9,11 @@ import { getEventHash, type NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner, PrivateKeySigner } from "applesauce-signers";
 
 import { PERM } from "../src/types.ts";
-import { BanlistRateLimitError } from "../src/client/banlist.ts";
-import { BanlistReHealError } from "../src/client/banlist-reheal.ts";
+import { BanlistRateLimitError } from "../src/client/administration/banlist.ts";
+import { BanlistReHealError } from "../src/client/administration/banlist-reheal.ts";
 import type { ConcordCommunity } from "../src/client/community.ts";
-import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
-import { RequiredPublishError } from "../src/client/revocation.ts";
+import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
+import { RequiredPublishError } from "../src/client/invites/revocation.ts";
 import {
   banlistEditions,
   banlistHead,
@@ -34,7 +34,7 @@ import {
   staffMember,
   useDutyClock,
   writerOf,
-} from "../src/client/__tests__/banlist-fixtures.ts";
+} from "../src/client/administration/__tests__/banlist-fixtures.ts";
 import { Gate, gatedSigner, type ManualClock } from "../src/client/__tests__/test-utils.ts";
 
 const BAN_STAFF = PERM.BAN | PERM.MANAGE_ROLES;

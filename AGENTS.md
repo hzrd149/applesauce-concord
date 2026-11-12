@@ -39,6 +39,9 @@
   rumors.
 - `src/models/` folds RumorStores reactively. `src/client/client.ts` manages multiple communities;
   `src/client/community.ts` wires per-community sync/publish, not independent fold or authority logic.
+- Client subsystems live in `src/client/{runtime,sync,community-list,invites,channels,administration,pins}/`, with
+  module tests in each subsystem's `__tests__/`; shared client test utilities stay in `src/client/__tests__/`. Keep
+  `client.ts`, `community.ts`, and the public `index.ts` at the client root; import subsystem modules directly.
 - Public imports are the seven `deno.json` barrels: root, `/helpers`, `/operations`, `/factories`, `/casts`, `/models`,
   `/client`. No public deep wildcard imports. Update `src/__tests__/index.test.ts` consciously when changing exports.
 - Root `src/index.ts` exposes layer namespaces plus types/client/logger. Preserve its `helpers/register.ts` side effect
@@ -55,9 +58,9 @@
   kinds match nothing.
 - Planes: control (kind 3308 editions, plaintext seals so signatures survive re-wrapping), guestbook (membership), and
   one plane per channel. Rekeys/refoundings advance epochs (`rotation.ts`, `refounding.ts`, `helpers/rekey.ts`).
-- Inbound: `client/sync.ts` walks epochs, `client/receive.ts` decodes and verifies wraps into per-plane RumorStores,
-  `src/models/` folds them into state, and `community.ts` exposes `controlStore`, `guestbookStore`, `channelStore(id)`
-  plus derived observables (`metadata$`, `channels$`, `roles$`, `members$`).
+- Inbound: `client/sync/sync.ts` walks epochs, `client/sync/receive.ts` decodes and verifies wraps into per-plane
+  RumorStores, `src/models/` folds them into state, and `community.ts` exposes `controlStore`, `guestbookStore`,
+  `channelStore(id)` plus derived observables (`metadata$`, `channels$`, `roles$`, `members$`).
 - Outbound: factories build rumors, operations apply edits and the seal/wrap envelope, and the community publishes the
   wrap.
 - `docs/guide/concepts.md` explains planes, editions, and authority; `docs/agents.md` lists consumer-facing rules.

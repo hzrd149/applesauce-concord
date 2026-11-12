@@ -19,14 +19,14 @@ import { base64urlnopad } from "@scure/base";
 
 import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "../src/helpers/community-list-wire.ts";
 import { ConcordClient } from "../src/client/client.ts";
-import { ConcordClientNotStartedError } from "../src/client/community-list-sync.ts";
-import { HeldCommunityMismatchError } from "../src/client/root-authentication.ts";
+import { ConcordClientNotStartedError } from "../src/client/community-list/sync.ts";
+import { HeldCommunityMismatchError } from "../src/client/invites/root-authentication.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
 
-import { ConcordCommunityAdmin } from "../src/client/admin.ts";
-import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invite-manager.ts";
+import { ConcordCommunityAdmin } from "../src/client/administration/admin.ts";
+import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invites/invite-manager.ts";
 import type { ConcordCommunityList } from "../src/casts/index.ts";
-import { memoryStorage } from "../src/client/storage.ts";
+import { memoryStorage } from "../src/client/runtime/storage.ts";
 import {
   COMMUNITY_LIST_KIND,
   communityListByteSize,

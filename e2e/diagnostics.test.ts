@@ -10,11 +10,11 @@ import "applesauce-common/casts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
 import { ConcordClient } from "../src/client/client.ts";
-import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invite-manager.ts";
-import { memoryStorage } from "../src/client/storage.ts";
+import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invites/invite-manager.ts";
+import { memoryStorage } from "../src/client/runtime/storage.ts";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "../src/client/diagnostics.ts";
-import { RequiredPublishError } from "../src/client/revocation.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "../src/client/runtime/diagnostics.ts";
+import { RequiredPublishError } from "../src/client/invites/revocation.ts";
 import { buildInviteLink, INVITE_BUNDLE_KIND, newInviteToken } from "../src/helpers/invite-bundle.ts";
 import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
 import { type FakeRelayPool, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";

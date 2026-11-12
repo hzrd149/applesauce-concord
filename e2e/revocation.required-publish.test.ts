@@ -11,9 +11,9 @@ import "applesauce-common/casts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { ConcordClient } from "../src/client/client.ts";
-import { ConcordCommunityAdmin } from "../src/client/admin.ts";
-import { memoryStorage } from "../src/client/storage.ts";
-import { InviteRevocationPublishError, RequiredPublishError } from "../src/client/revocation.ts";
+import { ConcordCommunityAdmin } from "../src/client/administration/admin.ts";
+import { memoryStorage } from "../src/client/runtime/storage.ts";
+import { InviteRevocationPublishError, RequiredPublishError } from "../src/client/invites/revocation.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { banlistLocator } from "../src/helpers/crypto.ts";
 import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";

@@ -116,7 +116,7 @@ describe("guestbook fold", () => {
   // is the spec's OWN "auto-included even if their Join never arrived" behavior
   // (CORD-02 §5), not a bug. `foldMembers` itself stays untouched by the ROTATE-04
   // fix; epoch scoping is applied one layer up, to the `observed` map's INPUT
-  // (client/sync.ts's `planeStoreKey` + community.ts's `rewireState`), so a
+  // (client/sync/sync.ts's `planeStoreKey` + community.ts's `rewireState`), so a
   // removed member's prior-epoch observed authorship never reaches this branch
   // for the new epoch in the first place.
   it("admits a bare observed entry with no coalesced guestbook state (the `!c` branch) — foldMembers is unmodified by ROTATE-04's fix", () => {

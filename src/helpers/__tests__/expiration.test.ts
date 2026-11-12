@@ -11,7 +11,7 @@ import { WEBXDC_KIND } from "../webxdc.ts";
 import { TYPING_KIND } from "../typing.ts";
 import { VOICE_PRESENCE_KIND } from "../voice.ts";
 import { decoded } from "./test-utils.ts";
-import { createReceiveDecoder } from "../../client/receive.ts";
+import { createReceiveDecoder } from "../../client/sync/receive.ts";
 import { FakeTime } from "@std/testing/time";
 import { RumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
@@ -24,8 +24,8 @@ import {
   TIMER_NOTICE_KIND,
 } from "../expiration.ts";
 import { ConcordChatTimelineModel } from "../../models/chat.ts";
-import { retainChannelInput } from "../../client/channel-input.ts";
-import type { ConcordRumorStore } from "../../client/storage.ts";
+import { retainChannelInput } from "../../client/channels/channel-input.ts";
+import type { ConcordRumorStore } from "../../client/runtime/storage.ts";
 
 function rumor(kind = 9, expires = 2): Rumor {
   const event = {

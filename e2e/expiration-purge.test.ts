@@ -20,7 +20,7 @@ import {
   rollForwardChannel,
 } from "../src/helpers/keys.ts";
 import type { ChannelKey, ChannelMetadata } from "../src/types.ts";
-import { heldChannelPlanes } from "../src/client/expiration-purge.ts";
+import { heldChannelPlanes } from "../src/client/channels/expiration-purge.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
 import { isAuthorDeleted } from "../src/helpers/author-deletion.ts";
 import { FakeTime } from "@std/testing/time";
@@ -29,9 +29,9 @@ import { sealRumor, toRumor, wrapSeal } from "../src/operations/gift-wrap.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { rumorExpiration } from "../src/helpers/expiration.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
-import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
-import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
-import { type ConcordStoreFactory, memoryStorage } from "../src/client/storage.ts";
+import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
+import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
+import { type ConcordStoreFactory, memoryStorage } from "../src/client/runtime/storage.ts";
 import {
   type AsyncMemoryDatabase,
   asyncMemoryDatabase,

@@ -1,7 +1,7 @@
 // Full envelope round-trip over the extracted Concord core (CORD-01..05):
 // genesis → wrap/seal → decode → fold → chat → invite → tamper detection.
 // Ported from the app's scripts/selftest.ts (§1-7). §8 stream-auth is covered by
-// client/__tests__/auth.test.ts. §9 voice presence delivery (kind 23313 reaching
+// client/runtime/__tests__/auth.test.ts. §9 voice presence delivery (kind 23313 reaching
 // consumers via the receive funnel) is covered by
 // e2e/community.test.ts and e2e/private-channel.test.ts;
 // CORD-07 support is limited to key and transport primitives, proven by

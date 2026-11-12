@@ -7,7 +7,7 @@
 
 /** One test the ledger cites; `file` is relative to `src/`. */
 export interface LedgerTestRef {
-  /** Path relative to `src/`, for example `client/__tests__/lifecycle.test.ts` or `../e2e/community.test.ts`. */
+  /** Path relative to `src/`, for example `client/runtime/__tests__/lifecycle.test.ts` or `../e2e/community.test.ts`. */
   file: string;
   /** The exact static name passed to `it`, `describe` or `Deno.test`. */
   name: string;
@@ -38,18 +38,18 @@ export interface LedgerEntry {
   tests: readonly LedgerTestRef[];
 }
 
-const LIFECYCLE = "client/__tests__/lifecycle.test.ts";
+const LIFECYCLE = "client/runtime/__tests__/lifecycle.test.ts";
 const WIRING = "../e2e/lifecycle.wiring.test.ts";
 const OFFLINE = "../e2e/client.community-list-offline.test.ts";
-const READ = "client/__tests__/community-list-read.test.ts";
-const SYNC = "client/__tests__/community-list-sync.test.ts";
+const READ = "client/community-list/__tests__/read.test.ts";
+const SYNC = "client/community-list/__tests__/sync.test.ts";
 const DIAGNOSTICS = "../e2e/diagnostics.test.ts";
 const REQUIRED = "../e2e/revocation.required-publish.test.ts";
 const LINEAGE = "helpers/__tests__/edition-lineage.test.ts";
-const LANE = "client/__tests__/community-list-lane.test.ts";
+const LANE = "client/community-list/__tests__/lane.test.ts";
 const MODEL = "../e2e/community-list-sync.model.test.ts";
-const MODEL_CORE = "client/__tests__/community-list-model-core.test.ts";
-const RUNNER = "client/__tests__/community-list-model-runner.test.ts";
+const MODEL_CORE = "client/community-list/__tests__/model-core.test.ts";
+const RUNNER = "client/community-list/__tests__/model-runner.test.ts";
 const PIN_PROJECTION = "helpers/__tests__/pin-projection.test.ts";
 const EDIT = "helpers/__tests__/edit.test.ts";
 const PIN_PROOFS = "helpers/__tests__/pins.test.ts";
@@ -57,23 +57,23 @@ const PINS_MODEL = "models/__tests__/pins.test.ts";
 const PINS = "../e2e/pins.test.ts";
 const UPKEEP = "helpers/__tests__/pin-upkeep.test.ts";
 const PERMS = "helpers/__tests__/permissions.test.ts";
-const MAINTAINER = "client/__tests__/pin-maintainer.test.ts";
-const SEALS = "client/__tests__/pin-edit-seals.test.ts";
-const STORE = "client/__tests__/community-list-store.test.ts";
+const MAINTAINER = "client/pins/__tests__/pin-maintainer.test.ts";
+const SEALS = "client/pins/__tests__/pin-edit-seals.test.ts";
+const STORE = "client/community-list/__tests__/store.test.ts";
 const RESTART = "../e2e/client.community-list-restart.test.ts";
 const MEMBERSHIPS = "../e2e/community-list-memberships.test.ts";
-const EXTENSIONS = "client/__tests__/community-list-sync.extensions.test.ts";
+const EXTENSIONS = "client/community-list/__tests__/sync.extensions.test.ts";
 const EXPORTS = "__tests__/index.test.ts";
 const WIRE = "helpers/__tests__/community-list-wire.test.ts";
 const LIST_HELPERS = "helpers/__tests__/community-list.test.ts";
-const CEILING = "client/__tests__/community-list-sync.ceiling.test.ts";
+const CEILING = "client/community-list/__tests__/sync.ceiling.test.ts";
 const PURGE = "../e2e/expiration-purge.test.ts";
 const SCHEDULE = "../e2e/expiration-purge.schedule.test.ts";
 const EXPIRY = "helpers/__tests__/expiration.test.ts";
-const RECEIVE = "client/__tests__/receive.test.ts";
+const RECEIVE = "client/sync/__tests__/receive.test.ts";
 const PRIVATE = "../e2e/private-channel.test.ts";
-const SYNC_WALK = "client/__tests__/sync.test.ts";
-const CHANNEL_WALK = "client/__tests__/channel-sync.test.ts";
+const SYNC_WALK = "client/sync/__tests__/sync.test.ts";
+const CHANNEL_WALK = "client/sync/__tests__/channel-sync.test.ts";
 const FORUM_HELPERS = "helpers/__tests__/forum.test.ts";
 const FORUM_OPS = "operations/__tests__/channel.forum.test.ts";
 const FORUM = "../e2e/community.forum.test.ts";

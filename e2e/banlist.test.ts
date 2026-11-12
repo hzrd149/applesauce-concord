@@ -19,10 +19,10 @@ import {
   BanlistWriteBlockedError,
   BanlistWriter,
   BanMembersError,
-} from "../src/client/banlist.ts";
+} from "../src/client/administration/banlist.ts";
 import type { ConcordCommunity } from "../src/client/community.ts";
-import type { RefoundingResult } from "../src/client/refounding.ts";
-import { RequiredPublishError } from "../src/client/revocation.ts";
+import type { RefoundingResult } from "../src/client/administration/refounding.ts";
+import { RequiredPublishError } from "../src/client/invites/revocation.ts";
 import {
   banlistEditions,
   banlistHead,
@@ -42,7 +42,7 @@ import {
   staffMember,
   useDutyClock,
   writerOf,
-} from "../src/client/__tests__/banlist-fixtures.ts";
+} from "../src/client/administration/__tests__/banlist-fixtures.ts";
 
 const BAN_STAFF = PERM.BAN | PERM.MANAGE_ROLES;
 

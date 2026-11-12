@@ -8,8 +8,8 @@ import type { ISigner } from "applesauce-signers";
 import { EventMemory, type IAsyncEventDatabase } from "applesauce-core";
 import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import type { ConcordStorage } from "../storage.ts";
-import type { DutyClock } from "../lifecycle.ts";
+import type { ConcordStorage } from "../runtime/storage.ts";
+import type { DutyClock } from "../runtime/lifecycle.ts";
 
 /** A promise with its settle functions exposed. */
 export interface Deferred<T> {

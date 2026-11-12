@@ -12,11 +12,11 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import type { ConcordKeys } from "../src/helpers/keys.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
-import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
-import { CommunityExpiration, type CommunityExpirationHost } from "../src/client/expiration-purge.ts";
-import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
-import { type ConcordRumorStore, type ConcordStoreFactory, memoryStorage } from "../src/client/storage.ts";
-import { ConcordClientDisposedError } from "../src/client/community-list-sync.ts";
+import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
+import { CommunityExpiration, type CommunityExpirationHost } from "../src/client/channels/expiration-purge.ts";
+import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
+import { type ConcordRumorStore, type ConcordStoreFactory, memoryStorage } from "../src/client/runtime/storage.ts";
+import { ConcordClientDisposedError } from "../src/client/community-list/sync.ts";
 import {
   type AsyncMemoryDatabase,
   asyncMemoryDatabase,
@@ -25,7 +25,7 @@ import {
   fakeRelayPool,
   ManualClock,
 } from "../src/client/__tests__/test-utils.ts";
-import { harness, settle as settleLong, until, vault } from "../src/client/__tests__/community-list-client-fixtures.ts";
+import { harness, settle as settleLong, until, vault } from "../src/client/community-list/__tests__/client-fixtures.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 const SLOT = "expiration-purge";

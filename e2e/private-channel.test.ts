@@ -26,7 +26,7 @@ import { giftWrap, sealRumor, toRumor, wrapSeal } from "../src/operations/gift-w
 import { bindToChannel, includeMediaEncryption } from "../src/operations/channel.ts";
 import { parseImeta } from "../src/helpers/imeta.ts";
 import type { ChannelKey } from "../src/types.ts";
-import { ConcordPrivateChannel } from "../src/client/private-channel.ts";
+import { ConcordPrivateChannel } from "../src/client/channels/private-channel.ts";
 import {
   missingFixtureTags,
   substituteFixtureTags,

@@ -36,8 +36,8 @@ import { includeMediaEncryption } from "../src/operations/channel.ts";
 import { parseImeta } from "../src/helpers/imeta.ts";
 import { PERM, type RumorTemplate, VSK } from "../src/types.ts";
 import { ConcordCommunity, MissingChannelKeyError } from "../src/client/community.ts";
-import { createUserAuthHandler } from "../src/client/auth.ts";
-import { type ConcordUploader, memoryStorage, PendingRefoundingStore } from "../src/client/storage.ts";
+import { createUserAuthHandler } from "../src/client/runtime/auth.ts";
+import { type ConcordUploader, memoryStorage, PendingRefoundingStore } from "../src/client/runtime/storage.ts";
 import {
   CORD_METADATA_CAPS,
   DELETE_KIND5_EXAMPLE,

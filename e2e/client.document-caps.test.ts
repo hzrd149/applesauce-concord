@@ -16,7 +16,7 @@ import { base64urlnopad } from "@scure/base";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
 import { ConcordClient } from "../src/client/client.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
+import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
 import { COMMUNITY_LIST_KIND, mergeCommunities } from "../src/helpers/community-list.ts";
 import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
 import { buildInviteLink } from "../src/helpers/invite-bundle.ts";

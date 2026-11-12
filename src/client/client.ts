@@ -11,20 +11,24 @@ import {
   ConcordClientNotStartedError,
   type ConcordCommunityListStatus,
   ConcordCommunityListSync,
-} from "./community-list-sync.ts";
-import * as listDocument from "./community-list-document.ts";
-import { publishListFragment, waitBounded } from "./community-list-read.ts";
-import { CommunityListFragmentStore } from "./community-list-store.ts";
-import { readMirrorDocument, writeMirrorDocument } from "./community-list-mirror.ts";
-import { type ConcordMemberships, membershipsSnapshot, membershipsStream } from "./community-list-memberships.ts";
+} from "./community-list/sync.ts";
+import * as listDocument from "./community-list/document.ts";
+import { publishListFragment, waitBounded } from "./community-list/read.ts";
+import { CommunityListFragmentStore } from "./community-list/store.ts";
+import { readMirrorDocument, writeMirrorDocument } from "./community-list/mirror.ts";
+import { type ConcordMemberships, membershipsSnapshot, membershipsStream } from "./community-list/memberships.ts";
 import {
   type CommunityListHost,
   CommunityListLane,
   laneRoutedSync,
   unlockStoredFragments,
-} from "./community-list-lane.ts";
-import { CommunityMotions, heldJoinAttribution } from "./community-motions.ts";
-import { assertBundleMatchesHeld, authenticateCommunityRoot, bundleMatchesHeld } from "./root-authentication.ts";
+} from "./community-list/lane.ts";
+import { CommunityMotions, heldJoinAttribution } from "./community-list/community-motions.ts";
+import {
+  assertBundleMatchesHeld,
+  authenticateCommunityRoot,
+  bundleMatchesHeld,
+} from "./invites/root-authentication.ts";
 import {
   BehaviorSubject,
   debounceTime,
@@ -46,8 +50,13 @@ import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 
 import { logger } from "../logger.ts";
-import { createUserAuthHandler } from "./auth.ts";
-import { type ConcordStorage, type ConcordStoreFactory, type ConcordUploader, defaultStorage } from "./storage.ts";
+import { createUserAuthHandler } from "./runtime/auth.ts";
+import {
+  type ConcordStorage,
+  type ConcordStoreFactory,
+  type ConcordUploader,
+  defaultStorage,
+} from "./runtime/storage.ts";
 // Side-effect import: registers the `User.concord*List$` getters used below (the named
 // imports are type-only, so without this bare import the registration would be elided).
 import "../casts/index.ts";
@@ -90,8 +99,8 @@ import {
   EMPTY_DIRECT_INVITES,
   loadDismissedInvites,
   saveDismissedInvites,
-} from "./direct-invites.ts";
-import { ConcordInviteManager } from "./invite-manager.ts";
+} from "./invites/direct-invites.ts";
+import { ConcordInviteManager } from "./invites/invite-manager.ts";
 import type {
   CommunityListCommunity,
   CommunityState,
@@ -101,12 +110,12 @@ import type {
   JoinMaterial,
 } from "../types.ts";
 import { ConcordCommunity } from "./community.ts";
-import { isAtCoordinate, newestAtCoordinate } from "./invite-coordinate.ts";
-import { clientStatus$ } from "./client-status.ts";
-import type { ConcordPinUpkeepOptions } from "./pin-maintainer.ts";
-import { type ConcordPurgeScheduleOptions, PurgeSchedules } from "./expiration-purge.ts";
-import { DutyScope } from "./lifecycle.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "./diagnostics.ts";
+import { isAtCoordinate, newestAtCoordinate } from "./invites/invite-coordinate.ts";
+import { clientStatus$ } from "./runtime/client-status.ts";
+import type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
+import { type ConcordPurgeScheduleOptions, PurgeSchedules } from "./channels/expiration-purge.ts";
+import { DutyScope } from "./runtime/lifecycle.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
 
 /** Debounce window for the opt-in post-sync community-list flush, so a burst of
  *  epoch adoptions (each community catching up as its walk finishes) collapses into

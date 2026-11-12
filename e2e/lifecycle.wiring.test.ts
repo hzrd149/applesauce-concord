@@ -17,15 +17,15 @@ import "applesauce-common/casts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 
 import { ConcordClient } from "../src/client/client.ts";
-import { ConcordClientDisposedError } from "../src/client/community-list-sync.ts";
-import { EMPTY_DIRECT_INVITES } from "../src/client/direct-invites.ts";
+import { ConcordClientDisposedError } from "../src/client/community-list/sync.ts";
+import { EMPTY_DIRECT_INVITES } from "../src/client/invites/direct-invites.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
-import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
+import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
+import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { COMMUNITY_LIST_KIND } from "../src/helpers/community-list.ts";
 import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
-import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
+import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   decodeCommunityListFragment,

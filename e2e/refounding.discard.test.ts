@@ -10,9 +10,9 @@ import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 
 import { JoinLeaveFactory } from "../src/factories/guestbook.ts";
 import { PERM } from "../src/types.ts";
-import { BanMembersError } from "../src/client/banlist.ts";
+import { BanMembersError } from "../src/client/administration/banlist.ts";
 import type { ConcordCommunity } from "../src/client/community.ts";
-import { memoryStorage, type PendingRefoundingStore } from "../src/client/storage.ts";
+import { memoryStorage, type PendingRefoundingStore } from "../src/client/runtime/storage.ts";
 import {
   banlistEditions,
   diagnosticsOf,
@@ -21,7 +21,7 @@ import {
   ownerEngine,
   randomMember,
   settle,
-} from "../src/client/__tests__/banlist-fixtures.ts";
+} from "../src/client/administration/__tests__/banlist-fixtures.ts";
 
 /** The engine's stored-Refounding slot, through the private `pendingRefounding` field. */
 const pendingOf = (community: ConcordCommunity): PendingRefoundingStore =>

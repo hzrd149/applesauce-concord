@@ -40,11 +40,11 @@ import {
   type CommunityPinsHost,
   PinListNotReadyError,
   PinVerificationCache,
-} from "../src/client/pins.ts";
-import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
-import { DutyScope } from "../src/client/lifecycle.ts";
+} from "../src/client/pins/pins.ts";
+import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
+import { DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { ConcordClient } from "../src/client/client.ts";
-import { memoryStorage } from "../src/client/storage.ts";
+import { memoryStorage } from "../src/client/runtime/storage.ts";
 import { type FakeRelayPool, fakeRelayPool, Gate, ManualClock } from "../src/client/__tests__/test-utils.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));

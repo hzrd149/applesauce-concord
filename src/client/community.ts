@@ -37,11 +37,11 @@ import type { ISigner } from "applesauce-signers";
 import type { PublishOptions, RelayAuthHandler, RelayPool } from "applesauce-relay";
 
 import { logger } from "../logger.ts";
-import { DutyScope } from "./lifecycle.ts";
+import { DutyScope } from "./runtime/lifecycle.ts";
 import { assertBaseRotationSupported } from "../helpers/keys.ts";
-import { connectedRelays$, StreamSigners } from "./auth.ts";
-import { CommunityExpiration, type ConcordPurgeScheduleOptions, openEach } from "./expiration-purge.ts";
-import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "./receive.ts";
+import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
+import { CommunityExpiration, type ConcordPurgeScheduleOptions, openEach } from "./channels/expiration-purge.ts";
+import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "./sync/receive.ts";
 import {
   evaluateCommonRelayCoverage,
   type PendingRefoundingRecord,
@@ -50,7 +50,7 @@ import {
   RefoundingPublicationError,
   type RefoundingResult,
   type RefoundingWarning,
-} from "./refounding.ts";
+} from "./administration/refounding.ts";
 import {
   DM_RELAYS_KIND,
   ExtraRelays,
@@ -84,8 +84,8 @@ import {
 import type { PinEntry, PinListRead, VerifiedPin } from "../helpers/pins.ts";
 import { rejectedChainBase } from "../helpers/pin-upkeep.ts";
 import type { PinDisplayOptions } from "../models/pins.ts";
-import type { ConcordPinUpkeepOptions } from "./pin-maintainer.ts";
-import { CommunityPins, hasRetainedEdition, privateChannelKeyOf } from "./pins.ts";
+import type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
+import { CommunityPins, hasRetainedEdition, privateChannelKeyOf } from "./pins/pins.ts";
 import { hasChannelKey } from "../helpers/community.ts";
 import {
   base64ToBytes,
@@ -106,7 +106,7 @@ import {
 } from "../helpers/gift-wrap.ts";
 import { resolveEditionPin } from "../helpers/editions.ts";
 import { checkChatBinding } from "../helpers/chat.ts";
-import { retainChannelInput } from "./channel-input.ts";
+import { retainChannelInput } from "./channels/channel-input.ts";
 import {
   canActOn,
   isCurrentStaff,
@@ -148,13 +148,13 @@ import {
   type RoleScope,
   type Rumor,
 } from "../types.ts";
-import { type ChannelView, channelViews, sameChannelViews } from "./channel-view.ts";
-import { buildChain, planeStoreKey, syncAuthors, type SyncContext, syncEpochs } from "./sync.ts";
-import { RotationCoordinator, type RotationDiagnostic } from "./rotation.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "./diagnostics.ts";
-import { type PromotionCandidate, selectPromotionCandidate } from "./promotion.ts";
-import { ConcordCommunityAdmin, type CreateChannelOptions } from "./admin.ts";
-import { CommunityBanlist } from "./banlist-wiring.ts";
+import { type ChannelView, channelViews, sameChannelViews } from "./channels/channel-view.ts";
+import { buildChain, planeStoreKey, syncAuthors, type SyncContext, syncEpochs } from "./sync/sync.ts";
+import { RotationCoordinator, type RotationDiagnostic } from "./administration/rotation.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
+import { type PromotionCandidate, selectPromotionCandidate } from "./administration/promotion.ts";
+import { ConcordCommunityAdmin, type CreateChannelOptions } from "./administration/admin.ts";
+import { CommunityBanlist } from "./administration/banlist-wiring.ts";
 import {
   discardRefusedRefounding,
   isLosingRefounding,
@@ -164,10 +164,10 @@ import {
   refoundingRecipients,
   resumedRequest,
   storedRefoundingRefusal,
-} from "./refounding-pending.ts";
-import type { BanMembersOptions, BanMembersResult } from "./banlist.ts";
-import { ConcordPrivateChannel } from "./private-channel.ts";
-import { CommunityMessaging, type ConcordSendMessageOptions } from "./messaging.ts";
+} from "./administration/refounding-pending.ts";
+import type { BanMembersOptions, BanMembersResult } from "./administration/banlist.ts";
+import { ConcordPrivateChannel } from "./channels/private-channel.ts";
+import { CommunityMessaging, type ConcordSendMessageOptions } from "./channels/messaging.ts";
 import {
   type ConcordRumorStore,
   type ConcordStorage,
@@ -175,16 +175,16 @@ import {
   type ConcordUploader,
   defaultStorage,
   PendingRefoundingStore,
-} from "./storage.ts";
-import type { ConcordInviteLink, CreateInviteOptions } from "./invite-manager.ts";
+} from "./runtime/storage.ts";
+import type { ConcordInviteLink, CreateInviteOptions } from "./invites/invite-manager.ts";
 import {
   InviteRevocationPublishError,
   reportUnacknowledgedPublish,
   requiredPublishError,
   requirePublishAck,
-} from "./revocation.ts";
+} from "./invites/revocation.ts";
 
-export type { ConcordSendMessageOptions } from "./messaging.ts";
+export type { ConcordSendMessageOptions } from "./channels/messaging.ts";
 
 /** Options for constructing a single-community {@link ConcordCommunity} engine. */
 export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
@@ -252,7 +252,7 @@ function sameSet(a: Set<string>, b: Set<string>): boolean {
   return true;
 }
 
-export type { ChannelView } from "./channel-view.ts";
+export type { ChannelView } from "./channels/channel-view.ts";
 
 /** Thrown by {@link ConcordCommunity.sendMessage}/{@link ConcordCommunity.sendEvent}
  *  when the target channel is known (folded, visible in `state$.value.channels`)
@@ -1577,7 +1577,7 @@ export class ConcordCommunity {
    * exact citation checks. Evidence/authority changes during any async check
    * retire the entire captured completion, including all its intermediate hops. */
   private async startupTransitionsCurrent(
-    transitions: NonNullable<import("./sync.ts").EpochWalkResult["selectedTransitions"]>,
+    transitions: NonNullable<import("./sync/sync.ts").EpochWalkResult["selectedTransitions"]>,
   ): Promise<boolean> {
     const identity = (events: DecodedEvent[]) =>
       canonicalJson([...new Set(events.map((event) => event.rumor.id))].sort());

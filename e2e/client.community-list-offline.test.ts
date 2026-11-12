@@ -12,7 +12,7 @@ import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
 import "applesauce-common/casts";
 import type { RelayPool } from "applesauce-relay";
-import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
+import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import { finalizeEvent, type NostrEvent } from "applesauce-core/helpers/event";
 
 import { ConcordClient } from "../src/client/client.ts";
@@ -20,12 +20,12 @@ import {
   CommunityListUnknownError,
   ConcordClientDisposedError,
   ConcordClientNotStartedError,
-} from "../src/client/community-list-sync.ts";
+} from "../src/client/community-list/sync.ts";
 import type { InviteBundle } from "../src/types.ts";
 import type { JoinMaterial } from "../src/types.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
+import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
 import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "../src/client/__tests__/test-utils.ts";
-import { type DutyReport, DutyScope } from "../src/client/lifecycle.ts";
+import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { anchoredLegacyCommunity, createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,

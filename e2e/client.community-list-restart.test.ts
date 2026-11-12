@@ -10,11 +10,11 @@ import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { EventStore } from "applesauce-core";
 import type { ConcordClient } from "../src/client/client.ts";
-import type { ConcordCommunityListSync } from "../src/client/community-list-sync.ts";
-import type { ConcordDiagnostic } from "../src/client/diagnostics.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/storage.ts";
-import { CommunityListFragmentStore } from "../src/client/community-list-store.ts";
-import { COMMUNITY_LIST_REPAIR_RETRY } from "../src/client/community-list-read.ts";
+import type { ConcordCommunityListSync } from "../src/client/community-list/sync.ts";
+import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
+import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
+import { CommunityListFragmentStore } from "../src/client/community-list/store.ts";
+import { COMMUNITY_LIST_REPAIR_RETRY } from "../src/client/community-list/read.ts";
 import { canonicalJson } from "../src/helpers/community-list.ts";
 import { buildInviteBundle } from "../src/helpers/invite-bundle.ts";
 import {
@@ -38,8 +38,8 @@ import {
   until,
   vault,
   within,
-} from "../src/client/__tests__/community-list-client-fixtures.ts";
-import { recordRepack, signFragment, winners } from "../src/client/__tests__/community-list-prefix.ts";
+} from "../src/client/community-list/__tests__/client-fixtures.ts";
+import { recordRepack, signFragment, winners } from "../src/client/community-list/__tests__/prefix.ts";
 
 const recordKey = (pubkey: string): string => `concord:list-fragments:${pubkey}`;
 

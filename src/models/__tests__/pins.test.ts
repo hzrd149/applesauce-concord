@@ -7,7 +7,7 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject } from "rxjs";
 import { EDIT_KIND } from "../../helpers/edit.ts";
 import { createPinProof, type PinEntry, type PinListRead, type VerifiedPin } from "../../helpers/pins.ts";
-import { retainChannelInput } from "../../client/channel-input.ts";
+import { retainChannelInput } from "../../client/channels/channel-input.ts";
 import { sealRumor } from "../../operations/gift-wrap.ts";
 import { ConcordPinsModel } from "../pins.ts";
 
