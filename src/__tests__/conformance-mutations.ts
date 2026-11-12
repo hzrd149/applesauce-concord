@@ -904,9 +904,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/index.ts",
-        find: 'export type { ConcordMemberships } from "./community-list-memberships.ts";',
+        find: 'export type { ConcordMemberships } from "./community-list/memberships.ts";',
         replace:
-          'export type { ConcordMemberships } from "./community-list-memberships.ts";\nexport const ConcordMemberships = undefined;',
+          'export type { ConcordMemberships } from "./community-list/memberships.ts";\nexport const ConcordMemberships = undefined;',
       },
     ],
     note:
@@ -3089,9 +3089,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/index.ts",
-        find: 'export type { ConcordPurgeScheduleOptions } from "./expiration-purge.ts";',
+        find: 'export type { ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";',
         replace:
-          'export type { ConcordPurgeScheduleOptions } from "./expiration-purge.ts";\nexport const ConcordPurgeScheduleOptions = undefined;',
+          'export type { ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";\nexport const ConcordPurgeScheduleOptions = undefined;',
       },
     ],
     note:
@@ -3948,7 +3948,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["BAN-04.exports"],
     sites: [{
       file: "client/index.ts",
-      find: 'export { BanlistReHealError } from "./banlist-reheal.ts";',
+      find: 'export { BanlistReHealError } from "./administration/banlist-reheal.ts";',
       replace: "export const BanlistReHealError = undefined;",
     }],
     note: "BanlistReHealError is a public runtime export of the client barrel (BAN-04); shadowing it hides it.",
