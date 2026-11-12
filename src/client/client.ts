@@ -46,7 +46,8 @@ import { type Debugger, EventStore, mapEventsToTimeline } from "applesauce-core"
 import { castEvent, castUser, type User } from "applesauce-core/casts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { unixNow } from "applesauce-core/helpers/time";
-import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
+import { type RelayAuthHandler, RelayPool } from "applesauce-relay";
+import { createEventLoaderForStore, type UnifiedEventLoader } from "applesauce-loaders/loaders";
 import type { ISigner } from "applesauce-signers";
 
 import { logger } from "../logger.ts";
@@ -126,9 +127,10 @@ const COMMUNITY_LIST_FLUSH_DEBOUNCE_MS = 200;
 export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   /** The logged-in user's signer. */
   signer: ISigner;
-  /** The applesauce RelayPool used for all subscriptions/publishes. */
-  pool: RelayPool;
-  /** Shared wrap-level store. Defaults to a fresh {@link EventStore}. */
+  /** The applesauce RelayPool used for all subscriptions/publishes. Defaults to a client-owned pool. */
+  pool?: RelayPool;
+  /** Shared wrap-level store. Defaults to a fresh {@link EventStore} wired to the pool with a universal event loader.
+   *  Supplied stores keep their existing loader configuration. */
   eventStore?: EventStore;
   /** Persistence for the membership/key material mirror + sync cursors. */
   storage?: ConcordStorage;
@@ -236,6 +238,8 @@ export class ConcordClient {
   private listLane?: CommunityListLane;
 
   private readonly pool: RelayPool;
+  private readonly ownsPool: boolean;
+  private readonly eventLoader?: UnifiedEventLoader;
   /** The user's own auth handler — built ONCE here (never per call, D-08) and threaded
    *  into {@link invites} and every {@link ConcordCommunity} this client constructs
    *  ({@link addCommunity}). Answers only the resolved user pubkey; the Direct Invite receiver
@@ -402,7 +406,8 @@ export class ConcordClient {
       eventStore: () => this.eventStore,
       pubkey: () => (this.disposed ? Promise.reject(new ConcordClientDisposedError()) : this.signer.getPublicKey()),
     });
-    this.pool = options.pool;
+    this.ownsPool = !options.pool;
+    this.pool = options.pool ?? new RelayPool();
     this.eventStore = options.eventStore ?? new EventStore();
     if (options.giftWrapReceiver && options.giftWrapReceiver.eventStore !== this.eventStore) {
       throw new Error("giftWrapReceiver must use the client's eventStore");
@@ -417,6 +422,12 @@ export class ConcordClient {
     this.extraRelaysOption = options.extraRelays;
     this.pinUpkeep = options.pinUpkeep;
     this.extras = new ExtraRelays(options.extraRelays);
+    if (!options.eventStore) {
+      this.eventLoader = createEventLoaderForStore(this.eventStore, this.pool, {
+        extraRelays: this.extras.relays$.pipe(map(() => this.transport())),
+        lookupRelays: this.defaultRelays,
+      });
+    }
     this.log("extras configured=%s", options.extraRelays !== undefined);
     this.databaseFactory = options.databaseFactory;
     this.autoUnlock = options.autoUnlock ?? false;
@@ -650,7 +661,8 @@ export class ConcordClient {
    *  source (WR-05): this client's own holder and the invite manager's.
    *  Unlike {@link stop}, the client is NOT restartable: `start()`, membership
    *  changes and `unlockCommunityListFragments()` then reject with
-   *  {@link ConcordClientDisposedError}. */
+   *  {@link ConcordClientDisposedError}. Also stops the automatically created event loader and closes a client-owned
+   *  relay pool; app-supplied pools and stores remain app-owned. */
   dispose(): void {
     this.disposed = true;
     this.stop();
@@ -660,6 +672,8 @@ export class ConcordClient {
     this.receiverErrorsSub?.unsubscribe();
     this.extras.dispose();
     this.invites.dispose();
+    this.eventLoader?.stop();
+    if (this.ownsPool) this.pool.close();
     this.diagnostics.complete();
     this.listChanged$.complete(); // memberships$ completes with the client (IN-03)
   }

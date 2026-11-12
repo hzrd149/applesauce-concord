@@ -43,8 +43,6 @@ Each engine is a `ConcordCommunity`: the handle you read state from and act thro
 the client hands them out.
 
 ```ts
-import { EventStore } from "applesauce-core";
-import { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { ConcordClient, Storage } from "@applesauce/concord";
 
@@ -52,8 +50,6 @@ const signer = new PrivateKeySigner(); // any applesauce ISigner (NIP-07, NIP-46
 
 const client = new ConcordClient({
   signer,
-  pool: new RelayPool(),
-  eventStore: new EventStore(),
   storage: Storage.memoryStorage(), // use durable storage in a real app
   relays: ["wss://relay.example.com"],
   autoUnlock: true, // decrypt the user's Community/Invite Lists without an extra step
@@ -66,8 +62,14 @@ await client.start();
 List (kind 33302 fragments, plus a legacy kind 13302 list to import) from relays, and starts a sync engine for every
 community the user belongs to. Nothing touches the network before `start()`.
 
-`eventStore` and `storage` are optional. Without them the client creates its own `EventStore` and uses `localStorage`
-when the runtime has it, otherwise memory. `relays` are the fallback relays for communities that define none.
+`pool`, `eventStore` and `storage` are optional: `new ConcordClient({ signer })` is enough. The client creates its own
+`RelayPool` and `EventStore` when omitted, and wires a newly created store to the selected pool with
+`createEventLoaderForStore` so missing events load on demand. The loader uses `relays` (or the stock defaults) and
+`extraRelays`. App-supplied stores retain their existing loader configuration. `dispose()` stops the created loader and
+closes a client-owned pool; shared pools remain app-owned.
+
+Storage defaults to `localStorage` when the runtime has it, otherwise memory. `relays` are also the fallback relays for
+communities that define none.
 
 The signer needs NIP-44 support. The client uses it to encrypt the Community List and to follow key rotations.
 

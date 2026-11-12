@@ -68,9 +68,11 @@ handles yet; a channel object does not imply support for restricted posting.
 `new ConcordClient(options: ConcordClientOptions)`. The constructor does no network or storage I/O.
 
 - `signer` (`ISigner`, required): the user's signer. Needs NIP-44 to save the Community List and follow Refoundings.
-- `pool` (`RelayPool`, required): every subscription and publish goes through it.
+- `pool` (`RelayPool`, default `new RelayPool()`): every subscription and publish goes through it; `dispose()` closes
+  the pool only when the client created it.
 - `eventStore` (`EventStore`, default `new EventStore()`): shared wrap-level store: deduplicates kind 1059 wraps, holds
-  the 33302 fragments, the 13303 list and a legacy 13302 list, local NIP-77 store.
+  the 33302 fragments, the 13303 list and a legacy 13302 list, local NIP-77 store. Automatically created stores use
+  `createEventLoaderForStore` with the selected pool and fallback/extra relays; supplied stores retain their loader.
 - `storage` (`ConcordStorage`, default `Storage.defaultStorage()`): async key/value store for the membership mirror,
   Community List fragments, pending Refoundings and the Direct Invite watcher's state. Wraps `localStorage` when
   available, otherwise memory.
