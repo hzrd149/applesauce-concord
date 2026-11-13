@@ -11,6 +11,8 @@
   entry to at most one long sentence in plain language: state what was fixed, changed, or added and which API or
   behavior it touches so readers know where to look next. Skip bug mechanics, root causes, and protocol jargon.
 - Current configs and source beat stale README text, docs, and planning history.
+- Keep `docs/` concise: task-focused prose and pseudocode explaining what apps can do. No type dumps, signatures,
+  retry/diagnostic minutiae or appended caveat piles; exact API lives in JSDoc and the JSR docs.
 
 ## Toolchain and verification
 
