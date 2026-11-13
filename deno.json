@@ -1,8 +1,8 @@
 {
   "name": "@applesauce/concord",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "license": "MIT",
-  "description": "Concord protocol (CORD-01 to CORD-08; CORD-07 key and transport primitives only) helpers, operations, factories, casts, models, and a reactive client for Discord-style end-to-end-encrypted Nostr communities.",
+  "description": "A reactive Concord protocol client and toolkit for building end-to-end-encrypted Nostr communities.",
   "exports": {
     ".": "./src/index.ts",
     "./helpers": "./src/helpers/index.ts",
@@ -59,18 +59,8 @@
     }
   },
   "publish": {
-    "exclude": [
-      ".planning/",
-      ".artifacts/",
-      ".claude/",
-      "docs/",
-      "e2e/",
-      "deno.lock",
-      "package.json",
-      "AGENTS.md",
-      "CLAUDE.md",
-      "src/**/__tests__/"
-    ]
+    "include": ["deno.json", "README.md", "LICENSE", "CHANGELOG.md", "src/"],
+    "exclude": ["src/**/__tests__/"]
   },
   "test": {
     "sanitizeOps": true,
