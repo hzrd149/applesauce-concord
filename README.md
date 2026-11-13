@@ -128,9 +128,12 @@ Guides and API reference live in [`docs/`](./docs), a VitePress site (`deno task
 - [Concepts](./docs/guide/concepts.md)
 - [The client](./docs/guide/client.md)
 - [Messaging](./docs/guide/messaging.md)
+- [Pins](./docs/guide/pins.md)
 - [Invites](./docs/guide/invites.md)
 - [Administration](./docs/guide/admin.md)
 - [Storage](./docs/guide/storage.md)
+- [Audio and video](./docs/guide/audio-video.md)
+- [Reference](./docs/reference/entrypoints.md) and the [full API on JSR](https://jsr.io/@applesauce/concord/doc)
 
 ## Development
 

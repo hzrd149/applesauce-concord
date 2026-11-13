@@ -25,6 +25,7 @@ export default defineConfig({
           { text: "Core concepts", link: "/guide/concepts" },
           { text: "The client", link: "/guide/client" },
           { text: "Channels and messages", link: "/guide/messaging" },
+          { text: "Pins", link: "/guide/pins" },
           { text: "Invites", link: "/guide/invites" },
           { text: "Administration", link: "/guide/admin" },
           { text: "Storage and media", link: "/guide/storage" },
@@ -36,9 +37,8 @@ export default defineConfig({
         items: [
           { text: "Entrypoints", link: "/reference/entrypoints" },
           { text: "Event kinds", link: "/reference/kinds" },
-          { text: "Helpers", link: "/reference/helpers" },
-          { text: "Operations and factories", link: "/reference/operations-factories" },
           { text: "Casts", link: "/reference/casts" },
+          { text: "Full API (JSR)", link: "https://jsr.io/@applesauce/concord/doc" },
         ],
       },
       { text: "For AI agents", link: "/agents" },

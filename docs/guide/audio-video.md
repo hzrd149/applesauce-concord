@@ -1,47 +1,41 @@
 # Audio and video
 
-[CORD-07](https://github.com/concord-protocol/concord/blob/f84d55523593688c70c1b1a1b765992103157f1b/07.md) lets any
-Channel host a voice or video call. This library ships the **key and transport primitives only**. A working call also
-needs a broker client, an SFU and a media-encryption layer, and your app provides all three. Nothing in the library
-joins a call, sends media or tracks who is in one.
+Any channel can host a voice or video call. This library gives you the call keys and a way to send and read presence; a
+working call also needs a broker client, an SFU and a media-encryption layer, which your app provides. Nothing in the
+library joins a call or sends media.
 
-This page has three lists: what the library provides, what it does not provide, and what your app must do. The four key
-derivations are proven by offline tests that recompute them independently.
+## Get the call keys
 
-## What the library provides
+`voiceKeysFor(material, channel)` returns `{ room, mediaKey }`, or `null` when you hold no key for a private channel.
 
-- `voiceKeysFor(material, channel)` returns `VoiceKeys`, an object with `room` and `mediaKey`, or `null`. A public
-  channel derives from the community root at the root epoch. A private channel derives from the key you hold for it at
-  that key's epoch, and returns `null` when you hold no key. Both values roll whenever the channel's chat key rolls, by
-  a channel rekey or a Refounding. There is no per-channel "voice" setting: every channel is callable (CORD-07 §1).
-- `voiceGroupKey(secret, channelId, epoch)` derives the room keypair. `room.pk` is the SFU room name and `room.sk` signs
-  broker grants. The room name is never a stream address.
-- `voiceMediaKey(secret, channelId, epoch)` derives the 32-byte root of media encryption. It never feeds a cipher
-  directly.
-- `voiceSenderKey(mediaKey, identity)` derives one publisher's frame-key material from the identity the SFU presents for
-  their track. The identity is hashed and the epoch is omitted, because the media key already carries it (CORD-07 §3).
-- `VOICE_PRESENCE_KIND` (`23313`) is the kind of the presence rumor (CORD-07 §4). It is exported from
-  `@applesauce/concord/helpers`, with the four functions above.
-- `parseVoicePresence(rumor)` reads one presence rumor into a `VoicePresence` (`status`, primary `identity`, every
-  announced `identities` including Armada's screen-share publisher, `broker`, Armada's raised `hand`, `ms`), and
-  `activeVoiceParticipants(rumors, nowMs?)` keeps each author's latest presence and drops `left` and stale `joined`
-  entries (older than `VOICE_STALE_MS`, 90 seconds). Re-send `joined` every `VOICE_HEARTBEAT_MS` (30 seconds).
-- Transport for presence: `community.sendEvent(channelId, template, { ephemeral: true })` seals and wraps the rumor in a
-  kind 21059 wrap with the channel, epoch and `ms` binding, and relays do not store it. Presence rumors that other
-  members send arrive in the channel store once they pass the channel binding check; read them with
-  `community.channelTimeline(channelId, [{ kinds: [VOICE_PRESENCE_KIND] }])`. Ephemeral sends are not echoed locally,
-  and presence never counts as member activity.
+- `room.pk` is the SFU room name; `room.sk` signs broker grants.
+- `mediaKey` is the root of media encryption. Derive each publisher's frame key from it with
+  `voiceSenderKey(mediaKey, identity)`, using the identity the SFU presents for their track.
+- Every channel is callable; there is no separate voice setting.
 
 ```ts
-import { VOICE_PRESENCE_KIND, voiceKeysFor } from "@applesauce/concord/helpers";
+import { voiceKeysFor, voiceSenderKey } from "@applesauce/concord/helpers";
 
-// Read the key material fresh each time: a Refounding replaces it.
+// Read the keys fresh each time: a rekey or Refounding replaces them.
 const keys = voiceKeysFor(community.material, channel);
 if (keys) {
-  // keys.room.pk is the SFU room name, keys.mediaKey is the media root.
+  joinSfuRoom(keys.room.pk);
+  frameKey = voiceSenderKey(keys.mediaKey, trackIdentity);
 }
+```
 
-// Your app builds the presence payload; the library only carries it.
+The keys change whenever the channel's key changes. When that happens, rejoin the new room.
+
+The lower-level derivations `voiceGroupKey` and `voiceMediaKey` are also exported from `/helpers`.
+
+## Announce presence
+
+Presence is a kind `VOICE_PRESENCE_KIND` rumor with content `joined` or `left`. Send it as an ephemeral channel event,
+which relays do not store.
+
+```ts
+import { VOICE_PRESENCE_KIND } from "@applesauce/concord/helpers";
+
 await community.sendEvent(
   channelId,
   {
@@ -54,44 +48,39 @@ await community.sendEvent(
 );
 ```
 
-## What the library does not provide
+- Re-send `joined` every `VOICE_HEARTBEAT_MS` (30 seconds) while in the call, and send a best-effort `left` on exit. The
+  library does not run this timer for you.
+- Your own ephemeral sends are not echoed into the local store.
+- Presence does not count as member activity.
 
-- Broker client (CORD-07 §2): no calls to the capability endpoint or to `/.well-known/concord/av/<room>`, no kind
-  `27235` grant builder for the `Authorization: Concord` header, and no handling of the token, URL and identity the
-  broker returns.
-- TLS (CORD-07 §2): the library makes no broker connection, so it cannot enforce TLS for you.
-- SFU and WebRTC (CORD-07 §1, §6): no connection to a media server, no tracks, and nothing for video or screenshare,
-  which use the same keys and presence as audio.
-- Frame encryption (CORD-07 §3): no AES-256-GCM, no IV or counter management and no SFrame or insertable-streams
-  integration. Only the per-sender key material exists.
-- Presence logic (CORD-07 §4): no heartbeat publisher, no staleness rule, no latest-per-author fold and no
-  contested-identity handling. The kind and transport exist, but the `joined` and `left` payload is yours to build and
-  read.
-- Rendezvous (CORD-07 §5): no canonical broker-origin validation, no room tie-break, no empty-room wait and no
-  capability probe.
-- Call moderation (CORD-07 §7): no local silence and no hiding of unverified tracks.
+## See who is in a call
+
+Read presence rumors from the channel timeline and pass them to `activeVoiceParticipants`. It keeps each member's latest
+presence and drops members who left or whose `joined` is older than `VOICE_STALE_MS` (90 seconds).
+
+```ts
+import { activeVoiceParticipants, VOICE_PRESENCE_KIND } from "@applesauce/concord/helpers";
+
+community.channelTimeline(channelId, [{ kinds: [VOICE_PRESENCE_KIND] }])
+  .subscribe((rumors) => render(activeVoiceParticipants(rumors)));
+```
+
+Each participant has an `author`, their `identity` and `identities`, an optional `broker` and a raised `hand` flag.
+`parseVoicePresence(rumor)` reads a single presence rumor.
 
 ## What your app must do
 
-- Reach the broker and its capability endpoint over TLS only. Treat the grant as a bearer credential: send it only in
-  the `Authorization` header and never publish it to a relay.
-- Run or choose an SFU, and use one frame-encryption layer that every client in the room shares, or frames will not
-  decode. If the layer is SFrame-style, feed it a fixed, deterministic derivation of the `voiceSenderKey` material.
-- Never repeat an IV under one derived frame key. A per-sender monotonic counter is enough. Per-sender keys only
-  partition the nonce space; they do not remove the need for unique IVs.
-- Pass `voiceSenderKey` the identity the SFU presents for the track. That identity is assigned by the broker and has at
-  least 128 bits of entropy. Never use a self-chosen identity.
-- Own the presence timers: publish `joined` on join and every 30 seconds, publish a best-effort `left` on exit, and
-  treat a `joined` older than 90 seconds as absent.
-- Apply the contested-identity rule: an identity is verified only when exactly one author's fresh presence claims it.
-  Refuse to render tracks whose identity fails that check.
-- Run the rendezvous steps and rejoin the new room when the channel's epoch rolls.
+- Talk to the broker over TLS only. Treat its grant as a bearer credential and never publish it to a relay.
+- Run or choose an SFU, and use one frame-encryption layer that every client in the room shares.
+- Never reuse an IV under one frame key; a per-sender counter is enough.
+- Only trust identities the broker assigned, never a self-chosen one.
+- Treat an identity as verified only when exactly one member's fresh presence claims it, and do not render tracks that
+  fail this check. `activeVoiceParticipants` does not do this for you.
+- Pick a room and broker when members disagree, and rejoin when the channel's key changes.
 
-## Costs and limits
+## Limits
 
-- The broker and the SFU can see IP addresses and connection timing. Members who need those hidden should use an
-  anonymizing transport.
-- The room name is stable for a whole epoch, so one broker can link a long-lived channel's calls under a single label.
-- A removed member can still derive both keys until a rekey lands. To remove someone from calls, kick or ban them and
-  then rotate: [rotate the channel key](./admin#rotating-a-channel-key) for a private channel, or run a Refounding for a
-  public one.
+- The broker and SFU can see IP addresses and connection timing.
+- The room name stays the same for a whole epoch, so a broker can link a channel's calls over that time.
+- A removed member can still derive the call keys until the key changes. To remove someone from calls, kick or ban them
+  and then rotate the channel key or run a Refounding; see [Administration](./admin).
