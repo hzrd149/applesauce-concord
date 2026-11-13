@@ -175,4 +175,9 @@ export class DiagnosticsSink {
     this.completed = true;
     this.subject.complete();
   }
+
+  /** Calls {@link complete} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.complete();
+  }
 }

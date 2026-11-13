@@ -153,6 +153,11 @@ export class BanlistReHealer {
     this.host.duties().reevaluate();
   }
 
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
   /** Whether this client may heal now: live, allowed to write Banlist editions and not running a Refounding. */
   private live(): boolean {
     return !this.disposed && this.host.phase() === "live" && this.host.canWrite() && !this.host.refounding();

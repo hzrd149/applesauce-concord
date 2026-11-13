@@ -199,7 +199,8 @@ Every engine subscribes on its own, so use a hot source such as a `BehaviorSubje
   with fresh engines, so re-fetch engines with `getCommunity` afterwards.
 - `dispose()`: `stop()` plus releasing every `extraRelays` subscription and the invite manager. The client **cannot** be
   restarted afterwards: `start()` and the Direct Invite methods reject with `ConcordClientDisposedError`, so create a
-  new client.
+  new client. Clients, communities and private channels also implement `Symbol.dispose`, so a `using` declaration
+  disposes them at scope exit.
 - `schedulePurge(options?)`: opts in to a periodic purge of expired messages on every community, including ones joined
   later and the engines a later `start()` rebuilds. It is off by default. `intervalMs` defaults to 300000 (five minutes)
   and must be an integer from 60000 to 2147483647, otherwise the call throws (`RangeError`, or `TypeError` for a

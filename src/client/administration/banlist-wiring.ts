@@ -120,6 +120,11 @@ export class CommunityBanlist {
     this.reHealer.dispose();
   }
 
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
   /** Ban several members in one Banlist edition. */
   banMembers(members: string[], options?: BanMembersOptions): Promise<BanMembersResult> {
     return this.writer.banMembers(members, options);

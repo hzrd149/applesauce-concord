@@ -18,6 +18,8 @@ export interface ConcordIndexedDBDatabaseFactory extends ConcordDatabaseFactory 
    * Construct a new factory to reopen the same account's history.
    */
   close(): Promise<void>;
+  /** Calls `close()` so `await using` declarations close the factory at scope exit. */
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 /**
@@ -51,12 +53,12 @@ export function createIndexedDBDatabaseFactory(
     return database;
   };
 
-  return Object.assign(factory, {
-    close: (): Promise<void> => {
-      closing ??= Promise.all([...partitions.values()].map((database) => database.close())).then(() => {
-        partitions.clear();
-      });
-      return closing;
-    },
-  });
+  const close = (): Promise<void> => {
+    closing ??= Promise.all([...partitions.values()].map((database) => database.close())).then(() => {
+      partitions.clear();
+    });
+    return closing;
+  };
+
+  return Object.assign(factory, { close, [Symbol.asyncDispose]: close });
 }

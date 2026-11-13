@@ -678,6 +678,11 @@ export class ConcordClient {
     this.listChanged$.complete(); // memberships$ completes with the client (IN-03)
   }
 
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
   /**
    * Opt-in periodic purge of expired Chat on every community, including ones joined later and the engines a later
    * {@link start} rebuilds (CORD-08 §3). Off by default; one sweep runs at once, another when an engine reaches

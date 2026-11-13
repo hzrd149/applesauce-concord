@@ -328,6 +328,11 @@ export class ConcordPrivateChannel {
     // The store is owned by the community's store factory — not disposed here.
   }
 
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
   /** Syncs every known channel epoch to the tip, then opens live. Clears a prior error at
    *  the top so a re-walk after a community rotation does not inherit a stale failure. */
   private async walk(): Promise<void> {

@@ -988,6 +988,11 @@ export class ConcordCommunity {
     this.stores.clear();
   }
 
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
   /** Raw control editions for diagnostics; prefer state$ and its granular observations for application reads. */
   get controlStore(): ConcordRumorStore {
     return this.storeFor("control");

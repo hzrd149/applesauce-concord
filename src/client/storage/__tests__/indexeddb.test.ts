@@ -146,6 +146,20 @@ describe("IndexedDB rumor databases", () => {
     }
   });
 
+  it("await using closes the factory and its adapters at scope exit", async () => {
+    const prefix = crypto.randomUUID();
+    let held: ReturnType<typeof createIndexedDBDatabaseFactory>;
+    const event = rumor(1);
+    {
+      await using factory = createIndexedDBDatabaseFactory(account, { prefix });
+      held = factory;
+      await factory("community", "channels")!.add(event);
+    }
+    expect(() => held("community", "channels")).toThrow("closed");
+    await using reopened = createIndexedDBDatabaseFactory(account, { prefix });
+    expect(await reopened("community", "channels")!.getEvent(event.id)).toEqual(event);
+  });
+
   it("releases connections on version changes and opens a new connection on the next read", async () => {
     const prefix = crypto.randomUUID();
     const factory = createIndexedDBDatabaseFactory(account, { prefix });

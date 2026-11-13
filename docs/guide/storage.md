@@ -336,9 +336,10 @@ queries, with a separate database for each account/community/plane tuple. All pl
 private channels discovered later. An optional `{ prefix: "my-app:concord:rumors:v1" }` separates applications sharing
 an origin; use the same prefix and account to reopen history after a reload. Public keys are normalized to lowercase.
 
-`close()` waits for pending operations and closes connections without erasing data. The closed factory and its adapters
-cannot be reused; create a new factory to reconnect. Disposing a community only releases its reactive stores and leaves
-the factory usable for other communities. Browser version-change requests release old connections automatically.
+`close()` waits for pending operations and closes connections without erasing data. The factory also implements
+`Symbol.asyncDispose`, so `await using` closes it at scope exit. The closed factory and its adapters cannot be reused;
+create a new factory to reconnect. Disposing a community only releases its reactive stores and leaves the factory usable
+for other communities. Browser version-change requests release old connections automatically.
 
 Writes resolve after their transaction completes. Replaceable versions and deletion inputs are retained for Concord's
 folds; filtering and removal stay within the selected partition. Queries support ids, authors, kinds, tags, time ranges

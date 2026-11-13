@@ -396,6 +396,11 @@ export class CommunityListLane {
     this.options.sync.clearReadEvidence(); // the next lifecycle completes its own read (D-29)
   }
 
+  /** Calls {@link close} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.close();
+  }
+
   /** D-05: the List is complete, every held copy is decrypted and an interrupted repack left residue. */
   private repairDue(): boolean {
     const { sync } = this.options;

@@ -139,6 +139,11 @@ export class IndexedDBRumorDatabase implements IAsyncEventDatabase<Rumor> {
     return this.closing;
   }
 
+  /** Calls {@link close} so `await using` declarations release the connection at scope exit. */
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
+  }
+
   private run<T>(operation: () => Promise<T>): Promise<T> {
     if (this.closing) return Promise.reject(new Error("IndexedDB rumor database is closed"));
     const result = Promise.resolve().then(operation);

@@ -464,4 +464,9 @@ export class CommunityPins {
     this.maintainer?.dispose();
     this.cache.clear();
   }
+
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
 }

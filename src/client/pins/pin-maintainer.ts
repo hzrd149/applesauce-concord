@@ -161,6 +161,11 @@ export class PinMaintainer {
     this.host.duties().reevaluate();
   }
 
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
   /**
    * Record a binding-checked channel-plane input at the route funnel, before its rumor is stored, so an Edit's seal is
    * held by the time the Edit can be planned. Sync rebuilds this on every start() before the community is live.

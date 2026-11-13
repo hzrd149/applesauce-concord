@@ -16,6 +16,8 @@ communities on Nostr with applesauce v7. It replaces the unpublished npm package
 
 - `createIndexedDBDatabaseFactory()` provides account-scoped browser rumor persistence with isolated community/plane
   databases, retained history and explicit connection teardown.
+- `ConcordClient`, `ConcordCommunity`, `ConcordPrivateChannel`, `ConcordInviteManager` and the IndexedDB database
+  factory and adapters implement `Symbol.dispose`/`Symbol.asyncDispose`, so `using` and `await using` release them.
 - `ConcordClient` can be constructed with only a signer, creating its own relay pool and an event store wired for
   on-demand event loading.
 - `ConcordCommunity.getChannel()` and `channels$` provide stable channel objects with reactive messages, metadata, pins

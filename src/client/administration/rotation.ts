@@ -108,6 +108,11 @@ export class RotationCoordinator<T> {
     if (!this.opts.diagnostics) this.diagnostics.complete();
   }
 
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
   private async evaluate(): Promise<void> {
     if (this.disposed) return;
     const outcome = await this.opts.read();

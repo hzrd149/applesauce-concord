@@ -316,6 +316,11 @@ export class ConcordInviteManager {
     this.backgroundFailures.complete();
   }
 
+  /** Calls {@link dispose} so `using` declarations release this at scope exit. */
+  [Symbol.dispose](): void {
+    this.dispose();
+  }
+
   /** One-shot re-read of the user's Invite List. Resolves even when no relay answers: a
    *  failed refresh leaves existing state alone rather than clearing it. */
   async refresh(): Promise<void> {
