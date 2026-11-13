@@ -213,6 +213,39 @@ Good to know:
 - Community icons and banners use the same encryption, stored as a `BlobPointer` (`url`, `key`, `nonce`, `hash`) in the
   community metadata.
 
+## Drafts
+
+Every channel handle keeps the composer's unsent draft: `channel.draft()` for the channel composer, and
+`channel.draft(rootId)` for a forum thread's reply composer. Each call returns the same object for the same composer.
+
+```
+draft = community.getChannel(channelId).draft()
+draft.draft$.subscribe(value => showComposer(value))      // restores the saved draft on first subscribe
+await draft.set({ text, replyTo, subject, emojis, files }) // call on every edit; attachments included
+await draft.send({ onUploadProgress })                     // sends, then clears the draft
+await draft.clear()                                        // discard
+```
+
+To keep drafts across reloads, give the client a `draftStore`. Without one, drafts last only for the session.
+
+- `createIndexedDBDraftStore()`: browser storage, attachments included. Call `close()` when the app shuts down.
+- `createSQLiteDraftStore({ execute })`: for apps with a SQLite database; `execute(sql, params)` runs one statement and
+  returns its rows, so any driver fits, for example `{ execute: (sql, params = []) => db.prepare(sql).all(...params) }`
+  for `node:sqlite`.
+- `createKeyValueDraftStore(storage, fileStorage?)`: for key/value storage such as localForage; attachments need a
+  `fileStorage` that holds `Blob`s, which can be the same localForage instance.
+- `createMemoryDraftStore()`: for tests.
+- Your own `ConcordDraftStore`: an object with `get(address)`, `set(address, draft)` and `clear(address)`, where the
+  address names the account, community, channel and optional thread.
+
+Good to know:
+
+- `send()` clears the draft only if it was not edited while sending, so text typed during an upload is kept. If the send
+  fails, the draft stays.
+- Thread reply drafts send through `replyToThread`, which takes text only; `send()` rejects one with attachments.
+- Drafts are stored as plaintext on the device; they are encrypted only when sent.
+- Saving the same attachment again does not rewrite it, so saving on every keystroke is fine.
+
 ## Disappearing messages
 
 `await community.setMessageExpiration(seconds)` sets a community-wide timer for future messages; `0` turns it off. It

@@ -90,6 +90,7 @@ import { ExtraRelays, type ExtraRelaysOption } from "../helpers/relays.ts";
 import { joinCommunity, leaveCommunity, refreshCommunity } from "../operations/community-list.ts";
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import type { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
+import type { ConcordDraftStore } from "./channels/drafts.ts";
 import { ConcordDirectInvite } from "../casts/direct-invite.ts";
 import { ConcordDirectInvitesModel } from "./invites/inbox.ts";
 import { type DirectInviteRumor, readDirectInviteRumor } from "../helpers/direct-invite.ts";
@@ -136,6 +137,10 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   storage?: ConcordStorage;
   /** Media uploader, passed through to every community. */
   uploader?: ConcordUploader;
+  /** Persistence for channel composer drafts (`channel.draft()`), such as `createIndexedDBDraftStore()`,
+   *  `createSQLiteDraftStore()` or `createKeyValueDraftStore(localforage)`. Drafts are addressed by account, so one store
+   *  can serve several accounts. Without it drafts last only for the session. Drafts are stored as plaintext. */
+  draftStore?: ConcordDraftStore;
   /** Fallback relays when a community defines none. */
   relays?: string[];
   /**
@@ -250,6 +255,7 @@ export class ConcordClient {
   /** The durable record of the authenticated Community List fragments, restored first by every start (LIST-03). */
   private readonly fragmentStore: CommunityListFragmentStore;
   private readonly uploader?: ConcordUploader;
+  private readonly draftStore?: ConcordDraftStore;
   private readonly defaultRelays: string[];
   /** The RAW `extraRelays` option, kept unresolved so every sub-engine (invite manager, invite
    *  watcher, every community) constructs its own reactive holder from the SAME live source
@@ -418,6 +424,7 @@ export class ConcordClient {
       schedule: (ms, run) => this.listDuties.clock.schedule(ms, run), // the storage-wait bound (IN-02)
     });
     this.uploader = options.uploader;
+    this.draftStore = options.draftStore;
     this.defaultRelays = options.relays?.length ? options.relays : STOCK_RELAYS;
     this.extraRelaysOption = options.extraRelays;
     this.pinUpkeep = options.pinUpkeep;
@@ -1135,6 +1142,7 @@ export class ConcordClient {
       pool: this.pool,
       eventStore: this.eventStore,
       uploader: this.uploader,
+      draftStore: this.draftStore,
       relays: this.defaultRelays,
       extraRelays: this.extraRelaysOption,
       pinUpkeep: this.pinUpkeep,

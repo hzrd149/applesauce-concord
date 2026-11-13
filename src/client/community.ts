@@ -137,6 +137,7 @@ import { chatTimeline, type ModerationAuthority } from "./channels/timeline.ts";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { scopedChannelInputs, selectChannelInputs } from "./channels/messages.ts";
 import { ConcordChannel } from "./channels/channel.ts";
+import type { ConcordDraftStore } from "./channels/drafts.ts";
 import { decodedFromRumor } from "./state/decoded.ts";
 import {
   type ChannelKey,
@@ -209,6 +210,8 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   eventStore?: EventStore;
   /** Media uploader (encrypt + upload). Required to send files or set images. */
   uploader?: ConcordUploader;
+  /** Persistence for channel composer drafts; see {@link ConcordClientOptions.draftStore}. */
+  draftStore?: ConcordDraftStore;
   /** Fallback relays when the community defines none. */
   relays?: string[];
   /** Additive transport targets; see {@link ConcordClientOptions.extraRelays}.
@@ -404,6 +407,8 @@ export class ConcordCommunity {
   private readonly userOnAuthRequired?: RelayAuthHandler;
   private readonly eventStore: EventStore;
   private readonly uploader?: ConcordCommunityOptions["uploader"];
+  /** Persistence for channel composer drafts, read by channel handles. */
+  readonly draftStore?: ConcordDraftStore;
   private readonly defaultRelays: string[];
   private readonly databaseFactory?: ConcordDatabaseFactory;
   private readonly pendingRefounding: PendingRefoundingStore;
@@ -503,6 +508,7 @@ export class ConcordCommunity {
     this.userOnAuthRequired = options.userOnAuthRequired;
     this.eventStore = options.eventStore ?? new EventStore();
     this.uploader = options.uploader;
+    this.draftStore = options.draftStore;
     this.defaultRelays = options.relays?.length ? options.relays : STOCK_RELAYS;
     this.databaseFactory = options.databaseFactory;
     this.storage = options.storage ?? defaultStorage();
@@ -968,6 +974,7 @@ export class ConcordCommunity {
   dispose(): void {
     this.disposedSignal.next();
     this.disposedSignal.complete();
+    for (const channel of this.channelHandles.values()) channel.dispose();
     this.channelHandles.clear();
     this.disposed = true;
     this.pinning.dispose();

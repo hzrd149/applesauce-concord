@@ -9,12 +9,14 @@ import { ConcordCommunity } from "../../community.ts";
 import { asyncMemoryDatabase, fakeRelayPool } from "../../__tests__/test-utils.ts";
 import { memoryStorage } from "../../runtime/storage.ts";
 import { retainChannelInput } from "../channel-input.ts";
+import { createMemoryDraftStore } from "../../storage/draft-store.ts";
+import type { ConcordDraftStore } from "../drafts.ts";
 
 const A = "aa".repeat(32);
 const B = "bb".repeat(32);
 const PRIVATE = "cc".repeat(32);
 
-async function setup() {
+async function setup(draftStore?: ConcordDraftStore) {
   const signer = new PrivateKeySigner();
   const pubkey = await signer.getPublicKey();
   const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Channels", relays: ["wss://fake"] });
@@ -27,6 +29,7 @@ async function setup() {
     pool: fakeRelayPool().pool,
     eventStore,
     storage: memoryStorage(),
+    draftStore,
     databaseFactory: (_community, plane) => {
       opened.push(plane);
       return plane.startsWith("channel:") ? asyncMemoryDatabase() : undefined;
@@ -167,5 +170,60 @@ describe("community-owned channel objects", () => {
     } finally {
       f.close();
     }
+  });
+
+  it("addresses stable channel and thread drafts by account, community, channel and thread", async () => {
+    const store = createMemoryDraftStore();
+    const f = await setup(store);
+    try {
+      const channel = f.community.getChannel(A)!;
+      const draft = channel.draft();
+      expect(channel.draft()).toBe(draft);
+      expect(channel.draft("root")).not.toBe(draft);
+      expect(draft.address).toEqual({
+        account: f.community.pubkey,
+        communityId: f.community.communityId,
+        channelId: A,
+      });
+      expect(channel.draft("root").address.threadId).toBe("root");
+
+      await draft.set({ text: "main" });
+      await channel.draft("root").set({ text: "reply" });
+      expect(await store.get(draft.address)).toEqual({ text: "main" });
+      expect(await store.get(channel.draft("root").address)).toEqual({ text: "reply" });
+      expect(await f.community.getChannel(B)!.draft().load()).toBeUndefined();
+    } finally {
+      f.close();
+    }
+  });
+
+  it("sends a channel draft through sendMessage and refuses attachments on thread reply drafts", async () => {
+    const f = await setup(createMemoryDraftStore());
+    try {
+      const channel = f.community.getChannel(A)!;
+      const calls: unknown[] = [];
+      channel.sendMessage = async (options) => void calls.push(options);
+      const file = new File(["x"], "x");
+      await channel.draft().set({ text: "hi", subject: "title", files: [file] });
+      await channel.draft().send({ subject: "override" });
+      expect(calls).toEqual([{ text: "hi", subject: "override", files: [file], emojis: undefined }]);
+      expect(await channel.draft().load()).toBeUndefined();
+
+      await channel.draft("root").set({ text: "reply", files: [file] });
+      await expect(channel.draft("root").send()).rejects.toThrow("text only");
+      expect((await channel.draft("root").load())?.text).toBe("reply");
+    } finally {
+      f.close();
+    }
+  });
+
+  it("disposes draft handles with the community while keeping saved drafts", async () => {
+    const store = createMemoryDraftStore();
+    const f = await setup(store);
+    const draft = f.community.getChannel(A)!.draft();
+    await draft.set({ text: "keep" });
+    f.close();
+    await expect(draft.load()).rejects.toThrow("disposed");
+    expect(await store.get(draft.address)).toEqual({ text: "keep" });
   });
 });

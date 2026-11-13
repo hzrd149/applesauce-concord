@@ -8,6 +8,7 @@ import type { ConcordCommunity } from "../community.ts";
 import type { ConcordRumorStore } from "../runtime/storage.ts";
 import type { ChannelView } from "./channel-view.ts";
 import type { ConcordSendMessageOptions } from "./messaging.ts";
+import { ConcordChannelDraft, type ConcordDraftAddress, type ConcordMessageDraft } from "./drafts.ts";
 
 export type { ConcordChannelMessage } from "./messages.ts";
 
@@ -42,6 +43,7 @@ export class ConcordChannel {
   /** Whether a send through this handle is active. */
   readonly sending$: Observable<boolean>;
   private readonly sending = new BehaviorSubject(0);
+  private readonly drafts = new Map<string, ConcordChannelDraft>();
 
   /** Creates a handle over the owner's existing stores and services without starting sync. */
   constructor(
@@ -89,6 +91,51 @@ export class ConcordChannel {
     } finally {
       this.sending.next(this.sending.value - 1);
     }
+  }
+
+  /**
+   * The persistent composer draft for this channel, or for a forum thread's reply composer when `threadId` names the
+   * thread root. Returns the same object for the same composer. Drafts are saved as plaintext in the client's
+   * `draftStore`, or kept in memory for this session when none is configured.
+   */
+  draft(threadId?: string): ConcordChannelDraft {
+    const scope = threadId ?? "";
+    let draft = this.drafts.get(scope);
+    if (!draft) {
+      const address: ConcordDraftAddress = {
+        account: this.community.pubkey,
+        communityId: this.community.communityId,
+        channelId: this.id,
+        ...(threadId === undefined ? {} : { threadId }),
+      };
+      const sender = threadId === undefined
+        ? (snapshot: Readonly<ConcordMessageDraft>, options: ConcordSendMessageOptions) =>
+          this.sendMessage({
+            ...snapshot,
+            emojis: snapshot.emojis && [...snapshot.emojis],
+            files: snapshot.files && [...snapshot.files],
+            ...options,
+          })
+        : (snapshot: Readonly<ConcordMessageDraft>) => this.sendThreadReply(threadId, snapshot);
+      draft = new ConcordChannelDraft(Object.freeze(address), sender, this.community.draftStore);
+      this.drafts.set(scope, draft);
+    }
+    return draft;
+  }
+
+  /** Releases draft handles while keeping saved drafts; called by the owning community on disposal. */
+  dispose(): void {
+    for (const draft of this.drafts.values()) draft.dispose();
+    this.drafts.clear();
+  }
+
+  private async sendThreadReply(threadId: string, draft: Readonly<ConcordMessageDraft>): Promise<void> {
+    if (draft.files?.length || draft.replyTo || draft.subject !== undefined || draft.emojis?.length) {
+      throw new Error("Thread reply drafts support text only");
+    }
+    const parent = await this.rumorStore.getEvent(threadId);
+    if (!parent) throw new Error("Thread root is not retained locally");
+    await this.replyToThread(parent, draft.text);
   }
 
   /** Bind, seal and publish a custom rumor to this channel. */

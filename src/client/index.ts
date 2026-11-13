@@ -45,6 +45,30 @@ export type { ConcordDirectInvites, ConcordGiftWrapReceiverOptions } from "./inv
 export * from "./invites/invite-manager.ts";
 export * from "./channels/private-channel.ts";
 export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
+export {
+  ConcordChannelDraft,
+  type ConcordDraftAddress,
+  type ConcordDraftSender,
+  type ConcordDraftStore,
+  type ConcordMessageDraft,
+} from "./channels/drafts.ts";
+export {
+  type ConcordDraftFileStorage,
+  type ConcordDraftRecordStorage,
+  createKeyValueDraftStore,
+  createMemoryDraftStore,
+} from "./storage/draft-store.ts";
+export {
+  type ConcordIndexedDBDraftStore,
+  type ConcordIndexedDBDraftStoreOptions,
+  createIndexedDBDraftStore,
+} from "./storage/draft-indexeddb.ts";
+export {
+  type ConcordSQLiteDatabase,
+  type ConcordSQLiteDraftStoreOptions,
+  type ConcordSQLiteValue,
+  createSQLiteDraftStore,
+} from "./storage/draft-sqlite.ts";
 export * from "./administration/admin.ts";
 export * from "./community.ts";
 export * from "./administration/refounding.ts";

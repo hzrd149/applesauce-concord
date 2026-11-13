@@ -36,6 +36,8 @@ The constructor does no network or storage I/O. Only `signer` is required.
   [Storage](./storage).
 - `databaseFactory` (default: in memory): per-plane databases for decrypted messages. See [Storage](./storage).
 - `uploader` (default: none): encrypts and uploads files. Needed for attachments and community images.
+- `draftStore` (default: in memory): keeps composer drafts and their attachments across reloads. See
+  [Drafts](./messaging#drafts).
 - `relays` (default: built-in relays): fallback relays for communities that define none and for the user's lists.
 - `extraRelays` (default: none): extra relays added to every request and publish, never written into community state.
   Pass an array or a hot observable such as a `BehaviorSubject`.

@@ -34,6 +34,9 @@ communities on Nostr with applesauce v7. It replaces the unpublished npm package
 - Messaging supports chat and forum channels, replies, reactions, edits, deletes, attachments, custom emoji, titled
   posts through `sendMessage(..., { subject })`, and disappearing messages with `setMessageExpiration()` and
   `schedulePurge()`.
+- `ConcordChannel.draft()` and `draft(threadRootId)` keep each composer's unsent text, reply, title, emoji and
+  attachments with `send()` and `clear()`, persisted through the new `draftStore` client option and its IndexedDB,
+  SQLite, key/value and memory backends.
 - Private channels with their own keys, created with `createChannel(name, { private: true })` and shared with
   `grantChannelAccess()` or invite links.
 - Invite links with optional expiry, labels and private channel access through `createInvite()` and `revokeInvite()`,
