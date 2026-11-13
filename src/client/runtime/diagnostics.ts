@@ -37,7 +37,8 @@ export type ConcordDiagnosticStage =
   | "community-list-repair"
   | "community-list-residue"
   | "expiration-purge"
-  | "material-persist";
+  | "material-persist"
+  | "storage-cleanup";
 
 /** Fields every {@link ConcordDiagnostic} carries. */
 export interface ConcordDiagnosticBase {
@@ -85,6 +86,8 @@ export interface ConcordDiagnosticBase {
  *   save.
  * - `expiration-purge` means a sweep of expired Chat failed for one channel store (its `key` is the channel id) or for the
  *   retained wraps (no `key`); the rest of the sweep still ran.
+ * - `storage-cleanup` means deleting a left or removed community's local data, or a stale guestbook epoch's rumor
+ *   partition (its `key` is the plane key), failed; the leave itself still completed.
  * - Every other stage carries only the base fields; `communityId` and `key` are set where they apply.
  */
 export type ConcordDiagnostic =

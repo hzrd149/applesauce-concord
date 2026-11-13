@@ -21,7 +21,7 @@ import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import type { PublishResponse } from "applesauce-relay";
 import { ConcordClient } from "../../client.ts";
 import { COMMUNITY_LIST_READ_RETRY } from "../read.ts";
-import { memoryStorage } from "../../runtime/storage.ts";
+import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { fakeRelayPool } from "../../__tests__/test-utils.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
@@ -55,6 +55,7 @@ import {
   type SignerMethod,
   type TraceEntry,
 } from "./model-core.ts";
+import { communityListMirrorKey } from "../../storage/key-value/keys.ts";
 
 /** What a run needs besides the run itself. */
 export interface ModelEnv {
@@ -319,7 +320,7 @@ export async function runModel(run: ModelRun, env: ModelEnv): Promise<ModelTrace
   const mirror = run.initial.mirrorMembers.filter((m) => m < materials.length);
   if (mirror.length > 0) {
     await storage.setItem(
-      pubkey,
+      communityListMirrorKey(pubkey),
       JSON.stringify({
         entries: mergeCommunities([], mirror.map((m) => entryFor(materials[m], m + 1))),
         tombstones: [],
@@ -694,7 +695,7 @@ export async function runModel(run: ModelRun, env: ModelEnv): Promise<ModelTrace
   const liveIds = (list: ParsedCommunityList) =>
     [...new Set(liveCommunities(list.entries, list.tombstones).map((e) => e.community_id))].sort();
   const probe = async (name: ProbeName): Promise<void> => {
-    const raw = await storage.getItem(pubkey);
+    const raw = await storage.getItem(communityListMirrorKey(pubkey));
     const local = parseCommunityList(raw ?? undefined);
     const stored = await Promise.all(
       store.getTimeline(listFilter).map(async (event) => ({ event, doc: await open(event) })),

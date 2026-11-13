@@ -22,7 +22,8 @@ import { type ConcordKeys, type PlaneInfo, wrapForTarget } from "../src/helpers/
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { bindToChannel } from "../src/operations/channel.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
-import { type ConcordUploader, memoryStorage } from "../src/client/runtime/storage.ts";
+import type { ConcordUploader } from "../src/client/storage/media/uploader.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import type { ChannelView } from "../src/client/community.ts";
 import { VSK } from "../src/types.ts";
 import { type FakeRelayPool, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";

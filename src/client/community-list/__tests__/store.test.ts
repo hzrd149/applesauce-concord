@@ -7,12 +7,13 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import {
   COMMUNITY_LIST_FRAGMENT_PERSIST_TIMEOUT_MS,
   COMMUNITY_LIST_FRAGMENT_RECORD_MAX_EVENTS,
-  communityListFragmentsKey,
   CommunityListFragmentStore,
   FragmentPersistError,
 } from "../store.ts";
+import { communityListFragmentsKey } from "../../storage/key-value/keys.ts";
 import { retriesListSave } from "../read.ts";
-import { type ConcordStorage, memoryStorage } from "../../runtime/storage.ts";
+import type { ConcordStorage } from "../../storage/key-value/storage.ts";
+import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { Gate, gatedStorage, ManualClock } from "../../__tests__/test-utils.ts";
 
 const signer = new PrivateKeySigner(new Uint8Array(32).fill(1));

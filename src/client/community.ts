@@ -137,7 +137,7 @@ import { chatTimeline, type ModerationAuthority } from "./channels/timeline.ts";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { scopedChannelInputs, selectChannelInputs } from "./channels/messages.ts";
 import { ConcordChannel } from "./channels/channel.ts";
-import type { ConcordDraftStore } from "./channels/drafts.ts";
+import type { ConcordDraftStore } from "./storage/drafts/types.ts";
 import { decodedFromRumor } from "./state/decoded.ts";
 import {
   type ChannelKey,
@@ -174,14 +174,13 @@ import {
 import type { BanMembersOptions, BanMembersResult } from "./administration/banlist.ts";
 import { ConcordPrivateChannel } from "./channels/private-channel.ts";
 import { CommunityMessaging, type ConcordSendMessageOptions } from "./channels/messaging.ts";
-import {
-  type ConcordDatabaseFactory,
-  type ConcordRumorStore,
-  type ConcordStorage,
-  type ConcordUploader,
-  defaultStorage,
-  PendingRefoundingStore,
-} from "./runtime/storage.ts";
+import type { ConcordDatabaseFactory, ConcordRumorStore } from "./storage/databases/factory.ts";
+import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
+import type { ConcordUploader } from "./storage/media/uploader.ts";
+import { defaultStorage } from "./storage/key-value/local-storage.ts";
+import { dissolutionStorageKey } from "./storage/key-value/keys.ts";
+import { dropCommunityPersistence } from "./storage/cleanup.ts";
+import { PendingRefoundingStore } from "./administration/pending-refounding-store.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "./invites/invite-manager.ts";
 import {
   InviteRevocationPublishError,
@@ -477,7 +476,7 @@ export class ConcordCommunity {
   private started = false;
   private disposed = false;
   private sealed = false;
-  private readonly storage: ConcordStorage;
+  private readonly storage: NormalizedConcordStorage;
   private terminalReady: Promise<void> = Promise.resolve();
   private terminalWrite: Promise<void> = Promise.resolve();
 
@@ -511,7 +510,7 @@ export class ConcordCommunity {
     this.draftStore = options.draftStore;
     this.defaultRelays = options.relays?.length ? options.relays : STOCK_RELAYS;
     this.databaseFactory = options.databaseFactory;
-    this.storage = options.storage ?? defaultStorage();
+    this.storage = options.storage ? normalizeStorage(options.storage) : defaultStorage();
     this.pendingRefounding = new PendingRefoundingStore(
       this.storage,
       this.signer,
@@ -853,7 +852,8 @@ export class ConcordCommunity {
    * root for (its address is unrecoverable), so its store is dead weight. Only
    * the guestbook plane is epoch-keyed this phase (control/dissolved/rekey/
    * channel are untouched) — called once per adopted Refounding, after the key
-   * roll so `held_roots`/the current epoch are already current.
+   * roll so `held_roots`/the current epoch are already current. The persisted
+   * partition is deleted too, through the database factory's optional `drop`.
    */
   private trimStaleGuestbookStores(): void {
     const material = this.keys.material;
@@ -864,7 +864,28 @@ export class ConcordCommunity {
       if (liveEpochs.has(epoch)) continue;
       this.stores.get(key)?.dispose();
       this.stores.delete(key);
+      this.dropPartition(key);
     }
+  }
+
+  /** Deletes one disposed plane's persisted partition, reporting rather than throwing a failure. */
+  private dropPartition(planeKey: string): void {
+    const drop = this.databaseFactory?.drop;
+    if (!drop) return;
+    Promise.resolve().then(() => drop.call(this.databaseFactory, this.communityId, planeKey)).catch((error) =>
+      this.diagnostics.report({ stage: "storage-cleanup", key: planeKey, error })
+    );
+  }
+
+  /** Deletes everything this device persisted for the community once the account left or was removed. */
+  private dropPersistence(): Promise<void> {
+    return dropCommunityPersistence(
+      this.storage,
+      this.databaseFactory,
+      this.pubkey,
+      this.communityId,
+      (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
+    );
   }
 
   /** The community's stable id — unchanged by Refoundings, unlike the root key and epoch. */
@@ -939,7 +960,7 @@ export class ConcordCommunity {
   }
 
   private dissolutionKey(): string {
-    return `concord:dissolution:${this.communityId}`;
+    return dissolutionStorageKey(this.communityId);
   }
 
   private async restoreDissolution(): Promise<void> {
@@ -1832,7 +1853,7 @@ export class ConcordCommunity {
   }
 
   /** A channel Rekey excluded us: drop the sub-engine and our now-stale key (so we
-   *  don't respawn an engine that just re-detects removal). Synced messages remain. */
+   *  don't respawn an engine that just re-detects removal). Synced messages remain until the community is left. */
   private onPrivateChannelRemoved(channelId: string): void {
     this.dropChannelKey(channelId).catch((error) =>
       this.diagnostics.report({ stage: "material-persist", key: channelId, error })
@@ -1862,7 +1883,8 @@ export class ConcordCommunity {
    * the remaining members are undisturbed. Self-exclude via {@link rotateChannel}
    * is impossible (you can never strictly outrank yourself), so a local key-drop
    * is the only self-leave. Messages already synced to cache stay readable; new
-   * channel traffic no longer decodes. Rejects when `onMaterialChange` fails to
+   * channel traffic no longer decodes; the cached history is deleted only when the
+   * community is left or removed. Rejects when `onMaterialChange` fails to
    * save the change.
    */
   async leaveChannel(channelId: string): Promise<void> {
@@ -1992,14 +2014,15 @@ export class ConcordCommunity {
     return true;
   }
 
-  /** Handles a Refounding that excluded us: report `"removed"`, tear down, then notify the
-   *  client. Already-synced history stays readable; the new epoch simply never decodes. */
+  /** Handles a Refounding that excluded us: report `"removed"`, tear down, notify the client, then delete the
+   *  community's persisted history and recovery records in the background. */
   private handleRemoved(): void {
     const cid = this.communityId;
     this.log("community removed cid=%s", cid.slice(0, 8));
     this.phase$.next("removed");
     this.dispose();
     this.onRemoved?.(cid);
+    void this.dropPersistence();
   }
 
   /** The epoch a channel's outgoing messages bind to — its own for a private channel, the
@@ -2262,11 +2285,14 @@ export class ConcordCommunity {
     });
   }
 
-  /** Publish our Leave and tear the community down. The manager tombstones the
-   *  membership in the Community List. */
+  /** Publish our Leave, tear the community down, then delete its persisted rumor partitions (through the
+   *  database factory's optional `drop`), saved Dissolution seal and pending Refounding. Cleanup failures are
+   *  reported as `storage-cleanup` diagnostics, not thrown. The manager tombstones the membership in the
+   *  Community List. */
   async leave(): Promise<void> {
     await this.publishToPlane({ plane: "guestbook" }, await JoinLeaveFactory.create("leave"), {});
     this.dispose();
+    await this.dropPersistence();
   }
 
   /** Mint a public invite link: generate its signer key, publish the bundle, and register

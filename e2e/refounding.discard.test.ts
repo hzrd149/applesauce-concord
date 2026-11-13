@@ -12,7 +12,8 @@ import { JoinLeaveFactory } from "../src/factories/guestbook.ts";
 import { PERM } from "../src/types.ts";
 import { BanMembersError } from "../src/client/administration/banlist.ts";
 import type { ConcordCommunity } from "../src/client/community.ts";
-import { memoryStorage, type PendingRefoundingStore } from "../src/client/runtime/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
+import type { PendingRefoundingStore } from "../src/client/administration/pending-refounding-store.ts";
 import {
   banlistEditions,
   diagnosticsOf,

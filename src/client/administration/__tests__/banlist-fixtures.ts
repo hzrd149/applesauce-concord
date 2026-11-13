@@ -19,7 +19,7 @@ import { type DecodedEvent, type JoinMaterial, type VerifiedControlHead, VSK } f
 import { ConcordCommunity, type ConcordCommunityOptions } from "../../community.ts";
 import type { ConcordDiagnostic } from "../../runtime/diagnostics.ts";
 import { DutyScope } from "../../runtime/lifecycle.ts";
-import { memoryStorage } from "../../runtime/storage.ts";
+import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { type FakeRelayPool, fakeRelayPool, ManualClock } from "../../__tests__/test-utils.ts";
 
 /** Wait long enough for the fake pool's asynchronous delivery and the folds to settle. */

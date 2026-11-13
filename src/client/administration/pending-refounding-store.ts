@@ -1,16 +1,12 @@
-// Pluggable persistence + media upload for ConcordClient.
+// Authenticated, self-encrypted durable record of one in-progress Refounding (CORD-06 §§1–3).
 
-import type { AsyncRumorStore, IAsyncEventDatabase, RumorStore } from "applesauce-core";
-import type { Rumor } from "applesauce-core/helpers/event";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
 import { getEventHash } from "applesauce-core/helpers/event";
 
-import type { MediaAttachment } from "../../helpers/imeta.ts";
-import type { PendingRefoundingRecord, PendingRefoundingStage } from "../administration/refounding.ts";
-import { evaluateCommonRelayCoverage } from "../administration/refounding.ts";
+import type { PendingRefoundingRecord, PendingRefoundingStage } from "./refounding.ts";
+import { evaluateCommonRelayCoverage } from "./refounding.ts";
 import { deriveConcordKeys } from "../../helpers/keys.ts";
 import { baseRekeyGroupKey, channelRekeyGroupKey, type GroupKey } from "../../helpers/crypto.ts";
 import { verifyOwner } from "../../helpers/community.ts";
@@ -29,76 +25,8 @@ import {
   ROOT_SCOPE_HEX,
 } from "../../helpers/rekey.ts";
 import type { JoinMaterial } from "../../types.ts";
-
-/** Progress for a batch of attachments sent with a chat message. */
-export interface ConcordUploadProgress {
-  /** Files in this send operation. */
-  total: number;
-  /** Files fully uploaded so far, so the file being worked on is `done + 1`. */
-  done: number;
-  /** Which half of the current file's trip is in progress. */
-  phase: "encrypting" | "uploading";
-}
-
-/** Per-file options for one {@link ConcordUploader.upload} call. */
-export interface ConcordUploadOptions {
-  /** Called as the file changes phase, so a UI can tell local encryption apart
-   *  from the network leg of the same file rather than showing one opaque wait. */
-  onProgress?: (phase: ConcordUploadProgress["phase"]) => void;
-}
-
-/** A per-plane rumor store — either the in-memory {@link RumorStore} or an
- *  {@link AsyncRumorStore} backed by an async event database. */
-export type ConcordRumorStore = RumorStore | AsyncRumorStore;
-
-/** Supplies an isolated database partition for decrypted rumors, or `undefined` for an in-memory store.
- * Concord constructs and disposes the reactive stores; the app owns database connections and data retention.
- * Return an adapter synchronously: initialize connections beforehand or await readiness inside adapter methods.
- * Capture the account namespace in the factory and isolate every read, write and removal by community and plane.
- * Keys are `control`, `guestbook@<epoch>`, `channels` (shared public chat), `channel:<id>` (private chat),
- * `dissolved` and `rekey`. Reopening a community must reconnect to the same durable partitions.
- */
-export type ConcordDatabaseFactory = (
-  communityId: string,
-  planeKey: string,
-) => IAsyncEventDatabase<Rumor> | undefined;
-
-/** Async key/value storage for Concord membership/key material and sync cursors. */
-export interface ConcordStorage {
-  /** Resolves the stored value, or `null` when the key was never written. */
-  getItem(key: string): Promise<string | null>;
-  /** Writes `value`, replacing any existing entry for `key`. */
-  setItem(key: string, value: string): Promise<void>;
-  /** Drops the entry for `key`. Removing a key that is not present is not an error. */
-  removeItem(key: string): Promise<void>;
-}
-
-/** An in-memory {@link ConcordStorage}. Not durable — real clients should pass one. */
-export function memoryStorage(): ConcordStorage {
-  const map = new Map<string, string>();
-  return {
-    getItem: async (k) => map.get(k) ?? null,
-    setItem: async (k, v) => void map.set(k, v),
-    removeItem: async (k) => void map.delete(k),
-  };
-}
-
-interface SyncStorage {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
-
-/** The best default storage: wrapped `localStorage` if present, else memory. */
-export function defaultStorage(): ConcordStorage {
-  const ls = (globalThis as { localStorage?: SyncStorage }).localStorage;
-  if (!ls) return memoryStorage();
-  return {
-    getItem: async (k) => ls.getItem(k),
-    setItem: async (k, v) => void ls.setItem(k, v),
-    removeItem: async (k) => void ls.removeItem(k),
-  };
-}
+import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "../storage/key-value/storage.ts";
+import { pendingRefoundingStorageKey } from "../storage/key-value/keys.ts";
 
 const BYTE_MARKER = "$concordBytes";
 
@@ -491,14 +419,17 @@ export class PendingRefoundingStore {
    *   another community is rejected on load instead of being half-applied.
    * @param key Overrides the derived storage key; for tests and for apps that namespace storage themselves.
    */
+  private readonly storage: NormalizedConcordStorage;
+
   constructor(
-    private readonly storage: ConcordStorage,
+    storage: ConcordStorage,
     private readonly signer: ISigner,
     private readonly pubkey: string,
     private readonly communityId: string,
     key?: string,
   ) {
-    this.key = key ?? `concord:pending-refounding:v1:${bytesToHex(sha256(utf8ToBytes(`${pubkey}:${communityId}`)))}`;
+    this.storage = normalizeStorage(storage);
+    this.key = key ?? pendingRefoundingStorageKey(pubkey, communityId);
   }
 
   /** Decrypts the stored record, or `null` when none is pending. Throws rather than
@@ -573,34 +504,3 @@ export class PendingRefoundingStore {
     return key;
   }
 }
-
-/**
- * Encrypts and uploads chat/community media, returning the NIP-92 attachment
- * (url + per-file `encryption` + `originalSha256`) that rides in the message's
- * imeta tag / a community `BlobPointer`. Injected so the core client carries no
- * Blossom dependency; the app supplies a Blossom-backed implementation.
- */
-export interface ConcordUploader {
-  /** Encrypts and uploads one file for `communityId`, resolving the attachment
-   *  descriptor the caller embeds. Implementations must not upload plaintext:
-   *  the returned `encryption` material is what makes the blob readable. */
-  upload(file: Blob, communityId: string, options?: ConcordUploadOptions): Promise<MediaAttachment>;
-}
-
-/** Which stream a cached rumor was decoded from. Chat is capped per channel; the
- *  other two planes are small enough to keep whole (see {@link MAX_CHANNEL_CACHE}). */
-export type CachePlane = "control" | "guestbook" | "channel";
-
-/** One decoded rumor held in the reload-surviving cache. */
-export interface CachedEntry {
-  /** The stream this rumor came from. */
-  plane: CachePlane;
-  /** Which channel, for `"channel"` entries only. */
-  channelId?: string;
-  /** The decoded rumor plus its verified author — never a raw kind-1059 wrap, so
-   *  restoring the cache cannot reintroduce an unverified envelope. */
-  decoded: import("../../types.ts").DecodedEvent;
-}
-
-/** Cap cached chat per channel; control/guestbook are small and kept whole. */
-export const MAX_CHANNEL_CACHE = 300;

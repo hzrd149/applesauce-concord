@@ -15,7 +15,8 @@ import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/co
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import { CommunityExpiration, type CommunityExpirationHost } from "../src/client/channels/expiration-purge.ts";
 import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
-import { type ConcordDatabaseFactory, type ConcordRumorStore, memoryStorage } from "../src/client/runtime/storage.ts";
+import type { ConcordDatabaseFactory, ConcordRumorStore } from "../src/client/storage/databases/factory.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { ConcordClientDisposedError } from "../src/client/community-list/sync.ts";
 import {
   type AsyncMemoryDatabase,

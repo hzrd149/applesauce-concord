@@ -10,7 +10,8 @@ import { firstValueFrom, NEVER } from "rxjs";
 import type { RelayPool } from "applesauce-relay";
 
 import { ConcordClient } from "../src/client/client.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
+import type { ConcordStorage } from "../src/client/storage/key-value/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { DirectInviteFactory } from "../src/factories/direct-invite.ts";
 import { buildInviteBundle } from "../src/helpers/invite-bundle.ts";
 import { createLegacyCommunity, genesisControlWraps } from "../src/helpers/__tests__/test-utils.ts";

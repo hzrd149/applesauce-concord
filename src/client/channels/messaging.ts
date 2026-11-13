@@ -19,7 +19,7 @@ import {
   type MediaEncryption,
 } from "../../operations/channel.ts";
 import type { Rumor } from "../../types.ts";
-import type { ConcordUploader, ConcordUploadProgress } from "../runtime/storage.ts";
+import type { ConcordUploader, ConcordUploadProgress } from "../storage/media/uploader.ts";
 
 /** Options for {@link ConcordCommunity.sendMessage}. */
 export interface ConcordSendMessageOptions {

@@ -12,7 +12,8 @@ import type { EventStore } from "applesauce-core";
 import type { ConcordClient } from "../src/client/client.ts";
 import type { ConcordCommunityListSync } from "../src/client/community-list/sync.ts";
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
+import type { ConcordStorage } from "../src/client/storage/key-value/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { CommunityListFragmentStore } from "../src/client/community-list/store.ts";
 import { COMMUNITY_LIST_REPAIR_RETRY } from "../src/client/community-list/read.ts";
 import { canonicalJson } from "../src/helpers/community-list.ts";
@@ -47,7 +48,7 @@ const recordKey = (pubkey: string): string => `concord:list-fragments:${pubkey}`
 async function storedRecord(storage: ConcordStorage, pubkey: string): Promise<string> {
   let raw: string | null = null;
   await until(() => {
-    void storage.getItem(recordKey(pubkey)).then((value) => (raw = value));
+    void storage.getItem(recordKey(pubkey)).then((value) => (raw = value ?? null));
     return raw !== null;
   });
   return raw!;
@@ -58,7 +59,7 @@ async function recordWith(storage: ConcordStorage, pubkey: string, fragments: nu
   let record: { count?: number; fragments: NostrEvent[] } | undefined;
   await until(() => {
     void storage.getItem(recordKey(pubkey)).then((value) => {
-      record = value === null ? undefined : JSON.parse(value);
+      record = value == null ? undefined : JSON.parse(value);
     });
     return record?.fragments.length === fragments;
   });

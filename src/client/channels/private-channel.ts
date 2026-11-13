@@ -48,7 +48,7 @@ import type {
   DecodedEvent,
   JoinMaterial,
 } from "../../types.ts";
-import type { ConcordRumorStore } from "../runtime/storage.ts";
+import type { ConcordRumorStore } from "../storage/databases/factory.ts";
 import { syncAuthors } from "../sync/sync.ts";
 import { channelLiveAuthors, type ChannelSyncContext, syncChannelEpochs } from "../sync/channel-sync.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "../administration/rotation.ts";

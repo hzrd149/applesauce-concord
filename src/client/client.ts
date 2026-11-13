@@ -52,12 +52,11 @@ import type { ISigner } from "applesauce-signers";
 
 import { logger } from "../logger.ts";
 import { createUserAuthHandler } from "./runtime/auth.ts";
-import {
-  type ConcordDatabaseFactory,
-  type ConcordStorage,
-  type ConcordUploader,
-  defaultStorage,
-} from "./runtime/storage.ts";
+import type { ConcordDatabaseFactory } from "./storage/databases/factory.ts";
+import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
+import type { ConcordUploader } from "./storage/media/uploader.ts";
+import { defaultStorage } from "./storage/key-value/local-storage.ts";
+import { dropCommunityPersistence } from "./storage/cleanup.ts";
 // Side-effect import: registers the `User.concord*List$` getters used below (the named
 // imports are type-only, so without this bare import the registration would be elided).
 import "../casts/index.ts";
@@ -90,7 +89,7 @@ import { ExtraRelays, type ExtraRelaysOption } from "../helpers/relays.ts";
 import { joinCommunity, leaveCommunity, refreshCommunity } from "../operations/community-list.ts";
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import type { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
-import type { ConcordDraftStore } from "./channels/drafts.ts";
+import type { ConcordDraftStore } from "./storage/drafts/types.ts";
 import { ConcordDirectInvite } from "../casts/direct-invite.ts";
 import { ConcordDirectInvitesModel } from "./invites/inbox.ts";
 import { type DirectInviteRumor, readDirectInviteRumor } from "../helpers/direct-invite.ts";
@@ -137,8 +136,8 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   storage?: ConcordStorage;
   /** Media uploader, passed through to every community. */
   uploader?: ConcordUploader;
-  /** Persistence for channel composer drafts (`channel.draft()`), such as `createIndexedDBDraftStore()`,
-   *  `createSQLiteDraftStore()` or `createKeyValueDraftStore(localforage)`. Drafts are addressed by account, so one store
+  /** Persistence for channel composer drafts (`channel.draft()`), such as `Drafts.createIndexedDBDraftStore()`,
+   *  `Drafts.createSQLiteDraftStore()` or `Drafts.createKeyValueDraftStore(localforage)`. Drafts are addressed by account, so one store
    *  can serve several accounts. Without it drafts last only for the session. Drafts are stored as plaintext. */
   draftStore?: ConcordDraftStore;
   /** Fallback relays when a community defines none. */
@@ -251,7 +250,7 @@ export class ConcordClient {
    *  answers its own reads' refusals itself (D-09) rather than sharing this one. */
   private readonly userOnAuthRequired: RelayAuthHandler;
   private readonly eventStore: EventStore;
-  private readonly storage: ConcordStorage;
+  private readonly storage: NormalizedConcordStorage;
   /** The durable record of the authenticated Community List fragments, restored first by every start (LIST-03). */
   private readonly fragmentStore: CommunityListFragmentStore;
   private readonly uploader?: ConcordUploader;
@@ -418,7 +417,7 @@ export class ConcordClient {
     if (options.giftWrapReceiver && options.giftWrapReceiver.eventStore !== this.eventStore) {
       throw new Error("giftWrapReceiver must use the client's eventStore");
     }
-    this.storage = options.storage ?? defaultStorage();
+    this.storage = options.storage ? normalizeStorage(options.storage) : defaultStorage();
     this.fragmentStore = new CommunityListFragmentStore(this.storage, {
       report: (error) => this.diagnostics.report({ stage: "fragment-persist", error }),
       schedule: (ms, run) => this.listDuties.clock.schedule(ms, run), // the storage-wait bound (IN-02)
@@ -1065,7 +1064,8 @@ export class ConcordClient {
    * Tombstone a membership across devices and prune its dead entry (CORD-02 §8).
    * Check the document, not running engines, so unconstructable memberships can
    * still leave. Unknown community ids are a no-op; a client that is not started rejects (D-30). Joins and leaves of
-   * one community take effect in call order (D-34).
+   * one community take effect in call order (D-34). Deletes the community's local rumor partitions (through
+   * `databaseFactory.drop`) and recovery records; cleanup failures are `storage-cleanup` diagnostics, not rejections.
    */
   async leave(cid: string): Promise<void> {
     this.assertStarted();
@@ -1079,8 +1079,18 @@ export class ConcordClient {
     const known = this.communities.has(cid) || this.list.some((e) => e.community_id === cid);
     if (!known) return;
     this.log("leave requested community=%s", cid.slice(0, 8));
-    // Engine-less membership: still leavable (optional chain — a wedge case has no engine to await).
-    await this.communities.get(cid)?.leave();
+    // Engine-less membership: still leavable. The engine deletes its own local data; without one, delete it here.
+    const engine = this.communities.get(cid);
+    if (engine) await engine.leave();
+    else {
+      await dropCommunityPersistence(
+        this.storage,
+        this.databaseFactory,
+        this.pubkey,
+        cid,
+        (error) => this.diagnostics.report({ stage: "storage-cleanup", communityId: cid, error }),
+      );
+    }
     await this.mutateCommunityList(async () => {
       assertLive();
       this.removeCommunity(cid); // already safe with no engine (every step optional-chained)

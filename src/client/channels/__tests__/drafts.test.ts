@@ -1,14 +1,9 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { firstValueFrom } from "rxjs";
-import {
-  ConcordChannelDraft,
-  type ConcordDraftAddress,
-  type ConcordDraftSender,
-  type ConcordDraftStore,
-  type ConcordMessageDraft,
-} from "../drafts.ts";
-import { createMemoryDraftStore } from "../../storage/draft-store.ts";
+import { ConcordChannelDraft, type ConcordDraftSender } from "../drafts.ts";
+import type { ConcordDraftAddress, ConcordDraftStore, ConcordMessageDraft } from "../../storage/drafts/types.ts";
+import { createMemoryDraftStore } from "../../storage/drafts/key-value.ts";
 
 const address: ConcordDraftAddress = { account: "aa".repeat(32), communityId: "c", channelId: "ch" };
 const noSend: ConcordDraftSender = () => Promise.reject(new Error("unexpected send"));

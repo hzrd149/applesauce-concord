@@ -12,7 +12,8 @@ import { combineLatest, map, type Observable, startWith } from "rxjs";
 
 import type { ConcordDirectInvite } from "../../casts/direct-invite.ts";
 import { DIRECT_INVITE_INDEX } from "../../helpers/direct-invite.ts";
-import type { ConcordStorage } from "../runtime/storage.ts";
+import { type ConcordStorage, normalizeStorage } from "../storage/key-value/storage.ts";
+import { dismissedInvitesKey } from "../storage/key-value/keys.ts";
 
 /** The user's Direct Invites as {@link ConcordClient.directInvites$} exposes them. */
 export interface ConcordDirectInvites {
@@ -95,15 +96,10 @@ export function createDirectInviteReceiver(context: DirectInviteReceiverContext)
   });
 }
 
-/** The storage key for a user's dismissed Direct Invite ids. */
-function dismissedKey(pubkey: string): string {
-  return `concord:direct-invites:${pubkey}:dismissed`;
-}
-
 /** Restores dismissed ids, treating unreadable or corrupt state as none: losing local hides is recoverable. */
 export async function loadDismissedInvites(storage: ConcordStorage, pubkey: string): Promise<Set<string>> {
   try {
-    const raw = await storage.getItem(dismissedKey(pubkey));
+    const raw = await normalizeStorage(storage).getItem(dismissedInvitesKey(pubkey));
     if (!raw) return new Set();
     const parsed = JSON.parse(raw) as { ids?: unknown[] };
     return new Set((parsed.ids ?? []).filter((id): id is string => typeof id === "string"));
@@ -121,5 +117,8 @@ export async function saveDismissedInvites(
   pubkey: string,
   dismissed: ReadonlySet<string>,
 ): Promise<void> {
-  await storage.setItem(dismissedKey(pubkey), JSON.stringify({ version: 1, ids: [...dismissed] }));
+  await normalizeStorage(storage).setItem(
+    dismissedInvitesKey(pubkey),
+    JSON.stringify({ version: 1, ids: [...dismissed] }),
+  );
 }

@@ -34,11 +34,11 @@ read state from and act through the community handles the client gives you.
 
 ```ts
 import { PrivateKeySigner } from "applesauce-signers";
-import { ConcordClient, Storage } from "@applesauce/concord";
+import { ConcordClient, KeyValue } from "@applesauce/concord";
 
 const client = new ConcordClient({
   signer: new PrivateKeySigner(), // any applesauce signer with NIP-44 support
-  storage: Storage.memoryStorage(), // use durable storage in a real app
+  storage: KeyValue.memoryStorage(), // use durable storage in a real app
   relays: ["wss://relay.example.com"], // fallback relays for communities that define none
   autoUnlock: true, // decrypt the user's Community and Invite Lists without an extra step
 });

@@ -7,10 +7,10 @@ import { firstValueFrom } from "rxjs";
 import { createCommunity } from "../../../helpers/community.ts";
 import { ConcordCommunity } from "../../community.ts";
 import { asyncMemoryDatabase, fakeRelayPool } from "../../__tests__/test-utils.ts";
-import { memoryStorage } from "../../runtime/storage.ts";
+import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { retainChannelInput } from "../channel-input.ts";
-import { createMemoryDraftStore } from "../../storage/draft-store.ts";
-import type { ConcordDraftStore } from "../drafts.ts";
+import { createMemoryDraftStore } from "../../storage/drafts/key-value.ts";
+import type { ConcordDraftStore } from "../../storage/drafts/types.ts";
 
 const A = "aa".repeat(32);
 const B = "bb".repeat(32);

@@ -26,7 +26,7 @@ import { ConcordCommunity } from "../src/client/community.ts";
 import { ConcordCommunityAdmin } from "../src/client/administration/admin.ts";
 import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invites/invite-manager.ts";
 import type { ConcordCommunityList } from "../src/casts/index.ts";
-import { memoryStorage } from "../src/client/runtime/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import {
   COMMUNITY_LIST_KIND,
   communityListByteSize,
@@ -57,6 +57,7 @@ import type {
   JoinMaterial,
   RumorTemplate,
 } from "../src/types.ts";
+import { communityListMirrorKey } from "../src/client/storage/key-value/keys.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 // Longer than the client's post-sync auto-save debounce, so a single flush has fired.
@@ -419,7 +420,7 @@ describe("ConcordClient community list (DI, no network)", () => {
     });
     const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
     const storage = memoryStorage();
-    await storage.setItem(pubkey, JSON.stringify([material]));
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material]));
 
     const { pool, authenticatedPubkeys, subscriptionOptions } = fakePool({ challenge: "challenge-abc" });
     const store = new EventStore();
@@ -530,7 +531,7 @@ describe("ConcordClient community list (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
     const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
     const storage = memoryStorage();
-    await storage.setItem(pubkey, JSON.stringify([material])); // prior session's local mirror, no remote list
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material])); // prior session's local mirror, no remote list
 
     const rotation = await buildRefounding(deriveConcordKeys(material, []), signer, {
       state: foldControl([], material),
@@ -553,7 +554,9 @@ describe("ConcordClient community list (DI, no network)", () => {
       await client.start();
       await settleFlush();
       expect(client.getCommunity(material.community_id)?.material.root_epoch).toBe(rotation.newEpoch);
-      const mirror = JSON.parse((await storage.getItem(pubkey))!) as { entries: CommunityListCommunity[] };
+      const mirror = JSON.parse((await storage.getItem(communityListMirrorKey(pubkey)))!) as {
+        entries: CommunityListCommunity[];
+      };
       expect(mirror.entries[0].current.community_root).toBe(rotation.next.material.community_root);
       expect(listPublishes(published).length).toBe(1);
 
@@ -570,7 +573,7 @@ describe("ConcordClient community list (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
     const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
     const storage = memoryStorage();
-    await storage.setItem(pubkey, JSON.stringify([material]));
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material]));
 
     const rotation = await buildRefounding(deriveConcordKeys(material, []), signer, {
       state: foldControl([], material),
@@ -593,7 +596,9 @@ describe("ConcordClient community list (DI, no network)", () => {
       await client.start();
       await settle();
       expect(client.getCommunity(material.community_id)?.material.root_epoch).toBe(rotation.newEpoch);
-      const mirror = JSON.parse((await storage.getItem(pubkey))!) as { entries: CommunityListCommunity[] };
+      const mirror = JSON.parse((await storage.getItem(communityListMirrorKey(pubkey)))!) as {
+        entries: CommunityListCommunity[];
+      };
       expect(mirror.entries[0].current.community_root).toBe(rotation.next.material.community_root);
       // The mirrored community caught up during sync → dirty, but nothing published (autoSave off).
       expect(client.communityListDirty$.value).toBe(true);
@@ -621,7 +626,7 @@ describe("ConcordClient community list (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
     const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
     const storage = memoryStorage();
-    await storage.setItem(pubkey, JSON.stringify([material]));
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material]));
 
     const { pool, published, publishOptions, authenticatedPubkeys } = fakePool();
     const store = new EventStore();
@@ -730,7 +735,7 @@ describe("ConcordClient community list (DI, no network)", () => {
     const listEvent = await signer.signEvent({ kind: COMMUNITY_LIST_KIND, content, tags: [], created_at: 1 });
 
     const storage = memoryStorage();
-    await storage.setItem(pubkey, JSON.stringify([material])); // prior session's local mirror
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material])); // prior session's local mirror
     const store = new EventStore();
     store.add(listEvent as NostrEvent); // the matching remote copy is already present at startup
 
@@ -1319,7 +1324,7 @@ describe("ConcordClient community list (DI, no network)", () => {
     // Device B's mirror, written before the leave — it has no idea the membership is gone.
     const storage = memoryStorage();
     await storage.setItem(
-      pubkey,
+      communityListMirrorKey(pubkey),
       opts.mirror === "legacy" ? JSON.stringify([material]) : JSON.stringify({ entries: communities, tombstones: [] }),
     );
 
@@ -1380,7 +1385,7 @@ describe("ConcordClient community list (DI, no network)", () => {
       client.stop();
 
       // The mirror now carries the tombstone, so a fresh client never spins the engine at all.
-      const mirror = JSON.parse((await storage.getItem(pubkey))!);
+      const mirror = JSON.parse((await storage.getItem(communityListMirrorKey(pubkey)))!);
       expect(mirror.tombstones).toContainEqual({ community_id: cid, removed_at: 2000 });
 
       const { pool } = fakePool();
@@ -2168,7 +2173,7 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       await client.joinByBundle(legitBundle);
 
       expect(client.getCommunity(legitBundle.community_id)).toBeDefined();
-      const raw = await storage.getItem(pubkey);
+      const raw = await storage.getItem(communityListMirrorKey(pubkey));
       const mirror = JSON.parse(raw!) as { entries: Array<{ community_id: string }> };
       expect(mirror.entries.map((e) => e.community_id)).toEqual([legitBundle.community_id]);
 
@@ -2220,7 +2225,7 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       await client.saveCommunityList();
       expect(listPublishes(published).length).toBe(0);
 
-      const raw = await storage.getItem(pubkey);
+      const raw = await storage.getItem(communityListMirrorKey(pubkey));
       if (raw) {
         const mirror = JSON.parse(raw) as { entries: Array<{ community_id: string }> };
         expect(mirror.entries.find((e) => e.community_id === validBundle.community_id)).toBeUndefined();
@@ -2477,7 +2482,7 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
       const after = Date.now();
 
-      const raw = await storage.getItem(pubkey);
+      const raw = await storage.getItem(communityListMirrorKey(pubkey));
       const mirror = JSON.parse(raw!) as { entries: Array<{ community_id: string; added_at: number }> };
       expect(mirror.entries.length).toBe(1);
       const entry = mirror.entries[0];
@@ -2677,7 +2682,7 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
       });
       const cid = genesis.material.community_id;
       const giantMaterial: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
-      await storage.setItem(pubkey, JSON.stringify([giantMaterial]));
+      await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([giantMaterial]));
 
       await client.start();
       await settle();
@@ -2889,12 +2894,12 @@ describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-o
       expect(client.getCommunity(cid)).toBeUndefined(); // now genuinely engine-less
       const publishedBeforeLeave = listPublishes(published).length;
 
-      const mirrorBeforeLeave = await storage.getItem(pubkey);
+      const mirrorBeforeLeave = await storage.getItem(communityListMirrorKey(pubkey));
       // D-30: a stopped client rejects membership changes; start it before changing memberships.
       await expect(client.leave(cid)).rejects.toThrow(ConcordClientNotStartedError);
       await settle();
       expect(listPublishes(published)).toHaveLength(publishedBeforeLeave);
-      expect(await storage.getItem(pubkey)).toBe(mirrorBeforeLeave); // no tombstone, entry kept
+      expect(await storage.getItem(communityListMirrorKey(pubkey))).toBe(mirrorBeforeLeave); // no tombstone, entry kept
       expect((await firstValueFrom(client.communityListStatus$)).pending).toBe(false);
 
       // After a restart the membership is still live, and the leave now applies and publishes its tombstone.
@@ -3054,7 +3059,7 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
       await client.start();
 
       const community = await client.createNewCommunity("Ordinary", "hi", ["wss://fake"]);
-      const raw = await storage.getItem(pubkey);
+      const raw = await storage.getItem(communityListMirrorKey(pubkey));
       const mirror = JSON.parse(raw!) as { entries: Array<{ community_id: string; added_at: number }> };
       expect(mirror.entries.length).toBe(1);
       expect(mirror.entries[0].community_id).toBe(community.communityId);
@@ -3114,7 +3119,7 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
     // Enough tombstones ALONE to push the document over the historical
     // LIST_MAX_BYTES reference figure, with an empty entry list.
     const tombstones = Array.from({ length: 2500 }, (_, i) => ({ community_id: `tomb-${i}`, removed_at: i }));
-    await storage.setItem(pubkey, JSON.stringify({ entries: [], tombstones }));
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries: [], tombstones }));
 
     const store = new EventStore();
     const client = new ConcordClient({
@@ -3156,7 +3161,7 @@ describe("fragment membership scale", () => {
         added_at: i,
       });
     }
-    await storage.setItem(pubkey, JSON.stringify({ entries, tombstones: [] }));
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries, tombstones: [] }));
     const store = new EventStore();
     const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
     try {
@@ -3193,7 +3198,7 @@ describe("ConcordClient saveCommunityList — CORD plaintext ceiling", () => {
       removed_at: i,
     }));
     expect(communityListByteSize([], tombstones)).toBeGreaterThan(LIST_MAX_BYTES);
-    await storage.setItem(pubkey, JSON.stringify({ entries: [], tombstones }));
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries: [], tombstones }));
 
     const store = new EventStore();
     const client = new ConcordClient({
@@ -3277,7 +3282,7 @@ describe("ConcordClient handleRemoved — an involuntary removal prunes the dead
 
       // Mirror assertion: pins the prune's POSITION (before saveMirror) — the
       // specific property WR4-01 says is untested.
-      const mirrorRaw = await storage.getItem(pubkey);
+      const mirrorRaw = await storage.getItem(communityListMirrorKey(pubkey));
       const mirror = JSON.parse(mirrorRaw!) as {
         entries: Array<{ community_id: string }>;
         tombstones: Array<{ community_id: string }>;

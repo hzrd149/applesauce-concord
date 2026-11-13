@@ -20,7 +20,8 @@ import { ConcordClient } from "../src/client/client.ts";
 import { ConcordClientDisposedError } from "../src/client/community-list/sync.ts";
 import { EMPTY_DIRECT_INVITES } from "../src/client/invites/direct-invites.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
+import type { ConcordStorage } from "../src/client/storage/key-value/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { COMMUNITY_LIST_KIND } from "../src/helpers/community-list.ts";
@@ -34,6 +35,7 @@ import {
 import { fakeRelayPool, Gate, gatedSigner, gatedStorage, ManualClock } from "../src/client/__tests__/test-utils.ts";
 import type { ISigner } from "applesauce-signers";
 import type { InviteBundle, JoinMaterial } from "../src/types.ts";
+import { communityListMirrorKey } from "../src/client/storage/key-value/keys.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 
@@ -297,7 +299,7 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       const storage = memoryStorage();
       // A join recorded only in the mirror: once the empty relay read completes, start() would release it.
       await storage.setItem(
-        pubkey,
+        communityListMirrorKey(pubkey),
         JSON.stringify({
           entries: [{ community_id: material.community_id, seed: material, current: material, added_at: 1 }],
           tombstones: [],
@@ -442,7 +444,9 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       restore.release();
       await persist;
 
-      const durable = JSON.parse((await inner.getItem(pubkey))!) as { entries: Array<{ current: JoinMaterial }> };
+      const durable = JSON.parse((await inner.getItem(communityListMirrorKey(pubkey)))!) as {
+        entries: Array<{ current: JoinMaterial }>;
+      };
       expect(durable.entries.map((e) => e.current.root_epoch)).toEqual([first.root_epoch, second.root_epoch]);
     } finally {
       client.dispose();

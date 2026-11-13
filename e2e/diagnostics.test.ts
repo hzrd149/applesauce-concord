@@ -11,7 +11,7 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
 import { ConcordClient } from "../src/client/client.ts";
 import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invites/invite-manager.ts";
-import { memoryStorage } from "../src/client/runtime/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "../src/client/runtime/diagnostics.ts";
 import { RequiredPublishError } from "../src/client/invites/revocation.ts";

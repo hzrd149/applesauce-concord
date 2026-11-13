@@ -16,13 +16,15 @@ import { base64urlnopad } from "@scure/base";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
 import { ConcordClient } from "../src/client/client.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
+import type { ConcordStorage } from "../src/client/storage/key-value/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { COMMUNITY_LIST_KIND, mergeCommunities } from "../src/helpers/community-list.ts";
 import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
 import { buildInviteLink } from "../src/helpers/invite-bundle.ts";
 import { createCommunity } from "../src/helpers/community.ts";
 import { CORD_ROUND_TRIP_SENTENCE } from "../src/__tests__/cord-wire-fixtures.ts";
 import type { InviteListInvite, JoinMaterial } from "../src/types.ts";
+import { communityListMirrorKey } from "../src/client/storage/key-value/keys.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 
@@ -177,7 +179,10 @@ describe("document round-trip conformance through ConcordClient (WIRE-09/D-23)",
     // Seed the LOCAL MIRROR directly (D-25) — the relay never serves anything this session
     // (fakePool's `request` always resolves empty), so `saveCommunityList`'s only source for
     // this unrecognized key is what `loadMirror` captured at startup.
-    await storage.setItem(pubkey, JSON.stringify({ entries: communities, tombstones: [], ...unknownFields }));
+    await storage.setItem(
+      communityListMirrorKey(pubkey),
+      JSON.stringify({ entries: communities, tombstones: [], ...unknownFields }),
+    );
 
     const { pool, published } = fakePool();
     const store = new EventStore();

@@ -20,23 +20,20 @@
 // and `connectedRelays$` stay internal to the package; only `StreamSigners` and
 // its options type are public.
 export { StreamSigners, type StreamSignersOptions } from "./runtime/auth.ts";
-/** Pluggable persistence, decoded-rumor caching and media upload — the seams the engine injects. */
-export * as Storage from "./runtime/storage.ts";
+/** Key/value storage for membership material and recovery records, with memory and `localStorage` stores. */
+export * as KeyValue from "./storage/key-value/index.ts";
+/** Per-plane rumor databases, with the browser IndexedDB factory. */
+export * as Databases from "./storage/databases/index.ts";
+/** Composer draft persistence, with memory, key/value, IndexedDB and SQLite stores. */
+export * as Drafts from "./storage/drafts/index.ts";
+/** Media upload for attachments and community images. */
+export * as Media from "./storage/media/index.ts";
 // Export types referenced by public options explicitly for `deno doc`;
 // namespace exports alone do not make them public. No runtime exports are added.
-export type {
-  ConcordDatabaseFactory,
-  ConcordRumorStore,
-  ConcordStorage,
-  ConcordUploader,
-  ConcordUploadOptions,
-  ConcordUploadProgress,
-} from "./runtime/storage.ts";
-export {
-  type ConcordIndexedDBDatabaseFactory,
-  type ConcordIndexedDBOptions,
-  createIndexedDBDatabaseFactory,
-} from "./storage/indexeddb.ts";
+export type { ConcordDatabaseFactory, ConcordRumorStore } from "./storage/databases/factory.ts";
+export type { ConcordStorage } from "./storage/key-value/storage.ts";
+export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "./storage/media/uploader.ts";
+export type { ConcordDraftAddress, ConcordDraftStore, ConcordMessageDraft } from "./storage/drafts/types.ts";
 export * from "./sync/sync.ts";
 /** Verified receive boundaries for manual consumers before retaining wire events or decoded rumors. */
 export { decodeReceivedWrap, verifyReceiveEnvelope } from "./sync/receive.ts";
@@ -45,30 +42,7 @@ export type { ConcordDirectInvites, ConcordGiftWrapReceiverOptions } from "./inv
 export * from "./invites/invite-manager.ts";
 export * from "./channels/private-channel.ts";
 export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
-export {
-  ConcordChannelDraft,
-  type ConcordDraftAddress,
-  type ConcordDraftSender,
-  type ConcordDraftStore,
-  type ConcordMessageDraft,
-} from "./channels/drafts.ts";
-export {
-  type ConcordDraftFileStorage,
-  type ConcordDraftRecordStorage,
-  createKeyValueDraftStore,
-  createMemoryDraftStore,
-} from "./storage/draft-store.ts";
-export {
-  type ConcordIndexedDBDraftStore,
-  type ConcordIndexedDBDraftStoreOptions,
-  createIndexedDBDraftStore,
-} from "./storage/draft-indexeddb.ts";
-export {
-  type ConcordSQLiteDatabase,
-  type ConcordSQLiteDraftStoreOptions,
-  type ConcordSQLiteValue,
-  createSQLiteDraftStore,
-} from "./storage/draft-sqlite.ts";
+export { ConcordChannelDraft, type ConcordDraftSender } from "./channels/drafts.ts";
 export * from "./administration/admin.ts";
 export * from "./community.ts";
 export * from "./administration/refounding.ts";

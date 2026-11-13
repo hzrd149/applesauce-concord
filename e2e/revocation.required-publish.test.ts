@@ -12,7 +12,7 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { ConcordClient } from "../src/client/client.ts";
 import { ConcordCommunityAdmin } from "../src/client/administration/admin.ts";
-import { memoryStorage } from "../src/client/runtime/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { InviteRevocationPublishError, RequiredPublishError } from "../src/client/invites/revocation.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { banlistLocator } from "../src/helpers/crypto.ts";

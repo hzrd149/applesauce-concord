@@ -15,7 +15,7 @@ import type { CommunityState, ControlVerification, JoinMaterial, Role } from "..
 import { ConcordControlModel } from "./control.ts";
 import { ConcordObservedAuthorsModel, mergeObserved } from "./observed.ts";
 import { decodedFromRumor } from "./decoded.ts";
-import type { ConcordRumorStore } from "../runtime/storage.ts";
+import type { ConcordRumorStore } from "../storage/databases/factory.ts";
 
 /** The plane stores {@link ConcordCommunityStateModel} folds alongside the control store it is hosted on. */
 export interface ConcordCommunityStores {

@@ -42,6 +42,8 @@ generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
 - **Do** read memberships from `client.memberships$`; the legacy `communityList$` and `CommunityListFactory` are
   import-only. See [the client](./guide/client).
 - **Do** use durable, encrypted-at-rest `storage` in real apps: it holds plaintext keys. See [storage](./guide/storage).
+- **Do** give a custom `databaseFactory` a `drop()` method so leaving a community erases its local history; the
+  IndexedDB factory has one, plus `deleteAll()` for logout. See [storage](./guide/storage#when-history-is-deleted).
 - **Do** keep composer text in `channel.draft()` and send it with `draft.send()`, which keeps edits made while sending;
   pass a `draftStore` to keep drafts across reloads. See [drafts](./guide/messaging#drafts).
 - **Do** watch `client.diagnostics$` for background failures instead of the console.

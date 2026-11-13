@@ -9,7 +9,7 @@
 
 import { JOIN_LEAVE_KIND, JOIN_VERB } from "../../helpers/guestbook.ts";
 import { rumorMs } from "../../helpers/stream.ts";
-import type { ConcordRumorStore } from "../runtime/storage.ts";
+import type { ConcordRumorStore } from "../storage/databases/factory.ts";
 
 /** Per-community Join/Leave chains, each bound to the client lifecycle it was called in. */
 export class CommunityMotions {

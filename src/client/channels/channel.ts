@@ -5,10 +5,11 @@ import { BehaviorSubject, defer, distinctUntilChanged, map, type Observable, sha
 import { channelMessages, type ConcordChannelMessage } from "./messages.ts";
 import type { PinEntry, VerifiedPin } from "../../helpers/pins.ts";
 import type { ConcordCommunity } from "../community.ts";
-import type { ConcordRumorStore } from "../runtime/storage.ts";
+import type { ConcordRumorStore } from "../storage/databases/factory.ts";
 import type { ChannelView } from "./channel-view.ts";
 import type { ConcordSendMessageOptions } from "./messaging.ts";
-import { ConcordChannelDraft, type ConcordDraftAddress, type ConcordMessageDraft } from "./drafts.ts";
+import { ConcordChannelDraft } from "./drafts.ts";
+import type { ConcordDraftAddress, ConcordMessageDraft } from "../storage/drafts/types.ts";
 
 export type { ConcordChannelMessage } from "./messages.ts";
 

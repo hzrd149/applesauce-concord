@@ -23,7 +23,8 @@ import {
 } from "../src/client/community-list/sync.ts";
 import type { InviteBundle } from "../src/types.ts";
 import type { JoinMaterial } from "../src/types.ts";
-import { type ConcordStorage, memoryStorage } from "../src/client/runtime/storage.ts";
+import type { ConcordStorage } from "../src/client/storage/key-value/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "../src/client/__tests__/test-utils.ts";
 import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { anchoredLegacyCommunity, createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
@@ -43,6 +44,7 @@ import { rumorMs } from "../src/helpers/stream.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
 import { buildInviteBundle, buildInviteLink, newInviteToken } from "../src/helpers/invite-bundle.ts";
 import { InviteBundleFactory } from "../src/factories/invite-bundle.ts";
+import { communityListMirrorKey } from "../src/client/storage/key-value/keys.ts";
 
 const settle = () => new Promise((r) => setTimeout(r, 200));
 const settleFlush = () => new Promise((r) => setTimeout(r, 700));
@@ -80,7 +82,7 @@ async function vault(options: { relayVault?: boolean } = {}) {
     await frag(1, { frags: 2, entries: [], tombstones: [] }),
   ];
   const storage = memoryStorage();
-  await storage.setItem(pubkey, JSON.stringify({ entries, tombstones: [] }));
+  await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries, tombstones: [] }));
   return { signer, pubkey, material, entries, old, events, storage };
 }
 
@@ -149,7 +151,7 @@ describe("Community List offline-write gate (LIST-01, LIST-02)", () => {
       await client.createNewCommunity("B", "joined while offline", ["wss://fake"]);
       await settle();
       expect(listPublishes(published)).toHaveLength(0);
-      const mirror = parseCommunityList((await storage.getItem(pubkey))!);
+      const mirror = parseCommunityList((await storage.getItem(communityListMirrorKey(pubkey)))!);
       expect(mirror.entries).toHaveLength(2);
       expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
     } finally {
@@ -940,7 +942,10 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
     const b = await membership(pubkey, "B");
     const c = await membership(pubkey, "C");
     // C is a local-only join the relay copy lacks, so a completed read releases a save.
-    await storage.setItem(pubkey, JSON.stringify({ entries: entriesOf([material, c]), tombstones: [] }));
+    await storage.setItem(
+      communityListMirrorKey(pubkey),
+      JSON.stringify({ entries: entriesOf([material, c]), tombstones: [] }),
+    );
     const e1 = await fragment(signer, 0, { frags: 1, entries: entriesOf([material]), tombstones: [] }, old);
     // Another device's newer fragment 0 that reaches this client outside start()'s read.
     const e2 = await fragment(signer, 0, { frags: 1, entries: entriesOf([material, b]), tombstones: [] }, old + 10);
@@ -1115,7 +1120,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
 describe("Community List mutations require a started client (D-30)", () => {
   /** Every membership change rejects with nothing applied, mirrored or published. */
   async function expectRejected(client: ConcordClient, storage: ConcordStorage, pubkey: string, cid: string) {
-    const mirror = await storage.getItem(pubkey);
+    const mirror = await storage.getItem(communityListMirrorKey(pubkey));
     await expect(client.createNewCommunity("B", "not started", ["wss://fake"])).rejects.toThrow(
       ConcordClientNotStartedError,
     );
@@ -1123,7 +1128,7 @@ describe("Community List mutations require a started client (D-30)", () => {
     await expect(client.joinByLink("https://example.invalid/invite#x")).rejects.toThrow(ConcordClientNotStartedError);
     await expect(client.leave(cid)).rejects.toThrow(ConcordClientNotStartedError);
     await settle();
-    expect(await storage.getItem(pubkey)).toBe(mirror);
+    expect(await storage.getItem(communityListMirrorKey(pubkey))).toBe(mirror);
     expect((await statusOf(client)).pending).toBe(false);
   }
 
@@ -1193,7 +1198,7 @@ describe("Community List mutations require a started client (D-30)", () => {
       const client = h.client(signer, net.pool, storage, { autoUnlock: true });
       await client.start();
       await settle();
-      const mirror = await storage.getItem(pubkey);
+      const mirror = await storage.getItem(communityListMirrorKey(pubkey));
       const published = listPublishes(net.published).length;
       client.dispose();
 
@@ -1208,7 +1213,7 @@ describe("Community List mutations require a started client (D-30)", () => {
       await expect(client.unlockCommunityListFragments()).rejects.toThrow(ConcordClientDisposedError);
       await settle();
 
-      expect(await storage.getItem(pubkey)).toBe(mirror);
+      expect(await storage.getItem(communityListMirrorKey(pubkey))).toBe(mirror);
       expect(listPublishes(net.published)).toHaveLength(published);
       expect((await statusOf(client)).pending).toBe(false);
       expect(client.phase$.value).toBe("idle");
@@ -1283,7 +1288,10 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
     const b = await membership(pubkey, "B");
     const c = await membership(pubkey, "C");
     // C is a local-only join the relay copy lacks, so a completed read releases a save.
-    await storage.setItem(pubkey, JSON.stringify({ entries: entriesOf([material, c]), tombstones: [] }));
+    await storage.setItem(
+      communityListMirrorKey(pubkey),
+      JSON.stringify({ entries: entriesOf([material, c]), tombstones: [] }),
+    );
     const e1 = await fragment(signer, 0, { frags: 1, entries: entriesOf([material]), tombstones: [] }, old);
     // Another device's newer, larger declaration; it reaches the shared store while this client is stopped.
     const x = await fragment(signer, 1, { frags: 2, entries: entriesOf([b]), tombstones: [] }, old + 10);
@@ -1498,7 +1506,7 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
       entries.map((entry, index) => fragment(signer, index, { frags: 3, entries: [entry], tombstones: [] }, old)),
     );
     const storage = memoryStorage();
-    await storage.setItem(pubkey, JSON.stringify({ entries, tombstones: [] }));
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries, tombstones: [] }));
     const net = fakeRelayPool({ online: false, events });
     const clock = new ManualClock();
     const h = harness();
@@ -1957,7 +1965,9 @@ describe("Resumable joins (D-34)", () => {
   };
   const internals = (client: ConcordClient) => client as unknown as Internals;
   const mirrorIds = async (storage: ConcordStorage, pubkey: string) =>
-    parseCommunityList((await storage.getItem(pubkey)) ?? undefined).entries.map((e) => e.community_id);
+    parseCommunityList((await storage.getItem(communityListMirrorKey(pubkey))) ?? undefined).entries.map((e) =>
+      e.community_id
+    );
   const publishedIds = async (signer: PrivateKeySigner, published: NostrEvent[]) => {
     const ids = new Set<string>();
     for (const event of listPublishes(published)) {
@@ -2381,7 +2391,7 @@ describe("Resumable joins (D-34)", () => {
     );
     expect(client.getCommunity(cid) !== undefined).toBe(joined);
     expect(isCommunityLive(internals(client).list as never, internals(client).tombstones as never, cid)).toBe(joined);
-    const mirror = parseCommunityList((await context.storage.getItem(pubkey)) ?? undefined);
+    const mirror = parseCommunityList((await context.storage.getItem(communityListMirrorKey(pubkey))) ?? undefined);
     expect(isCommunityLive(mirror.entries, mirror.tombstones, cid)).toBe(joined);
     const newest = listPublishes(context.net.published).at(-1)!;
     const doc = await fragmentOf(context.real, newest);
@@ -2498,7 +2508,7 @@ describe("Resumable joins (D-34)", () => {
   });
   /** A storage whose next write of the user's mirror waits for the test (a slow disk or a busy IndexedDB). */
   function slowMirror(storage: ConcordStorage, pubkey: string) {
-    const gate = new Gate<[key: string, value: string], void>();
+    const gate = new Gate<[key: string, value: string], unknown>();
     let park = false;
     const parkedSet = gate.wrap((key, value) => storage.setItem(key, value));
     const slow: ConcordStorage = {
@@ -2506,7 +2516,9 @@ describe("Resumable joins (D-34)", () => {
       setItem: (
         key,
         value,
-      ) => (park && key === pubkey ? (park = false, parkedSet(key, value)) : storage.setItem(key, value)),
+      ) => (park && key === communityListMirrorKey(pubkey)
+        ? (park = false, parkedSet(key, value))
+        : storage.setItem(key, value)),
       removeItem: (key) => storage.removeItem(key),
     };
     return { storage: slow, gate, parkNext: () => (park = true) };
@@ -2715,7 +2727,7 @@ describe("Resumable joins (D-34)", () => {
       expect(client.getCommunity(c.community_id)).toBeUndefined();
       const cid = c.community_id;
       expect(isCommunityLive(internals(client).list as never, internals(client).tombstones as never, cid)).toBe(false);
-      const mirror = parseCommunityList((await slow.storage.getItem(pubkey)) ?? undefined);
+      const mirror = parseCommunityList((await slow.storage.getItem(communityListMirrorKey(pubkey))) ?? undefined);
       expect(mirror.tombstones.map((t) => t.community_id)).toContain(cid);
       expect(isCommunityLive(mirror.entries, mirror.tombstones, cid)).toBe(false);
       const newest = await fragmentOf(real, listPublishes(net.published).at(-1)!);

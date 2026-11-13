@@ -1,5 +1,5 @@
-import type { ConcordDraftStore } from "../channels/drafts.ts";
-import { createLayeredDraftStore } from "./draft-store.ts";
+import type { ConcordDraftStore } from "../types.ts";
+import { createLayeredDraftStore } from "../key-value.ts";
 
 /** Settings for {@link createIndexedDBDraftStore}. */
 export interface ConcordIndexedDBDraftStoreOptions {

@@ -11,11 +11,25 @@ communities on Nostr with applesauce v7. It replaces the unpublished npm package
   Concord constructs and manages rumor stores.
 - Removed the `/models` entrypoint and root `Models` namespace; use client, community and channel observations for
   reactive reads.
+- The local Community List mirror moved from the bare user pubkey to the `concord:community-list:<pubkey>` key in
+  `ConcordStorage`, so every key the client writes now starts with `concord:`.
+- Replaced the `Storage` namespace with one namespace per kind of storage, each holding its interface and prebuilt
+  stores: `KeyValue` (`memoryStorage`, `defaultStorage`, `normalizeStorage`), `Databases`
+  (`createIndexedDBDatabaseFactory`), `Drafts` (memory, key/value, IndexedDB and SQLite draft stores) and `Media`; the
+  unused cache types, `MAX_CHANNEL_CACHE` and the internal `PendingRefoundingStore` are no longer exported.
 
 ### Added (minor)
 
-- `createIndexedDBDatabaseFactory()` provides account-scoped browser rumor persistence with isolated community/plane
-  databases, retained history and explicit connection teardown.
+- `ConcordStorage` accepts stores that resolve `undefined` for missing keys and return any value from writes, so
+  localforage, AsyncStorage and unstorage plug in directly and keyv, idb-keyval, Redis or Deno KV need only a name map;
+  `KeyValue.normalizeStorage()` exposes the same adapter.
+- `Databases.createIndexedDBDatabaseFactory()` provides account-scoped browser rumor persistence with isolated
+  community/plane databases, retained history and explicit connection teardown.
+- `ConcordDatabaseFactory` accepts an optional `drop(communityId, planeKey?)` that Concord calls to delete a community's
+  local rumor databases and recovery records after `leave()` or a Refounding removal, and retired guestbook epochs;
+  private-channel history is kept until the community is left, and `storage-cleanup` diagnostics report failures.
+- The IndexedDB database factory implements `drop()` and adds `deleteAll()` to delete every database of the account at
+  logout.
 - `ConcordClient`, `ConcordCommunity`, `ConcordPrivateChannel`, `ConcordInviteManager` and the IndexedDB database
   factory and adapters implement `Symbol.dispose`/`Symbol.asyncDispose`, so `using` and `await using` release them.
 - `ConcordClient` can be constructed with only a signer, creating its own relay pool and an event store wired for
@@ -23,6 +37,9 @@ communities on Nostr with applesauce v7. It replaces the unpublished npm package
 - `ConcordCommunity.getChannel()` and `channels$` provide stable channel objects with reactive messages, metadata, pins
   and scoped actions, using shared public storage and app-configurable private stores; metadata records are available
   through `channelViews$`.
+- `ConcordChannel.draft()` and `draft(threadRootId)` keep each composer's unsent text, reply, title, emoji and
+  attachments with `send()` and `clear()`, persisted through the new `draftStore` client option and its IndexedDB,
+  SQLite, key/value and memory backends.
 - Deno-native TypeScript published to JSR, imported through six entrypoints: the root and `/client`, `/casts`,
   `/factories`, `/operations` and `/helpers`.
 - `ConcordClient` manages a user's communities: create them with `createNewCommunity()`, join them with `joinByLink()`
@@ -34,9 +51,6 @@ communities on Nostr with applesauce v7. It replaces the unpublished npm package
 - Messaging supports chat and forum channels, replies, reactions, edits, deletes, attachments, custom emoji, titled
   posts through `sendMessage(..., { subject })`, and disappearing messages with `setMessageExpiration()` and
   `schedulePurge()`.
-- `ConcordChannel.draft()` and `draft(threadRootId)` keep each composer's unsent text, reply, title, emoji and
-  attachments with `send()` and `clear()`, persisted through the new `draftStore` client option and its IndexedDB,
-  SQLite, key/value and memory backends.
 - Private channels with their own keys, created with `createChannel(name, { private: true })` and shared with
   `grantChannelAccess()` or invite links.
 - Invite links with optional expiry, labels and private channel access through `createInvite()` and `revokeInvite()`,

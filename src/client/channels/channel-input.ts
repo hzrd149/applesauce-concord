@@ -1,7 +1,7 @@
 import { isRumorExpired } from "../../helpers/expiration.ts";
 import { EventStore } from "applesauce-core";
 import { EventStoreSymbol, type Rumor } from "applesauce-core/helpers/event";
-import type { ConcordRumorStore } from "../runtime/storage.ts";
+import type { ConcordRumorStore } from "../storage/databases/factory.ts";
 
 const pending = new WeakMap<ConcordRumorStore, Map<string, Promise<void>>>();
 

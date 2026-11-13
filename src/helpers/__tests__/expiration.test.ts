@@ -25,7 +25,7 @@ import {
 } from "../expiration.ts";
 import { ConcordChatTimelineModel } from "../../client/channels/timeline.ts";
 import { retainChannelInput } from "../../client/channels/channel-input.ts";
-import type { ConcordRumorStore } from "../../client/runtime/storage.ts";
+import type { ConcordRumorStore } from "../../client/storage/databases/factory.ts";
 
 function rumor(kind = 9, expires = 2): Rumor {
   const event = {

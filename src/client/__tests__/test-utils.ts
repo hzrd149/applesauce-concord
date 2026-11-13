@@ -8,7 +8,7 @@ import type { ISigner } from "applesauce-signers";
 import { EventMemory, type IAsyncEventDatabase } from "applesauce-core";
 import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import type { ConcordStorage } from "../runtime/storage.ts";
+import type { ConcordStorage } from "../storage/key-value/storage.ts";
 import type { DutyClock } from "../runtime/lifecycle.ts";
 
 /** A promise with its settle functions exposed. */
@@ -128,9 +128,9 @@ export function gatedSigner(inner: ISigner, gates: SignerGates): ISigner {
 /** Gates for the storage calls a test wants to park. */
 export interface StorageGates {
   /** Parks `getItem`. */
-  getItem?: Gate<[key: string], string | null>;
+  getItem?: Gate<[key: string], string | null | undefined>;
   /** Parks `setItem`. */
-  setItem?: Gate<[key: string, value: string], void>;
+  setItem?: Gate<[key: string, value: string], unknown>;
 }
 
 /** Wraps `inner` so `getItem` and `setItem` park on the supplied gates; `removeItem` passes through. */

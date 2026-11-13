@@ -43,14 +43,14 @@ and you read state from observables and act through methods. The sketch below is
 import { EventStore } from "applesauce-core";
 import { RelayPool } from "applesauce-relay";
 import { ExtensionSigner } from "applesauce-signers";
-import { ConcordClient, PERM, Storage } from "@applesauce/concord";
+import { ConcordClient, KeyValue, PERM } from "@applesauce/concord";
 
 // 1. One client per signed-in user
 const client = new ConcordClient({
   signer: new ExtensionSigner(), // any NIP-44 capable applesauce signer
   pool: new RelayPool(),
   eventStore: new EventStore(),
-  storage: Storage.memoryStorage(), // use durable storage in a real app
+  storage: KeyValue.memoryStorage(), // use durable storage in a real app
   relays: ["wss://relay.example.com"], // fallback relays
   autoUnlock: true, // decrypt the user's Community and Invite Lists as they arrive
 });

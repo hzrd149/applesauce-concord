@@ -18,7 +18,8 @@ import {
   type RefoundingArtifactPublication,
   RefoundingPublicationError,
 } from "../refounding.ts";
-import { memoryStorage, PendingRefoundingStore } from "../../runtime/storage.ts";
+import { memoryStorage } from "../../storage/key-value/memory.ts";
+import { PendingRefoundingStore } from "../pending-refounding-store.ts";
 
 const A = "wss://a.test/";
 const B = "wss://b.test/";

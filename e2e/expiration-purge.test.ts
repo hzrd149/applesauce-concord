@@ -31,7 +31,8 @@ import { rumorExpiration } from "../src/helpers/expiration.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
-import { type ConcordDatabaseFactory, memoryStorage } from "../src/client/runtime/storage.ts";
+import type { ConcordDatabaseFactory } from "../src/client/storage/databases/factory.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import {
   type AsyncMemoryDatabase,
   asyncMemoryDatabase,

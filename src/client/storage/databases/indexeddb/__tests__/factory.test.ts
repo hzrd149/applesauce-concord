@@ -4,8 +4,8 @@ import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import { AsyncRumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
-import { createIndexedDBDatabaseFactory } from "../indexeddb.ts";
-import { retainChannelInput } from "../../channels/channel-input.ts";
+import { createIndexedDBDatabaseFactory } from "../factory.ts";
+import { retainChannelInput } from "../../../../channels/channel-input.ts";
 
 // Exercise the browser dependency path as well as the browser database API. nostr-idb's debug dependency otherwise
 // chooses its Node backend, which enumerates process.env even when unused. Production browsers select this naturally.
@@ -143,6 +143,72 @@ describe("IndexedDB rumor databases", () => {
       expect(await reopened("community", "channels")!.getEvent(event.id)).toEqual(event);
     } finally {
       await reopened.close();
+    }
+  });
+
+  it("drop deletes one plane or a whole community, including partitions not opened this session", async () => {
+    const prefix = crypto.randomUUID();
+    const names = async () =>
+      (await indexedDB.databases()).flatMap((db) => db.name?.startsWith(prefix) ? [db.name.slice(prefix.length)] : []);
+    const event = rumor(1);
+    const seed = createIndexedDBDatabaseFactory(account, { prefix });
+    const other = createIndexedDBDatabaseFactory("cd".repeat(32), { prefix });
+    for (const [cid, plane] of [["a", "control"], ["a", "channel:x"], ["a", "guestbook@1"], ["b", "control"]]) {
+      await seed(cid, plane).add(event);
+    }
+    await other("a", "control").add(event);
+    await seed.close();
+
+    const factory = createIndexedDBDatabaseFactory(account, { prefix });
+    try {
+      const guestbook = factory("a", "guestbook@1");
+      expect(await guestbook.getEvent(event.id)).toEqual(event);
+      await factory.drop("a", "guestbook@1");
+      await expect(guestbook.getEvent(event.id)).rejects.toThrow("closed");
+      expect(await factory("a", "guestbook@1").getTimeline({})).toEqual([]);
+      expect(await factory("a", "control").getEvent(event.id)).toEqual(event);
+
+      // `channel:x` was never opened by this factory; enumeration still finds it.
+      await factory.drop("a");
+      expect((await names()).filter((name) => name.includes(`"${account}","a"`))).toEqual([]);
+      expect(await factory("a", "channel:x").getTimeline({})).toEqual([]);
+      expect(await factory("b", "control").getEvent(event.id)).toEqual(event);
+      expect(await other("a", "control").getEvent(event.id)).toEqual(event);
+    } finally {
+      await Promise.all([factory.close(), other.close()]);
+    }
+  });
+
+  it("a partition requested during drop opens fresh after the deletion", async () => {
+    const factory = createIndexedDBDatabaseFactory(account, { prefix: crypto.randomUUID() });
+    try {
+      const old = rumor(1);
+      await factory("a", "channels").add(old);
+      const dropping = factory.drop("a");
+      const fresh = factory("a", "channels");
+      const write = fresh.add(rumor(2));
+      await dropping;
+      await write;
+      expect(await fresh.getTimeline({})).toEqual([rumor(2)]);
+    } finally {
+      await factory.close();
+    }
+  });
+
+  it("deleteAll closes the factory and deletes only this account's databases", async () => {
+    const prefix = crypto.randomUUID();
+    const factory = createIndexedDBDatabaseFactory(account, { prefix });
+    const other = createIndexedDBDatabaseFactory("cd".repeat(32), { prefix });
+    try {
+      await factory("a", "control").add(rumor(1));
+      await other("a", "control").add(rumor(1));
+      await factory.deleteAll();
+      expect(() => factory("a", "control")).toThrow("closed");
+      const names = (await indexedDB.databases()).flatMap((db) => db.name?.startsWith(prefix) ? [db.name] : []);
+      expect(names).toHaveLength(1);
+      expect(names[0]).toContain("cd".repeat(32));
+    } finally {
+      await other.close();
     }
   });
 

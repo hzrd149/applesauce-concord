@@ -11,10 +11,12 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import { ConcordClient } from "../../client.ts";
 import type { JoinMaterial } from "../../../types.ts";
 import type { CommunityListCommunity } from "../../../types.ts";
-import { type ConcordStorage, memoryStorage } from "../../runtime/storage.ts";
+import type { ConcordStorage } from "../../storage/key-value/storage.ts";
+import { memoryStorage } from "../../storage/key-value/memory.ts";
 import type { ManualClock } from "../../__tests__/test-utils.ts";
 import { type DutyReport, DutyScope } from "../../runtime/lifecycle.ts";
 import { anchoredLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
+import { communityListMirrorKey } from "../../storage/key-value/keys.ts";
 
 /** Genesis anchors of every fixture community, seeded into each harness store so joins authenticate the delivered
  *  root offline (CORD-05 §1). */
@@ -97,7 +99,7 @@ export async function vault(
     for (const [index, doc] of documents.entries()) events.push(await frag(index, doc));
   }
   const storage = memoryStorage();
-  await storage.setItem(pubkey, JSON.stringify({ entries, tombstones: [] }));
+  await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries, tombstones: [] }));
   return { signer, pubkey, material, entries, old, events, storage };
 }
 

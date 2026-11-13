@@ -2,7 +2,8 @@
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { communityListFragmentIndex } from "./fragments.ts";
 import { systemClock } from "../runtime/lifecycle.ts";
-import type { ConcordStorage } from "../runtime/storage.ts";
+import { communityListFragmentsKey } from "../storage/key-value/keys.ts";
+import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "../storage/key-value/storage.ts";
 
 /** Version of the stored fragment record; a record of another version is dropped whole. */
 export const COMMUNITY_LIST_FRAGMENT_RECORD_VERSION: number = 1;
@@ -15,11 +16,6 @@ export const COMMUNITY_LIST_FRAGMENT_PERSIST_TIMEOUT_MS: number = 10_000;
 
 /** Most events {@link CommunityListFragmentStore.load} returns from one record; the rest are counted as dropped. */
 export const COMMUNITY_LIST_FRAGMENT_RECORD_MAX_EVENTS: number = 4_096;
-
-/** The storage key of one user's fragment record. It falls under the documented `concord:` logout cleanup. */
-export function communityListFragmentsKey(pubkey: string): string {
-  return `concord:list-fragments:${pubkey}`;
-}
 
 /** What the sync hands the store: every authenticated winner as received, and the advisory governing count. */
 export interface CommunityListFragmentSnapshot {
@@ -90,6 +86,7 @@ interface Slot {
  * restores, so there is a single verification path.
  */
 export class CommunityListFragmentStore {
+  private readonly storage: NormalizedConcordStorage;
   private readonly slots = new Map<string, Slot>();
   private readonly report: ((error: FragmentPersistError) => void) | undefined;
   private readonly schedule: (ms: number, run: () => void) => () => void;
@@ -101,12 +98,13 @@ export class CommunityListFragmentStore {
    * {@link COMMUNITY_LIST_FRAGMENT_PERSIST_TIMEOUT_MS} included. `schedule` runs the bound (the client's duty clock).
    */
   constructor(
-    private readonly storage: ConcordStorage,
+    storage: ConcordStorage,
     options: {
       report?: (error: FragmentPersistError) => void;
       schedule?: (ms: number, run: () => void) => () => void;
     } = {},
   ) {
+    this.storage = normalizeStorage(storage);
     this.report = options.report;
     this.schedule = options.schedule ?? ((ms, run) => systemClock.schedule(ms, run));
   }

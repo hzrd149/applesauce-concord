@@ -1,5 +1,5 @@
-import type { ConcordDraftStore } from "../channels/drafts.ts";
-import { createLayeredDraftStore } from "./draft-store.ts";
+import type { ConcordDraftStore } from "../types.ts";
+import { createLayeredDraftStore } from "../key-value.ts";
 
 /** A value bound to a `?` parameter of a SQLite statement. */
 export type ConcordSQLiteValue = string | number | Uint8Array | null;

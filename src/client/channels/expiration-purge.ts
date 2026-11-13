@@ -12,7 +12,7 @@ import { type ConcordKeys, deriveChannelKeys, type PlaneInfo } from "../../helpe
 import type { ChannelMetadata } from "../../types.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
-import type { ConcordRumorStore } from "../runtime/storage.ts";
+import type { ConcordRumorStore } from "../storage/databases/factory.ts";
 
 /** What {@link CommunityExpiration} needs from its community: plain getters, so it is testable without an engine. */
 export interface CommunityExpirationHost {

@@ -1,9 +1,10 @@
-// CORD-02 §8: the local plaintext membership mirror, keyed by the raw user pubkey. Internal: never re-exported from a barrel.
+// CORD-02 §8: the local plaintext membership mirror, keyed by `concord:community-list:<pubkey>`. Internal: never re-exported from a barrel.
 
 import type { CommunityListCommunity, CommunityTombstone } from "../../types.ts";
 import type { ParsedCommunityList } from "../../helpers/community-list.ts";
 import { parseCommunityListMirror } from "./document.ts";
-import type { ConcordStorage } from "../runtime/storage.ts";
+import { type ConcordStorage, normalizeStorage } from "../storage/key-value/storage.ts";
+import { communityListMirrorKey } from "../storage/key-value/keys.ts";
 
 /**
  * Read the local mirror. It holds the same `{entries, tombstones}` shape the relay copy does, so local and remote state
@@ -20,7 +21,7 @@ export async function readMirrorDocument(
   storage: ConcordStorage,
   pubkey: string,
 ): Promise<ParsedCommunityList | undefined> {
-  const raw = await storage.getItem(pubkey);
+  const raw = await normalizeStorage(storage).getItem(communityListMirrorKey(pubkey));
   if (!raw) return undefined;
   return parseCommunityListMirror(raw);
 }
@@ -38,5 +39,8 @@ export async function writeMirrorDocument(
   entries: CommunityListCommunity[],
   tombstones: CommunityTombstone[],
 ): Promise<void> {
-  await storage.setItem(pubkey, JSON.stringify({ ...extras, entries, tombstones }));
+  await normalizeStorage(storage).setItem(
+    communityListMirrorKey(pubkey),
+    JSON.stringify({ ...extras, entries, tombstones }),
+  );
 }

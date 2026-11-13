@@ -12,7 +12,7 @@ import { buildInviteBundle } from "../src/helpers/invite-bundle.ts";
 import { COMMUNITY_LIST_KIND } from "../src/helpers/community-list.ts";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
 import { fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
-import { memoryStorage } from "../src/client/runtime/storage.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import type { ConcordMemberships } from "../src/client/community-list/memberships.ts";
 import {
   entriesOf,

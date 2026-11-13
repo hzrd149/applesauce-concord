@@ -39,7 +39,8 @@ import type { BanMembersOptions, BanMembersResult } from "./banlist.ts";
 import { INVITE_REGISTRY_UNREGISTER_STAGE } from "../invites/revocation.ts";
 import type { RefoundingResult } from "./refounding.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "../invites/invite-manager.ts";
-import type { ConcordRumorStore, ConcordUploader } from "../runtime/storage.ts";
+import type { ConcordRumorStore } from "../storage/databases/factory.ts";
+import type { ConcordUploader } from "../storage/media/uploader.ts";
 
 /** Options for {@link ConcordCommunityAdmin.createChannel}. */
 export interface CreateChannelOptions {

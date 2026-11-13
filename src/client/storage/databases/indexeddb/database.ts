@@ -33,6 +33,15 @@ function matchesUnindexed(filter: Filter, keys: string[], rumor: Rumor): boolean
   });
 }
 
+/** Delete one IndexedDB database by name, waiting while other connections are asked to close. */
+export function deleteIndexedDB(name: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(name);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error);
+  });
+}
+
 /** One lazy, history-preserving rumor partition; owned by the account's database factory. */
 export class IndexedDBRumorDatabase implements IAsyncEventDatabase<Rumor> {
   private opening?: Promise<NostrIDBDatabase>;
@@ -40,8 +49,9 @@ export class IndexedDBRumorDatabase implements IAsyncEventDatabase<Rumor> {
   private closing?: Promise<void>;
   private readonly pending = new Set<Promise<unknown>>();
 
-  /** Construct an adapter without opening its named database. */
-  constructor(private readonly name: string) {}
+  /** Construct an adapter without opening its named database. `ready` delays the first open, so a partition
+   *  requested while its old copy is being deleted opens the fresh, empty database afterward. */
+  constructor(private readonly name: string, private readonly ready: Promise<unknown> = Promise.resolve()) {}
 
   /** Persist a rumor by id, retaining older replaceable versions and deletion requests. */
   add(rumor: Rumor): Promise<Rumor> {
@@ -154,7 +164,7 @@ export class IndexedDBRumorDatabase implements IAsyncEventDatabase<Rumor> {
 
   private open(): Promise<NostrIDBDatabase> {
     if (!this.opening) {
-      this.opening = import("nostr-idb/database").then(({ openDB }) =>
+      this.opening = this.ready.then(() => import("nostr-idb/database")).then(({ openDB }) =>
         openDB(this.name, {
           blocking: () => {
             this.connection?.close();

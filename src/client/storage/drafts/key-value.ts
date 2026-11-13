@@ -1,12 +1,7 @@
 // Draft store backends that need no platform database: an in-memory store, a key/value adapter store, and the shared
 // core the persistent backends build on.
 
-import {
-  type ConcordDraftAddress,
-  type ConcordDraftStore,
-  type ConcordMessageDraft,
-  snapshotDraft,
-} from "../channels/drafts.ts";
+import { type ConcordDraftAddress, type ConcordDraftStore, type ConcordMessageDraft, snapshotDraft } from "./types.ts";
 
 /** One saved attachment's description; its bytes live under the same draft key and `id`. */
 interface SavedFile {

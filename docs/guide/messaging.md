@@ -228,13 +228,13 @@ await draft.clear()                                        // discard
 
 To keep drafts across reloads, give the client a `draftStore`. Without one, drafts last only for the session.
 
-- `createIndexedDBDraftStore()`: browser storage, attachments included. Call `close()` when the app shuts down.
-- `createSQLiteDraftStore({ execute })`: for apps with a SQLite database; `execute(sql, params)` runs one statement and
-  returns its rows, so any driver fits, for example `{ execute: (sql, params = []) => db.prepare(sql).all(...params) }`
-  for `node:sqlite`.
-- `createKeyValueDraftStore(storage, fileStorage?)`: for key/value storage such as localForage; attachments need a
-  `fileStorage` that holds `Blob`s, which can be the same localForage instance.
-- `createMemoryDraftStore()`: for tests.
+- `Drafts.createIndexedDBDraftStore()`: browser storage, attachments included. Call `close()` when the app shuts down.
+- `Drafts.createSQLiteDraftStore({ execute })`: for apps with a SQLite database; `execute(sql, params)` runs one
+  statement and returns its rows, so any driver fits, for example
+  `{ execute: (sql, params = []) => db.prepare(sql).all(...params) }` for `node:sqlite`.
+- `Drafts.createKeyValueDraftStore(storage, fileStorage?)`: for key/value storage such as localForage; attachments need
+  a `fileStorage` that holds `Blob`s, which can be the same localForage instance.
+- `Drafts.createMemoryDraftStore()`: for tests.
 - Your own `ConcordDraftStore`: an object with `get(address)`, `set(address, draft)` and `clear(address)`, where the
   address names the account, community, channel and optional thread.
 

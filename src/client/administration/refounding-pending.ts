@@ -7,7 +7,7 @@ import { isCurrentStaff } from "../../helpers/permissions.ts";
 import type { CommunityState, JoinMaterial } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import type { PendingRefoundingRecord, PendingRefoundingRefusal } from "./refounding.ts";
-import type { PendingRefoundingStore } from "../runtime/storage.ts";
+import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
 
 /** A Refounding request: who keeps the new root, who is excluded, and which private channels are rotated for whom. */
 export interface RefoundingRequest {

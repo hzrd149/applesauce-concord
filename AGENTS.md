@@ -42,9 +42,14 @@
 - `src/client/state/` composes community state; channel, pin and invite observations live with their client subsystems.
   `src/client/client.ts` manages multiple communities; `src/client/community.ts` wires per-community sync/publish, not
   independent fold or authority logic.
-- Client subsystems live in `src/client/{runtime,sync,state,community-list,invites,channels,administration,pins}/`, with
-  module tests in each subsystem's `__tests__/`; shared client test utilities stay in `src/client/__tests__/`. Keep
-  `client.ts`, `community.ts`, and the public `index.ts` at the client root; import subsystem modules directly.
+- Client subsystems live in
+  `src/client/{runtime,sync,state,community-list,invites,channels,administration,pins,storage}/`, with module tests in
+  each subsystem's `__tests__/`; shared client test utilities stay in `src/client/__tests__/`. Keep `client.ts`,
+  `community.ts`, and the public `index.ts` at the client root; import subsystem modules directly.
+- `src/client/storage/{key-value,databases,drafts,media}/` each hold one storage interface at the folder root, with each
+  database-specific implementation in its own subfolder (`databases/indexeddb/`, `drafts/sqlite/`); their `index.ts`
+  barrels exist only for the public `KeyValue`/`Databases`/`Drafts`/`Media` namespaces, and every `concord:` storage key
+  is built in `storage/key-value/keys.ts`.
 - Public imports are the six `deno.json` barrels: root, `/helpers`, `/operations`, `/factories`, `/casts`, `/client`. No
   public deep wildcard imports. Update `src/__tests__/index.test.ts` consciously when changing exports.
 - Root `src/index.ts` exposes layer namespaces plus types/client/logger. Preserve its `helpers/register.ts` side effect

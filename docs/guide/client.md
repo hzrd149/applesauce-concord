@@ -32,7 +32,7 @@ The constructor does no network or storage I/O. Only `signer` is required.
 - `signer`: the user's signer. It needs NIP-44 to save the Community List and follow Refoundings.
 - `pool` (default: a client-owned `RelayPool`): every subscription and publish goes through it.
 - `eventStore` (default: a new `EventStore` wired to the pool): the shared store for gift wraps and the user's lists.
-- `storage` (default `Storage.defaultStorage()`): key/value store for the membership mirror and recovery records. See
+- `storage` (default `KeyValue.defaultStorage()`): key/value store for the membership mirror and recovery records. See
   [Storage](./storage).
 - `databaseFactory` (default: in memory): per-plane databases for decrypted messages. See [Storage](./storage).
 - `uploader` (default: none): encrypts and uploads files. Needed for attachments and community images.

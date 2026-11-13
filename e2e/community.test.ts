@@ -37,7 +37,9 @@ import { parseImeta } from "../src/helpers/imeta.ts";
 import { PERM, type RumorTemplate, VSK } from "../src/types.ts";
 import { ConcordCommunity, MissingChannelKeyError } from "../src/client/community.ts";
 import { createUserAuthHandler } from "../src/client/runtime/auth.ts";
-import { type ConcordUploader, memoryStorage, PendingRefoundingStore } from "../src/client/runtime/storage.ts";
+import type { ConcordUploader } from "../src/client/storage/media/uploader.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
+import { PendingRefoundingStore } from "../src/client/administration/pending-refounding-store.ts";
 import {
   CORD_METADATA_CAPS,
   DELETE_KIND5_EXAMPLE,
@@ -1608,8 +1610,12 @@ describe("ConcordCommunity (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
+    const drops: Array<[string, string | undefined]> = [];
     const community = new ConcordCommunity({
       storage: memoryStorage(),
+      databaseFactory: Object.assign(() => undefined, {
+        drop: (cid: string, planeKey?: string) => Promise.resolve(void drops.push([cid, planeKey])),
+      }),
       material: genesis.material,
       signer,
       pubkey,
@@ -1648,6 +1654,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
       expect(disposeSpy.calls.length).toBeGreaterThan(0);
       expect(stores.has("guestbook@0")).toBe(false);
+      expect(drops).toEqual([[community.communityId, "guestbook@0"]]);
       // Epoch 1's store is retained: `rollForward` always prepends the epoch it
       // rolls FROM, so epoch 1 is in the fresh `held_roots`.
       expect(stores.has("guestbook@1")).toBe(true);
