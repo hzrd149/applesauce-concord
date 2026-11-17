@@ -1,6 +1,6 @@
 {
   "name": "@applesauce/concord",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "license": "MIT",
   "description": "A reactive Concord protocol client and toolkit for building end-to-end-encrypted Nostr communities.",
   "exports": {
@@ -59,7 +59,17 @@
     }
   },
   "publish": {
-    "include": ["deno.json", "README.md", "LICENSE", "CHANGELOG.md", "src/"],
+    "include": [
+      "deno.json",
+      "README.md",
+      "LICENSE",
+      "CHANGELOG.md",
+      "src/",
+      "docs/index.md",
+      "docs/agents.md",
+      "docs/guide/*.md",
+      "docs/reference/*.md"
+    ],
     "exclude": ["src/**/__tests__/"]
   },
   "test": {
