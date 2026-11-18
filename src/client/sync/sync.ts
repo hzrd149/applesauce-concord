@@ -559,11 +559,15 @@ export async function syncEpochs(ctx: SyncContext, material: JoinMaterial): Prom
       if (
         result.reReadAdopted &&
         next &&
+        // CORD-06 §3: root ordering selects siblings at the SAME epoch.
+        // Saved legacy history may skip epochs; its N+1 is not a sibling of
+        // the separately held N+2 tip and must never discard that continuation.
+        result.reReadAdopted.epoch === next.root_epoch &&
         shouldAdoptRotation(hexToBytes(next.community_root), result.reReadAdopted.key)
       ) {
         if (result.selectedTransition) selectedTransitions.push(result.selectedTransition);
         chain = [...chain.slice(0, i + 1), result.reReadAdopted.material];
-      } else if (result.reReadAdopted && next) {
+      } else if (result.reReadAdopted && next && result.reReadAdopted.epoch === next.root_epoch) {
         if (
           result.selectedTransition && result.reReadAdopted.material.community_root === next.community_root &&
           result.reReadAdopted.material.control_pk === next.control_pk && next.control_root === undefined &&

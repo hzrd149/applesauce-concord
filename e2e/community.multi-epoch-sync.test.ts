@@ -1,0 +1,342 @@
+import { expect } from "@std/expect";
+import { it } from "@std/testing/bdd";
+import { FakeTime } from "@std/testing/time";
+import { EventMemory, EventStore } from "applesauce-core";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
+import { generateSecretKey } from "applesauce-core/helpers/keys";
+import { ChatMessageFactory } from "applesauce-common/factories";
+import type { SyncMethodOptions } from "applesauce-loaders/loaders";
+import type { RelayPool } from "applesauce-relay";
+import { PrivateKeySigner } from "applesauce-signers";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { BehaviorSubject, defer, EMPTY, filter, finalize, from, map, NEVER, type Observable, Subject, tap } from "rxjs";
+
+import { ConcordCommunity } from "../src/client/community.ts";
+import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "../src/helpers/__tests__/test-utils.ts";
+import { controlSignerGroupKey } from "../src/helpers/crypto.ts";
+import { foldControl } from "../src/helpers/control.ts";
+import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
+import { bindToChannel } from "../src/operations/channel.ts";
+import type { JoinMaterial } from "../src/types.ts";
+
+const HEALTHY = "wss://healthy.test/";
+const SLOW = "wss://slow.test/";
+const TIP_MESSAGE = "He says on Nostr";
+
+/**
+ * Match the saved membership shape: legacy epoch 1 plus a separately held split,
+ * read-only epoch 3, with no epoch-2 key or predecessor field in the saved tip.
+ * All secrets, editions, signatures and messages are generated locally.
+ */
+async function fixture(withHistoricalRotation = false, withFollowingRotation = false) {
+  const owner = new PrivateKeySigner(generateSecretKey());
+  const reader = new PrivateKeySigner(generateSecretKey());
+  const genesis = await createLegacyCommunity({
+    ownerPubkey: await owner.getPublicKey(),
+    name: "Multi-epoch sync",
+    relays: [HEALTHY, SLOW],
+  });
+  const oldMaterial: JoinMaterial = { ...genesis.material, root_epoch: 1 };
+  const oldKeys = deriveConcordKeys(oldMaterial, []);
+  // Independent staff capability is used only by the fixture publisher.
+  const controlRoot = generateSecretKey();
+  const control = controlSignerGroupKey(
+    controlRoot,
+    hexToBytes(oldMaterial.community_id),
+    3,
+  );
+  const current: JoinMaterial = {
+    ...oldMaterial,
+    community_root: "80".repeat(32),
+    root_epoch: 3,
+    control_pk: control.pk,
+    held_roots: [{ epoch: 1, key: oldMaterial.community_root }],
+    channels: [],
+  };
+  const publisher = deriveConcordKeys({ ...current, control_root: bytesToHex(controlRoot) }, []);
+  const database = new EventMemory();
+  const historicalWraps: NostrEvent[] = [];
+  for (const keys of [oldKeys, publisher]) {
+    for (const rumor of genesis.controlRumors) {
+      database.add((await wrapForTarget(keys, { plane: "control" }, owner, rumor, { plaintext: true })).wrap);
+    }
+    const channels = [{
+      channel_id: genesis.generalChannelId,
+      name: "general",
+      private: false,
+    }];
+    const channelKeys = deriveConcordKeys(keys.material, channels);
+    const draft = await bindToChannel(genesis.generalChannelId, keys.material.root_epoch)(
+      await ChatMessageFactory.create(keys === oldKeys ? "historical message" : TIP_MESSAGE),
+    );
+    database.add(
+      (await wrapForTarget(channelKeys, { plane: "channel", channelId: genesis.generalChannelId }, owner, draft))
+        .wrap,
+    );
+  }
+  if (withHistoricalRotation) {
+    const rotation = await historicalBaseRotation(oldKeys, owner, {
+      self: await owner.getPublicKey(),
+      recipients: [await owner.getPublicKey(), await reader.getPublicKey()],
+      heads: [],
+      channels: [],
+      newRoot: new Uint8Array(32).fill(1),
+    });
+    historicalWraps.push(...rotation.rekeyWraps);
+    for (const wrap of historicalWraps) database.add(wrap);
+    if (withFollowingRotation) {
+      const heads = [];
+      for (const rumor of genesis.controlRumors) {
+        const { wrap } = await wrapForTarget(rotation.next, { plane: "control" }, owner, rumor, { plaintext: true });
+        database.add(wrap);
+        heads.push(decodeWrap(wrap, rotation.next.control.convKey)!);
+      }
+      const state = foldControl(heads, rotation.next.material);
+      const following = await buildRefounding(rotation.next, owner, {
+        state,
+        self: await owner.getPublicKey(),
+        recipients: [await owner.getPublicKey(), await reader.getPublicKey()],
+        heads,
+        channels: state.channels,
+        newRoot: hexToBytes(current.community_root),
+        newControlRoot: controlRoot,
+      });
+      for (const wrap of [...following.rekeyWraps, ...following.compactionWraps, ...following.snapshotWraps]) {
+        database.add(wrap);
+      }
+    }
+  }
+  return { current, reader, database, oldKeys, historicalWraps, generalId: genesis.generalChannelId };
+}
+
+type Failure = "none" | "silent-negentropy" | "silent-request" | "failed-negentropy";
+
+/** Real sync loader over controlled relay methods; completion/fallback logic is not mocked. */
+function transport(database: EventMemory, failure: Failure = "none") {
+  const calls: { relay: string; method: string; authors: string[] }[] = [];
+  const live = new Subject<NostrEvent>();
+  let active = 0;
+  let transferred = 0;
+  const missing = (filters: Filter[]) => database.getByFilters(filters);
+  const pool = {
+    status$: new BehaviorSubject({ [HEALTHY]: { connected: true }, [SLOW]: { connected: true } }),
+    relay: (url: string) => {
+      const record = <T>(method: string, filters: Filter[], source: () => Observable<T>) =>
+        defer(() => {
+          calls.push({ relay: url, method, authors: filters.flatMap((f) => f.authors ?? []) });
+          active++;
+          return defer(source).pipe(finalize(() => active--));
+        });
+      return {
+        url,
+        getSupported: async () => url === SLOW && failure === "silent-request" ? null : [77],
+        getLimitations: async () => null,
+        sync: (store: EventStore, filter: Filter) =>
+          record("negentropy", [filter], () => {
+            if (url === SLOW && failure === "silent-negentropy") return NEVER;
+            if (url === SLOW && failure === "failed-negentropy") throw new Error("negentropy refused");
+            return from(missing([filter]).filter((event) => !store.hasEvent(event.id))).pipe(
+              tap(() => transferred++),
+              map((event) => ({ type: "received" as const, from: url, event })),
+            );
+          }),
+        request: (filters: Filter[], _options?: SyncMethodOptions) =>
+          record(
+            "request",
+            filters,
+            () =>
+              url === SLOW && (failure === "silent-request" || failure === "silent-negentropy")
+                ? NEVER
+                : from(missing(filters)),
+          ),
+      };
+    },
+    subscription: (_relays: string[], filters: Filter | Filter[]) =>
+      live.pipe(
+        filter((event) =>
+          (Array.isArray(filters) ? filters : [filters]).some((f) =>
+            (!f.authors || f.authors.includes(event.pubkey)) && (!f.kinds || f.kinds.includes(event.kind))
+          )
+        ),
+      ),
+    // No remote writes or live echo may supply the message being asserted.
+    publish: async () => [],
+    request: () => EMPTY,
+  };
+  return { pool: pool as unknown as RelayPool, calls, live, active: () => active, transferred: () => transferred };
+}
+
+async function open(
+  f: Awaited<ReturnType<typeof fixture>>,
+  net: ReturnType<typeof transport>,
+  eventStore?: EventStore,
+) {
+  const store = eventStore ?? new EventStore();
+  const community = new ConcordCommunity({
+    material: f.current,
+    signer: f.reader,
+    pubkey: await f.reader.getPublicKey(),
+    pool: net.pool,
+    eventStore: store,
+    storage: memoryStorage(),
+    relays: f.current.relays,
+  });
+  return {
+    community,
+    store,
+    dispose: () => {
+      community.dispose();
+      if (!eventStore) store.dispose();
+    },
+  };
+}
+
+async function expectTip(community: ConcordCommunity, generalId: string) {
+  expect(community.phase$.value).toBe("live");
+  expect(community.material.root_epoch).toBe(3);
+  const messages = await community.channelStore(generalId).getByFilters([{ kinds: [9] }]);
+  expect(messages.map((event) => event.content)).toEqual(expect.arrayContaining(["historical message", TIP_MESSAGE]));
+}
+
+it("multi-epoch startup: held legacy epoch 1 reaches split read-only epoch 3 through negentropy", async () => {
+  const f = await fixture();
+  const net = transport(f.database);
+  const opened = await open(f, net);
+  try {
+    await opened.community.start();
+    await expectTip(opened.community, f.generalId);
+    expect(net.calls.some((call) => call.method === "negentropy" && call.authors.includes(f.oldKeys.control.pk)))
+      .toBe(true);
+    expect(net.calls.some((call) => call.method === "negentropy" && call.authors.includes(f.current.control_pk!)))
+      .toBe(true);
+    expect(net.active()).toBe(0);
+  } finally {
+    opened.dispose();
+  }
+});
+
+it("multi-epoch startup: an old 1-to-2 rotation must not displace the independently held epoch-3 tip", async () => {
+  const f = await fixture(true);
+  const net = transport(f.database);
+  const opened = await open(f, net);
+  try {
+    await opened.community.start();
+    await expectTip(opened.community, f.generalId);
+  } finally {
+    opened.dispose();
+  }
+});
+
+it("multi-epoch startup: follows verified rotations from epoch 1 through epoch 2 to split epoch 3", async () => {
+  const f = await fixture(true, true);
+  const net = transport(f.database);
+  const opened = await open({ ...f, current: f.oldKeys.material }, net);
+  try {
+    await opened.community.start();
+    await expectTip(opened.community, f.generalId);
+    expect(opened.community.material.control_pk).toBe(f.current.control_pk);
+    expect(opened.community.material.control_root).toBeUndefined();
+    expect(net.active()).toBe(0);
+  } finally {
+    opened.dispose();
+  }
+});
+
+it("multi-epoch restart: a warm negentropy cache rebuilds both epochs without transferring any events", async () => {
+  const f = await fixture(true);
+  const net = transport(f.database);
+  const store = new EventStore();
+  const first = await open(f, net, store);
+  let restarted: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    await first.community.start();
+    await expectTip(first.community, f.generalId);
+    first.dispose();
+    const transferred = net.transferred();
+    expect(transferred).toBeGreaterThan(0);
+    restarted = await open(f, net, store);
+    await restarted.community.start();
+    await expectTip(restarted.community, f.generalId);
+    expect(net.transferred()).toBe(transferred);
+    expect(net.active()).toBe(0);
+  } finally {
+    first.dispose();
+    restarted?.dispose();
+    store.dispose();
+  }
+});
+
+it("multi-epoch startup: concurrent communities sharing a pool and wrap cache all reach their held tip", async () => {
+  const fixtures = await Promise.all([fixture(), fixture(), fixture()]);
+  const database = new EventMemory();
+  for (const f of fixtures) {
+    for (const wrap of f.database.getByFilters([{}])) database.add(wrap);
+  }
+  const net = transport(database);
+  const store = new EventStore();
+  const communities = await Promise.all(fixtures.map((f) => open(f, net, store)));
+  try {
+    await Promise.all(communities.map(({ community }) => community.start()));
+    for (const [index, { community }] of communities.entries()) {
+      await expectTip(community, fixtures[index].generalId);
+    }
+    expect(net.active()).toBe(0);
+  } finally {
+    for (const community of communities) community.dispose();
+    store.dispose();
+  }
+});
+
+it("multi-epoch live reread: a late old rotation cannot roll epoch 3 back to epoch 2", async () => {
+  const f = await fixture(true);
+  for (const wrap of f.historicalWraps) f.database.remove(wrap);
+  const net = transport(f.database);
+  const opened = await open(f, net);
+  const time = new FakeTime();
+  try {
+    const start = opened.community.start();
+    await time.tickAsync(1000);
+    await start;
+    await expectTip(opened.community, f.generalId);
+    for (const wrap of f.historicalWraps) net.live.next(wrap);
+    // Drain the existing rotation coordinator's debounce and asynchronous reads.
+    await time.tickAsync(5000);
+    await expectTip(opened.community, f.generalId);
+  } finally {
+    opened.dispose();
+    time.restore();
+  }
+});
+
+for (const failure of ["silent-negentropy", "silent-request", "failed-negentropy"] as const) {
+  it(`multi-epoch startup: ${failure} settles without indefinitely blocking epoch 3`, async () => {
+    const f = await fixture();
+    const net = transport(f.database, failure);
+    const opened = await open(f, net);
+    const time = new FakeTime();
+    try {
+      let settled = false;
+      const startedAt = Date.now();
+      const start = opened.community.start().then(() => settled = true);
+      // Four serial batches: core and public channels at each of the two held epochs.
+      // A silent NEG stream consumes 30s, then its silent REQ fallback consumes 30s.
+      for (let second = 0; second < 250 && !settled; second++) await time.tickAsync(1000);
+      expect(settled, "startup must settle within the four bounded relay batches").toBe(true);
+      await start;
+      await expectTip(opened.community, f.generalId);
+      // This is a protocol-timeout assertion under a fake clock, not a wall-clock performance gate.
+      const minimumWait = failure === "silent-negentropy" ? 240_000 : failure === "silent-request" ? 120_000 : 0;
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(minimumWait);
+      expect(net.active()).toBe(0);
+      if (failure !== "silent-request") {
+        expect(net.calls.some((call) => call.relay === SLOW && call.method === "request")).toBe(true);
+      }
+    } finally {
+      opened.dispose();
+      time.restore();
+    }
+  });
+}

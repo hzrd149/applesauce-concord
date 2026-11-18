@@ -203,6 +203,8 @@ Prefer `canModerate$` over combining `canDo` and `standingOf` yourself.
   each step is checked against a complete member list.
 - **Follow Refoundings.** At the end of each epoch it adopts a valid Refounding, notices that you were removed, or stops
   at the newest epoch.
+- **Preserve a newer held epoch.** Rediscovering an older intermediate rotation does not roll back keys you already
+  hold.
 - **Go live at the tip.** Only then does it open one live subscription. Private channels sync the same way on their own.
 - **Fail loudly.** If every relay fails, the engine enters `"error"` instead of going live on empty history.
 

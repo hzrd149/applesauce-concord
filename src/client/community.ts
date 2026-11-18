@@ -1981,7 +1981,13 @@ export class ConcordCommunity {
         if (!predecessor) return { ...outcome, diagnostics };
         continue; // A held next epoch is positive keep-evidence, never removal.
       }
-      if (outcome.kind === "adopt" && (!predecessor || outcome.next.material.community_root < initial.community_root)) {
+      if (
+        outcome.kind === "adopt" &&
+        (!predecessor ||
+          // CORD-06 §3: a historical rotation only competes with the held tip
+          // when it delivers that same epoch, never an older intermediate root.
+          (outcome.epoch === initial.root_epoch && outcome.next.material.community_root < initial.community_root))
+      ) {
         this.rotationOrigins.set(outcome.next, initial);
         const evidence = canonicalJson(events.map((event) => event.rumor.id).sort());
         const parsed = events.map(parseRekeyResult).find((result) =>
