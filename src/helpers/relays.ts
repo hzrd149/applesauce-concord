@@ -142,15 +142,20 @@ export const RELAY_LIST_KIND = 10002;
 /**
  * A recipient's Direct Invite inbox from their relay lists (CORD-05 §6): the `relay` tags of their newest kind 10050,
  * else the read relays (unmarked or `read`) of their newest NIP-65 list, else empty. Capped at 5 relays.
+ * Callers authenticate the recipient's events; equal timestamps select the lowest event ID (NIP-01).
  */
 export function inboxRelaysFrom(events: readonly NostrEvent[]): string[] {
   const newest = (kind: number) =>
-    events.filter((event) => event.kind === kind).sort((a, b) => b.created_at - a.created_at)[0];
-  const isRelay = (url: string | undefined): url is string => !!url && /^wss?:\/\//.test(url);
-  const dm = (newest(DM_RELAYS_KIND)?.tags ?? []).filter((tag) => tag[0] === "relay").map((tag) => tag[1]);
+    events.filter((event) =>
+      event?.kind === kind && Number.isFinite(event.created_at) && typeof event.id === "string" &&
+      Array.isArray(event.tags)
+    ).sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0];
+  const isRelay = (url: unknown): url is string => typeof url === "string" && /^wss?:\/\//.test(url);
+  const dm = (newest(DM_RELAYS_KIND)?.tags ?? []).filter((tag) => Array.isArray(tag) && tag[0] === "relay")
+    .map((tag) => tag[1]);
   if (dm.some(isRelay)) return [...new Set(dm.filter(isRelay))].slice(0, 5);
   const reads = (newest(RELAY_LIST_KIND)?.tags ?? [])
-    .filter((tag) => tag[0] === "r" && tag[2] !== "write")
+    .filter((tag) => Array.isArray(tag) && tag[0] === "r" && tag[2] !== "write")
     .map((tag) => tag[1]);
   return [...new Set(reads.filter(isRelay))].slice(0, 5);
 }
