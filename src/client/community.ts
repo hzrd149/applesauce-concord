@@ -2558,7 +2558,21 @@ export class ConcordCommunity {
           kinds: [DM_RELAYS_KIND, RELAY_LIST_KIND],
           authors: [member],
         }])
-        .pipe(mapEventsToTimeline(), timeout(6000)),
+        .pipe(
+          filter((event) => {
+            try {
+              // CORD-05 §6: only the recipient's authenticated relay lists may route delivery.
+              // Relay filters are not proof, and cloning drops stale verification caches.
+              return event.pubkey === member &&
+                (event.kind === DM_RELAYS_KIND || event.kind === RELAY_LIST_KIND) &&
+                verifyWrappedEvent(structuredClone(event));
+            } catch {
+              return false;
+            }
+          }),
+          mapEventsToTimeline(),
+          timeout(6000),
+        ),
       { defaultValue: [] as NostrEvent[] },
     ).catch(() => [] as NostrEvent[]);
     return inboxRelaysFrom(events);

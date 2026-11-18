@@ -230,7 +230,8 @@ await community.grantChannelAccess([channelId], memberPubkey)   // or channel.gr
 Good to know:
 
 - It needs `MANAGE_CHANNELS`, and you must hold the channel keys.
-- It is delivered to the member's inbox relays and the community relays.
+- It is delivered to the member's authenticated inbox relays and the community relays, falling back from their DM relay
+  list to their NIP-65 read relays, then to stock relays.
 - The recipient's client merges the keys automatically once it decrypts the invite (see `autoUnlock` above). The bundle
   is also a full community invite, so a non-member can `joinByBundle` it.
 - It does not rotate anything. To take access away, rotate the channel (see [Admin](./admin)).

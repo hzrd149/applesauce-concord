@@ -13,6 +13,8 @@
 - Community startup and live rotation checks preserve a newer held epoch when older saved history reveals an
   intermediate rotation, keeping recent channel messages available.
 - `ConcordClient.joinByLink` ignores unauthenticated relay events when selecting the current invite or revocation.
+- Direct Invite delivery now authenticates recipient relay lists and resolves equal-timestamp lists consistently before
+  choosing inbox relays.
 - Communities now follow `admin.editMetadata({ relays })` reactively, updating persisted relay snapshots, new invite
   bundles, connection status, and public/private channel transport.
 - `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers
