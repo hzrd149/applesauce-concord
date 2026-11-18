@@ -4,6 +4,8 @@
 
 ### Added
 
+- Community and channel `editMessage` and `replyToThread` accept custom emoji definitions, including thread reply
+  drafts.
 - `ConcordCommunity.relays$` exposes the current transport relay set, including extra relays and migration overlap.
 - `decryptionCache` lets clients reuse decrypted Community and Invite Lists across sessions, with optional cache support
   on list casts and unlock helpers.

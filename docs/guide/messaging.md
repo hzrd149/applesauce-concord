@@ -162,9 +162,11 @@ its `sendMessage` takes one object `{ text, replyTo, files, emojis, subject, onU
 - `sendMessage(channelId, text, replyTo?, files?, emojis?, options?)`: a kind 9 message. `replyTo` makes it an inline
   reply, `files` are attachments, `emojis` are custom emoji, and `options.subject` makes it a titled forum post.
 - `sendMessage(channelId, text, options)`: the same, with an options object as the third argument.
-- `replyToThread(channelId, parent, text)`: a threaded reply to a root, message or reply.
+- `replyToThread(channelId, parent, text, emojis?)`: a threaded reply to a root, message or reply, with optional custom
+  emoji.
 - `react(channelId, target, reaction)`: a reaction, as a string or a custom emoji.
-- `editMessage(channelId, target, text)`: an edit of your own message (pass the message or its id).
+- `editMessage(channelId, target, text, emojis?)`: an edit of your own message (pass the message or its id), with
+  optional custom emoji definitions for the replacement body.
 - `deleteMessage(channelId, target)`: a delete. Deleting someone else's message needs `MANAGE_MESSAGES` and a higher
   rank.
 - `sendEvent(channelId, template, opts?)`: any event template or factory result; returns the new rumor id.
@@ -242,7 +244,8 @@ Good to know:
 
 - `send()` clears the draft only if it was not edited while sending, so text typed during an upload is kept. If the send
   fails, the draft stays.
-- Thread reply drafts send through `replyToThread`, which takes text only; `send()` rejects one with attachments.
+- Thread reply drafts send text and custom emoji through `replyToThread`; `send()` rejects attachments, reply parents
+  and subjects.
 - Drafts are stored as plaintext on the device; they are encrypted only when sent.
 - Saving the same attachment again does not rewrite it, so saving on every keystroke is fine.
 

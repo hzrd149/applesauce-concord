@@ -2141,9 +2141,9 @@ export class ConcordCommunity {
     return this.messaging.sendThread(channelId, title, body);
   }
 
-  /** Reply to a channel thread with a NIP-22 kind 1111 comment. */
-  replyToThread(channelId: string, parent: Rumor, body: string): Promise<void> {
-    return this.messaging.replyToThread(channelId, parent, body);
+  /** Reply to a channel thread with a NIP-22 kind 1111 comment and optional custom emoji definitions. */
+  replyToThread(channelId: string, parent: Rumor, body: string, emojis?: Emoji[]): Promise<void> {
+    return this.messaging.replyToThread(channelId, parent, body, emojis);
   }
 
   /** React to a message with an emoji or a custom emoji reference. */
@@ -2151,9 +2151,14 @@ export class ConcordCommunity {
     return this.messaging.react(channelId, target, reaction);
   }
 
-  /** Publish a replacement body for one of our own messages; `target` is the rumor or its id. */
-  editMessage(channelId: string, target: string | Pick<Rumor, "id" | "kind">, text: string): Promise<void> {
-    return this.messaging.editMessage(channelId, target, text);
+  /** Publish a replacement body with optional custom emoji definitions; `target` is our message rumor or its id. */
+  editMessage(
+    channelId: string,
+    target: string | Pick<Rumor, "id" | "kind">,
+    text: string,
+    emojis?: Emoji[],
+  ): Promise<void> {
+    return this.messaging.editMessage(channelId, target, text, emojis);
   }
 
   /**

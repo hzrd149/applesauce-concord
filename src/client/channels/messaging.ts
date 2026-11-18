@@ -8,6 +8,7 @@ import { ChatMessageFactory, CommentFactory, ReactionFactory } from "applesauce-
 import { DeleteFactory, type Emoji } from "applesauce-core/factories";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import { ensureKTag } from "applesauce-core/helpers/factory";
+import { includeEmojis } from "applesauce-core/operations/content";
 
 import { assertSubject } from "../../helpers/caps.ts";
 import type { AttachmentEncryption, MediaAttachment } from "../../helpers/imeta.ts";
@@ -165,9 +166,9 @@ export class CommunityMessaging {
     return this.sendMessage(channelId, body, { subject: title });
   }
 
-  /** Reply to a channel thread with a NIP-22 kind 1111 comment. */
-  replyToThread(channelId: string, parent: Rumor, body: string): Promise<void> {
-    return this.publishBound(channelId, () => CommentFactory.create(parent, body));
+  /** Reply to a channel thread with a NIP-22 kind 1111 comment and optional custom emoji definitions. */
+  replyToThread(channelId: string, parent: Rumor, body: string, emojis?: Emoji[]): Promise<void> {
+    return this.publishBound(channelId, () => CommentFactory.create(parent, body, { emojis }));
   }
 
   /** React to a message with an emoji or a custom emoji reference. */
@@ -178,8 +179,14 @@ export class CommunityMessaging {
   /** Publish a replacement body for one of our own messages. `target` is the message rumor or its id. The edit's
    *  `k` tag names the target's kind (9, 1111, or 11 for a legacy root) when known: the rumor's own kind, or for a
    *  bare id the kind of the retained message in the channel store (no `k` when it is not retained). Receivers never
-   *  require `k`. Readers apply the edit; the original rumor remains on relays. */
-  editMessage(channelId: string, target: string | Pick<Rumor, "id" | "kind">, text: string): Promise<void> {
+   *  require `k`. Readers apply the edit; the original rumor remains on relays. Optional emoji definitions describe
+   *  custom emoji used in the replacement body. */
+  editMessage(
+    channelId: string,
+    target: string | Pick<Rumor, "id" | "kind">,
+    text: string,
+    emojis?: Emoji[],
+  ): Promise<void> {
     return this.publishBound(channelId, async () => {
       const id = typeof target === "string" ? target : target.id;
       const original = await this.host.channelRumor(channelId, id);
@@ -187,7 +194,7 @@ export class CommunityMessaging {
         throw new Error("Message belongs to another channel");
       }
       const kind = typeof target === "string" ? original?.kind : target.kind;
-      const template = await EditFactory.create(id, text, kind);
+      const template = await includeEmojis(emojis)(await EditFactory.create(id, text, kind));
       // The edit expires with the message it replaces (Armada does the same).
       const expiration = original?.tags.find((tag) => tag[0] === "expiration")?.[1];
       return expiration ? { ...template, tags: [...template.tags, ["expiration", expiration]] } : template;

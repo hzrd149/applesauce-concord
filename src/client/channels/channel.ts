@@ -131,12 +131,12 @@ export class ConcordChannel {
   }
 
   private async sendThreadReply(threadId: string, draft: Readonly<ConcordMessageDraft>): Promise<void> {
-    if (draft.files?.length || draft.replyTo || draft.subject !== undefined || draft.emojis?.length) {
-      throw new Error("Thread reply drafts support text only");
+    if (draft.files?.length || draft.replyTo || draft.subject !== undefined) {
+      throw new Error("Thread reply drafts support text and custom emoji only");
     }
     const parent = await this.rumorStore.getEvent(threadId);
     if (!parent) throw new Error("Thread root is not retained locally");
-    await this.replyToThread(parent, draft.text);
+    await this.replyToThread(parent, draft.text, draft.emojis && [...draft.emojis]);
   }
 
   /** Bind, seal and publish a custom rumor to this channel. */
@@ -145,10 +145,10 @@ export class ConcordChannel {
     return this.community.sendEvent(this.id, source);
   }
 
-  /** Publish a threaded reply. */
-  replyToThread(parent: Rumor, text: string): Promise<void> {
+  /** Publish a threaded reply with optional custom emoji definitions. */
+  replyToThread(parent: Rumor, text: string, emojis?: Emoji[]): Promise<void> {
     this.assertTarget(parent);
-    return this.community.replyToThread(this.id, parent, text);
+    return this.community.replyToThread(this.id, parent, text, emojis);
   }
 
   /** React to a message belonging to this channel. */
@@ -157,10 +157,10 @@ export class ConcordChannel {
     return this.community.react(this.id, target, reaction);
   }
 
-  /** Replace the text of a message belonging to this channel. */
-  editMessage(target: Rumor, text: string): Promise<void> {
+  /** Replace the text and optional custom emoji definitions of a message belonging to this channel. */
+  editMessage(target: Rumor, text: string, emojis?: Emoji[]): Promise<void> {
     this.assertTarget(target);
-    return this.community.editMessage(this.id, target, text);
+    return this.community.editMessage(this.id, target, text, emojis);
   }
 
   /** Request an author deletion or an authorized moderator deletion. */
