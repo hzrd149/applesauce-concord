@@ -83,7 +83,11 @@ publishes `llms.txt` and `llms-full.txt`.
 ## Development
 
 Run `deno install`, then `deno task check`, `deno task lint`, `deno fmt --check` and `deno task test`.
-`deno task release:check` runs every gate plus the docs build and a publish dry run.
+
+Tests run in four isolated workers, with operation and resource sanitizers enabled. Use `deno task test:unit` or
+`deno task test:e2e` for one layer, and append a file path or `--filter "text"` to `deno task test` for focused runs.
+Use `deno task test:serial` to diagnose timing issues without parallel workers. `deno task release:check` runs every
+gate plus the docs build and a publish dry run.
 
 ## License
 

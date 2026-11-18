@@ -23,7 +23,7 @@ import { VSK } from "../src/types.ts";
 import type { CommunityState, DecodedEvent, RumorTemplate } from "../src/types.ts";
 import { fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 /** A started client with one created community; the fake pool accepts everything until told otherwise. */
 async function running() {

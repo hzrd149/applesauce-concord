@@ -47,7 +47,7 @@ import { ConcordClient } from "../src/client/client.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { type FakeRelayPool, fakeRelayPool, Gate, ManualClock } from "../src/client/__tests__/test-utils.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 /** An owner's community on a fake pool, started with its genesis published and settled. */
 export async function ownerCommunity(
@@ -902,7 +902,9 @@ describe("ConcordCommunity setPins bootstrap", () => {
 
 /** Wait until no duty attempt is running on a community, then let the echo of its publication settle. */
 async function dutiesSettled(community: ConcordCommunity): Promise<void> {
-  await settle();
+  // Own-pin upkeep is armed on a zero-delay duty timer. A microtask drain alone
+  // cannot start it; yield to the timer before awaiting its tracked completion.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
   await (community as unknown as { duties: DutyScope }).duties.idle();
   await settle();
 }

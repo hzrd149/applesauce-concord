@@ -32,7 +32,8 @@
     "@scure/base": "npm:@scure/base@^2.4.0"
   },
   "tasks": {
-    "test": "deno test --allow-read=src,e2e --allow-env=DEBUG,TERM",
+    "test": "DENO_JOBS=4 deno test --parallel --allow-read=src,e2e --allow-env=DEBUG,TERM",
+    "test:serial": "deno test --allow-read=src,e2e --allow-env=DEBUG,TERM",
     "test:unit": "deno task test src/",
     "test:e2e": "deno task test e2e/",
     "check": "deno check src/ e2e/",

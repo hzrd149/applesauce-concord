@@ -25,7 +25,7 @@ import { getInviteBundle, INVITE_BUNDLE_KIND, parseInviteLink } from "../src/hel
 // package's own public parser (parseInviteLink) FIRST and inspects the
 // resulting bootstrapRelays array, never the raw URL string.
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 // A hostname that can never resolve to anything real — the phase's canary.
 // Substring-matched (never the exact normalized form) against serialized

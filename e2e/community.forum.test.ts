@@ -29,7 +29,7 @@ import { VSK } from "../src/types.ts";
 import { type FakeRelayPool, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 
 // The control fold + sync are debounced/async; let them run before asserting.
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 interface Fixture {
   community: ConcordCommunity;

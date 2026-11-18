@@ -27,10 +27,10 @@ import { deriveChannelKeys } from "../src/helpers/keys.ts";
 import { createCommunity } from "../src/helpers/community.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import type { JoinMaterial } from "../src/types.ts";
+import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 
 const OLD = "wss://old.test/";
 const NEW = "wss://new.test/";
-const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
 
 /** Separate storage per relay: a request can never accidentally see another relay's events. */
 function network(liveDelivery = true) {
@@ -243,6 +243,10 @@ describe("metadata relay migration", () => {
       await f.owner.sendMessage(privateId, "private after migration");
       await settle();
       for (const community of [member, fresh]) {
+        await waitFor(async () => {
+          const messages = await community.channelStore(privateId).getByFilters([{ kinds: [9] }]);
+          return messages.some((event) => event.content === "private after migration");
+        });
         const messages = await community.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);
         expect(messages.some((event) => event.content === "after migration")).toBe(true);
         const privateMessages = await community.channelStore(privateId).getByFilters([{ kinds: [9] }]);

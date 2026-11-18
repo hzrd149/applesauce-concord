@@ -27,11 +27,11 @@ import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnosti
 import { DutyScope } from "../../runtime/lifecycle.ts";
 import { fakeRelayPool, Gate, gatedSigner, ManualClock, type SignerGates } from "../../__tests__/test-utils.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 50));
+import { settle, waitFor } from "../../__tests__/settle.ts";
 
 /** Poll `ready` in real time (at most 2 s). */
 async function until(ready: () => boolean): Promise<void> {
-  for (let i = 0; i < 100 && !ready(); i++) await new Promise((r) => setTimeout(r, 20));
+  await waitFor(ready, 2_000);
   expect(ready()).toBe(true);
 }
 

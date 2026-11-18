@@ -33,7 +33,7 @@ import {
   VOICE_PRESENCE_JOINED_EXAMPLE,
 } from "../src/__tests__/cord-wire-fixtures.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 /** A captured filter — the shape `servingPool`'s `subscription`/`request` receive. */
 type CapturedFilter = { kinds?: number[]; authors?: string[]; since?: number; until?: number };

@@ -36,8 +36,8 @@ import {
 } from "../../../helpers/community-list-wire.ts";
 import { mergeCommunities } from "../../../helpers/community-list.ts";
 
-/** A short real-time pause for background work to finish. */
-export const settle: () => Promise<unknown> = () => new Promise((r) => setTimeout(r, 200));
+import { settle, waitFor } from "../../__tests__/settle.ts";
+export { settle };
 /** A longer pause that outlasts the auto-save debounce. */
 export const settleFlush: () => Promise<unknown> = () => new Promise((r) => setTimeout(r, 700));
 
@@ -227,7 +227,7 @@ export const entriesOf = (materials: JoinMaterial[]): CommunityListCommunity[] =
 
 /** Poll `ready` in real time (at most 2 s). */
 export async function until(ready: () => boolean): Promise<void> {
-  for (let i = 0; i < 100 && !ready(); i++) await new Promise((r) => setTimeout(r, 20));
+  await waitFor(ready, 2_000);
   expect(ready()).toBe(true);
 }
 

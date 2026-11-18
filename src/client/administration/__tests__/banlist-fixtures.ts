@@ -22,10 +22,8 @@ import { DutyScope } from "../../runtime/lifecycle.ts";
 import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { type FakeRelayPool, fakeRelayPool, ManualClock } from "../../__tests__/test-utils.ts";
 
-/** Wait long enough for the fake pool's asynchronous delivery and the folds to settle. */
-export function settle(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 200));
-}
+import { settle } from "../../__tests__/settle.ts";
+export { settle };
 
 /** An owner's community on a fake pool, started with its genesis published and settled. */
 export interface OwnerEngine {
