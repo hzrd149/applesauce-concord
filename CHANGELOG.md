@@ -19,7 +19,6 @@
 
 - Control edition APIs now use `EditionVersion`: safe counters remain numbers and larger counters are exact decimal
   strings, so use `BigInt(version)` for arithmetic across the full range.
-
 - `Role` now covers both legacy positions and Roles v2 rank keys; narrow the role before reading `position` or `scope`,
   and publish Roles v2 Control edits through `community.admin` rather than `publishToPlane`.
 - Community and private-channel `start()` and `"live"` now mean current authority and ongoing synchronization are ready,
@@ -36,6 +35,7 @@
 
 ### Fixed
 
+- Verified stream events remain readable when their signed rumor omits its ID.
 - `admin.refound()` recognizes its own received rotation and resumes pending publication without mistaking that progress
   for a competing state change.
 - Community rekey checks reuse successful signer decryptions within the client session without reusing authority

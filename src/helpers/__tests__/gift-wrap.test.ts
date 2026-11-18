@@ -6,12 +6,12 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
-import { getEventHash } from "applesauce-core/helpers/event";
+import { finalizeEvent, getEventHash } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 
-import { giftWrap } from "../../operations/gift-wrap.ts";
-import { decodeWrapCached, getDecodedWrap, getSealRumor, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
+import { giftWrap, rewrapSeal } from "../../operations/gift-wrap.ts";
+import { decodeWrap, decodeWrapCached, getDecodedWrap, getSealRumor, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
 
 // DecodedWrapSymbol is not exported from gift-wrap.ts, but it's registered via
 // Symbol.for, so the same symbol is retrievable from the global registry.
@@ -113,6 +113,28 @@ describe("getSealRumor", () => {
   it("returns a well-formed rumor whose id matches its hash", () => {
     const rumor = rumorOf({});
     expect(getSealRumor(sealOf(rumor), convKey)).toEqual(rumor);
+  });
+
+  it("recomputes an omitted ID without changing a seal rewrapped into another epoch (CORD-01)", () => {
+    const actor = generateSecretKey();
+    const unsigned = {
+      kind: 3308,
+      pubkey: getPublicKey(actor),
+      content: "{}",
+      tags: [["ev", "2"]],
+      created_at: 1_700_000_000,
+    };
+    const content = JSON.stringify(unsigned, null, 2);
+    const seal = finalizeEvent(
+      { kind: PLAINTEXT_SEAL_KIND, content, tags: [], created_at: unsigned.created_at },
+      actor,
+    );
+    const nextKey = generateSecretKey();
+    const opened = decodeWrap(rewrapSeal(seal, generateSecretKey(), nextKey), nextKey);
+    expect(opened?.rumor.id).toBe(getEventHash(unsigned));
+    expect(opened?.seal?.content).toBe(content);
+    expect(opened?.seal?.sig).toBe(seal.sig);
+    expect(getSealRumor(sealOf({ ...rumorOf({}), id: null }), convKey)).toBeNull();
   });
 
   it("rejects malformed rumor shapes instead of handing them to folds", () => {
