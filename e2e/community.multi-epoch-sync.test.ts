@@ -112,18 +112,34 @@ async function fixture(withHistoricalRotation = false, withFollowingRotation = f
   return { current, reader, database, oldKeys, historicalWraps, generalId: genesis.generalChannelId };
 }
 
-type Failure = "none" | "silent-negentropy" | "silent-request" | "failed-negentropy";
+type Failure =
+  | "none"
+  | "silent-negentropy"
+  | "silent-request"
+  | "failed-negentropy"
+  | "failed-request"
+  | "silent-supported"
+  | "silent-limitations";
 
 /** Real sync loader over controlled relay methods; completion/fallback logic is not mocked. */
-function transport(database: EventMemory, failure: Failure = "none") {
+function transport(
+  database: EventMemory,
+  failure: Failure = "none",
+  affected: { relays?: string[]; authors?: string[] } = {},
+) {
   const calls: { relay: string; method: string; authors: string[] }[] = [];
   const live = new Subject<NostrEvent>();
+  let liveOpened = 0;
   let active = 0;
   let transferred = 0;
   const missing = (filters: Filter[]) => database.getByFilters(filters);
   const pool = {
     status$: new BehaviorSubject({ [HEALTHY]: { connected: true }, [SLOW]: { connected: true } }),
     relay: (url: string) => {
+      const affectedRelay = (affected.relays ?? [SLOW]).includes(url);
+      const fails = (filters: Filter[]) =>
+        affectedRelay &&
+        (!affected.authors || filters.some((f) => f.authors?.some((author) => affected.authors!.includes(author))));
       const record = <T>(method: string, filters: Filter[], source: () => Observable<T>) =>
         defer(() => {
           calls.push({ relay: url, method, authors: filters.flatMap((f) => f.authors ?? []) });
@@ -132,12 +148,22 @@ function transport(database: EventMemory, failure: Failure = "none") {
         });
       return {
         url,
-        getSupported: async () => url === SLOW && failure === "silent-request" ? null : [77],
-        getLimitations: async () => null,
+        getSupported: async () => {
+          calls.push({ relay: url, method: "supported", authors: [] });
+          if (affectedRelay && failure === "silent-supported") return await new Promise<never>(() => {});
+          return affectedRelay && failure === "silent-request" ? null : [77];
+        },
+        getLimitations: async () => {
+          calls.push({ relay: url, method: "limitations", authors: [] });
+          if (affectedRelay && failure === "silent-limitations") return await new Promise<never>(() => {});
+          return null;
+        },
         sync: (store: EventStore, filter: Filter) =>
           record("negentropy", [filter], () => {
-            if (url === SLOW && failure === "silent-negentropy") return NEVER;
-            if (url === SLOW && failure === "failed-negentropy") throw new Error("negentropy refused");
+            if (fails([filter]) && failure === "silent-negentropy") return NEVER;
+            if (fails([filter]) && (failure === "failed-negentropy" || failure === "failed-request")) {
+              throw new Error("negentropy refused");
+            }
             return from(missing([filter]).filter((event) => !store.hasEvent(event.id))).pipe(
               tap(() => transferred++),
               map((event) => ({ type: "received" as const, from: url, event })),
@@ -147,15 +173,19 @@ function transport(database: EventMemory, failure: Failure = "none") {
           record(
             "request",
             filters,
-            () =>
-              url === SLOW && (failure === "silent-request" || failure === "silent-negentropy")
-                ? NEVER
-                : from(missing(filters)),
+            () => {
+              if (fails(filters) && (failure === "silent-request" || failure === "silent-negentropy")) return NEVER;
+              if (fails(filters) && failure === "failed-request") throw new Error("request refused");
+              return from(missing(filters));
+            },
           ),
       };
     },
     subscription: (_relays: string[], filters: Filter | Filter[]) =>
-      live.pipe(
+      defer(() => {
+        liveOpened++;
+        return live;
+      }).pipe(
         filter((event) =>
           (Array.isArray(filters) ? filters : [filters]).some((f) =>
             (!f.authors || f.authors.includes(event.pubkey)) && (!f.kinds || f.kinds.includes(event.kind))
@@ -166,7 +196,14 @@ function transport(database: EventMemory, failure: Failure = "none") {
     publish: async () => [],
     request: () => EMPTY,
   };
-  return { pool: pool as unknown as RelayPool, calls, live, active: () => active, transferred: () => transferred };
+  return {
+    pool: pool as unknown as RelayPool,
+    calls,
+    live,
+    liveOpened: () => liveOpened,
+    active: () => active,
+    transferred: () => transferred,
+  };
 }
 
 async function open(
@@ -334,6 +371,126 @@ for (const failure of ["silent-negentropy", "silent-request", "failed-negentropy
       if (failure !== "silent-request") {
         expect(net.calls.some((call) => call.relay === SLOW && call.method === "request")).toBe(true);
       }
+    } finally {
+      opened.dispose();
+      time.restore();
+    }
+  });
+}
+
+for (const failure of ["silent-negentropy", "silent-request"] as const) {
+  it(`multi-epoch disposal: cancels stalled historical ${failure} without opening live`, async () => {
+    const f = await fixture();
+    const historicalChannel = deriveConcordKeys(f.oldKeys.material, [{
+      channel_id: f.generalId,
+      name: "general",
+      private: false,
+    }]).channels.get(f.generalId)!.pk;
+    const net = transport(f.database, failure, { relays: [HEALTHY, SLOW], authors: [historicalChannel] });
+    const opened = await open(f, net);
+    const time = new FakeTime();
+    try {
+      let settled = false;
+      const start = opened.community.start().then(() => settled = true);
+      const method = failure === "silent-negentropy" ? "negentropy" : "request";
+      const historicalOperationsStarted = () =>
+        net.active() === 2 &&
+        [HEALTHY, SLOW].every((relay) =>
+          net.calls.some((call) =>
+            call.relay === relay && call.method === method && call.authors.includes(historicalChannel)
+          )
+        );
+      // Reach the actual stalled historical channel operation, after core decoding.
+      for (let second = 0; second < 5 && !historicalOperationsStarted(); second++) await time.tickAsync(1000);
+      for (const relay of [HEALTHY, SLOW]) {
+        expect(
+          net.calls.some((call) =>
+            call.relay === relay && call.method === method && call.authors.includes(historicalChannel)
+          ),
+        ).toBe(true);
+      }
+      expect(net.active()).toBe(2);
+      expect((await opened.community.controlStore.getByFilters([{}])).length).toBeGreaterThan(0);
+      expect(settled).toBe(false);
+      expect(opened.community.phase$.value).toBe("syncing");
+      expect(net.liveOpened()).toBe(0);
+
+      opened.dispose();
+      expect(net.active(), "dispose must unsubscribe the stalled transport immediately").toBe(0);
+      await time.tickAsync(0);
+      expect(settled, "cancellation must settle start without waiting for a relay timeout").toBe(true);
+      await start;
+      const callsAtDisposal = net.calls.length;
+      await time.tickAsync(120_000);
+      expect(net.calls.length, "cancelled timeouts must not start fallback or tip operations").toBe(callsAtDisposal);
+      expect(net.calls.some((call) => call.authors.includes(f.current.control_pk!))).toBe(false);
+      expect(net.liveOpened()).toBe(0);
+      expect(opened.community.error$.value).toBeNull();
+    } finally {
+      opened.dispose();
+      time.restore();
+    }
+  });
+}
+
+for (const failure of ["failed-request", "silent-negentropy"] as const) {
+  it(`multi-epoch startup: all relays ${failure} at the tip ends in error, not live`, async () => {
+    const f = await fixture();
+    const net = transport(f.database, failure, {
+      relays: [HEALTHY, SLOW],
+      authors: [f.current.control_pk!],
+    });
+    const opened = await open(f, net);
+    const time = new FakeTime();
+    try {
+      let settled = false;
+      const start = opened.community.start().then(() => settled = true);
+      for (let second = 0; second < 65 && !settled; second++) await time.tickAsync(1000);
+      expect(settled, "all failed relays must settle the full startup").toBe(true);
+      await start;
+      const messages = await opened.community.channelStore(f.generalId).getByFilters([{ kinds: [9] }]);
+      expect(messages.map((event) => event.content)).toContain("historical message");
+      expect(messages.map((event) => event.content)).not.toContain(TIP_MESSAGE);
+      for (const relay of [HEALTHY, SLOW]) {
+        expect(
+          net.calls.some((call) =>
+            call.relay === relay && call.method === "request" && call.authors.includes(f.current.control_pk!)
+          ),
+        ).toBe(true);
+      }
+      expect(opened.community.phase$.value).toBe("error");
+      expect(opened.community.error$.value).toContain("History synchronization failed: no relay completed");
+      expect(net.active()).toBe(0);
+      expect(net.liveOpened()).toBe(0);
+      const callsAtFailure = net.calls.length;
+      await time.tickAsync(120_000);
+      expect(net.calls.length).toBe(callsAtFailure);
+      expect(opened.community.phase$.value).toBe("error");
+      expect(net.liveOpened()).toBe(0);
+    } finally {
+      opened.dispose();
+      time.restore();
+    }
+  });
+}
+
+for (const failure of ["silent-supported", "silent-limitations"] as const) {
+  it(`multi-epoch startup: stalled peer ${failure} discovery cannot block healthy-peer full startup`, async () => {
+    const f = await fixture();
+    const net = transport(f.database, failure);
+    const opened = await open(f, net);
+    const time = new FakeTime();
+    try {
+      let settled = false;
+      const start = opened.community.start().then(() => settled = true);
+      for (let second = 0; second < 130 && !settled; second++) await time.tickAsync(1000);
+      expect(settled, "NIP-11 discovery must be bounded across every historical and tip batch").toBe(true);
+      await start;
+      await expectTip(opened.community, f.generalId);
+      const discovery = failure === "silent-supported" ? "supported" : "limitations";
+      expect(net.calls.filter((call) => call.relay === SLOW && call.method === discovery).length).toBeGreaterThan(0);
+      expect(net.active()).toBe(0);
+      expect(net.liveOpened()).toBeGreaterThan(0);
     } finally {
       opened.dispose();
       time.restore();
