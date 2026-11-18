@@ -57,8 +57,7 @@ import { decodeWrap } from "../src/helpers/gift-wrap.ts";
 
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 
-// The control fold + sync are debounced/async; let them run before asserting.
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 
 // Every relay in the request acks ok:true — the default "everyone is listening"
 // shape, satisfying refound()'s per-wrap majority gate (D-11) for any relay count.
@@ -411,7 +410,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       .timeline([{ kinds: [kinds.ChatMessage] }])
       .subscribe((m) => (messages = m));
     await community.sendMessage(general!.channel_id, "hello world");
-    await settle();
+    await waitFor(() => messages.some((m) => m.content === "hello world" && m.pubkey === pubkey));
     expect(messages.some((m) => m.content === "hello world" && m.pubkey === pubkey)).toBe(true);
 
     sub.unsubscribe();
@@ -460,7 +459,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       .timeline([{ kinds: [kinds.ChatMessage] }])
       .subscribe((m) => (messages = m));
     await community.sendMessage(channelId, "secret hello");
-    await settle();
+    await waitFor(() => messages.some((m) => m.content === "secret hello"));
     expect(messages.some((m) => m.content === "secret hello")).toBe(true);
 
     // Rotate the channel key (its own epoch 1 → 2, independent of the community root).
@@ -811,7 +810,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       .timeline([{ kinds: [kinds.ChatMessage] }])
       .subscribe((m) => (messages = m));
     await expect(community.sendMessage(channelId, "granted hello")).resolves.toBeUndefined();
-    await settle();
+    await waitFor(() => messages.some((m) => m.content === "granted hello"));
     expect(messages.some((m) => m.content === "granted hello")).toBe(true);
 
     sub.unsubscribe();

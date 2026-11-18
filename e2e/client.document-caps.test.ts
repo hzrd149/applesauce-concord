@@ -26,7 +26,7 @@ import { CORD_ROUND_TRIP_SENTENCE } from "../src/__tests__/cord-wire-fixtures.ts
 import type { InviteListInvite, JoinMaterial } from "../src/types.ts";
 import { communityListMirrorKey } from "../src/client/storage/key-value/keys.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 // A RelayPool stand-in whose per-relay methods are inert (no sockets) — every fetch
 // (`request`) completes empty, and `publish` records every event so the suite can decrypt

@@ -28,7 +28,7 @@ import {
 } from "../src/client/__tests__/test-utils.ts";
 import { harness, settle as settleLong, until, vault } from "../src/client/community-list/__tests__/client-fixtures.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 const SLOT = "expiration-purge";
 const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 

@@ -41,7 +41,7 @@ import {
   ManualClock,
 } from "../src/client/__tests__/test-utils.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 /** An owner's community on a fake pool, started with its genesis published and settled. */
 async function ownerCommunity(options: Partial<ConcordCommunityOptions> = {}): Promise<{

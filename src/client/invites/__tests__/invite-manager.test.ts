@@ -14,7 +14,7 @@ import { buildInviteLink, newInviteToken } from "../../../helpers/invite-bundle.
 import { INVITE_LIST_KIND } from "../../../helpers/invite-list.ts";
 import { fakeRelayPool } from "../../__tests__/test-utils.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 50));
+import { settle } from "../../__tests__/settle.ts";
 
 function link(): ConcordInviteLink {
   const linkSk = generateSecretKey();

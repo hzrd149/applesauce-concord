@@ -85,7 +85,7 @@ describe("DiagnosticsSink (FND-04, D-07)", () => {
   });
 });
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 /**
  * Serializes everything a diagnostic carries, so a secret anywhere in it shows up: every own property (enumerable or

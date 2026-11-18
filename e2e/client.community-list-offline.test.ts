@@ -46,7 +46,7 @@ import { buildInviteBundle, buildInviteLink, newInviteToken } from "../src/helpe
 import { InviteBundleFactory } from "../src/factories/invite-bundle.ts";
 import { communityListMirrorKey } from "../src/client/storage/key-value/keys.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 const settleFlush = () => new Promise((r) => setTimeout(r, 700));
 
 const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
@@ -444,7 +444,7 @@ const entriesOf = (materials: JoinMaterial[]) =>
 
 /** Poll `ready` in real time (at most 2 s). */
 async function until(ready: () => boolean): Promise<void> {
-  for (let i = 0; i < 100 && !ready(); i++) await new Promise((r) => setTimeout(r, 20));
+  await waitFor(ready, 2_000);
   expect(ready()).toBe(true);
 }
 

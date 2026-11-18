@@ -18,7 +18,7 @@ import { createLegacyCommunity, genesisControlWraps } from "../src/helpers/__tes
 import { fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 import type { ChannelKey, InviteBundle } from "../src/types.ts";
 
-const settle = () => new Promise((r) => setTimeout(r, 200));
+import { settle } from "../src/client/__tests__/settle.ts";
 
 /** A community the test user has not joined, and a Direct Invite wrap for it addressed to `recipient`. */
 async function directInvite(recipient: string, channels: ChannelKey[] = []) {
