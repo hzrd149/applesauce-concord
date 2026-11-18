@@ -2,45 +2,42 @@
 
 ## Unreleased
 
-### Fixed
-
-- `ConcordClient` restores newer Community List memberships into current community engines and prevents historical
-  removals from deleting a reinvited membership or its persisted data.
-
 ## 0.2.0 - 2026-11-18
 
 ### Added
 
-- Community and channel `editMessage` and `replyToThread` accept custom emoji definitions, including thread reply
+- Community and channel `editMessage` and `replyToThread` now accept custom emoji definitions, including thread reply
   drafts.
-- `ConcordCommunity.privateChannelStatus$` exposes sync, connection, epoch and error snapshots for spawned private
+- `ConcordCommunity.privateChannelStatus$` exposes sync, connection, epoch and error snapshots for active private
   channels.
-- `channel.media.load` and `community.media.readImage` verify encrypted downloads with optional partitioned ciphertext
-  caching through `mediaFactory` and explicit download policy through `mediaTransport`.
+- `channel.media.load` and `community.media.readImage` verify encrypted downloads, with optional encrypted caching
+  through `mediaFactory` and download policies through `mediaTransport`.
 - `client.retryStorageCleanup()` and `community.retryStorageCleanup()` retry failed local deletions while preventing
   affected storage from reopening.
 - `ConcordCommunity.relays$` exposes the current transport relay set, including extra relays and migration overlap.
 - `decryptionCache` lets clients reuse decrypted Community and Invite Lists across sessions, with optional cache support
   on list casts and unlock helpers.
 
-### Fixed
-
-- Community startup and live rotation checks preserve a newer held epoch when older saved history reveals an
-  intermediate rotation, keeping recent channel messages available.
-- `ConcordClient.joinByLink` ignores unauthenticated relay events when selecting the current invite or revocation.
-- Direct Invite delivery now authenticates recipient relay lists and resolves equal-timestamp lists consistently before
-  choosing inbox relays.
-- `ConcordClient.joinByLink()` now allows time for relay authentication approval without losing its network timeout.
-- Private-channel `status$` releases relay status observers on unsubscribe and disposal, including late subscriptions.
-- Communities now follow `admin.editMetadata({ relays })` reactively, updating persisted relay snapshots, new invite
-  bundles, connection status, and public/private channel transport.
-- `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers
-  unpublished membership and key-material updates.
-
 ### Changed
 
-- Leaving or losing a private channel, deleting it, or making it public now erases its private cached messages and media
-  instead of retaining that history until community leave.
+- Leaving or losing access to a private channel, deleting it, or making it public now erases its cached messages and
+  media instead of retaining them until community leave.
+
+### Fixed
+
+- `ConcordClient` restores newer Community List memberships without letting older removals delete reinvited memberships
+  or their saved data.
+- Community startup and live key rotation preserve newer keys when loading older history, keeping recent channel
+  messages available.
+- `ConcordClient.joinByLink()` rejects unauthenticated invite and revocation events and allows time for relay
+  authentication approval.
+- Direct Invite delivery verifies recipient relay lists and consistently selects between lists with the same timestamp.
+- Private-channel `status$` releases relay observers on unsubscribe and disposal, including subscriptions made after
+  disposal.
+- `admin.editMetadata({ relays })` updates community and channel connections, saved relay settings, connection status
+  and new invite bundles reactively.
+- `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers
+  unsaved membership and key updates.
 
 ## 0.1.0 - 2026-11-17
 
