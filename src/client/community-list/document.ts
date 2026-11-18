@@ -18,6 +18,19 @@ import {
 import type { CommunityListCommunity, CommunityTombstone, JoinMaterial } from "../../types.ts";
 import type { ConcordCommunityListStatus } from "./sync.ts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import { encodeCommunityListFragment } from "../../helpers/community-list-wire.ts";
+
+/** Compare publishable membership content (CORD-02 §8), ignoring local-only recovery fields and empty defaults. */
+export function documentFingerprint(entries: CommunityListCommunity[], tombstones: CommunityTombstone[]): string {
+  // A tombstone already communicates the leave; pruning its dead entry does not owe another publication.
+  entries = entries.filter((entry) => isCommunityLive(entries, tombstones, entry.community_id));
+  try {
+    return encodeCommunityListFragment({ frags: 1, entries, tombstones });
+  } catch {
+    // Legacy mirrors may contain unconstructable entries; comparison must not prevent restoring their healthy peers.
+    return canonicalJson({ entries, tombstones });
+  }
+}
 
 /** Parse a mirror payload, migrating the legacy format (a bare `JoinMaterial[]` — a membership
  *  set with no `added_at` and no tombstones) in place. Legacy memberships seed `added_at: 0` so

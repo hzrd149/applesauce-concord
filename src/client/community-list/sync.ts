@@ -1,5 +1,7 @@
 // CORD-02 §8: authenticated fragment ingest and serialized read-modify-write publication.
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
+import { decryptListContent } from "../../helpers/list-decryption.ts";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import type { ISigner } from "applesauce-signers";
 import { BehaviorSubject, type Observable } from "rxjs";
@@ -37,6 +39,8 @@ export interface ConcordCommunityListStatus {
 
 /** Options for {@link ConcordCommunityListSync}. */
 export interface ConcordCommunityListSyncOptions {
+  /** Optional plaintext cache keyed by event id; consulted only when unlocking is requested. */
+  decryptionCache?: EncryptedContentCache;
   /** Refuse writes and repacks until a completed read is recorded ({@link ConcordCommunityListSync.markReadComplete})
    *  and the newest held declaration is decrypted; fragments held from before the last
    *  {@link ConcordCommunityListSync.beginRead} are not evidence on their own, and a write stops before its next
@@ -118,6 +122,7 @@ export class ConcordCommunityListSync {
    */
   readonly locked$: Observable<boolean> = this.lockedSubject.asObservable();
   private readonly persist: ConcordCommunityListSyncOptions["persist"];
+  private readonly decryptionCache: EncryptedContentCache | undefined;
   private readonly onDiagnostic: ConcordCommunityListSyncOptions["onDiagnostic"];
   /** The newest persist call, awaited before a fragment is published (D-08). */
   private persisted: Promise<void> = Promise.resolve();
@@ -135,6 +140,7 @@ export class ConcordCommunityListSync {
   ) {
     this.requireCompletedRead = options.requireCompletedRead ?? false;
     this.persist = options.persist;
+    this.decryptionCache = options.decryptionCache;
     this.onDiagnostic = options.onDiagnostic;
     this.statusSubject = new BehaviorSubject(this.status);
     this.status$ = this.statusSubject.asObservable();
@@ -249,7 +255,14 @@ export class ConcordCommunityListSync {
     if (!unlock) return false;
     if (this.fragments.get(index)?.id === wire.id) return false;
     if (!this.signer.nip44) throw new Error("NIP-44 signer required");
-    const document = decodeCommunityListFragment(await this.signer.nip44.decrypt(wire.pubkey, wire.content));
+    const document = decodeCommunityListFragment(
+      await decryptListContent(
+        wire,
+        this.decryptionCache,
+        () => this.signer.nip44!.decrypt(wire.pubkey, wire.content),
+        decodeCommunityListFragment,
+      ),
+    );
     if (this.seen.get(index)?.id !== wire.id) return false;
     const accepts = this.fragments.receive({ index, id: wire.id, created_at: wire.created_at, document });
     this.refreshStatus();

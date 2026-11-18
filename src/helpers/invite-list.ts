@@ -20,8 +20,11 @@ import {
   type KnownEvent,
   type NostrEvent,
   notifyEventUpdate,
+  setHiddenContentCache,
   unlockHiddenContent,
 } from "applesauce-core/helpers";
+import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
+import { decryptListContent } from "./list-decryption.ts";
 import { getPublicKey } from "applesauce-core/helpers/keys";
 import { isHexKey } from "applesauce-core/helpers/string";
 
@@ -249,10 +252,16 @@ export function getInviteBundleLocator(invite: InviteListInvite): AddressPointer
   };
 }
 
-/** Unlocks and parses the self-encrypted invite list using the owning user's signer. */
-export async function unlockInviteList(event: NostrEvent, signer: HiddenContentSigner): Promise<ParsedInviteList> {
+/** Unlocks and parses the self-encrypted invite list using the owning user's signer.
+ * An optional plaintext cache reuses authenticated event ids across sessions; cache failures fall back to the signer. */
+export async function unlockInviteList(
+  event: NostrEvent,
+  signer: HiddenContentSigner,
+  cache?: EncryptedContentCache,
+): Promise<ParsedInviteList> {
   if (!isInviteListUnlocked(event)) {
-    await unlockHiddenContent(event, signer);
+    const plaintext = await decryptListContent(event, cache, () => unlockHiddenContent(event, signer), parseInviteList);
+    setHiddenContentCache(event, plaintext);
     notifyEventUpdate(event);
   }
   return getInviteList(event) ?? { entries: [], tombstones: [] };

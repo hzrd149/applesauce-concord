@@ -9,8 +9,11 @@ import {
   type KnownEvent,
   type NostrEvent,
   notifyEventUpdate,
+  setHiddenContentCache,
   unlockHiddenContent,
 } from "applesauce-core/helpers";
+import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
+import { decryptListContent } from "./list-decryption.ts";
 
 import type {
   ChannelKey,
@@ -532,13 +535,21 @@ export function getLiveCommunities(event: NostrEvent): CommunityListCommunity[] 
   return parsed && liveCommunities(parsed.entries, parsed.tombstones);
 }
 
-/** Unlocks and parses the self-encrypted community list using the owning user's signer. */
+/** Unlocks and parses the self-encrypted community list using the owning user's signer.
+ * An optional plaintext cache reuses authenticated event ids across sessions; cache failures fall back to the signer. */
 export async function unlockCommunityList(
   event: NostrEvent,
   signer: HiddenContentSigner,
+  cache?: EncryptedContentCache,
 ): Promise<ParsedCommunityList> {
   if (!isCommunityListUnlocked(event)) {
-    await unlockHiddenContent(event, signer);
+    const plaintext = await decryptListContent(
+      event,
+      cache,
+      () => unlockHiddenContent(event, signer),
+      parseCommunityList,
+    );
+    setHiddenContentCache(event, plaintext);
     notifyEventUpdate(event);
   }
   return getCommunityList(event) ?? { entries: [], tombstones: [] };

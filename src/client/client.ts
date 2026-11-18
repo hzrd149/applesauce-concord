@@ -45,6 +45,7 @@ import {
 import { type Debugger, EventStore, mapEventsToTimeline } from "applesauce-core";
 import { castEvent, castUser, type User } from "applesauce-core/casts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
 import { unixNow } from "applesauce-core/helpers/time";
 import { type RelayAuthHandler, RelayPool } from "applesauce-relay";
 import { createEventLoaderForStore, type UnifiedEventLoader } from "applesauce-loaders/loaders";
@@ -125,6 +126,9 @@ const COMMUNITY_LIST_FLUSH_DEBOUNCE_MS = 200;
 
 /** Options for constructing the multi-community {@link ConcordClient} manager. */
 export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
+  /** Optional plaintext cache for Community and Invite Lists, keyed by signed event id.
+   * Contains community keys and invite signing secrets. With autoUnlock off, cache reads wait for manual unlock. */
+  decryptionCache?: EncryptedContentCache;
   /** The logged-in user's signer. */
   signer: ISigner;
   /** The applesauce RelayPool used for all subscriptions/publishes. Defaults to a client-owned pool. */
@@ -315,7 +319,7 @@ export class ConcordClient {
    *  another device. NIP-44's random nonce means we must compare plaintext content, not ciphertext.
    *  Seeded to the empty-list fingerprint so a brand-new user (no communities, no remote list) never
    *  republishes an empty document on startup; a genuine local-only membership still differs. */
-  private publishedListFingerprint: string | null = canonicalJson({ entries: [], tombstones: [] });
+  private publishedListFingerprint: string | null = listDocument.documentFingerprint([], []);
   /** Resolves the first time the Community List cast is decrypted + reconciled (fingerprint seeded).
    *  `start()` awaits this before enabling the auto-save flush when the relay served a list, so an
    *  async (e.g. NIP-46 remote) signer's slow decrypt can't lose a race and clobber a newer remote
@@ -356,6 +360,7 @@ export class ConcordClient {
   /** List event ids we've already auto-unlocked — the cast re-emits several times per event
    *  (outbox/replaceable churn), so we prompt the user's signer at most once per event id. */
   private readonly autoUnlocked = new Set<string>();
+  private readonly decryptionCache: EncryptedContentCache | undefined;
   private started = false;
   private disposed = false; // D-32: dispose() is terminal; start() and list mutations then reject
   private listLifecycle = 0;
@@ -393,6 +398,7 @@ export class ConcordClient {
     this.diagnostics = new DiagnosticsSink(this.log);
     this.diagnostics$ = this.diagnostics.diagnostics$;
     this.signer = options.signer;
+    this.decryptionCache = options.decryptionCache;
     this.listSync = new ConcordCommunityListSync(this.signer, async (event) => {
       const auth = { waitForAuth: [this.pubkey], onAuthRequired: this.userOnAuthRequired };
       await publishListFragment(this.pool, this.transport(), event, auth);
@@ -400,6 +406,7 @@ export class ConcordClient {
       this.eventStore.add(event);
     }, {
       requireCompletedRead: true,
+      decryptionCache: options.decryptionCache,
       // The closure reads the store and the pubkey only when called; before start() there is no user to store for.
       persist: (snapshot) => {
         const pubkey = this.user$.value?.pubkey;
@@ -454,6 +461,7 @@ export class ConcordClient {
       extraRelays: this.extraRelaysOption,
       autoUnlock: this.autoUnlock,
       userOnAuthRequired: this.userOnAuthRequired,
+      decryptionCache: options.decryptionCache,
       getCommunity: (communityId) => this.getCommunity(communityId),
       onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
       logger: this.inviteLog,
@@ -1208,16 +1216,17 @@ export class ConcordClient {
 
   /** CORD-02 §8: every document mutation and mirror write shares one transaction lane.
    * Publication and engine restoration run outside it because their callbacks may enqueue writes. */
-  private mutateCommunityList<T>(work: () => Promise<T> | T): Promise<T> {
+  private mutateCommunityList<T>(work: () => Promise<T> | T, trackDirty = true): Promise<T> {
     this.invalidateCommunityListPublication();
     const transaction = this.communityListMutationTail.then(async () => {
       const before = this.communityListFingerprint();
+      const observed = canonicalJson({ entries: this.list, tombstones: this.tombstones });
       try {
         return await work();
       } finally {
         const after = this.communityListFingerprint();
-        if (after !== before) this.listChanged$.next();
-        if (after !== before && after !== this.publishedListFingerprint) this.markCommunityListDirty();
+        if (canonicalJson({ entries: this.list, tombstones: this.tombstones }) !== observed) this.listChanged$.next();
+        if (trackDirty && after !== before && after !== this.publishedListFingerprint) this.markCommunityListDirty();
       }
     });
     this.communityListMutationTail = transaction.then(() => undefined, () => undefined);
@@ -1232,7 +1241,7 @@ export class ConcordClient {
 
   /** Compare canonical membership plaintext independently of randomized ciphertext. */
   private communityListFingerprint(): string {
-    return canonicalJson({ entries: this.list, tombstones: this.tombstones });
+    return listDocument.documentFingerprint(this.list, this.tombstones);
   }
 
   /** Disposes one community engine and drops it from the aggregate. */
@@ -1313,7 +1322,7 @@ export class ConcordClient {
         this.tombstones = mergeCommunityTombstones(this.tombstones, mirror.tombstones);
         // Carry the mirror's document snapshot forward too (D-25), existing-first-then-new like `watchLists`.
         this.documentExtras = { ...this.documentExtras, ...mirror };
-      });
+      }, false);
     } catch (error) {
       this.diagnostics.report({ stage: "mirror-read", error });
     }
@@ -1389,10 +1398,11 @@ export class ConcordClient {
           // genuine local-only addition can still publish, but a save that would reproduce exactly
           // what the relay already holds is skipped. A self-published event echoing back here
           // re-seeds this to the same value → idempotent, no loop.
-          this.publishedListFingerprint = canonicalJson({
-            entries: mergeCommunities([], communities),
-            tombstones: mergeCommunityTombstones([], cast.tombstones ?? []),
-          });
+          this.publishedListFingerprint = listDocument.documentFingerprint(
+            mergeCommunities([], communities),
+            mergeCommunityTombstones([], cast.tombstones ?? []),
+          );
+          this.communityListDirty$.next(this.communityListFingerprint() !== this.publishedListFingerprint);
           this.signalListHydrated?.(); // release start()'s pre-auto-save wait now the relay copy is merged
         });
         void transaction.then(async () => {
@@ -1439,7 +1449,21 @@ export class ConcordClient {
       this.list = entries;
       this.tombstones = tombstones;
       this.documentExtras = extras;
-    });
+      // CORD-02 §8: only a complete, unlocked remote copy can distinguish hydration from an unpublished edit.
+      // Compare all material, not just membership liveness, so an unsaved key update survives a fresh client.
+      const knowledge = this.listSync.status.knowledge;
+      if (
+        !this.listSync.locked &&
+        (knowledge === "complete" ||
+          (knowledge === "confirmed-empty" && !this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)))
+      ) {
+        this.publishedListFingerprint = listDocument.documentFingerprint(
+          mergeCommunities([], remote.entries),
+          mergeCommunityTombstones([], remote.tombstones),
+        );
+        this.communityListDirty$.next(this.communityListFingerprint() !== this.publishedListFingerprint);
+      }
+    }, false);
     await this.reconcileCommunities();
   }
 
@@ -1449,12 +1473,11 @@ export class ConcordClient {
     if (!this.signer.nip44 || this.autoUnlocked.has(cast.id)) return;
     this.autoUnlocked.add(cast.id);
     const lifecycle = this.listLifecycle;
-    void cast.unlock(this.signer).catch((error) => {
+    void cast.unlock(this.signer, this.decryptionCache).catch((error) => {
       if (
         lifecycle !== this.listLifecycle ||
         this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)?.id !== cast.id
       ) return;
-      this.markCommunityListDirty();
       this.diagnostics.report({ stage: "community-list-unlock", error });
     });
   }

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- `decryptionCache` lets clients reuse decrypted Community and Invite Lists across sessions, with optional cache support
+  on list casts and unlock helpers.
+
+### Fixed
+
+- `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers
+  unpublished membership and key-material updates.
+
 ## 0.1.0 - 2026-11-17
 
 First public release for application integration and testing.

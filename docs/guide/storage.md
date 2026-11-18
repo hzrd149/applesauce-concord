@@ -30,6 +30,21 @@ holding its interface and the prebuilt stores:
   [Drafts](./messaging#drafts)).
 - `Media`: `ConcordUploader`.
 
+## Remembering list decryptions
+
+Pass an optional `decryptionCache` to `ConcordClient` to avoid asking the signer to decrypt unchanged Community and
+Invite Lists after reloads. It uses applesauce's `EncryptedContentCache` interface: `getItem(eventId)` returns plaintext
+or `null`, and `setItem(eventId, plaintext)` stores it. Protect this storage: it contains community keys and private
+invite signing keys. The app owns cache retention and clearing on logout.
+
+With `autoUnlock: false`, lists remain locked until explicitly unlocked, even when cached. Fragment unlocking and
+`client.invites.unlock()` use the configured cache; standalone list casts accept it as `.unlock(signer, cache)`, and
+`unlockCommunityList` / `unlockInviteList` accept it as their third argument. Cache failures fall back to ordinary
+decryption. Direct Invites retain their separate `giftWrapReceiverOptions.decryptionCache` setting.
+
+Restoring the membership mirror does not itself mark `communityListDirty$` true; the client compares it with the
+decrypted remote list to identify unpublished changes.
+
 ## Key/value storage
 
 `storage` is an async version of the Web Storage API, so anything that stores strings can back it: IndexedDB, Deno KV,

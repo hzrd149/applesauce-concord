@@ -596,7 +596,7 @@ export class CommunityListLane {
     } else {
       result = { recorded: true, cancelled: false, superseded: false };
     }
-    if (autoUnlock && ingested) {
+    if ((autoUnlock || sync.status.knowledge === "confirmed-empty") && ingested) {
       await this.unlockBody().catch((error) => {
         if (!this.isClosed) this.options.diagnostics.report({ stage: "fragment-reconcile", error });
       });
@@ -705,7 +705,11 @@ export class CommunityListLane {
       if (!current()) return "retired";
       // Fragments are replaceable: never re-sign content the relay already holds (NIP-44 nonces defeat ciphertext
       // comparison, so compare canonical plaintext).
-      if (fingerprint === host.published() && (sync.fragments.get(0) || (!entries.length && !tombstones.length))) {
+      if (
+        fingerprint === host.published() &&
+        ((sync.status.knowledge === "complete" && !sync.locked && sync.fragments.get(0)) ||
+          (!entries.length && !tombstones.length))
+      ) {
         sync.clearPending();
         host.markPublished(fingerprint);
         return "unchanged";
@@ -719,6 +723,8 @@ export class CommunityListLane {
       );
       // Extras first, merged arrays after (WIRE-09/D-23): a stale `entries` key in the extras can never win.
       const ids = changedCommunityIds(entries, tombstones, sync.fragments.document);
+      // An attempted save remains visibly owed if validation, signing or publication fails.
+      host.flagHeld();
       // D-31: a fragment that reached the store after the plan refuses the next fragment, as a retirement does.
       await sync.write({ ...extras, entries, tombstones }, ids, () => {
         if (!current() || !this.viewCurrent()) throw new ListPublicationRetiredError();

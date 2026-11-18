@@ -7,6 +7,7 @@
 // plaintext content actually changed.
 
 import { assertEnvelopeCap } from "../../helpers/caps.ts";
+import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
 import { type Debugger, type EventStore, mapEventsToStore } from "applesauce-core";
 import {
   BehaviorSubject,
@@ -94,6 +95,8 @@ export interface InviteListDiagnostic {
 
 /** Construction options for {@link ConcordInviteManager}. */
 export interface ConcordInviteManagerOptions {
+  /** Optional plaintext cache keyed by event id; includes private invite signing keys. */
+  decryptionCache?: EncryptedContentCache;
   /** The user's signer. NIP-44 is required to read and write the encrypted list. */
   signer: ISigner;
   /** Relay pool used for this manager's invite-list reads and publishes. */
@@ -190,6 +193,7 @@ export class ConcordInviteManager {
   private readonly eventStore: EventStore;
   private readonly relays: string[];
   private readonly autoUnlock: boolean;
+  private readonly decryptionCache: EncryptedContentCache | undefined;
   private readonly getCommunity: ConcordInviteManagerOptions["getCommunity"];
   /** The per-engine transport-only extras holder (D-04) — merges into every
    *  network target this manager dials; `this.relays` itself is never touched. */
@@ -252,6 +256,7 @@ export class ConcordInviteManager {
     this.eventStore = options.eventStore;
     this.relays = options.relays;
     this.autoUnlock = options.autoUnlock ?? false;
+    this.decryptionCache = options.decryptionCache;
     this.getCommunity = options.getCommunity;
     this.extras = new ExtraRelays(options.extraRelays);
     this.userOnAuthRequired = options.userOnAuthRequired;
@@ -341,7 +346,7 @@ export class ConcordInviteManager {
   async unlock(): Promise<void> {
     const event = this.event$.value;
     if (!event || event.unlocked) return;
-    await event.unlock(this.signer);
+    await event.unlock(this.signer, this.decryptionCache);
     this.reconcile(event);
   }
 
@@ -563,7 +568,7 @@ export class ConcordInviteManager {
   private autoUnlockCast(cast: ConcordInviteList): void {
     if (!this.signer.nip44 || this.autoUnlocked.has(cast.id)) return;
     this.autoUnlocked.add(cast.id);
-    void cast.unlock(this.signer).catch(() => {});
+    void cast.unlock(this.signer, this.decryptionCache).catch(() => {});
   }
 
   /** Re-emits derived state and flags the list as having unpublished local changes. */

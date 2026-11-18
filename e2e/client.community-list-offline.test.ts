@@ -159,7 +159,7 @@ describe("Community List offline-write gate (LIST-01, LIST-02)", () => {
     }
   });
 
-  it("auto-save on an offline start publishes nothing and keeps the change pending", async () => {
+  it("auto-save on an offline start does not mistake mirror hydration for a pending change", async () => {
     const { signer, events, storage } = await vault();
     const { pool, published } = fakeRelayPool({ online: false, events });
     const h = harness();
@@ -168,7 +168,8 @@ describe("Community List offline-write gate (LIST-01, LIST-02)", () => {
       await client.start();
       await settleFlush();
       expect(listPublishes(published)).toHaveLength(0);
-      expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
+      expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: false });
+      expect(client.communityListDirty$.value).toBe(false);
     } finally {
       await h.teardown();
     }

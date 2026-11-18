@@ -1,4 +1,5 @@
 import { EventCast, User } from "applesauce-core/casts";
+import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
 import type { HiddenContentSigner, NostrEvent } from "applesauce-core/helpers";
 import { castEventStream } from "applesauce-core/observable/cast-stream";
 import { watchEventUpdates, withImmediateValueOrDefault } from "applesauce-core/observable";
@@ -112,9 +113,9 @@ export class ConcordInviteList extends EventCast {
       ));
   }
 
-  /** Unlock and parse the self-encrypted invite list using the owning user's signer. */
-  async unlock(signer: HiddenContentSigner): Promise<ParsedInviteList> {
-    return unlockInviteList(this.event, signer);
+  /** Unlock and parse the self-encrypted invite list, optionally reusing a persistent plaintext cache by event id. */
+  async unlock(signer: HiddenContentSigner, cache?: EncryptedContentCache): Promise<ParsedInviteList> {
+    return unlockInviteList(this.event, signer, cache);
   }
 }
 
