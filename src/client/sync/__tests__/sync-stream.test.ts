@@ -1,0 +1,462 @@
+import { expect } from "@std/expect";
+import { it } from "@std/testing/bdd";
+import { EventStore, logger } from "applesauce-core";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
+import type { RelayPool } from "applesauce-relay";
+import { PrivateKeySigner } from "applesauce-signers";
+import { EMPTY, from, Observable, Subject } from "rxjs";
+import { createCommunity } from "../../../helpers/community.ts";
+import { decoded } from "../../../helpers/__tests__/test-utils.ts";
+import { foldControl } from "../../../helpers/control.ts";
+import { channelEpochOf, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
+import { bindToChannel } from "../../../operations/channel.ts";
+import { StreamSigners } from "../../runtime/auth.ts";
+import type { SyncContext } from "../sync.ts";
+import { streamAuthorBatch, SyncIngressOverflow } from "../sync-stream.ts";
+
+function gate<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((done) => resolve = done);
+  return { promise, resolve };
+}
+
+async function fixture(count = 3) {
+  const signer = new PrivateKeySigner(new Uint8Array(32).fill(7));
+  const owner = await signer.getPublicKey();
+  const { material, controlRumors } = await createCommunity({ ownerPubkey: owner, name: "test", relays: [] });
+  const state = foldControl(controlRumors.map((rumor) => decoded(rumor, owner)), material);
+  const keys = deriveConcordKeys(material, state.channels);
+  const channelId = state.channels[0].channel_id;
+  const wraps = await Promise.all(
+    (count === 3 ? ["one", "two", "three"] : Array.from({ length: count }, (_, i) => String(i))).map(
+      async (content, i) => {
+        const bound = await bindToChannel(channelId, channelEpochOf(keys, channelId))({
+          kind: 9,
+          tags: [],
+          content,
+          created_at: 0,
+        });
+        const { wrap, key } = await wrapForTarget(keys, { plane: "channel", channelId }, signer, bound);
+        if (count === 3) return wrap;
+        // Distinct outer seconds exercise pagination, not its known same-second boundary limitation.
+        return await new PrivateKeySigner(key.sk).signEvent({
+          kind: wrap.kind,
+          tags: wrap.tags,
+          content: wrap.content,
+          created_at: 1_700_000_000 + i,
+        });
+      },
+    ),
+  );
+  const author = wraps[0].pubkey;
+  const store = new EventStore();
+  const ctx: SyncContext = {
+    pool: pool(() => EMPTY),
+    signers: new StreamSigners(),
+    eventStore: store,
+    signer,
+    self: await signer.getPublicKey(),
+    relays: ["wss://healthy", "wss://stalled"],
+    route: () => {},
+    onAuthRequired: () => {},
+    logger: logger.extend("stream-test"),
+    decodeLogger: logger.extend("stream-test:decode"),
+  };
+  return { ctx, store, wraps, author, planes: keys.planes, channelKey: keys.channels.get(channelId)! };
+}
+
+function pool(request: (url: string) => Observable<NostrEvent>, negentropy = false): RelayPool {
+  return {
+    relay: (url: string) => ({
+      url,
+      getSupported: () => negentropy ? [77] : [],
+      request: () => request(url),
+      sync: () => EMPTY,
+    }),
+  } as unknown as RelayPool;
+}
+
+it("routes healthy relay arrivals durably before a stalled relay completes", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  const stalled = new Subject<NostrEvent>();
+  const routed = gate();
+  const saved: string[] = [];
+  let requests = 0;
+  ctx.pool = pool((url) => url.includes("stalled") ? stalled : requests++ === 0 ? from([wraps[0]]) : EMPTY);
+  ctx.route = async (_info, event) => {
+    saved.push(event.rumor.content);
+    routed.resolve();
+  };
+  try {
+    let finished = false;
+    const run = streamAuthorBatch(ctx, [author], planes).then((result) => {
+      finished = true;
+      return result;
+    });
+    await routed.promise;
+    expect(saved).toEqual(["one"]);
+    expect(finished).toBe(false);
+    stalled.complete();
+    const result = await run;
+    expect(result.retained).toBe(1);
+    expect(result.complete).toBe(true);
+    expect(store.getEvent(wraps[0].id)?.id).toBe(wraps[0].id);
+  } finally {
+    stalled.complete();
+    store.dispose();
+  }
+});
+
+it("replays a locally spooled ephemeral wrap without requesting ephemeral relay history", async () => {
+  const { ctx, store, wraps, author, planes, channelKey } = await fixture();
+  const ephemeral = await new PrivateKeySigner(channelKey.sk).signEvent({
+    kind: 21059,
+    created_at: wraps[0].created_at,
+    content: wraps[0].content,
+    tags: wraps[0].tags,
+  });
+  store.add(ephemeral);
+  const requested: Filter[] = [];
+  ctx.pool = {
+    relay: () => ({
+      request: (filters: Filter[]) => {
+        requested.push(...filters);
+        return EMPTY;
+      },
+    }),
+  } as unknown as RelayPool;
+  const saved: string[] = [];
+  ctx.route = async (_plane, event) => {
+    saved.push(event.rumor.content);
+  };
+  try {
+    const result = await streamAuthorBatch(ctx, [author], planes);
+    expect(saved).toEqual(["one"]);
+    expect(result.retained).toBe(1);
+    expect(requested.length).toBeGreaterThan(0);
+    expect(requested.every((filter) => !filter.kinds?.includes(21059))).toBe(true);
+  } finally {
+    store.dispose();
+  }
+});
+
+it("replays canonical verified local wraps before transport without depending on negentropy arrivals", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  store.add(wraps[0]);
+  const entered = gate();
+  const release = gate();
+  let probes = 0;
+  let syncs = 0;
+  ctx.pool = {
+    relay: () => ({
+      getSupported: () => {
+        probes++;
+        return [77];
+      },
+      sync: () => {
+        syncs++;
+        return EMPTY;
+      },
+      request: () => EMPTY,
+    }),
+  } as unknown as RelayPool;
+  ctx.route = async (_info, event) => {
+    expect(event.rumor.content).toBe("one");
+    entered.resolve();
+    await release.promise;
+  };
+  try {
+    const run = streamAuthorBatch(ctx, [author], planes);
+    await entered.promise;
+    expect(probes).toBe(0);
+    release.resolve();
+    expect((await run).retained).toBe(1);
+    // Request-only ingestion does not enter Relay.sync's unbounded missing-ID transfer queue.
+    expect(probes).toBe(0);
+    expect(syncs).toBe(0);
+  } finally {
+    release.resolve();
+    store.dispose();
+  }
+});
+
+it("preserves partial writes on all-relay failure and retries failed persistence from the canonical store", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  const firstWrite = gate();
+  const failed = new Subject<NostrEvent>();
+  const failWrite = new Error("disk unavailable");
+  ctx.relays = ["wss://fake"];
+  const subscribed = gate();
+  ctx.pool = pool(() =>
+    new Observable((subscriber) => {
+      const subscription = failed.subscribe(subscriber);
+      subscribed.resolve();
+      return subscription;
+    })
+  );
+  let attempts = 0;
+  const saved: string[] = [];
+  ctx.route = async (_info, event) => {
+    attempts++;
+    if (event.rumor.content === "two") throw failWrite;
+    saved.push(event.rumor.content);
+    firstWrite.resolve();
+  };
+  try {
+    const run = streamAuthorBatch(ctx, [author], planes).catch((error) => error);
+    await subscribed.promise;
+    failed.next(wraps[0]);
+    failed.next(wraps[1]);
+    await firstWrite.promise;
+    failed.error(new Error("transport failed"));
+    const failure = await run;
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect(failure.batch.persistenceFailed).toBe(1);
+    expect(failure.batch.retained).toBe(1);
+    expect(saved).toEqual(["one"]);
+    expect(attempts).toBe(2);
+    expect(store.hasEvent(wraps[1].id)).toBe(true);
+    ctx.pool = pool(() => EMPTY, true);
+    ctx.route = async (_info, event) => {
+      saved.push(event.rumor.content);
+    };
+    const retry = await streamAuthorBatch(ctx, [author], planes);
+    expect(retry.retained).toBe(2);
+    expect(saved).toContain("two");
+  } finally {
+    failed.complete();
+    store.dispose();
+  }
+});
+
+it("bounds admitted writes before store insertion, drains on overflow and recovers on retry", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  ctx.relays = ["wss://fake"];
+  const entered = gate();
+  const release = gate();
+  const saved: string[] = [];
+  ctx.pool = pool(() => from(wraps));
+  ctx.route = async (_info, event) => {
+    entered.resolve();
+    await release.promise;
+    saved.push(event.rumor.content);
+  };
+  try {
+    let settled = false;
+    const run = streamAuthorBatch(ctx, [author], planes, { maxPending: 1 }).catch((error) => {
+      settled = true;
+      return error;
+    });
+    await entered.promise;
+    expect(settled).toBe(false);
+    expect(store.hasEvent(wraps[0].id)).toBe(true);
+    expect(store.hasEvent(wraps[1].id)).toBe(false);
+    expect(store.hasEvent(wraps[2].id)).toBe(false);
+    release.resolve();
+    const error = await run;
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error.errors[0]).toBeInstanceOf(SyncIngressOverflow);
+    expect(saved).toEqual(["one"]);
+    // A retry can process a larger burst, reusing the same signed-wrap store.
+    let requests = 0;
+    ctx.pool = pool(() => requests++ === 0 ? from(wraps) : EMPTY);
+    expect((await streamAuthorBatch(ctx, [author], planes)).retained).toBe(3);
+    expect(saved).toContain("three");
+  } finally {
+    release.resolve();
+    store.dispose();
+  }
+});
+
+it("cancellation closes transport immediately but waits for admitted persistence to finish", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  const entered = gate();
+  const release = gate();
+  let cancel!: () => void;
+  let closed = 0;
+  let cleaned = 0;
+  ctx.onCancel = (callback) => {
+    cancel = callback;
+    return () => cleaned++;
+  };
+  ctx.pool = pool(() =>
+    new Observable((subscriber) => {
+      subscriber.next(wraps[0]);
+      return () => closed++;
+    })
+  );
+  ctx.route = async () => {
+    entered.resolve();
+    await release.promise;
+  };
+  try {
+    let settled = false;
+    const run = streamAuthorBatch(ctx, [author], planes).then((result) => {
+      settled = true;
+      return result;
+    });
+    await entered.promise;
+    cancel();
+    expect(closed).toBe(2);
+    expect(settled).toBe(false);
+    release.resolve();
+    const result = await run;
+    expect(result.cancelled).toBe(true);
+    expect(result.complete).toBe(false);
+    expect(result.retained).toBe(1);
+    expect(result.duplicate).toBe(1);
+    expect(cleaned).toBe(1);
+  } finally {
+    release.resolve();
+    store.dispose();
+  }
+});
+
+it("reports incomplete relay coverage without discarding a healthy relay's retained messages", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  let requests = 0;
+  ctx.pool = pool((url) =>
+    url.includes("stalled")
+      ? new Observable((subscriber) => subscriber.error(new Error("offline")))
+      : requests++ === 0
+      ? from([wraps[0]])
+      : EMPTY
+  );
+  try {
+    const result = await streamAuthorBatch(ctx, [author], planes);
+    expect(result.retained).toBe(1);
+    expect(result.complete).toBe(false);
+    expect(Object.values(result.relays).map((relay) => relay.state).sort()).toEqual(["complete", "error"]);
+  } finally {
+    store.dispose();
+  }
+});
+
+it("does not suppress a repeated arrival after its first persistence attempt failed", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  ctx.relays = ["wss://fake"];
+  const source = new Subject<NostrEvent>();
+  const subscribed = gate();
+  const firstAttempt = gate();
+  const retried = gate();
+  let attempts = 0;
+  ctx.pool = pool(() =>
+    new Observable((subscriber) => {
+      const subscription = source.subscribe(subscriber);
+      subscribed.resolve();
+      return subscription;
+    })
+  );
+  ctx.route = () => {
+    attempts++;
+    if (attempts === 1) {
+      // The caller resumes in a microtask, after this synchronous throw releases admission.
+      firstAttempt.resolve();
+      throw new Error("first write failed");
+    }
+    retried.resolve();
+  };
+  try {
+    const run = streamAuthorBatch(ctx, [author], planes).catch((error) => error);
+    await subscribed.promise;
+    source.next(wraps[0]);
+    await firstAttempt.promise;
+    source.next(wraps[0]);
+    await retried.promise;
+    source.complete();
+    const error = await run;
+    expect(error.batch.persistenceFailed).toBe(1);
+    expect(error.batch.retained).toBe(1);
+    expect(attempts).toBe(2);
+  } finally {
+    source.complete();
+    store.dispose();
+  }
+});
+
+it("rejects tampered bytes, wrong plane keys and over-byte-limit envelopes before retention", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  ctx.relays = ["wss://fake"];
+  let requests = 0;
+  ctx.pool = pool(() => requests++ === 0 ? from([{ ...wraps[0], content: "tampered" }, wraps[1]]) : EMPTY);
+  const wrong = new Map(planes);
+  wrong.set(author, { ...planes.get(author)!, convKey: new Uint8Array(32) });
+  try {
+    const result = await streamAuthorBatch(ctx, [author], wrong);
+    expect(result.rejected).toBe(2);
+    expect(result.retained).toBe(0);
+    expect(store.hasEvent(wraps[1].id)).toBe(false);
+    ctx.pool = pool(() => from([wraps[0]]));
+    await expect(streamAuthorBatch(ctx, [author], planes, { maxPendingBytes: 1 })).rejects.toBeInstanceOf(
+      AggregateError,
+    );
+    expect(store.hasEvent(wraps[0].id)).toBe(false);
+  } finally {
+    store.dispose();
+  }
+});
+
+it("gates page issuance on persistence and streams a synchronous history larger than three admission windows", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture(257);
+  const entered = gate();
+  const release = gate();
+  const saved = new Set<string>();
+  let requests = 0;
+  let received = 0;
+  let peakPending = 0;
+  let closed = 0;
+  ctx.relays = ["wss://one", "wss://two"];
+  // Relays return disjoint halves of history synchronously, honoring the requested page size.
+  // Leave max_limit unknown to also prove that a short final page does not skip history.
+  ctx.pool = {
+    relay: (url: string) => ({
+      request: (filters: Filter[]) => {
+        const filter = filters[0];
+        requests++;
+        expect(filter.limit).toBe(32);
+        const page = wraps.filter((_, i) => i % 2 === (url.includes("//one") ? 0 : 1))
+          .sort((a, b) => b.created_at - a.created_at)
+          .filter((wrap) => filter.until === undefined || wrap.created_at <= filter.until)
+          .slice(0, filter.limit);
+        return new Observable<NostrEvent>((subscriber) => {
+          for (const wrap of page) {
+            received++;
+            subscriber.next(wrap);
+            peakPending = Math.max(peakPending, store.getByFilters({ authors: [author] }).length - saved.size);
+          }
+          subscriber.complete();
+          return () => closed++;
+        });
+      },
+    }),
+  } as unknown as RelayPool;
+  ctx.route = async (_info, decoded) => {
+    entered.resolve();
+    await release.promise;
+    saved.add(decoded.rumor.content);
+  };
+  try {
+    let settled = false;
+    const run = streamAuthorBatch(ctx, [author], planes).then((result) => {
+      settled = true;
+      return result;
+    });
+    await entered.promise;
+    expect(requests).toBe(2);
+    expect(received).toBe(64);
+    expect(closed).toBe(2);
+    expect(settled).toBe(false);
+    // Storage is still gated: neither relay may issue its next page.
+    release.resolve();
+    const result = await run;
+    expect(result.complete).toBe(true);
+    expect(result.retained).toBe(257);
+    expect(saved.size).toBe(257);
+    expect(peakPending).toBeLessThanOrEqual(64);
+    expect(requests).toBeGreaterThan(6);
+  } finally {
+    release.resolve();
+    store.dispose();
+  }
+});
