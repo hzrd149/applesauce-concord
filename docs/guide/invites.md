@@ -125,6 +125,8 @@ community = await client.joinByLink(inviteUrl)
 not expired and that the link has not been revoked, and only then joins. Nothing is recorded if a check fails, so you
 can retry.
 
+Fetching allows time for your signer to approve relay authentication separately from the bounded network wait.
+
 Good to know:
 
 - If you are already a member, it adds any channel keys you lack and returns the existing community; calling it again

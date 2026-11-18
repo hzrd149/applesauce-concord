@@ -40,7 +40,6 @@ import {
   Subject,
   type Subscription,
   switchMap,
-  timeout,
 } from "rxjs";
 import { type Debugger, EventStore, mapEventsToTimeline } from "applesauce-core";
 import { castEvent, castUser, type User } from "applesauce-core/casts";
@@ -947,8 +946,11 @@ export class ConcordClient {
         .request(requestRelays, [{ kinds: [INVITE_BUNDLE_KIND], authors: [parsed.linkSigner] }], {
           waitForAuth: true,
           onAuthRequired: this.userOnAuthRequired,
+          // Let the relay suspend the network budget while the user approves AUTH;
+          // its separate, bounded authTimeout still limits an unanswered prompt.
+          timeout: 10000,
         })
-        .pipe(mapEventsToTimeline(), timeout(10000)),
+        .pipe(mapEventsToTimeline()),
       { defaultValue: [] as NostrEvent[] },
     ).catch(() => [] as NostrEvent[]);
 

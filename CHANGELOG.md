@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- `ConcordClient.joinByLink()` now allows time for relay authentication approval without losing its network timeout.
 - Communities now follow `admin.editMetadata({ relays })` reactively, updating persisted relay snapshots, new invite
   bundles, connection status, and public/private channel transport.
 - `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers
