@@ -697,6 +697,7 @@ export class ConcordCommunity {
     string,
     { channelId: string; address: string; arrival?: NostrEvent }
   >();
+  private publicWriterRelayGeneration = 0;
   private readonly publicWriterReviewVersion = new Map<string, string>();
   private readonly publicWriterChecked = new Map<string, Set<string>>();
   private readonly publicWriterFence = new Map<string, number>();
@@ -3435,8 +3436,13 @@ export class ConcordCommunity {
             continue;
           }
           const address = origin.writerAddress ?? origin.readAddress;
-          const priorArrival = this.owedPublicWriterOrigins.get(origin.wrapId)?.arrival;
-          const incoming = priorArrival ?? await firstValueFrom(
+          const generation = this.publicWriterRelayGeneration;
+          let obligation = this.owedPublicWriterOrigins.get(origin.wrapId);
+          if (!obligation && this.owedPublicWriterOrigins.size < 4096) {
+            obligation = { channelId, address };
+            this.owedPublicWriterOrigins.set(origin.wrapId, obligation);
+          }
+          const fetched = obligation?.arrival ?? await firstValueFrom(
             this.pool.request(
               this.transport(),
               [{ ids: [origin.wrapId], authors: [address], kinds: [GIFT_WRAP_KIND], limit: 1 }],
@@ -3449,11 +3455,10 @@ export class ConcordCommunity {
             { defaultValue: undefined },
           ).catch(() => undefined);
           if (this.disposed || this.sealed || this.material !== material || controller.signal.aborted) continue;
+          const incoming = fetched ?? obligation?.arrival;
           if (!incoming) {
             uncertain = true;
-            if (this.owedPublicWriterOrigins.size < 4096) {
-              this.owedPublicWriterOrigins.set(origin.wrapId, { channelId, address });
-            }
+            if (generation !== this.publicWriterRelayGeneration) this.publicWriterReviewVersion.delete(channelId);
             continue;
           }
           this.owedPublicWriterOrigins.delete(origin.wrapId);
@@ -4858,10 +4863,11 @@ export class ConcordCommunity {
       });
     let connected = new Set<string>();
     this.liveSub.add(this.pool.status$.subscribe((statuses) => {
-      const next = new Set(targets.filter((url) => lookupRelayStatus(statuses, url)?.connected));
+      const next = new Set(targets.filter((url) => lookupRelayStatus(statuses, url)?.ready));
       const recovered = [...next].some((url) => !connected.has(url));
       connected = next;
-      if (!recovered || !this.owedPublicWriterOrigins.size) return;
+      if (!recovered) return;
+      this.publicWriterRelayGeneration++;
       for (const id of new Set([...this.owedPublicWriterOrigins.values()].map(({ channelId }) => channelId))) {
         this.publicWriterReviewVersion.delete(id);
         this.reviewPublicWriterSources(id);

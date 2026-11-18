@@ -38,10 +38,10 @@ function fakeNetwork() {
   const request = (filters: Filter[]) =>
     defer(() => {
       requested.push(...filters);
-      if (filters.some(({ ids }) => ids?.some((id) => missing.has(id)))) return EMPTY;
+      const empty = filters.some(({ ids }) => ids?.some((id) => missing.has(id)));
       const id = filters.flatMap((entry) => entry.ids ?? []).find((id) => gates.has(id));
       const gate = id === undefined ? undefined : gates.get(id);
-      const read = () => from(db.getByFilters(filters));
+      const read = () => empty ? EMPTY : from(db.getByFilters(filters));
       return gate ? gate.pipe(filter(Boolean), take(1), switchMap(read)) : read();
     });
   const relay = {
@@ -568,12 +568,17 @@ describe("Roles v2 community workflows", () => {
       await waitFor(() => shows(reader, f.general, "Remains visible until exact proof"));
       f.net.requested.length = 0;
       f.net.missing.add(post.id);
-      f.net.serve(leave.wrap);
-      await waitFor(() => f.net.requested.some(({ ids }) => ids?.includes(post.id)));
-      await settle();
-      expect(await shows(reader, f.general, "Remains visible until exact proof")).toBe(true);
-      f.net.missing.delete(post.id);
-      f.net.reconnect();
+      const finishMissingRequest = f.net.hold(post.id);
+      try {
+        f.net.serve(leave.wrap);
+        await waitFor(() => f.net.requested.some(({ ids }) => ids?.includes(post.id)));
+        expect(await shows(reader, f.general, "Remains visible until exact proof")).toBe(true);
+        f.net.missing.delete(post.id);
+        // Recovery happens while the first exact request still owes its empty response.
+        f.net.reconnect();
+      } finally {
+        finishMissingRequest();
+      }
       await waitFor(async () => !await shows(reader, f.general, "Remains visible until exact proof"));
     } finally {
       await f.close();
