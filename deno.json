@@ -46,7 +46,7 @@
   "nodeModulesDir": "manual",
   "fmt": {
     "lineWidth": 120,
-    "exclude": [".planning/", ".artifacts/", ".claude/", "docs/.vitepress/cache/", "docs/.vitepress/dist/"]
+    "exclude": [".planning/", ".artifacts/", ".claude/", "reports/", "docs/.vitepress/cache/", "docs/.vitepress/dist/"]
   },
   "lint": {
     "rules": {
