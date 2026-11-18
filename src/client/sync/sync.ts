@@ -17,11 +17,12 @@ import {
   type PlaneInfo,
   readRekey,
   type RekeyCandidateDiagnostic,
+  type RekeyOutcome,
 } from "../../helpers/keys.ts";
 import { CONTROL_KIND, foldControl, isDissolution } from "../../helpers/control.ts";
 import { computeEditionHash, resolveEditionPin } from "../../helpers/editions.ts";
 import { epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
-import { groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
+import { groupRotations, parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { hasMalformedMs } from "../../helpers/stream.ts";
 import { decodeReceivedWrap } from "./receive.ts";
@@ -260,37 +261,125 @@ export interface AuthorityEpochOptions {
   onReady?: (keys: ConcordKeys) => void;
 }
 
-/** CORD-06 §2: partial coverage must not synthesize a set from retry generations. */
-export function completeOwnerGeneration(
-  owner: string,
-  candidates: readonly DecodedEvent[],
-): DecodedEvent[] {
-  const generations = new Map<number, DecodedEvent[]>();
-  for (const candidate of candidates) {
-    if (hasMalformedMs(candidate.rumor)) continue;
-    if (candidate.author !== owner) return [];
-    const parsed = parseRekeyResult(candidate);
-    if (parsed.kind !== "parsed") continue;
-    const generation = generations.get(parsed.value.ms) ?? [];
-    generation.push(candidate);
-    generations.set(parsed.value.ms, generation);
+/**
+ * CORD-06 §§2–3: independently prove each complete, owner-signed generation
+ * on the exact predecessor, then choose the lowest delivered root, not the
+ * latest timestamp. A retained pair can never substitute for this delivery.
+ */
+export async function readIncomingOwnerSuccessor(
+  keys: ConcordKeys,
+  events: readonly DecodedEvent[],
+  self: string,
+  signer: ISigner,
+  channels: CommunityState["channels"],
+): Promise<RekeyOutcome> {
+  const material = keys.material;
+  const heldEpoch = BigInt(material.root_epoch);
+  const nextEpoch = heldEpoch + 1n;
+  const owner = material.owner;
+  const author = keys.nextBaseRekey.key.pk;
+  const commitment = bytesToHex(epochKeyCommitment(material.root_epoch, hexToBytes(material.community_root)));
+  const locator = rekeyLocator(owner, self, ROOT_SCOPE_HEX, nextEpoch);
+  type Chunk = {
+    event: DecodedEvent;
+    parsed: Extract<ReturnType<typeof parseRekeyResult>, { kind: "parsed" }>["value"];
+  };
+  const generations = new Map<number, Chunk[]>();
+  for (const event of events) {
+    if (event.wrapAuthor !== author || hasMalformedMs(event.rumor)) continue;
+    const result = parseRekeyResult(event);
+    if (result.kind !== "parsed") continue;
+    const parsed = result.value;
+    if (
+      parsed.scopeIdHex !== ROOT_SCOPE_HEX || parsed.newEpoch !== nextEpoch ||
+      parsed.prevEpoch !== heldEpoch || parsed.prevCommit !== commitment
+    ) continue;
+    if (parsed.rotator !== owner) {
+      // A bound delegated contender must go through the ordinary authority path.
+      if (parsed.vac) return { kind: "none" };
+      continue;
+    }
+    if (event.rumor.tags.some((tag) => tag[0] === "vac")) continue;
+    const generation = generations.get(parsed.ms) ?? [];
+    generation.push({ event, parsed });
+    generations.set(parsed.ms, generation);
   }
-  const ordered = [...generations.entries()].sort(([left], [right]) => right - left);
-  return ordered.find(([, events]) => {
+  const exact: ConcordKeys = {
+    ...keys,
+    material: { ...material, held_roots: material.held_roots?.filter((entry) => BigInt(entry.epoch) !== nextEpoch) },
+  };
+  const delivered: Extract<RekeyOutcome, { kind: "adopt" }>[] = [];
+  for (const [, generation] of [...generations.entries()].sort(([a], [b]) => b - a)) {
     const idsByIndex = new Map<number, string>();
-    const sets = groupRotations(events.flatMap((event) => {
-      const parsed = parseRekeyResult(event);
-      return parsed.kind === "parsed" ? [parsed.value] : [];
-    }));
-    return sets.length === 1 && sets[0].complete && events.every((event) => {
-      const parsed = parseRekeyResult(event);
-      if (parsed.kind !== "parsed") return false;
-      const existing = idsByIndex.get(parsed.value.chunkIndex);
+    const ciphers = new Set<string>();
+    const sets = groupRotations(generation.map(({ parsed }) => parsed));
+    if (sets.length !== 1 || !sets[0].complete) continue;
+    const consistent = generation.every(({ event, parsed }) => {
+      const existing = idsByIndex.get(parsed.chunkIndex);
       if (existing && existing !== event.rumor.id) return false;
-      idsByIndex.set(parsed.value.chunkIndex, event.rumor.id);
+      idsByIndex.set(parsed.chunkIndex, event.rumor.id);
+      for (const blob of parsed.blobs) if (blob.locator === locator) ciphers.add(blob.wrapped);
       return true;
     });
-  })?.[1] ?? [];
+    if (!consistent || ciphers.size > 1) return { kind: "none" };
+    if (ciphers.size !== 1) continue;
+    const outcome = await readRekey(
+      exact,
+      generation.map(({ event }) => event),
+      (actor) => actor === owner,
+      self,
+      signer,
+      channels,
+    );
+    if (outcome.kind === "adopt") delivered.push(outcome);
+    else if (outcome.diagnostics?.some((diagnostic) => diagnostic.reason === "decrypt-failed")) {
+      // A positive delivery whose key we cannot yet rank may be the winner.
+      return { kind: "none" };
+    }
+  }
+  delivered.sort((a, b) => {
+    const left = a.next.material.community_root;
+    const right = b.next.material.community_root;
+    return left < right ? -1 : left === right ? 0 : 1;
+  });
+  const first = delivered[0];
+  if (!first) return { kind: "none" };
+  const lowest = delivered.filter((outcome) =>
+    outcome.next.material.community_root === first.next.material.community_root
+  );
+  if (lowest.some((outcome) => outcome.next.material.control_pk !== first.next.material.control_pk)) {
+    return { kind: "none" };
+  }
+  const winner = lowest.find((outcome) => outcome.next.material.control_root !== undefined) ?? first;
+  // CORD-06 §3: validated losing successors are readable archives, not
+  // accepted lineage, and never carry their own predecessor retirement cut.
+  const losing = new Map<string, HeldRootEntry>();
+  for (const { next: { material: pair } } of delivered) {
+    if (pair.community_root === winner.next.material.community_root) continue;
+    const id = JSON.stringify([pair.community_root, pair.control_pk]);
+    if (losing.get(id)?.control_root !== undefined) continue;
+    losing.set(id, {
+      epoch: pair.root_epoch,
+      key: pair.community_root,
+      prev_root: material.community_root,
+      refounder: owner,
+      candidate_id: `${owner}:${ROOT_SCOPE_HEX}:${nextEpoch}:${commitment}`,
+      ...(pair.control_pk !== undefined ? { control_pk: pair.control_pk } : {}),
+      ...(pair.control_root !== undefined ? { control_root: pair.control_root } : {}),
+    });
+  }
+  if (!losing.size) return winner;
+  return {
+    ...winner,
+    next: deriveConcordKeys(
+      {
+        ...winner.next.material,
+        held_roots: [...(winner.next.material.held_roots ?? []), ...losing.values()],
+      },
+      channels,
+      winner.next,
+    ),
+  };
 }
 
 /** CORD-06 §2–3: only an owner-signed positive successor can leave a partially reconciled startup read. */
@@ -309,19 +398,9 @@ async function incomingOwnerSuccessor(
     return parsed.kind === "parsed" && parsed.value.prevEpoch === BigInt(material.root_epoch) &&
       parsed.value.prevCommit === commitment;
   });
-  const generation = completeOwnerGeneration(material.owner, candidates);
-  if (!ctx.signer.nip44 || !generation.length) return;
+  if (!ctx.signer.nip44 || !candidates.length) return;
   const state = foldControl([...control.values()], material, verification);
-  const outcome = await readRekey(
-    keys,
-    generation,
-    (rotator) => rotator === material.owner,
-    ctx.self,
-    ctx.signer,
-    state.channels,
-    undefined,
-    vacVerifier(state, PERM.BAN),
-  );
+  const outcome = await readIncomingOwnerSuccessor(keys, candidates, ctx.self, ctx.signer, state.channels);
   if (ctx.alive?.() === false || !evidenceCurrent() || outcome.kind !== "adopt") return;
   return {
     epoch: material.root_epoch,

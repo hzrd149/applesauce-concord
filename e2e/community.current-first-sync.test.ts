@@ -569,6 +569,7 @@ for (
     "late-owner-proof",
     "live-owner-proof",
     "first-page-owner",
+    "older-stamp-lower",
     "mixed-generations",
     "late-sibling",
     "admitted-sibling-during-save",
@@ -631,7 +632,8 @@ for (
             if (url === late && authors.includes(rekeyAuthor) && filters[0].until === undefined) return delayed;
             if (mode === "live-control" && url === RELAY && authors.includes(rekeyAuthor)) return NEVER;
             if (
-              (mode === "read-while-paging" || mode === "first-page-owner" || mode === "mixed-generations") &&
+              (mode === "read-while-paging" || mode === "first-page-owner" || mode === "older-stamp-lower" ||
+                mode === "mixed-generations") &&
               url === RELAY && authors.includes(rekeyAuthor) && filters[0].until
             ) {
               nextPagePending = true;
@@ -735,6 +737,11 @@ for (
           )).wrap,
         );
       } else if (mode !== "read" && mode !== "read-while-paging" && mode !== "live-control") {
+        if (mode === "older-stamp-lower") {
+          low = await rotate(f.tipKeys, f.tipHeads, 0x50);
+          for (const wrap of [...low.rekeyWraps, ...low.compactionWraps]) f.database.add(wrap);
+          await time.tickAsync(2_000);
+        }
         let keys = f.tipKeys;
         let heads = f.tipHeads;
         for (let hop = 0; hop < (mode === "five-hops" ? 5 : 1); hop++) {
@@ -978,6 +985,9 @@ for (
         const expected = mode === "five-hops" ? 8 : 4;
         expect(community.epoch$.value).toBe(expected);
         expect(durable.root_epoch).toBe(expected);
+        if (mode === "older-stamp-lower") {
+          expect(community.material.community_root).toBe(low!.next.material.community_root);
+        }
         expect(openCore).toBe(mode === "five-hops" ? 0 : 1);
         if (mode === "dissolve-after-advance") {
           pending.next(tombstone);

@@ -325,6 +325,7 @@ it("multi-epoch startup: selection and transition revalidation decrypt each base
     expect(decrypt.calls).toHaveLength(2);
     expect(new Set(decrypt.calls.map(({ args }) => args[1])).size).toBe(2);
 
+    await opened.community["incomingStartup"];
     const select = opened.community["selectRootRekey"].bind(opened.community);
     let predecessorRead = false;
     opened.community["selectRootRekey"] = (...args) => {

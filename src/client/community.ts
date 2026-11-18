@@ -171,9 +171,9 @@ import {
 } from "../types.ts";
 import { type ChannelView, channelViews, sameChannelViews } from "./channels/channel-view.ts";
 import {
-  completeOwnerGeneration,
   incomingCore,
   planeStoreKey,
+  readIncomingOwnerSuccessor,
   syncAuthorityAuthors,
   syncAuthorityEpoch,
 } from "./sync/sync.ts";
@@ -3683,14 +3683,17 @@ export class ConcordCommunity {
     return canonicalJson([...new Set(this.relevantRekeys(keys, records).map((record) => record.rumor.id))].sort());
   }
 
-  private admittedRekeyIdentity(keys: ConcordKeys): string {
+  private admittedRekeys(keys: ConcordKeys): DecodedEvent[] {
     const author = keys.nextBaseRekey.key.pk;
     const info = keys.planes.get(author)!;
-    const records = this.eventStore.getByFilters({ authors: [author], kinds: [GIFT_WRAP_KIND] }).flatMap((wrap) => {
+    return this.eventStore.getByFilters({ authors: [author], kinds: [GIFT_WRAP_KIND] }).flatMap((wrap) => {
       const decoded = decodeReceivedWrap(wrap, info);
       return decoded ? [decoded] : [];
     });
-    return this.rekeyIdentity(keys, records);
+  }
+
+  private admittedRekeyIdentity(keys: ConcordKeys): string {
+    return this.rekeyIdentity(keys, this.admittedRekeys(keys));
   }
 
   /** Revalidate the walk's signed selections against shared CURRENT authority.
@@ -3718,12 +3721,15 @@ export class ConcordCommunity {
     for (const transition of transitions) {
       const currentEvents = relevant(transition.keys.material, events);
       if (identity(currentEvents) !== identity(relevant(transition.keys.material, transition.events))) return false;
-      const outcome = await this.selectRootRekey(
-        transition.keys,
-        fastOwner ? completeOwnerGeneration(transition.keys.material.owner, currentEvents) : currentEvents,
-        state,
-        transition.heldNext,
-      );
+      const outcome = fastOwner
+        ? await readIncomingOwnerSuccessor(
+          transition.keys,
+          this.admittedRekeys(transition.keys),
+          this.pubkey,
+          this.deepHistorySigner(this.historyCancel.signal),
+          state.channels,
+        )
+        : await this.selectRootRekey(transition.keys, currentEvents, state, transition.heldNext);
       if (
         this.disposed || !sameRotationInputs(this.state$.value, state) || outcome.kind !== "adopt" ||
         outcome.rotator !== transition.rotator ||
@@ -3994,14 +4000,16 @@ export class ConcordCommunity {
       const ownerCorrection = pending && predecessor && this.incomingPredecessors.has(keys.nextBaseRekey.key.pk);
       if (pending && !ownerCorrection) continue;
       const events = this.relevantRekeys(keys, rekeyEvents);
-      const candidates = ownerCorrection ? completeOwnerGeneration(initial.owner, events) : events;
-      if (!candidates.length) continue;
-      const outcome = await this.selectRootRekey(
-        keys,
-        candidates,
-        state,
-        predecessor ? initial : undefined,
-      );
+      if (!events.length) continue;
+      const outcome = ownerCorrection
+        ? await readIncomingOwnerSuccessor(
+          keys,
+          this.admittedRekeys(keys),
+          this.pubkey,
+          this.deepHistorySigner(this.historyCancel.signal),
+          state.channels,
+        )
+        : await this.selectRootRekey(keys, events, state, predecessor ? initial : undefined);
       if (this.disposed || this.sealed || !this.sameMaterialCoordinate(initial, this.material)) return { kind: "none" };
       diagnostics.push(...outcome.diagnostics ?? []);
       if (outcome.kind === "removed") {
