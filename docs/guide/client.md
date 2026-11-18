@@ -75,6 +75,8 @@ Good to know:
 - `start()`: restores memberships from the local mirror (so they work offline), reconciles the relay copy of the
   Community List, and starts invites. It resolves once memberships are reconciled; each community keeps syncing in the
   background. Safe to call again, including after it rejects.
+- A newer membership restored from the Community List can replace an older community engine; observe `communities$` and
+  resolve the current instance with `getCommunity` rather than keeping the old instance.
 - `stop()`: pauses. Disposes every community engine and resets the client's observables. A later `start()` rebuilds the
   engines, so fetch them again with `getCommunity`.
 - `dispose()`: stops for good and releases everything. Create a new client afterwards.

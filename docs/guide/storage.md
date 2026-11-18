@@ -221,6 +221,9 @@ Concord calls `drop` after it has disposed the affected stores:
 A later request for a dropped plane must return an empty database, so rejoining starts fresh. Failures are reported on
 `diagnostics$` with stage `storage-cleanup`.
 
+Reopening a community waits for its removal cleanup to finish; a custom `drop` must settle without awaiting a rejoin of
+that same community.
+
 ### Expired messages
 
 `community.purgeExpiredMessages()` removes expired messages from the stores of every channel the community still lists,

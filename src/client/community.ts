@@ -231,8 +231,13 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
    *  replacement keys. Reject to preserve the active pair and allow a later retry. */
   onMaterialChange?: (material: JoinMaterial) => void | Promise<void>;
   /** Called when a Refounding excludes us (CORD-06): the manager tombstones the
-   *  membership and drops the community. */
-  onRemoved?: (communityId: string) => void;
+   *  membership and drops the community. Return false to suppress automatic
+   *  persistence cleanup; managers may coordinate `cleanup` with their membership
+   *  commit instead. Other successful callback results retain automatic cleanup. */
+  onRemoved?: (
+    communityId: string,
+    cleanup: () => Promise<void>,
+  ) => unknown;
   /** Called after a public invite link has been minted and registered so the
    *  owning client can persist it into the user's private Invite List (13303). */
   onInviteCreated?: (invite: ConcordInviteLink) => void | Promise<void>;
@@ -424,7 +429,7 @@ export class ConcordCommunity {
   private readonly databaseFactory?: ConcordDatabaseFactory;
   private readonly pendingRefounding: PendingRefoundingStore;
   private readonly onMaterialChange?: (material: JoinMaterial) => void | Promise<void>;
-  private readonly onRemoved?: (communityId: string) => void;
+  private readonly onRemoved?: ConcordCommunityOptions["onRemoved"];
   private readonly onInviteCreated?: (invite: ConcordInviteLink) => void | Promise<void>;
   private readonly onInviteRevoked?: (invite: ConcordInviteLink) => void | Promise<void>;
   private readonly onRefounded?: (communityId: string) => void;
@@ -2103,8 +2108,12 @@ export class ConcordCommunity {
     this.log("community removed cid=%s", cid.slice(0, 8));
     this.phase$.next("removed");
     this.dispose();
-    this.onRemoved?.(cid);
-    void this.dropPersistence();
+    const cleanup = () => this.dropPersistence();
+    // A client may serialize cleanup with its membership commit and suppress
+    // this fallback. Standalone communities and void callbacks retain cleanup.
+    void Promise.resolve().then(() => this.onRemoved?.(cid, cleanup)).then(async (automatic) => {
+      if (automatic !== false) await cleanup();
+    }).catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error }));
   }
 
   /** The epoch a channel's outgoing messages bind to — its own for a private channel, the

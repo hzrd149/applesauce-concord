@@ -1,0 +1,616 @@
+import { expect } from "@std/expect";
+import { it } from "@std/testing/bdd";
+import { EventStore } from "applesauce-core";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
+import { generateSecretKey } from "applesauce-core/helpers/keys";
+import { ChatMessageFactory } from "applesauce-common/factories";
+import { PrivateKeySigner } from "applesauce-signers";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { filter, Subject } from "rxjs";
+import { ConcordClient } from "../client.ts";
+import { ConcordCommunity, type ConcordCommunityOptions } from "../community.ts";
+import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
+import { readMirrorDocument, writeMirrorDocument } from "../community-list/mirror.ts";
+import { memoryStorage } from "../storage/key-value/memory.ts";
+import {
+  communityListMirrorKey,
+  dissolutionStorageKey,
+  pendingRefoundingStorageKey,
+} from "../storage/key-value/keys.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "../../helpers/__tests__/test-utils.ts";
+import { controlSignerGroupKey } from "../../helpers/crypto.ts";
+import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
+import { COMMUNITY_LIST_KIND } from "../../helpers/community-list.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND, encodeCommunityListFragment } from "../../helpers/community-list-wire.ts";
+import { deriveConcordKeys, wrapForTarget } from "../../helpers/keys.ts";
+import { bindToChannel } from "../../operations/channel.ts";
+import type { JoinMaterial } from "../../types.ts";
+import { asyncMemoryDatabase, fakeRelayPool, Gate, type GateCall } from "./test-utils.ts";
+import { settle, waitFor } from "./settle.ts";
+
+const RELAY = "wss://fake";
+
+/** Bound a gate's first arrival so a missing production call fails rather than hangs. */
+async function firstCall<A extends unknown[], R>(gate: Gate<A, R>): Promise<GateCall<A>> {
+  await waitFor(() => gate.calls.length > 0);
+  return gate.next();
+}
+
+/** An old local membership and a newer private-device snapshot, never an ordinary invite. */
+async function fixture(autoUnlock = true) {
+  const owner = new PrivateKeySigner(generateSecretKey());
+  const reader = new PrivateKeySigner(generateSecretKey());
+  const pubkey = await reader.getPublicKey();
+  const genesis = await createLegacyCommunity({
+    ownerPubkey: await owner.getPublicKey(),
+    name: "Reconciled reinvite",
+    relays: [RELAY],
+  });
+  const old: JoinMaterial = { ...genesis.material, root_epoch: 1 };
+  const oldKeys = deriveConcordKeys(old, []);
+  const controlRoot = generateSecretKey();
+  const control = controlSignerGroupKey(controlRoot, hexToBytes(old.community_id), 3);
+  const current: JoinMaterial = {
+    ...old,
+    community_root: bytesToHex(generateSecretKey()),
+    root_epoch: 3,
+    control_pk: control.pk,
+    held_roots: [{ epoch: 1, key: old.community_root }],
+    channels: [],
+  };
+  const currentKeys = deriveConcordKeys({ ...current, control_root: bytesToHex(controlRoot) }, []);
+  const events: NostrEvent[] = [];
+  for (const keys of [oldKeys, currentKeys]) {
+    for (const rumor of genesis.controlRumors) {
+      events.push((await wrapForTarget(keys, { plane: "control" }, owner, rumor, { plaintext: true })).wrap);
+    }
+  }
+  const channels = [{ channel_id: genesis.generalChannelId, name: "general", private: false }];
+  const message = await bindToChannel(genesis.generalChannelId, 3)(
+    await ChatMessageFactory.create("available after epoch-3 reconciliation"),
+  );
+  events.push(
+    (await wrapForTarget(
+      deriveConcordKeys(currentKeys.material, channels),
+      { plane: "channel", channelId: genesis.generalChannelId },
+      owner,
+      message,
+    )).wrap,
+  );
+  // Genuine owner-signed epoch-1 exclusion: the reader is deliberately not a recipient.
+  const exclusion = await historicalBaseRotation(oldKeys, owner, {
+    self: await owner.getPublicKey(),
+    recipients: [await owner.getPublicKey()],
+    heads: [],
+    channels: [],
+  });
+  const entry = (material: JoinMaterial) => ({
+    community_id: material.community_id,
+    seed: material,
+    current: material,
+    added_at: material.root_epoch,
+  });
+  const fragment = await reader.signEvent({
+    kind: COMMUNITY_LIST_FRAGMENT_KIND,
+    created_at: Math.floor(Date.now() / 1000),
+    tags: [["d", "0"]],
+    content: await reader.nip44!.encrypt(
+      pubkey,
+      encodeCommunityListFragment({ frags: 1, entries: [entry(current)], tombstones: [] }),
+    ),
+  });
+  const storage = memoryStorage();
+  const removedKeys: string[] = [];
+  const removeItem = storage.removeItem.bind(storage);
+  storage.removeItem = async (key) => {
+    removedKeys.push(key);
+    await removeItem(key);
+  };
+  await writeMirrorDocument(storage, pubkey, {}, [entry(old)], []);
+  const net = fakeRelayPool({ events: [...events, fragment] });
+  const live = new Subject<NostrEvent>();
+  net.pool.subscription = (_relays, filters) =>
+    live.pipe(
+      filter((event) =>
+        (Array.isArray(filters) ? filters : [filters as Filter]).some((f: Filter) =>
+          (!f.authors || f.authors.includes(event.pubkey)) && (!f.kinds || f.kinds.includes(event.kind))
+        )
+      ),
+    );
+  const store = new EventStore();
+  const databases = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
+  const drops: string[] = [];
+  const databaseFactory = Object.assign((cid: string, plane: string) => {
+    if (plane !== "channels" && !plane.startsWith("channel:")) return undefined;
+    const key = `${cid}/${plane}`;
+    let database = databases.get(key);
+    if (!database) databases.set(key, database = asyncMemoryDatabase());
+    return database;
+  }, {
+    drop: async (cid: string, plane?: string) => {
+      drops.push(plane ? `${cid}/${plane}` : cid);
+      for (const [key, database] of databases) {
+        if (plane ? key === `${cid}/${plane}` : key.startsWith(`${cid}/`)) {
+          await database.removeByFilters([{}]);
+        }
+      }
+    },
+  });
+  const client = new ConcordClient({
+    signer: reader,
+    pool: net.pool,
+    eventStore: store,
+    storage,
+    relays: [RELAY],
+    watchDirectInvites: false,
+    autoUnlock,
+    databaseFactory,
+  });
+  return {
+    client,
+    store,
+    storage,
+    pubkey,
+    current,
+    net,
+    live,
+    exclusion,
+    genesis,
+    databases,
+    drops,
+    removedKeys,
+    owner,
+    reader,
+    oldKeys,
+    events,
+    databaseFactory,
+  };
+}
+
+it("Community List reconciliation replaces an older engine with the held epoch-3 membership", async () => {
+  const f = await fixture();
+  const observedEpochs: number[] = [];
+  const sub = f.client.communities$.subscribe((communities) => {
+    for (const community of communities) observedEpochs.push(community.material.root_epoch);
+  });
+  try {
+    await f.client.start();
+    expect(observedEpochs).toContain(1);
+    await waitFor(async () => (await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch === 3);
+    const restored = f.client.getCommunity(f.current.community_id)!;
+    expect(restored.material.root_epoch).toBe(3);
+    expect(restored.material.held_roots?.map((root) => root.epoch)).toEqual([1]);
+    await waitFor(() => restored.phase$.value === "live");
+    const messages = await restored.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);
+    expect(messages.map((event) => event.content)).toContain("available after epoch-3 reconciliation");
+  } finally {
+    sub.unsubscribe();
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("a historical exclusion after private-list reconciliation cannot tombstone the newer membership", async () => {
+  const f = await fixture();
+  try {
+    await f.client.start();
+    await waitFor(() => f.client.getCommunity(f.current.community_id)?.phase$.value === "live");
+    await waitFor(async () => (await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch === 3);
+    for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+    await settle();
+    await settle();
+    const mirror = await readMirrorDocument(f.storage, f.pubkey);
+    expect(mirror?.tombstones).toEqual([]);
+    expect(mirror?.entries[0]?.current.root_epoch).toBe(3);
+    expect(f.client.getCommunity(f.current.community_id)).toBeDefined();
+    expect(f.drops).toEqual([]);
+    expect(f.removedKeys).not.toContain(dissolutionStorageKey(f.current.community_id));
+    expect(f.removedKeys).not.toContain(pendingRefoundingStorageKey(f.pubkey, f.current.community_id));
+  } finally {
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("an ordinary newer invite still cannot replace an older held engine", async () => {
+  const f = await fixture();
+  f.net.setEvents([]);
+  try {
+    await f.client.start();
+    const held = f.client.getCommunity(f.current.community_id)!;
+    await expect(f.client.joinByBundle(buildInviteBundle(f.current))).rejects.toThrow();
+    expect(f.client.getCommunity(f.current.community_id)).toBe(held);
+    expect(held.material.root_epoch).toBe(1);
+    expect((await readMirrorDocument(f.storage, f.pubkey))?.tombstones).toEqual([]);
+  } finally {
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("an unconstructable newer private snapshot leaves the existing engine intact", async () => {
+  const f = await fixture(true);
+  f.net.setEvents(f.events);
+  try {
+    await f.client.start();
+    const held = f.client.getCommunity(f.current.community_id)!;
+    await waitFor(() => held.phase$.value === "live");
+    const invalid = { ...f.current, community_root: "not-hex" };
+    f.store.add(
+      await f.reader.signEvent({
+        kind: COMMUNITY_LIST_KIND,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [],
+        content: await f.reader.nip44!.encrypt(
+          f.pubkey,
+          JSON.stringify({
+            entries: [{ community_id: invalid.community_id, seed: invalid, current: invalid, added_at: 3 }],
+            tombstones: [],
+          }),
+        ),
+      }),
+    );
+    await waitFor(async () => (await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch === 3);
+    await settle();
+    expect(f.client.getCommunity(f.current.community_id)).toBe(held);
+    expect(held.phase$.value).toBe("live");
+    expect(f.drops).toEqual([]);
+  } finally {
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("an old removal queued during the newer private snapshot's mirror write cannot remove its replacement", async () => {
+  const f = await fixture(false);
+  const gate = new Gate<[key: string, value: string], void>();
+  let pending: GateCall<[key: string, value: string]> | undefined;
+  try {
+    await f.client.start();
+    const old = f.client.getCommunity(f.current.community_id)!;
+    await waitFor(() => old.phase$.value === "live");
+    let armed = true;
+    f.storage.setItem = gate.wrap(f.storage.setItem.bind(f.storage), (key, value) => {
+      if (
+        !armed || key !== communityListMirrorKey(f.pubkey) || JSON.parse(value).entries[0]?.current.root_epoch !== 3
+      ) {
+        return false;
+      }
+      armed = false;
+      return true;
+    });
+    const unlocking = f.client.unlockCommunityListFragments();
+    void unlocking.catch(() => undefined);
+    const write = pending = await firstCall(gate);
+    // The private-list transaction owns the mutation lane, but has not yet
+    // committed its in-memory membership. Queue the genuine old removal behind it.
+    for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+    await waitFor(() => old.phase$.value === "removed");
+    write.release();
+    pending = undefined;
+    await unlocking;
+    const restored = f.client.getCommunity(f.current.community_id)!;
+    expect(restored).not.toBe(old);
+    expect(restored.material.root_epoch).toBe(3);
+    expect((await readMirrorDocument(f.storage, f.pubkey))?.tombstones).toEqual([]);
+    await waitFor(() => restored.phase$.value === "live");
+    const messages = await restored.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);
+    expect(messages.map((event) => event.content)).toContain("available after epoch-3 reconciliation");
+    await settle();
+    expect(f.drops).toEqual([]);
+    const durable = f.databases.get(`${f.current.community_id}/channels`)!;
+    expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
+      .toContain("available after epoch-3 reconciliation");
+    expect(f.removedKeys).not.toContain(dissolutionStorageKey(f.current.community_id));
+    expect(f.removedKeys).not.toContain(pendingRefoundingStorageKey(f.pubkey, f.current.community_id));
+  } finally {
+    pending?.release();
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("a genuine exclusion of the current membership still removes its engine and tombstones its mirror", async () => {
+  const f = await fixture(false);
+  try {
+    await f.client.start();
+    await waitFor(() => f.client.getCommunity(f.current.community_id)?.phase$.value === "live");
+    for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+    await waitFor(async () => (await readMirrorDocument(f.storage, f.pubkey))?.tombstones.length === 1);
+    expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
+    expect((await readMirrorDocument(f.storage, f.pubkey))?.entries).toEqual([]);
+    await waitFor(() => f.drops.includes(f.current.community_id));
+    await waitFor(() => f.removedKeys.includes(pendingRefoundingStorageKey(f.pubkey, f.current.community_id)));
+  } finally {
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("stopping during a pending removal mirror write retires its tombstone and cleanup", async () => {
+  const f = await fixture(false);
+  const gate = new Gate<[key: string, value: string], void>();
+  let pending: GateCall<[key: string, value: string]> | undefined;
+  try {
+    await f.client.start();
+    await waitFor(() => f.client.getCommunity(f.current.community_id)?.phase$.value === "live");
+    let armed = true;
+    f.storage.setItem = gate.wrap(f.storage.setItem.bind(f.storage), (key, value) => {
+      if (!armed || key !== communityListMirrorKey(f.pubkey) || JSON.parse(value).tombstones.length !== 1) return false;
+      armed = false;
+      return true;
+    });
+    for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+    const write = pending = await firstCall(gate);
+    f.client.stop();
+    write.release();
+    pending = undefined;
+    await settle();
+    const mirror = await readMirrorDocument(f.storage, f.pubkey);
+    expect(mirror?.tombstones).toEqual([]);
+    expect(mirror?.entries[0]?.current.root_epoch).toBe(1);
+    expect(f.drops).toEqual([]);
+    expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
+  } finally {
+    pending?.release();
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("reconciliation preserves an adopting engine, whose later current-epoch removal still owns cleanup", async () => {
+  const f = await fixture(true);
+  f.net.setEvents(f.events);
+  const gate = new Gate<[key: string, value: string], void>();
+  let pending: GateCall<[key: string, value: string]> | undefined;
+  try {
+    await f.client.start();
+    const engine = f.client.getCommunity(f.current.community_id)!;
+    await waitFor(() => engine.phase$.value === "live");
+    const inclusion = await historicalBaseRotation(f.oldKeys, f.owner, {
+      self: await f.owner.getPublicKey(),
+      recipients: [await f.owner.getPublicKey(), f.pubkey],
+      heads: [],
+      channels: [],
+    });
+    let armed = true;
+    f.storage.setItem = gate.wrap(f.storage.setItem.bind(f.storage), (key, value) => {
+      if (
+        !armed || key !== communityListMirrorKey(f.pubkey) || JSON.parse(value).entries[0]?.current.root_epoch !== 2
+      ) {
+        return false;
+      }
+      armed = false;
+      return true;
+    });
+    for (const wrap of inclusion.rekeyWraps) f.live.next(wrap);
+    const write = pending = await firstCall(gate);
+    const material = inclusion.next.material;
+    const remote = await f.reader.signEvent({
+      kind: COMMUNITY_LIST_KIND,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [],
+      content: await f.reader.nip44!.encrypt(
+        f.pubkey,
+        JSON.stringify({
+          entries: [{ community_id: material.community_id, seed: material, current: material, added_at: 1 }],
+          tombstones: [],
+        }),
+      ),
+    });
+    f.store.add(remote);
+    await settle();
+    write.release();
+    pending = undefined;
+    await waitFor(() => engine.material.root_epoch === 2);
+    await settle();
+    expect(f.client.getCommunity(f.current.community_id)).toBe(engine);
+    expect((await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch).toBe(2);
+    expect(f.drops).toEqual([]);
+    const laterExclusion = await historicalBaseRotation(inclusion.next, f.owner, {
+      self: await f.owner.getPublicKey(),
+      recipients: [await f.owner.getPublicKey()],
+      heads: [],
+      channels: [],
+    });
+    for (const wrap of laterExclusion.rekeyWraps) f.live.next(wrap);
+    await waitFor(() => f.drops.includes(f.current.community_id));
+    expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
+  } finally {
+    pending?.release();
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("a rejected removal mirror write detaches the disposed engine and preserves data until an explicit restart", async () => {
+  const f = await fixture(false);
+  const diagnostics: ConcordDiagnostic[] = [];
+  const sub = f.client.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
+  try {
+    await f.client.start();
+    const old = f.client.getCommunity(f.current.community_id)!;
+    await waitFor(() => old.phase$.value === "live");
+    const durable = f.databaseFactory(f.current.community_id, "channels")!;
+    await durable.add({
+      id: "ab".repeat(32),
+      kind: 9,
+      pubkey: f.pubkey,
+      created_at: 1,
+      content: "retained through failed removal",
+      tags: [],
+    });
+    const write = f.storage.setItem.bind(f.storage);
+    const failure = new Error("removal mirror unavailable");
+    let attempts = 0;
+    let failing = true;
+    f.storage.setItem = async (key, value) => {
+      if (key === communityListMirrorKey(f.pubkey) && JSON.parse(value).tombstones.length) {
+        attempts++;
+        if (failing) throw failure;
+      }
+      await write(key, value);
+    };
+    for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+    await waitFor(() => diagnostics.some((diagnostic) => diagnostic.stage === "mirror-write"));
+    expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
+    expect((await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch).toBe(1);
+    expect((await readMirrorDocument(f.storage, f.pubkey))?.tombstones).toEqual([]);
+    expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
+      .toEqual(["retained through failed removal"]);
+    expect(f.drops).toEqual([]);
+    expect(f.removedKeys).toEqual([]);
+    expect(diagnostics.find((diagnostic) => diagnostic.stage === "mirror-write")?.error).toBe(failure);
+    await settle();
+    expect(attempts).toBe(1); // no automatic recreate/remove/write-fail loop
+    failing = false;
+    f.client.stop();
+    await f.client.start();
+    // Cached genuine exclusion is retried by the fresh engine, not by a timer.
+    await waitFor(() => f.drops.includes(f.current.community_id));
+    expect(attempts).toBe(2);
+    expect((await readMirrorDocument(f.storage, f.pubkey))?.entries).toEqual([]);
+    expect((await readMirrorDocument(f.storage, f.pubkey))?.tombstones).toHaveLength(1);
+  } finally {
+    sub.unsubscribe();
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("accepted cleanup blocks only its community's rejoin, including when the host reenters unrelated membership work", async () => {
+  const f = await fixture(false);
+  const gate = new Gate<[cid: string, plane?: string], void>();
+  let pending: GateCall<[cid: string, plane?: string]> | undefined;
+  let joining: ReturnType<ConcordClient["joinByBundle"]> | undefined;
+  try {
+    await f.client.start();
+    await waitFor(() => f.client.getCommunity(f.current.community_id)?.phase$.value === "live");
+    const drop = gate.wrap(f.databaseFactory.drop);
+    let other: ConcordCommunity | undefined;
+    f.databaseFactory.drop = async (cid, plane) => {
+      // Waiting for unrelated client work from the host must not deadlock the
+      // global document lane that accepted this removal.
+      other = await f.client.createNewCommunity("Created inside host drop", "", [RELAY]);
+      await drop(cid, plane);
+    };
+    for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+    pending = await firstCall(gate);
+    expect(other).toBeDefined();
+    expect(f.client.getCommunity(other!.communityId)).toBe(other);
+    const removedAt = (await readMirrorDocument(f.storage, f.pubkey))!.tombstones[0].removed_at;
+    await waitFor(() => Date.now() > removedAt);
+    let joined = false;
+    joining = f.client.joinByBundle(buildInviteBundle(f.current));
+    void joining.then(() => joined = true, () => undefined);
+    await settle();
+    expect(joined).toBe(false);
+    expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
+    expect(f.drops).toEqual([]);
+    pending.release();
+    pending = undefined;
+    await waitFor(() => joined);
+    const restored = await joining;
+    expect(restored.material.root_epoch).toBe(3);
+    await waitFor(() => restored.phase$.value === "live");
+    const durable = f.databases.get(`${f.current.community_id}/channels`)!;
+    expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
+      .toContain("available after epoch-3 reconciliation");
+    expect(f.drops).toEqual([f.current.community_id]);
+    await settle();
+    expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
+      .toContain("available after epoch-3 reconciliation");
+  } finally {
+    pending?.release();
+    f.client.dispose();
+    await joining?.catch(() => undefined);
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("standalone removal keeps default cleanup and accepts legacy callbacks with ignored arbitrary results", async () => {
+  const removed: string[] = [];
+  // These contextually typed callbacks are also compile-time compatibility
+  // assertions: the original void callback accepted number and Promise<number>.
+  const numeric: ConcordCommunityOptions["onRemoved"] = (id) => removed.push(id);
+  const asynchronous: ConcordCommunityOptions["onRemoved"] = async (id) => removed.push(id);
+  const callbacks: ConcordCommunityOptions["onRemoved"][] = [undefined, numeric, asynchronous, () => false];
+  for (const callback of callbacks) {
+    const f = await fixture(false);
+    const community = new ConcordCommunity({
+      material: f.oldKeys.material,
+      signer: f.reader,
+      pubkey: f.pubkey,
+      pool: f.net.pool,
+      eventStore: f.store,
+      storage: f.storage,
+      databaseFactory: f.databaseFactory,
+      relays: [RELAY],
+      onRemoved: callback,
+    });
+    try {
+      await community.start();
+      for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+      await waitFor(() => community.phase$.value === "removed");
+      if (callback === callbacks[3]) {
+        await settle();
+        expect(f.drops).toEqual([]); // only exact false suppresses automatic cleanup
+      } else {
+        await waitFor(() => f.drops.includes(f.current.community_id));
+      }
+    } finally {
+      community.dispose();
+      f.client.dispose();
+      f.store.dispose();
+      await settle();
+    }
+  }
+  expect(removed).toHaveLength(2);
+});
+
+it("standalone removal reports synchronous throws and rejected legacy callbacks without unhandled rejections", async () => {
+  for (const synchronous of [true, false]) {
+    const f = await fixture(false);
+    const failure = new Error(synchronous ? "synchronous callback failure" : "asynchronous callback failure");
+    const diagnostics: ConcordDiagnostic[] = [];
+    const community = new ConcordCommunity({
+      material: f.oldKeys.material,
+      signer: f.reader,
+      pubkey: f.pubkey,
+      pool: f.net.pool,
+      eventStore: f.store,
+      storage: f.storage,
+      databaseFactory: f.databaseFactory,
+      relays: [RELAY],
+      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+      onRemoved: () => {
+        if (synchronous) throw failure;
+        return Promise.reject(failure);
+      },
+    });
+    try {
+      await community.start();
+      for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+      await waitFor(() => diagnostics.some((diagnostic) => diagnostic.stage === "storage-cleanup"));
+      expect(diagnostics.find((diagnostic) => diagnostic.stage === "storage-cleanup")?.error).toBe(failure);
+      expect(community.phase$.value).toBe("removed");
+      expect(f.drops).toEqual([]);
+    } finally {
+      community.dispose();
+      f.client.dispose();
+      f.store.dispose();
+      await settle();
+    }
+  }
+});

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- `ConcordClient` restores newer Community List memberships into current community engines and prevents historical
+  removals from deleting a reinvited membership or its persisted data.
+
 ## 0.2.0 - 2026-11-18
 
 ### Added

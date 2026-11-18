@@ -287,6 +287,8 @@ export class ConcordClient {
   private readonly user$ = new BehaviorSubject<User | undefined>(undefined);
 
   private readonly communities = new Map<string, ConcordCommunity>();
+  /** Ongoing deletion outlives stop/start; only this community's reopening waits for it. */
+  private readonly communityCleanup = new Map<string, Promise<void>>();
   /** Each community's Join/Leave calls, in call order (D-34) and bound to the lifecycle they were called in (D-30). */
   private readonly motions = new CommunityMotions((lifecycle) => this.assertLifecycle(lifecycle));
   /** The opt-in client-wide purge schedule, attached to every engine this client builds. */
@@ -1039,6 +1041,8 @@ export class ConcordClient {
 
     const invite = bundle.creator_npub ? { creator: bundle.creator_npub, label: bundle.label } : undefined;
     return this.motions.run(material.community_id, lifecycle, async (assertLive) => {
+      await this.waitForCommunityCleanup(material.community_id);
+      assertLive();
       // CORD-05 §1: a bundle for a Community already held may only fill gaps, so check it before anything else; a new
       // Community's root must open its genesis anchor before the join is persisted.
       const held = this.communities.get(material.community_id);
@@ -1054,17 +1058,26 @@ export class ConcordClient {
         }, material);
       }
       // One lane step decides, so concurrent joins of one community build one engine (D-34).
-      const { community, added } = await this.mutateCommunityList(async () => {
+      let joined: { community: ConcordCommunity; added: boolean } | undefined;
+      while (!joined) {
+        await this.waitForCommunityCleanup(material.community_id);
         assertLive();
-        const existing = this.communities.get(material.community_id);
-        if (existing) {
-          assertBundleMatchesHeld(existing.material, material);
-          return { community: existing, added: false };
-        }
-        const recorded = this.recordJoin(material);
-        await this.writeMirror();
-        return { community: recorded, added: true };
-      });
+        joined = await this.mutateCommunityList(async () => {
+          assertLive();
+          // Removal can commit while this join waits for the document lane.
+          // Never await host deletion inside that lane: it may call this client.
+          if (this.communityCleanup.has(material.community_id)) return undefined;
+          const existing = this.communities.get(material.community_id);
+          if (existing) {
+            assertBundleMatchesHeld(existing.material, material);
+            return { community: existing, added: false };
+          }
+          const recorded = this.recordJoin(material);
+          await this.writeMirror();
+          return { community: recorded, added: true };
+        });
+      }
+      const { community, added } = joined;
       // A matching bundle may vend Channel keys the member lacks, which is all it can add (CORD-05 §1).
       if (!added) community.receiveChannelKeys(material.channels);
       // Our attributed Join (CORD-05 §1), then the list save, an explicit mutation that always publishes, even when the
@@ -1099,6 +1112,8 @@ export class ConcordClient {
   /** {@link leave}'s body, run in call order with this community's other Join/Leave calls and refused by `assertLive`
    *  after each await once its lifecycle ended. */
   private async leaveInOrder(cid: string, assertLive: () => void): Promise<void> {
+    await this.waitForCommunityCleanup(cid);
+    assertLive();
     const known = this.communities.has(cid) || this.list.some((e) => e.community_id === cid);
     if (!known) return;
     this.log("leave requested community=%s", cid.slice(0, 8));
@@ -1186,12 +1201,15 @@ export class ConcordClient {
       userOnAuthRequired: this.userOnAuthRequired,
       logger: this.log.extend("community").extend(material.community_id.slice(0, 8)),
       onMaterialChange: (changed) => this.persistMaterialChange(changed, community),
-      onRemoved: (removed) => this.handleRemoved(removed),
+      onRemoved: (removed, cleanup) => this.handleRemoved(removed, community, cleanup),
       onInviteCreated: (invite) => this.invites.record(invite),
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
       onRefounded: (cid) => this.refreshInvitesFor(cid),
       onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
     });
+    // Construction can reject malformed private snapshots. Keep the current
+    // engine until its replacement has been constructed successfully.
+    if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);
     this.communities.set(material.community_id, community);
     this.stateSubs.set(
       material.community_id,
@@ -1270,6 +1288,21 @@ export class ConcordClient {
     this.emitCommunities();
   }
 
+  /** A deletion must settle before its community can acquire replacement partitions. */
+  private async waitForCommunityCleanup(cid: string): Promise<void> {
+    while (this.communityCleanup.has(cid)) await this.communityCleanup.get(cid);
+  }
+
+  /** Keep host I/O outside the global document lane, but retain same-community ordering. */
+  private beginCommunityCleanup(cid: string, cleanup: () => Promise<void>): void {
+    const pending = Promise.resolve().then(cleanup).catch((error) => {
+      this.diagnostics.report({ stage: "storage-cleanup", communityId: cid, error });
+    }).finally(() => {
+      if (this.communityCleanup.get(cid) === pending) this.communityCleanup.delete(cid);
+    });
+    this.communityCleanup.set(cid, pending);
+  }
+
   /** A Refounding excluded us (CORD-06): drop the community and tombstone it.
    *  WR-08: routes through the same {@link pruneDeadEntries} as `leave()` —
    *  an involuntary removal is the SAME "membership is now dead" transition,
@@ -1278,15 +1311,46 @@ export class ConcordClient {
    *  removed by Refounding has no engine afterward, so `leave()`'s own prune
    *  could never reach it either). Keeps its existing flag-dirty-rather-than-
    *  publish behavior unchanged — the prune itself never publishes. */
-  private handleRemoved(cid: string): void {
-    this.removeCommunity(cid);
-    void this.mutateCommunityList(async () => {
-      this.tombstones = leaveCommunity(cid, Date.now())(this.list, this.tombstones).tombstones;
-      this.pruneDeadEntries();
-      await this.writeMirror();
+  private handleRemoved(cid: string, source: ConcordCommunity, cleanup: () => Promise<void>): Promise<boolean> {
+    const lifecycle = this.listLifecycle;
+    const removed = source.material;
+    return this.mutateCommunityList(async () => {
+      // CORD-02 §8: a historical engine cannot remove a newer private-device
+      // membership, even when its callback queued before reconciliation.
+      const ownsMembership = () => {
+        const current = this.list.find((entry) => entry.community_id === cid)?.current;
+        const fields = ["owner", "owner_salt", "community_root", "root_epoch", "control_pk"] as const;
+        return this.started && lifecycle === this.listLifecycle && this.communities.get(cid) === source &&
+          isCommunityLive(this.list, this.tombstones, cid) && current !== undefined &&
+          fields.every((field) => current[field] === removed[field]);
+      };
+      if (!ownsMembership()) return false;
+      const tombstones = leaveCommunity(cid, Date.now())(this.list, this.tombstones).tombstones;
+      const entries = this.list.filter((entry) => isCommunityLive(this.list, tombstones, entry.community_id));
+      try {
+        await writeMirrorDocument(this.storage, this.pubkey, this.documentExtras, entries, tombstones);
+      } catch (error) {
+        // The engine already disposed itself. Preserve the live document/data,
+        // but do not strand that disposed engine or automatically retry removal.
+        // A later reconciliation (including stop/start) can restore and retry it.
+        if (this.communities.get(cid) === source) this.removeCommunity(cid);
+        this.diagnostics.report({ stage: "mirror-write", communityId: cid, error });
+        return false;
+      }
+      if (!ownsMembership()) {
+        await this.writeMirror();
+        return false;
+      }
+      this.tombstones = tombstones;
+      this.list = entries;
+      this.removeCommunity(cid);
       // Involuntary removal during sync/live — flag dirty rather than publish inline so a sync stays
       // side-effect-free; the opt-in auto-save (or a later explicit mutation) propagates the tombstone.
       this.markCommunityListDirty();
+      // Register before releasing the lane, without awaiting host I/O here.
+      // Rejoins and private-snapshot restoration wait only on this community.
+      this.beginCommunityCleanup(cid, cleanup);
+      return false; // cleanup is client-owned, never run the engine's fallback
     });
   }
 
@@ -1515,13 +1579,27 @@ export class ConcordClient {
       this.failedConstructionFingerprint.delete(cid);
       changed = true;
     }
-    for (const [cid, community] of live) {
+    for (const [cid] of live) {
+      if (!this.started || lifecycle !== this.listLifecycle) return;
+      await this.waitForCommunityCleanup(cid);
       if (!this.started || lifecycle !== this.listLifecycle) return;
       if (!isCommunityLive(this.list, this.tombstones, cid)) continue;
+      // A previous engine's awaited restoration may have yielded to another
+      // document transaction: use the currently selected private snapshot.
+      let community = this.list.find((entry) => entry.community_id === cid);
+      if (!community) continue;
       const existing = this.communities.get(cid);
       if (existing) {
+        // This also waits for any engine-owned material transition to install
+        // its persisted keys; a self-adoption briefly puts the list ahead.
         await existing.restoreHeldControl(community.current);
-        continue;
+        if (!this.started || lifecycle !== this.listLifecycle) return;
+        if (this.communities.get(cid) !== existing || !isCommunityLive(this.list, this.tombstones, cid)) continue;
+        community = this.list.find((entry) => entry.community_id === cid);
+        if (!community || community.current.root_epoch <= existing.material.root_epoch) continue;
+        // CORD-02 §8: the merged private Community List already selected this
+        // newer coordinate. It is not an ordinary invite or a relay rekey
+        // candidate; start its engine without requiring excluded intermediate keys.
       }
       if (!community.current?.community_id) continue;
       // Skip construction failures without deleting membership or blocking peers.
