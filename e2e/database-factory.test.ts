@@ -77,7 +77,7 @@ it("client-owned stores isolate community/private databases and reopen durable h
   }
 });
 
-it("leaving or being removed deletes a community's partitions and recovery keys; channel key drops keep history", async () => {
+it("leaving, removal and private channel loss delete their partitions and recovery keys", async () => {
   const h = harness();
   const signer = new PrivateKeySigner();
   const pubkey = await signer.getPublicKey();
@@ -103,7 +103,11 @@ it("leaving or being removed deletes a community's partitions and recovery keys;
     await left.leaveChannel(leftChannel);
     await left.deleteChannel(deletedChannel);
     await settle();
-    expect(drops).toEqual([]);
+    expect(drops).toEqual([
+      `${left.communityId}/channel:${leftChannel}`,
+      `${left.communityId}/channel:${deletedChannel}`,
+    ]);
+    drops.length = 0;
 
     const keys = (cid: string) => [dissolutionStorageKey(cid), pendingRefoundingStorageKey(pubkey, cid)];
     for (const cid of [left.communityId, removed.communityId, kept.communityId]) {

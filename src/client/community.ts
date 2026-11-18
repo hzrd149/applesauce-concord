@@ -15,6 +15,7 @@ import {
   lastValueFrom,
   map,
   type Observable,
+  of,
   ReplaySubject,
   shareReplay,
   startWith,
@@ -180,9 +181,19 @@ import { CommunityMessaging, type ConcordSendMessageOptions } from "./channels/m
 import type { ConcordDatabaseFactory, ConcordRumorStore } from "./storage/databases/factory.ts";
 import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
 import type { ConcordUploader } from "./storage/media/uploader.ts";
+import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
+import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
+import { ConcordMediaResolver } from "./media/resolver.ts";
+import {
+  channelMedia,
+  communityMedia,
+  type ConcordChannelMedia,
+  type ConcordCommunityMedia,
+} from "./media/services.ts";
+import type { ConcordMediaTransport } from "./media/types.ts";
 import { defaultStorage } from "./storage/key-value/local-storage.ts";
 import { dissolutionStorageKey } from "./storage/key-value/keys.ts";
-import { dropCommunityPersistence } from "./storage/cleanup.ts";
+import { dropCommunityPersistence, type StorageCleanup, storageCleanupFor } from "./storage/cleanup.ts";
 import { PendingRefoundingStore } from "./administration/pending-refounding-store.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "./invites/invite-manager.ts";
 import {
@@ -212,6 +223,10 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   eventStore?: EventStore;
   /** Media uploader (encrypt + upload). Required to send files or set images. */
   uploader?: ConcordUploader;
+  /** App-owned ciphertext cache; defaults to bounded in-memory storage. Never closed by this engine. */
+  mediaFactory?: ConcordMediaStoreFactory;
+  /** Explicit download boundary; omitted means cache-only reads. */
+  mediaTransport?: ConcordMediaTransport;
   /** Persistence for channel composer drafts; see {@link ConcordClientOptions.draftStore}. */
   draftStore?: ConcordDraftStore;
   /** Fallback relays when the community defines none. */
@@ -317,6 +332,16 @@ function emptyState(material: JoinMaterial): CommunityState {
  * stores this engine fills.
  */
 export class ConcordCommunity {
+  /** Verified icon and banner reads; apps own display object URLs. */
+  readonly media: ConcordCommunityMedia;
+  private readonly mediaResolver: ConcordMediaResolver;
+  private readonly mediaFactory: ConcordMediaStoreFactory;
+  private readonly cleanup: StorageCleanup;
+  private readonly mediaTokens = new Map<string, AbortController>();
+  private readonly mediaAccess = new Map<string, boolean>();
+  private readonly retiredPrivateStorage = new Set<string>();
+  private readonly restoredPrivateChannels: Set<string>;
+  private readonly restoredPublicCleanup = new Set<string>();
   private readonly disposedSignal = new ReplaySubject<void>(1);
   /** Completes channel-owned observations when the community is disposed. */
   readonly disposed$: Observable<void> = this.disposedSignal.asObservable();
@@ -495,6 +520,20 @@ export class ConcordCommunity {
       communityId: options.material.community_id,
     });
     this.diagnostics$ = this.diagnostics.diagnostics$;
+    this.mediaFactory = options.mediaFactory ?? createMemoryMediaStoreFactory();
+    this.restoredPrivateChannels = new Set(options.material.channels.map((channel) => channel.id));
+    this.cleanup = storageCleanupFor(this.mediaFactory);
+    if (this.cleanup.blocked(options.material.community_id)) throw new Error("community storage cleanup pending");
+    this.mediaResolver = new ConcordMediaResolver({
+      communityId: options.material.community_id,
+      factory: this.mediaFactory,
+      transport: options.mediaTransport,
+    });
+    this.media = communityMedia(
+      this.mediaResolver,
+      (kind) => this.state$.value.metadata?.[kind],
+      () => !this.disposed && !this.cleanup.blocked(this.communityId),
+    );
     this.signer = options.signer;
     this.pubkey = options.pubkey;
     this.pool = options.pool;
@@ -556,6 +595,9 @@ export class ConcordCommunity {
         map((channels) => channels.map((channel) => this.getChannel(channel.channel_id)!)),
         distinctUntilChanged((a, b) => a.length === b.length && a.every((channel, i) => channel === b[i])),
       );
+      combineLatest([this.state$, this.materialChanged$.pipe(startWith(undefined))])
+        .pipe(takeUntil(this.disposed$))
+        .subscribe(() => this.reconcileMediaAccess());
       this.roles$ = slice((s) => s.roles);
       this.grants$ = slice((s) => s.grants);
       this.banlist$ = slice((s) => s.banlist);
@@ -672,7 +714,12 @@ export class ConcordCommunity {
         channels: () => this.state$.value.channels,
         channelStores: (ids) => {
           const before = this.stores.size;
-          const opened = openEach(ids, (id) => this.channelStore(id));
+          const readable = ids.filter((id) => {
+            const channel = this.state$.value.channels.find((entry) => entry.channel_id === id);
+            return !channel?.deleted && (!channel?.private || hasChannelKey(this.material, id)) &&
+              !this.cleanup.blocked(this.communityId, id);
+          });
+          const opened = openEach(readable, (id) => this.channelStore(id));
           if (this.started && this.stores.size !== before) this.rewireState();
           return opened;
         },
@@ -887,20 +934,129 @@ export class ConcordCommunity {
   private dropPartition(planeKey: string): void {
     const drop = this.databaseFactory?.drop;
     if (!drop) return;
-    Promise.resolve().then(() => drop.call(this.databaseFactory, this.communityId, planeKey)).catch((error) =>
-      this.diagnostics.report({ stage: "storage-cleanup", key: planeKey, error })
+    void this.cleanup.enqueue(
+      this.communityId,
+      planeKey,
+      () => Promise.resolve(drop.call(this.databaseFactory, this.communityId, planeKey)),
+      (error) => this.diagnostics.report({ stage: "storage-cleanup", key: planeKey, error }),
     );
   }
 
   /** Deletes everything this device persisted for the community once the account left or was removed. */
   private dropPersistence(): Promise<void> {
-    return dropCommunityPersistence(
-      this.storage,
-      this.databaseFactory,
-      this.pubkey,
-      this.communityId,
-      (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
-    );
+    this.mediaResolver.retire();
+    return this.cleanup.enqueue(this.communityId, undefined, async () => {
+      const errors: unknown[] = [];
+      await dropCommunityPersistence(this.storage, this.databaseFactory, this.pubkey, this.communityId, (error) => {
+        errors.push(error);
+        this.diagnostics.report({ stage: "storage-cleanup", error });
+      }, this.mediaFactory);
+      if (errors.length) throw new Error("community storage cleanup failed");
+    }, () => {});
+  }
+
+  /** Retry pending local deletions, including after disposal; failed scopes remain inaccessible. */
+  async retryStorageCleanup(): Promise<void> {
+    await this.cleanup.retry();
+    this.resumeAfterStorageCleanup();
+  }
+
+  /** @internal Refresh observations after the owning client's shared cleanup attempt. */
+  resumeAfterStorageCleanup(): void {
+    if (!this.disposed) {
+      this.materialChanged$.next();
+      this.reconcilePrivateChannels(this.state$.value.channels);
+    }
+  }
+
+  /** @internal Retire and erase local data after a membership tombstone from another device. */
+  erasePersistence(): Promise<void> {
+    const cleanup = this.dropPersistence();
+    this.dispose();
+    return cleanup;
+  }
+
+  /** @internal Builds the stable handle's media facade over current folded access. */
+  channelMedia(channelId: string): ConcordChannelMedia {
+    return channelMedia(this.mediaResolver, () => {
+      const channel = this.state$.value.channels.find((c) => c.channel_id === channelId);
+      if (
+        this.disposed || !channel || channel.deleted ||
+        this.cleanup.blocked(this.communityId, channel.private ? channelId : undefined) ||
+        (this.restoredPublicCleanup.has(channelId) && this.cleanup.blocked(this.communityId, channelId)) ||
+        (channel.private && !hasChannelKey(this.material, channelId))
+      ) return undefined;
+      let token = this.mediaTokens.get(channelId);
+      if (!token) this.mediaTokens.set(channelId, token = new AbortController());
+      return {
+        partition: channel.private ? { kind: "private-channel", channelId } : { kind: "community" },
+        token,
+        signal: token.signal,
+      };
+    });
+  }
+
+  private retirePrivateStorage(channelId: string): Promise<void> {
+    this.retiredPrivateStorage.add(channelId);
+    this.retireChannelReads(channelId);
+    this.mediaResolver.retire({ kind: "private-channel", channelId });
+    this.privateChannels.get(channelId)?.dispose();
+    this.privateChannels.delete(channelId);
+    this.stores.get(`channel:${channelId}`)?.dispose();
+    this.stores.delete(`channel:${channelId}`);
+    return this.cleanup.enqueue(this.communityId, channelId, async () => {
+      const results = await Promise.allSettled([
+        Promise.resolve().then(() => this.databaseFactory?.drop?.(this.communityId, `channel:${channelId}`)),
+        Promise.resolve().then(() => this.mediaFactory.drop(this.communityId, { kind: "private-channel", channelId })),
+      ]);
+      for (const [index, result] of results.entries()) {
+        if (result.status === "rejected") {
+          this.diagnostics.report({
+            stage: "storage-cleanup",
+            key: channelId,
+            error: index === 0 ? result.reason : new Error("media storage cleanup failed"),
+          });
+        }
+      }
+      if (results.some((r) => r.status === "rejected")) throw new Error("private storage cleanup failed");
+    }, () => {}).then(() => {
+      if (!this.disposed && !this.cleanup.blocked(this.communityId, channelId)) {
+        this.materialChanged$.next();
+        if (this.phase$.value === "live") this.reconcilePrivateChannels(this.state$.value.channels);
+      }
+    });
+  }
+
+  private reconcileMediaAccess(state: CommunityState = this.state$.value): void {
+    const current = new Map<string, boolean>();
+    for (const channel of state.channels) {
+      // Restored control history may already contain a deletion/conversion, with no accessible session snapshot.
+      // Held private material establishes ownership even when that channel's database has not been opened this run.
+      const wasPrivate = channel.private || hasChannelKey(this.material, channel.channel_id) ||
+        this.stores.has(`channel:${channel.channel_id}`);
+      const restoredConversion = !channel.private && this.restoredPrivateChannels.has(channel.channel_id);
+      if (restoredConversion) this.restoredPublicCleanup.add(channel.channel_id);
+      if ((channel.deleted && wasPrivate) || restoredConversion) {
+        if (!this.retiredPrivateStorage.has(channel.channel_id)) void this.retirePrivateStorage(channel.channel_id);
+      }
+      this.restoredPrivateChannels.delete(channel.channel_id);
+      if (channel.deleted || (channel.private && !hasChannelKey(this.material, channel.channel_id))) continue;
+      current.set(channel.channel_id, channel.private);
+      if (channel.private) this.retiredPrivateStorage.delete(channel.channel_id);
+    }
+    for (const [id, wasPrivate] of this.mediaAccess) {
+      const next = current.get(id);
+      if (next === wasPrivate) continue;
+      this.retireChannelReads(id);
+      if (wasPrivate && !this.retiredPrivateStorage.has(id)) void this.retirePrivateStorage(id);
+    }
+    this.mediaAccess.clear();
+    for (const [id, privateChannel] of current) this.mediaAccess.set(id, privateChannel);
+  }
+
+  private retireChannelReads(channelId: string): void {
+    this.mediaTokens.get(channelId)?.abort();
+    this.mediaTokens.set(channelId, new AbortController());
   }
 
   /** The community's stable id — unchanged by Refoundings, unlike the root key and epoch. */
@@ -1008,6 +1164,7 @@ export class ConcordCommunity {
   /** Tears the community down: subscriptions, private-channel sub-engines and plane stores.
    *  Not restartable — the client builds a fresh engine on rejoin. */
   dispose(): void {
+    this.mediaResolver.dispose();
     this.disposedSignal.next();
     this.disposedSignal.complete();
     for (const channel of this.channelHandles.values()) channel.dispose();
@@ -1082,6 +1239,7 @@ export class ConcordCommunity {
   channelStore(channelId: string): ConcordRumorStore {
     if (this.disposed) throw new Error("Community is disposed");
     const channel = this.state$.value.channels.find((channel) => channel.channel_id === channelId);
+    if (channel?.private && !hasChannelKey(this.material, channelId)) throw new MissingChannelKeyError(channelId);
     return (channel ? channel.private : this.material.channels.some((key) => key.id === channelId))
       ? this.storeFor(`channel:${channelId}`)
       : this.rumorStore;
@@ -1125,12 +1283,14 @@ export class ConcordCommunity {
 
   /** Raw scoped history for internal effect folds, including authors currently banned. */
   private channelInputs(channelId: string): Observable<Rumor[]> {
-    return this.state$.pipe(
+    return combineLatest([this.state$, this.materialChanged$.pipe(startWith(undefined))]).pipe(
       map(() => this.channelHistoryStores(channelId)),
       distinctUntilChanged((a, b) => a.length === b.length && a.every((store, i) => store === b[i])),
       // Channel observations own their subscriptions; bypass store.model's keep-warm timers.
       switchMap((stores) =>
-        combineLatest(stores.map((store) => TimelineModel<Rumor>([{}], { batchWindow: false })(store)))
+        stores.length
+          ? combineLatest(stores.map((store) => TimelineModel<Rumor>([{}], { batchWindow: false })(store)))
+          : of([])
       ),
       map((histories) => scopedChannelInputs(channelId, histories)),
       takeUntil(this.disposed$),
@@ -1138,10 +1298,13 @@ export class ConcordCommunity {
   }
 
   private channelHistoryStores(channelId: string): ConcordRumorStore[] {
+    const channel = this.state$.value.channels.find((entry) => entry.channel_id === channelId);
+    if (
+      channel?.deleted || (channel?.private && !hasChannelKey(this.material, channelId)) ||
+      this.cleanup.blocked(this.communityId, channel?.private ? channelId : undefined)
+    ) return [];
     const current = this.channelStore(channelId);
-    const privateHistory = this.material.channels.some((key) => key.id === channelId)
-      ? this.storeFor(`channel:${channelId}`)
-      : this.stores.get(`channel:${channelId}`);
+    const privateHistory = this.stores.get(`channel:${channelId}`);
     return [current, this.rumorStore, privateHistory].filter(
       (store, index, stores): store is ConcordRumorStore => !!store && stores.indexOf(store) === index,
     );
@@ -1194,6 +1357,10 @@ export class ConcordCommunity {
   /** The store for one plane, created through the app's factory on first use so a
    *  newly-discovered channel gets persistence without a separate registration step. */
   private storeFor(planeKey: string, rewire = true): ConcordRumorStore {
+    const channelId = planeKey.startsWith("channel:") ? planeKey.slice("channel:".length) : undefined;
+    if (this.cleanup.blocked(this.communityId, channelId) || this.cleanup.blocked(this.communityId, planeKey)) {
+      throw new Error("storage cleanup pending");
+    }
     let store = this.stores.get(planeKey);
     if (!store) {
       const database = this.databaseFactory?.(this.communityId, planeKey);
@@ -1567,6 +1734,7 @@ export class ConcordCommunity {
       if (!c.private || c.deleted) continue;
       const key = this.material.channels.find((k) => k.id === c.channel_id);
       if (!key) continue; // a private channel we don't hold the key for — can't read it
+      if (this.cleanup.blocked(this.communityId, c.channel_id)) continue;
       live.add(c.channel_id);
       if (!this.privateChannels.has(c.channel_id)) this.spawnPrivateChannel(key);
     }
@@ -1594,6 +1762,7 @@ export class ConcordCommunity {
     this.keys = deriveConcordKeys({ ...this.material, channels }, this.state$.value.channels, this.keys);
     this.persistMaterialInBackground(this.keys.material);
     this.materialChanged$.next();
+    this.reconcileMediaAccess();
     if (this.phase$.value === "live") this.reconcilePrivateChannels(this.state$.value.channels);
     return true;
   }
@@ -1905,7 +2074,7 @@ export class ConcordCommunity {
   }
 
   /** A channel Rekey excluded us: drop the sub-engine and our now-stale key (so we
-   *  don't respawn an engine that just re-detects removal). Synced messages remain until the community is left. */
+   *  don't respawn an engine that just re-detects removal). Private cached history is erased. */
   private onPrivateChannelRemoved(channelId: string): void {
     this.dropChannelKey(channelId).catch((error) =>
       this.diagnostics.report({ stage: "material-persist", key: channelId, error })
@@ -1916,17 +2085,23 @@ export class ConcordCommunity {
    *  shared teardown behind both an involuntary Rekey removal
    *  ({@link onPrivateChannelRemoved}) and a voluntary {@link leaveChannel}. */
   private async dropChannelKey(channelId: string): Promise<void> {
-    const engine = this.privateChannels.get(channelId);
-    if (engine) {
-      engine.dispose();
-      this.privateChannels.delete(channelId);
+    const cleanup = this.retirePrivateStorage(channelId);
+    this.mediaAccess.delete(channelId);
+    try {
+      if (hasChannelKey(this.material, channelId)) {
+        const channels = this.material.channels.filter((c) => c.id !== channelId);
+        this.keys = deriveConcordKeys({ ...this.material, channels }, this.state$.value.channels, this.keys);
+        let saved: void | Promise<void>;
+        try {
+          saved = this.onMaterialChange?.(this.keys.material);
+        } finally {
+          this.materialChanged$.next();
+        }
+        await saved;
+      }
+    } finally {
+      await cleanup;
     }
-    if (!hasChannelKey(this.material, channelId)) return;
-    const channels = this.material.channels.filter((c) => c.id !== channelId);
-    this.keys = deriveConcordKeys({ ...this.material, channels }, this.state$.value.channels, this.keys);
-    const saved = this.onMaterialChange?.(this.keys.material);
-    this.materialChanged$.next();
-    await saved;
   }
 
   /**
@@ -1934,9 +2109,8 @@ export class ConcordCommunity {
    * key and dispose its sub-engine, then persist. Purely local — no rotation, so
    * the remaining members are undisturbed. Self-exclude via {@link rotateChannel}
    * is impossible (you can never strictly outrank yourself), so a local key-drop
-   * is the only self-leave. Messages already synced to cache stay readable; new
-   * channel traffic no longer decodes; the cached history is deleted only when the
-   * community is left or removed. Rejects when `onMaterialChange` fails to
+   * is the only self-leave. Locally cached private history and media are erased;
+   * new channel traffic no longer decodes. Rejects when `onMaterialChange` fails to
    * save the change.
    */
   async leaveChannel(channelId: string): Promise<void> {
@@ -2078,9 +2252,10 @@ export class ConcordCommunity {
     const cid = this.communityId;
     this.log("community removed cid=%s", cid.slice(0, 8));
     this.phase$.next("removed");
+    const cleanup = this.dropPersistence();
     this.dispose();
+    void cleanup;
     this.onRemoved?.(cid);
-    void this.dropPersistence();
   }
 
   /** The epoch a channel's outgoing messages bind to — its own for a private channel, the
@@ -2349,8 +2524,9 @@ export class ConcordCommunity {
    *  Community List. */
   async leave(): Promise<void> {
     await this.publishToPlane({ plane: "guestbook" }, await JoinLeaveFactory.create("leave"), {});
+    const cleanup = this.dropPersistence();
     this.dispose();
-    await this.dropPersistence();
+    await cleanup;
   }
 
   /** Mint a public invite link: generate its signer key, publish the bundle, and register

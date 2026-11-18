@@ -515,6 +515,7 @@ describe("ConcordClient after dispose() (D-32, 01-REVIEW-GAPS WR-03)", () => {
         stop: () => expect(() => client.stop()).not.toThrow(),
         dispose: () => expect(() => client.dispose()).not.toThrow(),
         saveCommunityList: async () => expect(await client.saveCommunityList()).toBeUndefined(),
+        retryStorageCleanup: async () => expect(await client.retryStorageCleanup()).toBeUndefined(),
         getCommunity: () => expect(client.getCommunity("00".repeat(32))).toBeUndefined(),
         giftWrapReceiver: () => expect(client.giftWrapReceiver).toBeDefined(),
         pubkey: () => expect(typeof client.pubkey).toBe("string"),

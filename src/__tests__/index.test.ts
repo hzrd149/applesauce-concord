@@ -15,6 +15,13 @@ import type { ConcordDatabaseFactory as RootDatabaseFactory } from "../index.ts"
 import type { ConcordDatabaseFactory } from "../client/index.ts";
 
 describe("concord exports", () => {
+  it("exposes media implementations without exposing resolver or service constructors", () => {
+    expect(Object.keys(client.Media).sort()).toEqual([
+      "createFetchMediaTransport",
+      "createIndexedDBMediaStoreFactory",
+      "createMemoryMediaStoreFactory",
+    ]);
+  });
   it("exports the database factory type through root and client barrels", () => {
     const factory: ConcordDatabaseFactory = () => undefined;
     const rootFactory: RootDatabaseFactory = factory;
@@ -78,7 +85,7 @@ describe("concord exports", () => {
     ]);
   });
 
-  it("helpers barrel exports exactly its 262 pinned symbols", () => {
+  it("helpers barrel exports exactly its pinned symbols", () => {
     expect(Object.keys(helpers).sort()).toEqual([
       "BACKFILL_KINDS",
       "BLOB_POINTER_FIELD_RULES",
@@ -202,6 +209,7 @@ describe("concord exports", () => {
       "decodeWrapCached",
       "decodeWrappedKey",
       "decryptBundle",
+      "decryptMedia",
       "deriveChannelKeys",
       "deriveConcordKeys",
       "deriveKeys",
@@ -281,6 +289,7 @@ describe("concord exports", () => {
       "liveInviteEntries",
       "lockDirectInvite",
       "lowerKeyWins",
+      "mediaCacheKey",
       "mergeCommunities",
       "mergeCommunityTombstones",
       "mergeInvites",
@@ -288,6 +297,8 @@ describe("concord exports", () => {
       "messageExpiration",
       "newInviteToken",
       "newestValidEdit",
+      "normalizeBlobPointer",
+      "normalizeMediaAttachment",
       "parseCommunityList",
       "parseImeta",
       "parseInviteLink",

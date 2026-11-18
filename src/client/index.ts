@@ -33,6 +33,14 @@ export * as Media from "./storage/media/index.ts";
 export type { ConcordDatabaseFactory, ConcordRumorStore } from "./storage/databases/factory.ts";
 export type { ConcordStorage } from "./storage/key-value/storage.ts";
 export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "./storage/media/uploader.ts";
+export type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "./storage/media/store.ts";
+export type { ConcordChannelMedia, ConcordCommunityMedia } from "./media/services.ts";
+export type {
+  ConcordMediaLoadOptions,
+  ConcordMediaResult,
+  ConcordMediaTransport,
+  ConcordMediaUnavailableReason,
+} from "./media/types.ts";
 export type { ConcordDraftAddress, ConcordDraftStore, ConcordMessageDraft } from "./storage/drafts/types.ts";
 export * from "./sync/sync.ts";
 /** Verified receive boundaries for manual consumers before retaining wire events or decoded rumors. */

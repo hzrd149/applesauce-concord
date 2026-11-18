@@ -71,7 +71,7 @@ await community.leaveChannel(channelId)   // or channel.leave()
 ```
 
 Leaving drops your copy of the key and stops that channel's sync; other members are not affected. Messages you already
-synced stay readable, new ones will not decrypt.
+synced locally are erased together with private cached media; new ones will not decrypt.
 
 ## Read the timeline
 
