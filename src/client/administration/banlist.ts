@@ -25,6 +25,7 @@ import { computeEditionHash } from "../../helpers/editions.ts";
 import { editionAdditions, type EditionRef } from "../../helpers/edition-lineage.ts";
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import { type CommunityState, type DecodedEvent, PERM, VSK } from "../../types.ts";
+import { offsetEditionVersion } from "../../helpers/edition-version.ts";
 import type { EditionGuard, EditionHead } from "./admin.ts";
 import { BanlistReHealError } from "./banlist-reheal.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
@@ -427,11 +428,18 @@ export class BanlistWriter {
       });
       this.stamps.push(host.now());
       slot.release();
-      const version = head.version + 1;
+      const version = offsetEditionVersion(head.version, 1);
       const edition: EditionRef = {
         eid,
         version,
-        hash: computeEditionHash({ vsk: VSK.BANLIST, eid, version, prevHash: head.hash, content: text }),
+        hash: computeEditionHash({
+          vsk: VSK.BANLIST,
+          eid,
+          version,
+          prevHash: head.hash,
+          content: text,
+          signer: host.state().everyone ? host.self : undefined,
+        }),
         prevHash: head.hash,
       };
       for (const member of members) this.record(member, "ban", seqs.get(member) ?? 0, edition, epoch);
@@ -528,11 +536,18 @@ export class BanlistWriter {
       }
       this.stamps.push(host.now());
       slot.release();
-      const version = (head?.version ?? 0) + 1;
+      const version = offsetEditionVersion(head?.version ?? 0, 1);
       return {
         eid,
         version,
-        hash: computeEditionHash({ vsk: VSK.BANLIST, eid, version, prevHash: head?.hash, content }),
+        hash: computeEditionHash({
+          vsk: VSK.BANLIST,
+          eid,
+          version,
+          prevHash: head?.hash,
+          content,
+          signer: host.state().everyone ? host.self : undefined,
+        }),
         prevHash: head?.hash,
       };
     }

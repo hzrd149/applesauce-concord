@@ -11,7 +11,8 @@ export function ConcordObservedAuthorsModel(): Model<Map<string, number>, Rumor>
       map((rumors) => {
         const latest = new Map<string, number>();
         for (const rumor of rumors) {
-          if (isEphemeralKind(rumor.kind)) continue;
+          // CORD-03 §1: a writer-address post is not proof of presence.
+          if (isEphemeralKind(rumor.kind) || rumor.tags.some(([tag]) => tag === "wepoch")) continue;
           const time = rumorMs(rumor);
           if (time > (latest.get(rumor.pubkey) ?? 0)) latest.set(rumor.pubkey, time);
         }

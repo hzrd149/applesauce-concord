@@ -4,6 +4,8 @@
 
 ### Added
 
+- Communities using Roles v2 support rank keys, channel and category permissions, sealed decisions, and restricted
+  posting with writer certificates.
 - Community `syncCoverage$` includes ingestion counts separating confirmed channel retention, rejected inputs, duplicate
   wraps and routing failures.
 - Client and engine `historySync` options default to background message backfill with an `"off"` opt-out, while
@@ -15,6 +17,10 @@
 
 ### Breaking Changes
 
+- Control edition APIs now use `EditionVersion`: safe counters remain numbers and larger counters are exact decimal
+  strings, so use `BigInt(version)` for arithmetic across the full range.
+- `Role` now covers both legacy positions and Roles v2 rank keys; narrow the role before reading `position` or `scope`,
+  and publish Roles v2 Control edits through `community.admin` rather than `publishToPlane`.
 - Community and private-channel `start()` and `"live"` signal usable current reads, not complete relay coverage; use
   coverage and permission observations separately.
 - Standalone `ConcordPrivateChannel` now rejects a bare `AsyncRumorStore`; use the store and retention owner from

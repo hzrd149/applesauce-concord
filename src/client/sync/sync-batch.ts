@@ -17,6 +17,8 @@ export interface SyncBatch {
   events: NostrEvent[];
   dropped: number;
   skipped: number;
+  /** All requested relay reads completed; use only for duties requiring a complete snapshot. */
+  complete?: boolean;
 }
 
 function cancellation(ctx: SyncContext): Observable<void> {
@@ -136,6 +138,7 @@ export async function syncAuthorBatch(
   });
   if (!result || ctx.alive?.() === false) return batch;
   const outcomes = Object.values(result.status.relays);
+  batch.complete = outcomes.length > 0 && outcomes.every((relay) => relay.state === "complete");
   if (outcomes.length > 0 && !outcomes.some((relay) => relay.state === "complete")) {
     throw new AggregateError(
       outcomes.map((relay) => relay.error ?? new Error(`Sync relay ${relay.relay} was ${relay.state}`)),

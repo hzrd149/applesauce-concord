@@ -12,6 +12,8 @@ export interface ConcordChannelMessage {
   edit?: Rumor;
   /** Display text from the replacement or original. */
   content: string;
+  /** Advisory collapse reason; the authenticated post remains readable. */
+  collapsed?: "permission" | "timeout";
 }
 
 function sameRumor(a: Rumor | undefined, b: Rumor | undefined): boolean {
@@ -40,7 +42,8 @@ export function sameChannelMessage(
   a: ConcordChannelMessage | undefined,
   b: ConcordChannelMessage | undefined,
 ): boolean {
-  return a === b || !!a && !!b && a.content === b.content && sameRumor(a.rumor, b.rumor) && sameRumor(a.edit, b.edit);
+  return a === b || !!a && !!b && a.content === b.content && a.collapsed === b.collapsed &&
+      sameRumor(a.rumor, b.rumor) && sameRumor(a.edit, b.edit);
 }
 
 /** Compare the ordered visible message list after projection. */

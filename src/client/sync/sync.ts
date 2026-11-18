@@ -19,9 +19,10 @@ import {
   type RekeyCandidateDiagnostic,
   type RekeyOutcome,
 } from "../../helpers/keys.ts";
-import { CONTROL_KIND, foldControl, isDissolution } from "../../helpers/control.ts";
-import { computeEditionHash, resolveEditionPin } from "../../helpers/editions.ts";
-import { epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
+import { foldControl, isDissolution } from "../../helpers/control.ts";
+import { resolveEditionPin } from "../../helpers/editions.ts";
+import { readEditionWire } from "../../helpers/edition-wire.ts";
+import { editionBinding, epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
 import { groupRotations, parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { hasMalformedMs } from "../../helpers/stream.ts";
@@ -210,10 +211,13 @@ function newAttempt(ctx: SyncContext, material: JoinMaterial): SyncAttempt {
   };
 }
 
-function retainControl(attempt: SyncAttempt, event: DecodedEvent): void {
+function retainControl(attempt: SyncAttempt, event: DecodedEvent, current?: string): void {
   const id = event.author + ":" + event.rumor.id;
   const prior = attempt.history.get(id);
-  if (!prior || event.wrapId < prior.wrapId) attempt.history.set(id, event);
+  if (
+    !prior || (event.wrapAuthor === current && prior.wrapAuthor !== current) ||
+    ((event.wrapAuthor === current) === (prior.wrapAuthor === current) && event.wrapId < prior.wrapId)
+  ) attempt.history.set(id, event);
 }
 
 /**
@@ -478,38 +482,12 @@ export function incomingCore(
 }
 
 /** An exact dependency is a synchronization request, never a waiver of authority (CORD-04 §1/§5). */
-function matchesControlEvidence(event: DecodedEvent, pending: ControlPendingEvidence): boolean {
-  try {
-    const rumor = event.rumor;
-    if (
-      rumor.kind !== CONTROL_KIND || typeof rumor.content !== "string" || !Array.isArray(rumor.tags) ||
-      !rumor.tags.every((tag) => Array.isArray(tag) && tag.every((value) => typeof value === "string"))
-    ) return false;
-    if (["vsk", "eid", "ev", "ep"].some((name) => rumor.tags.find((value) => value[0] === name)?.length === 1)) {
-      return false;
-    }
-    const tag = (name: string): string | undefined => rumor.tags.find((value) => value[0] === name)?.[1];
-    const eid = tag("eid");
-    const versionText = tag("ev") ?? "1";
-    const vsk = tag("vsk");
-    if (
-      eid?.toLowerCase() !== pending.eid.toLowerCase() || !/^[1-9][0-9]*$/.test(versionText) ||
-      vsk === undefined || !/^(0|[1-9][0-9]*)$/.test(vsk) || !Number.isSafeInteger(Number(vsk)) ||
-      (pending.version === undefined && pending.hash === undefined)
-    ) return false;
-    const version = Number(versionText);
-    if (!Number.isSafeInteger(version) || (pending.version !== undefined && version !== pending.version)) return false;
-    const hash = pending.hash ?? computeEditionHash({
-      vsk: Number(vsk),
-      eid: pending.eid,
-      version,
-      prevHash: tag("ep"),
-      content: rumor.content,
-    });
-    return resolveEditionPin([event], [pending.eid, versionText, hash]).kind === "matched";
-  } catch {
-    return false;
-  }
+function matchesControlEvidence(event: DecodedEvent, pending: ControlPendingEvidence, binding: string): boolean {
+  const wire = readEditionWire(event, binding);
+  return !!wire && wire.version !== 0 && wire.eid === pending.eid.toLowerCase() &&
+    (pending.version !== undefined || pending.hash !== undefined) &&
+    (pending.version === undefined || pending.version === wire.version) &&
+    (pending.hash === undefined || pending.hash.toLowerCase() === wire.hash);
 }
 
 /**
@@ -596,7 +574,7 @@ async function syncEpochWithAttempt(
       track: incoming.track,
       route: async (info, event) => {
         if (accepting) {
-          if (info.type === "control") retainControl(attempt, event);
+          if (info.type === "control") retainControl(attempt, event, keys.control.pk);
           else if (info.type === "rekey") rememberRekey(event);
         }
         await incoming.route(info, event);
@@ -701,7 +679,7 @@ async function syncEpochWithAttempt(
       coreDecoded++;
       if (info.type === "control") {
         control.push(d);
-        retainControl(attempt, d);
+        retainControl(attempt, d, keys.control.pk);
       } else if (info.type === "guestbook") guestbook.push(d);
       else if (info.type === "dissolved") dissolved.push(d);
       else if (info.type === "rekey") rekey.push(d);
@@ -811,25 +789,26 @@ async function syncEpochWithAttempt(
         if (!decoded) continue;
         const id = decoded.author + ":" + decoded.rumor.id;
         if (attempt.history.has(id)) continue;
-        retainControl(attempt, decoded);
+        retainControl(attempt, decoded, keys.control.pk);
         control.push(decoded);
         await emit(info, decoded);
       }
     }
   }
   if (authority?.resolveControlEvidence && ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
+    const binding = editionBinding(hexToBytes(epochMaterial.community_id));
     const unresolved = requests.filter((pending) =>
-      ![...attempt.history.values()].some((event) => matchesControlEvidence(event, pending))
+      ![...attempt.history.values()].some((event) => matchesControlEvidence(event, pending, binding))
     );
     if (unresolved.length) {
       const evidence = await authority.resolveControlEvidence(unresolved);
       const info = keys.planes.get(keys.control.pk)!;
       for (const event of evidence) {
         if (ctx.alive?.() === false) break;
-        if (!unresolved.some((pending) => matchesControlEvidence(event, pending))) continue;
+        if (!unresolved.some((pending) => matchesControlEvidence(event, pending, binding))) continue;
         const id = event.author + ":" + event.rumor.id;
         if (attempt.history.has(id)) continue;
-        retainControl(attempt, event);
+        retainControl(attempt, event, keys.control.pk);
         control.push(event);
         await emit(info, event);
       }
@@ -953,6 +932,7 @@ async function syncEpochWithAttempt(
       canRemoveSelf,
       verifyVac,
       heldNext,
+      state,
     );
     diagnostics = outcome.diagnostics;
     if (outcome.kind === "none" && outcome.retainedMaterial) {
@@ -984,6 +964,8 @@ async function syncEpochWithAttempt(
       state.channels,
       canRemoveSelf,
       verifyVac,
+      undefined,
+      state,
     );
     diagnostics = outcome.diagnostics;
     if (outcome.kind === "none" && outcome.retainedMaterial) {

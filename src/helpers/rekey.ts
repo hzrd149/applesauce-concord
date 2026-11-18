@@ -297,7 +297,10 @@ export type ParsedRekeyResult =
 /** Parse a decoded rekey while retaining a bounded, log-safe failure classification. */
 export function parseRekeyResult(d: DecodedEvent): ParsedRekeyResult {
   const r = d.rumor;
-  if (r.kind !== REKEY_KIND) return { kind: "malformed", reason: "kind" };
+  // CORD-06 §1: even an unknown delivery form never carries a rotation or removal verdict.
+  if (r.kind !== REKEY_KIND || r.tags.some(([name]) => name === "delivery")) {
+    return { kind: "malformed", reason: "kind" };
+  }
   const get = (name: string) => r.tags.find((t) => t[0] === name);
   const scope = get("scope")?.[1];
   const newEpoch = get("newepoch")?.[1];

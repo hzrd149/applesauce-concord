@@ -1,9 +1,11 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { getEventHash } from "applesauce-core/helpers/event";
-import { grantLocator } from "../../helpers/crypto.ts";
+import { editionBinding, grantLocator } from "../../helpers/crypto.ts";
+import { readEditionWire } from "../../helpers/edition-wire.ts";
+import { compareEditionVersions } from "../../helpers/edition-version.ts";
 import { resolveEditionPin } from "../../helpers/editions.ts";
 import { isCurrentStaff } from "../../helpers/permissions.ts";
-import { type CommunityState, type JoinMaterial, VSK } from "../../types.ts";
+import { type CommunityState, type DecodedEvent, type EditionVersion, type JoinMaterial, VSK } from "../../types.ts";
 
 /** One selected authenticated own Grant that may promote this holder to hold the control signing key. */
 export interface PromotionCandidate {
@@ -15,6 +17,50 @@ export interface PromotionCandidate {
   wrap: string;
   /** The material the candidate was selected against. */
   material: JoinMaterial;
+}
+
+/** Roles v2 key delivery is independent of a Grant's verdict; the held Control address authenticates the secret. */
+export function selectPromotionCandidates(
+  material: JoinMaterial,
+  pubkey: string,
+  decoded: Iterable<DecodedEvent>,
+): PromotionCandidate[] {
+  if (!material.control_pk) return [];
+  const cid = hexToBytes(material.community_id);
+  const binding = editionBinding(cid);
+  const eid = grantLocator(cid, pubkey);
+  const out: Array<{ version: EditionVersion; candidate: PromotionCandidate }> = [];
+  for (const edition of decoded) {
+    const header = readEditionWire(edition, binding);
+    if (header?.eid !== eid || header.vsk !== VSK.GRANT || header.version === 0) continue;
+    try {
+      const body: unknown = JSON.parse(edition.rumor.content);
+      if (
+        !body || typeof body !== "object" || !("member" in body) || typeof body.member !== "string" ||
+        body.member.toLowerCase() !== pubkey || !("control_wrap" in body) || typeof body.control_wrap !== "string" ||
+        body.control_wrap.length === 0 || body.control_wrap.length > 1024 ||
+        edition.author !== edition.rumor.pubkey || getEventHash(edition.rumor) !== edition.rumor.id
+      ) continue;
+      out.push({
+        version: header.version,
+        candidate: {
+          identity: JSON.stringify([
+            material.community_root,
+            material.root_epoch,
+            material.control_pk,
+            edition.rumor.id,
+          ]),
+          author: edition.author,
+          wrap: body.control_wrap,
+          material,
+        },
+      });
+    } catch { /* Bad delivery cannot veto a valid candidate. */ }
+  }
+  return out.sort((a, b) =>
+    compareEditionVersions(b.version, a.version) || (a.candidate.identity < b.candidate.identity ? -1 : 1)
+  )
+    .map(({ candidate }) => candidate);
 }
 
 /**

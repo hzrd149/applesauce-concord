@@ -28,6 +28,18 @@ export const VSK = {
   PINS: 11,
   /** Community Signals (an Armada extension): one edition per `signal_id`, at {@link signalLocator}. */
   SIGNALS: 12,
+  /** A ranked Role or the unranked @everyone document (CORD-04 §2). */
+  ROLE_V2: 13,
+  /** One channel or category permission overwrite (CORD-04 §8). */
+  ACL: 14,
+  /** A channel category (CORD-03 §4). */
+  CATEGORY: 15,
+  /** Sealed standing for specific editions (CORD-04 §9). */
+  TENURE: 16,
+  /** A channel's category-sync state (CORD-04 §8). */
+  CHANNEL_SYNC: 17,
+  /** A restricted channel's writers ledger (CORD-03 §1). */
+  WRITERS: 18,
 } as const;
 
 /**
@@ -60,6 +72,38 @@ export const PERM: {
   readonly MENTION_EVERYONE: bigint;
   /** Curate Control Plane pin lists (CORD-04 §3). */
   readonly PIN_MESSAGES: bigint;
+  /** See the channel. */
+  readonly VIEW_CHANNEL: bigint;
+  /** Post messages. */
+  readonly SEND_MESSAGES: bigint;
+  /** Post in threads. */
+  readonly SEND_IN_THREADS: bigint;
+  /** Attach files. */
+  readonly ATTACH_FILES: bigint;
+  /** Add reactions. */
+  readonly ADD_REACTIONS: bigint;
+  /** Read prior messages. */
+  readonly READ_MESSAGE_HISTORY: bigint;
+  /** Join voice. */
+  readonly CONNECT: bigint;
+  /** Speak in voice. */
+  readonly SPEAK: bigint;
+  /** Share video. */
+  readonly VIDEO: bigint;
+  /** Speak with priority. */
+  readonly PRIORITY_SPEAKER: bigint;
+  /** Mute another member. */
+  readonly MUTE_MEMBERS: bigint;
+  /** Deafen another member. */
+  readonly DEAFEN_MEMBERS: bigint;
+  /** Move another member in voice. */
+  readonly MOVE_MEMBERS: bigint;
+  /** Time out another member. */
+  readonly MODERATE_MEMBERS: bigint;
+  /** Manage other members' nicknames. */
+  readonly MANAGE_NICKNAMES: bigint;
+  /** Change one's own nickname. */
+  readonly CHANGE_NICKNAME: bigint;
 } = {
   MANAGE_ROLES: 1n << 0n,
   MANAGE_CHANNELS: 1n << 1n,
@@ -71,6 +115,22 @@ export const PERM: {
   VIEW_AUDIT_LOG: 1n << 8n,
   MENTION_EVERYONE: 1n << 9n,
   PIN_MESSAGES: 1n << 11n,
+  VIEW_CHANNEL: 1n << 13n,
+  SEND_MESSAGES: 1n << 14n,
+  SEND_IN_THREADS: 1n << 15n,
+  ATTACH_FILES: 1n << 16n,
+  ADD_REACTIONS: 1n << 17n,
+  READ_MESSAGE_HISTORY: 1n << 18n,
+  CONNECT: 1n << 19n,
+  SPEAK: 1n << 20n,
+  VIDEO: 1n << 21n,
+  PRIORITY_SPEAKER: 1n << 22n,
+  MUTE_MEMBERS: 1n << 23n,
+  DEAFEN_MEMBERS: 1n << 24n,
+  MOVE_MEMBERS: 1n << 25n,
+  MODERATE_MEMBERS: 1n << 26n,
+  MANAGE_NICKNAMES: 1n << 28n,
+  CHANGE_NICKNAME: 1n << 29n,
 } as const;
 
 /** The name of a single {@link PERM} bit. */
@@ -131,6 +191,8 @@ export interface DecodedEvent {
   /** The verified seal event — retained for CORD-06 compaction (re-wrapping a
    *  plaintext control seal into a new epoch). Absent on cache-rehydrated events. */
   seal?: NostrEvent;
+  /** Exact read capability selected for a restricted writer stream with several retained read epochs. */
+  readSource?: { address: string; epoch: number; beforeMs?: number };
 }
 
 /** An encrypted media reference: where the blob lives plus the key to read it. */
@@ -172,8 +234,8 @@ export interface RoleScope {
   /** The channel the role is confined to; required when `kind` is `"channel"`. */
   channel_id?: string;
 }
-/** A named bundle of permissions at a given rank — the vsk 1 control entity. */
-export interface Role {
+/** A position-based Role from a community that has not activated Roles v2 (CORD-04 §2). */
+export interface LegacyRole {
   /** Stable identifier; the entity key this role's editions fold on. */
   role_id: string;
   /** Display name; byte-capped like the community name. */
@@ -189,6 +251,39 @@ export interface Role {
   /** A deleted role stays in the fold (so it remains visible in state and
    *  compactable) but confers no permissions or rank — see {@link resolveStanding}. */
   deleted?: boolean;
+}
+
+/** A rank-key Role in a Roles v2 community (CORD-04 §2). */
+export interface RankedRole {
+  /** Stable Role coordinate. */
+  role_id: string;
+  /** Display name. */
+  name: string;
+  /** Bytewise rank key, lower acts on higher; absent only on a deletion. */
+  rank?: string;
+  /** Decimal permission mask. */
+  permissions: string;
+  /** Badge tint as a u32. */
+  color: number;
+  /** List holders under this Role's own heading. */
+  display: boolean;
+  /** Any community member can mention this Role. */
+  mentionable: boolean;
+  /** Terminal tombstone. */
+  deleted?: boolean;
+  /** Unknown wire fields are retained for edits. */
+  [key: string]: unknown;
+}
+
+/** A ranked or legacy community Role; position and rank are distinct authority models. */
+export type Role = (LegacyRole & { rank?: never }) | (RankedRole & { position?: never; scope?: never });
+
+/** The unranked defaults and pre-activation channels recorded by Roles v2. */
+export interface EveryoneRole {
+  /** Decimal permission mask. */
+  permissions: string;
+  /** Omitted on communities that activated without a legacy channel list. */
+  legacy?: readonly string[];
 }
 
 /**
@@ -406,13 +501,16 @@ export interface VerifiedControlHead {
   vsk: number;
   /** Canonical entity coordinate. */
   eid: string;
-  /** Positive, safe edition version. */
-  version: number;
+  /** Positive edition version, as a canonical decimal string above the safe integer range. */
+  version: EditionVersion;
   /** Hash of the original content bytes and edition chain fields. */
   hash: string;
   /** Exact preceding edition hash, when supplied. */
   prevHash?: string;
 }
+
+/** A CORD-04 uint64 edition counter: safe integer or canonical decimal string above the safe range. */
+export type EditionVersion = number | string;
 
 /** Historically authorized, correctly typed and coordinate-bound Grant evidence. */
 export interface VerifiedGrantEdition extends VerifiedControlHead {
@@ -427,7 +525,7 @@ export interface ControlPendingEvidence {
   /** Entity or cited Grant coordinate needing evidence. */
   eid: string;
   /** Exact requested version, when known. */
-  version?: number;
+  version?: EditionVersion;
   /** Exact requested hash, when known. */
   hash?: string;
   /** Actor whose action is parked. */
@@ -455,6 +553,14 @@ export interface ControlVerification {
   pending: ControlPendingEvidence[];
   /** Accepted removal floors; loss of the removed authority cannot undo them. */
   removals: Map<string, VerifiedControlHead>;
+  /** Admitted @everyone edition and stable legacy list, retained with the verified lineage. */
+  activation?: { witness: VerifiedControlHead; legacy?: readonly string[] };
+  /** Verified links that must ride alongside selected heads during a compaction. */
+  compactionSupport?: readonly VerifiedControlHead[];
+  /** Additional required Control evidence the current implementation could not settle. */
+  incomplete?: boolean;
+  /** Validated writer windows retained on the accepted branch. */
+  writerLedgers?: ReadonlyMap<string, import("./helpers/writers.ts").WritersLedgerState>;
 }
 
 /** The folded `pause` Community Signal: while active, non-staff messages from `since` on are hidden (an Armada extension). */
@@ -479,6 +585,20 @@ export interface CommunityState {
   channels: ChannelMetadata[];
   /** Every folded role, including deleted ones (see {@link Role.deleted}). */
   roles: Role[];
+  /** Present only after owner-rooted Roles v2 activation. */
+  everyone?: EveryoneRole;
+  /** Folded category display order, independent of channel access. */
+  categories?: readonly import("./helpers/categories.ts").CategoryDocument[];
+  /** Standing channel and category permission overwrites by scope. */
+  channelOverwrites?: ReadonlyMap<string, readonly import("./helpers/channel-permissions.ts").ChannelOverwrite[]>;
+  /** Standing category inheritance by channel; absence means local rules unless policy is suspended. */
+  channelSync?: ReadonlyMap<string, string>;
+  /** Channel and category scopes with unsettled permission evidence. */
+  suspendedChannelPolicy?: ReadonlySet<string>;
+  /** Current-epoch moderation decisions; use their time bounds to decide whether a timeout is active. */
+  timeouts?: ReadonlyMap<string, import("./helpers/guestbook-policy.ts").GuestbookTimeout>;
+  /** Current-epoch nickname decisions, including clears. */
+  nicknames?: ReadonlyMap<string, import("./helpers/guestbook-policy.ts").GuestbookNickname>;
   /** Each member's granted role ids — the folded vsk 3 entities, keyed by member pubkey. */
   grants: Map<string, string[]>; // member -> role_ids
   /** Banned members; they are barred from rejoining, not merely removed. */

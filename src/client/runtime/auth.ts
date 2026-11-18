@@ -139,10 +139,18 @@ export class StreamSigners {
    * A non-empty request with no matching signer reports a registration gap;
    * partial matches and `null` requests do not. Safe to pass unbound.
    */
-  readonly onAuthRequired: RelayAuthHandler & SyncAuthHandler = async (ctx: StreamAuthContext) => {
+  readonly onAuthRequired: RelayAuthHandler & SyncAuthHandler = (ctx: StreamAuthContext) => this.answer(ctx);
+
+  /** Resolve an additional scoped capability at challenge time without retaining its secret. */
+  withTransientKey(resolve: (pubkey: string) => GroupKey | undefined): RelayAuthHandler & SyncAuthHandler {
+    return (ctx: StreamAuthContext) => this.answer(ctx, resolve);
+  }
+
+  private async answer(ctx: StreamAuthContext, resolve?: (pubkey: string) => GroupKey | undefined): Promise<void> {
     let answered = 0;
     for (const pk of ctx.missingPubkeys ?? []) {
-      const signer = this.registry.get(pk);
+      const key = resolve?.(pk);
+      const signer = key?.pk === pk ? new PrivateKeySigner(key.sk) : this.registry.get(pk);
       if (!signer) continue;
       answered++;
       authLog("stream-key auth requested pk=%s relay=%s", pk.slice(0, 8), ctx.url);
@@ -169,7 +177,7 @@ export class StreamSigners {
       );
       this.failNoSigner(ctx.url, ctx.missingPubkeys.length);
     }
-  };
+  }
 }
 
 /**

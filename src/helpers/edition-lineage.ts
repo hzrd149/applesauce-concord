@@ -22,9 +22,10 @@
 // reports the chain incomplete and returns nothing to trust.
 
 import { isHexKey } from "applesauce-core/helpers/string";
-import type { DecodedEvent } from "../types.ts";
+import type { DecodedEvent, EditionVersion } from "../types.ts";
 import { canonicalJson } from "./community-list.ts";
-import { computeEditionHash } from "./editions.ts";
+import { readEditionWire } from "./edition-wire.ts";
+import { parseEditionVersion } from "./edition-version.ts";
 
 /** The default number of versions {@link classifyEditionLineage} will walk
  *  between the head and the own edition before answering `depth-cap`. */
@@ -36,7 +37,7 @@ export interface EditionRef {
   /** The entity coordinate (32-byte hex). */
   eid: string;
   /** The edition version, counting from 1. */
-  version: number;
+  version: EditionVersion;
   /** This edition's hash, hex. */
   hash: string;
   /** The previous edition's hash (the `ep` link), hex; absent on a first edition. */
@@ -45,7 +46,7 @@ export interface EditionRef {
 
 /** A retained control edition. Only the rumor is read, and it is read
  *  defensively because retained history comes from relays. */
-export type EditionRecord = Pick<DecodedEvent, "rumor">;
+export type EditionRecord = Pick<DecodedEvent, "rumor"> & Partial<Pick<DecodedEvent, "author">>;
 
 /** Why a lineage could not be decided. Callers must treat every reason as
  *  "do nothing". */
@@ -79,7 +80,7 @@ export interface EditionAdditions<T> {
 /** One verified link of an edition chain: what the edition at `version` carried. */
 export interface EditionChainLink {
   /** The edition version, counting from 1. */
-  version: number;
+  version: EditionVersion;
   /** The edition hash, recomputed from the content and chain fields (lowercase hex). */
   hash: string;
   /** The `ep` link to the previous edition (lowercase hex); absent on a first edition. */
@@ -99,56 +100,29 @@ export interface EditionChain {
 /** Options for {@link walkEditionChain}. */
 export interface EditionChainOptions {
   /** The lowest version to return, clamped to `[1, head.version]`. Defaults to 1. */
-  minVersion?: number;
+  minVersion?: EditionVersion;
   /** The most versions to walk below the head. Defaults to {@link DEFAULT_EDITION_LINEAGE_DEPTH}. */
   maxDepth?: number;
 }
 
-const VERSION_TEXT = /^[1-9][0-9]*$/;
-
 interface ReadEdition {
-  version: number;
+  version: EditionVersion;
   prevHash?: string;
   content: string;
-  vsk: number;
+  hash: string;
 }
 
 /** Tolerant reader for one retained record of the entity `eid`; never throws. */
 function readEdition(record: EditionRecord, eid: string): ReadEdition | undefined {
-  const rumor = record?.rumor;
-  if (!rumor || typeof rumor.content !== "string" || !Array.isArray(rumor.tags)) return undefined;
-  if (!rumor.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))) return undefined;
-  const tag = (name: string) => rumor.tags.find((t) => t[0] === name)?.[1];
-  if (rumor.kind !== 3308 || tag("eid")?.toLowerCase() !== eid.toLowerCase()) return undefined;
-  const versionText = tag("ev") ?? "1";
-  if (!VERSION_TEXT.test(versionText)) return undefined;
-  const version = Number(versionText);
-  if (!Number.isSafeInteger(version)) return undefined;
-  const prevHash = tag("ep");
-  if (prevHash !== undefined && !isHexKey(prevHash)) return undefined;
-  return { version, prevHash, content: rumor.content, vsk: Number(tag("vsk") ?? 0) };
-}
-
-/** Recompute an edition's hash from what it actually carries; undefined if it cannot be hashed. */
-function hashOf(edition: ReadEdition, eid: string): string | undefined {
-  try {
-    return computeEditionHash({
-      vsk: edition.vsk,
-      eid,
-      version: edition.version,
-      prevHash: edition.prevHash,
-      content: edition.content,
-    }).toLowerCase();
-  } catch {
-    return undefined;
-  }
+  const wire = readEditionWire(record);
+  return wire?.eid === eid.toLowerCase() ? { ...wire, content: record.rumor.content } : undefined;
 }
 
 function validRef(ref: EditionRef): boolean {
   return !!ref && typeof ref.eid === "string" && isHexKey(ref.eid) && typeof ref.hash === "string" &&
     isHexKey(ref.hash) &&
     (ref.prevHash === undefined || (typeof ref.prevHash === "string" && isHexKey(ref.prevHash))) &&
-    Number.isSafeInteger(ref.version) && ref.version >= 1;
+    parseEditionVersion(ref.version) !== undefined && BigInt(ref.version) >= 1n;
 }
 
 function unknown(reason: EditionLineageUnknownReason, depth = 0): EditionLineage {
@@ -188,22 +162,24 @@ export function classifyEditionLineage(
   const ownHash = own.hash.toLowerCase();
   const headHash = head.hash.toLowerCase();
   if (ownHash === headHash) return { kind: "ancestor", depth: 0 };
-  if (own.version > head.version) return unknown("head-behind");
-  if (own.version === head.version) return { kind: "lost-sibling", depth: 0 };
+  const ownVersion = BigInt(own.version), headVersion = BigInt(head.version);
+  if (ownVersion > headVersion) return unknown("head-behind");
+  if (ownVersion === headVersion) return { kind: "lost-sibling", depth: 0 };
   const maxDepth = options.maxDepth ?? DEFAULT_EDITION_LINEAGE_DEPTH;
-  if (head.version - own.version > maxDepth) return unknown("depth-cap");
+  if (headVersion - ownVersion > maxDepth || headVersion - ownVersion > Number.MAX_SAFE_INTEGER) {
+    return unknown("depth-cap");
+  }
 
   // Index retained editions by version, keyed by recomputed hash (duplicates collapse).
-  const byVersion = new Map<number, Map<string, string | undefined>>();
+  const byVersion = new Map<bigint, Map<string, string | undefined>>();
   try {
     for (const record of retained) {
       const read = readEdition(record, head.eid);
       if (!read) continue;
-      const hash = hashOf(read, head.eid);
-      if (!hash) continue;
-      let hashes = byVersion.get(read.version);
-      if (!hashes) byVersion.set(read.version, hashes = new Map());
-      hashes.set(hash, read.prevHash?.toLowerCase());
+      const v = BigInt(read.version);
+      let hashes = byVersion.get(v);
+      if (!hashes) byVersion.set(v, hashes = new Map());
+      hashes.set(read.hash, read.prevHash);
     }
   } catch {
     return unknown("malformed");
@@ -211,13 +187,13 @@ export function classifyEditionLineage(
 
   let link: string | undefined = head.prevHash?.toLowerCase();
   if (link === undefined) {
-    const headEntry = byVersion.get(head.version);
+    const headEntry = byVersion.get(headVersion);
     link = headEntry?.has(headHash) ? headEntry.get(headHash) : undefined;
   }
   if (link === undefined) return unknown("predecessor-missing");
 
   let depth = 0;
-  for (let v = head.version - 1; v > own.version; v--) {
+  for (let v = headVersion - 1n; v > ownVersion; v--) {
     const hashes = byVersion.get(v);
     if (!hashes?.has(link)) return unknown("predecessor-missing", depth);
     const next: string | undefined = hashes.get(link);
@@ -225,7 +201,7 @@ export function classifyEditionLineage(
     link = next;
     depth++;
   }
-  const total = head.version - own.version;
+  const total = Number(headVersion - ownVersion);
   return link === ownHash ? { kind: "ancestor", depth: total } : { kind: "lost-sibling", depth: total };
 }
 
@@ -251,30 +227,33 @@ export function walkEditionChain(
   try {
     if (!validRef(head)) return incomplete;
     const requested = options?.minVersion;
-    const wanted = typeof requested === "number" && Number.isFinite(requested) ? Math.floor(requested) : 1;
-    const minVersion = Math.min(head.version, Math.max(1, wanted));
+    const headVersion = BigInt(head.version);
+    const parsed = parseEditionVersion(
+      typeof requested === "number" ? Math.max(1, Math.floor(requested)) : requested ?? 1,
+    );
+    const wanted = BigInt(parsed || 1);
+    const minVersion = headVersion < wanted ? headVersion : wanted;
     const maxDepth = options?.maxDepth ?? DEFAULT_EDITION_LINEAGE_DEPTH;
-    if (!(head.version - minVersion <= maxDepth)) return incomplete;
+    if (!(headVersion - minVersion <= maxDepth)) return incomplete;
 
     // Index retained editions of this entity by version and recomputed hash (duplicates collapse).
-    const byVersion = new Map<number, Map<string, ReadEdition>>();
+    const byVersion = new Map<bigint, Map<string, ReadEdition>>();
     for (const record of retained) {
       const read = readEdition(record, head.eid);
       if (!read) continue;
-      const hash = hashOf(read, head.eid);
-      if (!hash) continue;
-      let hashes = byVersion.get(read.version);
-      if (!hashes) byVersion.set(read.version, hashes = new Map());
-      hashes.set(hash, read);
+      const v = BigInt(read.version);
+      let hashes = byVersion.get(v);
+      if (!hashes) byVersion.set(v, hashes = new Map());
+      hashes.set(read.hash, read);
     }
 
     const links: EditionChainLink[] = [];
     let hash = head.hash.toLowerCase();
-    for (let version = head.version; version >= minVersion; version--) {
+    for (let version = headVersion; version >= minVersion; version--) {
       const read = byVersion.get(version)?.get(hash);
       if (!read) return incomplete;
       const prevHash = read.prevHash?.toLowerCase();
-      links.push({ version, hash, ...(prevHash ? { prevHash } : {}), content: read.content });
+      links.push({ version: read.version, hash, ...(prevHash ? { prevHash } : {}), content: read.content });
       if (version === minVersion) break;
       if (prevHash === undefined) return incomplete;
       hash = prevHash;
@@ -314,8 +293,8 @@ export function editionAdditions<T>(
 
     for (const record of retained) {
       const candidate = readEdition(record, eid);
-      if (!candidate || candidate.version !== read.version - 1) continue;
-      if (hashOf(candidate, eid) !== read.prevHash.toLowerCase()) continue;
+      if (!candidate || BigInt(candidate.version) !== BigInt(read.version) - 1n) continue;
+      if (candidate.hash !== read.prevHash) continue;
       const before = parse(candidate.content);
       if (!before) continue;
       const known = new Set(before.map(key));

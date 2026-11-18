@@ -11,16 +11,19 @@ import {
 } from "../../helpers/guestbook.ts";
 import { resolveStanding, vacVerifier } from "../../helpers/permissions.ts";
 import { PERM } from "../../types.ts";
-import type { CommunityState, ControlVerification, JoinMaterial, Role } from "../../types.ts";
+import type { CommunityState, ControlVerification, DecodedEvent, JoinMaterial, Role } from "../../types.ts";
 import { ConcordControlModel } from "./control.ts";
 import { ConcordObservedAuthorsModel, mergeObserved } from "./observed.ts";
 import { decodedFromRumor } from "./decoded.ts";
+import { foldGuestbookPolicy, NICKNAME_KIND, TIMEOUT_KIND } from "../../helpers/guestbook-policy.ts";
 import type { ConcordRumorStore } from "../storage/databases/factory.ts";
 
 /** The plane stores {@link ConcordCommunityStateModel} folds alongside the control store it is hosted on. */
 export interface ConcordCommunityStores {
   /** Same-community verified floors retained across model recreation. */
   controlVerification?: ControlVerification;
+  /** Authenticated same-branch source evidence for retained Control rumors (CORD-04 §1). */
+  originalControl?: (rumor: Rumor) => DecodedEvent | undefined;
   /** Current-epoch guestbook, in memory or backed by the application's database. */
   guestbook?: ConcordRumorStore;
   /** Additional stores whose authors should count as observably present — in practice the
@@ -35,10 +38,17 @@ export function ConcordCommunityStateModel(
   nowMs: number = Date.now(),
 ): Model<CommunityState, Rumor> {
   return (controlStore) => {
-    const control$ = controlStore.model(ConcordControlModel, material, stores.controlVerification);
-    const guestbook$ =
-      stores.guestbook?.timeline([{ kinds: [JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND] }], { batchWindow: false }) ??
-        of<Rumor[]>([]);
+    const control$ = controlStore.model(
+      ConcordControlModel,
+      material,
+      stores.controlVerification,
+      stores.originalControl,
+    );
+    const guestbook$ = stores.guestbook?.timeline(
+      [{ kinds: [JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND, TIMEOUT_KIND, NICKNAME_KIND] }],
+      { batchWindow: false },
+    ) ??
+      of<Rumor[]>([]);
     const decodedGuestbook$ = guestbook$.pipe(map((rumors) => rumors.map((rumor) => decodedFromRumor(rumor))));
     // Control is NOT counted as observed activity here (D-02/T-06-03): the control
     // store remains the fold host (`controlStore.model(...)` above) but its authors
@@ -78,16 +88,18 @@ export function ConcordCommunityStateModel(
           }
         }
         const roles = new Map<string, Role>(control.roles.map((role) => [role.role_id, role]));
-        const standing = (member: string) => resolveStanding(member, material.owner, roles, control.grants);
+        const standing = (member: string) =>
+          resolveStanding(member, material.owner, roles, control.grants, BigInt(control.everyone?.permissions ?? "0"));
         const state = {
           ...control,
+          ...foldGuestbookPolicy(control, guestbook, Date.now()),
           members: foldMembers(
             guestbook,
             observed,
             control.banlist,
             standing,
             nowMs,
-            snapshotAuthorities(material),
+            control.everyone ? material.root_epoch > 0 ? material.refounder : undefined : snapshotAuthorities(material),
             vacVerifier(control, PERM.KICK),
             control.bannedAt,
           ),

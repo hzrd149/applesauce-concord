@@ -3675,8 +3675,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-strict-outrank"],
     sites: [{
       file: "helpers/control.ts",
-      find: "return ready && s.position < standing(target).position;",
-      replace: "return ready && s.position <= standing(target).position;",
+      find: "return ready && compareRanks(rankOfStanding(s), rankOfStanding(standing(target))) < 0;",
+      replace: "return ready && compareRanks(rankOfStanding(s), rankOfStanding(standing(target))) <= 0;",
     }],
     note:
       "The signer must strictly outrank the target (CORD-04 §3, equal cannot act on equal); a non-strict comparison lets a peer ban a peer.",
@@ -3687,7 +3687,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-strict-outrank"],
     sites: [{
       file: "helpers/control.ts",
-      find: "return ready && s.position < standing(target).position;",
+      find: "return ready && compareRanks(rankOfStanding(s), rankOfStanding(standing(target))) < 0;",
       replace: "return ready;",
     }],
     note:
@@ -3807,8 +3807,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-derived-coordinate"],
     sites: [{
       file: "helpers/control.ts",
-      find: "        if (edition.eid !== banlistLocator(cid) || !Array.isArray(body) || !body.every(isKey)) continue;",
-      replace: "        if (!Array.isArray(body) || !body.every(isKey)) continue;",
+      find: "        if (edition.eid !== banlistLocator(cid) || !Array.isArray(body)) continue;",
+      replace: "        if (!Array.isArray(body)) continue;",
     }],
     note:
       "The Banlist lives at one coordinate derived from the community id (CORD-04 §4); folding a list at any other coordinate lets a forged entity shadow the real one.",

@@ -285,6 +285,53 @@ export function pinsLocator(communityId: Uint8Array, channelId: string): string 
   return bytesToHex(concordHkdf(communityId, "concord/pins", hexToBytes(channelId)));
 }
 
+/** The community binding in marked Control Plane editions (CORD-02 A.6). */
+export function editionBinding(communityId: Uint8Array): string {
+  return bytesToHex(concordHkdf(communityId, "concord/edition-binding", ZERO_32));
+}
+
+/** The stable @everyone coordinate (CORD-02 A.6). */
+export function everyoneLocator(communityId: Uint8Array): string {
+  return bytesToHex(concordHkdf(communityId, "concord/everyone", ZERO_32));
+}
+
+/** One channel or category permission overwrite (CORD-02 A.6). */
+export function aclLocator(
+  communityId: Uint8Array,
+  scope: string,
+  kind: "everyone" | "role" | "member",
+  target: string,
+): string {
+  const subject = sha256(concatBytes(utf8ToBytes(kind), hexToBytes(target)));
+  return bytesToHex(concordHkdf(communityId, "concord/acl", sha256(concatBytes(hexToBytes(scope), subject))));
+}
+
+/** A channel's category synchronization coordinate (CORD-02 A.6). */
+export function syncLocator(communityId: Uint8Array, channel: string): string {
+  return bytesToHex(concordHkdf(communityId, "concord/sync", hexToBytes(channel)));
+}
+
+/** A restricted channel's writer ledger coordinate (CORD-02 A.6). */
+export function writersLocator(communityId: Uint8Array, channel: string): string {
+  return bytesToHex(concordHkdf(communityId, "concord/writers", hexToBytes(channel)));
+}
+
+/** A member's Tenure ledger from one sealer (CORD-02 A.6). */
+export function tenureLocator(communityId: Uint8Array, member: string, sealer: string): string {
+  const subject = sha256(concatBytes(hexToBytes(member), hexToBytes(sealer)));
+  return bytesToHex(concordHkdf(communityId, "concord/tenure", subject));
+}
+
+/** A restricted chat address keyed by a writer secret and writer epoch (CORD-02 A.6). */
+export function writerGroupKey(secret: Uint8Array, channelId: Uint8Array, epoch: number | bigint): GroupKey {
+  return groupKey("concord/channel-writer", secret, channelId, epoch);
+}
+
+/** A channel's key delivery plane at a community root epoch (CORD-02 A.6). */
+export function channelAccessGroupKey(root: Uint8Array, channelId: Uint8Array, epoch: number): GroupKey {
+  return groupKey("concord/channel-access", root, channelId, epoch);
+}
+
 /**
  * A Community Signal's coordinate: `hkdf(community_id, "concord/signal", sha256(utf8(signal_id)))`, keyless and
  * epoch-free so it survives Refoundings (an Armada extension).
@@ -314,13 +361,15 @@ const EDITION_LABEL = "vector-community/v1/edition";
 /**
  * edition_hash = sha256(
  *   len64(label) || label || entity_id[32] || version_be[8]
- *   || (prev ? 0x01||prev[32] : 0x00||zero[32]) || len64(content) || content )
+ *   || (prev ? 0x01||prev[32] : 0x00||zero[32]) || len64(content) || content
+ *   || (signer ? utf8("concord/edition-signer")||signer[32] : "") ) (CORD-04 §1).
  */
 export function editionHash(
   entityId: Uint8Array,
-  version: number,
+  version: number | bigint,
   prev: Uint8Array | undefined,
   contentBytes: Uint8Array,
+  signer?: Uint8Array,
 ): string {
   const labelBytes = utf8ToBytes(EDITION_LABEL);
   const prevPart = prev ? concatBytes(new Uint8Array([0x01]), prev) : concatBytes(new Uint8Array([0x00]), ZERO_32);
@@ -332,6 +381,7 @@ export function editionHash(
     prevPart,
     numberToBytesBE(contentBytes.length, 8),
     contentBytes,
+    ...(signer ? [utf8ToBytes("concord/edition-signer"), signer] : []),
   );
   return bytesToHex(sha256(preimage));
 }

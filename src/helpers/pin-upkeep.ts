@@ -24,7 +24,10 @@ import { PERM, VSK } from "../types.ts";
 import { isAuthorDeleted } from "./author-deletion.ts";
 import { grantLocator } from "./crypto.ts";
 import { EDIT_KIND, newestValidEdit } from "./edit.ts";
-import { computeEditionHash, resolveEditionPin } from "./editions.ts";
+import { resolveEditionPin } from "./editions.ts";
+import { readEditionWire } from "./edition-wire.ts";
+import { compareEditionVersions, parseEditionVersion } from "./edition-version.ts";
+import type { EditionVersion } from "../types.ts";
 import { isRumorExpired } from "./expiration.ts";
 import { vacVerifier } from "./permissions.ts";
 import type { PinEntry, PinListForm, PinListRead, PinProof, VerifiedPin } from "./pins.ts";
@@ -147,7 +150,7 @@ export function isEditionRejectedByStanding(edition: DecodedEvent, state: Commun
 /** A rejected edition a first Pin List write chains over: its version and `edition_hash` (CORD-04 §1). */
 export interface EditionChainBase {
   /** The rejected edition's `ev` version; the new edition takes the next one. */
-  version: number;
+  version: EditionVersion;
   /** The rejected edition's `edition_hash`, cited as the new edition's `ep`. */
   hash: string;
 }
@@ -170,18 +173,14 @@ export function rejectedChainBase(
   for (const edition of history) {
     try {
       const { rumor } = edition;
-      if (rumor.kind !== 3308 || rumor.tags.find((t) => t[0] === "eid")?.[1] !== eid) continue;
+      const wire = readEditionWire(edition);
+      if (wire?.eid !== eid || wire.vsk !== VSK.PINS) continue;
       if (!isEditionRejectedByStanding(edition, state)) continue;
-      const ev = rumor.tags.find((t) => t[0] === "ev");
-      const ep = rumor.tags.find((t) => t[0] === "ep");
-      // Read the chain fields exactly as the fold does; an edition it would not parse is no chain link.
-      if (ev?.length === 1 || ep?.length === 1) continue;
-      if (ev && !/^(0|[1-9][0-9]*)$/.test(ev[1])) continue;
-      const version = ev ? Number(ev[1]) : 1;
-      if (version < 1 || !Number.isSafeInteger(version + 1)) continue;
-      if (ep && !/^[0-9a-f]{64}$/i.test(ep[1])) continue;
-      if (best && (version < best.version || (version === best.version && rumor.id >= best.id))) continue;
-      const hash = computeEditionHash({ vsk: VSK.PINS, eid, version, prevHash: ep?.[1], content: rumor.content });
+      const { version, hash } = wire;
+      if (version === 0 || parseEditionVersion(BigInt(version) + 1n) === undefined) continue;
+      if (
+        best && (compareEditionVersions(version, best.version) < 0 || (version === best.version && rumor.id >= best.id))
+      ) continue;
       best = { version, hash, id: rumor.id };
     } catch {
       // A malformed retained edition is no chain link; the remaining editions are still judged.

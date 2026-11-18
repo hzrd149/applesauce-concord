@@ -45,3 +45,27 @@ export function privateChannelWriteProofsKey(pubkey: string, communityId: string
   const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
   return `concord:private-channel-write-proofs:v1:${scope}`;
 }
+
+/** Exact Chat wrap provenance for one account, Community and Channel; `shard` is two lowercase hex digits. */
+export function writerChatSourcesKey(pubkey: string, communityId: string, channelId: string, shard: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId, channelId]))));
+  return `concord:writer-chat-sources:v1:${scope}:${shard}`;
+}
+
+/** Earliest affected Chat time from an accepted writer ledger, used only to quarantine a cold cache. */
+export function writerChatFenceKey(pubkey: string, communityId: string, channelId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId, channelId]))));
+  return `concord:writer-chat-fence:v1:${scope}`;
+}
+
+/** Account-local encrypted outbox for retrying one exact writer mint. */
+export function writerMintKey(pubkey: string, communityId: string, channelId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId, channelId]))));
+  return `concord:writer-mint:v1:${scope}`;
+}
+
+/** Last attempts of this account's event-driven writer backstop, scoped to one Channel. */
+export function writerBackstopAttemptsKey(pubkey: string, communityId: string, channelId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId, channelId]))));
+  return `concord:writer-backstop:v1:${scope}`;
+}
