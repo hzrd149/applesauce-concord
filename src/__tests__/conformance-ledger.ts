@@ -277,7 +277,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(
         OFFLINE,
         "a client restarted offline never publishes a fresh fragment 0 over a fragmented vault",
-        "auto-save on an offline start publishes nothing and keeps the change pending",
+        "auto-save on an offline start does not mistake mirror hydration for a pending change",
         "a liveness-skipped relay cohort reads as unknown, not empty",
       ),
       ...refs(SYNC, "refuses a first write before any completed read"),
