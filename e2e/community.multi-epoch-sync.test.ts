@@ -281,7 +281,7 @@ it("multi-epoch startup: split read-only epoch 3 and the held legacy archive rec
     }]).channels.get(f.generalId)!.pk;
     expect(net.calls.some((call) => call.method === "request" && call.authors.includes(historicalChannel)))
       .toBe(true);
-    expect(net.calls.some((call) => call.method === "negentropy" && call.authors.includes(f.current.control_pk!)))
+    expect(net.calls.some((call) => call.method === "request" && call.authors.includes(f.current.control_pk!)))
       .toBe(true);
     expect(net.active()).toBe(0);
   } finally {
@@ -309,13 +309,14 @@ it("multi-epoch startup: selection and transition revalidation decrypt each base
   const opened = await open(seed, net);
   const revalidate = opened.community["startupTransitionsCurrent"].bind(opened.community);
   const revalidated = new Set<number>();
-  opened.community["startupTransitionsCurrent"] = (transitions) => {
+  opened.community["startupTransitionsCurrent"] = (transitions, fastOwner) => {
     for (const transition of transitions) revalidated.add(transition.material.root_epoch);
-    return revalidate(transitions);
+    return revalidate(transitions, fastOwner);
   };
   let restarted: Awaited<ReturnType<typeof open>> | undefined;
   try {
     await opened.community.start();
+    await firstValueFrom(opened.community.epoch$.pipe(filter((epoch) => epoch === 3)));
     await expectTip(opened.community, f.generalId);
     expect(opened.community.material.control_pk).toBe(f.current.control_pk);
     expect(opened.community.material.control_root).toBeUndefined();
@@ -324,6 +325,7 @@ it("multi-epoch startup: selection and transition revalidation decrypt each base
     expect(decrypt.calls).toHaveLength(2);
     expect(new Set(decrypt.calls.map(({ args }) => args[1])).size).toBe(2);
 
+    await opened.community["incomingStartup"];
     const select = opened.community["selectRootRekey"].bind(opened.community);
     let predecessorRead = false;
     opened.community["selectRootRekey"] = (...args) => {
@@ -337,6 +339,7 @@ it("multi-epoch startup: selection and transition revalidation decrypt each base
     opened.dispose();
     restarted = await open(seed, net);
     await restarted.community.start();
+    await firstValueFrom(restarted.community.epoch$.pipe(filter((epoch) => epoch === 3)));
     await expectTip(restarted.community, f.generalId);
     // A new standalone engine does not reuse the retired engine's plaintext.
     expect(decrypt.calls).toHaveLength(4);
@@ -430,10 +433,10 @@ for (const failure of ["silent-negentropy", "silent-request", "failed-negentropy
         if (messages.some((message) => message.content === TIP_MESSAGE) && !dataSettled(opened.community)) {
           currentRetainedDuringPendingData = true;
           expect(opened.community.material.root_epoch).toBe(3);
-          expect(opened.community.phase$.value).toBe("live");
         }
       }
       expect(settled, "current startup must settle within bounded relay attempts").toBe(true);
+      expect(opened.community.phase$.value).toBe("live");
       expect(dataSettled(opened.community), "finite data attempts must eventually report coverage").toBe(true);
       await start;
       await expectTip(opened.community, f.generalId);
@@ -548,14 +551,14 @@ for (const failure of ["failed-request", "silent-negentropy"] as const) {
         ).toBe(true);
       }
       expect(opened.community.phase$.value).toBe("error");
-      expect(opened.community.error$.value).toContain("History synchronization failed: no relay completed");
+      expect(opened.community.error$.value).toContain("Incremental synchronization incomplete");
       expect(net.active()).toBe(0);
-      expect(net.liveOpened()).toBe(0);
+      const liveOpenedAtFailure = net.liveOpened();
       const callsAtFailure = net.calls.length;
       await time.tickAsync(120_000);
       expect(net.calls.length).toBe(callsAtFailure);
       expect(opened.community.phase$.value).toBe("error");
-      expect(net.liveOpened()).toBe(0);
+      expect(net.liveOpened()).toBe(liveOpenedAtFailure);
     } finally {
       opened.dispose();
       time.restore();

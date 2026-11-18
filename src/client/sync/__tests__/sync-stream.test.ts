@@ -3,7 +3,7 @@ import { it } from "@std/testing/bdd";
 import { EventStore, logger } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import type { RelayPool } from "applesauce-relay";
+import { RelayPool, type RelayPoolOptions } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, from, Observable, Subject } from "rxjs";
 import { createCommunity } from "../../../helpers/community.ts";
@@ -76,6 +76,81 @@ function pool(request: (url: string) => Observable<NostrEvent>, negentropy = fal
     }),
   } as unknown as RelayPool;
 }
+
+for (const ending of ["EOSE", "CLOSED"] as const) {
+  it(`observes actual ${ending} from the SDK finite request when certifying authority coverage`, async () => {
+    class Socket {
+      readyState = 0;
+      onopen?: () => void;
+      onmessage?: (event: { data: string }) => void;
+      onclose?: (event: { wasClean: boolean; code: number }) => void;
+      constructor(_url: string) {
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.();
+        });
+      }
+      send(data: string): void {
+        const [verb, id] = JSON.parse(data);
+        if (verb === "REQ") {
+          queueMicrotask(() =>
+            this.onmessage?.({ data: JSON.stringify(ending === "EOSE" ? ["EOSE", id] : ["CLOSED", id, "done"]) })
+          );
+        }
+      }
+      close(): void {
+        this.readyState = 3;
+        this.onclose?.({ wasClean: true, code: 1000 });
+      }
+    }
+    const { ctx, store, author, planes } = await fixture();
+    const pool = new RelayPool({ WebSocket: Socket as unknown as RelayPoolOptions["WebSocket"], keepAlive: 0 });
+    ctx.pool = pool;
+    ctx.relays = ["wss://local-wire.test/"];
+    let clean = 0;
+    try {
+      const load = streamAuthorBatch(ctx, [author], planes, {}, {
+        onCleanRelay: () => clean++,
+        onAdmitted: () => {},
+      });
+      if (ending === "EOSE") {
+        expect((await load).complete).toBe(true);
+        expect(clean).toBe(1);
+      } else {
+        await expect(load).rejects.toThrow(SyncStreamError);
+        expect(clean).toBe(0);
+      }
+    } finally {
+      pool.close();
+      store.dispose();
+    }
+  });
+}
+
+it("does not treat a pool liveness skip as clean authority coverage", async () => {
+  const { ctx, store, author, planes } = await fixture();
+  let requests = 0;
+  let clean = 0;
+  ctx.pool = pool(() => {
+    requests++;
+    return EMPTY;
+  });
+  ctx.pool.filterRelays = () => [];
+  try {
+    const outcome = await streamAuthorBatch(ctx, [author], planes, {}, {
+      onCleanRelay: () => clean++,
+    }).catch((error) => error);
+    expect(outcome).toBeInstanceOf(SyncStreamError);
+    expect(Object.values((outcome as SyncStreamError).batch.relays).map((relay) => relay.state)).toEqual([
+      "skipped",
+      "skipped",
+    ]);
+    expect(requests).toBe(0);
+    expect(clean).toBe(0);
+  } finally {
+    store.dispose();
+  }
+});
 
 it("routes healthy relay arrivals durably before a stalled relay completes", async () => {
   const { ctx, store, wraps, author, planes } = await fixture();

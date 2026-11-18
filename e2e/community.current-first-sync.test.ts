@@ -9,7 +9,7 @@ import { ChatMessageFactory } from "applesauce-common/factories";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { BehaviorSubject, concat, defer, filter, finalize, firstValueFrom, from, map, Subject } from "rxjs";
+import { BehaviorSubject, concat, defer, filter, finalize, firstValueFrom, from, map, NEVER, Subject } from "rxjs";
 
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 import { asyncMemoryDatabase } from "../src/client/__tests__/test-utils.ts";
@@ -19,6 +19,7 @@ import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { controlSignerGroupKey, grantLocator } from "../src/helpers/crypto.ts";
 import { foldControl } from "../src/helpers/control.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { giftWrap } from "../src/operations/gift-wrap.ts";
 import {
   buildChannelRekey,
   buildRefounding,
@@ -556,6 +557,464 @@ it("current-first live: verified owner rotation reaches epoch 4 while epoch-1 hi
     }
   }
 });
+
+for (
+  const mode of [
+    "read",
+    "read-while-paging",
+    "live-control",
+    "held-private-read",
+    "advance",
+    "five-hops",
+    "late-owner-proof",
+    "live-owner-proof",
+    "first-page-owner",
+    "older-stamp-lower",
+    "mixed-generations",
+    "late-sibling",
+    "admitted-sibling-during-save",
+    "dispose-during-save",
+    "dissolve-during-save",
+    "dissolve-after-advance",
+  ] as const
+) {
+  it(`current core is usable beside a silent relay: ${mode}`, async () => {
+    const f = await sparseEpochFixture();
+    const silent = "wss://pending-core.test/";
+    const late = "wss://late-proof.test/";
+    const privateID = "ce".repeat(32);
+    const material = {
+      ...f.current,
+      relays: mode === "late-owner-proof" ? [RELAY, late, silent] : [RELAY, silent],
+      channels: mode === "held-private-read"
+        ? [{ id: privateID, key: "23".repeat(32), epoch: 1, name: "held private" }]
+        : f.current.channels,
+    };
+    const owner = await f.owner.getPublicKey();
+    const reader = await f.reader.getPublicKey();
+    const rekeyAuthor = f.tipKeys.nextBaseRekey.key.pk;
+    const pending = new Subject<NostrEvent>();
+    const delayed = new Subject<NostrEvent>();
+    const live = new Subject<NostrEvent>();
+    const losing = new Subject<NostrEvent>();
+    let losingRekeyAuthor: string | undefined;
+    let losingOpened = false;
+    let losingWrite = false;
+    let rekeys: NostrEvent[] = [];
+    let completeGeneration: NostrEvent | undefined;
+    const enteredSave = signal<void>();
+    const releaseSave = signal<void>();
+    const time = new FakeTime();
+    const cutoff = Math.floor(Date.now() / 1000);
+    const store = new EventStore();
+    let openCore = 0;
+    let durable = material;
+    let saves = 0;
+    let nextPagePending = false;
+    const storage = memoryStorage();
+    const chats = asyncMemoryDatabase();
+    const controls = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
+    const releaseRoute = signal<void>();
+    const releaseLosing = signal<void>();
+    let routeBlocked = false;
+    const pool = {
+      status$: new BehaviorSubject({}),
+      subscription: () => live,
+      publish: async () => [],
+      relay: (url: string) => ({
+        url,
+        async getSupported() {
+          throw new Error("incoming core must not negotiate");
+        },
+        request: (filters: Filter[]) =>
+          defer(() => {
+            const authors = filters.flatMap((query) => query.authors ?? []);
+            if (url === late && authors.includes(rekeyAuthor) && filters[0].until === undefined) return delayed;
+            if (mode === "live-control" && url === RELAY && authors.includes(rekeyAuthor)) return NEVER;
+            if (
+              (mode === "read-while-paging" || mode === "first-page-owner" || mode === "older-stamp-lower" ||
+                mode === "mixed-generations") &&
+              url === RELAY && authors.includes(rekeyAuthor) && filters[0].until
+            ) {
+              nextPagePending = true;
+              return NEVER;
+            }
+            if (url !== silent) return from(f.database.getByFilters(filters));
+            if (losingRekeyAuthor && authors.includes(losingRekeyAuthor)) {
+              losingOpened = true;
+              return losing;
+            }
+            if (!authors.includes(rekeyAuthor)) {
+              // Leave the successor's core usable but not fully covered too.
+              return NEVER;
+            }
+            openCore++;
+            return pending.pipe(finalize(() => openCore--));
+          }),
+      }),
+    } as unknown as RelayPool;
+    const community = new ConcordCommunity({
+      material,
+      signer: f.reader,
+      pubkey: reader,
+      pool,
+      eventStore: store,
+      storage,
+      databaseFactory: (_, plane) => {
+        if (plane === "channels") return chats;
+        if (mode !== "late-sibling" || (plane !== "control" && !plane.startsWith("control@"))) return;
+        if (controls.has(plane)) return controls.get(plane);
+        const db = asyncMemoryDatabase();
+        const add = db.add.bind(db);
+        db.add = async (event) => {
+          if (event.content === '{"name":"losing-only Control"}') {
+            losingWrite = true;
+            await releaseLosing.promise;
+          }
+          return add(event);
+        };
+        controls.set(plane, db);
+        return db;
+      },
+      historySync: "off",
+      onMaterialChange: async (next) => {
+        durable = next;
+        saves++;
+        if (
+          (mode === "dissolve-during-save" || mode === "dispose-during-save" ||
+            mode === "admitted-sibling-during-save") && saves === 1 && next.root_epoch === 4
+        ) {
+          enteredSave.resolve();
+          await releaseSave.promise;
+        }
+      },
+    });
+    const route = community["route"].bind(community);
+    community["route"] = async (...args) => {
+      if (args[1].rumor.content === '{"name":"unsettled control"}') {
+        routeBlocked = true;
+        await releaseRoute.promise;
+      }
+      return await route(...args);
+    };
+    const exposed: string[] = [];
+    const epochs = community.epoch$.subscribe(() => exposed.push(community.material.community_root));
+    let start: Promise<void> | undefined;
+    const rotate = async (keys: typeof f.tipKeys, heads: DecodedEvent[], root: number) => {
+      const state = foldControl(heads, keys.material);
+      return await buildRefounding(keys, f.owner, {
+        state,
+        heads,
+        channels: state.channels,
+        self: owner,
+        recipients: [owner, reader],
+        newRoot: new Uint8Array(32).fill(root),
+        newControlRoot: new Uint8Array(32).fill(root + 0x10),
+      });
+    };
+    let high: Awaited<ReturnType<typeof rotate>> | undefined;
+    let low: Awaited<ReturnType<typeof rotate>> | undefined;
+    let restored: ConcordCommunity | undefined;
+    try {
+      const tombstone = (await wrapForTarget(
+        f.tipKeys,
+        { plane: "dissolved" },
+        f.owner,
+        await DissolutionFactory.create(f.current.community_id),
+      )).wrap;
+      if (mode === "held-private-read") {
+        f.database.add(
+          (await wrapForTarget(
+            f.tipKeys,
+            { plane: "control" },
+            f.owner,
+            await EditionFactory.create({
+              vsk: VSK.CHANNEL,
+              eid: privateID,
+              version: 1,
+              content: JSON.stringify({ name: "held private", private: true }),
+            }),
+          )).wrap,
+        );
+      } else if (mode !== "read" && mode !== "read-while-paging" && mode !== "live-control") {
+        if (mode === "older-stamp-lower") {
+          low = await rotate(f.tipKeys, f.tipHeads, 0x50);
+          for (const wrap of [...low.rekeyWraps, ...low.compactionWraps]) f.database.add(wrap);
+          await time.tickAsync(2_000);
+        }
+        let keys = f.tipKeys;
+        let heads = f.tipHeads;
+        for (let hop = 0; hop < (mode === "five-hops" ? 5 : 1); hop++) {
+          const rotation = await rotate(keys, heads, 0x60 + hop);
+          high ??= rotation;
+          if (mode === "late-sibling") {
+            losingRekeyAuthor = high.next.nextBaseRekey.key.pk;
+          }
+          rekeys = rotation.rekeyWraps;
+          if (mode === "mixed-generations") {
+            const draft = decodeWrap(rekeys[0], rotation.rekeyKey.convKey)!.rumor;
+            const make = (index: number, ms: number) =>
+              giftWrap(rotation.rekeyKey.sk, rotation.rekeyKey.convKey, f.owner)({
+                kind: draft.kind,
+                created_at: Math.floor(ms / 1000),
+                content: index === 1 ? draft.content : "[]",
+                tags: [
+                  ...draft.tags.filter((tag) => tag[0] !== "ms" && tag[0] !== "chunk"),
+                  ["ms", String(ms % 1000)],
+                  ["chunk", String(index), "2"],
+                ],
+              });
+            rekeys = [await make(1, cutoff * 1000), await make(2, cutoff * 1000 + 500)];
+            completeGeneration = await make(2, cutoff * 1000);
+          }
+          for (
+            const wrap of [
+              ...(mode === "late-owner-proof" || mode === "live-owner-proof" ? [] : rekeys),
+              ...rotation.compactionWraps,
+            ]
+          ) {
+            f.database.add(wrap);
+          }
+          keys = rotation.next;
+          heads = rotation.compactionWraps.map((wrap) => decodeWrap(wrap, keys.control.convKey)!);
+        }
+        if (mode === "late-sibling" || mode === "admitted-sibling-during-save") {
+          // Authentic envelope and purported positive payload, but an unrelated
+          // predecessor commitment. It must not suppress the valid owner proof.
+          const draft = decodeWrap(high!.rekeyWraps[0], high!.rekeyKey.convKey)!.rumor;
+          f.database.add(
+            await giftWrap(high!.rekeyKey.sk, high!.rekeyKey.convKey, f.reader)({
+              kind: draft.kind,
+              content: draft.content,
+              created_at: draft.created_at,
+              tags: draft.tags.map((tag) => tag[0] === "prevcommit" ? ["prevcommit", "ee".repeat(32)] : tag),
+            }),
+          );
+          await time.tickAsync(2_000);
+          low = await rotate(f.tipKeys, f.tipHeads, 0x50);
+          for (const wrap of low.compactionWraps) f.database.add(wrap);
+        }
+      }
+      const channels = firstValueFrom(community.channels$.pipe(filter((list) => list.length > 0)));
+      const metadata = firstValueFrom(community.metadata$.pipe(filter((value) => value?.name === f.current.name)));
+      start = community.start();
+      if (mode === "live-control") {
+        await settle();
+        for (const wrap of f.database.getByFilters({ authors: [f.tipKeys.control.pk] })) live.next(wrap);
+      }
+      await time.tickAsync(1);
+      if (mode !== "five-hops") expect(openCore).toBe(1);
+      expect(await Promise.race([start.then(() => "ready"), settle().then(() => "blocked")])).toBe("ready");
+      expect(community.phase$.value).toBe("live");
+      expect(await metadata).toBeDefined();
+      expect((await channels).length).toBeGreaterThan(0);
+
+      if (mode === "held-private-read") {
+        const keys = deriveConcordKeys({
+          ...material,
+          control_root: f.tipKeys.material.control_root,
+        }, [{ channel_id: privateID, name: "held private", private: true }]);
+        const msg = await wrapForTarget(
+          keys,
+          { plane: "channel", channelId: privateID },
+          f.owner,
+          await bindToChannel(privateID, 1)(await ChatMessageFactory.create("held private input")),
+        );
+        live.next(msg.wrap);
+        await settle();
+        expect(await community.channelStore(privateID).getEvent(msg.rumorId)).toBeDefined();
+        expect(community.material.channels).toEqual(material.channels);
+        expect(community.canDo(PERM.MANAGE_CHANNELS)).toBe(false);
+      } else if (mode === "read" || mode === "read-while-paging" || mode === "live-control") {
+        if (mode === "read-while-paging") expect(nextPagePending).toBe(true);
+        await settle();
+        expect((await community.rumorStore.getByFilters([{}])).some((r) => r.content === CURRENT)).toBe(true);
+        expect([...community.syncCoverage$.value.values()].some((value) => value.state === "syncing")).toBe(true);
+        if (mode === "live-control") {
+          await expect(community.publishToPlane(
+            { plane: "control" },
+            await EditionFactory.create({
+              vsk: VSK.METADATA,
+              eid: material.community_id,
+              version: 1,
+              content: "{}",
+            }),
+            { plaintext: true },
+          )).rejects.toThrow("authority is still synchronizing");
+        }
+        pending.next(tombstone);
+        await settle();
+        expect(community.state$.value.dissolved).toBe(true);
+        expect(community.epoch$.value).toBe(3);
+      } else if (mode === "dispose-during-save") {
+        expect(await Promise.race([enteredSave.promise.then(() => true), settle().then(() => false)])).toBe(true);
+        community.dispose();
+        let drained = false;
+        const drain = community.drain().then(() => drained = true);
+        await settle();
+        expect(drained).toBe(false);
+        expect(openCore).toBe(0);
+        releaseSave.resolve();
+        await drain;
+        expect(durable.root_epoch).toBe(3);
+        const count = saves;
+        await settle();
+        expect(saves).toBe(count);
+      } else if (mode === "dissolve-during-save") {
+        expect(await Promise.race([enteredSave.promise.then(() => true), settle().then(() => false)])).toBe(true);
+        pending.next(tombstone);
+        await settle();
+        expect(community.state$.value.dissolved).toBe(true);
+        releaseSave.resolve();
+        await settle();
+        expect(durable.root_epoch).toBe(3);
+        expect(community.epoch$.value).toBe(3);
+      } else if (mode === "admitted-sibling-during-save") {
+        await settle();
+        expect(durable.community_root).toBe(high!.next.material.community_root);
+        const block = await wrapForTarget(
+          f.tipKeys,
+          { plane: "control" },
+          f.owner,
+          await EditionFactory.create({
+            vsk: VSK.METADATA,
+            eid: "ee".repeat(32),
+            version: 1,
+            content: '{"name":"unsettled control"}',
+          }),
+        );
+        pending.next(block.wrap);
+        for (const wrap of low!.rekeyWraps) pending.next(wrap);
+        await settle();
+        expect(routeBlocked).toBe(true);
+        expect(store.hasEvent(low!.rekeyWraps[0].id)).toBe(true);
+        releaseSave.resolve();
+        await settle();
+        expect(exposed).not.toContain(high!.next.material.community_root);
+        releaseRoute.resolve();
+        for (const wrap of low!.rekeyWraps) f.database.add(wrap);
+        await settle();
+        expect(community.material.community_root).toBe(low!.next.material.community_root);
+        expect(durable.held_roots?.find((root) => root.key === material.community_root)?.retired_at).toBe(cutoff + 2);
+      } else if (mode === "late-sibling") {
+        await settle();
+        expect(community.material.community_root).toBe(high!.next.material.community_root);
+        const losingMetadata = await wrapForTarget(
+          high!.next,
+          { plane: "control" },
+          f.owner,
+          await EditionFactory.create({
+            vsk: VSK.METADATA,
+            eid: material.community_id,
+            version: 2,
+            prevHash: [...foldControl(f.tipHeads, f.tipKeys.material).controlVerification!.heads.values()]
+              .find((head) => head.vsk === VSK.METADATA)!.hash,
+            content: '{"name":"losing-only Control"}',
+          }),
+        );
+        expect(losingOpened).toBe(true);
+        losing.next(losingMetadata.wrap);
+        await settle();
+        expect(losingWrite).toBe(true);
+        const messages = [];
+        for (
+          const [keys, content, second] of [
+            [f.tipKeys, "at shared cutoff", cutoff],
+            [f.tipKeys, "after shared cutoff", cutoff + 1],
+            [high!.next, "displaced successor", cutoff + 1],
+          ] as const
+        ) {
+          const message = await wrapForTarget(
+            deriveConcordKeys(keys.material, [{ channel_id: f.channelId, name: "general", private: false }]),
+            { plane: "channel", channelId: f.channelId },
+            f.owner,
+            {
+              ...await bindToChannel(f.channelId, keys.material.root_epoch)(await ChatMessageFactory.create(content)),
+              created_at: second,
+            },
+          );
+          messages.push(message);
+          live.next(message.wrap);
+        }
+        for (const wrap of low!.rekeyWraps) pending.next(wrap);
+        await time.tickAsync(0);
+        await settle();
+        expect(community.material.community_root).toBe(low!.next.material.community_root);
+        releaseLosing.resolve();
+        await settle();
+        expect(await community.controlStore.getEvent(losingMetadata.rumorId)).toBeUndefined();
+        expect(community.state$.value.metadata?.name).toBe(f.current.name);
+        expect(openCore).toBe(1);
+        expect(durable.held_roots?.find((root) => root.key === material.community_root)?.retired_at).toBe(cutoff);
+        expect(!!await community.rumorStore.getEvent(messages[0].rumorId)).toBe(true);
+        expect(!!await community.rumorStore.getEvent(messages[1].rumorId)).toBe(false);
+        expect(!!await community.rumorStore.getEvent(messages[2].rumorId)).toBe(true);
+        community.dispose();
+        await community.drain();
+        restored = new ConcordCommunity({
+          material: durable,
+          signer: f.reader,
+          pubkey: reader,
+          pool,
+          eventStore: store,
+          storage,
+          databaseFactory: (_, plane) => plane === "channels" ? chats : undefined,
+          historySync: "off",
+        });
+        const restarting = restored.start();
+        await time.tickAsync(1);
+        await restarting;
+        expect(!!await restored.rumorStore.getEvent(messages[0].rumorId)).toBe(true);
+        expect(!!await restored.rumorStore.getEvent(messages[1].rumorId)).toBe(false);
+        expect(!!await restored.rumorStore.getEvent(messages[2].rumorId)).toBe(true);
+      } else {
+        if (mode === "late-owner-proof") {
+          expect(community.epoch$.value).toBe(3);
+          for (const wrap of rekeys) delayed.next(wrap);
+          delayed.complete();
+        }
+        if (mode === "live-owner-proof") {
+          expect(community.epoch$.value).toBe(3);
+          for (const wrap of rekeys) live.next(wrap);
+        }
+        if (mode === "mixed-generations") {
+          expect(community.epoch$.value).toBe(3);
+          live.next(completeGeneration!);
+        }
+        await settle();
+        const expected = mode === "five-hops" ? 8 : 4;
+        expect(community.epoch$.value).toBe(expected);
+        expect(durable.root_epoch).toBe(expected);
+        if (mode === "older-stamp-lower") {
+          expect(community.material.community_root).toBe(low!.next.material.community_root);
+        }
+        expect(openCore).toBe(mode === "five-hops" ? 0 : 1);
+        if (mode === "dissolve-after-advance") {
+          pending.next(tombstone);
+          await settle();
+          expect(community.state$.value.dissolved).toBe(true);
+        }
+      }
+    } finally {
+      releaseSave.resolve();
+      releaseRoute.resolve();
+      releaseLosing.resolve();
+      epochs.unsubscribe();
+      community.dispose();
+      restored?.dispose();
+      await start;
+      await community.drain();
+      await restored?.drain();
+      pending.complete();
+      delayed.complete();
+      live.complete();
+      losing.complete();
+      store.dispose();
+      time.restore();
+      expect(openCore).toBe(0);
+    }
+  });
+}
 
 for (const mode of ["background", "off", "truncated", "partial", "retry", "tombstone", "handoff"] as const) {
   const historySync = mode === "background" ? "background" : "off";
