@@ -14,6 +14,40 @@ export interface ConcordChannelMessage {
   content: string;
 }
 
+function sameRumor(a: Rumor | undefined, b: Rumor | undefined): boolean {
+  // Consumers must treat wire fields as immutable; stores may still attach SDK metadata to a rumor.
+  if (a === b) return true;
+  // The id commits to authenticated wire fields, but async store reads can return reconstructed rows without
+  // re-verifying them. Check the fields too; SDK symbols and cached metadata aren't part of the message view.
+  if (
+    !a || !b || a.id !== b.id || a.pubkey !== b.pubkey || a.kind !== b.kind ||
+    a.created_at !== b.created_at || a.content !== b.content
+  ) return false;
+  if (a.tags === b.tags) return true;
+  if (!Array.isArray(a.tags) || !Array.isArray(b.tags) || a.tags.length !== b.tags.length) return false;
+  for (let i = 0; i < a.tags.length; i++) {
+    const left = a.tags[i];
+    const right = b.tags[i];
+    if (left === right) continue;
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let j = 0; j < left.length; j++) if (left[j] !== right[j]) return false;
+  }
+  return true;
+}
+
+/** Compare the visible content and both wire identities, including changes to edit tags. */
+export function sameChannelMessage(
+  a: ConcordChannelMessage | undefined,
+  b: ConcordChannelMessage | undefined,
+): boolean {
+  return a === b || !!a && !!b && a.content === b.content && sameRumor(a.rumor, b.rumor) && sameRumor(a.edit, b.edit);
+}
+
+/** Compare the ordered visible message list after projection. */
+export function sameChannelMessages(a: ConcordChannelMessage[], b: ConcordChannelMessage[]): boolean {
+  return a.length === b.length && a.every((message, i) => sameChannelMessage(message, b[i]));
+}
+
 /** Merge retained history, scoping before effects and ordering by signed milliseconds. */
 export function scopedChannelInputs(channelId: string, histories: Rumor[][]): Rumor[] {
   // Identical authenticated ids have identical timestamps, so sorting also makes duplicates adjacent.

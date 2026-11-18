@@ -1,8 +1,18 @@
 import type { Emoji } from "applesauce-core/factories";
 import type { EventTemplate, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { BehaviorSubject, defer, distinctUntilChanged, map, type Observable, shareReplay, takeUntil } from "rxjs";
-import { channelMessages, type ConcordChannelMessage } from "./messages.ts";
+import {
+  BehaviorSubject,
+  defer,
+  distinctUntilChanged,
+  map,
+  type Observable,
+  ReplaySubject,
+  share,
+  shareReplay,
+  takeUntil,
+} from "rxjs";
+import { channelMessages, type ConcordChannelMessage, sameChannelMessage, sameChannelMessages } from "./messages.ts";
 import type { PinEntry, VerifiedPin } from "../../helpers/pins.ts";
 import type { ConcordCommunity } from "../community.ts";
 import type { ConcordRumorStore } from "../storage/databases/factory.ts";
@@ -65,9 +75,14 @@ export class ConcordChannel {
     this.accessible$ = this.metadata$.pipe(map((metadata) => metadata?.accessible ?? false), distinctUntilChanged());
     this.messages$ = this.timeline$().pipe(
       map((rumors) => channelMessages(id, rumors)),
-      shareReplay({ bufferSize: 1, refCount: true }),
+      distinctUntilChanged(sameChannelMessages),
+      // Drop the last projection on both ref-count teardown and community disposal.
+      share({ connector: () => new ReplaySubject<ConcordChannelMessage[]>(1) }),
     );
-    this.lastMessage$ = this.messages$.pipe(map((messages) => messages[0]));
+    this.lastMessage$ = this.messages$.pipe(
+      map((messages): ConcordChannelMessage | undefined => messages[0]),
+      distinctUntilChanged(sameChannelMessage),
+    );
     this.pins$ = defer(() => community.pins$(id)).pipe(takeUntil(community.disposed$));
     this.sending$ = this.sending.pipe(
       map((count) => count > 0),

@@ -27,6 +27,8 @@
 
 ### Fixed
 
+- Channel `messages$` and `lastMessage$` suppress equivalent updates while preserving message, edit and visibility
+  changes.
 - Background history can recover messages from channels that were public in a held epoch without changing the current
   channel list or delaying readiness.
 - Cached channel messages preserve their verified source across restarts so messages dated after that source's

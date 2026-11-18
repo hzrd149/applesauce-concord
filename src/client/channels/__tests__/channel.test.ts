@@ -1,17 +1,19 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 import { AsyncRumorStore, EventStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
-import { firstValueFrom } from "rxjs";
+import { BehaviorSubject, defer, filter, finalize, firstValueFrom } from "rxjs";
 import { createCommunity } from "../../../helpers/community.ts";
 import { ConcordCommunity } from "../../community.ts";
-import { asyncMemoryDatabase, fakeRelayPool } from "../../__tests__/test-utils.ts";
+import { type AsyncMemoryDatabase, asyncMemoryDatabase, fakeRelayPool } from "../../__tests__/test-utils.ts";
 import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { retainChannelInput } from "../channel-input.ts";
 import { createMemoryDraftStore } from "../../storage/drafts/key-value.ts";
 import type { ConcordDraftStore } from "../../storage/drafts/types.ts";
 import type { EventTemplate } from "applesauce-core/helpers/event";
+import type { ConcordChannelMessage } from "../channel.ts";
 
 const A = "aa".repeat(32);
 const B = "bb".repeat(32);
@@ -21,7 +23,7 @@ const EMOJIS = [
   { shortcode: "unused", url: "https://example.test/unused.png" },
 ];
 
-async function setup(draftStore?: ConcordDraftStore) {
+async function setup(draftStore?: ConcordDraftStore, databases?: ReadonlyMap<string, AsyncMemoryDatabase>) {
   const signer = new PrivateKeySigner();
   const pubkey = await signer.getPublicKey();
   const genesis = await createCommunity({ ownerPubkey: pubkey, name: "Channels", relays: ["wss://fake"] });
@@ -37,7 +39,7 @@ async function setup(draftStore?: ConcordDraftStore) {
     draftStore,
     databaseFactory: (_community, plane) => {
       opened.push(plane);
-      return plane.startsWith("channel:") ? asyncMemoryDatabase() : undefined;
+      return databases?.get(plane) ?? (plane.startsWith("channel:") ? asyncMemoryDatabase() : undefined);
     },
   });
   community.state$.next({
@@ -59,9 +61,16 @@ async function setup(draftStore?: ConcordDraftStore) {
   };
 }
 
-function rumor(channel: string, content: string, time: number, kind = 9, tags: string[][] = []): Rumor {
+function rumor(
+  channel: string,
+  content: string,
+  time: number,
+  kind = 9,
+  tags: string[][] = [],
+  pubkey = "dd".repeat(32),
+): Rumor {
   const event = {
-    pubkey: "dd".repeat(32),
+    pubkey,
     content,
     created_at: time,
     kind,
@@ -69,6 +78,247 @@ function rumor(channel: string, content: string, time: number, kind = 9, tags: s
   };
   return { ...event, id: getEventHash(event) };
 }
+
+describe("channel message emissions", () => {
+  it("preserves raw reactions and publishes message changes independently of the latest row", async () => {
+    const f = await setup();
+    try {
+      const channel = f.community.getChannel(A)!;
+      const lists: ConcordChannelMessage[][] = [];
+      const latest: (ConcordChannelMessage | undefined)[] = [];
+      const raw: Rumor[][] = [];
+      channel.messages$.subscribe((row) => lists.push(row));
+      channel.lastMessage$.subscribe((row) => latest.push(row));
+      channel.timeline$().subscribe((row) => raw.push(row));
+      expect(lists).toEqual([[]]);
+      expect(latest).toEqual([undefined]);
+      const older = rumor(A, "older", 10);
+      const newest = rumor(A, ":wave:", 20, 1111);
+      await channel.rumorStore.add(newest);
+      await channel.rumorStore.add(older);
+      expect(lists.map((rows) => rows.map((row) => row.rumor.id))).toEqual([[], [newest.id], [newest.id, older.id]]);
+      expect(latest.map((row) => row?.rumor.id)).toEqual([undefined, newest.id]);
+
+      const reaction = rumor(A, "+", 21, 7, [["e", newest.id]]);
+      await channel.rumorStore.add(reaction);
+      expect(raw.at(-1)?.map((event) => event.id)).toContain(reaction.id);
+      expect(lists).toHaveLength(3);
+      expect(latest).toHaveLength(2);
+
+      const olderEdit = rumor(A, "older edited", 22, 3302, [["e", older.id]]);
+      await channel.rumorStore.add(olderEdit);
+      expect(lists).toHaveLength(4);
+      expect(lists.at(-1)?.map((row) => row.content)).toEqual([newest.content, olderEdit.content]);
+      expect(latest).toHaveLength(2);
+
+      const first = rumor(A, newest.content, 23, 3302, [["e", newest.id], ["emoji", "wave", EMOJIS[0].url]]);
+      const second = rumor(A, newest.content, 24, 3302, [["e", newest.id], ["emoji", "wave", EMOJIS[1].url]]);
+      await channel.rumorStore.add(first);
+      await channel.rumorStore.add(second);
+      expect(lists).toHaveLength(6);
+      expect(latest.slice(-2).map((row) => [row?.content, row?.edit?.id, row?.edit?.tags.at(-1)])).toEqual(
+        [first, second].map((edit) => [newest.content, edit.id, edit.tags.at(-1)]),
+      );
+
+      await retainChannelInput(channel.rumorStore, rumor(A, "", 25, 5, [["e", second.id]]));
+      expect(latest.at(-1)?.edit?.id).toBe(first.id);
+      await retainChannelInput(channel.rumorStore, rumor(A, "", 26, 5, [["e", newest.id]]));
+      expect(latest.at(-1)?.rumor.id).toBe(older.id);
+      await retainChannelInput(channel.rumorStore, rumor(A, "", 27, 5, [["e", older.id]]));
+      expect(latest.at(-1)).toBeUndefined();
+      expect(lists.at(-1)).toEqual([]);
+      expect(latest).toHaveLength(7);
+      expect(lists).toHaveLength(9);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("compares reconstructed wire rows in order and shares and resets the projection with its subscribers", async () => {
+    const f = await setup();
+    try {
+      const first = rumor(A, "first", 10, 9, [["emoji", "wave", EMOJIS[0].url]]);
+      const second = rumor(A, "second", 11);
+      const edit = rumor(A, "edited", 12, 3302, [["e", first.id]]);
+      const snapshots = new BehaviorSubject([first, second, edit]);
+      let starts = 0;
+      let stops = 0;
+      // Model a new store snapshot containing detached wire copies, as a persistent adapter can return.
+      f.community.channelTimeline = () =>
+        defer(() => {
+          starts++;
+          return snapshots;
+        }).pipe(finalize(() => stops++));
+      const channel = f.community.getChannel(A)!;
+      const lists: ConcordChannelMessage[][] = [];
+      const firstSub = channel.messages$.subscribe((rows) => lists.push(rows));
+      const secondSub = channel.messages$.subscribe((rows) => expect(rows).toBe(lists.at(-1)));
+      const latest: (ConcordChannelMessage | undefined)[] = [];
+      const latestSub = channel.lastMessage$.subscribe((row) => latest.push(row));
+      expect(starts).toBe(1);
+      const reconstructed = structuredClone(snapshots.value);
+      expect(reconstructed[0]).not.toBe(lists[0][0].rumor);
+      expect(reconstructed[2].tags).not.toBe(lists[0][0].edit?.tags);
+      snapshots.next(reconstructed);
+      expect(lists).toHaveLength(1);
+      expect(latest).toHaveLength(1);
+
+      // An adapter read does not verify the stored id again; equal ids must not hide differing wire fields.
+      const changedTag = { ...first, tags: [...first.tags.slice(0, -1), ["emoji", "wave", EMOJIS[1].url]] };
+      snapshots.next([changedTag, second, edit]);
+      expect(lists.at(-1)?.[0].rumor.tags).toEqual(changedTag.tags);
+      expect(latest).toHaveLength(2);
+      snapshots.next([second, changedTag, edit]);
+      expect(lists).toHaveLength(3);
+      expect(lists.at(-1)?.map((row) => row.rumor.id)).toEqual([second.id, first.id]);
+      expect(latest.at(-1)?.rumor.id).toBe(second.id);
+
+      firstSub.unsubscribe();
+      secondSub.unsubscribe();
+      expect(stops).toBe(0);
+      latestSub.unsubscribe();
+      expect(stops).toBe(1);
+      snapshots.next([second, changedTag, edit]);
+      const resumed = await firstValueFrom(channel.messages$);
+      expect(resumed.map((row) => row.rumor.id)).toEqual([second.id, first.id]);
+      expect(resumed).not.toBe(lists.at(-1));
+      expect({ starts, stops }).toEqual({ starts: 2, stops: 2 });
+
+      const active = channel.messages$.subscribe();
+      f.close();
+      expect(active.closed).toBe(true);
+      const disposed: ConcordChannelMessage[][] = [];
+      channel.messages$.subscribe((rows) => disposed.push(rows));
+      expect(disposed).toEqual([]);
+      expect({ starts, stops }).toEqual({ starts: 3, stops: 3 });
+    } finally {
+      f.close();
+    }
+  });
+
+  it("suppresses duplicate wire rows reconstructed by a different async storage partition", async () => {
+    const original = rumor(A, "original", 10, 9, [["emoji", "wave", EMOJIS[0].url]]);
+    const edit = rumor(A, "edited", 11, 3302, [["e", original.id]]);
+    function persisted() {
+      const db = asyncMemoryDatabase();
+      db.mem.add(original);
+      db.mem.add(edit);
+      return {
+        ...db,
+        getTimeline: async (filters: Parameters<typeof db.getTimeline>[0]) =>
+          structuredClone(await db.getTimeline(filters)),
+      };
+    }
+    const f = await setup(undefined, new Map([["channels", persisted()], [`channel:${A}`, persisted()]]));
+    try {
+      const channel = f.community.getChannel(A)!;
+      const lists: ConcordChannelMessage[][] = [];
+      const latest: (ConcordChannelMessage | undefined)[] = [];
+      channel.messages$.subscribe((rows) => lists.push(rows));
+      channel.lastMessage$.subscribe((row) => latest.push(row));
+      const [initial] = await firstValueFrom(channel.messages$);
+      expect(initial.content).toBe("edited");
+      expect(initial.rumor).not.toBe(original);
+      expect(initial.edit?.tags).not.toBe(edit.tags);
+
+      // The private partition is read first after the switch and provides new objects for the same wire ids.
+      const nextRaw = firstValueFrom(
+        channel.timeline$().pipe(
+          filter((rows) => rows.some((row) => row.id === original.id && row !== initial.rumor)),
+        ),
+      );
+      f.community.receiveChannelKeys([{ id: A, key: "11".repeat(32), epoch: 1, name: "private" }]);
+      const state = f.community.state$.value;
+      f.community.state$.next({
+        ...state,
+        channels: state.channels.map((c) => c.channel_id === A ? { ...c, private: true } : c),
+      });
+      expect((await nextRaw).map((row) => row.id)).toEqual([edit.id, original.id]);
+      expect(lists).toHaveLength(1);
+      expect(latest).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("keeps ban, moderation, expiration and access transitions visible to active subscribers", async () => {
+    const f = await setup();
+    const time = new FakeTime(20_000);
+    try {
+      const channel = f.community.getChannel(A)!;
+      const lists: string[][] = [];
+      const latest: (string | undefined)[] = [];
+      channel.messages$.subscribe((rows) => lists.push(rows.map((row) => row.content)));
+      channel.lastMessage$.subscribe((row) => latest.push(row?.content));
+      const lasting = rumor(A, "lasting", 10);
+      const expiring = rumor(A, "expiring", 11, 9, [["expiration", "21"]]);
+      await channel.rumorStore.add(lasting);
+      await channel.rumorStore.add(expiring);
+      const state = f.community.state$.value;
+      f.community.state$.next({ ...state, banlist: new Set([lasting.pubkey]) });
+      f.community.state$.next(state);
+      time.tick(1000);
+      const modDelete = rumor(A, "", 21, 5, [["e", lasting.id], ["vac", "owner", "0", "owner"]], f.community.pubkey);
+      await retainChannelInput(channel.rumorStore, modDelete);
+      await channel.rumorStore.remove(modDelete);
+      f.community.state$.next({
+        ...state,
+        channels: state.channels.map((c) => c.channel_id === A ? { ...c, private: true } : c),
+      });
+      f.community.state$.next(state);
+      expect(lists).toEqual([
+        [],
+        ["lasting"],
+        ["expiring", "lasting"],
+        [],
+        ["expiring", "lasting"],
+        ["lasting"],
+        [],
+        ["lasting"],
+        [],
+        ["lasting"],
+      ]);
+      expect(latest).toEqual(lists.map((rows) => rows[0]));
+    } finally {
+      f.close();
+      time.restore();
+    }
+  });
+
+  for (const size of [5000, 10000]) {
+    it(`does not rerun downstream folds for reaction-only snapshots with ${size} messages`, async () => {
+      const f = await setup();
+      try {
+        const messages = Array.from({ length: size }, (_, i) => rumor(A, "message", size - i));
+        const snapshots = new BehaviorSubject(messages);
+        f.community.channelTimeline = () => snapshots;
+        const channel = f.community.getChannel(A)!;
+        const foldRuns: number[] = [];
+        let latestRuns = 0;
+        let rawRuns = 0;
+        const listSub = channel.messages$.subscribe((rows) =>
+          foldRuns.push(rows.reduce((sum, row) => sum + row.content.length, 0))
+        );
+        const latestSub = channel.lastMessage$.subscribe(() => latestRuns++);
+        const rawSub = channel.timeline$().subscribe(() => rawRuns++);
+        try {
+          snapshots.next([rumor(A, "+", size + 1, 7, [["e", messages[0].id]]), ...messages]);
+          snapshots.next([rumor(A, "-", size + 2, 7, [["e", messages[0].id]]), ...messages]);
+          snapshots.next([...messages, rumor(A, "added", 0)]);
+          expect(rawRuns).toBe(4);
+          expect(foldRuns).toEqual([size * "message".length, size * "message".length + "added".length]);
+          expect(latestRuns).toBe(1);
+        } finally {
+          listSub.unsubscribe();
+          latestSub.unsubscribe();
+          rawSub.unsubscribe();
+        }
+      } finally {
+        f.close();
+      }
+    });
+  }
+});
 
 describe("community-owned channel objects", () => {
   it("forwards emoji edits while preserving retained target kinds, expiration and channel binding", async () => {

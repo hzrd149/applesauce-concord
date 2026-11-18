@@ -57,6 +57,10 @@ What a handle offers:
 
 `community.channelViews$` emits only the metadata records, if you do not need handles.
 
+`messages$` skips equivalent message lists, and `lastMessage$` skips unchanged latest messages. Selected edits still
+notify even when their text is unchanged. Treat emitted lists and rumors as immutable; observe `timeline$()` separately
+for reaction updates.
+
 ## Public and private channels
 
 - **Public:** the key is derived from the community root, so every member can read it.
