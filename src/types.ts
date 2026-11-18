@@ -513,6 +513,24 @@ export type RawEvent = NostrEvent;
 /** The sync-lifecycle phase of a synced Concord entity (community or private channel). */
 export type ConcordSyncPhase = "idle" | "syncing" | "live" | "removed" | "error";
 
+/** Coverage of one finite plane read; live readiness does not imply historical completeness. */
+export interface ConcordPlaneSyncCoverage {
+  /** Exact outer stream address, identifying this read capability. */
+  author: string;
+  /** Epoch of the read capability, not necessarily the community's current epoch. */
+  epoch?: number;
+  /** Whether this is current-session data or optional historical backfill. */
+  lane: "current" | "history";
+  /** A completed attempt can remain incomplete when any requested relay failed. */
+  state: "syncing" | "complete" | "incomplete" | "error";
+  /** Per-relay transport state; an empty successful relay says nothing about failed peers. */
+  relays: Readonly<Record<string, { state: string }>>;
+  /** Awaited route completions during this attempt; consumers still apply display eligibility. */
+  retained: number;
+  /** The last attempt failure, if any. */
+  error?: unknown;
+}
+
 /** A snapshot of a {@link CommunityState}-backed community engine's status. */
 export interface ConcordCommunityStatus {
   /** Sync lifecycle, or `"dissolved"` once the owner dissolves the community. */

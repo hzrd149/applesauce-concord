@@ -10,11 +10,26 @@ import * as operations from "../operations/index.ts";
 import * as factories from "../factories/index.ts";
 import * as casts from "../casts/index.ts";
 import * as client from "../client/index.ts";
-import type { ConcordMemberships, ConcordPurgeScheduleOptions } from "../client/index.ts";
+import type { ConcordMemberships, ConcordPlaneSyncCoverage, ConcordPurgeScheduleOptions } from "../client/index.ts";
 import type { ConcordDatabaseFactory as RootDatabaseFactory } from "../index.ts";
 import type { ConcordDatabaseFactory } from "../client/index.ts";
 
 describe("concord exports", () => {
+  it("exposes finite plane coverage without exporting internal synchronization engines", () => {
+    const coverage: ConcordPlaneSyncCoverage = {
+      author: "stream",
+      epoch: 3,
+      lane: "current",
+      state: "incomplete",
+      relays: { "wss://fake": { state: "error" } },
+      retained: 1,
+    };
+    expect(coverage.state).toBe("incomplete");
+    expect("syncAuthorityEpoch" in client).toBe(false);
+    expect("DataSync" in client).toBe(false);
+    expect("LiveReceive" in client).toBe(false);
+    expect("SyncScheduler" in client).toBe(false);
+  });
   it("exposes media implementations without exposing resolver or service constructors", () => {
     expect(Object.keys(client.Media).sort()).toEqual([
       "createFetchMediaTransport",

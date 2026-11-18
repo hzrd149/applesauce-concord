@@ -1,12 +1,12 @@
 /**
  * The Concord client engine: a single-community reactive wrapper
  * (`ConcordCommunity`), a thin multi-community manager (`ConcordClient`), and the
- * epoch-atomic sync primitives that connect them to relays.
+ * sync primitives that connect them to relays.
  *
  * This is the only entrypoint that reaches for `applesauce-relay`,
  * `applesauce-signers` and `applesauce-loaders` at runtime, so the pure layers
- * stay usable without the network stack. Sync is a strict sequential epoch walk
- * with a per-epoch plane barrier; live subscriptions open only at the tip.
+ * stay usable without the network stack. Accepted current control is synchronized
+ * independently of streaming messages and optional backward history.
  *
  * @example
  * ```ts
@@ -42,10 +42,26 @@ export type {
   ConcordMediaUnavailableReason,
 } from "./media/types.ts";
 export type { ConcordDraftAddress, ConcordDraftStore, ConcordMessageDraft } from "./storage/drafts/types.ts";
-export * from "./sync/sync.ts";
+export {
+  buildChain,
+  type EpochResult,
+  type EpochTransition,
+  type EpochWalkResult,
+  planeStoreKey,
+  syncAuthors,
+  type SyncContext,
+  syncEpoch,
+  syncEpochs,
+} from "./sync/sync.ts";
+export type { ConcordPlaneSyncCoverage } from "../types.ts";
 /** Verified receive boundaries for manual consumers before retaining wire events or decoded rumors. */
 export { decodeReceivedWrap, verifyReceiveEnvelope } from "./sync/receive.ts";
-export * from "./sync/channel-sync.ts";
+export {
+  channelLiveAuthors,
+  type ChannelSyncContext,
+  type ChannelWalkResult,
+  syncChannelEpochs,
+} from "./sync/channel-sync.ts";
 export type { ConcordDirectInvites, ConcordGiftWrapReceiverOptions } from "./invites/direct-invites.ts";
 export * from "./invites/invite-manager.ts";
 export * from "./channels/private-channel.ts";

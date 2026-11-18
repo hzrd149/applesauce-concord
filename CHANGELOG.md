@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Added
+
+- Client and engine `historySync` options default to background message backfill with an `"off"` opt-out, while
+  community `syncCoverage$` reports per-author data-plane outcomes after storage writes settle, independently of live
+  readiness.
+- Community and private-channel `drain()` let apps await admitted writes after disposal before deleting external
+  database partitions.
+
+### Breaking Changes
+
+- Community and private-channel `start()` and `"live"` now mean current authority and ongoing synchronization are ready,
+  not that guestbook, messages or history are complete; use data coverage and history status separately.
+
+### Changed
+
+- Community synchronization starts from accepted current keys and resolves required older control evidence without
+  waiting for guestbook or message backfill, keeping current reads independent of gaps in older held keys.
+
 ## 0.2.0 - 2026-11-18
 
 ### Added

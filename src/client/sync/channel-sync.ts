@@ -17,6 +17,65 @@ import { shouldAdoptRotation } from "../administration/rotation.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../types.ts";
 import { syncAuthors, type SyncContext } from "./sync.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
+import { streamAuthorBatch, type StreamBatch, SyncIngressOverflow, SyncStreamError } from "./sync-stream.ts";
+
+/**
+ * Incremental, bounded reconciliation with recoverable overflow. Each failed run
+ * has drained before retrying; canonical local wraps are replayed on every retry.
+ */
+async function streamChannelAuthors(
+  ctx: ChannelSyncContext,
+  authors: string[],
+  planes: ReadonlyMap<string, PlaneInfo>,
+): Promise<StreamBatch> {
+  let previousRetained = -1;
+  for (;;) {
+    try {
+      return await streamAuthorBatch(ctx, authors, planes);
+    } catch (error) {
+      if (
+        !(error instanceof SyncStreamError) || error.batch.persistenceFailed ||
+        !error.errors.every((cause) => cause instanceof SyncIngressOverflow)
+      ) throw error;
+      if (ctx.alive?.() === false) return { ...error.batch, cancelled: true };
+      // Cached replay also counts as retention. Require actual progress across
+      // retries so an oversized wrap after cached successes cannot spin forever.
+      if (!error.batch.retained || error.batch.retained <= previousRetained) throw error;
+      previousRetained = error.batch.retained;
+    }
+  }
+}
+
+/** Reconcile only this accepted channel capability, without reading older keys or rekeys. */
+export async function syncChannelMessages(ctx: ChannelSyncContext, channel: ChannelKey): Promise<StreamBatch> {
+  const keys = deriveChannelKeys(ctx.material, channel);
+  ctx.signers.register([keys.current]);
+  return await streamChannelAuthors(ctx, [keys.current.pk], keys.planes);
+}
+
+/** Reconcile forward evidence only; the owning rotation coordinator decides and commits it. */
+export async function syncChannelRekeys(ctx: ChannelSyncContext, channel: ChannelKey): Promise<StreamBatch> {
+  const keys = deriveChannelKeys(ctx.material, channel);
+  ctx.signers.register(keys.nextRekey.map((entry) => entry.key));
+  return await streamChannelAuthors(ctx, keys.nextRekey.map((entry) => entry.key.pk), keys.planes);
+}
+
+/**
+ * Read held message capabilities newest-first, including sparse histories.
+ * No historical removal or old key is installed as the accepted current key.
+ */
+export async function syncChannelHistory(ctx: ChannelSyncContext, channel: ChannelKey): Promise<void> {
+  let failure: unknown;
+  for (const held of [...(channel.held ?? [])].sort((a, b) => b.epoch - a.epoch)) {
+    if (ctx.alive?.() === false) return;
+    try {
+      await syncChannelMessages(ctx, { id: channel.id, name: channel.name, ...held });
+    } catch (error) {
+      failure ??= error;
+    }
+  }
+  if (failure) throw failure;
+}
 
 /** The sync context for a private channel: the community walk's context plus the
  *  community `material` (the root(s) the channel-rekey address keys on) and the

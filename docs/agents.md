@@ -47,6 +47,15 @@ generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
 - **Do** keep composer text in `channel.draft()` and send it with `draft.send()`, which keeps edits made while sending;
   pass a `draftStore` to keep drafts across reloads. See [drafts](./guide/messaging#drafts).
 - **Do** watch `client.diagnostics$` for background failures instead of the console.
+- **Don't** equate `start()` or `"live"` with complete messages: inspect community `syncCoverage$` for per-author
+  data-plane attempts and relay outcomes; terminal coverage awaits admitted writes and can retain partial results
+  despite failures. See [sync](./guide/client#how-sync-works).
+- **Do** use `historySync: "off"` to disable automatic backward message reads when needed; the default is
+  `"background"`, and required current authority reads still run without waiting for guestbook data. Exact older control
+  dependencies are resolved, but proactive broad historical control/fork reconciliation remains incomplete. See
+  [sync](./guide/client#how-sync-works).
+- **Do** call `dispose()` then await community or private-channel `drain()` before deleting app-managed database
+  partitions; default in-memory live replay is not crash-durable. See [lifecycle](./guide/client#lifecycle).
 - **Don't** expect the library to run calls: it derives voice keys and carries presence; the app supplies the media
   stack. See [audio and video](./guide/audio-video).
 

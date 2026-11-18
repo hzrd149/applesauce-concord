@@ -41,6 +41,9 @@ The constructor does no network or storage I/O. Only `signer` is required.
 - `relays` (default: built-in relays): fallback relays for communities that define none and for the user's lists.
 - `extraRelays` (default: none): extra relays added to every request and publish, never written into community state.
   Pass an array or a hot observable such as a `BehaviorSubject`.
+- `historySync` (default `"background"`): backfill messages from older held epochs without delaying current readiness.
+  Set `"off"` to skip automatic backward message reads; cached history stays readable and required authority reads still
+  run. A client can instead pass a selector that returns either policy for each community's material.
 - `autoUnlock` (default `false`): decrypt the user's lists and incoming Direct Invites with the signer automatically.
 - `autoSaveCommunityList` (default `false`): republish the Community List after sync changes it.
 - `watchDirectInvites` (default `true`): start reading the Direct Invite inbox during `start()`.
@@ -81,6 +84,8 @@ Good to know:
   engines, so fetch them again with `getCommunity`.
 - `dispose()`: stops for good and releases everything. Create a new client afterwards.
 - `using`: clients, communities and private channels support `Symbol.dispose`, so a `using` declaration disposes them.
+- `community.drain()` and private-channel `drain()`: after `dispose()`, await admitted writes before deleting
+  app-managed database partitions.
 - `schedulePurge()`: opt-in periodic removal of expired messages on every community. See [Messaging](./messaging).
 
 ```ts
@@ -173,6 +178,8 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `error$`: the last sync error.
 - `connected$`: whether any relay for this community has an open connection.
 - `status$`: all of the above in one value; its phase becomes `"dissolved"` after dissolution.
+- `syncCoverage$`: finite data-read outcomes keyed by the outer plane author, with epoch, current/history lane, retained
+  count and per-relay outcomes. It is separate from lifecycle and connection status.
 
 The client does not retry an engine in `"error"`. Show `error$` and offer a retry that calls `community.start()`.
 
@@ -205,14 +212,33 @@ Prefer `canModerate$` over combining `canDo` and `standingOf` yourself.
 
 ## How sync works
 
-- **Catch up one epoch at a time.** The engine syncs every plane of an epoch to completion before moving to the next, so
-  each step is checked against a complete member list.
-- **Follow Refoundings.** At the end of each epoch it adopts a valid Refounding, notices that you were removed, or stops
-  at the newest epoch.
-- **Preserve a newer held epoch.** Rediscovering an older intermediate rotation does not roll back keys you already
-  hold.
-- **Go live at the tip.** Only then does it open one live subscription. Private channels sync the same way on their own.
-- **Fail loudly.** If every relay fails, the engine enters `"error"` instead of going live on empty history.
+- **Start from accepted current keys.** Older held keys need not form an unbroken chain to the current epoch; a missing
+  intermediate epoch does not prevent reading the current one or other held history.
+- **Separate authority from data.** Current control, dissolution and transition evidence retain their required barrier;
+  current guestbook and public messages stream independently and do not block valid forward Refoundings.
+- **Treat readiness as readiness, not completeness.** `community.start()` resolves after current authority is usable and
+  ongoing live synchronization is established. `"live"` does not mean current messages or older history are complete,
+  and `client.start()` does not wait for every community to become live.
+- **Backfill optionally.** `"background"` reads older held message capabilities newest-first; `"off"` skips that
+  automatic walk, not current reads or authority evidence needed to validate transitions. The client passes its policy
+  to community and private-channel engines; their construction options also accept `historySync`. Exact older control
+  dependencies are resolved when needed, including Grants cited only by a rekey; proactive broad historical control and
+  fork reconciliation is not yet complete.
+- **Render partial results.** Verified messages reach their owning stores incrementally. `syncCoverage$` reports each
+  attempted community data-plane read, including current guestbook, not a complete inventory of keys or all planes; a
+  missing entry is not proof of completion. Terminal outcomes wait for admitted storage writes, and partial successes
+  survive relay or write failures. Check both the outcome and relay details: an error can retain messages, and an empty
+  successful relay does not establish coverage of failed peers. `"complete"` describes that finite attempt, not all
+  possible history.
+- **Handle live pressure separately.** Live ingestion bounds pending work and replays overflow from the shared signed
+  event store, including locally retained ephemeral wraps. The default in-memory store does not provide crash-durable
+  replay, and this spool does not bound total event-store growth.
+- **Track private channels independently.** Their current synchronization starts without waiting for community history.
+  A private engine's `historySyncing$` and `historyError$` describe message backfill separately from its lifecycle;
+  `historySyncing$: false` is not proof of completeness. `privateChannelStatus$` remains a lifecycle/connection summary,
+  not message coverage.
+- **Distinguish fatal startup errors.** Required current authority failures can put an engine in `"error"`; optional
+  message/history failures do not by themselves make a live engine unusable.
 
 Relays that require NIP-42 authentication are answered with the community's own keys, never the user's key.
 

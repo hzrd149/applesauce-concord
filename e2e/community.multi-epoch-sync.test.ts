@@ -10,7 +10,20 @@ import type { SyncMethodOptions } from "applesauce-loaders/loaders";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { BehaviorSubject, defer, EMPTY, filter, finalize, from, map, NEVER, type Observable, Subject, tap } from "rxjs";
+import {
+  BehaviorSubject,
+  defer,
+  EMPTY,
+  filter,
+  finalize,
+  firstValueFrom,
+  from,
+  map,
+  NEVER,
+  type Observable,
+  Subject,
+  tap,
+} from "rxjs";
 
 import { ConcordCommunity } from "../src/client/community.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
@@ -231,21 +244,41 @@ async function open(
   };
 }
 
+function dataAuthors(community: ConcordCommunity) {
+  const keys = deriveConcordKeys(community.material, community.state$.value.channels);
+  return [...keys.planes].filter(([, info]) => info.type === "channel").map(([author]) => author);
+}
+
+function dataSettled(community: ConcordCommunity) {
+  const authors = dataAuthors(community);
+  return authors.length > 0 && authors.every((author) => {
+    const coverage = community.syncCoverage$.value.get(author);
+    return coverage !== undefined && coverage.state !== "syncing";
+  });
+}
+
+/** Current live readiness and finite current/history data coverage are independent. */
 async function expectTip(community: ConcordCommunity, generalId: string) {
+  await firstValueFrom(community.syncCoverage$.pipe(filter(() => dataSettled(community))));
   expect(community.phase$.value).toBe("live");
   expect(community.material.root_epoch).toBe(3);
   const messages = await community.channelStore(generalId).getByFilters([{ kinds: [9] }]);
   expect(messages.map((event) => event.content)).toEqual(expect.arrayContaining(["historical message", TIP_MESSAGE]));
 }
 
-it("multi-epoch startup: held legacy epoch 1 reaches split read-only epoch 3 through negentropy", async () => {
+it("multi-epoch startup: split read-only epoch 3 and the held legacy archive reconcile independently", async () => {
   const f = await fixture();
   const net = transport(f.database);
   const opened = await open(f, net);
   try {
     await opened.community.start();
     await expectTip(opened.community, f.generalId);
-    expect(net.calls.some((call) => call.method === "negentropy" && call.authors.includes(f.oldKeys.control.pk)))
+    const historicalChannel = deriveConcordKeys(f.oldKeys.material, [{
+      channel_id: f.generalId,
+      name: "general",
+      private: false,
+    }]).channels.get(f.generalId)!.pk;
+    expect(net.calls.some((call) => call.method === "request" && call.authors.includes(historicalChannel)))
       .toBe(true);
     expect(net.calls.some((call) => call.method === "negentropy" && call.authors.includes(f.current.control_pk!)))
       .toBe(true);
@@ -282,7 +315,7 @@ it("multi-epoch startup: follows verified rotations from epoch 1 through epoch 2
   }
 });
 
-it("multi-epoch restart: a warm negentropy cache rebuilds both epochs without transferring any events", async () => {
+it("multi-epoch restart: a warm wrap cache rebuilds both epochs without additional negentropy transfers", async () => {
   const f = await fixture(true);
   const net = transport(f.database);
   const store = new EventStore();
@@ -349,37 +382,51 @@ it("multi-epoch live reread: a late old rotation cannot roll epoch 3 back to epo
 });
 
 for (const failure of ["silent-negentropy", "silent-request", "failed-negentropy"] as const) {
-  it(`multi-epoch startup: ${failure} settles without indefinitely blocking epoch 3`, async () => {
+  it(`multi-epoch startup: ${failure} permits current messages before finite data coverage settles`, async () => {
     const f = await fixture();
     const net = transport(f.database, failure);
     const opened = await open(f, net);
     const time = new FakeTime();
     try {
       let settled = false;
-      const startedAt = Date.now();
       const start = opened.community.start().then(() => settled = true);
-      // Four serial batches: core and public channels at each of the two held epochs.
-      // A silent NEG stream consumes 30s, then its silent REQ fallback consumes 30s.
-      for (let second = 0; second < 250 && !settled; second++) await time.tickAsync(1000);
-      expect(settled, "startup must settle within the four bounded relay batches").toBe(true);
+      let currentRetainedDuringPendingData = false;
+      // Current core remains bounded; current and archive data then reconcile independently.
+      for (let second = 0; second < 250 && !(settled && dataSettled(opened.community)); second++) {
+        await time.tickAsync(1000);
+        const messages = await opened.community.channelStore(f.generalId).getByFilters([{ kinds: [9] }]);
+        if (messages.some((message) => message.content === TIP_MESSAGE) && !dataSettled(opened.community)) {
+          currentRetainedDuringPendingData = true;
+          expect(opened.community.material.root_epoch).toBe(3);
+          expect(opened.community.phase$.value).toBe("live");
+        }
+      }
+      expect(settled, "current startup must settle within bounded relay attempts").toBe(true);
+      expect(dataSettled(opened.community), "finite data attempts must eventually report coverage").toBe(true);
       await start;
       await expectTip(opened.community, f.generalId);
-      // This is a protocol-timeout assertion under a fake clock, not a wall-clock performance gate.
-      const minimumWait = failure === "silent-negentropy" ? 240_000 : failure === "silent-request" ? 120_000 : 0;
-      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(minimumWait);
-      expect(net.active()).toBe(0);
+      if (failure !== "failed-negentropy") {
+        expect(currentRetainedDuringPendingData, "healthy current data must not wait for stalled-peer completion")
+          .toBe(true);
+      }
+      for (const coverage of opened.community.syncCoverage$.value.values()) {
+        if (!dataAuthors(opened.community).includes(coverage.author)) continue;
+        expect(coverage.retained).toBeGreaterThan(0);
+        if (failure !== "failed-negentropy") expect(coverage.state).not.toBe("complete");
+      }
       if (failure !== "silent-request") {
         expect(net.calls.some((call) => call.relay === SLOW && call.method === "request")).toBe(true);
       }
     } finally {
       opened.dispose();
       time.restore();
+      expect(net.active(), "disposal must cancel any independent authority reread").toBe(0);
     }
   });
 }
 
 for (const failure of ["silent-negentropy", "silent-request"] as const) {
-  it(`multi-epoch disposal: cancels stalled historical ${failure} without opening live`, async () => {
+  it(`multi-epoch disposal: cancels stalled historical ${failure} after current live readiness`, async () => {
     const f = await fixture();
     const historicalChannel = deriveConcordKeys(f.oldKeys.material, [{
       channel_id: f.generalId,
@@ -392,7 +439,8 @@ for (const failure of ["silent-negentropy", "silent-request"] as const) {
     try {
       let settled = false;
       const start = opened.community.start().then(() => settled = true);
-      const method = failure === "silent-negentropy" ? "negentropy" : "request";
+      // Data ingestion intentionally uses bounded paginated requests rather than negentropy buffers.
+      const method = "request";
       const historicalOperationsStarted = () =>
         net.active() === 2 &&
         [HEALTHY, SLOW].every((relay) =>
@@ -400,7 +448,7 @@ for (const failure of ["silent-negentropy", "silent-request"] as const) {
             call.relay === relay && call.method === method && call.authors.includes(historicalChannel)
           )
         );
-      // Reach the actual stalled historical channel operation, after core decoding.
+      // Reach the actual stalled historical channel operation while current data remains usable.
       for (let second = 0; second < 5 && !historicalOperationsStarted(); second++) await time.tickAsync(1000);
       for (const relay of [HEALTHY, SLOW]) {
         expect(
@@ -411,20 +459,24 @@ for (const failure of ["silent-negentropy", "silent-request"] as const) {
       }
       expect(net.active()).toBe(2);
       expect((await opened.community.controlStore.getByFilters([{}])).length).toBeGreaterThan(0);
-      expect(settled).toBe(false);
-      expect(opened.community.phase$.value).toBe("syncing");
-      expect(net.liveOpened()).toBe(0);
+      expect(settled).toBe(true);
+      expect(opened.community.phase$.value).toBe("live");
+      expect(opened.community.material.root_epoch).toBe(3);
+      const messages = await opened.community.channelStore(f.generalId).getByFilters([{ kinds: [9] }]);
+      expect(messages.map((message) => message.content)).toContain(TIP_MESSAGE);
+      expect(messages.map((message) => message.content)).not.toContain("historical message");
+      expect(net.liveOpened()).toBeGreaterThan(0);
+      expect(dataSettled(opened.community)).toBe(false);
 
       opened.dispose();
       expect(net.active(), "dispose must unsubscribe the stalled transport immediately").toBe(0);
       await time.tickAsync(0);
-      expect(settled, "cancellation must settle start without waiting for a relay timeout").toBe(true);
+      expect(settled, "current startup must already have settled independently of history").toBe(true);
       await start;
       const callsAtDisposal = net.calls.length;
       await time.tickAsync(120_000);
       expect(net.calls.length, "cancelled timeouts must not start fallback or tip operations").toBe(callsAtDisposal);
-      expect(net.calls.some((call) => call.authors.includes(f.current.control_pk!))).toBe(false);
-      expect(net.liveOpened()).toBe(0);
+      expect(net.calls.some((call) => call.authors.includes(f.current.control_pk!))).toBe(true);
       expect(opened.community.error$.value).toBeNull();
     } finally {
       opened.dispose();
@@ -449,8 +501,13 @@ for (const failure of ["failed-request", "silent-negentropy"] as const) {
       expect(settled, "all failed relays must settle the full startup").toBe(true);
       await start;
       const messages = await opened.community.channelStore(f.generalId).getByFilters([{ kinds: [9] }]);
-      expect(messages.map((event) => event.content)).toContain("historical message");
       expect(messages.map((event) => event.content)).not.toContain(TIP_MESSAGE);
+      const tipChannel = deriveConcordKeys(f.current, [{
+        channel_id: f.generalId,
+        name: "general",
+        private: false,
+      }]).channels.get(f.generalId)!.pk;
+      expect(opened.community.syncCoverage$.value.get(tipChannel)?.state).not.toBe("complete");
       for (const relay of [HEALTHY, SLOW]) {
         expect(
           net.calls.some((call) =>
@@ -483,8 +540,11 @@ for (const failure of ["silent-supported", "silent-limitations"] as const) {
     try {
       let settled = false;
       const start = opened.community.start().then(() => settled = true);
-      for (let second = 0; second < 130 && !settled; second++) await time.tickAsync(1000);
+      for (let second = 0; second < 130 && !(settled && dataSettled(opened.community)); second++) {
+        await time.tickAsync(1000);
+      }
       expect(settled, "NIP-11 discovery must be bounded across every historical and tip batch").toBe(true);
+      expect(dataSettled(opened.community), "discovery stalls must settle separate finite data coverage").toBe(true);
       await start;
       await expectTip(opened.community, f.generalId);
       const discovery = failure === "silent-supported" ? "supported" : "limitations";

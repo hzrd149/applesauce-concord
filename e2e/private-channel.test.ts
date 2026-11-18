@@ -19,14 +19,21 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { PublishResponse, Relay, RelayPool } from "applesauce-relay";
 
 import { createCommunity } from "../src/helpers/community.ts";
-import { buildChannelRekey, deriveChannelKeys, rollForwardChannel } from "../src/helpers/keys.ts";
+import {
+  buildChannelRekey,
+  type ChannelRekeyOutcome,
+  deriveChannelKeys,
+  type PlaneInfo,
+  rollForwardChannel,
+} from "../src/helpers/keys.ts";
 
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../src/helpers/gift-wrap.ts";
 import { giftWrap, sealRumor, toRumor, wrapSeal } from "../src/operations/gift-wrap.ts";
 import { bindToChannel, includeMediaEncryption } from "../src/operations/channel.ts";
 import { parseImeta } from "../src/helpers/imeta.ts";
-import type { ChannelKey } from "../src/types.ts";
+import type { ChannelKey, DecodedEvent } from "../src/types.ts";
 import { ConcordPrivateChannel } from "../src/client/channels/private-channel.ts";
+import { SyncStreamError } from "../src/client/sync/sync-stream.ts";
 import {
   missingFixtureTags,
   substituteFixtureTags,
@@ -105,6 +112,14 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       isAuthorized: () => true,
       onKeyChange: () => persisted,
     });
+    // Isolate the persistence barrier with a still-valid authority decision;
+    // production adoption revalidates this decision before and after persistence.
+    (sub as unknown as { readRotation: () => Promise<ChannelRekeyOutcome> }).readRotation = async () => ({
+      kind: "adopt",
+      rotator: pubkey,
+      next,
+      epoch: next.epoch,
+    });
     const adopt = (
       sub as unknown as { rotation: { opts: { adopt(next: ChannelKey): Promise<void> } } }
     ).rotation.opts.adopt(next);
@@ -144,6 +159,12 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       isAuthorized: () => true,
       onKeyChange: async () => Promise.reject(cause),
     });
+    (sub as unknown as { readRotation: () => Promise<ChannelRekeyOutcome> }).readRotation = async () => ({
+      kind: "adopt",
+      rotator: pubkey,
+      next,
+      epoch: next.epoch,
+    });
 
     await expect(
       (sub as unknown as { rotation: { opts: { adopt(next: ChannelKey): Promise<void> } } }).rotation.opts.adopt(next),
@@ -153,7 +174,7 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     eventStore.dispose();
   });
 
-  it("waits for adopted-epoch catch-up routing and propagates routing failures", async () => {
+  it("waits for current-epoch incremental routing and reports persistence failures", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const genesis = await createCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
@@ -179,12 +200,14 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       isAuthorized: () => true,
     });
     const cause = new Error("routing failed");
-    const route = spy(async (_event: NostrEvent): Promise<void> => Promise.reject(cause));
-    (sub as unknown as { onWrap(event: NostrEvent): Promise<void> }).onWrap = route;
+    const route = spy(async (_info: PlaneInfo, _decoded: DecodedEvent): Promise<void> => Promise.reject(cause));
+    (sub as unknown as { route(info: PlaneInfo, decoded: DecodedEvent): Promise<void> }).route = route;
 
-    await expect((sub as unknown as { catchUpCurrent(): Promise<void> }).catchUpCurrent()).rejects.toBe(cause);
-    // Any-call semantics, as the original matcher had: some routed call carried `event`.
-    expect(route.calls.map(({ args }) => args)).toContainEqual([event]);
+    const failure = await (sub as unknown as { catchUpCurrent(): Promise<void> }).catchUpCurrent()
+      .then(() => undefined, (error) => error);
+    expect(failure).toBeInstanceOf(SyncStreamError);
+    expect((failure as SyncStreamError).errors).toContain(cause);
+    expect(route.calls.some(({ args }) => args[1].wrapId === event.id)).toBe(true);
     sub.dispose();
     eventStore.dispose();
   });
@@ -483,7 +506,8 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
 
     await sub.start();
     await settle();
-    await (sub as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(await forged("through live receive"));
+    sub.ingest(await forged("through live receive"));
+    await sub.drain();
     await settle();
 
     // Non-vacuity: without the shared wrap-storing step the upstream store refuses both wraps for their past outer tag.
@@ -545,9 +569,10 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     await sub.start();
     await settle();
     // The live route applies the same check as the sync walk.
-    await (sub as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(
+    sub.ingest(
       await offered("live names another channel", swap("channel", "cd".repeat(32))),
     );
+    await sub.drain();
     await settle();
 
     const contents = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
@@ -601,7 +626,8 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     try {
       await sub.start();
       await settle();
-      await (sub as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(await wrapped("through live receive"));
+      sub.ingest(await wrapped("through live receive"));
+      await sub.drain();
       await settle();
 
       const contents = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);

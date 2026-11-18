@@ -1,10 +1,10 @@
-// Sequential epoch sync (CORD-06): fetch, decrypt, and route every plane before
-// reading rekeys and advancing. Live subscriptions open only at the tip.
+// Epoch synchronization (CORD-06): the compatibility walk fetches every plane;
+// accepted-current authority reads select successors independently of public chat.
 // The sync loader uses NIP-77 when supported, otherwise paginated REQ.
 
 import type { Debugger, EventStore } from "applesauce-core";
 import type { SyncAuthHandler } from "applesauce-loaders/loaders";
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
@@ -18,7 +18,11 @@ import {
   readRekey,
   type RekeyCandidateDiagnostic,
 } from "../../helpers/keys.ts";
-import { foldControl, isDissolution } from "../../helpers/control.ts";
+import { CONTROL_KIND, foldControl, isDissolution } from "../../helpers/control.ts";
+import { computeEditionHash, resolveEditionPin } from "../../helpers/editions.ts";
+import { epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
+import { parseRekeyResult } from "../../helpers/rekey.ts";
+import { canonicalJson } from "../../helpers/community-list.ts";
 import { decodeReceivedWrap } from "./receive.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
 import { foldMembers, snapshotAuthorities } from "../../helpers/guestbook.ts";
@@ -26,6 +30,7 @@ import { refoundAuthority, resolveStanding, vacVerifier } from "../../helpers/pe
 import { shouldAdoptRotation } from "../administration/rotation.ts";
 import {
   type CommunityState,
+  type ControlPendingEvidence,
   type ControlVerification,
   type DecodedEvent,
   type HeldRootEntry,
@@ -211,6 +216,77 @@ export async function syncEpoch(
   return syncEpochWithAttempt(ctx, epochMaterial, prior, chainHasNext, newAttempt(ctx, epochMaterial));
 }
 
+/** Scheduling hooks for an accepted epoch's authority read, separate from data completion. */
+export interface AuthorityEpochOptions {
+  /** Resolve this finite set of exact control dependencies using authenticated,
+   * canonical held planes, even when optional history is disabled. The caller
+   * verifies wrap/seal bytes and branch provenance; this helper admits only
+   * requested edition coordinates, versions and hashes, then refolds authority.
+   * Never return an indiscriminate archived plane or losing-fork heads.
+   */
+  resolveControlEvidence?: (pending: readonly ControlPendingEvidence[]) => Promise<DecodedEvent[]>;
+  /** Schedule independently owned data work from the initial current control fold,
+   * before dependency reads. Called again only if resolving dependencies changes
+   * channel descriptors; callers must schedule idempotently.
+   * This synchronous notification must not wait for data completion; the caller owns
+   * each scheduled job's errors, cancellation and drain.
+   */
+  onReady?: (keys: ConcordKeys) => void;
+}
+
+/** An exact dependency is a synchronization request, never a waiver of authority (CORD-04 §1/§5). */
+function matchesControlEvidence(event: DecodedEvent, pending: ControlPendingEvidence): boolean {
+  try {
+    const rumor = event.rumor;
+    if (
+      rumor.kind !== CONTROL_KIND || typeof rumor.content !== "string" || !Array.isArray(rumor.tags) ||
+      !rumor.tags.every((tag) => Array.isArray(tag) && tag.every((value) => typeof value === "string"))
+    ) return false;
+    if (["vsk", "eid", "ev", "ep"].some((name) => rumor.tags.find((value) => value[0] === name)?.length === 1)) {
+      return false;
+    }
+    const tag = (name: string): string | undefined => rumor.tags.find((value) => value[0] === name)?.[1];
+    const eid = tag("eid");
+    const versionText = tag("ev") ?? "1";
+    const vsk = tag("vsk");
+    if (
+      eid?.toLowerCase() !== pending.eid.toLowerCase() || !/^[1-9][0-9]*$/.test(versionText) ||
+      vsk === undefined || !/^(0|[1-9][0-9]*)$/.test(vsk) || !Number.isSafeInteger(Number(vsk)) ||
+      (pending.version === undefined && pending.hash === undefined)
+    ) return false;
+    const version = Number(versionText);
+    if (!Number.isSafeInteger(version) || (pending.version !== undefined && version !== pending.version)) return false;
+    const hash = pending.hash ?? computeEditionHash({
+      vsk: Number(vsk),
+      eid: pending.eid,
+      version,
+      prevHash: tag("ep"),
+      content: rumor.content,
+    });
+    return resolveEditionPin([event], [pending.eid, versionText, hash]).kind === "matched";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read authority at exactly the accepted material supplied by the caller, without
+ * reconstructing an enrollment from historical capabilities. CORD-04 §5/CORD-06
+ * §3: rotation authority uses verified control support, not observed chat presence.
+ * Control, dissolution and rekey retain their read barrier; guestbook and public
+ * chat are independent data reads and are never fetched here.
+ * Pass the returned control history and verification in the next call's context.
+ * This function selects a successor but never commits or installs its material.
+ */
+export async function syncAuthorityEpoch(
+  ctx: SyncContext,
+  material: JoinMaterial,
+  prior?: ConcordKeys,
+  options: AuthorityEpochOptions = {},
+): Promise<EpochResult> {
+  return syncEpochWithAttempt(ctx, material, prior, false, newAttempt(ctx, material), undefined, options);
+}
+
 async function syncEpochWithAttempt(
   ctx: SyncContext,
   epochMaterial: JoinMaterial,
@@ -218,6 +294,7 @@ async function syncEpochWithAttempt(
   chainHasNext: boolean,
   attempt: SyncAttempt,
   heldNext?: JoinMaterial,
+  authority?: AuthorityEpochOptions,
 ): Promise<EpochResult> {
   let rumors = 0;
   const emit = async (info: PlaneInfo, d: DecodedEvent) => {
@@ -237,8 +314,14 @@ async function syncEpochWithAttempt(
   ]);
   attempt.held.set(keys.control.pk, keys.planes.get(keys.control.pk)!);
 
-  // 2. Full-sync control / guestbook / dissolved / next-rekey (ATOMIC), routing by plane.
-  const coreAuthors = [keys.control.pk, keys.guestbook.pk, keys.dissolved.pk, keys.nextBaseRekey.key.pk];
+  // 2. Preserve the control / dissolved / next-rekey barrier. The compatibility
+  // walk also includes guestbook; accepted-current authority never waits on it.
+  const coreAuthors = [
+    keys.control.pk,
+    ...(!authority ? [keys.guestbook.pk] : []),
+    keys.dissolved.pk,
+    keys.nextBaseRekey.key.pk,
+  ];
   const control: DecodedEvent[] = [];
   const guestbook: DecodedEvent[] = [];
   const dissolved: DecodedEvent[] = [];
@@ -301,13 +384,56 @@ async function syncEpochWithAttempt(
   //    PRIVATE channels are independently keyed and sync on their own lifecycle
   //    (ConcordPrivateChannel), lifted out of the community walk entirely.
   let state0 = foldControl([...attempt.history.values()], epochMaterial, attempt.verification);
+  const initialDescriptors = authority ? canonicalJson(state0.channels) : undefined;
+  if (authority && ctx.alive?.() !== false) {
+    keys = deriveConcordKeys(epochMaterial, state0.channels, prior);
+    ctx.signers.register(
+      [...keys.channels.entries()]
+        .filter(([id]) =>
+          state0.channels.some((channel) => channel.channel_id === id && !channel.private && !channel.deleted)
+        )
+        .map(([, key]) => key),
+    );
+    authority.onReady?.(keys);
+  }
   // CORD-04 §1/§5: exact pins and tracked chain gaps are synchronization
   // requests, never authority. Snapshot this finite batch; newly exposed
   // dependencies can retry at a later epoch/sync, without an unbounded loop.
-  const requests = state0.controlVerification!.pending.filter((p) =>
+  let requests = state0.controlVerification!.pending.filter((p) =>
     (p.reason === "chain-gap" || p.reason === "missing-pin" || p.reason === "pin-mismatch") &&
     (p.version !== undefined || p.hash !== undefined)
   );
+  if (authority) {
+    // CORD-04 §5/CORD-06 §2: a rotation's exact Grant can be absent from a
+    // compacted current plane even when no control edition cites it. Acquire
+    // only bound, well-formed dependencies; the refold still decides authority.
+    const commitment = bytesToHex(
+      epochKeyCommitment(epochMaterial.root_epoch, hexToBytes(epochMaterial.community_root)),
+    );
+    for (const event of currentBaseRekeys(epochMaterial, rekey)) {
+      const parsed = parseRekeyResult(event);
+      if (parsed.kind !== "parsed") continue;
+      const candidate = parsed.value;
+      if (
+        candidate.rotator === epochMaterial.owner || !candidate.vac ||
+        candidate.prevEpoch !== BigInt(epochMaterial.root_epoch) || candidate.prevCommit !== commitment ||
+        candidate.vac[0].toLowerCase() !== grantLocator(hexToBytes(epochMaterial.community_id), candidate.rotator)
+      ) continue;
+      const pin = resolveEditionPin(attempt.history.values(), candidate.vac);
+      if (pin.kind !== "missing" && pin.kind !== "mismatch") continue;
+      requests.push({
+        eid: pin.eid,
+        version: pin.version,
+        hash: candidate.vac[2].toLowerCase(),
+        actor: candidate.rotator,
+        reason: pin.kind === "missing" ? "missing-pin" : "pin-mismatch",
+      });
+    }
+    requests = [...new Map(requests.map((pending) => [
+      canonicalJson([pending.eid, pending.version, pending.hash, pending.actor, pending.reason]),
+      pending,
+    ])).values()].slice(0, 64);
+  }
   for (const pending of requests) {
     for (const [author, info] of attempt.held) {
       if (ctx.alive?.() === false) break;
@@ -336,6 +462,24 @@ async function syncEpochWithAttempt(
       }
     }
   }
+  if (authority?.resolveControlEvidence && ctx.alive?.() !== false) {
+    const unresolved = requests.filter((pending) =>
+      ![...attempt.history.values()].some((event) => matchesControlEvidence(event, pending))
+    );
+    if (unresolved.length) {
+      const evidence = await authority.resolveControlEvidence(unresolved);
+      const info = keys.planes.get(keys.control.pk)!;
+      for (const event of evidence) {
+        if (ctx.alive?.() === false) break;
+        if (!unresolved.some((pending) => matchesControlEvidence(event, pending))) continue;
+        const id = event.author + ":" + event.rumor.id;
+        if (attempt.history.has(id)) continue;
+        retainControl(attempt, event);
+        control.push(event);
+        await emit(info, event);
+      }
+    }
+  }
   state0 = foldControl([...attempt.history.values()], epochMaterial, attempt.verification);
   attempt.verification = state0.controlVerification;
   keys = deriveConcordKeys(epochMaterial, state0.channels, prior);
@@ -343,68 +487,76 @@ async function syncEpochWithAttempt(
   const publicKeys = [...keys.channels.entries()].filter(([id]) => publicIds.has(id)).map(([, k]) => k);
   ctx.signers.register(publicKeys);
   const channelDecoded: DecodedEvent[] = [];
-  const channelBatch = await syncAuthorBatch(
-    ctx,
-    publicKeys.map((k) => k.pk),
-    keys.planes,
-    epochMaterial.root_epoch,
-  );
-  const channelFetched = channelBatch.events;
-  let channelDecodedCount = 0;
-  let channelDropped = channelBatch.dropped;
-  let channelSkipped = channelBatch.skipped; // never reached the decode boundary (see coreSkipped)
-  for (const ev of channelFetched) {
-    if (ctx.alive?.() === false) break;
-    const info = keys.planes.get(ev.pubkey);
-    if (!info || info.type !== "channel") {
-      channelSkipped++;
-      continue;
+  if (authority) {
+    if (ctx.alive?.() !== false && canonicalJson(state0.channels) !== initialDescriptors) authority.onReady?.(keys);
+  } else {
+    const channelBatch = await syncAuthorBatch(
+      ctx,
+      publicKeys.map((k) => k.pk),
+      keys.planes,
+      epochMaterial.root_epoch,
+    );
+    const channelFetched = channelBatch.events;
+    let channelDecodedCount = 0;
+    let channelDropped = channelBatch.dropped;
+    let channelSkipped = channelBatch.skipped; // never reached the decode boundary (see coreSkipped)
+    for (const ev of channelFetched) {
+      if (ctx.alive?.() === false) break;
+      const info = keys.planes.get(ev.pubkey);
+      if (!info || info.type !== "channel") {
+        channelSkipped++;
+        continue;
+      }
+      const d = decodeReceivedWrap(ev, info);
+      if (!d) {
+        channelDropped++;
+        // The channel plane carries its OWN epoch (RESEARCH Pitfall 3) — report it
+        // rather than the root epoch, so this line correlates with the same wrap
+        // dropped by the live subscription (`community.ts`'s `onWrap`).
+        ctx.decodeLogger(
+          "dropped wrap=%s plane=%s epoch=%d",
+          ev.id.slice(0, 8),
+          info.type,
+          info.epoch ?? epochMaterial.root_epoch,
+        );
+        continue;
+      }
+      channelDecodedCount++;
+      channelDecoded.push(d);
+      await emit(info, d);
     }
-    const d = decodeReceivedWrap(ev, info);
-    if (!d) {
-      channelDropped++;
-      // The channel plane carries its OWN epoch (RESEARCH Pitfall 3) — report it
-      // rather than the root epoch, so this line correlates with the same wrap
-      // dropped by the live subscription (`community.ts`'s `onWrap`).
-      ctx.decodeLogger(
-        "dropped wrap=%s plane=%s epoch=%d",
-        ev.id.slice(0, 8),
-        info.type,
-        info.epoch ?? epochMaterial.root_epoch,
-      );
-      continue;
-    }
-    channelDecodedCount++;
-    channelDecoded.push(d);
-    await emit(info, d);
+    // D-05 litmus: always-on, even for zero fetched public-channel wraps.
+    ctx.logger(
+      "public channels epoch=%d fetched=%d decoded=%d dropped=%d skipped=%d",
+      epochMaterial.root_epoch,
+      channelFetched.length + channelBatch.dropped + channelBatch.skipped,
+      channelDecodedCount,
+      channelDropped,
+      channelSkipped,
+    );
   }
-  // D-05 litmus: always-on, even for zero fetched public-channel wraps.
-  ctx.logger(
-    "public channels epoch=%d fetched=%d decoded=%d dropped=%d skipped=%d",
-    epochMaterial.root_epoch,
-    channelFetched.length + channelBatch.dropped + channelBatch.skipped,
-    channelDecodedCount,
-    channelDropped,
-    channelSkipped,
-  );
 
-  // 4. Decide the transition (fold members for standing/authority, exactly as the walk does).
-  const observed = new Map<string, number>();
-  for (const d of [...control, ...guestbook, ...channelDecoded, ...dissolved]) {
-    if (d.ms > (observed.get(d.author) ?? 0)) observed.set(d.author, d.ms);
+  // 4. CORD-04 §5/CORD-06 §3: authority depends on verified roster support,
+  // not chat-derived presence. Preserve the compatibility walk's membership fold.
+  let state: CommunityState = state0;
+  if (!authority) {
+    const observed = new Map<string, number>();
+    for (const d of [...control, ...guestbook, ...channelDecoded, ...dissolved]) {
+      if (d.ms > (observed.get(d.author) ?? 0)) observed.set(d.author, d.ms);
+    }
+    const rolesMap = new Map<string, Role>(state0.roles.map((r) => [r.role_id, r]));
+    const members = foldMembers(
+      guestbook,
+      observed,
+      state0.banlist,
+      (m) => resolveStanding(m, epochMaterial.owner, rolesMap, state0.grants),
+      Date.now(),
+      snapshotAuthorities(epochMaterial),
+      vacVerifier(state0, PERM.KICK),
+      state0.bannedAt,
+    );
+    state = { ...state0, members };
   }
-  const rolesMap = new Map<string, Role>(state0.roles.map((r) => [r.role_id, r]));
-  const members = foldMembers(
-    guestbook,
-    observed,
-    state0.banlist,
-    (m) => resolveStanding(m, epochMaterial.owner, rolesMap, state0.grants),
-    Date.now(),
-    snapshotAuthorities(epochMaterial),
-    vacVerifier(state0, PERM.KICK),
-    state0.bannedAt,
-  );
-  const state: CommunityState = { ...state0, members };
 
   // A rotator may only remove US if they also strictly outrank us (CORD-04/
   // CORD-06 §3 "in both"); no admin instance exists in the sync walk, so build

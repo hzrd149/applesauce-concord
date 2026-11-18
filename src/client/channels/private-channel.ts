@@ -3,7 +3,7 @@
 // A private channel is keyed independently of the community_root (CORD-03) at its
 // own epoch, so it syncs and rotates on its own lifecycle, lifted out of the
 // community epoch walk. This mirrors ConcordCommunity's shape — derive keys →
-// route decoded wraps into a RumorStore → epoch-atomic sync → live subscription →
+// route decoded wraps into a RumorStore → current-first sync + live subscription →
 // follow channel Rekeys — scoped to a single channel. It carries no fold logic:
 // consumers read ban-aware `timeline()` inputs and retain `store` for diagnostics.
 
@@ -20,7 +20,7 @@ import {
   switchMap,
   takeUntil,
 } from "rxjs";
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import type { ISigner } from "applesauce-signers";
@@ -38,7 +38,6 @@ import {
   readChannelRekey,
 } from "../../helpers/keys.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
-import { addWrap, createReceiveDecoder } from "../sync/receive.ts";
 import { checkChatBinding } from "../../helpers/chat.ts";
 import { retainChannelInput } from "./channel-input.ts";
 import type {
@@ -49,10 +48,23 @@ import type {
   JoinMaterial,
 } from "../../types.ts";
 import type { ConcordRumorStore } from "../storage/databases/factory.ts";
-import { syncAuthors } from "../sync/sync.ts";
-import { channelLiveAuthors, type ChannelSyncContext, syncChannelEpochs } from "../sync/channel-sync.ts";
+import {
+  channelLiveAuthors,
+  type ChannelSyncContext,
+  syncChannelMessages,
+  syncChannelRekeys,
+} from "../sync/channel-sync.ts";
+import { sharedSyncScheduler } from "../sync/budget.ts";
+import type { SyncPriority } from "../sync/scheduler.ts";
+import { LiveReceive } from "../sync/live-receive.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "../administration/rotation.ts";
 import { ConcordChatTimelineModel, type ModerationAuthority } from "./timeline.ts";
+
+/** Prepared durable channel change, with optional idempotent rollback for an abandoned commit. */
+export type PreparedChannelKeyChange = (() => void) & {
+  /** Restore prior durable material and release preparation resources; safe to call more than once. */
+  abort?: () => void | Promise<void>;
+};
 
 /** Options for a {@link ConcordPrivateChannel}, wired by {@link ConcordCommunity}. */
 export interface ConcordPrivateChannelOptions {
@@ -126,8 +138,9 @@ export interface ConcordPrivateChannelOptions {
   /** Called when the channel key rolls forward (a Rekey) so the community persists it. */
   onKeyChange?: (channelKey: ChannelKey) => void | Promise<void>;
   /** Internal two-phase parent boundary: persist first, then return the
-   * synchronous parent-state commit that accompanies the channel commit. */
-  prepareKeyChange?: (channelKey: ChannelKey) => Promise<() => void>;
+   * synchronous parent-state commit that accompanies the channel commit.
+   * An abandoned prepared change awaits its optional abort before settling. */
+  prepareKeyChange?: (channelKey: ChannelKey) => Promise<PreparedChannelKeyChange>;
   /** Called when a channel Rekey excludes us from the channel. */
   onRemoved?: (channelId: string) => void;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
@@ -135,6 +148,9 @@ export interface ConcordPrivateChannelOptions {
   /** Shared diagnostics sink, so a parent community can surface every channel's rotation
    *  decisions on one stream. When omitted the coordinator owns a private subject. */
   rotationDiagnostics?: Subject<RotationDiagnostic>;
+  /** Automatically reconcile pre-session held message capabilities; defaults to background.
+   * Reads admitted as current this session continue at history priority in either mode. */
+  historySync?: "background" | "off";
 }
 
 /**
@@ -150,6 +166,10 @@ export class ConcordPrivateChannel {
   readonly phase$: BehaviorSubject<ConcordSyncPhase> = new BehaviorSubject<ConcordSyncPhase>("idle");
   /** The last sync error message, or null. */
   readonly error$: BehaviorSubject<string | null> = new BehaviorSubject<string | null>(null);
+  /** Message/history failures, separate from fatal current authority failures. */
+  readonly historyError$: BehaviorSubject<string | null> = new BehaviorSubject<string | null>(null);
+  /** Whether held or forward-session history is running, not a claim of complete relay coverage. */
+  readonly historySyncing$: BehaviorSubject<boolean> = new BehaviorSubject<boolean>(false);
   /** Whether any of the channel's relays (plus any configured `extraRelays`) has
    *  an open socket — derived from the merged transport set (D-07). Because this
    *  is an any-of check, an always-up app-local extra keeps this reporting
@@ -198,6 +218,24 @@ export class ConcordPrivateChannel {
   private rotation!: RotationCoordinator<ChannelKey>;
   private started = false;
   private disposed = false;
+  private cancellation = new AbortController();
+  private readonly jobs = new Set<Promise<unknown>>();
+  private liveReceiver!: LiveReceive;
+  private authorityRevision = 0;
+  private walkRevision = 0;
+  private currentJob?: Promise<void>;
+  private currentJobKey?: ChannelKey;
+  private currentController?: AbortController;
+  private currentDraining?: Promise<void>;
+  private authorityJob?: Promise<void>;
+  private currentAdmitted = false;
+  private readonly pendingForward = new Map<string, { key: ChannelKey; drained: Promise<void> }>();
+  private historyWorker?: Promise<void>;
+  private historyController?: AbortController;
+  private historyActiveKey?: ChannelKey;
+  private historyActiveForward = false;
+  private historySnapshot?: ChannelKey;
+  private historyRemaining: ChannelKey[] = [];
 
   /** Derives the channel's keys and builds its reactive surface; no network work happens
    *  until {@link start}. Self-cleaning: if any step throws, the extras subscription taken
@@ -227,21 +265,31 @@ export class ConcordPrivateChannel {
         read: () => this.readRotation(),
         keyOf: (next) => hexToBytes(next.key),
         adopt: async (next) => {
-          await this.adoptChannelKey(next);
+          if (!await this.adoptChannelKey(next)) return false;
           this.openLive();
-          await this.catchUpCurrent();
+          this.startMessageJobs();
+          void this.reconcileForward().catch((cause) => this.failRotation(cause));
+          return true;
         },
-        remove: () => this.handleRemoved(),
-        fetch: async () => {
-          const events = await syncAuthors(
-            { ...this.syncContext(), relays: mergeRelaySets(this.opts.relays) },
-            this.keys.nextRekey.map((entry) => entry.key.pk),
-            this.keys.planes,
-          );
-          await Promise.all(events.map((event) => this.onWrap(event)));
+        remove: async () => {
+          const revision = this.authorityRevision;
+          const key = this.channelKey;
+          const decision = await this.readRotation();
+          if (
+            !this.disposed && revision === this.authorityRevision &&
+            key === this.channelKey && decision.kind === "removed"
+          ) this.handleRemoved();
         },
+        fetch: () => this.reconcileForward(mergeRelaySets(this.opts.relays)),
         onFatal: (cause) => this.failRotation(cause),
       });
+      this.liveReceiver = new LiveReceive(
+        this.opts.eventStore,
+        (author) => deriveChannelKeys(this.opts.material(), this.channelKey).planes.get(author),
+        (info, decoded) => this.route(info, decoded),
+        () => !this.disposed,
+        (cause) => this.failRotation(cause),
+      );
 
       // Re-derive reactively on every extras emission (D-08) rather than once
       // from a construction-time snapshot — no first-value-only operator here, so
@@ -259,6 +307,7 @@ export class ConcordPrivateChannel {
         if (!this.disposed && this.liveSub) this.openLive();
       });
       this.authoritySub = options.authorityChanges?.subscribe(() => {
+        this.authorityRevision++;
         if (this.disposed || this.phase$.value !== "live" || this.authorityNotificationQueued) return;
         this.authorityNotificationQueued = true;
         queueMicrotask(() => {
@@ -302,7 +351,7 @@ export class ConcordPrivateChannel {
     );
   }
 
-  /** Walk the channel to its tip (message planes + forward Rekeys), then open live. */
+  /** Establish accepted-current streams and reconcile forward authority, without awaiting message history. */
   async start(): Promise<void> {
     if (this.started || this.disposed) return;
     this.started = true;
@@ -321,7 +370,12 @@ export class ConcordPrivateChannel {
   /** Tears down subscriptions and the rotation coordinator. The rumor store belongs to the
    *  community's store factory and deliberately outlives this engine. */
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
+    this.cancellation.abort();
+    this.liveReceiver.cancel();
+    this.pendingForward.clear();
+    this.historyRemaining = [];
     this.timelineDisposed$.next();
     this.timelineDisposed$.complete();
     this.liveSub?.unsubscribe();
@@ -332,110 +386,103 @@ export class ConcordPrivateChannel {
     // The store is owned by the community's store factory — not disposed here.
   }
 
+  /** Await cancelled transports, admitted writes and rotation commits before deleting the channel partition. */
+  async drain(): Promise<void> {
+    await this.liveReceiver.drain();
+    await this.rotation.idle();
+    while (this.jobs.size) {
+      await Promise.allSettled([...this.jobs]);
+    }
+  }
+
   /** Calls {@link dispose} so `using` declarations release this at scope exit. */
   [Symbol.dispose](): void {
     this.dispose();
   }
 
-  /** Syncs every known channel epoch to the tip, then opens live. Clears a prior error at
+  /** Starts current messages, forward evidence and optional held history independently. Clears a prior error at
    *  the top so a re-walk after a community rotation does not inherit a stale failure. */
   private async walk(): Promise<void> {
     // Reset at the top of the method so a refreshForCommunityEpoch() re-walk
     // starts clean and does not retain a prior fatal lifecycle/sync failure.
     this.error$.next(null);
     this.phase$.next("syncing");
+    if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
+    const revision = ++this.walkRevision;
     try {
-      const result = await syncChannelEpochs(this.syncContext(), this.channelKey);
-      if (this.disposed) return;
-      if (result.removed) {
-        this.handleRemoved();
-        return;
-      }
-      if (result.tipKey) {
-        const rolled = result.tipKey.epoch !== this.channelKey.epoch;
-        if (rolled) await this.adoptChannelKey(result.tipKey);
-        else this.setChannelKey(result.tipKey);
-        this.openLive();
-      }
+      // Subscribe before reconciliation to avoid a history/live gap. Neither
+      // message lane gates forward authority acquisition or key installation.
+      this.openLive();
+      this.startMessageJobs();
+      await this.reconcileForward();
+      if (this.disposed || revision !== this.walkRevision) return;
       this.phase$.next("live");
       this.rotation.notify();
       this.log("channel epoch walk complete tip_epoch=%d", this.channelKey.epoch);
     } catch (err) {
-      if (this.disposed) return;
+      if (this.disposed || revision !== this.walkRevision) return;
       this.error$.next(err instanceof Error ? err.message : String(err));
       this.phase$.next("error");
     }
   }
 
-  /** Adopts a key without the persistence barrier — for a walk that merely re-derived the
-   *  epoch it already held. Use {@link adoptChannelKey} when the epoch actually rolls. */
-  private setChannelKey(next: ChannelKey): void {
-    this.channelKey = next;
-    this.keys = deriveChannelKeys(this.opts.material(), next);
-    this.epoch$.next(next.epoch);
-  }
-
   /** Adopts a rolled-forward key, persisting before anything public moves: a key that
    *  reached `epoch$` but not storage would be lost on reload, leaving unreadable history. */
-  private async adoptChannelKey(next: ChannelKey): Promise<void> {
+  private async adoptChannelKey(next: ChannelKey): Promise<boolean> {
+    let validatedRevision = -1;
+    let validatedKey: ChannelKey | undefined;
+    const valid = async () => {
+      if (this.disposed) return false;
+      const revision = this.authorityRevision;
+      const key = this.channelKey;
+      const decision = await this.readRotation();
+      validatedRevision = revision;
+      validatedKey = key;
+      return !this.disposed && decision.kind === "adopt" &&
+        decision.next.epoch === next.epoch && decision.next.key === next.key;
+    };
+    const stillCurrent = () =>
+      !this.disposed && validatedRevision === this.authorityRevision && validatedKey === this.channelKey;
+    if (!await valid() || !stillCurrent()) return false;
     const commitParent = this.opts.prepareKeyChange
       ? await this.opts.prepareKeyChange(next)
       : (await this.opts.onKeyChange?.(next), undefined);
-    // No public channel signal is emitted before the persistence barrier. The
-    // parent commit is synchronous, then the channel epoch is published from a
-    // key set derived against that same committed parent material.
-    this.channelKey = next;
-    commitParent?.();
-    this.keys = deriveChannelKeys(this.opts.material(), next);
-    this.epoch$.next(next.epoch);
+    let committed = false;
+    try {
+      if (!await valid() || !stillCurrent()) return false;
+      // No public channel signal is emitted before the persistence barrier. The
+      // parent commit is synchronous, then the channel epoch is published from a
+      // key set derived against that same committed parent material.
+      commitParent?.();
+      committed = true;
+      const keys = deriveChannelKeys(this.opts.material(), next);
+      this.channelKey = next;
+      this.keys = keys;
+      this.epoch$.next(next.epoch);
+      return true;
+    } finally {
+      if (!committed) await commitParent?.abort?.();
+    }
   }
 
   /** Feed a wrap into the channel directly (an optimistic echo of a rekey the
    *  community just published, so the rotator adopts without a relay round-trip). */
   ingest(event: NostrEvent): void {
-    void this.onWrap(event).catch((cause) => this.failRotation(cause));
-  }
-
-  /** Entry point for one gift wrap: match it to a plane this channel holds a key for,
-   *  decode it, and route it. A wrap from an unknown author is ignored, and one that fails
-   *  to decode is logged rather than thrown — a single bad wrap must not stop the stream. */
-  private async onWrap(event: NostrEvent): Promise<void> {
-    const info = this.keys.planes.get(event.pubkey);
-    if (!info) return;
-    const decode = createReceiveDecoder();
-    const wire = structuredClone(event);
-    const incoming = decode(wire, info);
-    if (!incoming) {
-      this.decodeLog(
-        "dropped wrap=%s plane=%s epoch=%d",
-        wire.id.slice(0, 8),
-        info.type,
-        info.epoch ?? this.channelKey.epoch,
-      );
-      return;
-    }
-    const canonical = await Promise.resolve(addWrap(this.opts.eventStore, wire, info));
-    if (!canonical || canonical.pubkey !== wire.pubkey) return;
-    const decoded = decode(canonical, info);
-    if (decoded) {
-      await this.route(info, decoded);
-    } else {
-      // Prefer the PLANE's own epoch (rekey planes address `epoch + 1`), falling
-      // back to the enclosing channel's known epoch — RESEARCH Pitfall 3, and the
-      // same rule `route()` below and the sync walk use, so a wrap dropped live
-      // and the same wrap dropped during sync report the same `epoch=`.
-      this.decodeLog(
-        "dropped wrap=%s plane=%s epoch=%d",
-        canonical.id.slice(0, 8),
-        info.type,
-        info.epoch ?? this.channelKey.epoch,
-      );
-    }
+    this.liveReceiver.ingest(event);
   }
 
   /** Sends a decoded rumor to its destination: chat into the store after the CORD-03 §3
    *  channel/epoch binding check, rekeys into the rotation coordinator. */
   private async route(info: PlaneInfo, decoded: DecodedEvent): Promise<void> {
+    if (this.disposed) return;
+    // Jobs retain their own plane snapshots. A superseded fork may finish
+    // decrypting, but may not repopulate a capability the engine no longer holds.
+    if (
+      ![...deriveChannelKeys(this.opts.material(), this.channelKey).planes.values()].some((current) =>
+        current.type === info.type && current.epoch === info.epoch &&
+        bytesToHex(current.convKey) === bytesToHex(info.convKey)
+      )
+    ) return;
     if (info.type === "channel") {
       // CORD-03 §3: drop any rumor whose channel/epoch binding doesn't match the
       // key that opened it.
@@ -468,21 +515,28 @@ export class ConcordPrivateChannel {
 
   /** Builds the context each sync pass runs against, snapshotting the community material
    *  and the merged transport set at call time. */
-  private syncContext(): ChannelSyncContext {
+  private syncContext(signal = this.cancellation.signal, relays = this.transport()): ChannelSyncContext {
     return {
       pool: this.opts.pool,
       signers: this.signers,
       eventStore: this.opts.eventStore,
       signer: this.opts.signer,
       self: this.opts.pubkey,
-      relays: this.transport(),
+      relays,
       material: this.opts.material(),
       isAuthorized: this.opts.isAuthorized,
       canRemoveSelf: this.opts.canRemoveSelf,
       verifyVac: this.opts.verifyVac,
-      route: (info, decoded) => this.route(info, decoded),
+      route: (info, decoded) => {
+        if (signal.aborted || this.disposed) return;
+        return this.route(info, decoded);
+      },
       onAuthRequired: this.signers.onAuthRequired,
-      alive: () => !this.disposed,
+      alive: () => !this.disposed && !signal.aborted,
+      onCancel: (cancel) => {
+        signal.addEventListener("abort", cancel, { once: true });
+        return () => signal.removeEventListener("abort", cancel);
+      },
       logger: this.syncLog,
       decodeLogger: this.decodeLog,
     };
@@ -496,6 +550,7 @@ export class ConcordPrivateChannel {
    *  next-epoch rekey addresses. Re-derives keys first, since the community root may have
    *  moved since the last call. */
   private openLive(): void {
+    if (this.disposed) return;
     this.keys = deriveChannelKeys(this.opts.material(), this.channelKey);
     const { authors } = channelLiveAuthors(this.opts.material(), this.channelKey);
     // Computed ONCE and reused for the guard, the auth registration, the
@@ -510,24 +565,31 @@ export class ConcordPrivateChannel {
     // neither actually changed.
     const targets = this.transport();
     const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}`;
-    if (sig === this.liveAuthors && this.liveSub) return;
+    if (sig === this.liveAuthors && this.liveSub && !this.liveSub.closed) return;
     this.liveAuthors = sig;
     this.signers.register([this.keys.current, ...this.keys.nextRekey.map((r) => r.key)]);
     this.liveSub?.unsubscribe();
-    this.liveSub = this.opts.pool
+    const subscription = this.opts.pool
       .subscription(targets, [{ kinds: [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], authors }], {
         waitForAuth: authors,
         onAuthRequired: this.signers.onAuthRequired,
       })
-      .subscribe((event) => void this.onWrap(event as NostrEvent).catch((cause) => this.failRotation(cause)));
+      .subscribe({
+        next: (event) => this.liveReceiver.ingest(event as NostrEvent),
+        error: (cause) => this.failRotation(cause),
+      });
+    this.liveSub = subscription;
+    if (this.disposed || this.phase$.value === "error") subscription.unsubscribe();
     this.log("live subscription open targets=%d", targets.length);
   }
 
   /** Folds the retained rekey events into an adopt / removed / none decision. Total by
    *  construction — unusable candidates come back as diagnostics, never as throws. */
   private async readRotation(): Promise<ChannelRekeyOutcome> {
+    const revision = this.authorityRevision;
+    const key = this.channelKey;
     const outcome = await readChannelRekey(
-      this.channelKey,
+      key,
       [...this.rekeyEvents.values()],
       this.opts.isAuthorized,
       this.opts.pubkey,
@@ -535,6 +597,8 @@ export class ConcordPrivateChannel {
       this.opts.canRemoveSelf,
       this.opts.verifyVac,
     );
+    if (this.disposed) return { kind: "none" };
+    if (revision !== this.authorityRevision || key !== this.channelKey) return this.readRotation();
     return outcome;
   }
 
@@ -545,14 +609,192 @@ export class ConcordPrivateChannel {
     this.error$.next(cause instanceof Error ? cause.message : String(cause));
     this.phase$.next("error");
     this.liveSub?.unsubscribe();
+    this.cancellation.abort();
   }
 
   /** Backfills the newly adopted epoch's message plane, so messages published between the
    *  rotation and the live subscription opening are not missed. */
-  private async catchUpCurrent(): Promise<void> {
-    const current = this.keys.current.pk;
-    const events = await syncAuthors(this.syncContext(), [current]);
-    await Promise.all(events.map((event) => this.onWrap(event)));
+  private async catchUpCurrent(controller?: AbortController, admitted?: () => void): Promise<void> {
+    const key = this.channelKey;
+    await this.schedule(
+      "current",
+      (signal) => {
+        admitted?.();
+        return syncChannelMessages(this.syncContext(signal), key);
+      },
+      controller?.signal,
+    );
+  }
+
+  private track<T>(job: Promise<T>): Promise<T> {
+    this.jobs.add(job);
+    void job.finally(() => this.jobs.delete(job)).catch(() => {});
+    return job;
+  }
+
+  private schedule<T>(
+    priority: SyncPriority,
+    run: (signal: AbortSignal) => Promise<T>,
+    extraSignal?: AbortSignal,
+  ): Promise<T> {
+    return this.track((async () => {
+      const signal = extraSignal ? AbortSignal.any([this.cancellation.signal, extraSignal]) : this.cancellation.signal;
+      const job = await sharedSyncScheduler(this.opts.eventStore).schedule(priority, run, signal);
+      return await job.result;
+    })());
+  }
+
+  private startMessageJobs(): void {
+    // One cancelled predecessor may drain alongside the newly accepted tip.
+    // Further rotations coalesce to the latest key rather than enqueueing producers.
+    if (this.currentJob && this.currentJobKey !== this.channelKey) {
+      if (this.currentAdmitted && this.currentJobKey) {
+        const key = this.currentJobKey;
+        const coordinate = this.channelCoordinate(key);
+        if (!this.pendingForward.has(coordinate)) {
+          if (this.pendingForward.size >= 256) {
+            this.backgroundFailed(
+              new Error("Forward-session history backlog limit reached; message coverage incomplete"),
+            );
+          } else {
+            this.pendingForward.set(coordinate, {
+              key: { id: key.id, name: key.name, epoch: key.epoch, key: key.key },
+              drained: this.currentJob,
+            });
+          }
+        }
+        if (!this.historyActiveForward) this.historyController?.abort();
+      }
+      this.currentController?.abort();
+      if (!this.currentDraining) {
+        this.currentDraining = this.currentJob;
+        this.currentJob = undefined;
+        const draining = this.currentDraining;
+        void draining.finally(() => {
+          if (this.currentDraining === draining) this.currentDraining = undefined;
+          if (!this.disposed) this.startMessageJobs();
+        });
+      }
+    }
+    if (!this.currentJob && !this.disposed) {
+      const key = this.channelKey;
+      const controller = new AbortController();
+      this.currentController = controller;
+      this.currentJobKey = key;
+      this.currentAdmitted = false;
+      const job = this.catchUpCurrent(controller, () => {
+        if (this.currentJobKey === key) this.currentAdmitted = true;
+      })
+        .catch((cause) => {
+          if (!controller.signal.aborted) this.backgroundFailed(cause);
+        })
+        .finally(() => {
+          if (this.currentJob !== job) return;
+          this.currentJob = undefined;
+          if (!this.disposed && key !== this.channelKey) {
+            this.startMessageJobs();
+          }
+        });
+      this.currentJob = job;
+    }
+    this.startHistoryWorker();
+  }
+
+  private channelCoordinate(key: ChannelKey): string {
+    return `${key.epoch}:${key.key}`;
+  }
+
+  private holdsChannelCapability(key: ChannelKey): boolean {
+    return key.id === this.channelKey.id &&
+      ((key.epoch === this.channelKey.epoch && key.key === this.channelKey.key) ||
+        !!this.channelKey.held?.some((held) => held.epoch === key.epoch && held.key === key.key));
+  }
+
+  /** A single producer owns both optional backward reads and admitted-current continuations. */
+  private startHistoryWorker(): void {
+    if (this.disposed) return;
+    if (this.historySnapshot !== this.channelKey) {
+      this.historySnapshot = this.channelKey;
+      this.historyRemaining = this.opts.historySync === "off" ? [] : [...(this.channelKey.held ?? [])]
+        .sort((a, b) => b.epoch - a.epoch)
+        .map((held) => ({ id: this.channelId, name: this.channelKey.name, ...held }));
+    }
+    for (const [coordinate, pending] of this.pendingForward) {
+      if (!this.holdsChannelCapability(pending.key)) this.pendingForward.delete(coordinate);
+    }
+    if (this.historyActiveKey && !this.holdsChannelCapability(this.historyActiveKey)) this.historyController?.abort();
+    if (this.historyWorker || (!this.pendingForward.size && !this.historyRemaining.length)) return;
+    this.historySyncing$.next(true);
+    const worker = this.track((async () => {
+      while (!this.disposed && !this.cancellation.signal.aborted) {
+        const forward = this.pendingForward.values().next().value;
+        const key = forward?.key ?? this.historyRemaining[0];
+        if (!key) return;
+        const coordinate = this.channelCoordinate(key);
+        const controller = new AbortController();
+        this.historyController = controller;
+        this.historyActiveKey = key;
+        this.historyActiveForward = !!forward;
+        try {
+          // Cancelled current admissions drain before their continuation opens;
+          // the latest-current lane never waits for this barrier.
+          if (forward) await forward.drained;
+          if (this.disposed || controller.signal.aborted) continue;
+          if (!this.holdsChannelCapability(key)) {
+            controller.abort();
+            this.pendingForward.delete(coordinate);
+            this.historyRemaining = this.historyRemaining.filter((entry) =>
+              this.channelCoordinate(entry) !== coordinate
+            );
+            continue;
+          }
+          const batch = await this.schedule(
+            "history",
+            (signal) => syncChannelMessages(this.syncContext(signal), key),
+            controller.signal,
+          );
+          if (!batch.cancelled && !batch.complete) {
+            this.backgroundFailed(new Error("Private message history coverage incomplete: not every relay completed"));
+          }
+        } catch (cause) {
+          if (!controller.signal.aborted) this.backgroundFailed(cause);
+        } finally {
+          if (!controller.signal.aborted) {
+            this.pendingForward.delete(coordinate);
+            this.historyRemaining = this.historyRemaining.filter((entry) =>
+              this.channelCoordinate(entry) !== coordinate
+            );
+          }
+          this.historyController = undefined;
+          this.historyActiveKey = undefined;
+          this.historyActiveForward = false;
+        }
+      }
+    })()).finally(() => {
+      if (this.historyWorker !== worker) return;
+      this.historyWorker = undefined;
+      this.historySyncing$.next(false);
+      if (!this.cancellation.signal.aborted) this.startHistoryWorker();
+    });
+    this.historyWorker = worker;
+    void worker.catch((cause) => this.backgroundFailed(cause));
+  }
+
+  private backgroundFailed(cause: unknown): void {
+    if (!this.disposed) this.historyError$.next(cause instanceof Error ? cause.message : String(cause));
+  }
+
+  private reconcileForward(relays?: string[]): Promise<void> {
+    if (this.authorityJob) return this.authorityJob;
+    this.authorityJob = (async () => {
+      let key: ChannelKey;
+      do {
+        key = this.channelKey;
+        await this.schedule("authority", (signal) => syncChannelRekeys(this.syncContext(signal, relays), key));
+        await this.rotation.idle();
+      } while (!this.disposed && key !== this.channelKey);
+    })().finally(() => this.authorityJob = undefined);
+    return this.authorityJob;
   }
 
   /** Handles a rekey that excluded us: report `"removed"`, tear down, then notify the

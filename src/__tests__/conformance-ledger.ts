@@ -1038,7 +1038,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(SEALS, "keys Edit seals by recomputed rumor id, ignoring a forged embedded id"),
       ...refs(
         PINS,
-        "after a restart the Edit seal index is rebuilt by sync before live",
+        "after a restart streaming sync rebuilds the Edit seal index independently of live readiness",
         "a private channel's pinned edit is refreshed under its sealed form",
       ),
     ],

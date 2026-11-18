@@ -13,7 +13,7 @@ import { unixNow } from "applesauce-core/helpers/time";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { FakeTime } from "@std/testing/time";
 import { stub } from "@std/testing/mock";
-import { firstValueFrom, type Subscription } from "rxjs";
+import { filter, firstValueFrom, type Subscription } from "rxjs";
 
 import { banlistLocator, channelGroupKey, grantLocator, pinsLocator } from "../src/helpers/crypto.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
@@ -1159,7 +1159,7 @@ describe("ConcordCommunity pin upkeep and deleted Edits", () => {
 });
 
 describe("ConcordCommunity pin edit refresh after restart and in private channels", () => {
-  it("after a restart the Edit seal index is rebuilt by sync before live", async () => {
+  it("after a restart streaming sync rebuilds the Edit seal index independently of live readiness", async () => {
     // Engine A pins and edits with upkeep off, so the Pin List still carries the original proof only.
     const a = await ownerCommunity((s) => s, { pinUpkeep: false });
     let engine: ConcordCommunity | undefined;
@@ -1183,6 +1183,11 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
         relays: ["wss://fake"],
       });
       await engine.start();
+      await firstValueFrom(
+        engine.channelStore(a.generalId).timeline([{ kinds: [3302] }], { batchWindow: false }).pipe(
+          filter((edits) => edits.length > 0),
+        ),
+      );
       await dutiesSettled(engine);
       // One refresh edition, built from a seal that engine B recovered itself while syncing.
       const refreshed = pinEditionRumors(engine, netB, a.generalId);
@@ -1222,6 +1227,11 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
         relays: ["wss://fake"],
       });
       await engine.start();
+      await firstValueFrom(
+        engine.channelStore(id).timeline([{ kinds: [3302] }], { batchWindow: false }).pipe(
+          filter((edits) => edits.length > 0),
+        ),
+      );
       await dutiesSettled(engine);
       const refreshed = pinEditionRumors(engine, netB, id);
       expect(refreshed).toHaveLength(1);

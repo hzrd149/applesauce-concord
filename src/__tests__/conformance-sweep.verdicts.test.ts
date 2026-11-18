@@ -955,10 +955,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-05.forged-outer-hide",
     verdict: "killed",
     mutation: "exp-community-addwrap-plain",
-    digest: "4a5a6b3370c2eb9ea562c9e6dda1ffee30326bc20eb4134949ea2cff432b769d",
+    digest: "827f892384947de45bb8aeba91b3af9f3d46bcea9204b69b908ae1a6f0e6d93a",
     failing:
       "forged outer expiration tags (CORD-08 §2, D-06) > a live rumor under a forged past outer tag is retained and displayed",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "e0c9601c83ffd6016d5d7f81d25d23540d65f56e",
   },
   {
     row: "EXP-05.forged-outer-revive",

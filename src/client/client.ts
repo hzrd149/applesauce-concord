@@ -128,6 +128,8 @@ const COMMUNITY_LIST_FLUSH_DEBOUNCE_MS = 200;
 
 /** Options for constructing the multi-community {@link ConcordClient} manager. */
 export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
+  /** Backward synchronization policy; defaults to `"background"`. A selector overrides it per community. */
+  historySync?: "background" | "off" | ((material: JoinMaterial) => "background" | "off");
   /** Optional plaintext cache for Community and Invite Lists, keyed by signed event id.
    * Contains community keys and invite signing secrets. With autoUnlock off, cache reads wait for manual unlock. */
   decryptionCache?: EncryptedContentCache;
@@ -274,6 +276,7 @@ export class ConcordClient {
   private readonly extraRelaysOption?: ExtraRelaysOption;
   /** Automatic pin upkeep for every community; `false` turns it off. */
   private readonly pinUpkeep?: boolean;
+  private readonly historySync: NonNullable<ConcordClientOptions["historySync"]>;
   /** The client's own per-operation transport-only extras holder (D-04) — the sole merge
    *  point for this class's own pool calls, via {@link transport}. Never merged into signed
    *  or published content. */
@@ -446,6 +449,7 @@ export class ConcordClient {
     this.defaultRelays = options.relays?.length ? options.relays : STOCK_RELAYS;
     this.extraRelaysOption = options.extraRelays;
     this.pinUpkeep = options.pinUpkeep;
+    this.historySync = options.historySync ?? "background";
     this.extras = new ExtraRelays(options.extraRelays);
     if (!options.eventStore) {
       this.eventLoader = createEventLoaderForStore(this.eventStore, this.pool, {
@@ -1210,6 +1214,7 @@ export class ConcordClient {
       relays: this.defaultRelays,
       extraRelays: this.extraRelaysOption,
       pinUpkeep: this.pinUpkeep,
+      historySync: typeof this.historySync === "function" ? this.historySync(material) : this.historySync,
       storage: this.storage,
       databaseFactory: this.databaseFactory,
       // Threaded through so the one NIP-59 Direct-Invite grant publish (D-16/D-17

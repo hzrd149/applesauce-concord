@@ -2672,13 +2672,13 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["EXP-05.forged-outer-hide"],
     sites: [
       {
-        file: "client/channels/private-channel.ts",
-        find: "const canonical = await Promise.resolve(addWrap(this.opts.eventStore, wire, info));",
-        replace: "const canonical = await Promise.resolve(this.opts.eventStore.add(structuredClone(wire)));",
+        file: "client/sync/live-receive.ts",
+        find: "const canonical = addWrap(this.eventStore, wire, info);",
+        replace: "const canonical = this.eventStore.add(structuredClone(wire));",
       },
     ],
     note:
-      "A private channel stores a wrap through the shared fallback (D-17); adding it to the store directly lets a forged past outer tag hide a live private message.",
+      "The shared live receiver used by private channels preserves the outer-tag fallback (D-17); direct insertion hides valid private messages.",
   },
   {
     id: "exp-community-addwrap-plain",
@@ -2689,6 +2689,11 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "client/community.ts",
         find: "const canonical = await Promise.resolve(addWrap(this.eventStore, wire, info));",
         replace: "const canonical = await Promise.resolve(this.eventStore.add(structuredClone(wire)));",
+      },
+      {
+        file: "client/sync/live-receive.ts",
+        find: "const canonical = addWrap(this.eventStore, wire, info);",
+        replace: "const canonical = this.eventStore.add(structuredClone(wire));",
       },
     ],
     note:

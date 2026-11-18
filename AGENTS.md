@@ -82,7 +82,9 @@
   registry.
 - Verify relay-returned data before retaining it; filters are not proof. Authority requires permission bits and strict
   rank against the owner-rooted chain. Keep rumor signing at the seal/wrap boundary.
-- Sync walks epochs sequentially with a hard per-epoch plane barrier; live subscriptions open only at the tip.
+- Synchronization starts at accepted current material; authority progression must not depend on bulk message history.
+  Serialize verified material commits, preserve required authority/dissolution barriers, and keep optional historical
+  reads separate from current-state installation; missing historical epoch keys must not block accepted current reads.
 - Do not publish without user authorization. To cut a release, move `Unreleased` changes to a dated version section in
   `CHANGELOG.md`, bump the package version in `deno.json`, commit, run `deno task release:check`, and run
   `deno task publish`. The release check includes library gates, the docs build, and a publish dry run; it never
