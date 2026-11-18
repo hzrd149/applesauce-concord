@@ -4,12 +4,15 @@
 
 ### Added
 
+- `ConcordCommunity.privateChannelStatus$` exposes sync, connection, epoch and error snapshots for spawned private
+  channels.
 - `ConcordCommunity.relays$` exposes the current transport relay set, including extra relays and migration overlap.
 - `decryptionCache` lets clients reuse decrypted Community and Invite Lists across sessions, with optional cache support
   on list casts and unlock helpers.
 
 ### Fixed
 
+- Private-channel `status$` releases relay status observers on unsubscribe and disposal, including late subscriptions.
 - Communities now follow `admin.editMetadata({ relays })` reactively, updating persisted relay snapshots, new invite
   bundles, connection status, and public/private channel transport.
 - `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers

@@ -247,12 +247,13 @@ export class ConcordPrivateChannel {
       // from a construction-time snapshot — no first-value-only operator here, so
       // a later change on an `extraRelays` Observable keeps taking effect (D-11).
       this.connected$ = this.extras.relays$.pipe(switchMap(() => connectedRelays$(this.opts.pool, this.transport())));
+      // The replayed disposal signal also prevents late subscribers from attaching to the pool.
       this.status$ = combineLatest({
         phase: this.phase$,
         epoch: this.epoch$,
         connected: this.connected$,
         error: this.error$,
-      }).pipe(shareReplay(1));
+      }).pipe(takeUntil(this.timelineDisposed$), shareReplay({ bufferSize: 1, refCount: true }));
 
       this.extrasSub = this.extras.relays$.subscribe(() => {
         if (!this.disposed && this.liveSub) this.openLive();

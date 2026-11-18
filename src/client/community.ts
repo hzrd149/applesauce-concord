@@ -15,6 +15,7 @@ import {
   lastValueFrom,
   map,
   type Observable,
+  of,
   ReplaySubject,
   shareReplay,
   startWith,
@@ -147,6 +148,7 @@ import {
   type CommunityMetadata,
   type CommunityState,
   type ConcordCommunityStatus,
+  type ConcordPrivateChannelStatus,
   type ConcordSyncPhase,
   type ControlVerification,
   type DecodedEvent,
@@ -366,6 +368,10 @@ export class ConcordCommunity {
   readonly connected$: Observable<boolean>;
   /** A flat snapshot of the community's status, for UI to react to as one value. */
   readonly status$: Observable<ConcordCommunityStatus>;
+  /** Status of spawned private-channel engines, keyed by channel id; not a complete held-key inventory.
+   * Empty before metadata and keys spawn engines; entries disappear on deletion, removal or key drop.
+   * Completes on community disposal. */
+  readonly privateChannelStatus$: Observable<ReadonlyMap<string, ConcordPrivateChannelStatus>>;
   /** The relays this community currently dials: its protocol relays (or the client defaults)
    *  merged with `extraRelays` and session-local migration overlap; never written into content. */
   readonly relays$: Observable<string[]>;
@@ -442,6 +448,8 @@ export class ConcordCommunity {
   private readonly stores = new Map<string, ConcordRumorStore>();
   /** channelId → the sub-community engine for each private channel we hold a key for. */
   private readonly privateChannels = new Map<string, ConcordPrivateChannel>();
+  /** Emits whenever the private-channel engine set changes. */
+  private readonly privateChannelsChanged$ = new BehaviorSubject<void>(undefined);
 
   private stateSub?: Subscription;
   private authorityNotificationQueued = false;
@@ -566,6 +574,16 @@ export class ConcordCommunity {
         distinctUntilChanged(sameSet),
       );
 
+      this.privateChannelStatus$ = this.privateChannelsChanged$.pipe(
+        switchMap(() => {
+          const engines = [...this.privateChannels];
+          if (engines.length === 0) return of(new Map<string, ConcordPrivateChannelStatus>());
+          return combineLatest(engines.map(([id, engine]) => engine.status$.pipe(map((s) => [id, s] as const))))
+            .pipe(map((entries) => new Map(entries)));
+        }),
+        takeUntil(this.disposed$),
+        shareReplay({ bufferSize: 1, refCount: true }),
+      );
       // The epoch covers a Refounding's new relay set; materialChanged$ covers other material writes.
       this.relays$ = combineLatest([
         this.extras.relays$,
@@ -1002,6 +1020,7 @@ export class ConcordCommunity {
     this.rotation?.dispose();
     for (const engine of this.privateChannels.values()) engine.dispose();
     this.privateChannels.clear();
+    this.privateChannelsChanged$.next();
     this.state$.next({ ...this.state$.value, dissolved: true });
   }
 
@@ -1027,6 +1046,8 @@ export class ConcordCommunity {
     this.diagnostics.complete();
     for (const engine of this.privateChannels.values()) engine.dispose();
     this.privateChannels.clear();
+    this.privateChannelsChanged$.next();
+    this.privateChannelsChanged$.complete();
     for (const store of this.stores.values()) store.dispose();
     this.stores.clear();
   }
@@ -1574,6 +1595,7 @@ export class ConcordCommunity {
       if (live.has(id)) continue;
       engine.dispose();
       this.privateChannels.delete(id);
+      this.privateChannelsChanged$.next();
     }
   }
 
@@ -1657,6 +1679,7 @@ export class ConcordCommunity {
       onChannelInput: (info, decoded) => this.pinning.noteChannelInput(info, decoded),
     });
     this.privateChannels.set(channelKey.id, engine);
+    this.privateChannelsChanged$.next();
     void engine.start();
   }
 
@@ -1920,6 +1943,7 @@ export class ConcordCommunity {
     if (engine) {
       engine.dispose();
       this.privateChannels.delete(channelId);
+      this.privateChannelsChanged$.next();
     }
     if (!hasChannelKey(this.material, channelId)) return;
     const channels = this.material.channels.filter((c) => c.id !== channelId);
