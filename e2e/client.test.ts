@@ -13,7 +13,7 @@ import { EventStore, RumorStore } from "applesauce-core";
 import { unixNow } from "applesauce-core/helpers/time";
 import "applesauce-common/casts";
 import type { PublishResponse, RelayPool } from "applesauce-relay";
-import { finalizeEvent, type NostrEvent } from "applesauce-core/helpers/event";
+import { finalizeEvent, getEventHash, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
 
@@ -1625,9 +1625,120 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
     return { cid, token, linkSk, linkPub, bundle, link, anchor: genesis.anchor };
   }
 
+  for (const revoked of [false, true]) {
+    for (const cached of [false, true]) {
+      it(`ignores a forged newer ${revoked ? "revocation" : "live bundle"} (cached=${cached})`, async () => {
+        const { cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
+        const template = await InviteBundleFactory.create(bundle, token).created(unixNow() - 100);
+        const live = finalizeEvent(template, linkSk) as NostrEvent;
+        const forgedTemplate = revoked ? await InviteBundleFactory.modify(live).revoke() : template;
+        // Verify a genuine edition, then mutate it with a matching hash but an
+        // invalid signature. Its cached verified flag must not be trusted.
+        const forged = finalizeEvent({ ...forgedTemplate, created_at: live.created_at }, linkSk);
+        expect(verifyWrappedEvent(forged)).toBe(true);
+        forged.created_at += 100;
+        forged.sig = "00".repeat(64);
+        forged.id = getEventHash(forged);
+        const incoming = cached ? forged : structuredClone(forged);
+        expect(verifyWrappedEvent(structuredClone(incoming))).toBe(false);
+
+        const store = new EventStore();
+        const client = new ConcordClient({
+          signer: new PrivateKeySigner(generateSecretKey()),
+          // Invalid input preceding the honest copy of the SAME id must not
+          // poison timeline deduplication either.
+          pool: unfilteredServingPool([
+            incoming,
+            { ...live, sig: "00".repeat(64) },
+            null as unknown as NostrEvent,
+            { ...live, tags: [null] } as unknown as NostrEvent,
+            live,
+            ...anchor,
+          ]),
+          eventStore: store,
+          storage: memoryStorage(),
+        });
+        try {
+          await client.start();
+          expect((await client.joinByLink(link)).communityId).toBe(cid);
+        } finally {
+          client.dispose();
+          store.dispose();
+        }
+      });
+    }
+  }
+
+  for (const revoked of [false, true]) {
+    it(`rejects an invite served only as an invalid-signature ${revoked ? "revocation" : "live bundle"}`, async () => {
+      const { token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
+      const live = finalizeEvent(await InviteBundleFactory.create(bundle, token), linkSk);
+      const event = revoked ? finalizeEvent(await InviteBundleFactory.modify(live).revoke(), linkSk) : live;
+      event.sig = "00".repeat(64);
+      const store = new EventStore();
+      const client = new ConcordClient({
+        signer: new PrivateKeySigner(generateSecretKey()),
+        pool: asyncServingPool([event, ...anchor]),
+        eventStore: store,
+        storage: memoryStorage(),
+      });
+      try {
+        await client.start();
+        await expect(client.joinByLink(link)).rejects.toThrow("invite bundle not found or revoked");
+        expect(client.getCommunity(bundle.community_id)).toBeUndefined();
+      } finally {
+        client.dispose();
+        store.dispose();
+      }
+    });
+  }
+
+  for (const revokedWins of [false, true]) {
+    for (const reverse of [false, true]) {
+      it(`selects the lower-id signed edition at equal timestamps (revoked=${revokedWins}, reverse=${reverse})`, async () => {
+        const { cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
+        const liveTemplate = await InviteBundleFactory.create(bundle, token).created(unixNow());
+        let live = finalizeEvent(liveTemplate, linkSk);
+        const template = await InviteBundleFactory.modify(live).revoke().created(live.created_at);
+        let tombstone: NostrEvent | undefined;
+        for (let nonce = 0; nonce < 100; nonce++) {
+          // Vary both hashes: a fixed live id near either extreme would make
+          // searching only tombstones probabilistically flaky.
+          live = finalizeEvent({ ...liveTemplate, tags: [...liveTemplate.tags, ["nonce", String(nonce)]] }, linkSk);
+          const candidate = finalizeEvent({ ...template, tags: [...template.tags, ["nonce", String(nonce)]] }, linkSk);
+          if ((candidate.id < live.id) === revokedWins) {
+            tombstone = candidate;
+            break;
+          }
+        }
+        expect(tombstone).toBeDefined();
+        const editions = [live, tombstone!];
+        if (reverse) editions.reverse();
+        const store = new EventStore();
+        const client = new ConcordClient({
+          signer: new PrivateKeySigner(generateSecretKey()),
+          pool: asyncServingPool([...editions, ...anchor]),
+          eventStore: store,
+          storage: memoryStorage(),
+        });
+        try {
+          await client.start();
+          if (revokedWins) {
+            await expect(client.joinByLink(link)).rejects.toThrow("invite bundle not found or revoked");
+          } else {
+            expect((await client.joinByLink(link)).communityId).toBe(cid);
+          }
+        } finally {
+          client.dispose();
+          store.dispose();
+        }
+      });
+    }
+  }
+
   // INVITE-01: a fresher tombstone must close the link even when another relay
   // still serves a stale live edition at the SAME coordinate (33301, link_signer, "").
-  it("rejects when a fresher tombstone coexists with a stale live bundle from a lagging relay", async () => {
+  it("rejects when a fresher tombstone coexists with stale and forged newer live bundles", async () => {
     const { cid: _cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
     const now = Math.floor(Date.now() / 1000);
 
@@ -1639,6 +1750,8 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
     // same coordinate (vsk 9, newer created_at).
     const freshTombstoneTemplate = await InviteBundleFactory.modify(staleLiveEvent).revoke().created(now);
     const freshTombstoneEvent = finalizeEvent(freshTombstoneTemplate, linkSk) as NostrEvent;
+    const forgedLive = finalizeEvent({ ...staleLiveTemplate, created_at: now + 100 }, linkSk);
+    forgedLive.sig = "00".repeat(64);
 
     const joiner = new PrivateKeySigner(generateSecretKey());
     const store = new EventStore();
@@ -1646,7 +1759,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
       signer: joiner,
       // `asyncServingPool` models the union RelayPool.request() would already
       // present from multiple relays — both editions land in one merged timeline.
-      pool: asyncServingPool([staleLiveEvent, freshTombstoneEvent, ...anchor]),
+      pool: asyncServingPool([staleLiveEvent, freshTombstoneEvent, forgedLive, ...anchor]),
       eventStore: store,
       storage: memoryStorage(),
     });

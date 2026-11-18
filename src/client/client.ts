@@ -44,7 +44,7 @@ import {
 } from "rxjs";
 import { type Debugger, EventStore, mapEventsToTimeline } from "applesauce-core";
 import { castEvent, castUser, type User } from "applesauce-core/casts";
-import type { NostrEvent } from "applesauce-core/helpers/event";
+import { isEvent, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
 import { unixNow } from "applesauce-core/helpers/time";
 import { type RelayAuthHandler, RelayPool } from "applesauce-relay";
@@ -948,7 +948,26 @@ export class ConcordClient {
           waitForAuth: true,
           onAuthRequired: this.userOnAuthRequired,
         })
-        .pipe(mapEventsToTimeline(), timeout(10000)),
+        .pipe(
+          // CORD-05 §2: authenticate the link signer's coordinate before retaining
+          // editions (including revocations). Cloning drops SDK verification and
+          // identifier caches that may describe an event before it was mutated.
+          map((event): NostrEvent | undefined => {
+            try {
+              const candidate = structuredClone(event);
+              if (
+                isEvent(candidate) && isValidInviteBundle(candidate) &&
+                isAtCoordinate(candidate, parsed.linkSigner) && verifyWrappedEvent(candidate)
+              ) return candidate;
+            } catch {
+              // A malformed relay response must not discard the honest relay union.
+            }
+            return undefined;
+          }),
+          filter((event): event is NostrEvent => event !== undefined),
+          mapEventsToTimeline(),
+          timeout(10000),
+        ),
       { defaultValue: [] as NostrEvent[] },
     ).catch(() => [] as NostrEvent[]);
 
@@ -956,13 +975,8 @@ export class ConcordClient {
     // included) to the single newest-at-coordinate winner FIRST, then evaluate
     // revocation on that single winner — filtering revoked editions out before
     // sorting would let a lagging relay's stale live bundle win (CORD-05 §2).
-    // INVITE-01/D-02: re-enforce the coordinate on inbound events (see
-    // isAtCoordinate) — a misbehaving relay is not trusted to have honored the
-    // outgoing authors/#d filter, so an off-coordinate injected event can never
-    // win the collapse.
-    const winner = newestAtCoordinate(
-      events.filter((e) => isValidInviteBundle(e) && isAtCoordinate(e, parsed.linkSigner)),
-    );
+    // Only authenticated, coordinate-checked editions reached the timeline above.
+    const winner = newestAtCoordinate(events);
     if (!winner || isInviteBundleRevoked(winner)) throw new Error("invite bundle not found or revoked");
 
     // Bound and self-certify the attacker-crafted bundle (CORD-05 §1).

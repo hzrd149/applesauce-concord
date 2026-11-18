@@ -121,9 +121,9 @@ await community.refreshInviteBundles(live)
 community = await client.joinByLink(inviteUrl)
 ```
 
-`joinByLink` fetches the bundle, checks that it really belongs to the community's owner and current root, that it has
-not expired and that the link has not been revoked, and only then joins. Nothing is recorded if a check fails, so you
-can retry.
+`joinByLink` authenticates the link signer's latest bundle or revocation, checks that the bundle really belongs to the
+community's owner and current root, that it has not expired and that the link has not been revoked, and only then joins.
+Nothing is recorded if a check fails, so you can retry.
 
 Good to know:
 
@@ -141,7 +141,8 @@ There is no client method for previews. Use the helpers `joinByLink` uses to sho
 { linkSigner, token, bootstrapRelays } = parseInviteLink(url)
 events = await pool.request(bootstrapRelays or fallbackRelays,
   [{ kinds: [INVITE_BUNDLE_KIND], authors: [linkSigner], "#d": [""] }])
-newest = newest event that passes isValidInviteBundle, from linkSigner with an empty d tag
+verified = cloned events passing signature verification, kind 33301, from linkSigner with an empty d tag
+newest = latest verified event (lowest id breaks equal-timestamp ties), including revocations
 if !newest or isInviteBundleRevoked(newest): show "invite not found or revoked"
 bundle = validateInviteBundle(getInviteBundle(newest, token))   // undefined if it fails the owner check
 show bundle.name, bundle.icon, bundle.expires_at

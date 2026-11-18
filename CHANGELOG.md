@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- `ConcordClient.joinByLink` ignores unauthenticated relay events when selecting the current invite or revocation.
 - Communities now follow `admin.editMetadata({ relays })` reactively, updating persisted relay snapshots, new invite
   bundles, connection status, and public/private channel transport.
 - `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers
