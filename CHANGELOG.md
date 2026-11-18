@@ -15,6 +15,10 @@
   drafts.
 - `ConcordCommunity.privateChannelStatus$` exposes sync, connection, epoch and error snapshots for spawned private
   channels.
+- `channel.media.load` and `community.media.readImage` verify encrypted downloads with optional partitioned ciphertext
+  caching through `mediaFactory` and explicit download policy through `mediaTransport`.
+- `client.retryStorageCleanup()` and `community.retryStorageCleanup()` retry failed local deletions while preventing
+  affected storage from reopening.
 - `ConcordCommunity.relays$` exposes the current transport relay set, including extra relays and migration overlap.
 - `decryptionCache` lets clients reuse decrypted Community and Invite Lists across sessions, with optional cache support
   on list casts and unlock helpers.
@@ -32,6 +36,11 @@
   bundles, connection status, and public/private channel transport.
 - `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers
   unpublished membership and key-material updates.
+
+### Changed
+
+- Leaving or losing a private channel, deleting it, or making it public now erases its private cached messages and media
+  instead of retaining that history until community leave.
 
 ## 0.1.0 - 2026-11-17
 

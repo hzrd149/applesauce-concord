@@ -1414,6 +1414,8 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
     let sub: Subscription | undefined;
     try {
       const { id, messageId } = await pinnedPrivate(community, net, "secret era");
+      const original = (await firstValueFrom(community.channelTimeline(id, [{ kinds: [9] }])))
+        .find((rumor) => rumor.id === messageId)!;
       expect(JSON.parse(pinHead(community, id).edition.rumor.content).sealed).toBeDefined();
       // A conversion edition flips the channel to public while the Pin List head stays sealed.
       const channelHead = community.state$.value.controlVerification!.heads.get(id)!;
@@ -1425,6 +1427,7 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
         content: JSON.stringify({ ...JSON.parse(channelHead.edition.rumor.content), private: false }),
       });
       await community.publishToPlane({ plane: "control" }, conversion, { plaintext: true });
+      await community.retryStorageCleanup();
       await dutiesSettled(community);
       expect(community.state$.value.channels.find((channel) => channel.channel_id === id)?.private).toBe(false);
       const before = pinEditions(community, net, id);
@@ -1432,8 +1435,8 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["secret era"]);
       // The owner deletes the pinned message: a sealed list on a public channel must not be re-formed as public.
-      const original = (await firstValueFrom(community.channelTimeline(id, [{ kinds: [9] }])))
-        .find((rumor) => rumor.id === messageId)!;
+      // The private rumor partition is gone, but an app-held target remains usable for deletion.
+      expect(await firstValueFrom(community.channelTimeline(id, [{ kinds: [9] }]))).toEqual([]);
       await community.deleteMessage(id, original);
       await dutiesSettled(community);
       await dutiesSettled(community);

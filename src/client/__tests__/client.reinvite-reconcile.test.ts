@@ -13,6 +13,8 @@ import { ConcordCommunity, type ConcordCommunityOptions } from "../community.ts"
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { readMirrorDocument, writeMirrorDocument } from "../community-list/mirror.ts";
 import { memoryStorage } from "../storage/key-value/memory.ts";
+import { createMemoryMediaStoreFactory } from "../storage/media/memory.ts";
+import type { ConcordMediaStoreFactory } from "../storage/media/store.ts";
 import {
   communityListMirrorKey,
   dissolutionStorageKey,
@@ -121,6 +123,17 @@ async function fixture(autoUnlock = true) {
   const store = new EventStore();
   const databases = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
   const drops: string[] = [];
+  const mediaDrops: string[] = [];
+  const memoryMedia = createMemoryMediaStoreFactory();
+  const mediaFactory: ConcordMediaStoreFactory = Object.assign(
+    (cid: string, partition: Parameters<ConcordMediaStoreFactory>[1]) => memoryMedia(cid, partition),
+    {
+      drop: (cid: string, partition?: Parameters<ConcordMediaStoreFactory>[1]) => {
+        mediaDrops.push(cid);
+        return memoryMedia.drop(cid, partition);
+      },
+    },
+  );
   const databaseFactory = Object.assign((cid: string, plane: string) => {
     if (plane !== "channels" && !plane.startsWith("channel:")) return undefined;
     const key = `${cid}/${plane}`;
@@ -146,6 +159,7 @@ async function fixture(autoUnlock = true) {
     watchDirectInvites: false,
     autoUnlock,
     databaseFactory,
+    mediaFactory,
   });
   return {
     client,
@@ -159,6 +173,8 @@ async function fixture(autoUnlock = true) {
     genesis,
     databases,
     drops,
+    mediaDrops,
+    mediaFactory,
     removedKeys,
     owner,
     reader,
@@ -198,6 +214,7 @@ it("a historical exclusion after private-list reconciliation cannot tombstone th
     await f.client.start();
     await waitFor(() => f.client.getCommunity(f.current.community_id)?.phase$.value === "live");
     await waitFor(async () => (await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch === 3);
+    await f.mediaFactory(f.current.community_id, { kind: "community" }).put("reinvited", new Uint8Array([3]));
     for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
     await settle();
     await settle();
@@ -206,6 +223,9 @@ it("a historical exclusion after private-list reconciliation cannot tombstone th
     expect(mirror?.entries[0]?.current.root_epoch).toBe(3);
     expect(f.client.getCommunity(f.current.community_id)).toBeDefined();
     expect(f.drops).toEqual([]);
+    expect(f.mediaDrops).toEqual([]);
+    expect(await f.mediaFactory(f.current.community_id, { kind: "community" }).get("reinvited"))
+      .toEqual(new Uint8Array([3]));
     expect(f.removedKeys).not.toContain(dissolutionStorageKey(f.current.community_id));
     expect(f.removedKeys).not.toContain(pendingRefoundingStorageKey(f.pubkey, f.current.community_id));
   } finally {
@@ -326,6 +346,7 @@ it("a genuine exclusion of the current membership still removes its engine and t
     expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
     expect((await readMirrorDocument(f.storage, f.pubkey))?.entries).toEqual([]);
     await waitFor(() => f.drops.includes(f.current.community_id));
+    await waitFor(() => f.mediaDrops.includes(f.current.community_id));
     await waitFor(() => f.removedKeys.includes(pendingRefoundingStorageKey(f.pubkey, f.current.community_id)));
   } finally {
     f.client.dispose();
@@ -527,9 +548,13 @@ it("accepted cleanup blocks only its community's rejoin, including when the host
     expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
       .toContain("available after epoch-3 reconciliation");
     expect(f.drops).toEqual([f.current.community_id]);
+    expect(f.mediaDrops).toEqual([f.current.community_id]);
+    await f.mediaFactory(f.current.community_id, { kind: "community" }).put("rejoined", new Uint8Array([3]));
     await settle();
     expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
       .toContain("available after epoch-3 reconciliation");
+    expect(await f.mediaFactory(f.current.community_id, { kind: "community" }).get("rejoined"))
+      .toEqual(new Uint8Array([3]));
   } finally {
     pending?.release();
     f.client.dispose();

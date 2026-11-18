@@ -3045,28 +3045,34 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "          const opened = openEach(ids, (id) => this.channelStore(id));",
+        find: "          const opened = openEach(readable, (id) => this.channelStore(id));",
         replace:
-          '          const opened = openEach(ids.filter((id) => this.stores.has(`channel:${id}`) || this.stores.has("channels")), (id) => this.channelStore(id));',
+          '          const opened = openEach(readable.filter((id) => this.stores.has(`channel:${id}`) || this.stores.has("channels")), (id) => this.channelStore(id));',
       },
     ],
     note:
       "Purge reaches the store of every folded channel, including persistent stores not opened this session (CORD-08 \u00a73 SHOULD); sweeping only open stores leaves the rest of the disk unpurged.",
   },
   {
-    id: "exp-purge-skips-unheld-private",
+    id: "private-leave-persistence-retained",
     group: "A4",
-    rows: ["EXP-01.private-and-held-epochs"],
+    rows: ["EXP-01.private-leave-erasure"],
     sites: [
       {
-        file: "client/channels/expiration-purge.ts",
-        find: "    const ids = host.channels().map((channel) => channel.channel_id);",
-        replace:
-          "    const ids = host.channels().filter((channel) => !channel.private || host.keys().material.channels.some((key) => key.id === channel.channel_id)).map((channel) => channel.channel_id);",
+        file: "client/community.ts",
+        find:
+          "        Promise.resolve().then(() => this.databaseFactory?.drop?.(this.communityId, `channel:${channelId}`)),",
+        replace: "        Promise.resolve(),",
+      },
+      {
+        file: "client/community.ts",
+        find:
+          '        Promise.resolve().then(() => this.mediaFactory.drop(this.communityId, { kind: "private-channel", channelId })),',
+        replace: "        Promise.resolve(),",
       },
     ],
     note:
-      "Purge reaches private channels the user left (CORD-08 \u00a73 SHOULD); skipping channels whose key is no longer held leaves their stores unpurged.",
+      "Private leave must delete both persistent partitions; disposing adapters without deleting their backing data retains history that a later session can reopen.",
   },
   {
     id: "exp-purge-held-epochs-missed",

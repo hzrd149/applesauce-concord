@@ -55,8 +55,11 @@ import { createUserAuthHandler } from "./runtime/auth.ts";
 import type { ConcordDatabaseFactory } from "./storage/databases/factory.ts";
 import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
 import type { ConcordUploader } from "./storage/media/uploader.ts";
+import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
+import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
+import type { ConcordMediaTransport } from "./media/types.ts";
 import { defaultStorage } from "./storage/key-value/local-storage.ts";
-import { dropCommunityPersistence } from "./storage/cleanup.ts";
+import { dropCommunityPersistence, storageCleanupFor } from "./storage/cleanup.ts";
 // Side-effect import: registers the `User.concord*List$` getters used below (the named
 // imports are type-only, so without this bare import the registration would be elided).
 import "../casts/index.ts";
@@ -139,6 +142,10 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   storage?: ConcordStorage;
   /** Media uploader, passed through to every community. */
   uploader?: ConcordUploader;
+  /** App-owned ciphertext cache shared by communities; defaults to bounded memory. Never closed by the client. */
+  mediaFactory?: ConcordMediaStoreFactory;
+  /** Explicit media download boundary; omitted means cache-only reads. */
+  mediaTransport?: ConcordMediaTransport;
   /** Persistence for channel composer drafts (`channel.draft()`), such as `Drafts.createIndexedDBDraftStore()`,
    *  `Drafts.createSQLiteDraftStore()` or `Drafts.createKeyValueDraftStore(localforage)`. Drafts are addressed by account, so one store
    *  can serve several accounts. Without it drafts last only for the session. Drafts are stored as plaintext. */
@@ -257,6 +264,8 @@ export class ConcordClient {
   /** The durable record of the authenticated Community List fragments, restored first by every start (LIST-03). */
   private readonly fragmentStore: CommunityListFragmentStore;
   private readonly uploader?: ConcordUploader;
+  private readonly mediaFactory: ConcordMediaStoreFactory;
+  private readonly mediaTransport?: ConcordMediaTransport;
   private readonly draftStore?: ConcordDraftStore;
   private readonly defaultRelays: string[];
   /** The RAW `extraRelays` option, kept unresolved so every sub-engine (invite manager, invite
@@ -431,6 +440,8 @@ export class ConcordClient {
       schedule: (ms, run) => this.listDuties.clock.schedule(ms, run), // the storage-wait bound (IN-02)
     });
     this.uploader = options.uploader;
+    this.mediaFactory = options.mediaFactory ?? createMemoryMediaStoreFactory();
+    this.mediaTransport = options.mediaTransport;
     this.draftStore = options.draftStore;
     this.defaultRelays = options.relays?.length ? options.relays : STOCK_RELAYS;
     this.extraRelaysOption = options.extraRelays;
@@ -871,6 +882,17 @@ export class ConcordClient {
     return this.communities.get(cid);
   }
 
+  /** Retry every queued local deletion, even after disposal; failed scopes stay closed to rejoin. */
+  async retryStorageCleanup(): Promise<void> {
+    await Promise.all(this.communityCleanup.values());
+    await storageCleanupFor(this.mediaFactory).retry();
+    if (!this.disposed && this.started) {
+      this.failedConstructionFingerprint.clear();
+      await this.reconcileCommunities();
+      for (const community of this.communities.values()) community.resumeAfterStorageCleanup();
+    }
+  }
+
   /** Found a new community: mint its genesis material, record the membership, publish the opening control and
    *  guestbook rumors, and save the Community List. Returns the running engine. A rejection after the membership is
    *  recorded keeps it and still saves the list (D-34); calling this again founds another community (D-36). */
@@ -1120,15 +1142,7 @@ export class ConcordClient {
     // Engine-less membership: still leavable. The engine deletes its own local data; without one, delete it here.
     const engine = this.communities.get(cid);
     if (engine) await engine.leave();
-    else {
-      await dropCommunityPersistence(
-        this.storage,
-        this.databaseFactory,
-        this.pubkey,
-        cid,
-        (error) => this.diagnostics.report({ stage: "storage-cleanup", communityId: cid, error }),
-      );
-    }
+    else await this.dropEngineLessPersistence(cid);
     await this.mutateCommunityList(async () => {
       assertLive();
       this.removeCommunity(cid); // already safe with no engine (every step optional-chained)
@@ -1190,6 +1204,8 @@ export class ConcordClient {
       pool: this.pool,
       eventStore: this.eventStore,
       uploader: this.uploader,
+      mediaFactory: this.mediaFactory,
+      mediaTransport: this.mediaTransport,
       draftStore: this.draftStore,
       relays: this.defaultRelays,
       extraRelays: this.extraRelaysOption,
@@ -1295,12 +1311,25 @@ export class ConcordClient {
 
   /** Keep host I/O outside the global document lane, but retain same-community ordering. */
   private beginCommunityCleanup(cid: string, cleanup: () => Promise<void>): void {
+    if (this.communityCleanup.has(cid)) return;
     const pending = Promise.resolve().then(cleanup).catch((error) => {
       this.diagnostics.report({ stage: "storage-cleanup", communityId: cid, error });
     }).finally(() => {
       if (this.communityCleanup.get(cid) === pending) this.communityCleanup.delete(cid);
     });
     this.communityCleanup.set(cid, pending);
+  }
+
+  /** Delete a known membership's storage even if constructing its engine failed. */
+  private dropEngineLessPersistence(cid: string): Promise<void> {
+    return storageCleanupFor(this.mediaFactory).enqueue(cid, undefined, async () => {
+      const errors: unknown[] = [];
+      await dropCommunityPersistence(this.storage, this.databaseFactory, this.pubkey, cid, (error) => {
+        errors.push(error);
+        this.diagnostics.report({ stage: "storage-cleanup", communityId: cid, error });
+      }, this.mediaFactory);
+      if (errors.length) throw new Error("community storage cleanup failed");
+    }, () => {});
   }
 
   /** A Refounding excluded us (CORD-06): drop the community and tombstone it.
@@ -1565,13 +1594,25 @@ export class ConcordClient {
    *  Prune dead entries before the first await so stale merges are cleaned in the same turn. */
   private async reconcileCommunities(): Promise<void> {
     const lifecycle = this.listLifecycle;
-    const live = await this.mutateCommunityList(() => {
+    const { live, known } = await this.mutateCommunityList(() => {
+      const known = new Set([
+        ...this.list.map((entry) => entry.community_id),
+        ...this.failedConstructionFingerprint.keys(),
+      ]);
       this.pruneDeadEntries();
-      return new Map(liveCommunities(this.list, this.tombstones).map((e) => [e.community_id, e]));
+      return { live: new Map(liveCommunities(this.list, this.tombstones).map((e) => [e.community_id, e])), known };
     });
+    if (!this.started || lifecycle !== this.listLifecycle) return;
     let changed = false;
+    for (const cid of known) {
+      if (live.has(cid) || this.communities.has(cid) || isCommunityLive(this.list, this.tombstones, cid)) continue;
+      this.beginCommunityCleanup(cid, () => this.dropEngineLessPersistence(cid));
+      this.failedConstructionFingerprint.delete(cid);
+    }
     for (const cid of this.communities.keys()) {
-      if (live.has(cid)) continue;
+      if (live.has(cid) || isCommunityLive(this.list, this.tombstones, cid)) continue;
+      const removed = this.communities.get(cid)!;
+      this.beginCommunityCleanup(cid, () => removed.erasePersistence());
       this.removeCommunity(cid);
       // WR-01 (12.3-12): a reaped community is no longer live, so any recorded
       // failure fingerprint for it is stale — clear it so a future re-add

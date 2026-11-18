@@ -47,11 +47,23 @@ interface RecordedVerdict {
   digest?: string;
   /** The failing testcase, `<describe> > <it>`. */
   failing?: string;
-  /** The 40-character commit id the scratch clone was at when the sweep ran. */
+  /** The 40-character base commit id when measured; working-tree measurements are identified beside their entry. */
   sweptAt: string;
 }
 
 const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
+  // Measured in the implementation working tree over this base (not a clean scratch-clone sweep):
+  // suppress both private partition drops, run `deno task test e2e/expiration-purge.test.ts --filter "purge reach"`,
+  // observe this exact retained-database assertion fail, then restore both drop calls.
+  {
+    row: "EXP-01.private-leave-erasure",
+    verdict: "killed",
+    mutation: "private-leave-persistence-retained",
+    digest: "a430dcbe74898fd359feb73311281392dc5a8a9d41f94e360c4269d130c0a04d",
+    failing:
+      "purge reach (EXP-01, CORD-08 §3) > private channel leave erases its database and later purges do not reopen it",
+    sweptAt: "00d5fb78909e8be143cfdb0312999a8e5279a9a5",
+  },
   {
     row: "LIST-01.dirty-reflects-relay-copy",
     verdict: "killed",

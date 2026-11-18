@@ -214,12 +214,14 @@ Concord calls `drop` after it has disposed the affected stores:
   its saved Dissolution and pending Refounding keys. The leave still resolves if cleanup fails.
 - **Being removed by a Refounding** does the same, in the background.
 - **A guestbook epoch** whose root is no longer held is dropped as `guestbook@<epoch>`.
-- **Leaving a private channel**, losing it to a Rekey, or its deletion keeps `channel:<id>`, so what was already synced
-  stays readable until the community itself is left.
+- **Leaving a private channel**, losing access, deleting it, or making it public erases its private rumor and media
+  partitions; an ordinary rekey that preserves access keeps cached history.
 - **A dissolved community** keeps everything; its history stays readable.
 
 A later request for a dropped plane must return an empty database, so rejoining starts fresh. Failures are reported on
-`diagnostics$` with stage `storage-cleanup`.
+`diagnostics$` with stage `storage-cleanup`. Call `client.retryStorageCleanup()` (or the standalone community
+equivalent) to retry failed deletions, even after disposal; affected partitions stay closed until cleanup succeeds.
+Custom rumor factories must implement `drop` for durable history erasure.
 
 Reopening a community waits for its removal cleanup to finish; a custom `drop` must settle without awaiting a rejoin of
 that same community.
@@ -290,6 +292,40 @@ const blossomUploader = {
 `communityId` lets you choose servers or credentials per community. Calling `onProgress` lets `sendMessage`'s
 `onUploadProgress` show whether a file is being encrypted or uploaded. To read attachments back, see
 [Messaging](./messaging).
+
+## Reading encrypted media
+
+```ts
+const mediaFactory = Media.createIndexedDBMediaStoreFactory(pubkey);
+const client = new ConcordClient({
+  signer,
+  mediaFactory,
+  mediaTransport: Media.createFetchMediaTransport({ allowedOrigins: ["https://media.example.com"] }),
+});
+const attachment = await channel.media.load(message.attachments[0], { signal });
+const icon = await community.media.readImage("icon", { signal });
+if (icon.status === "ready") {
+  const url = URL.createObjectURL(icon.blob);
+  // Display it, then revokeObjectURL(url) when done.
+}
+```
+
+Reads are explicit: incoming messages never trigger downloads. The client selects partitions from current channel
+visibility and verifies authenticated decryption and supplied hashes before retaining ciphertext. Missing encryption
+never falls back to plaintext. Images accept PNG, JPEG, GIF and WebP signatures, not SVG or HTTP Content-Type.
+Unavailable outcomes carry a reason; a later explicit read retries. A changed icon/banner returns `stale`.
+
+Without a factory, reads use bounded session-memory ciphertext storage; without a transport they are cache-only. The
+fetch transport accepts only explicitly allowlisted HTTPS origins and denies redirects, credentials and obvious private
+IP literals; it is not a DNS-rebinding-safe SSRF filter. Custom transports own destination policy and bounded,
+cancelable I/O.
+
+Private partitions are erased with private history on access loss; public-channel media shares community storage.
+Public-to-private changes do not erase other channels' shared public history. Rekeys and community refoundings retain
+authorized history. Disposal cancels reads but does not delete durable caches or close injected factories. The app owns
+injected factories: await `close()` to release connections, or `deleteAll()` for account-wide logout erasure, alongside
+rumor/draft/list caches. Coordinate disposal across live browser tabs before deleting; separate databases do not isolate
+mutually untrusted same-origin code.
 
 ## Putting it together
 

@@ -250,6 +250,7 @@ describe("community-owned channel objects", () => {
       const a = f.community.getChannel(A)!;
       const b = f.community.getChannel(B)!;
       const secret = f.community.getChannel(PRIVATE)!;
+      f.community.receiveChannelKeys([{ id: PRIVATE, key: "11".repeat(32), epoch: 1, name: "private" }]);
       expect(a.rumorStore).toBe(f.community.rumorStore);
       expect(b.rumorStore).toBe(a.rumorStore);
       expect(secret.rumorStore).not.toBe(a.rumorStore);
@@ -288,17 +289,24 @@ describe("community-owned channel objects", () => {
     }
   });
 
-  it("retains history across privacy changes and completes subscriptions on owner disposal", async () => {
+  it("retains shared public history but erases former private history and completes on disposal", async () => {
     const f = await setup();
     try {
       const channel = f.community.getChannel(A)!;
       await channel.rumorStore.add(rumor(A, "public era", 10));
+      f.community.receiveChannelKeys([{ id: A, key: "11".repeat(32), epoch: 1, name: "private" }]);
       f.community.state$.next({
         ...f.community.state$.value,
         channels: f.community.state$.value.channels.map((c) => c.channel_id === A ? { ...c, private: true } : c),
       });
       await channel.rumorStore.add(rumor(A, "private era", 20));
       expect((await firstValueFrom(channel.messages$)).map((m) => m.content)).toEqual(["private era", "public era"]);
+      f.community.state$.next({
+        ...f.community.state$.value,
+        channels: f.community.state$.value.channels.map((c) => c.channel_id === A ? { ...c, private: false } : c),
+      });
+      await f.community.retryStorageCleanup();
+      expect((await firstValueFrom(channel.messages$)).map((m) => m.content)).toEqual(["public era"]);
       let completed = false;
       const sub = channel.messages$.subscribe({
         complete: () => {

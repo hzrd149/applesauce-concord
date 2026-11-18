@@ -2214,7 +2214,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     spec: "CORD-08 §3",
     level: "SHOULD",
     rule:
-      "Purge removes expired Chat from the store of every folded non-deleted channel, including persistent stores not opened this session, and never opens a deleted channel's store.",
+      "Purge removes expired Chat from every readable non-deleted channel, including persistent stores not opened this session, and never reopens deleted or access-retired private stores.",
     phase: 4,
     status: "covered",
     tests: refs(
@@ -2229,15 +2229,30 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     spec: "CORD-08 §3",
     level: "SHOULD",
     rule:
-      "Purge reaches private channels, including ones the user left, and retained wraps under every held epoch, including older private epochs after a restart.",
+      "Purge reaches authorized private channels and retained wraps under every held epoch, including older private epochs after a restart.",
     phase: 4,
     status: "covered",
     tests: refs(
       PURGE,
-      "purge sweeps the store of a private channel the user left (D-18)",
       "purge removes expired wraps under an older private epoch after a restart (D-02, D-18)",
       "the wrap sweep plane map reaches every held private epoch from material alone (D-18)",
     ),
+  },
+  {
+    id: "EXP-01.private-leave-erasure",
+    requirement: "EXP-01",
+    level: "MUST",
+    rule:
+      "Private channel leave deletes its rumor and media partitions, and later purges never reopen the retired history.",
+    phase: 4,
+    status: "covered",
+    tests: [
+      ...refs(PURGE, "private channel leave erases its database and later purges do not reopen it"),
+      ...refs(
+        "client/media/__tests__/services.test.ts",
+        "uses stable handles and actual visibility, gates regrant, and erases both private partitions despite save failure",
+      ),
+    ],
   },
   {
     id: "EXP-01.bounded-sweep",
@@ -2251,7 +2266,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       PURGE,
       "purge judges expiry on the injected duty clock (D-07)",
       "a failing channel store is reported as expiration-purge and the sweep continues",
-      "a store factory that throws for one channel is reported with its id and the other channels are still swept",
+      "a channel store accessor that throws is reported with its id and the other channels are still swept",
       "purge after dispose resolves 0 and opens no store",
     ),
   },

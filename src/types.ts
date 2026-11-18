@@ -139,7 +139,7 @@ export interface BlobPointer {
   key: string;
   /** Hex nonce for the decryption. */
   nonce: string;
-  /** Hex hash of the blob, so a swapped or corrupted download is detected. */
+  /** Hex SHA-256 of the decrypted plaintext, verified after authenticated decryption. */
   hash: string;
 }
 /** The community's own profile — the vsk 0 control entity (CORD-02 §6). */

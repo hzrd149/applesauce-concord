@@ -10,6 +10,7 @@ import type { ChannelView } from "./channel-view.ts";
 import type { ConcordSendMessageOptions } from "./messaging.ts";
 import { ConcordChannelDraft } from "./drafts.ts";
 import type { ConcordDraftAddress, ConcordMessageDraft } from "../storage/drafts/types.ts";
+import type { ConcordChannelMedia } from "../media/services.ts";
 
 export type { ConcordChannelMessage } from "./messages.ts";
 
@@ -31,6 +32,8 @@ export interface ConcordChannelSendOptions extends ConcordSendMessageOptions {
  * Obtain handles with `community.getChannel(id)`; transport and store lifetimes belong to the community.
  */
 export class ConcordChannel {
+  /** Explicit verified attachment reads using current channel visibility and access. */
+  readonly media: ConcordChannelMedia;
   /** Current metadata and local key accessibility; undefined when the channel is no longer listed. */
   readonly metadata$: Observable<ChannelView | undefined>;
   /** Whether current metadata and locally held keys allow reading new traffic. */
@@ -53,6 +56,7 @@ export class ConcordChannel {
     /** Stable channel identifier. */
     readonly id: string,
   ) {
+    this.media = community.channelMedia(id);
     this.metadata$ = community.channelViews$.pipe(
       map((channels) => channels.find((channel) => channel.channel_id === id)),
       takeUntil(community.disposed$),

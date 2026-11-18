@@ -223,6 +223,11 @@ function persistentStores(): PersistentStores {
     };
     return reads;
   };
+  factory.drop = (_communityId, planeKey) => {
+    if (planeKey) databases.delete(planeKey === "channels" ? "channels" : planeKey.slice("channel:".length));
+    else databases.clear();
+    return Promise.resolve();
+  };
   return { factory, database, requested, failing };
 }
 
@@ -376,7 +381,7 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
     }
   });
 
-  it("purge sweeps the store of a private channel the user left (D-18)", async () => {
+  it("private channel leave erases its database and later purges do not reopen it", async () => {
     const stores = persistentStores();
     const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const eventStore = first.store;
@@ -388,17 +393,19 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
       await settle();
       await say(first.community, id, "left behind");
       await settle();
-      await first.community.leaveChannel(id);
       const db = stores.database(id);
-      // Precondition: the message was persisted before leaving, so the store the left channel keeps holds it.
+      // Non-vacuity: leave must erase actual retained history, not merely hide an empty partition.
       expect((await db.getTimeline({ kinds: [9] })).map((r) => r.content)).toContain("left behind");
       const expiry = rumorExpiration((await db.getTimeline({ kinds: [9] }))[0])!;
+      await first.community.leaveChannel(id);
+      expect(await stores.database(id).getTimeline({ kinds: [9] })).toEqual([]);
 
       community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "all" });
       useDutyClock(community, clockAt(expiry + 120));
-      // Non-vacuity: a purge that skips channels whose key is no longer held leaves this row in the database.
-      expect(await community.purgeExpiredMessages()).toBeGreaterThanOrEqual(1);
-      expect((await db.getTimeline({ kinds: [9] })).map((r) => r.content)).not.toContain("left behind");
+      const before = stores.requested.filter((key) => key === `channel:${id}`).length;
+      await community.purgeExpiredMessages();
+      expect(stores.requested.filter((key) => key === `channel:${id}`)).toHaveLength(before);
+      expect(() => community!.channelStore(id)).toThrow("missing private channel key");
     } finally {
       community?.dispose();
       first.community.dispose();
@@ -501,21 +508,19 @@ describe("purge reach (EXP-01, CORD-08 §3)", () => {
     }
   });
 
-  it("a store factory that throws for one channel is reported with its id and the other channels are still swept", async () => {
+  it("a channel store accessor that throws is reported with its id and the other channels are still swept", async () => {
     const stores = persistentStores();
     const first = await ownerCommunity({ databaseFactory: stores.factory, pinUpkeep: false });
     const sideId = await first.community.createChannel("side", { private: true });
     await settle();
-    await first.community.leaveChannel(sideId);
     let broken = "";
-    const factory: ConcordDatabaseFactory = (communityId, planeKey) => {
-      if (planeKey === (broken === first.generalId ? "channels" : `channel:${broken}`)) {
-        throw new Error("store factory failed");
-      }
-      return stores.factory(communityId, planeKey);
-    };
     const eventStore = new EventStore();
-    const community = await restarted(first, { databaseFactory: factory, eventStore, serve: "non-channel" });
+    const community = await restarted(first, { databaseFactory: stores.factory, eventStore, serve: "non-channel" });
+    const channelStore = community.channelStore.bind(community);
+    community.channelStore = (id) => {
+      if (id === broken) throw new Error("store accessor failed");
+      return channelStore(id);
+    };
     const reports: ConcordDiagnostic[] = [];
     const sub = community.diagnostics$.subscribe((report) => reports.push(report));
     try {
@@ -829,6 +834,7 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
     try {
       sweeps.clear();
       const fresh = "ab".repeat(32);
+      community.receiveChannelKeys([{ id: fresh, name: "fresh", key: "11".repeat(32), epoch: 0 }]);
       community.state$.next({
         ...community.state$.value,
         channels: [...community.state$.value.channels, { channel_id: fresh, name: "fresh", private: true }],
@@ -870,6 +876,7 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
     const sub = community.diagnostics$.subscribe((report) => reports.push(report));
     try {
       const opened = "ef".repeat(32);
+      community.receiveChannelKeys([{ id: opened, name: "unopened", key: "11".repeat(32), epoch: 0 }]);
       community.state$.next({
         ...community.state$.value,
         channels: [...community.state$.value.channels, { channel_id: opened, name: "unopened", private: true }],

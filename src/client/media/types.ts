@@ -1,0 +1,35 @@
+/** Per-call bounds covering cache access, download and decryption. */
+export interface ConcordMediaLoadOptions {
+  /** Cancel this call independently of other callers. */
+  signal?: AbortSignal;
+  /** Maximum ciphertext bytes; defaults to 32 MiB. */
+  maxBytes?: number;
+  /** Total deadline in milliseconds; defaults to 30 seconds. */
+  timeoutMs?: number;
+}
+
+/** Value-free reason encrypted media could not be delivered. */
+export type ConcordMediaUnavailableReason =
+  | "absent"
+  | "unencrypted"
+  | "invalid-descriptor"
+  | "transport-unavailable"
+  | "download-failed"
+  | "too-large"
+  | "integrity-failed"
+  | "aborted"
+  | "timeout"
+  | "retired"
+  | "stale"
+  | "unsupported-type";
+
+/** Decrypted bytes for application-owned rendering, or a safe failure outcome. */
+export type ConcordMediaResult =
+  | { status: "ready"; blob: Blob }
+  | { status: "unavailable"; reason: ConcordMediaUnavailableReason };
+
+/** Trusted application transport: enforce destination policy, bounded I/O and cancellation. */
+export interface ConcordMediaTransport {
+  /** Fetch ciphertext without interpreting its MIME type. */
+  (url: string, options: { signal: AbortSignal; maxBytes: number }): Promise<Uint8Array>;
+}
