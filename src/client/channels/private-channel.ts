@@ -11,6 +11,9 @@ import { AsyncRumorStore, type Debugger, type EventStore, RumorStore } from "app
 import {
   BehaviorSubject,
   combineLatest,
+  filter,
+  firstValueFrom,
+  fromEvent,
   type Observable,
   of,
   ReplaySubject,
@@ -19,12 +22,15 @@ import {
   type Subscription,
   switchMap,
   takeUntil,
+  timeout,
 } from "rxjs";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
+import type { EventTemplate } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { TimelineModel } from "applesauce-core/models";
 import type { ISigner } from "applesauce-signers";
+import { PrivateKeySigner } from "applesauce-signers";
 import type { RelayPool } from "applesauce-relay";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
 
@@ -40,6 +46,7 @@ import {
 } from "../../helpers/keys.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import { checkChatBinding } from "../../helpers/chat.ts";
+import { channelAccessGroupKey, writerGroupKey } from "../../helpers/crypto.ts";
 import { checkContinuity, groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
 import { ChannelInputRetention } from "./channel-input-retention.ts";
 import { memoryStorage } from "../storage/key-value/memory.ts";
@@ -56,8 +63,38 @@ import { type ChannelSyncContext, syncChannelMessages, syncChannelRekeys } from 
 import { sharedSyncScheduler } from "../sync/budget.ts";
 import type { SyncPriority } from "../sync/scheduler.ts";
 import { LiveReceive } from "../sync/live-receive.ts";
+import { addWrap } from "../sync/receive.ts";
+import { streamAuthorBatch } from "../sync/sync-stream.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "../administration/rotation.ts";
 import { chatTimeline, type ModerationAuthority } from "./timeline.ts";
+import { type ChannelAccessPlane, openChannelAccess, type ReceivedChannelDelivery } from "./access-delivery.ts";
+import { HeldWriterChat } from "./held-writer-chat.ts";
+import {
+  bindOpenedChannelChat,
+  type ChannelChatJudgment,
+  type ChannelChatReadKey,
+  type ChannelChatSource,
+  type ChannelPostingLedger,
+  judgeChannelChat,
+  type OpenChannelChat,
+  openChannelChat,
+  routeChannelChat,
+  type RoutedChannelChat,
+  type WriterPostingMaterial,
+  writerTakeBackFrom,
+} from "./writer-chat.ts";
+
+/** Account-scoped writer policy; the engine never treats a held secret as Roster authority. */
+export interface PrivateChannelWriterChat {
+  readonly policy: () => { ledger: ChannelPostingLedger; judgment: ChannelChatJudgment } | undefined;
+  readonly postingMaterial: (epoch: number) => WriterPostingMaterial | undefined;
+  /** Previously delivered decryption-only history keys, not candidates for current-key adoption or publication. */
+  readonly readHistory?: () => readonly ChannelChatReadKey[];
+  /** Omit when the owning community runs access-plane transport itself. */
+  readonly receiveDelivery?: (received: ReceivedChannelDelivery) => void | Promise<void>;
+  /** Shared across managed engines to enforce the per-community held limit. */
+  readonly held?: HeldWriterChat;
+}
 
 /** Prepared durable channel change, with optional idempotent rollback for an abandoned commit. */
 export type PreparedChannelKeyChange = (() => void) & {
@@ -170,6 +207,8 @@ export interface ConcordPrivateChannelOptions {
   /** Automatically reconcile pre-session held message capabilities; defaults to background.
    * Reads admitted as current this session continue at history priority in either mode. */
   historySync?: "background" | "off";
+  /** Roles v2 restricted Chat, available only with settled Control and Guestbook policy. */
+  writerChat?: PrivateChannelWriterChat;
 }
 
 /**
@@ -260,6 +299,24 @@ export class ConcordPrivateChannel {
   private historyActiveForward = false;
   private historySnapshot?: ChannelKey;
   private historyRemaining: ChannelKey[] = [];
+  private readonly heldWriterChat: HeldWriterChat;
+  private readonly writerInputs = new Map<string, {
+    wrapId: string;
+    source: ChannelChatSource;
+    ms: number;
+    owed?: boolean;
+  }>();
+  private writerLedger: ChannelPostingLedger;
+  private writerWork: Promise<void> = Promise.resolve();
+  private writerReads = new Set<string>();
+  private readonly writerSessionReadKeys = new Set<string>();
+  private readonly writerSessionWindows = new Set<number>();
+  private writerTransport?: AbortController;
+  private writerTransportKey = "";
+  private writerFuture?: ReturnType<typeof setTimeout>;
+  private writerFutureAt?: number;
+  private readonly pendingWriterWraps = new Set<string>();
+  private pendingWriterBytes = 0;
 
   /** Derives the channel's keys and builds its reactive surface; no network work happens
    *  until {@link start}. Self-cleaning: if any step throws, the extras subscription taken
@@ -290,6 +347,7 @@ export class ConcordPrivateChannel {
       options = { ...options, retention: this.ownedRetention };
     }
     this.opts = options;
+    this.heldWriterChat = options.writerChat?.held ?? new HeldWriterChat();
     this.bans = (options.bans ?? of<ReadonlySet<string>>(new Set<string>())).pipe(
       takeUntil(this.timelineDisposed$),
     );
@@ -361,7 +419,10 @@ export class ConcordPrivateChannel {
         this.authorityNotificationQueued = true;
         queueMicrotask(() => {
           this.authorityNotificationQueued = false;
-          if (!this.disposed && this.phase$.value === "live") this.rotation.notify();
+          if (!this.disposed && this.phase$.value === "live") {
+            this.rotation.notify();
+            this.refreshWriterChat();
+          }
         });
       });
     } catch (err) {
@@ -425,6 +486,10 @@ export class ConcordPrivateChannel {
     this.disposed = true;
     this.ownedRetention?.close();
     this.cancellation.abort();
+    this.writerTransport?.abort();
+    if (this.writerFuture !== undefined) clearTimeout(this.writerFuture);
+    this.heldWriterChat.clear(this.channelId);
+    this.writerInputs.clear();
     this.liveReceiver.cancel();
     this.pendingForward.clear();
     this.historyRemaining = [];
@@ -659,7 +724,350 @@ export class ConcordPrivateChannel {
   /** Feed a wrap into the channel directly (an optimistic echo of a rekey the
    *  community just published, so the rotator adopts without a relay round-trip). */
   ingest(event: NostrEvent): void {
+    if (this.disposed) return;
+    const authority = this.accessPlane();
+    if (authority?.key.pk === event.pubkey) {
+      const opened = openChannelAccess(event, authority.plane);
+      if (opened && this.started) {
+        this.enqueueWriterWrap(event, async () => {
+          if (this.accessPlane()?.key.pk === opened.accessAddress) {
+            await this.opts.writerChat?.receiveDelivery?.(opened);
+          }
+        });
+      }
+      return;
+    }
+    const sources = this.extraChatSources(event.pubkey, true);
+    if (sources.length) {
+      for (const source of sources) {
+        const opened = openChannelChat(event, source);
+        if (!opened) continue;
+        this.enqueueWriterWrap(event, async () => {
+          const current = this.refreshChatSource(opened.source);
+          if (current) await this.acceptWriterInput(event, { ...opened, source: current });
+        });
+        break;
+      }
+      return;
+    }
     this.liveReceiver.ingest(event);
+  }
+
+  /** Resolve a private Chat draft with the held read key and the independent, current writer signing material. */
+  routeWriterChat(draft: EventTemplate): RoutedChannelChat | undefined {
+    if (this.disposed) return;
+    const policy = this.opts.writerChat?.policy();
+    if (!policy) return;
+    const material = this.rekeyMaterial();
+    const keys = deriveChannelKeys(this.opts.material(), this.channelKey);
+    const { ledger, judgment } = policy;
+    const self = this.opts.pubkey;
+    const permitted = self === judgment.owner ||
+      (!judgment.isBanned(self) && judgment.isMember(self) && judgment.canSend(self, draft.kind));
+    const writer = ledger && ledger !== "unavailable" && ledger.activeWriter
+      ? this.opts.writerChat?.postingMaterial(ledger.activeWriter.epoch)
+      : undefined;
+    return routeChannelChat(
+      draft,
+      material.community_id,
+      this.channelId,
+      material.root_epoch,
+      self,
+      {
+        address: keys.current.pk,
+        epoch: keys.epoch,
+        convKey: keys.current.convKey,
+        secret: keys.current.sk,
+      },
+      ledger,
+      permitted,
+      writer,
+    );
+  }
+
+  /** Notify writer transport and admission after the ledger, Roster, memberlist or accepted keys change. */
+  refreshWriterChat(): void {
+    if (!this.started || this.disposed || !this.opts.writerChat) return;
+    this.openLive();
+    this.startWriterReads();
+    void this.queueWriter(() => this.rejudgeWriterInputs()).catch((cause) => this.backgroundFailed(cause));
+  }
+
+  /** Unauthorized messages visible only to the current Channel manager, outside retained history. */
+  flaggedWriterChat(): readonly Rumor[] {
+    const policy = this.opts.writerChat?.policy();
+    return policy
+      ? this.heldWriterChat.flagged(this.channelId, this.opts.pubkey, { ...policy.judgment, ledger: policy.ledger })
+        .map(({ event }) => event.rumor)
+      : [];
+  }
+
+  private queueWriter(task: () => Promise<void>): Promise<void> {
+    const run = this.writerWork.then(async () => {
+      if (!this.disposed) await task();
+    });
+    this.writerWork = run.catch(() => {});
+    return this.track(run);
+  }
+
+  private enqueueWriterWrap(wrap: NostrEvent, task: () => Promise<void>): void {
+    if (this.pendingWriterWraps.has(wrap.id)) return;
+    const bytes = new TextEncoder().encode(JSON.stringify(wrap)).length;
+    if (this.pendingWriterWraps.size >= 64 || this.pendingWriterBytes + bytes > 4 * 1024 * 1024) {
+      this.writerTransportKey = "";
+      this.writerReads.clear();
+      this.backgroundFailed(new Error("Private writer ingress overflow; history reconciliation required"));
+      return;
+    }
+    this.pendingWriterWraps.add(wrap.id);
+    this.pendingWriterBytes += bytes;
+    void this.queueWriter(task).catch((cause) => this.backgroundFailed(cause)).finally(() => {
+      this.pendingWriterWraps.delete(wrap.id);
+      this.pendingWriterBytes -= bytes;
+    });
+  }
+
+  private writerReadKeys(historical: boolean): ChannelChatReadKey[] {
+    const keys = deriveChannelKeys(this.opts.material(), this.channelKey);
+    const result: ChannelChatReadKey[] = [{
+      address: keys.current.pk,
+      epoch: keys.epoch,
+      convKey: keys.current.convKey,
+    }];
+    if (!historical) return result;
+    for (const { key, epoch, retiredAt } of keys.held) {
+      result.push({
+        address: key.pk,
+        epoch,
+        convKey: key.convKey,
+        beforeMs: retiredAt === undefined ? undefined : (retiredAt + 1) * 1000,
+      });
+    }
+    for (const read of this.opts.writerChat?.readHistory?.() ?? []) {
+      if (!result.some((key) => key.address === read.address && key.epoch === read.epoch)) {
+        result.push({ ...read, secret: undefined });
+      }
+    }
+    return result;
+  }
+
+  private extraChatSources(address: string, historical: boolean): ChannelChatSource[] {
+    const policy = this.opts.writerChat?.policy();
+    if (!policy) return [];
+    const reads = this.writerReadKeys(historical);
+    const ledger = policy.ledger;
+    const windows = ledger && ledger !== "unavailable"
+      ? ledger.windows.filter((window) => window.writer === address)
+      : [];
+    if (windows.length) {
+      return windows.flatMap(({ writer, epoch }) =>
+        reads.map((read) => ({
+          channelId: this.channelId,
+          read,
+          writer: { writer, epoch },
+        }))
+      );
+    }
+    if (this.opts.writerChat?.readHistory?.().some((key) => key.address === address)) {
+      return reads.filter((key) => key.address === address).map((read) => ({ channelId: this.channelId, read }));
+    }
+    return [];
+  }
+
+  private accessPlane(): { plane: ChannelAccessPlane; key: ReturnType<typeof channelAccessGroupKey> } | undefined {
+    if (!this.opts.writerChat?.receiveDelivery || !this.opts.writerChat.policy()) return;
+    const material = this.rekeyMaterial();
+    const plane = {
+      channelId: this.channelId,
+      root: hexToBytes(material.community_root),
+      rootEpoch: material.root_epoch,
+    };
+    return { plane, key: channelAccessGroupKey(plane.root, hexToBytes(this.channelId), plane.rootEpoch) };
+  }
+
+  private writerAuthKey(address: string): ReturnType<typeof writerGroupKey> | undefined {
+    const policy = this.opts.writerChat?.policy();
+    const ledger = policy?.ledger;
+    const active = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
+    if (!policy || !active || active.writer !== address || active.root !== this.rekeyMaterial().root_epoch) return;
+    const self = this.opts.pubkey;
+    if (
+      self !== policy.judgment.owner &&
+      (policy.judgment.isBanned(self) || !policy.judgment.isMember(self))
+    ) return;
+    const material = this.opts.writerChat?.postingMaterial(active.epoch);
+    if (!material || material.secret.length !== 32) return;
+    const key = writerGroupKey(material.secret, hexToBytes(this.channelId), active.epoch);
+    return key.pk === address ? key : undefined;
+  }
+
+  private readonly onWriterAuthRequired: StreamSigners["onAuthRequired"] = async (ctx) => {
+    const missingPubkeys: string[] = [];
+    for (const address of ctx.missingPubkeys ?? []) {
+      const writer = this.writerAuthKey(address);
+      if (writer) await ctx.relay.authenticate(new PrivateKeySigner(writer.sk));
+      else if (this.signers.get(address)) missingPubkeys.push(address);
+    }
+    if (missingPubkeys.length) await this.signers.onAuthRequired({ ...ctx, missingPubkeys });
+  };
+
+  private sourceInfo(source: ChannelChatSource): PlaneInfo {
+    return {
+      type: "channel",
+      channelId: this.channelId,
+      epoch: source.read.epoch,
+      convKey: source.read.convKey,
+      ...(source.read.beforeMs === undefined ? {} : { retiredAt: Math.ceil(source.read.beforeMs / 1000) - 1 }),
+    };
+  }
+
+  private async retainChat(info: PlaneInfo, decoded: DecodedEvent, late = false): Promise<boolean> {
+    return await this.opts.retention!.retain(
+      this.opts.store,
+      decoded,
+      info,
+      late ? undefined : () => {
+        try {
+          this.opts.onChannelInput?.(info, decoded);
+        } catch (error) {
+          this.log("onChannelInput threw; the input is retained anyway: %O", error);
+        }
+      },
+    );
+  }
+
+  private rememberWriterInput(chat: OpenChannelChat): void {
+    const { event, source } = chat;
+    if (event.rumor.kind === 9 || event.rumor.kind === 1111 || event.rumor.kind === 3302) {
+      this.writerInputs.set(event.rumor.id, { wrapId: event.wrapId, ms: event.ms, source });
+    }
+  }
+
+  private async acceptWriterInput(wrap: NostrEvent | undefined, chat: OpenChannelChat): Promise<void> {
+    if (this.disposed) return;
+    const policy = this.opts.writerChat?.policy();
+    if (!policy) return;
+    const judgment = { ...policy.judgment, ledger: policy.ledger };
+    const verdict = judgeChannelChat(chat, judgment);
+    if (verdict === "standing") {
+      const info = this.sourceInfo(chat.source);
+      if (wrap) addWrap(this.opts.eventStore, wrap, info);
+      if (await this.retainChat(info, chat.event)) this.rememberWriterInput(chat);
+    } else if (wrap && (verdict === "held" || verdict === "future")) {
+      const held = this.heldWriterChat.ingest(wrap, chat.source, judgment);
+      if (verdict === "future") this.scheduleWriterFuture(chat.event.ms - judgment.nowMs);
+      // A verified source replay can also recheck retained plaintext from a former session,
+      // without inventing its original address/epoch from its date or the displayed text.
+      const { rumor, author } = chat.event;
+      if (
+        held.verdict === "held" && held.retained && policy.ledger !== "unavailable" && chat.source.writer &&
+        author !== this.opts.pubkey && !this.writerInputs.has(rumor.id) && await this.opts.store.getEvent(rumor.id)
+      ) {
+        const current = this.opts.writerChat?.policy();
+        if (
+          !this.disposed && current && current.ledger !== "unavailable" &&
+          judgeChannelChat(chat, { ...current.judgment, ledger: current.ledger, takeBack: true }) === "held"
+        ) {
+          await this.opts.store.remove(rumor.id);
+        }
+      }
+    }
+  }
+
+  private scheduleWriterFuture(delay: number): void {
+    const due = Date.now() + Math.max(1, delay);
+    if (this.writerFutureAt !== undefined && this.writerFutureAt <= due) return;
+    if (this.writerFuture !== undefined) clearTimeout(this.writerFuture);
+    this.writerFutureAt = due;
+    this.writerFuture = setTimeout(() => {
+      this.writerFuture = undefined;
+      this.writerFutureAt = undefined;
+      void this.queueWriter(() => this.rejudgeWriterInputs()).catch((cause) => this.backgroundFailed(cause));
+    }, Math.max(1, delay));
+  }
+
+  private refreshChatSource(prior: ChannelChatSource): ChannelChatSource | undefined {
+    const read = this.writerReadKeys(true).find((candidate) =>
+      candidate.address === prior.read.address && candidate.epoch === prior.read.epoch &&
+      bytesToHex(candidate.convKey) === bytesToHex(prior.read.convKey)
+    );
+    return read ? { ...prior, read } : undefined;
+  }
+
+  private async refetchWriterInput(id: string, source: ChannelChatSource): Promise<NostrEvent | undefined> {
+    const author = source.writer?.writer ?? source.read.address;
+    const event = this.opts.eventStore.getEvent(id);
+    if (event && openChannelChat(event, source)) return event;
+    const signal = this.cancellation.signal;
+    if (signal.aborted || !this.opts.pool.request) return;
+    try {
+      return await firstValueFrom(
+        this.opts.pool.request(this.transport(), { ids: [id], authors: [author], kinds: [GIFT_WRAP_KIND] }, {
+          waitForAuth: this.signers.get(author) || this.writerAuthKey(author) ? [author] : [],
+          onAuthRequired: this.onWriterAuthRequired,
+        }).pipe(
+          filter((wrap) => wrap.id === id && openChannelChat(wrap, source) !== undefined),
+          takeUntil(fromEvent(signal, "abort")),
+          timeout({ first: 4000 }),
+        ),
+        { defaultValue: undefined },
+      );
+    } catch {
+      // Missing, failed or incomplete fetches leave the take-back owed until a later read.
+      return undefined;
+    }
+  }
+
+  private async rejudgeWriterInputs(): Promise<void> {
+    const policy = this.opts.writerChat?.policy();
+    if (!policy || this.disposed) return;
+    const prior = this.writerLedger;
+    if (policy.ledger !== "unavailable") this.writerLedger = policy.ledger;
+    const cutoff = prior !== "unavailable" && policy.ledger !== "unavailable"
+      ? writerTakeBackFrom(prior, policy.ledger)
+      : undefined;
+    for (const [id, input] of policy.ledger === "unavailable" ? [] : this.writerInputs) {
+      if (this.disposed) return;
+      // Departure support can change without a ledger append. Writer provenance therefore never skips rejudgment.
+      if (!input.source.writer && cutoff !== undefined && input.ms >= cutoff) input.owed = true;
+      if (!input.source.writer && !input.owed) continue;
+      const source = this.refreshChatSource(input.source);
+      if (!source) continue;
+      const wrap = await this.refetchWriterInput(input.wrapId, source);
+      if (this.disposed || !wrap) continue;
+      const currentSource = this.refreshChatSource(source);
+      const chat = currentSource && openChannelChat(wrap, currentSource);
+      if (!chat) continue;
+      if (chat.event.author === this.opts.pubkey) {
+        input.owed = false;
+        continue;
+      }
+      const current = this.opts.writerChat?.policy();
+      if (!current || current.ledger === "unavailable") continue;
+      const today = { ...current.judgment, ledger: current.ledger, takeBack: true };
+      const verdict = judgeChannelChat(chat, today);
+      if (verdict === "standing") {
+        input.owed = false;
+        continue;
+      }
+      if (verdict === "held") {
+        const held = this.heldWriterChat.ingest(wrap, source, today);
+        if (held.verdict !== "held" || !held.retained) continue;
+      }
+      await this.opts.store.remove(id);
+      this.writerInputs.delete(id);
+    }
+    const latest = this.opts.writerChat?.policy();
+    if (!latest || this.disposed) return;
+    const judgment = { ...latest.judgment, ledger: latest.ledger };
+    for (
+      const chat of this.heldWriterChat.rejudge(this.channelId, judgment, (prior) => this.refreshChatSource(prior))
+    ) {
+      if (this.disposed) return;
+      if (await this.retainChat(this.sourceInfo(chat.source), chat.event, true)) this.rememberWriterInput(chat);
+    }
+    const nextFuture = this.heldWriterChat.nextFuture(this.channelId, judgment.nowMs);
+    if (nextFuture !== undefined) this.scheduleWriterFuture(nextFuture - judgment.nowMs);
   }
 
   /** Sends a decoded rumor to its destination: chat into the store after the CORD-03 §3
@@ -681,18 +1089,27 @@ export class ConcordPrivateChannel {
       // CORD-03 §3: drop any rumor whose channel/epoch binding doesn't match the
       // key that opened it.
       if (!checkChatBinding(decoded.rumor.tags, this.channelId, info.epoch ?? this.channelKey.epoch)) return;
-      // `.add` is sync for an in-memory store and a Promise for an async-database-backed one;
-      // state derives reactively from `insert$`, so fire-and-forget while surfacing errors. The
-      // input is reported only once retention judged it live (CORD-08 §3). The callback cannot veto
-      // retention: its wrap is already stored, so a throw would recur on every later route.
-      const accepted = () => {
-        try {
-          this.opts.onChannelInput?.(currentInfo, decoded);
-        } catch (error) {
-          this.log("onChannelInput threw; the input is retained anyway: %O", error);
+      if (decoded.rumor.tags.some(([name]) => name === "wepoch")) return;
+      if (this.opts.writerChat?.policy()) {
+        const wrap = this.opts.eventStore.getEvent(decoded.wrapId);
+        const guard = currentInfo.retiredAt;
+        const source: ChannelChatSource = {
+          channelId: this.channelId,
+          read: {
+            address: decoded.wrapAuthor!,
+            epoch: currentInfo.epoch!,
+            convKey: currentInfo.convKey,
+            beforeMs: guard === undefined ? undefined : (guard + 1) * 1000,
+          },
+        };
+        const chat = bindOpenedChannelChat(decoded, source);
+        if (chat) {
+          await this.queueWriter(async () => {
+            const read = this.refreshChatSource(chat.source);
+            if (read) await this.acceptWriterInput(wrap, { ...chat, source: read });
+          });
         }
-      };
-      await this.opts.retention!.retain(this.opts.store, decoded, currentInfo, accepted);
+      } else await this.retainChat(currentInfo, decoded);
     } else if (info.type === "rekey") {
       if (!this.rekeyEvents.has(decoded.wrapId)) this.rekeyRevision++;
       this.rekeyEvents.set(decoded.wrapId, decoded);
@@ -784,7 +1201,19 @@ export class ConcordPrivateChannel {
       this.authorityRead &&
       !this.sameRekeySources(this.authorityRead.sources, new Set(rekeys.map(({ key }) => key.pk)))
     ) this.authorityRead.controller.abort();
-    const authors = [this.keys.current.pk, ...rekeys.map(({ key }) => key.pk)];
+    const ledger = this.opts.writerChat?.policy()?.ledger;
+    const active = ledger && ledger !== "unavailable" && ledger.activeWriter?.root === this.rekeyMaterial().root_epoch
+      ? ledger.activeWriter.writer
+      : undefined;
+    const access = this.accessPlane()?.key;
+    const authors = [
+      ...new Set([
+        this.keys.current.pk,
+        ...rekeys.map(({ key }) => key.pk),
+        ...(active ? [active] : []),
+        ...(access ? [access.pk] : []),
+      ]),
+    ];
     // Computed ONCE and reused for the guard, the auth registration, the
     // subscription target, and the debug log's length (mirrors
     // `community.ts`'s `openLive()` `targets` local verbatim) — the previous
@@ -796,23 +1225,144 @@ export class ConcordPrivateChannel {
     // `ExtraRelays`) still can't tear down and reopen the live socket if
     // neither actually changed.
     const targets = this.transport();
-    const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}`;
+    const authenticates = active ? this.writerAuthKey(active) !== undefined : false;
+    const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}|${authenticates}`;
     if (sig === this.liveAuthors && this.liveSub && !this.liveSub.closed) return;
     this.liveAuthors = sig;
-    this.signers.register([this.keys.current, ...rekeys.map(({ key }) => key)]);
+    this.signers.register([this.keys.current, ...rekeys.map(({ key }) => key), ...(access ? [access] : [])]);
     this.liveSub?.unsubscribe();
     const subscription = this.opts.pool
       .subscription(targets, [{ kinds: [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], authors }], {
-        waitForAuth: authors,
-        onAuthRequired: this.signers.onAuthRequired,
+        waitForAuth: active && !authenticates ? authors.filter((author) => author !== active) : authors,
+        onAuthRequired: this.onWriterAuthRequired,
       })
       .subscribe({
-        next: (event) => this.liveReceiver.ingest(event as NostrEvent),
+        next: (event) => this.ingest(event as NostrEvent),
         error: (cause) => this.failRotation(cause),
       });
     this.liveSub = subscription;
     if (this.disposed || this.phase$.value === "error") subscription.unsubscribe();
     this.log("live subscription open targets=%d", targets.length);
+    this.startWriterReads();
+  }
+
+  /** Distinct read capability passes for writer (same address across independent private read epochs). */
+  private startWriterReads(): void {
+    if (!this.started || this.disposed || !this.opts.writerChat) return;
+    const policy = this.opts.writerChat.policy();
+    const ledger = policy?.ledger;
+    const history = this.opts.historySync !== "off";
+    const currentRead = this.writerReadKeys(false)[0];
+    this.writerSessionReadKeys.add(currentRead.address);
+    const activeWriter = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
+    if (activeWriter?.root === this.rekeyMaterial().root_epoch) this.writerSessionWindows.add(activeWriter.epoch);
+    const reads = this.writerReadKeys(true).filter(({ address }) => history || this.writerSessionReadKeys.has(address));
+    const windows = ledger && ledger !== "unavailable"
+      ? ledger.windows.filter(({ epoch }) => history || this.writerSessionWindows.has(epoch))
+      : [];
+    const access = this.accessPlane();
+    const relays = this.transport();
+    const auth = ledger && ledger !== "unavailable" && ledger.activeWriter
+      ? this.writerAuthKey(ledger.activeWriter.writer)
+      : undefined;
+    const signature = JSON.stringify([
+      windows.map(({ writer, epoch }) => [writer, epoch]),
+      reads.map(({ address, epoch }) => [address, epoch]),
+      access?.key.pk,
+      auth?.pk,
+      relays,
+    ]);
+    if (signature === this.writerTransportKey) return;
+    this.writerTransportKey = signature;
+    this.writerTransport?.abort();
+    const controller = new AbortController();
+    this.writerTransport = controller;
+    // Scoped signers are discarded with this exact source snapshot; no departed writer key stays in the registry.
+    const signers = new StreamSigners();
+    signers.register([...(auth ? [auth] : []), ...(access ? [access.key] : [])]);
+    const context = (signal: AbortSignal) => ({
+      ...this.syncContext(signal, relays),
+      signers,
+      onAuthRequired: this.onWriterAuthRequired,
+    });
+    let complete = true;
+    const run = async () => {
+      if (access && !controller.signal.aborted) {
+        const info: PlaneInfo = { type: "rekey", convKey: access.key.convKey };
+        const batch = await this.schedule(
+          "authority",
+          (signal) =>
+            streamAuthorBatch(
+              {
+                ...context(signal),
+                route: async (_info, decoded) => {
+                  if (signal.aborted || this.accessPlane()?.key.pk !== access.key.pk) return;
+                  const wrap = this.opts.eventStore.getEvent(decoded.wrapId);
+                  const opened = wrap && openChannelAccess(wrap, access.plane);
+                  if (opened) await this.opts.writerChat?.receiveDelivery?.(opened);
+                },
+              },
+              [access.key.pk],
+              new Map([[access.key.pk, info]]),
+            ),
+          controller.signal,
+        );
+        complete &&= batch.complete;
+      }
+      for (const read of reads) {
+        if (controller.signal.aborted) break;
+        const sources = new Map<string, ChannelChatSource[]>();
+        for (const { writer, epoch } of windows) {
+          const candidates = sources.get(writer) ?? [];
+          candidates.push({ channelId: this.channelId, read, writer: { writer, epoch } });
+          sources.set(writer, candidates);
+        }
+        if (history && this.opts.writerChat?.readHistory?.().some(({ address }) => address === read.address)) {
+          sources.set(read.address, [...sources.get(read.address) ?? [], { channelId: this.channelId, read }]);
+        }
+        const authors = [...sources.keys()];
+        if (!authors.length) continue;
+        const key = JSON.stringify([authors, read.address, read.epoch, auth?.pk, relays]);
+        if (this.writerReads.has(key)) continue;
+        const info = this.sourceInfo({ read, channelId: this.channelId });
+        const batch = await this.schedule(
+          read.address === currentRead.address && authors.includes(activeWriter?.writer ?? "") ? "current" : "history",
+          (signal) =>
+            streamAuthorBatch(
+              {
+                ...context(signal),
+                route: async (_info, decoded) => {
+                  if (signal.aborted) return;
+                  const wrap = this.opts.eventStore.getEvent(decoded.wrapId);
+                  const expected = decoded.wrapAuthor ? sources.get(decoded.wrapAuthor) : undefined;
+                  if (!expected) return;
+                  await this.queueWriter(async () => {
+                    if (signal.aborted) return;
+                    for (const candidate of expected) {
+                      const source = this.refreshChatSource(candidate);
+                      const chat = source && bindOpenedChannelChat(decoded, source);
+                      if (!chat) continue;
+                      await this.acceptWriterInput(wrap, chat);
+                      break;
+                    }
+                  });
+                },
+              },
+              authors,
+              new Map(authors.map((author) => [author, info])),
+            ),
+          controller.signal,
+        );
+        if (batch.complete) this.writerReads.add(key);
+        else complete = false;
+      }
+    };
+    void this.track(run()).catch((cause) => {
+      complete = false;
+      if (!controller.signal.aborted) this.backgroundFailed(cause);
+    }).finally(() => {
+      if (!complete && this.writerTransport === controller) this.writerTransportKey = "";
+    });
   }
 
   /** Folds the retained rekey events into an adopt / removed / none decision. Total by
