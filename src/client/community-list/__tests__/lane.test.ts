@@ -183,6 +183,8 @@ describe("CommunityListLane (D-31)", () => {
     try {
       const lane = f.lane();
       expect((await lane.read()).recorded).toBe(true); // a completed empty read
+      expect(f.calls).toEqual(["adopt"]); // confirmed-empty reconciliation happens while the lane is open
+      f.calls.length = 0;
       f.state.entries = [entry(1)];
       const first = lane.save();
       const parked = await signEvent.next();

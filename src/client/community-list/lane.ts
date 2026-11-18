@@ -723,8 +723,6 @@ export class CommunityListLane {
       );
       // Extras first, merged arrays after (WIRE-09/D-23): a stale `entries` key in the extras can never win.
       const ids = changedCommunityIds(entries, tombstones, sync.fragments.document);
-      // An attempted save remains visibly owed if validation, signing or publication fails.
-      host.flagHeld();
       // D-31: a fragment that reached the store after the plan refuses the next fragment, as a retirement does.
       await sync.write({ ...extras, entries, tombstones }, ids, () => {
         if (!current() || !this.viewCurrent()) throw new ListPublicationRetiredError();
@@ -745,6 +743,8 @@ export class CommunityListLane {
         if (!wasPending) diagnostics.report({ stage: "community-list-write-blocked", error }); // once per episode
         return "held";
       }
+      // An attempted save remains visibly owed if validation, signing or publication fails.
+      host.flagHeld();
       diagnostics.report({ stage: "community-list-save", error });
       // The read duty retries only a transient failure; a deterministic or declined one settles with this report.
       if (mode.strict && !this.isClosed && revision === host.revision() && retriesListSave(error)) {
