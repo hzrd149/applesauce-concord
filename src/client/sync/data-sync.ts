@@ -1,7 +1,12 @@
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { SyncScheduler } from "./scheduler.ts";
-import type { SyncContext } from "./sync.ts";
-import { streamAuthorBatch, type StreamBatch, SyncIngressOverflow, SyncStreamError } from "./sync-stream.ts";
+import {
+  streamAuthorBatch,
+  type StreamBatch,
+  type StreamSyncContext,
+  SyncIngressOverflow,
+  SyncStreamError,
+} from "./sync-stream.ts";
 
 /** Per-author finite reconciliation coverage; undefined means no batch was obtained. */
 export type DataSyncCoverage = (author: string, batch: StreamBatch | undefined, error?: unknown) => void;
@@ -61,7 +66,7 @@ export class DataSync {
   /** Inject the shared budget, fresh transport context, coverage observer and descriptor guard. */
   constructor(
     private readonly scheduler: SyncScheduler,
-    private readonly context: () => SyncContext,
+    private readonly context: () => StreamSyncContext,
     private readonly onCoverage: DataSyncCoverage,
     private readonly isCurrent: (author: string, info: PlaneInfo) => boolean = () => true,
   ) {}
@@ -225,7 +230,7 @@ export class DataSync {
         const admitted = await this.scheduler.schedule(priority, async (jobSignal) => {
           this.check(author, info);
           jobSignal.throwIfAborted();
-          const ctx: SyncContext = {
+          const ctx: StreamSyncContext = {
             ...base,
             alive: () =>
               !jobSignal.aborted && !controller.signal.aborted &&
@@ -236,11 +241,11 @@ export class DataSync {
               if (jobSignal.aborted) stop();
               return () => jobSignal.removeEventListener("abort", stop);
             },
-            route: (plane, decoded) => {
+            route: (plane, decoded, report) => {
               this.check(author, info);
               controller.signal.throwIfAborted();
               if (base.alive?.() === false) throw cancelled();
-              return base.route(plane, decoded);
+              return base.route(plane, decoded, report);
             },
           };
           const batch = await streamAuthorBatch(ctx, [author], new Map([[author, info]]));

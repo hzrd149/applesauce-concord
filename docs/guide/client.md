@@ -66,6 +66,10 @@ await client.readPendingDirectInvites(); // incoming Direct Invites
 
 Community messages use keys derived from the community, not the user's signer, so they always decrypt automatically.
 
+Repeated community rekey checks share successful signer decryptions within the session, reducing extension or bunker
+prompts while still checking current authority each time. This bounded memory cache is cleared when the client stops; it
+does not persist across reloads.
+
 Good to know:
 
 - While a Community List on relays stays locked, `start()` waits a few seconds for it before resolving. Unlock during
@@ -178,8 +182,8 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `error$`: the last sync error.
 - `connected$`: whether any relay for this community has an open connection.
 - `status$`: all of the above in one value; its phase becomes `"dissolved"` after dissolution.
-- `syncCoverage$`: finite data-read outcomes keyed by the outer plane author, with epoch, current/history lane, retained
-  count and per-relay outcomes. It is separate from lifecycle and connection status.
+- `syncCoverage$`: finite data-read outcomes keyed by the outer plane author, with epoch, current/history lane,
+  ingestion counts and per-relay outcomes. It is separate from lifecycle and connection status.
 
 The client does not retry an engine in `"error"`. Show `error$` and offer a retry that calls `community.start()`.
 
@@ -235,6 +239,9 @@ Prefer `canModerate$` over combining `canDo` and `standingOf` yourself.
   survive relay or write failures. Check both the outcome and relay details: an error can retain messages, and an empty
   successful relay does not establish coverage of failed peers. `"complete"` describes that finite attempt, not all
   possible history.
+- **Count confirmed retention separately.** Use coverage `ingestion` to distinguish confirmed channel retention,
+  rejected inputs, duplicate wraps and failed routing; these count attempts, not unique messages. The legacy `retained`
+  field counts resolved routing calls, including rejected inputs.
 - **Handle live pressure separately.** Live ingestion bounds pending work and replays overflow from the shared signed
   event store, including locally retained ephemeral wraps. The default in-memory store does not provide crash-durable
   replay, and this spool does not bound total event-store growth.

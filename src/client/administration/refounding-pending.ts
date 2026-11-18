@@ -4,7 +4,9 @@
 // exported from any barrel.
 
 import { isCurrentStaff } from "../../helpers/permissions.ts";
-import type { CommunityState, JoinMaterial } from "../../types.ts";
+import type { RefoundingPlan } from "../../helpers/keys.ts";
+import { resolveEditionPin } from "../../helpers/editions.ts";
+import type { CommunityState, DecodedEvent, JoinMaterial } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import type { PendingRefoundingRecord, PendingRefoundingRefusal } from "./refounding.ts";
 import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
@@ -29,6 +31,8 @@ export interface PreparationView {
   state: CommunityState;
   /** The serialized original seals of every Control head; throws when one is unavailable. */
   originals(): string[];
+  /** Authenticated raw Control evidence from the held tip and its exact predecessor, for missing-data checks. */
+  evidence?(): DecodedEvent[];
 }
 
 /** The request a stored Refounding resumes instead of the caller's, or undefined when it does not record one. */
@@ -93,10 +97,87 @@ export function isLosingRefounding(stored: PendingRefoundingRecord, material: Jo
     material.community_root < stored.plan.next.material.community_root;
 }
 
+/** Whether the exact prepared successor, including its signing capability and origin, is installed (CORD-06 §3). */
+export function isPreparedSuccessor(stored: PendingRefoundingRecord, material: JoinMaterial): boolean {
+  const next = stored.plan.next.material;
+  const fields = [
+    "community_id",
+    "owner",
+    "owner_salt",
+    "community_root",
+    "root_epoch",
+    "control_pk",
+    "control_root",
+  ] as const;
+  return fields.every((field) => material[field] === next[field]) &&
+    (material.prev_root === undefined || material.prev_root === next.prev_root) &&
+    (material.refounder === undefined || material.refounder === next.refounder);
+}
+
+/** A stage whose mandatory coverage and adoption were already checked and persisted. */
+export function isCompletedRefounding(stored: PendingRefoundingRecord, material: JoinMaterial): boolean {
+  return (stored.stage === "mandatory-confirmed" || stored.stage === "adopted" ||
+    stored.stage === "snapshot-attempted") &&
+    isPreparedSuccessor(stored, material);
+}
+
+const preparedChannelSecrets = new WeakMap<RefoundingPlan, ReadonlyMap<string, string>>();
+
+/** Associate verified signed bundle keys with a plan without storing another copy of their plaintext. */
+export function rememberPreparedChannelSecrets(plan: RefoundingPlan, secrets: ReadonlyMap<string, string>): void {
+  preparedChannelSecrets.set(plan, secrets);
+}
+
+/**
+ * Only the exact prepared successor can use the prior material coordinate for fingerprinting. Its verified Control
+ * fold and original seals are still compared against the preparation: compaction carries the same signed heads.
+ */
+export function pendingPreparationFingerprint(
+  stored: PendingRefoundingRecord,
+  view: PreparationView,
+  recipients: readonly string[],
+  legacyPrior?: JoinMaterial,
+): string {
+  const prior = stored.preparation
+    ? (JSON.parse(stored.preparation.fingerprint) as { material: JoinMaterial }).material
+    : legacyPrior;
+  if (!prior) return preparationFingerprint(view, recipients);
+  const successor = isPreparedSuccessor(stored, view.material);
+  let material = view.material;
+  if (successor) {
+    // Only replace rotation-owned fields. A relay or other local membership edit is not our adoption.
+    const {
+      community_root: _root,
+      root_epoch: _epoch,
+      control_pk: _pk,
+      control_root: _control,
+      prev_root: _prev,
+      refounder: _refounder,
+      held_roots: _history,
+      ...local
+    } = material;
+    material = { ...prior, ...local };
+  }
+  const secrets = preparedChannelSecrets.get(stored.plan);
+  if (secrets?.size && (successor || view.material.root_epoch === stored.priorEpoch)) {
+    material = {
+      ...material,
+      channels: material.channels.map((channel) => {
+        const before = prior.channels.find(({ id }) => id === channel.id);
+        return before && channel.name === before.name && channel.epoch === before.epoch + 1 &&
+            channel.key === secrets.get(channel.id) &&
+            channel.held?.some(({ key, epoch }) => key === before.key && epoch === before.epoch)
+          ? before
+          : channel;
+      }),
+    };
+  }
+  return preparationFingerprint({ ...view, material }, recipients);
+}
+
 /**
  * Why `refound()` refuses to finish `stored` at `material` (CORD-06 §3), or undefined when it would resume or recover
- * it. `fingerprint` is read only for a record prepared at the current epoch; undefined means it cannot be computed now,
- * which is not a refusal of the record.
+ * it. An undefined fingerprint means it cannot be computed now, which is not a refusal of the record.
  */
 export function pendingRefoundingRefusal(
   stored: PendingRefoundingRecord,
@@ -104,13 +185,13 @@ export function pendingRefoundingRefusal(
   fingerprint: () => string | undefined,
 ): PendingRefoundingRefusal | undefined {
   if (isLosingRefounding(stored, material)) return undefined;
+  if (isCompletedRefounding(stored, material)) return undefined;
   if (stored.blocked) return "blocked";
-  if (stored.preparation && stored.priorEpoch === material.root_epoch) {
+  const atNext = isPreparedSuccessor(stored, material);
+  if (stored.priorEpoch !== material.root_epoch && !atNext) return "other-epoch";
+  if (stored.preparation) {
     const current = fingerprint();
     if (current !== undefined && stored.preparation.fingerprint !== current) return "preparation-changed";
-  }
-  if (stored.priorEpoch !== material.root_epoch && stored.plan.next.material.root_epoch !== material.root_epoch) {
-    return "other-epoch";
   }
   return undefined;
 }
@@ -124,7 +205,31 @@ export function storedRefoundingRefusal(
     const request = resumedRequest(stored);
     if (!request) return undefined;
     try {
-      return preparationFingerprint(view, refoundingRecipients(view.actor, request));
+      if (stored.preparation && isPreparedSuccessor(stored, view.material)) {
+        const baseline = JSON.parse(stored.preparation.fingerprint) as {
+          originals: string[];
+          support: Array<[string, Array<[number, string]>]>;
+        };
+        const verification = view.state.controlVerification;
+        // A cold successor may have neither compaction nor predecessor Grant history yet. Missing evidence
+        // alone is not grounds to discard the only copy of an authenticated signed operation.
+        const originals = new Set(view.originals());
+        const missing = baseline.originals.filter((seal) => !originals.has(seal));
+        const missingSupport = baseline.support.flatMap(([eid, history]) =>
+          history.filter(([version, hash]) =>
+            !verification?.grantHistory.get(eid)?.some((h) => h.version === version && h.hash === hash)
+          ).map(([version, hash]) => [eid, String(version), hash] as const)
+        );
+        if (missing.length || missingSupport.length) {
+          const events = view.evidence?.() ?? [];
+          const held = new Set(events.map(({ seal }) => JSON.stringify(seal)));
+          if (
+            missing.some((seal) => !held.has(seal)) ||
+            missingSupport.some((pin) => resolveEditionPin(events, [...pin]).kind !== "matched")
+          ) return undefined;
+        }
+      }
+      return pendingPreparationFingerprint(stored, view, refoundingRecipients(view.actor, request));
     } catch {
       // A Control head whose original seal is not held yet is a sync gap, not a refusal of the record.
       return undefined;
@@ -136,8 +241,8 @@ export function storedRefoundingRefusal(
 export interface DiscardRefoundingHost {
   /** The community's stored-Refounding slot. */
   store: Pick<PendingRefoundingStore, "load" | "remove">;
-  /** The community as a preparation is bound to it, read after the record loads. */
-  view(): PreparationView;
+  /** Why the record cannot be resumed, including any required Control acquisition after a cold restore. */
+  refusal(stored: PendingRefoundingRecord): Promise<PendingRefoundingRefusal | undefined>;
   /** Typed diagnostics sink. */
   diagnostics: { report(diagnostic: ConcordDiagnostic): void };
 }
@@ -149,7 +254,7 @@ export interface DiscardRefoundingHost {
 export async function discardRefusedRefounding(host: DiscardRefoundingHost): Promise<boolean> {
   const stored = await host.store.load();
   if (!stored) return false;
-  const reason = storedRefoundingRefusal(stored, host.view());
+  const reason = await host.refusal(stored);
   if (!reason) return false;
   await host.store.remove();
   host.diagnostics.report({

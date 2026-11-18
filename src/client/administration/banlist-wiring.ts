@@ -35,7 +35,7 @@ export interface CommunityBanlistHost {
   /** The stored, unfinished Refounding record, or null when there is none. */
   loadPendingRefounding(): Promise<PendingRefoundingRecord | null>;
   /** Why `refound()` refuses to finish a stored record now, or undefined when it would resume it. */
-  refoundRefusal(stored: PendingRefoundingRecord): PendingRefoundingRefusal | undefined;
+  refoundRefusal(stored: PendingRefoundingRecord): Promise<PendingRefoundingRefusal | undefined>;
   /** Run a Refounding that keeps `keep` and excludes `exclude`. */
   refound(options: { keep: string[]; exclude: string[] }): Promise<RefoundingResult>;
   /** Typed background diagnostics sink. */
@@ -84,7 +84,10 @@ export class CommunityBanlist {
         const stored = await host.loadPendingRefounding();
         if (!stored) return undefined;
         // CORD-06 §3: refound() refuses a blocked record, one from another epoch and one whose preparation changed.
-        if (host.refoundRefusal(stored)) return "blocked";
+        if (await host.refoundRefusal(stored)) return "blocked";
+        // An already-installed successor cannot sever a new target's access, even when the earlier signed
+        // keep list omitted them. Require explicit completion/cleanup before publishing a new ban.
+        if (stored.plan.newEpoch === host.material().root_epoch) return "unknown";
         return stored.preparation?.recipients.map((recipient) => recipient.pubkey.toLowerCase()) ?? "unknown";
       },
       refound: (options) => host.refound(options),

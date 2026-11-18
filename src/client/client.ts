@@ -120,6 +120,7 @@ import type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 import { type ConcordPurgeScheduleOptions, PurgeSchedules } from "./channels/expiration-purge.ts";
 import { DutyScope } from "./runtime/lifecycle.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
+import { RekeyDecryptionCache, rekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 
 /** Debounce window for the opt-in post-sync community-list flush, so a burst of
  *  epoch adoptions (each community catching up as its walk finishes) collapses into
@@ -374,6 +375,7 @@ export class ConcordClient {
    *  (outbox/replaceable churn), so we prompt the user's signer at most once per event id. */
   private readonly autoUnlocked = new Set<string>();
   private readonly decryptionCache: EncryptedContentCache | undefined;
+  private rekeyDecryptions?: RekeyDecryptionCache;
   private started = false;
   private disposed = false; // D-32: dispose() is terminal; start() and list mutations then reject
   private listLifecycle = 0;
@@ -590,7 +592,13 @@ export class ConcordClient {
     this.observedCommunityListId = undefined;
     this.phase$.next("starting");
     this.log("start requested");
-    if (!this.user$.value) this.user$.next(castUser(await this.signer.getPublicKey(), this.eventStore));
+    const pubkey = await this.signer.getPublicKey();
+    if (!live()) return;
+    const user = this.user$.value;
+    if (user && user.pubkey !== pubkey) throw new Error("signer changed accounts; create a new ConcordClient");
+    this.rekeyDecryptions = new RekeyDecryptionCache(this.signer, pubkey);
+    if (!user) this.user$.next(castUser(pubkey, this.eventStore));
+    if (!live()) return;
     if (this.receiver && this.receiver.pubkey !== this.pubkey) {
       throw new Error("giftWrapReceiver belongs to another account");
     }
@@ -652,6 +660,8 @@ export class ConcordClient {
    *  holders stay subscribed to the app-supplied `extraRelays` source; {@link dispose} releases
    *  the rest. A shared `giftWrapReceiver` is never stopped. */
   stop(): void {
+    this.rekeyDecryptions?.dispose();
+    this.rekeyDecryptions = undefined;
     this.listDuties.cancelAll("stop");
     this.listLane?.close(); // cancels its read and clears the read evidence: the next lifecycle completes its own
     this.listLane = undefined;
@@ -1205,6 +1215,7 @@ export class ConcordClient {
       material,
       signer: this.signer,
       pubkey: this.pubkey,
+      [rekeyDecryptionCache]: this.rekeyDecryptions,
       pool: this.pool,
       eventStore: this.eventStore,
       uploader: this.uploader,

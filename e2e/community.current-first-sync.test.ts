@@ -126,6 +126,13 @@ async function sparseEpochFixture(withPredecessor = false, archiveOnlyChannel = 
 
 it("staged archive-only Control reveals epoch-1 chat without projecting its channel into the accepted tip", async () => {
   const f = await sparseEpochFixture(true, true);
+  // Authentic envelope on the archived stream, but a signed binding to the wrong epoch.
+  const wrongEpoch = await bindToChannel(f.archiveChannelId, 3)(
+    await ChatMessageFactory.create("wrong epoch"),
+  );
+  f.database.add(
+    (await wrapForTarget(f.oldKeys, { plane: "channel", channelId: f.archiveChannelId }, f.owner, wrongEpoch)).wrap,
+  );
   const net = gatedTransport(f);
   const store = new EventStore();
   const community = new ConcordCommunity({
@@ -152,7 +159,14 @@ it("staged archive-only Control reveals epoch-1 chat without projecting its chan
       )),
       settle().then(() => undefined),
     ]);
-    expect(coverage?.retained).toBe(1);
+    expect(coverage?.retained).toBe(2); // Compatibility: includes rejected route completions.
+    expect(coverage?.ingestion).toMatchObject({
+      decoded: 2,
+      confirmedRetained: 1,
+      routeRejected: 1,
+      unclassified: 0,
+      routeFailed: 0,
+    });
     expect(
       (await community.rumorStore.getByFilters([{}]))
         .filter((event) => event.tags.some((tag) => tag[0] === "channel" && tag[1] === f.archiveChannelId))
@@ -172,6 +186,63 @@ it("staged archive-only Control reveals epoch-1 chat without projecting its chan
   } finally {
     community.dispose();
     sub.unsubscribe();
+    net.dispose();
+    await community.drain();
+    store.dispose();
+  }
+});
+
+it("a channel write finishing after dissolution is not confirmed by finite coverage", async () => {
+  const f = await sparseEpochFixture();
+  const net = gatedTransport(f);
+  const store = new EventStore();
+  const db = asyncMemoryDatabase();
+  const release = signal<void>();
+  let entered = false;
+  const originalAdd = db.add.bind(db);
+  db.add = async (rumor) => {
+    if (rumor.content === CURRENT) {
+      entered = true;
+      await release.promise;
+    }
+    return originalAdd(rumor);
+  };
+  const community = new ConcordCommunity({
+    material: f.current,
+    signer: f.reader,
+    pubkey: await f.reader.getPublicKey(),
+    pool: net.pool,
+    eventStore: store,
+    storage: memoryStorage(),
+    relays: [RELAY],
+    databaseFactory: (_, plane) => plane === "channels" ? db : undefined,
+    historySync: "off",
+  });
+  const author = f.tipKeys.channels.get(f.channelId)!.pk;
+  try {
+    const started = community.start();
+    await waitFor(() => entered);
+    net.deliver(
+      (await wrapForTarget(
+        f.tipKeys,
+        { plane: "dissolved" },
+        f.owner,
+        await DissolutionFactory.create(f.current.community_id),
+      )).wrap,
+    );
+    await waitFor(() => community.state$.value.dissolved);
+    release.resolve();
+    await waitFor(() => !!community.syncCoverage$.value.get(author)?.ingestion);
+    expect(community.syncCoverage$.value.get(author)).toMatchObject({
+      state: "error",
+      retained: 1,
+      ingestion: { confirmedRetained: 0, routeRejected: 0, unclassified: 1 },
+    });
+    expect((await db.getByFilters({ kinds: [9] })).some((rumor) => rumor.content === CURRENT)).toBe(true);
+    await started;
+  } finally {
+    release.resolve();
+    community.dispose();
     net.dispose();
     await community.drain();
     store.dispose();

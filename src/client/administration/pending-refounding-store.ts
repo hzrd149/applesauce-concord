@@ -7,6 +7,7 @@ import { getEventHash } from "applesauce-core/helpers/event";
 
 import type { PendingRefoundingRecord, PendingRefoundingStage } from "./refounding.ts";
 import { evaluateCommonRelayCoverage } from "./refounding.ts";
+import { rememberPreparedChannelSecrets } from "./refounding-pending.ts";
 import { deriveConcordKeys } from "../../helpers/keys.ts";
 import { baseRekeyGroupKey, channelRekeyGroupKey, type GroupKey } from "../../helpers/crypto.ts";
 import { verifyOwner } from "../../helpers/community.ts";
@@ -383,6 +384,8 @@ async function authenticatePending(
       : !all.accepted && record.stage !== "prepared"
       ? "root-confirmed"
       : record.stage;
+    const authenticatedPlan = { ...plan, next, rekeyKey, channelRekeyKeys: channelKeys.map((c) => c.key) };
+    rememberPreparedChannelSecrets(authenticatedPlan, originalChannelSecrets);
     return {
       ...record,
       ...(protocolRelays ? { protocolRelays } : {}),
@@ -392,7 +395,7 @@ async function authenticatePending(
         ...e,
         acceptedRelays: e.relays.filter((r) => r.status === "accepted").map((r) => r.relay),
       })),
-      plan: { ...plan, next, rekeyKey, channelRekeyKeys: channelKeys.map((c) => c.key) },
+      plan: authenticatedPlan,
     };
   } catch {
     assertCurrent?.();

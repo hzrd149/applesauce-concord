@@ -240,6 +240,10 @@ Good to know:
 - **Call `refound()` again to resume.** Progress is saved in the client's `storage`; if a call fails or the app dies
   partway, the next `refound()` call continues the stored operation (the options you pass are ignored for it). Use
   durable storage, or a crash loses that progress.
+- Receiving your own prepared rotation does not by itself finish the call: `refound()` still confirms its mandatory
+  publications before reporting success, and can resume that same signed operation after a restart.
+- If `banMembers(members, { refound: true })` reports `refounding-pending` after a rotation, finish its saved operation
+  with `refound()` first, then retry the ban so it gets a fresh rotation.
 - If the stored operation can no longer finish (for example community state changed since), `refound()` keeps rejecting.
   Remove it with `community.admin.discardPendingRefounding()`, which resolves `true` when it discarded something, then
   start a new Refounding.

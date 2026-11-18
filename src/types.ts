@@ -527,8 +527,27 @@ export interface ConcordPlaneSyncCoverage {
   state: "syncing" | "complete" | "incomplete" | "error";
   /** Per-relay transport state; an empty successful relay says nothing about failed peers. */
   relays: Readonly<Record<string, { state: string }>>;
-  /** Awaited route completions during this attempt; consumers still apply display eligibility. */
+  /** Legacy count of resolved route calls, including rejections; not a count of retained inputs. */
   retained: number;
+  /** Ingestion counts for this batch, including partial results when available. Not a count of unique messages. */
+  ingestion?: {
+    /** Network arrivals presented for admission, excluding local replay. */
+    arrivals: number;
+    /** Authenticated deliveries, including local replay and deliveries suppressed as duplicates. */
+    decoded: number;
+    /** Deliveries refused by stream kind, envelope, or canonical-store validation before routing. */
+    rejected: number;
+    /** Authenticated deliveries suppressed because the exact wrap was pending or already processed in this batch. */
+    duplicate: number;
+    /** Channel inputs confirmed by their owning store, including inputs that were already present. */
+    confirmedRetained: number;
+    /** Decoded route completions that did not retain the input, for example due to binding or cutoff checks. */
+    routeRejected: number;
+    /** Route completions without confirmation, such as guestbook calls or writes that finished after dissolution. */
+    unclassified: number;
+    /** Route calls that threw, including persistence failures. */
+    routeFailed: number;
+  };
   /** The last attempt failure, if any. */
   error?: unknown;
 }

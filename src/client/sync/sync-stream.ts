@@ -6,16 +6,33 @@ import { concatWith, defer, from, ignoreElements, ReplaySubject, takeUntil } fro
 
 import { BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
+import type { DecodedEvent } from "../../types.ts";
 import { addWrap, createReceiveDecoder } from "./receive.ts";
 import type { SyncContext } from "./sync.ts";
 
-/** Counts distinguish wire receipt, authentication and successful awaited routing. */
+/** Only report outcomes established at the owning route's commit boundary. */
+export type StreamRouteOutcome = "retained" | "rejected" | "unclassified";
+
+/** Internal reporting hook; legacy route callbacks can ignore the third argument. */
+export interface StreamSyncContext extends SyncContext {
+  route: (
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    report?: (outcome: StreamRouteOutcome) => void,
+  ) => void | Promise<void>;
+}
+
+/** Counts distinguish wire receipt, authentication, and awaited routing outcomes. */
 export interface StreamBatch {
   arrivals: number;
   decoded: number;
   rejected: number;
   duplicate: number;
+  /** Resolved route calls, including rejections and unclassified completions. */
   retained: number;
+  confirmedRetained: number;
+  routeRejected: number;
+  unclassified: number;
   persistenceFailed: number;
   cancelled: boolean;
   /** Last observed relay outcomes; a loading/checking state is not completed coverage. */
@@ -67,7 +84,7 @@ export class SyncStreamError extends AggregateError {
  * This is a finite reconciliation job, not a gap-free live subscription or a shared cross-job budget.
  */
 export async function streamAuthorBatch(
-  ctx: SyncContext,
+  ctx: StreamSyncContext,
   authors: string[],
   planes: ReadonlyMap<string, PlaneInfo>,
   limits: StreamLimits = {},
@@ -83,6 +100,9 @@ export async function streamAuthorBatch(
     rejected: 0,
     duplicate: 0,
     retained: 0,
+    confirmedRetained: 0,
+    routeRejected: 0,
+    unclassified: 0,
     persistenceFailed: 0,
     cancelled: false,
     relays: {},
@@ -104,8 +124,11 @@ export async function streamAuthorBatch(
   let bytes = 0;
   let tail = Promise.resolve();
   // Keep failure metadata bounded too; counters retain the total.
-  let writeError: unknown;
-  let transportError: unknown;
+  let writeError: { cause: unknown } | undefined;
+  let transportError: { cause: unknown } | undefined;
+  const recordTransportError = (cause: unknown) => {
+    transportError ??= { cause };
+  };
   const stop = () => {
     stopped = true;
     stop$.next();
@@ -152,7 +175,7 @@ export async function streamAuthorBatch(
     }
     const size = new TextEncoder().encode(JSON.stringify(event)).byteLength;
     if (pending.size >= maxPending || size > maxBytes - bytes) {
-      transportError ??= new SyncIngressOverflow("Sync ingress limit reached; drain and retry reconciliation");
+      recordTransportError(new SyncIngressOverflow("Sync ingress limit reached; drain and retry reconciliation"));
       stop();
       return null;
     }
@@ -167,12 +190,16 @@ export async function streamAuthorBatch(
     tail = tail.then(async () => {
       try {
         // Do not discard admitted work on cancellation: settlement is the cleanup barrier.
-        await ctx.route(accepted.info, accepted.decoded);
+        let outcome: StreamRouteOutcome | undefined;
+        await ctx.route(accepted.info, accepted.decoded, (reported) => outcome = reported);
         completed.add(canonical.id);
         result.retained++;
+        if (outcome === "retained") result.confirmedRetained++;
+        else if (outcome === "rejected") result.routeRejected++;
+        else result.unclassified++;
       } catch (error) {
         result.persistenceFailed++;
-        writeError ??= error;
+        writeError ??= { cause: error };
       } finally {
         pending.delete(canonical.id);
         bytes -= size;
@@ -236,7 +263,7 @@ export async function streamAuthorBatch(
       });
       // Attach events too: status-only use makes this loader buffer every event in pendingEvents.
       const events = events$.pipe(takeUntil(stop$)).subscribe({
-        error: (error) => transportError ??= error,
+        error: recordTransportError,
       });
       try {
         await new Promise<void>((resolve) => {
@@ -246,14 +273,16 @@ export async function streamAuthorBatch(
               if (!status.done) return;
               const outcomes = Object.values(status.relays);
               if (outcomes.length && !outcomes.some((relay) => relay.state === "complete")) {
-                transportError ??= new AggregateError(
-                  outcomes.map((relay) => relay.error ?? new Error(`Sync relay ${relay.relay} was ${relay.state}`)),
-                  "History synchronization failed: no relay completed",
+                recordTransportError(
+                  new AggregateError(
+                    outcomes.map((relay) => relay.error ?? new Error(`Sync relay ${relay.relay} was ${relay.state}`)),
+                    "History synchronization failed: no relay completed",
+                  ),
                 );
               }
             },
             error: (error) => {
-              transportError ??= error;
+              recordTransportError(error);
               resolve();
             },
             complete: resolve,
@@ -272,7 +301,7 @@ export async function streamAuthorBatch(
   }
   if (transportError || writeError) {
     throw new SyncStreamError(
-      [transportError, writeError].filter((error) => error !== undefined),
+      [...(transportError ? [transportError.cause] : []), ...(writeError ? [writeError.cause] : [])],
       result,
     );
   }

@@ -13,7 +13,7 @@ import { channelEpochOf, deriveConcordKeys, wrapForTarget } from "../../../helpe
 import { bindToChannel } from "../../../operations/channel.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import type { SyncContext } from "../sync.ts";
-import { streamAuthorBatch, SyncIngressOverflow } from "../sync-stream.ts";
+import { streamAuthorBatch, type StreamSyncContext, SyncIngressOverflow, SyncStreamError } from "../sync-stream.ts";
 
 function gate<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -104,6 +104,71 @@ it("routes healthy relay arrivals durably before a stalled relay completes", asy
     expect(store.getEvent(wraps[0].id)?.id).toBe(wraps[0].id);
   } finally {
     stalled.complete();
+    store.dispose();
+  }
+});
+
+it("distinguishes confirmed retention, route rejection and unclassified legacy completion", async () => {
+  const { ctx, store, wraps, author, planes } = await fixture();
+  for (const wrap of wraps) store.add(wrap);
+  const reporting: StreamSyncContext = {
+    ...ctx,
+    route: (_info, event, report) => {
+      if (event.rumor.content === "one") report?.("retained");
+      if (event.rumor.content === "two") report?.("rejected");
+    },
+  };
+  try {
+    expect(await streamAuthorBatch(reporting, [author], planes)).toMatchObject({
+      arrivals: 0,
+      decoded: 3,
+      retained: 3,
+      confirmedRetained: 1,
+      routeRejected: 1,
+      unclassified: 1,
+      rejected: 0,
+      duplicate: 0,
+      persistenceFailed: 0,
+      complete: true,
+    });
+  } finally {
+    store.dispose();
+  }
+});
+
+for (const cause of [undefined, null, false, 0]) {
+  it(`rejects the batch when routing throws ${String(cause)}`, async () => {
+    const { ctx, store, wraps, author, planes } = await fixture();
+    store.add(wraps[0]);
+    ctx.route = () => {
+      throw cause;
+    };
+    try {
+      const error: unknown = await streamAuthorBatch(ctx, [author], planes).catch((error) => error);
+      expect(error).toBeInstanceOf(SyncStreamError);
+      expect((error as SyncStreamError).errors).toEqual([cause]);
+      expect((error as SyncStreamError).batch).toMatchObject({
+        retained: 0,
+        persistenceFailed: 1,
+        complete: false,
+      });
+    } finally {
+      store.dispose();
+    }
+  });
+}
+
+it("preserves a falsy top-level transport failure", async () => {
+  const { ctx, store, author, planes } = await fixture();
+  ctx.pool.filterRelays = () => {
+    throw undefined;
+  };
+  try {
+    const error: unknown = await streamAuthorBatch(ctx, [author], planes).catch((error) => error);
+    expect(error).toBeInstanceOf(SyncStreamError);
+    expect((error as SyncStreamError).errors).toEqual([undefined]);
+    expect((error as SyncStreamError).batch.complete).toBe(false);
+  } finally {
     store.dispose();
   }
 });

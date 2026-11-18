@@ -7,6 +7,7 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { from, lastValueFrom, of } from "rxjs";
 import { ConcordClient } from "../client.ts";
 import { memoryStorage } from "../storage/key-value/memory.ts";
+import { fakeRelayPool } from "./test-utils.ts";
 
 it("client creates isolated infrastructure with only a signer and closes its pool on disposal", () => {
   const signer = new PrivateKeySigner();
@@ -82,5 +83,46 @@ it("client preserves supplied store loader with either an owned or shared pool",
       client.dispose();
     }
     expect(eventStore.eventLoader).toBe(loader);
+  }
+});
+
+it("client restart retires the old rekey session and refuses a changed signer account", async () => {
+  const first = new PrivateKeySigner();
+  const second = new PrivateKeySigner();
+  let active = first;
+  const eventStore = new EventStore();
+  const client = new ConcordClient({
+    signer: {
+      getPublicKey: () => active.getPublicKey(),
+      signEvent: (event) => active.signEvent(event),
+      get nip44() {
+        return active.nip44;
+      },
+    },
+    eventStore,
+    pool: fakeRelayPool().pool,
+    storage: memoryStorage(),
+    relays: ["wss://fake"],
+    watchDirectInvites: false,
+  });
+  try {
+    await client.start();
+    const { decrypt } = client["rekeyDecryptions"]!.reader().nip44!;
+    const sender = await second.getPublicKey();
+    const ciphertext = await second.nip44.encrypt(client.pubkey, "test plaintext");
+    expect(await decrypt(sender, ciphertext)).toBe("test plaintext");
+    client.stop();
+    await expect(decrypt(sender, ciphertext)).rejects.toThrow("session retired");
+    active = second;
+    await expect(client.start()).rejects.toThrow("signer changed accounts");
+    expect(client.phase$.value).toBe("idle");
+    expect(client["rekeyDecryptions"]).toBeUndefined();
+    active = first;
+    await client.start();
+    expect(client.phase$.value).toBe("ready");
+    expect(await client["rekeyDecryptions"]!.reader().nip44!.decrypt(sender, ciphertext)).toBe("test plaintext");
+  } finally {
+    client.dispose();
+    eventStore.dispose();
   }
 });

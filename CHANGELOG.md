@@ -4,6 +4,8 @@
 
 ### Added
 
+- Community `syncCoverage$` includes ingestion counts separating confirmed channel retention, rejected inputs, duplicate
+  wraps and routing failures.
 - Client and engine `historySync` options default to background message backfill with an `"off"` opt-out, while
   community `syncCoverage$` reports per-author data-plane outcomes after storage writes settle, independently of live
   readiness.
@@ -27,6 +29,10 @@
 
 ### Fixed
 
+- `admin.refound()` recognizes its own received rotation and resumes pending publication without mistaking that progress
+  for a competing state change.
+- Community rekey checks reuse successful signer decryptions within the client session without reusing authority
+  decisions.
 - Channel `messages$` and `lastMessage$` suppress equivalent updates while preserving message, edit and visibility
   changes.
 - Background history can recover messages from channels that were public in a held epoch without changing the current

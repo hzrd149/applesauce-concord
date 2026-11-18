@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
+import { spy } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 import { EventMemory, EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
@@ -300,18 +301,49 @@ it("multi-epoch startup: an old 1-to-2 rotation must not displace the independen
   }
 });
 
-it("multi-epoch startup: follows verified rotations from epoch 1 through epoch 2 to split epoch 3", async () => {
+it("multi-epoch startup: selection and transition revalidation decrypt each base blob once", async () => {
   const f = await fixture(true, true);
   const net = transport(f.database);
-  const opened = await open({ ...f, current: f.oldKeys.material }, net);
+  const decrypt = spy(f.reader.nip44, "decrypt");
+  const seed = { ...f, current: f.oldKeys.material };
+  const opened = await open(seed, net);
+  const revalidate = opened.community["startupTransitionsCurrent"].bind(opened.community);
+  const revalidated = new Set<number>();
+  opened.community["startupTransitionsCurrent"] = (transitions) => {
+    for (const transition of transitions) revalidated.add(transition.material.root_epoch);
+    return revalidate(transitions);
+  };
+  let restarted: Awaited<ReturnType<typeof open>> | undefined;
   try {
     await opened.community.start();
     await expectTip(opened.community, f.generalId);
     expect(opened.community.material.control_pk).toBe(f.current.control_pk);
     expect(opened.community.material.control_root).toBeUndefined();
     expect(net.active()).toBe(0);
+    expect(revalidated).toEqual(new Set([2, 3]));
+    expect(decrypt.calls).toHaveLength(2);
+    expect(new Set(decrypt.calls.map(({ args }) => args[1])).size).toBe(2);
+
+    const select = opened.community["selectRootRekey"].bind(opened.community);
+    let predecessorRead = false;
+    opened.community["selectRootRekey"] = (...args) => {
+      if (args[3]?.root_epoch === 3) predecessorRead = true;
+      return select(...args);
+    };
+    await opened.community["readRootRotation"]();
+    expect(predecessorRead).toBe(true);
+    expect(decrypt.calls).toHaveLength(2);
+
+    opened.dispose();
+    restarted = await open(seed, net);
+    await restarted.community.start();
+    await expectTip(restarted.community, f.generalId);
+    // A new standalone engine does not reuse the retired engine's plaintext.
+    expect(decrypt.calls).toHaveLength(4);
   } finally {
     opened.dispose();
+    restarted?.dispose();
+    decrypt.restore();
   }
 });
 
