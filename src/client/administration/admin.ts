@@ -5,6 +5,7 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 
 import { EditionFactory } from "../../factories/control.ts";
+import { getEventHash } from "applesauce-core/helpers/event";
 import { assertByteCap, DESCRIPTION_MAX_BYTES, NAME_MAX_BYTES } from "../../helpers/caps.ts";
 import {
   aclLocator,
@@ -15,10 +16,11 @@ import {
   syncLocator,
   tenureLocator,
 } from "../../helpers/crypto.ts";
-import { MAX_PAUSE_SECONDS, PAUSE_SIGNAL_ID } from "../../helpers/control.ts";
+import { foldControl, MAX_PAUSE_SECONDS, PAUSE_SIGNAL_ID } from "../../helpers/control.ts";
 import { computeEditionHash } from "../../helpers/editions.ts";
 import {
   canActOn,
+  communityChannelPermissions,
   compareRanks,
   hasPerm,
   isStaffPermissionMask,
@@ -43,6 +45,11 @@ import { parseRosterJson, readRosterId, readTenureEntries } from "../../helpers/
 import { readEditionWire } from "../../helpers/edition-wire.ts";
 import { editionBinding, writersLocator } from "../../helpers/crypto.ts";
 import { buildWritersAppend } from "../../helpers/writers.ts";
+import {
+  deleteSealedChannelMetadataV2,
+  parseChannelMetadataV2,
+  sealChannelMetadataV2,
+} from "../../helpers/channel-metadata-v2.ts";
 import { stateTargetSupportReady } from "../../helpers/authority-support.ts";
 import {
   type BlobPointer,
@@ -75,6 +82,8 @@ export interface CreateChannelOptions {
   /** How the channel is presented (CORD-03 §2). `"forum"` writes `"view": "forum"`; `"chat"` or omitted writes no
    *  view, since chat is the default when absent. Any other value throws a `TypeError` before a key is minted. */
   view?: ChannelViewMode;
+  /** Category where this channel is filed; a new public channel also inherits its policy. */
+  category?: string;
 }
 
 /** Optional protection for one edition publish against a head that moves across its asynchronous steps. */
@@ -117,6 +126,8 @@ export interface ConcordCommunityAdminOptions {
    *  gate authority, and each edit patches the entity's current value. Never
    *  subscribed — the reactive surface lives on the community. */
   state: () => CommunityState;
+  /** Committed key material, including freshly minted keys not yet named by a Control edition. */
+  material?: () => JoinMaterial;
   /** The logged-in user's hex pubkey. */
   pubkey: string;
   /** Media uploader (encrypt + upload). Required to set community images. */
@@ -135,6 +146,8 @@ export interface ConcordCommunityAdminOptions {
    *  key that never reaches `material` is lost on reload. A returned promise is
    *  awaited, so a failed save rejects `createChannel` before anything is published. */
   mintChannelKey: (channelId: string, name: string) => void | Promise<void>;
+  /** Reconcile access transitions after a Roles v2 policy write. */
+  reconcileAccess?: (before: CommunityState) => Promise<void>;
 }
 
 /**
@@ -162,7 +175,7 @@ export class ConcordCommunityAdmin {
   /** The community's current material, read fresh each time — a Refounding replaces it,
    *  and a cached copy would address the previous epoch. */
   private get material(): JoinMaterial {
-    return this.opts.state().material;
+    return this.opts.material?.() ?? this.opts.state().material;
   }
 
   /** The community id as bytes, for the locator hashes entity coordinates derive from. */
@@ -260,7 +273,7 @@ export class ConcordCommunityAdmin {
       if (!channel || !entry || writersLocator(this.communityIdBytes, channel) !== eid) {
         throw new Error("invalid Writers ledger");
       }
-      const prior = state.controlVerification?.writerLedgers?.get(channel)?.authorizedHead;
+      const prior = state.controlVerification?.writerLedgers?.get(channel)?.head;
       const expected = buildWritersAppend(this.material.community_id, channel, this.pubkey, Date.now(), entry, prior);
       if (expected.content !== content) throw new Error("Writers ledger must append to its current head");
     }
@@ -440,6 +453,8 @@ export class ConcordCommunityAdmin {
     required: boolean | string = false,
     guard: EditionGuard = {},
   ): Promise<void> {
+    this.assertWrite(vsk, eid, content);
+    if (this.opts.state().everyone) await this.prepareReduction(vsk, eid, content);
     // Unset until the edition is built; then the hash of this call's own edition, which becomes the head once
     // the optimistic local echo is folded and must not read as a moved head.
     const own: { hash?: string } = {};
@@ -472,7 +487,15 @@ export class ConcordCommunityAdmin {
     this.assertWrite(vsk, eid, content);
     const marked = !!this.opts.state().everyone || vsk >= VSK.ROLE_V2;
     const communityId = marked ? this.material.community_id : undefined;
-    const rumor = await EditionFactory.create({ vsk, eid, version, prevHash: prior?.hash, content, vac, communityId });
+    const draft = await EditionFactory.create({ vsk, eid, version, prevHash: prior?.hash, content, vac, communityId });
+    const rumor = vsk === VSK.WRITERS
+      ? {
+        ...draft,
+        created_at: Math.floor(
+          Math.max(Date.now(), (JSON.parse(content) as { ledger: { at: number }[] }).ledger.at(-1)!.at) / 1000,
+        ),
+      }
+      : draft;
     own.hash = computeEditionHash({
       vsk,
       eid,
@@ -483,6 +506,53 @@ export class ConcordCommunityAdmin {
     });
     assertCurrent();
     this.assertWrite(vsk, eid, content);
+    const affectsPolicy = state.everyone &&
+      (vsk === VSK.ROLE_V2 || vsk === VSK.GRANT || vsk === VSK.ACL || vsk === VSK.CHANNEL_SYNC);
+    if (affectsPolicy) {
+      const before = this.opts.state();
+      const verification = before.controlVerification;
+      if (!verification || verification.incomplete || verification.suspended.size > 0) {
+        throw new Error("channel policy mutation requires settled Control evidence");
+      }
+      const candidate = {
+        ...rumor,
+        pubkey: this.pubkey,
+        created_at: rumor.created_at ?? Math.floor(Date.now() / 1000),
+      };
+      const id = getEventHash(candidate);
+      const decoded = {
+        rumor: { ...candidate, id },
+        author: this.pubkey,
+        wrapId: id,
+        sealKind: 20014,
+        ms: candidate.created_at * 1000,
+      };
+      const preview = foldControl(
+        [
+          ...[...verification.heads.values()].map((entry) => entry.edition),
+          ...(verification.compactionSupport ?? []).map((entry) => entry.edition),
+          decoded,
+        ],
+        before.material,
+        verification,
+      );
+      if (preview.controlVerification?.heads.get(eid)?.hash !== own.hash) {
+        throw new Error("proposed Control change does not stand under the verified policy");
+      }
+      for (const channel of before.channels) {
+        if (
+          !channel.private ||
+          before.material.channels.some((held) => held.id === channel.channel_id && /^[a-f0-9]{64}$/.test(held.key))
+        ) continue;
+        const members = new Set([...before.members, ...before.grants.keys(), ...preview.grants.keys()]);
+        const changes = [...members].some((member) => {
+          const previous = communityChannelPermissions(before, channel.channel_id, member);
+          const next = communityChannelPermissions(preview, channel.channel_id, member);
+          return previous === undefined || next === undefined || ((previous ^ next) & PERM.VIEW_CHANNEL) !== 0n;
+        });
+        if (changes) throw new Error("cannot change private channel readership without the channel key");
+      }
+    }
     if (required) {
       if (!this.opts.publishRequired) {
         throw new Error("required publication is not configured: publishRequired is needed for this stage");
@@ -491,6 +561,31 @@ export class ConcordCommunityAdmin {
       await this.opts.publishRequired(rumor, assertCurrent, stage);
     } else {
       await this.opts.publish(rumor, assertCurrent);
+    }
+    if (affectsPolicy || (state.everyone && vsk === VSK.CHANNEL)) await this.opts.reconcileAccess?.(state);
+  }
+
+  private async prepareReduction(vsk: number, eid: string, content: string): Promise<void> {
+    const state = this.opts.state();
+    if (vsk === VSK.GRANT) {
+      const grant = JSON.parse(content) as Grant;
+      if (state.grants.get(grant.member)?.some((id) => !grant.role_ids.includes(id))) {
+        await this.sealTenure(grant.member, state.banlist.has(grant.member));
+      }
+    } else if (vsk === VSK.ROLE_V2 && eid !== everyoneLocator(this.communityIdBytes)) {
+      const before = state.roles.find((role) => role.role_id === eid);
+      const after = readRankedRole(JSON.parse(content), eid);
+      if (!before?.rank || !after || before.deleted) return;
+      if (
+        after.deleted || (after.rank && after.rank > before.rank) ||
+        !hasPerm(BigInt(after.permissions), BigInt(before.permissions))
+      ) {
+        for (const [member, ids] of state.grants) if (ids.includes(eid)) await this.sealTenure(member);
+      }
+    } else if (vsk === VSK.BANLIST) {
+      for (const member of JSON.parse(content) as string[]) {
+        if (!state.banlist.has(member)) await this.sealTenure(member, true);
+      }
     }
   }
 
@@ -548,7 +643,24 @@ export class ConcordCommunityAdmin {
     if (isPrivate) await this.opts.mintChannelKey(channelId, name);
     const content: Record<string, unknown> = { name, private: isPrivate };
     if (options.view === "forum") content.view = "forum";
-    await this.publishEdition(VSK.CHANNEL, channelId, JSON.stringify(content));
+    if (options.category) content.category = options.category;
+    if (isPrivate && this.opts.state().everyone) {
+      const held = this.material.channels.find((key) => key.id === channelId);
+      if (!held) throw new Error("missing newly minted private channel key");
+      await this.publishEdition(
+        VSK.CHANNEL,
+        channelId,
+        sealChannelMetadataV2({
+          channel: channelId,
+          epoch: held.epoch,
+          key: hexToBytes(held.key),
+          fields: { ...content, creator: this.pubkey },
+        }),
+      );
+    } else await this.publishEdition(VSK.CHANNEL, channelId, JSON.stringify(content));
+    if (!isPrivate && options.category && this.opts.state().everyone) {
+      await this.setChannelSync(channelId, options.category);
+    }
     return channelId;
   }
 
@@ -560,8 +672,77 @@ export class ConcordCommunityAdmin {
   async deleteChannel(channelId: string): Promise<void> {
     const ch = this.opts.state().channels.find((c) => c.channel_id === channelId);
     if (!ch) return;
+    const prior = this.selectedHead(channelId);
+    const descriptor = prior && parseChannelMetadataV2(
+      { vsk: prior.vsk, eid: prior.eid, prevHash: prior.prevHash },
+      prior.edition.rumor.content,
+    );
+    if (descriptor?.form === "sealed") {
+      await this.publishEdition(VSK.CHANNEL, channelId, deleteSealedChannelMetadataV2(descriptor));
+      return;
+    }
     const { channel_id: _channel_id, ...rest } = ch;
     await this.publishEdition(VSK.CHANNEL, channelId, JSON.stringify({ ...rest, deleted: true }));
+  }
+
+  /** Patch current channel presentation without exposing private metadata. */
+  async editChannel(
+    channelId: string,
+    changes: { name?: string; category?: string; position?: string; topic?: string; view?: string },
+  ): Promise<void> {
+    const state = this.opts.state();
+    const current = state.channels.find((channel) => channel.channel_id === channelId);
+    const head = this.selectedHead(channelId);
+    if (!current || !head) throw new Error("unknown channel");
+    const name = changes.name ?? current.name;
+    assertByteCap(name, NAME_MAX_BYTES, "Channel name");
+    if (!name) throw new Error("Channel name cannot be empty");
+    const descriptor = parseChannelMetadataV2(
+      { vsk: head.vsk, eid: head.eid, prevHash: head.prevHash },
+      head.edition.rumor.content,
+    );
+    const guard = { expectedHead: head.hash };
+    if (state.everyone && current.private) {
+      if (descriptor?.form === "sealed" && current.metadataReadable !== true) {
+        throw new Error("cannot edit private metadata that could not be read");
+      }
+      const held = this.material.channels.find((key) => key.id === channelId);
+      if (!held) throw new Error("missing private channel key");
+      const {
+        channel_id: _id,
+        private: _private,
+        deleted: _deleted,
+        sealedEpoch: _epoch,
+        metadataReadable: _readable,
+        ...fields
+      } = current;
+      await this.publishGuardedEdition(
+        VSK.CHANNEL,
+        channelId,
+        sealChannelMetadataV2({
+          channel: channelId,
+          epoch: held.epoch,
+          key: hexToBytes(held.key),
+          prevHash: head.hash,
+          fields: { ...fields, ...changes, name },
+        }),
+        false,
+        guard,
+      );
+    } else {
+      await this.publishGuardedEdition(
+        VSK.CHANNEL,
+        channelId,
+        JSON.stringify({
+          ...descriptor?.fields,
+          ...changes,
+          name,
+          private: current.private,
+        }),
+        false,
+        guard,
+      );
+    }
   }
 
   /**
@@ -720,11 +901,17 @@ export class ConcordCommunityAdmin {
       return head ? `${head.vsk}:${head.version}:${head.hash}:${head.edition.rumor.id}` : undefined;
     };
     const heads = new Map([...coordinates].map((id) => [id, headIdentity(id)]));
+    const prepared: { content?: string } = {};
     const check = () => {
       this.assertWrite(VSK.GRANT, eid, content);
       if (
         fields.some((field, index) => this.material[field] !== material[index]) ||
-        [...heads].some(([id, identity]) => headIdentity(id) !== identity)
+        [...heads].some(([id, identity]) => {
+          if (headIdentity(id) === identity) return false;
+          const head = this.selectedHead(id);
+          return !(id === eid && prepared.content && head?.edition.author === this.pubkey &&
+            head.edition.rumor.content === prepared.content);
+        })
       ) throw new Error("staff Grant delivery state changed during preparation");
     };
     const vac = await this.vacFor(this.pubkey);
@@ -736,7 +923,11 @@ export class ConcordCommunityAdmin {
     check();
     if (!controlWrap) throw new Error("split staff Grant control root delivery is unavailable");
     grant.control_wrap = controlWrap;
-    await this.publishGuardedEdition(VSK.GRANT, eid, JSON.stringify(grant), false, { check });
+    prepared.content = JSON.stringify(grant);
+    await this.publishGuardedEdition(VSK.GRANT, eid, prepared.content, false, {
+      check,
+      expectedHead: this.selectedHead(eid)?.hash ?? null,
+    });
   }
 
   /** Activate Roles v2 as the owner, carrying existing Roles and private-channel grants forward (CORD-04 §2). */

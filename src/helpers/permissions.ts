@@ -86,7 +86,7 @@ export function resolveStanding(
     const role = roles.get(id);
     if (!role || role.deleted) continue; // a deleted role confers nothing
     permissions |= parsePermissions(role.permissions);
-    if (role.position !== undefined && role.position < position) position = role.position;
+    if (role.rank === undefined && role.position !== undefined && role.position < position) position = role.position;
     if (role.rank !== undefined && (rank === undefined || role.rank < rank)) rank = role.rank;
   }
   return { permissions, position, ...(rank !== undefined ? { rank } : {}), isOwner: false, roleIds };
@@ -234,7 +234,7 @@ export function vacVerifier(
       if (!verification || verification.communityId !== state.material.community_id) return false;
       const eid = grantLocator(hexToBytes(state.material.community_id), rotator);
       if (
-        vac[0]?.toLowerCase() !== eid || !/^[1-9][0-9]*$/.test(vac[1]) ||
+        vac[0]?.toLowerCase() !== eid || !/^(0|[1-9][0-9]*)$/.test(vac[1]) ||
         !/^[0-9a-f]{64}$/i.test(vac[2])
       ) return false;
       if (state.everyone) {
@@ -271,4 +271,26 @@ export function vacVerifier(
       return false;
     }
   };
+}
+
+/** Authority for Channel key rotation, including the Roles v2 BAN path (CORD-06 §3). */
+export function channelRotationAuthority(state: CommunityState, target?: string): (actor: string) => boolean {
+  const manage = refoundAuthority(state, PERM.MANAGE_CHANNELS);
+  return (actor) =>
+    refoundAuthority(
+      state,
+      !state.everyone || manage(actor) ? PERM.MANAGE_CHANNELS : PERM.BAN,
+      target,
+    )(actor);
+}
+
+/** Verify the current Channel rotator's citation under the same permission used for its rank check. */
+export function channelRotationVac(
+  state: CommunityState,
+): (actor: string, citation: [string, string, string] | undefined) => boolean {
+  return (actor, citation) =>
+    vacVerifier(
+      state,
+      !state.everyone || refoundAuthority(state, PERM.MANAGE_CHANNELS)(actor) ? PERM.MANAGE_CHANNELS : PERM.BAN,
+    )(actor, citation);
 }

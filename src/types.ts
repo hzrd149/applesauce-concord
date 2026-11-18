@@ -191,6 +191,8 @@ export interface DecodedEvent {
   /** The verified seal event — retained for CORD-06 compaction (re-wrapping a
    *  plaintext control seal into a new epoch). Absent on cache-rehydrated events. */
   seal?: NostrEvent;
+  /** Exact read capability selected for a restricted writer stream with several retained read epochs. */
+  readSource?: { address: string; epoch: number; beforeMs?: number };
 }
 
 /** An encrypted media reference: where the blob lives plus the key to read it. */
@@ -590,6 +592,10 @@ export interface CommunityState {
   channelSync?: ReadonlyMap<string, string>;
   /** Channel and category scopes with unsettled permission evidence. */
   suspendedChannelPolicy?: ReadonlySet<string>;
+  /** Current-epoch moderation decisions; use their time bounds to decide whether a timeout is active. */
+  timeouts?: ReadonlyMap<string, import("./helpers/guestbook-policy.ts").GuestbookTimeout>;
+  /** Current-epoch nickname decisions, including clears. */
+  nicknames?: ReadonlyMap<string, import("./helpers/guestbook-policy.ts").GuestbookNickname>;
   /** Each member's granted role ids — the folded vsk 3 entities, keyed by member pubkey. */
   grants: Map<string, string[]>; // member -> role_ids
   /** Banned members; they are barred from rejoining, not merely removed. */

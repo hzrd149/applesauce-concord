@@ -24,12 +24,14 @@ import {
   controlKeyFor,
   controlSignerGroupKey,
   dissolvedGroupKey,
+  editionBinding,
   epochKeyCommitment,
   guestbookGroupKey,
 } from "./crypto.ts";
 import type { ControlKey, GroupKey } from "./crypto.ts";
 import { channelKeyFor } from "./community.ts";
 import { type EditionPin, type EditionPinResult, resolveEditionPin } from "./editions.ts";
+import { readEditionWire } from "./edition-wire.ts";
 import {
   base64ToBytes,
   buildRekeyRumors,
@@ -46,11 +48,19 @@ import {
   rekeyLocator,
   ROOT_SCOPE_HEX,
 } from "./rekey.ts";
-import type { BaseRekeyMaterial } from "./rekey.ts";
+import type { BaseRekeyMaterial, RekeyRotationSet } from "./rekey.ts";
 import { giftWrap, rewrapSeal, sealRumor, toRumor, wrapSeal } from "../operations/gift-wrap.ts";
 import { buildSnapshotFactories } from "../factories/guestbook.ts";
-import { PLAINTEXT_SEAL_KIND } from "./gift-wrap.ts";
-import { isCurrentStaff, refoundAuthority, vacVerifier } from "./permissions.ts";
+import { getSealRumor, PLAINTEXT_SEAL_KIND } from "./gift-wrap.ts";
+import {
+  channelRotationAuthority,
+  channelRotationVac,
+  communityChannelPermissions,
+  isCurrentStaff,
+  refoundAuthority,
+  vacVerifier,
+} from "./permissions.ts";
+import { NICKNAME_KIND, timedGuestbookDraft, TIMEOUT_KIND } from "./guestbook-policy.ts";
 import { PERM } from "../types.ts";
 import type {
   ChannelKey,
@@ -107,7 +117,7 @@ export interface PlaneInfo {
   /** Owner committed to by the community identity. */
   owner?: string;
   /** Which plane this stream pubkey addresses. */
-  type: "control" | "guestbook" | "channel" | "dissolved" | "rekey";
+  type: "control" | "guestbook" | "channel" | "dissolved" | "rekey" | "channel-access" | "channel-bootstrap";
   /** The NIP-44 conversation key that opens wraps at this address. */
   convKey: Uint8Array;
   /** The channel this address belongs to, for `channel` planes and
@@ -120,6 +130,14 @@ export interface PlaneInfo {
   /** For a retired root's channel planes: unix seconds after which a message sealed there is dropped (the rotation's
    *  publish time, {@link HeldKeyEntry.retired_at}). */
   retiredAt?: number;
+  /** On writer-address reads, the independently signed writer epoch (CORD-03 §1). */
+  writerEpoch?: number;
+  /** The actual ordinary read plane whose conversation key opened a writer wrap. */
+  readAddress?: string;
+  /** Exclusive cutoff for a historical public channel converted to private (CORD-03 §2). */
+  beforeMs?: number;
+  /** Candidate held read keys for a retired writer window whose ledger does not name the read root. */
+  writerReads?: readonly { address: string; epoch: number; convKey: Uint8Array; beforeMs?: number }[];
 }
 
 /**
@@ -427,7 +445,10 @@ export async function wrapForTarget(
   // wrap it onto the plane.
   const { created_at: boundAt, ...template } = rumor;
   const msTag = template.tags.find((tag) => tag[0] === "ms")?.[1];
-  const keepBound = boundAt !== undefined && Number.isSafeInteger(boundAt) && parseMs(msTag) !== null;
+  const writerEdition = target.plane === "control" && template.kind === 3308 &&
+    template.tags.some(([name, value]) => name === "vsk" && value === "18");
+  const keepBound = boundAt !== undefined && Number.isSafeInteger(boundAt) &&
+    (parseMs(msTag) !== null || writerEdition);
   const draft = { ...template, created_at: keepBound ? boundAt : unixNow() };
   const ready = target.plane === "channel"
     ? stampMessageExpiration(draft, opts.messageExpiration, opts.ephemeral)
@@ -595,6 +616,7 @@ export async function buildRefounding(
   assertBaseRotationSupported(keys.material);
   if (!signer.nip44) throw new Error("this signer can't rotate keys (NIP-44 unsupported)");
   const { material } = keys;
+  const heads = [...opts.heads];
   const coordinate = (
     value: JoinMaterial,
   ) => [value.community_id, value.owner, value.community_root, value.root_epoch, value.control_pk, value.control_root];
@@ -605,17 +627,58 @@ export async function buildRefounding(
     opts.state.controlVerification?.incomplete ||
     (opts.state.controlVerification?.activation && opts.state.controlVerification.suspended.size > 0)
   ) throw new Error("refounding aborted: unresolved Control evidence");
+  const verification = opts.state.controlVerification;
+  if (opts.state.everyone) {
+    if (!verification?.activation || verification.communityId !== material.community_id) {
+      throw new Error("refounding aborted: missing verified Roles v2 Control");
+    }
+    const binding = editionBinding(hexToBytes(material.community_id));
+    const expected = new Set(
+      [...verification.heads.values(), ...(verification.compactionSupport ?? [])]
+        .map((head) => `${head.edition.author}:${head.edition.rumor.id}:${head.hash}`),
+    );
+    for (const input of heads) {
+      const wire = readEditionWire(input, binding);
+      const original = input.seal && getSealRumor(input.seal, keys.control.convKey);
+      if (
+        !wire || !input.seal || !original || original.id !== input.rumor.id || original.pubkey !== input.author ||
+        !expected.delete(`${input.author}:${input.rumor.id}:${wire.hash}`)
+      ) throw new Error("refounding aborted: invalid or unexpected Control original");
+    }
+    if (expected.size) throw new Error("refounding aborted: incomplete Control compaction input");
+  }
   if (!refoundAuthority(opts.state)(opts.self) || !vacVerifier(opts.state, PERM.BAN)(opts.self, opts.vac)) {
     throw new Error("missing current verified refounding authority");
   }
   if (
-    opts.channelRekeys?.length && (!refoundAuthority(opts.state, PERM.MANAGE_CHANNELS)(opts.self) ||
-      !vacVerifier(opts.state, PERM.MANAGE_CHANNELS)(opts.self, opts.vac))
+    opts.channelRekeys?.length && (!channelRotationAuthority(opts.state)(opts.self) ||
+      !channelRotationVac(opts.state)(opts.self, opts.vac))
   ) {
     throw new Error("missing current verified bundled channel authority");
   }
   const recipients = [...new Set(opts.recipients)];
   if (!recipients.includes(opts.self)) throw new Error("refounding recipients must include self");
+  if (opts.state.everyone && opts.self !== material.owner) {
+    const protectedMembers = [material.owner, ...opts.state.grants.keys()].filter((member) =>
+      !refoundAuthority(opts.state, PERM.BAN, member)(opts.self)
+    );
+    if (protectedMembers.some((member) => !recipients.includes(member))) {
+      throw new Error("refounding would omit a member this rotator cannot remove");
+    }
+  }
+  if (opts.state.everyone) {
+    for (const entry of opts.channelRekeys ?? []) {
+      const held = material.channels.find((channel) => channel.id === entry.channel.id);
+      if (
+        !held || held.key !== entry.channel.key || held.epoch !== entry.channel.epoch ||
+        !opts.state.channels.some((channel) => channel.channel_id === held.id && channel.private) ||
+        entry.recipients.some((recipient) =>
+          !recipients.includes(recipient) ||
+          ((communityChannelPermissions(opts.state, held.id, recipient) ?? 0n) & PERM.VIEW_CHANNEL) === 0n
+        )
+      ) throw new Error("refounding cannot deliver a private channel key outside current entitlement");
+    }
+  }
   signer = guardedSigner(signer, opts.self, opts.assertCurrent);
   if (await signer.getPublicKey() !== opts.self) throw new Error("refounding signer does not match actor");
   const oldRoot = hexToBytes(material.community_root);
@@ -682,7 +745,7 @@ export async function buildRefounding(
   }, Math.floor(Date.now() / 1000));
   const newControl = next.control;
   const compactionWraps: NostrEvent[] = [];
-  for (const head of opts.heads) {
+  for (const head of heads) {
     // CORD-06 §3: "If the Refounder cannot reliably fold all Control events, the
     // Refounding must be aborted." A non-plaintext or un-rewrappable head can't be
     // safely compacted into the new epoch — abort (throw) BEFORE any wraps are
@@ -706,6 +769,25 @@ export async function buildRefounding(
   for (const factory of buildSnapshotFactories(recipients, bytesToHex(generateSecretKey()))) {
     const wrap = await giftWrap(newGuestbook.sk, newGuestbook.convKey, signer)(await factory);
     snapshotWraps.push(wrap);
+  }
+  if (opts.state.everyone) {
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    for (const timeout of opts.state.timeouts?.values() ?? []) {
+      if (
+        timeout.until <= nowSeconds ||
+        !vacVerifier(opts.state, PERM.MODERATE_MEMBERS)(opts.self, opts.vac, timeout.member)
+      ) continue;
+      const draft = timedGuestbookDraft(TIMEOUT_KIND, timeout.member, "", opts.vac, timeout.from * 1000, timeout.until);
+      snapshotWraps.push(await giftWrap(newGuestbook.sk, newGuestbook.convKey, signer)(draft));
+    }
+    for (const nickname of opts.state.nicknames?.values() ?? []) {
+      if (
+        nickname.member === nickname.edition.author || !recipients.includes(nickname.member) ||
+        !vacVerifier(opts.state, PERM.MANAGE_NICKNAMES)(opts.self, opts.vac, nickname.member)
+      ) continue;
+      const draft = timedGuestbookDraft(NICKNAME_KIND, nickname.member, nickname.name, opts.vac, nickname.edition.ms);
+      snapshotWraps.push(await giftWrap(newGuestbook.sk, newGuestbook.convKey, signer)(draft));
+    }
   }
 
   opts.assertCurrent?.();
@@ -803,6 +885,8 @@ export async function readRekey(
   ) => boolean | RotationAuthorityOutcome,
   /** Already-held next epoch, anchored to this community/owner proof and predecessor. */
   heldNext?: JoinMaterial,
+  /** Current verified state for mandatory protected recipients in a Roles v2 base rotation. */
+  roster?: CommunityState,
 ): Promise<RekeyOutcome> {
   if (!signer.nip44) return { kind: "none" };
   const retained: ValidatedRekeyCandidate[] = [];
@@ -870,6 +954,17 @@ export async function readRekey(
       retained,
       canRemoveSelf,
       verifyVac,
+      validRecipients: roster?.everyone
+        ? (set) => {
+          if (set.rotator === roster.material.owner) return true;
+          const recipients = [roster.material.owner, ...roster.grants.keys()].filter((member) =>
+            member !== set.rotator && !refoundAuthority(roster, PERM.BAN, member)(set.rotator)
+          );
+          return recipients.every((member) =>
+            !!findBlob(set, rekeyLocator(set.rotator, member, ROOT_SCOPE_HEX, set.newEpoch))
+          );
+        }
+        : undefined,
     },
     rekeyEvents,
     isAuthorized,
@@ -1005,6 +1100,7 @@ interface ScopedHeld {
     rotator: string,
     vac: [string, string, string] | undefined,
   ) => boolean | RotationAuthorityOutcome;
+  validRecipients?: (set: RekeyRotationSet) => boolean;
 }
 
 type ScopedRekeyOutcome =
@@ -1074,6 +1170,10 @@ async function readRekeyScoped(
     }
     if (!set.complete) {
       diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "incomplete" });
+      continue;
+    }
+    if (held.validRecipients && !held.validRecipients(set)) {
+      diagnostics.push({ candidateId: set.candidateId, status: "rejected", reason: "unauthorized" });
       continue;
     }
     const continuity = checkContinuity(set, heldEpoch, held.heldKey);

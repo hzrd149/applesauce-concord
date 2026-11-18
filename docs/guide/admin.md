@@ -48,15 +48,18 @@ client re-checks authority when it folds those editions, so nothing a relay retu
 
 ## Roles and rank
 
-- A role has a name, a position, a permission mask and a scope (whole server, or one channel).
-- **Position is rank, and lower is more senior.** The owner sits at position 0 and holds every bit; no role can take
-  position 0.
-- A member's standing is the union of their roles' bits and the lowest position among those roles. A member with no
-  roles has no bits and the lowest possible rank.
-- A non-owner can only create or edit roles strictly below their own position.
-- A deleted role still shows in `roles$` with `deleted: true` but grants nothing.
-- A channel-scoped role only marks who should read a private channel. It hands out no key: you still deliver keys with
-  `grantChannelAccess` and remove them with `rotateChannel`.
+Roles v2 follows the
+[pinned Concord specification](https://github.com/concord-protocol/concord/tree/e28efe0ae4e41eb635df29932c93b58ca84cac72).
+Owners can call `await community.admin.activateRolesV2()` after all their members upgrade. Activation is permanent:
+older clients cannot follow staff decisions after the change. Existing Roles retain their identities, and existing
+channel-scoped access is carried into channel overwrites.
+
+- Roles v2 compares rank keys bytewise, with lower ranks more senior. The owner is always first and a roleless member is
+  always last. Peers cannot act on one another.
+- Standing combines the bits from a member's Roles with `@everyone`; only higher Roles can support ranked changes.
+- A deleted Roles v2 Role is a permanent tombstone and grants nothing.
+- Legacy communities still use numeric positions and optional channel scope until their owner activates Roles v2. Check
+  `community.state$.value.everyone` to choose the appropriate editor.
 
 ## The strict rank rule
 
@@ -80,9 +83,9 @@ library checks it before publishing, and every receiving client checks it again 
 
 Use the snapshot form in event handlers and the `$` form in render paths, so a role change re-renders gated controls.
 
-- `standingOf(member)` / `standing$(member)`: a member's bits, position, owner flag and role ids.
-- `canDo(perm, targetPosition?)` / `can$(perm, targetPosition?)`: you hold `perm` and outrank the position (by default
-  "I hold this bit").
+- `standingOf(member)` / `standing$(member)`: a member's bits, rank key (legacy position), owner flag and role ids.
+- `canDo(perm, targetRank?)` / `can$(perm, targetRank?)`: you hold `perm` and outrank the rank key or legacy position
+  (by default "I hold this bit").
 - `canModerate$(member, perm)`: you hold `perm`, strictly outrank `member`, and `member` is not you.
 - `community.admin.hasPerm(member, perm, targetPosition?)`: the same check for any member.
 
@@ -138,16 +141,22 @@ community.admin.grantChannelAccess(mods, alice); // send the private channel's k
 community.admin.deleteChannel(general); // permanent; the id is never reused
 ```
 
-There is no rename method. Messaging in channels is covered in [messaging](./messaging), and invite links that include
-private channels in [invites](./invites).
+Use `editChannel` to rename or move a channel. On Roles v2, use `createCategory` and `setChannelSync` to share a
+category's access rules, and `setChannelOverwrite` to allow or deny bits for everyone, one Role or one member.
+`community.channelPermissions(channelId, member)` resolves policy; confirm local accessibility separately before
+offering private reads or writes. Access changes trigger key delivery or rotation. Restricted posting also needs a
+writer key and certificate.
+
+Messaging in channels is covered in [messaging](./messaging), and invite links that include private channels in
+[invites](./invites).
 
 ## Manage roles and grants
 
 All of these need `MANAGE_ROLES` and respect the rank rule:
 
 ```ts
-const admin = await community.admin.createRole("Admin", 10, ADMIN_PERMS);
-const mod = await community.admin.createRole("Moderator", 20, PERM.KICK | PERM.MANAGE_ROLES | PERM.MANAGE_MESSAGES);
+const admin = await community.admin.createRole("Admin", "V", ADMIN_PERMS);
+const mod = await community.admin.createRole("Moderator", "W", PERM.KICK | PERM.MANAGE_ROLES | PERM.MANAGE_MESSAGES);
 
 community.admin.grantRoles(alice, [admin]);
 community.admin.editRole(mod, { permissions: newMask.toString() }); // editRole takes the mask as a decimal string
@@ -275,10 +284,9 @@ sync. See [invites](./invites).
 
 ## Publish raw plane rumors
 
-For documents the admin surface does not cover, build a rumor yourself and publish it with
-`community.publishToPlane({ plane: "control" }, rumor)` (or `"guestbook"`, or `{ plane: "channel", channelId }`); it
-seals, wraps and publishes for you. Folds apply the same authority rules to whatever you publish this way. For channel
-content prefer `sendEvent`. See [entrypoints](../reference/entrypoints) for building a rumor by hand.
+Use `community.admin` for Roles v2 Control writes so the library can verify authority and perform required key or
+standing changes. `publishToPlane` still accepts legacy Control drafts and Guestbook or Chat drafts; for channel content
+prefer `sendEvent`. See [entrypoints](../reference/entrypoints) for building a rumor by hand.
 
 ## See also
 

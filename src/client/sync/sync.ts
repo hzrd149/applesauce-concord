@@ -600,6 +600,7 @@ async function syncEpochWithAttempt(
       canRemoveSelf,
       verifyVac,
       heldNext,
+      state,
     );
     diagnostics = outcome.diagnostics;
     if (outcome.kind === "none" && outcome.retainedMaterial) {
@@ -631,6 +632,8 @@ async function syncEpochWithAttempt(
       state.channels,
       canRemoveSelf,
       verifyVac,
+      undefined,
+      state,
     );
     diagnostics = outcome.diagnostics;
     if (outcome.kind === "none" && outcome.retainedMaterial) {

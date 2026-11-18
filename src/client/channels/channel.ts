@@ -3,6 +3,7 @@ import type { EventTemplate, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import {
   BehaviorSubject,
+  combineLatest,
   defer,
   distinctUntilChanged,
   map,
@@ -73,8 +74,13 @@ export class ConcordChannel {
       shareReplay({ bufferSize: 1, refCount: true }),
     );
     this.accessible$ = this.metadata$.pipe(map((metadata) => metadata?.accessible ?? false), distinctUntilChanged());
-    this.messages$ = this.timeline$().pipe(
-      map((rumors) => channelMessages(id, rumors)),
+    this.messages$ = combineLatest([this.timeline$(), community.state$]).pipe(
+      map(([rumors]) =>
+        channelMessages(id, rumors).map((message) => {
+          const collapsed = community.messageCollapseReason(id, message.rumor, message.edit);
+          return collapsed ? { ...message, collapsed } : message;
+        })
+      ),
       distinctUntilChanged(sameChannelMessages),
       // Drop the last projection on both ref-count teardown and community disposal.
       share({ connector: () => new ReplaySubject<ConcordChannelMessage[]>(1) }),

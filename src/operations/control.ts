@@ -11,14 +11,33 @@ import { editionBinding } from "../helpers/crypto.ts";
 /** Fill an edition rumor's content + edition-machinery tags (CORD-04). */
 export function includeEdition(input: EditionInput): EventOperation {
   if (input.vsk >= 13 && !input.communityId) throw new Error("this edition kind requires a community binding");
+  if (input.communityId) {
+    const binding = editionBinding(hexToBytes(input.communityId));
+    if (
+      !/^[0-9a-f]{64}$/i.test(input.communityId) || !/^[0-9a-f]{64}$/i.test(input.eid) ||
+      !Number.isSafeInteger(input.version) || input.version < 1 ||
+      (input.prevHash !== undefined && !/^[0-9a-f]{64}$/i.test(input.prevHash))
+    ) throw new Error("invalid marked edition headers");
+    return async (draft) => ({
+      ...draft,
+      content: input.content,
+      tags: [
+        ["vsk", String(input.vsk)],
+        ["eid", input.eid.toLowerCase()],
+        ["ev", String(input.version)],
+        ...(input.prevHash ? [["ep", input.prevHash.toLowerCase()]] : []),
+        ...(input.vac ? [["vac", input.vac[0].toLowerCase(), input.vac[1], input.vac[2].toLowerCase()]] : []),
+        ["eh", "2"],
+        ["eb", binding],
+      ],
+    });
+  }
   const tags = modifyPublicTags(
     setSingletonTag(["vsk", String(input.vsk)]),
     setSingletonTag(["eid", input.eid]),
     setSingletonTag(["ev", String(input.version)]),
     input.prevHash ? setSingletonTag(["ep", input.prevHash]) : undefined,
     input.vac ? addNameValueTag(["vac", ...input.vac], false) : undefined,
-    input.communityId ? setSingletonTag(["eh", "2"]) : undefined,
-    input.communityId ? setSingletonTag(["eb", editionBinding(hexToBytes(input.communityId))]) : undefined,
   );
   return async (draft) => ({ ...(await tags(draft)), content: input.content });
 }

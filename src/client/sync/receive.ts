@@ -4,6 +4,7 @@ import { getExpirationTimestamp } from "applesauce-core/helpers/expiration";
 import { unixNow } from "applesauce-core/helpers/time";
 import { isRumorExpired } from "../../helpers/expiration.ts";
 import { CONTROL_KIND, isDissolution } from "../../helpers/control.ts";
+import { checkChatBinding } from "../../helpers/chat.ts";
 import {
   decodeWrap,
   ENCRYPTED_SEAL_KIND,
@@ -30,6 +31,23 @@ export function decodeReceivedWrap(event: NostrEvent, info: PlaneInfo): DecodedE
     // structuredClone strips symbol caches; decoding must also use the verified bytes.
     const wire = structuredClone(event);
     if (!verifyWrappedEvent(wire)) return null;
+    if (info.type === "channel" && info.writerEpoch !== undefined && info.writerReads?.length) {
+      for (const read of info.writerReads) {
+        const decoded = decodeWrap(wire, read.convKey);
+        if (
+          decoded?.sealKind !== ENCRYPTED_SEAL_KIND || isRumorExpired(decoded.rumor) ||
+          (read.beforeMs !== undefined && decoded.ms >= read.beforeMs) ||
+          !checkChatBinding(decoded.rumor.tags, info.channelId!, read.epoch) ||
+          !decoded.rumor.tags.some(([tag, epoch]) => tag === "wepoch" && epoch === String(info.writerEpoch))
+        ) continue;
+        return {
+          ...decoded,
+          wrapAuthor: wire.pubkey,
+          readSource: { address: read.address, epoch: read.epoch, beforeMs: read.beforeMs },
+        };
+      }
+      return null;
+    }
     const decoded = decodeWrap(wire, info.convKey);
     const plaintext = info.type === "control" || info.type === "dissolved";
     if (!decoded || decoded.sealKind !== (plaintext ? PLAINTEXT_SEAL_KIND : ENCRYPTED_SEAL_KIND)) return null;
@@ -43,6 +61,7 @@ export function decodeReceivedWrap(event: NostrEvent, info: PlaneInfo): DecodedE
         !isDissolution(decoded.rumor, { community_id: info.communityId, owner: info.owner }))
     ) return null;
     if (info.type === "channel" && isRumorExpired(decoded.rumor)) return null;
+    if (info.type === "channel" && info.beforeMs !== undefined && decoded.ms >= info.beforeMs) return null;
     // A retired root's rotation time is a hard cutoff: holding the old key must not let an excluded member keep
     // posting into it (Armada drops these too).
     if (info.type === "channel" && info.retiredAt !== undefined && decoded.rumor.created_at > info.retiredAt) {
@@ -96,6 +115,9 @@ export function createReceiveDecoder(): (event: NostrEvent, info: PlaneInfo) => 
         info.channelId,
         info.epoch,
         info.retiredAt,
+        info.writerEpoch,
+        info.beforeMs,
+        info.writerReads?.map((read) => [read.address, read.epoch, read.beforeMs, [...read.convKey]]),
         Array.from(info.convKey),
       ]);
       if (cache.has(key)) {

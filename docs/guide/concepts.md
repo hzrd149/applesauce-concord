@@ -99,11 +99,14 @@ Concord separates reading from writing:
 
 The rules:
 
-- A role has a position and a set of permission bits (`PERM`). A grant gives a member a set of roles.
-- Lower position means more authority. The owner is position 0, holds every permission and cannot be removed.
+- A role has a rank and a set of permission bits (`PERM`). A grant gives a member a set of roles.
+- Roles v2 uses rank keys; legacy Roles use numeric positions. Lower means more authority. The owner holds every
+  permission and cannot be removed.
 - To act on someone you need the permission bit **and** a strictly better rank than them. Peers cannot act on each
   other, and nobody can act on themselves.
 - Authority must trace back to the owner, and a demoted admin's old grants stop counting.
+- Roles v2 can preserve specific past decisions when a member loses authority without letting that member sign new ones
+  using their old standing.
 
 A ban is cooperative: honest clients ignore the banned member, but that member keeps their keys until a Refounding. See
 [Administration](./admin).

@@ -38,6 +38,9 @@ export interface EditionInput {
 
 /** Compute an edition's hash — what the next edition's `ep` will cite. */
 export function computeEditionHash(input: Omit<EditionInput, "vac">): string {
+  if ((input.communityId !== undefined || input.vsk >= 13) && !input.signer) {
+    throw new Error("the marked edition hash requires the signer");
+  }
   return editionHash(
     hexToBytes(input.eid),
     input.version,

@@ -55,7 +55,13 @@ import {
   parseChannelSync,
 } from "./channel-sync.ts";
 import { type CategoryDocument, parseCategory, projectCategories } from "./categories.ts";
-import { foldWritersLedger, parseWritersEdition, type WritersEdition, type WritersLedgerState } from "./writers.ts";
+import {
+  extendsWritersEdition,
+  foldWritersLedger,
+  parseWritersEdition,
+  type WritersEdition,
+  type WritersLedgerState,
+} from "./writers.ts";
 import { openChannelMetadataV2, parseChannelMetadataV2 } from "./channel-metadata-v2.ts";
 import type { EditionPin } from "./editions.ts";
 import { readEditionWire, readEditionWire64 } from "./edition-wire.ts";
@@ -801,7 +807,11 @@ function foldControlMode(
     // A re-wrap changes neither authority nor identity. Pick its retained seal
     // canonically so delivery order cannot choose the compaction source.
     const duplicate = retained.get(identity);
-    if (!duplicate || edition.source.wrapId < duplicate.edition.source.wrapId) retained.set(identity, c);
+    if (
+      !duplicate || (edition.source.seal && !duplicate.edition.source.seal) ||
+      (!!edition.source.seal === !!duplicate.edition.source.seal &&
+        edition.source.wrapId < duplicate.edition.source.wrapId)
+    ) retained.set(identity, c);
   }
   const candidates = [...retained.values()].sort((a, b) =>
     entityKey(a.edition).localeCompare(entityKey(b.edition)) || candidateOrder(a, b)
@@ -1117,6 +1127,7 @@ function foldControlMode(
   }
   const suspended = new Set<string>();
   const removals = new Map<string, VerifiedControlHead>();
+  const appliedDocuments = new Map<string, Candidate>();
   const writerLedgers = new Map<string, WritersLedgerState>();
   const compactionSupport = new Map<string, VerifiedControlHead>();
   const policyGaps = new Set<string>();
@@ -1171,7 +1182,7 @@ function foldControlMode(
     if (c.pin && c.pin[0] !== eid) return false;
     const actorGrant = selected.get(currentGrantKey(c.edition.author))?.edition;
     const stated = c.pin && BigInt(c.pin[1]);
-    if (actorGrant && stated !== undefined && stated !== 0n && !suspended.has(eid)) {
+    if (actorGrant && stated !== undefined && !suspended.has(eid)) {
       const actual = BigInt(actorGrant.version);
       if (actual > stated || (actual === stated && c.pin![2] === actorGrant.selfHash)) return true;
     }
@@ -1465,7 +1476,12 @@ function foldControlMode(
           nowMs: Date.now(),
           authorize: (edition) => eligible.some((entry) => entry.writers === edition),
           floor: continuity?.writerLedgers?.get(channel),
-          isCompacted: (edition) => material.root_epoch > 0 && edition.source.wrapAuthor === address,
+          isCompacted: (edition) =>
+            material.root_epoch > 0 && edition.source.wrapAuthor === address &&
+            eligible.some((next) =>
+              next.writers?.source.wrapAuthor === address &&
+              extendsWritersEdition(edition, next.writers)
+            ),
           isVoided: (edition) =>
             banlist.has(edition.source.author) &&
             !entries.some((entry) => entry.writers === edition && sealsFor(entry).length),
@@ -1607,6 +1623,25 @@ function foldControlMode(
         winner = anchor;
       }
       selected.set(key, winner);
+      if (
+        v2 && (winner.edition.vsk === VSK.METADATA || winner.edition.vsk === VSK.CHANNEL ||
+          winner.edition.vsk === VSK.CATEGORY)
+      ) {
+        const hasValue = (candidate: Candidate) => !!(candidate.metadata || candidate.channel || candidate.category);
+        if (hasValue(winner)) appliedDocuments.set(key, winner);
+        else {
+          let prev = winner.edition.prev;
+          for (let version = winner.edition.version - 1; prev && version > 0; version--) {
+            const parent = node.candidates.find((p) => p.edition.version === version && p.edition.selfHash === prev);
+            if (!parent) break;
+            if (eligible.includes(parent) && hasValue(parent)) {
+              appliedDocuments.set(key, parent);
+              break;
+            }
+            prev = parent.edition.prev;
+          }
+        }
+      }
       if (winner.acl && suspended.has(winner.edition.eid)) policyGaps.add(winner.acl.scope);
       if (winner.sync) {
         const precursor = syncPair(winner)[1];
@@ -1645,6 +1680,7 @@ function foldControlMode(
           byVersion.set(c.edition.version, [...(byVersion.get(c.edition.version) ?? []), c]);
         }
         let standingList = new Set<string>();
+        let appliedBanlist: Candidate | undefined;
         for (const version of [...byVersion.keys()].sort((a, b) => a - b)) {
           const group = byVersion.get(version)!.sort((a, b) =>
             compareRanks(rankOf(a.edition), rankOf(b.edition)) ||
@@ -1652,15 +1688,19 @@ function foldControlMode(
           );
           const editor = version === winner.edition.version
             ? winner
-            : group.find((c) => !standingList.has(c.edition.author));
-          if (!editor || standingList.has(editor.edition.author)) continue;
-          const next = new Set(editor.values!.filter((target) => entitled(editor, target)));
+            : group.find((c) => !standingList.has(c.edition.author) || (v2 && sealsFor(c).length));
+          if (!editor || (standingList.has(editor.edition.author) && !(v2 && sealsFor(editor).length))) continue;
+          const next = new Set(
+            editor.values!.filter((target) => entitled(editor, target)).slice(0, v2 ? 500 : Infinity),
+          );
           for (const target of next) {
             bannedAt.set(target, Math.max(bannedAt.get(target) ?? 0, editor.edition.source.rumor.created_at));
           }
-          for (const target of standingList) if (!entitled(editor, target)) next.add(target);
+          if (!v2) { for (const target of standingList) if (!entitled(editor, target)) next.add(target); }
           standingList = next;
+          appliedBanlist = editor;
         }
+        if (v2 && appliedBanlist) selected.set(key, appliedBanlist);
         for (const target of standingList) banlist.add(target);
       }
       if (winner.channel?.deleted) removals.set(winner.edition.eid, verified(winner));
@@ -1682,7 +1722,7 @@ function foldControlMode(
   const channelSync = new Map<string, string>();
   const claims = new Map<string, number>();
   for (const c of selected.values()) claims.set(c.edition.eid, (claims.get(c.edition.eid) ?? 0) + 1);
-  for (const [, c] of [...selected].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [key, c] of [...selected].sort(([a], [b]) => a.localeCompare(b))) {
     if (
       (c.edition.vsk === VSK.CHANNEL || c.edition.vsk === VSK.CATEGORY) && (claims.get(c.edition.eid) ?? 0) > 1
     ) continue;
@@ -1699,12 +1739,13 @@ function foldControlMode(
       activation = { witness: verified(c), ...(legacy !== undefined ? { legacy } : {}) };
       everyone = { permissions: c.everyone.permissions, ...(legacy !== undefined ? { legacy } : {}) };
     }
-    if (c.metadata) metadata = c.metadata;
+    const applied = appliedDocuments.get(key) ?? c;
+    if (applied.metadata) metadata = applied.metadata;
     if (c.signal) {
       pause = { ...c.signal, since: c.edition.source.rumor.created_at, by: c.edition.author };
     }
-    if (c.channel && !c.channel.deleted) channels.push(c.channel);
-    if (c.category) categories.push(c.category);
+    if (applied.channel && !applied.channel.deleted) channels.push(applied.channel);
+    if (applied.category) categories.push(applied.category);
     if (c.acl && !suspended.has(c.edition.eid)) {
       const entries = channelOverwrites.get(c.acl.scope) ?? [];
       entries.push(c.acl);
