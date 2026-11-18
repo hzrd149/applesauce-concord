@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-11-18
+
 ### Added
 
 - Community and channel `editMessage` and `replyToThread` accept custom emoji definitions, including thread reply

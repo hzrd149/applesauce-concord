@@ -1,6 +1,6 @@
 {
   "name": "@applesauce/concord",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "description": "A reactive Concord protocol client and toolkit for building end-to-end-encrypted Nostr communities.",
   "exports": {
