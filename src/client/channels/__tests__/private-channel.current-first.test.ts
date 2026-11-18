@@ -339,6 +339,142 @@ it("abandons prepared current-root delivery proof when the root changes during p
   }
 });
 
+it("a fork policy rejects cached and late losing-root exclusions while accepting a canonical predecessor Rekey", async () => {
+  const f = await fixture();
+  const losing = bytesToHex(new Uint8Array(32).fill(27));
+  const canonical = bytesToHex(new Uint8Array(32).fill(28));
+  const material = {
+    ...f.material,
+    held_roots: [{ epoch: 2, key: losing }, { epoch: 1, key: canonical }],
+  };
+  let authorityMaterial = material;
+  const excludes = await buildChannelRekey(material, f.channel, f.signer, {
+    self: f.pubkey,
+    recipients: [],
+    priorRoot: losing,
+  });
+  const late = await buildChannelRekey(material, f.channel, f.signer, {
+    self: f.pubkey,
+    recipients: [],
+    priorRoot: losing,
+  });
+  const next = await buildChannelRekey(material, f.channel, f.signer, {
+    self: f.pubkey,
+    recipients: [f.pubkey],
+    priorRoot: canonical,
+    newKey: new Uint8Array(32).fill(29),
+  });
+  const store = new RumorStore();
+  const eventStore = new EventStore();
+  const authorityChanges = new Subject<void>();
+  const requested: string[][] = [];
+  let canRemove = false;
+  let considered = 0;
+  let removed = 0;
+  const engine = new ConcordPrivateChannel({
+    ...f,
+    channelKey: f.channel,
+    material: () => material,
+    authorityMaterial: () => authorityMaterial,
+    store,
+    eventStore,
+    pool: pool([], requested),
+    relays: ["wss://fake"],
+    isAuthorized: (author) => author === f.pubkey,
+    canRemoveSelf: () => {
+      considered++;
+      return canRemove;
+    },
+    onRemoved: () => {
+      removed++;
+    },
+    authorityChanges,
+    historySync: "off",
+  });
+  try {
+    await engine.start();
+    engine.ingest(await f.wrap(f.channel, "retained chat"));
+    for (const wrap of excludes.rekeyWraps) engine.ingest(wrap);
+    await engine.drain();
+    expect(considered).toBeGreaterThan(0); // The losing set really reached the engine's retained authority evidence.
+    const before = considered;
+    authorityMaterial = { ...material, held_roots: [{ epoch: 1, key: canonical }] };
+    canRemove = true;
+    authorityChanges.next();
+    requested.length = 0;
+    await engine.refreshForCommunityEpoch();
+    for (const wrap of late.rekeyWraps) engine.ingest(wrap);
+    await engine.drain();
+    expect(considered).toBe(before);
+    expect(removed).toBe(0);
+    expect(requested.some((authors) => authors.includes(excludes.rekeyWraps[0].pubkey))).toBe(false);
+    expect(engine.phase$.value).toBe("live");
+    for (const wrap of next.rekeyWraps) engine.ingest(wrap);
+    await engine.drain();
+    expect(engine.epoch$.value).toBe(next.newEpoch);
+    expect(removed).toBe(0);
+    expect(store.getTimeline([{}]).map((row) => row.content)).toEqual(["retained chat"]);
+  } finally {
+    engine.dispose();
+    await engine.drain();
+    authorityChanges.complete();
+    store.dispose();
+    eventStore.dispose();
+  }
+});
+
+it("restarts an in-flight forward read when its root becomes read-only", async () => {
+  const f = await fixture();
+  const losing = bytesToHex(new Uint8Array(32).fill(30));
+  const material = { ...f.material, held_roots: [{ epoch: 1, key: losing }] };
+  let authorityMaterial = material;
+  const next = await buildChannelRekey(material, f.channel, f.signer, {
+    self: f.pubkey,
+    recipients: [f.pubkey],
+    newKey: new Uint8Array(32).fill(31),
+  });
+  const losingSource = deriveChannelKeys(material, f.channel).nextRekey[1].key.pk;
+  const entered = gate();
+  let cancelled = false;
+  const store = new RumorStore();
+  const eventStore = new EventStore();
+  const engine = new ConcordPrivateChannel({
+    ...f,
+    channelKey: f.channel,
+    material: () => material,
+    authorityMaterial: () => authorityMaterial,
+    store,
+    eventStore,
+    pool: pool(next.rekeyWraps, [], (authors) => {
+      if (!authors.includes(losingSource)) return;
+      return new Observable(() => {
+        entered.resolve();
+        return () => {
+          cancelled = true;
+        };
+      });
+    }),
+    relays: ["wss://fake"],
+    isAuthorized: () => true,
+    historySync: "off",
+  });
+  try {
+    const starting = engine.start();
+    await entered.promise;
+    authorityMaterial = { ...material, held_roots: [] };
+    await engine.refreshForCommunityEpoch();
+    await starting;
+    expect(cancelled).toBe(true);
+    expect(engine.epoch$.value).toBe(next.newEpoch);
+    expect(engine.phase$.value).toBe("live");
+  } finally {
+    engine.dispose();
+    await engine.drain();
+    store.dispose();
+    eventStore.dispose();
+  }
+});
+
 it("installs restored cutoffs before standalone persistent history can be read, even with history off", async () => {
   const f = await legacyEdge();
   const channelKey = { ...f.channel, held: [{ epoch: f.prior.epoch, key: f.prior.key, retired_at: 50 }] };

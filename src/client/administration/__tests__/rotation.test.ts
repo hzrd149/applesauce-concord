@@ -47,6 +47,64 @@ describe("RotationCoordinator", () => {
     expect(h.adopted).toEqual([high, low]);
   });
 
+  it("uses the installed replacement branch's height latch for later adjacent siblings", async () => {
+    const sibling = { key: Uint8Array.of(6) };
+    const higher = { key: Uint8Array.of(7) };
+    const h = harness([
+      { kind: "adopt", epoch: 3, next: sibling },
+      { kind: "adopt", epoch: 3, next: sibling },
+      { kind: "adopt", epoch: 3, next: higher },
+    ]);
+    h.coordinator.latch(3, Uint8Array.of(4));
+    h.coordinator.notify();
+    await h.coordinator.idle();
+    expect(h.adopted).toEqual([]);
+    h.coordinator.replaceLatch(3, Uint8Array.of(8));
+    h.coordinator.notify();
+    await h.coordinator.idle();
+    h.coordinator.notify();
+    await h.coordinator.idle();
+    expect(h.adopted).toEqual([sibling]);
+  });
+
+  it("does not restore a displaced latch from an in-flight adoption callback", async () => {
+    const old = { key: Uint8Array.of(4) };
+    const later = { key: Uint8Array.of(6) };
+    const outcomes: RotationOutcome<Next>[] = [
+      { kind: "adopt", epoch: 3, next: old },
+      { kind: "adopt", epoch: 3, next: later },
+    ];
+    let finish!: () => void;
+    let started!: () => void;
+    const adopting = new Promise<void>((resolve) => started = resolve);
+    const blocked = new Promise<void>((resolve) => finish = resolve);
+    const accepted: Next[] = [];
+    using coordinator = new RotationCoordinator<Next>({
+      scopeId: "root",
+      read: () => Promise.resolve(outcomes.shift() ?? { kind: "none" }),
+      keyOf: (next) => next.key,
+      adopt: async (next) => {
+        if (next === old) {
+          started();
+          await blocked;
+        }
+        accepted.push(next);
+      },
+      remove: () => {},
+      onFatal: (error) => {
+        throw error;
+      },
+    });
+    coordinator.notify();
+    await adopting;
+    coordinator.replaceLatch(3, Uint8Array.of(8));
+    finish();
+    await coordinator.idle();
+    coordinator.notify();
+    await coordinator.idle();
+    expect(accepted).toEqual([old, later]);
+  });
+
   for (const reason of PARKED_REASONS) {
     it(`fetches and reevaluates a parked ${reason} candidate`, async () => {
       const h = harness([

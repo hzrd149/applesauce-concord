@@ -73,6 +73,7 @@ export class RotationCoordinator<T> {
   private readonly reportedConflicts = new Set<string>();
   private queued = false;
   private disposed = false;
+  private replacementRevision = 0;
   readonly diagnostics$: Observable<RotationDiagnostic>;
   private readonly diagnostics: Subject<RotationDiagnostic>;
 
@@ -103,6 +104,12 @@ export class RotationCoordinator<T> {
     if (shouldAdoptRotation(this.latches.get(epoch), key)) this.latches.set(epoch, key);
   }
 
+  /** @internal Re-anchor same-epoch comparison after a guarded correction changed its authenticated parent. */
+  replaceLatch(epoch: number, key: Uint8Array): void {
+    this.replacementRevision++;
+    this.latches.set(epoch, key);
+  }
+
   dispose(): void {
     this.disposed = true;
     if (!this.opts.diagnostics) this.diagnostics.complete();
@@ -115,8 +122,9 @@ export class RotationCoordinator<T> {
 
   private async evaluate(): Promise<void> {
     if (this.disposed) return;
+    const revision = this.replacementRevision;
     const outcome = await this.opts.read();
-    if (this.disposed) return;
+    if (this.disposed || revision !== this.replacementRevision) return;
     for (const diagnostic of outcome.diagnostics ?? []) {
       // Accepted D-13: parked pair conflicts keep evidence and held reads without
       // flooding diagnostics on every store/authority notification.
@@ -134,7 +142,7 @@ export class RotationCoordinator<T> {
     const latched = this.latches.get(outcome.epoch);
     if (!shouldAdoptRotation(latched, candidate)) return;
     const committed = await this.opts.adopt(outcome.next);
-    if (this.disposed || committed === false) return;
+    if (this.disposed || committed === false || revision !== this.replacementRevision) return;
     // A failed transition did not settle the candidate. Keep the prior latch so
     // the exact same lower sibling remains retryable after local recovery.
     this.latch(outcome.epoch, candidate);

@@ -226,6 +226,9 @@ Prefer `canModerate$` over combining `canDo` and `standingOf` yourself.
 - **Discover historical public chat separately.** Background sync can read older channel definitions using held roots,
   including when today's channel is private or no longer listed. This finds message streams without changing the current
   channel list or permissions. Missing older keys or definitions can leave gaps without blocking current reads.
+- **Keep the accepted enrollment during fork recovery.** A correction at an older epoch is staged until its verified
+  continuation reaches the current epoch, then installed together; incomplete or ambiguous evidence leaves current
+  access intact.
 - **Render partial results.** Verified messages reach their owning stores incrementally. `syncCoverage$` reports each
   attempted community data-plane read, including current guestbook, not a complete inventory of keys or all planes; a
   missing entry is not proof of completion. Terminal outcomes wait for admitted storage writes, and partial successes

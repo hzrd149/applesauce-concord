@@ -72,6 +72,7 @@ import {
   buildChannelRekey,
   buildRefounding,
   channelEpochOf,
+  classifyRotationAuthority,
   type ConcordKeys,
   currentBaseRekeys,
   deriveChannelKeys,
@@ -88,6 +89,7 @@ import {
   decodeControlRootDelivery,
   encodeControlRootDelivery,
   epochKeyCommitment,
+  grantLocator,
   type GroupKey,
   pinsLocator,
 } from "../helpers/crypto.ts";
@@ -104,6 +106,7 @@ import {
   groupRotations,
   parseRekeyResult,
   rekeyLocator,
+  ROOT_SCOPE_HEX,
 } from "../helpers/rekey.ts";
 import { canonicalJson, mergeCommunities } from "../helpers/community-list.ts";
 import { isDissolution } from "../helpers/control.ts";
@@ -175,10 +178,20 @@ import {
   controlBranchScope,
   controlDependencyRoots,
   controlFloors,
+  controlPairScope,
   explicitAncestors,
   mergeControlVerification,
   readHistoricalPlanes,
 } from "./sync/historical.ts";
+import {
+  type AcceptedForkEdge,
+  acceptedForkEdges,
+  type DeepCorrectionOptions,
+  type ForkProjection,
+  type ForkProof,
+  stageDeepCorrection,
+} from "./sync/deep-correction.ts";
+import { streamAuthorBatch } from "./sync/sync-stream.ts";
 import { acceptedPredecessor } from "./sync/capabilities.ts";
 import { sharedSyncScheduler } from "./sync/budget.ts";
 import { DataSync } from "./sync/data-sync.ts";
@@ -370,6 +383,24 @@ function emptyState(material: JoinMaterial): CommunityState {
   };
 }
 
+interface StagedCorrection {
+  state: CommunityState;
+  control: DecodedEvent[];
+  verification?: ControlVerification;
+  proofCurrent: () => boolean;
+}
+
+interface DeepHistoryAttempt {
+  initial: JoinMaterial;
+  state: CommunityState;
+  relays?: string[];
+  controller: AbortController;
+  proofRevision: number;
+  attempts: number;
+  pending?: Promise<void>;
+  retry?: ReturnType<typeof setTimeout>;
+}
+
 /**
  * The reactive engine for one community: derives per-epoch keys, routes decoded wraps into
  * per-plane stores, runs the epoch-atomic sync walk, follows Refoundings, and publishes.
@@ -443,12 +474,14 @@ export class ConcordCommunity {
   private historyRekeyRead?: Promise<void>;
   private readonly historyCancel = new AbortController();
   private readonly queuedHistory = new Map<string, PlaneInfo>();
-  private readonly correctionStage = new WeakMap<ConcordKeys, {
-    state: CommunityState;
-    control: DecodedEvent[];
-    verification?: ControlVerification;
-    proofCurrent: () => boolean;
-  }>();
+  private readonly correctionStage = new WeakMap<ConcordKeys, StagedCorrection>();
+  private readonly deepCorrections = new WeakSet<ConcordKeys>();
+  private deepHistory?: DeepHistoryAttempt;
+  private deepProofRevision = 0;
+  private readonly deepWatch = new Set<string>();
+  private deepCacheSub?: Subscription;
+  private deepCapabilities?: { material: JoinMaterial; edges: AcceptedForkEdge[]; keys: ConcordKeys[] };
+  private privateAuthority?: { held: JoinMaterial; authority: JoinMaterial };
   private siblingStage?: {
     id: string;
     state: CommunityState;
@@ -966,7 +999,10 @@ export class ConcordCommunity {
       // an unguarded subscribe would open the live socket here, before `start()`
       // ever runs (a timing regression D-14's byte-identical requirement forbids).
       this.transportSub = this.relays$.subscribe(() => {
-        if (!this.disposed && !this.sealed && this.liveSub) this.openLive();
+        if (!this.disposed && !this.sealed && this.liveSub) {
+          this.openLive();
+          if (this.historySync !== "off") this.startDeepHistory();
+        }
       });
       combineLatest([this.metadata$, this.phase$]).pipe(
         // Never replace material underneath the epoch walk's commit guard.
@@ -1451,6 +1487,7 @@ export class ConcordCommunity {
   }
 
   private startHistoricalData(): void {
+    this.startDeepHistory();
     if (this.historySync === "off" || this.disposed || this.sealed || this.phase$.value !== "live") return;
     const coordinates = new Set(this.historicalRoots().map(archiveCoordinate));
     for (const id of this.historicChannels.keys()) {
@@ -1466,6 +1503,487 @@ export class ConcordCommunity {
       });
     }
     this.enqueueHistoricalChannels();
+  }
+
+  private deepEdges(): AcceptedForkEdge[] {
+    const material = this.material;
+    if (this.deepCapabilities?.material !== material) {
+      const edges = acceptedForkEdges(material);
+      this.deepCapabilities = {
+        material,
+        edges,
+        keys: edges.slice(1).map(({ parent }) => deriveConcordKeys(parent, [])),
+      };
+    }
+    return this.deepCapabilities.edges;
+  }
+
+  /** Only this staging lane reads before the immediate predecessor; those wraps never dispatch a live transition. */
+  private deepRekeyKeys(): ConcordKeys[] {
+    this.deepEdges();
+    return this.deepCapabilities!.keys;
+  }
+
+  private startDeepHistory(): void {
+    if (this.disposed || this.sealed || this.phase$.value !== "live" || !this.signer.nip44) return;
+    const edges = this.deepEdges();
+    const previous = this.deepHistory;
+    const initial = this.material;
+    const state = this.state$.value;
+    const relays = this.historySync === "off" ? undefined : this.transport();
+    if (
+      previous &&
+      (!this.sameMaterial(previous.initial, initial) || !sameRotationInputs(previous.state, state) ||
+        (relays !== undefined && !sameRelaySet(previous.relays ?? [], relays)))
+    ) {
+      clearTimeout(previous.retry);
+      // Keep the old attempt registered until its transport and admitted work
+      // drain. Aborting it also resets the new relay revision's retry budget.
+      previous.controller.abort();
+      if (!this.sameMaterialCoordinate(initial, previous.initial)) this.deepWatch.clear();
+    }
+    if (edges.length < 2) return;
+    for (const { parent } of edges) this.deepWatch.add(deriveConcordKeys(parent, []).nextBaseRekey.key.pk);
+    this.deepCacheSub ??= this.eventStore.insert$.subscribe((wrap) => {
+      if (!this.deepWatch.has(wrap.pubkey)) return;
+      const pending = this.deepHistory?.pending;
+      // Network attempts add their own wraps; don't mistake those for a
+      // reason to restart. Local-only attempts can wake on new local evidence.
+      if (pending && this.historySync !== "off") return;
+      this.deepProofRevision++;
+      if (!pending) this.startDeepHistory();
+    });
+    const unchanged = previous && !previous.controller.signal.aborted && this.sameMaterial(previous.initial, initial) &&
+      sameRotationInputs(previous.state, state) && previous.proofRevision === this.deepProofRevision;
+    if (previous?.pending || (unchanged && (previous.retry !== undefined || previous.attempts >= 3))) return;
+    clearTimeout(previous?.retry);
+    const attempt: DeepHistoryAttempt = {
+      initial,
+      state,
+      relays,
+      controller: new AbortController(),
+      proofRevision: this.deepProofRevision,
+      attempts: unchanged ? previous.attempts + 1 : 1,
+    };
+    this.deepHistory = attempt;
+    let needsRetry = false;
+    attempt.pending = this.reconcileDeepHistory(attempt).then((result) => {
+      needsRetry = result;
+    }).catch((error) => {
+      needsRetry = true;
+      if (!this.disposed && !this.sealed) this.syncLog("historical continuation parked: %O", error);
+    }).finally(() => {
+      attempt.pending = undefined;
+      if (this.disposed || this.sealed || this.deepHistory !== attempt) return;
+      if (
+        attempt.controller.signal.aborted || !sameRotationInputs(state, this.state$.value) ||
+        attempt.proofRevision !== this.deepProofRevision
+      ) this.startDeepHistory();
+      else if (this.historySync !== "off" && needsRetry && attempt.attempts < 3) {
+        attempt.retry = setTimeout(() => {
+          attempt.retry = undefined;
+          this.startDeepHistory();
+        }, attempt.attempts * 1_000);
+      } else attempt.attempts = 3;
+    });
+  }
+
+  private stopDeepHistory(): void {
+    this.deepCacheSub?.unsubscribe();
+    this.deepHistory?.controller.abort();
+    clearTimeout(this.deepHistory?.retry);
+  }
+
+  /**
+   * CORD-06 §2/§3: prove the original signed path, stage the replacement in isolation, then install
+   * exactly once through the shared material lane. Never send a deeper correction through the tip-root latch.
+   */
+  private async reconcileDeepHistory(attempt: DeepHistoryAttempt): Promise<boolean> {
+    const { initial, state, controller, relays } = attempt;
+    const signal = controller.signal;
+    const alive = () =>
+      !signal.aborted && !this.disposed && !this.sealed && this.phase$.value === "live" &&
+      this.sameMaterial(initial, this.material) && sameRotationInputs(state, this.state$.value) &&
+      (relays === undefined || sameRelaySet(relays, this.transport()));
+    if (!alive() || this.unresolvedRestoredFloors.size) return false;
+    const options = this.deepHistoryOptions(initial, state, signal, alive);
+    const stage = await stageDeepCorrection(options);
+    if (!alive()) return false;
+    const dissolvedAuthor = this.keys.dissolved.pk;
+    const dissolvedPlane = this.keys.planes.get(dissolvedAuthor)!;
+    if (stage.kind === "dissolved") {
+      await this.route(dissolvedPlane, stage.event);
+      return false;
+    }
+    // An accepted-link proof can report only proof/undefined. Handle global
+    // owner dissolution here, outside all staging callbacks.
+    for (const wrap of this.eventStore.getByFilters({ authors: [dissolvedAuthor], kinds: [GIFT_WRAP_KIND] })) {
+      const event = decodeReceivedWrap(wrap, dissolvedPlane);
+      if (event) {
+        await this.route(dissolvedPlane, event);
+        return false;
+      }
+    }
+    if (stage.kind !== "ready") {
+      if (stage.kind === "parked") this.syncLog("historical continuation parked reason=%s", stage.reason);
+      return stage.kind === "parked";
+    }
+    if (
+      stage.divergence.child.root_epoch >= initial.root_epoch || stage.final.material.root_epoch < initial.root_epoch
+    ) return false;
+    // The old tip and its displaced suffix stay readable. No independently accepted private capability
+    // gains write provenance on the replacement branch merely because its key was carried over.
+    const material = archiveDisplacedTip({ ...stage.final.material, channels: initial.channels }, initial);
+    const next = deriveConcordKeys(material, stage.projection.state.channels, stage.final);
+    this.deepCorrections.add(next);
+    this.correctionStage.set(next, { ...stage.projection, proofCurrent: stage.proofCurrent });
+    this.rotationOrigins.set(next, initial);
+    this.rotationGuards.set(next, async () => stage.proofCurrent());
+    return !await this.adoptRefounding(next);
+  }
+
+  private deepHistoryOptions(
+    accepted: JoinMaterial,
+    captured: CommunityState,
+    signal: AbortSignal,
+    alive: () => boolean,
+  ): DeepCorrectionOptions<StagedCorrection> {
+    const reads = new Map<string, Promise<boolean>>();
+    const scheduler = sharedSyncScheduler(this.eventStore);
+    const signer = this.deepHistorySigner(signal);
+    const acquire = (keys: ConcordKeys, author: string, identity: string) => {
+      if (this.deepWatch.size < 256) this.deepWatch.add(author);
+      if (this.historySync === "off") return Promise.resolve(true);
+      let running = reads.get(identity);
+      if (!running) {
+        const signers = new StreamSigners();
+        signers.register([
+          ...(keys.control.signing ? [keys.control.signing] : []),
+          keys.nextBaseRekey.key,
+          keys.dissolved,
+        ]);
+        const context = this.syncContext();
+        running = scheduler.schedule("history", (transportSignal) =>
+          streamAuthorBatch(
+            {
+              ...context,
+              signers,
+              onAuthRequired: signers.onAuthRequired,
+              alive: () => alive() && !transportSignal.aborted,
+              onCancel: (cancel) => {
+                if (transportSignal.aborted) cancel();
+                else transportSignal.addEventListener("abort", cancel, { once: true });
+                return () => transportSignal.removeEventListener("abort", cancel);
+              },
+              // Verification retains only signed wraps; no staged input may join the active fold.
+              route: () => Promise.resolve(),
+            },
+            [author],
+            new Map([[author, keys.planes.get(author)!]]),
+          ), signal).then(async ({ result }) => (await result).complete).catch(() => false);
+        reads.set(identity, running);
+      }
+      return running;
+    };
+    const cached = (keys: ConcordKeys, author: string) => {
+      const descriptor = keys.planes.get(author)!;
+      return this.eventStore.getByFilters({ authors: [author], kinds: [GIFT_WRAP_KIND] })
+        .filter((wrap) => wrap.pubkey === author && decodeReceivedWrap(wrap, descriptor));
+    };
+    const readRekeys: DeepCorrectionOptions<StagedCorrection>["readRekeys"] = async ({ keys }) => {
+      const author = keys.nextBaseRekey.key.pk;
+      if (!await acquire(keys, author, author) || !alive()) return;
+      const wraps = cached(keys, author);
+      return {
+        wraps,
+        proof: this.deepProof(() => cached(keys, author).map((wrap) => wrap.id), wraps.map((w) => w.id)),
+      };
+    };
+    const projectTip: DeepCorrectionOptions<StagedCorrection>["projectTip"] = async (
+      { keys, prefix, path, rekeys },
+    ) => {
+      const ancestors = [
+        ...prefix.map(({ parent }) => deriveConcordKeys(parent, [])),
+        ...path.map(({ parent }) => parent),
+      ];
+      const projection = await this.projectDeepControl(
+        keys,
+        ancestors,
+        rekeys,
+        captured,
+        accepted,
+        alive,
+        acquire,
+        cached,
+      );
+      if (projection.kind !== "ready" || path.length) return projection;
+      // Like adjacent convergence, a stale historical roster cannot authorize
+      // a currently demoted member to change the accepted enrollment's branch.
+      return {
+        ...projection,
+        permits: (actor, pin) => refoundAuthority(captured)(actor) && vacVerifier(captured, PERM.BAN)(actor, pin),
+      };
+    };
+    // Verify a compacted original link from its own Control first. An exact
+    // older Grant may be recovered only through another independently proved
+    // parent, not by treating an adjacent archive field as authority.
+    const acceptedEdges = acceptedForkEdges(accepted);
+    type AcceptedProof = ForkProof & { prefix: AcceptedForkEdge[] };
+    const acceptedProofs = new Map<number, Promise<AcceptedProof | undefined>>();
+    const verifyEdge = (edge: AcceptedForkEdge): Promise<AcceptedProof | undefined> => {
+      const epoch = edge.parent.root_epoch;
+      let pending = acceptedProofs.get(epoch);
+      if (pending) return pending;
+      pending = (async () => {
+        const keys = deriveConcordKeys(edge.parent, []);
+        const batch = await readRekeys({ keys, signal });
+        if (!batch) {
+          this.syncLog("historical accepted link epoch=%d lacks complete rekey coverage", epoch);
+          return;
+        }
+        const descriptor = keys.planes.get(keys.nextBaseRekey.key.pk)!;
+        const rekeys = batch.wraps.flatMap((wrap) => {
+          const decoded = decodeReceivedWrap(wrap, descriptor);
+          return decoded ? [decoded] : [];
+        });
+        let prefix: AcceptedForkEdge[] = [];
+        let parentProof: AcceptedProof | undefined;
+        let projection = await projectTip({ keys, prefix, path: [], rekeys, signal });
+        if (projection.kind !== "ready") return;
+        let proven = await this.proveDeepAcceptedEdge(edge, keys, rekeys, projection.state, signer, alive);
+        if (!proven && alive() && rekeys.some((event) => event.author !== accepted.owner)) {
+          const earlier = acceptedEdges.find(({ child }) => this.sameMaterialCoordinate(child, edge.parent));
+          if (earlier) {
+            parentProof = await verifyEdge(earlier);
+            if (parentProof && parentProof.current() && alive()) {
+              prefix = [...parentProof.prefix, earlier];
+              projection = await projectTip({ keys, prefix, path: [], rekeys, signal });
+              if (projection.kind !== "ready") return;
+              proven = await this.proveDeepAcceptedEdge(edge, keys, rekeys, projection.state, signer, alive);
+            }
+          }
+        }
+        if (!proven) {
+          this.syncLog("historical accepted link epoch=%d signed proof unavailable (%d wraps)", epoch, rekeys.length);
+          return;
+        }
+        const controlProof = projection.proof;
+        const current = () => batch.proof.current() && controlProof.current() && (parentProof?.current() ?? true);
+        if (!alive() || !current()) return;
+        return {
+          id: canonicalJson([batch.proof.id, controlProof.id, parentProof?.id]),
+          current,
+          prefix,
+        };
+      })();
+      acceptedProofs.set(epoch, pending);
+      return pending;
+    };
+    return {
+      accepted,
+      signal,
+      signer,
+      self: this.pubkey,
+      revision: () => alive() ? 1 : 0,
+      readRekeys,
+      projectTip,
+      verifyAcceptedEdge: verifyEdge,
+    };
+  }
+
+  /** A closed historical stage does not wait for an unabortable account signer prompt. */
+  private deepHistorySigner(signal: AbortSignal): ISigner {
+    const source = this.signer;
+    const encryption = source.nip44;
+    if (!encryption) return source;
+    return {
+      getPublicKey: () => source.getPublicKey(),
+      signEvent: (event) => source.signEvent(event),
+      nip44: {
+        encrypt: (pubkey, plaintext) => encryption.encrypt(pubkey, plaintext),
+        decrypt: async (pubkey, ciphertext) => {
+          signal.throwIfAborted();
+          let cancel!: () => void;
+          const stopped = new Promise<never>((_, reject) => {
+            cancel = () => reject(signal.reason);
+            signal.addEventListener("abort", cancel, { once: true });
+          });
+          try {
+            return await Promise.race([encryption.decrypt(pubkey, ciphertext), stopped]);
+          } finally {
+            signal.removeEventListener("abort", cancel);
+          }
+        },
+      },
+    };
+  }
+
+  private deepProof(snapshot: () => string[], captured: string[]): ForkProof {
+    const id = canonicalJson(captured.sort());
+    return { id, current: () => canonicalJson(snapshot().sort()) === id };
+  }
+
+  private async projectDeepControl(
+    keys: ConcordKeys,
+    ancestors: ConcordKeys[],
+    rekeys: readonly DecodedEvent[],
+    captured: CommunityState,
+    accepted: JoinMaterial,
+    alive: () => boolean,
+    acquire: (keys: ConcordKeys, author: string, identity: string) => Promise<boolean>,
+    cached: (keys: ConcordKeys, author: string) => NostrEvent[],
+  ): Promise<ForkProjection<StagedCorrection>> {
+    const sources = [
+      ...new Map([...ancestors, keys].map((source) => [controlPairScope(source.material), source])).values(),
+    ];
+    let complete = true;
+    for (const source of sources) {
+      if (!await acquire(source, source.control.pk, controlPairScope(source.material))) complete = false;
+      if (!alive()) return { kind: "parked" };
+    }
+    const dissolvedAuthor = keys.dissolved.pk;
+    if (!await acquire(keys, dissolvedAuthor, dissolvedAuthor)) complete = false;
+    if (!alive()) return { kind: "parked" };
+    const snapshot = () => ({
+      control: sources.map((source) => this.cachedControl(source)),
+      dissolved: cached(keys, dissolvedAuthor),
+    });
+    const evidence = snapshot();
+    if (evidence.dissolved.length) return { kind: "dissolved", wrap: evidence.dissolved[0] };
+    if (!complete) return { kind: "parked" };
+    const proofIds = (value: ReturnType<typeof snapshot>) => [
+      ...value.control.flat().map((event) => event.wrapId),
+      ...value.dissolved.map((wrap) => wrap.id),
+    ];
+    const proof = this.deepProof(() => proofIds(snapshot()), proofIds(evidence));
+    const control = evidence.control.flat();
+    const prior = evidence.control.slice(0, -1).flat();
+    const current = evidence.control.at(-1) ?? [];
+    // Resolve exact Grant citations through only the proven prefix/continuation. Unrelated archive editions are
+    // never introduced as lookup results, and outgoing candidate rumors themselves confer no authority.
+    const requested = new Map<string, [string, string, string]>();
+    for (const event of rekeys) {
+      const parsed = parseRekeyResult(event);
+      if (parsed.kind !== "parsed" || !parsed.value.vac) continue;
+      const { rotator, vac } = parsed.value;
+      if (vac[0].toLowerCase() !== grantLocator(hexToBytes(accepted.community_id), rotator)) continue;
+      requested.set(canonicalJson(vac), vac);
+    }
+    const dependencies = prior.filter((event) =>
+      [...requested.values()].some((pin) => resolveEditionPin([event], pin).kind === "matched")
+    );
+    const atCapturedTip = keys.material.root_epoch >= accepted.root_epoch;
+    const floors = atCapturedTip
+      ? continuingControlVerification(captured.controlVerification, new Set(control.map((event) => event.rumor.id)))
+      : { verification: undefined, unresolved: [] };
+    if (floors.unresolved.length) return { kind: "parked" };
+    const supported = new Map(control.map((event) => [event.rumor.id, event]));
+    const selected = new Map([...current, ...dependencies].map((event) => [event.rumor.id, event]));
+    const carried = mergeControlVerification(
+      prior.length ? foldControl(prior, keys.material).controlVerification : undefined,
+      floors.verification,
+    );
+    if (carried) {
+      for (const head of controlFloors(carried)) {
+        selected.set(head.edition.rumor.id, supported.get(head.edition.rumor.id)!);
+      }
+    }
+    // Fold earlier definitions first to supply the canonical authority continuity at this hop, never a losing suffix.
+    const projection = foldControl([...selected.values()], keys.material, carried);
+    const value = {
+      state: projection,
+      control: [...selected.values()],
+      verification: projection.controlVerification,
+      proofCurrent: proof.current,
+    };
+    return { kind: "ready", state: projection, value, proof };
+  }
+
+  private async proveDeepAcceptedEdge(
+    edge: AcceptedForkEdge,
+    keys: ConcordKeys,
+    rekeys: DecodedEvent[],
+    state: CommunityState,
+    signer: ISigner,
+    alive: () => boolean,
+  ): Promise<boolean> {
+    const commitment = bytesToHex(
+      epochKeyCommitment(keys.material.root_epoch, hexToBytes(keys.material.community_root)),
+    );
+    const authority = refoundAuthority(state);
+    const vac = vacVerifier(state, PERM.BAN);
+    const groups = new Map<string, Map<number, DecodedEvent>>();
+    for (const event of currentBaseRekeys(keys.material, rekeys)) {
+      const parsed = parseRekeyResult(event);
+      if (
+        parsed.kind !== "parsed" || parsed.value.prevCommit !== commitment ||
+        parsed.value.prevEpoch !== BigInt(keys.material.root_epoch) || !authority(parsed.value.rotator)
+      ) continue;
+      const value = parsed.value;
+      const id = canonicalJson([value.rotator, value.ms]);
+      let chunks = groups.get(id);
+      if (!chunks) groups.set(id, chunks = new Map());
+      if (groups.size > 64) return false;
+      const old = chunks.get(value.chunkIndex);
+      if (old && old.rumor.id !== event.rumor.id) {
+        this.syncLog("historical accepted link epoch=%d has contradictory chunk index", keys.material.root_epoch);
+        return false;
+      }
+      chunks.set(value.chunkIndex, event);
+    }
+    for (const group of groups.values()) {
+      const events = [...group.values()];
+      const first = parseRekeyResult(events[0]);
+      if (first.kind !== "parsed" || group.size !== first.value.chunkCount) continue;
+      const locator = rekeyLocator(first.value.rotator, this.pubkey, ROOT_SCOPE_HEX, first.value.newEpoch);
+      const blobs = new Set(events.flatMap((event) => {
+        const chunk = parseRekeyResult(event);
+        return chunk.kind === "parsed"
+          ? chunk.value.blobs.filter((blob) => blob.locator === locator).map((blob) => blob.wrapped)
+          : [];
+      }));
+      if (blobs.size !== 1) {
+        this.syncLog("historical accepted link epoch=%d has no unique recipient", keys.material.root_epoch);
+        continue;
+      }
+      const matched = await readRekey(
+        keys,
+        events,
+        authority,
+        this.pubkey,
+        signer,
+        state.channels,
+        refoundAuthority(state, PERM.BAN, this.pubkey),
+        (actor, pin) =>
+          classifyRotationAuthority(
+            actor,
+            pin,
+            keys.material.owner,
+            (state.controlVerification?.grantHistory.get(grantLocator(hexToBytes(keys.material.community_id), actor)) ??
+              [])
+              .map((head) => head.edition),
+            vac,
+          ),
+      );
+      if (!alive()) return false;
+      if (matched.kind !== "adopt" || !this.sameMaterialCoordinate(matched.next.material, edge.child)) {
+        this.syncLog(
+          "historical accepted link epoch=%d alternative proof kind=%s",
+          keys.material.root_epoch,
+          matched.kind,
+        );
+        continue;
+      }
+      if (
+        edge.child.control_root !== undefined && matched.next.material.control_root !== undefined &&
+        edge.child.control_root !== matched.next.material.control_root
+      ) {
+        continue;
+      }
+      if (edge.child.refounder !== undefined && edge.child.refounder !== matched.rotator) continue;
+      return true;
+    }
+    return false;
   }
 
   /** CORD-06 §3: an archive may compete only at its exact, already accepted next coordinate. */
@@ -1925,6 +2443,7 @@ export class ConcordCommunity {
     this.liveSub = undefined;
     this.syncCancelled.next();
     this.historyCancel.abort();
+    this.stopDeepHistory();
     clearTimeout(this.siblingStage?.retry);
     this.dataSync.cancel();
     this.liveReceive.cancel();
@@ -1946,6 +2465,7 @@ export class ConcordCommunity {
     this.disposed = true;
     this.currentReadReady = false;
     this.historyCancel.abort();
+    this.stopDeepHistory();
     clearTimeout(this.siblingStage?.retry);
     this.channelRetention.close();
     this.channelCutoffChanged$.complete();
@@ -1977,6 +2497,7 @@ export class ConcordCommunity {
     await this.historyRead;
     await this.historyRekeyRead;
     await this.siblingStage?.pending;
+    await this.deepHistory?.pending;
     await this.restoreBranchWork;
     await this.dataSync.drain();
     await this.liveReceive.drain();
@@ -2232,7 +2753,10 @@ export class ConcordCommunity {
         this.authorityNotificationQueued = true;
         queueMicrotask(() => {
           this.authorityNotificationQueued = false;
-          if (!this.disposed && !this.sealed && this.phase$.value === "live") this.rotation.notify();
+          if (!this.disposed && !this.sealed && this.phase$.value === "live") {
+            this.rotation.notify();
+            this.startDeepHistory();
+          }
         });
       }
       if (this.phase$.value === "live" || this.currentReadReady) this.reconcileLive(state.channels);
@@ -2318,6 +2842,8 @@ export class ConcordCommunity {
     return (plane?.type === "channel" ? this.dataPlane(author) : plane) ??
       this.historicalChannelPlanes().get(author) ??
       this.rootRekeyKeys().flatMap((keys) => [...keys.planes])
+        .find(([pk, info]) => pk === author && info.type === "rekey")?.[1] ??
+      this.deepRekeyKeys().flatMap((keys) => [...keys.planes])
         .find(([pk, info]) => pk === author && info.type === "rekey")?.[1];
   }
 
@@ -2362,6 +2888,25 @@ export class ConcordCommunity {
 
   private async routeInput(info: PlaneInfo, decoded: DecodedEvent): Promise<void> {
     if (this.disposed) return;
+    if (info.type === "rekey") {
+      // Deep authors deliver evidence into the authenticated signed cache only.
+      // The legacy rumor store does not preserve the outer source after decode.
+      const author = decoded.wrapAuthor;
+      const parent = author && this.rootRekeyKeys().find((keys) => keys.nextBaseRekey.key.pk === author);
+      const ordinary = parent && parent.planes.get(author);
+      if (
+        !parent || !ordinary || ordinary.type !== "rekey" || ordinary.epoch !== info.epoch ||
+        bytesToHex(ordinary.convKey) !== bytesToHex(info.convKey)
+      ) return;
+      const parsed = parseRekeyResult(decoded);
+      const epoch = parent.material.root_epoch;
+      const commitment = bytesToHex(epochKeyCommitment(epoch, hexToBytes(parent.material.community_root)));
+      if (
+        parsed.kind !== "parsed" || parsed.value.scopeIdHex !== ROOT_SCOPE_HEX ||
+        parsed.value.prevEpoch !== BigInt(epoch) || parsed.value.newEpoch !== BigInt(parent.nextBaseRekey.epoch) ||
+        parsed.value.prevCommit !== commitment
+      ) return;
+    }
     const controlPartition = info.type === "control" ? this.controlPlaneKey() : undefined;
     if (
       info.type === "guestbook" &&
@@ -2535,6 +3080,7 @@ export class ConcordCommunity {
         dissolved.pk,
         nextBaseRekey.key.pk,
         ...(this.historySync === "off" ? [] : this.rootRekeyKeys().map((keys) => keys.nextBaseRekey.key.pk)),
+        ...(this.historySync === "off" ? [] : this.deepRekeyKeys().map((keys) => keys.nextBaseRekey.key.pk)),
         ...this.publicChannelKeys().map((k) => k.pk),
       ]),
     ];
@@ -2564,6 +3110,7 @@ export class ConcordCommunity {
       this.keys.dissolved,
       this.keys.nextBaseRekey.key,
       ...this.rootRekeyKeys().map((keys) => keys.nextBaseRekey.key),
+      ...(this.historySync === "off" ? [] : this.deepRekeyKeys().map((keys) => keys.nextBaseRekey.key)),
       ...this.heldChannelKeys(),
     ]);
     const waitForAuth = authors.filter((pk) => this.signers.get(pk) !== undefined);
@@ -2670,6 +3217,30 @@ export class ConcordCommunity {
 
   /** Starts the sub-engine for one private channel we hold a key for, wiring its authority
    *  predicates and key-persistence callbacks back into this community. */
+  private privateAuthorityMaterial(): JoinMaterial {
+    const held = this.material;
+    if (this.privateAuthority?.held !== held) {
+      const ancestors = explicitAncestors(held);
+      if (!ancestors.length && held.prev_root === undefined && !controlBranchScope(held)) {
+        // Compatibility for an unambiguous immediate pre-prev_root archive,
+        // not permission to dispatch private rekeys from an unrelated sparse root.
+        const predecessor = acceptedPredecessor(held);
+        if (predecessor) ancestors.push(predecessor);
+      }
+      const coordinates = new Set(ancestors.map(controlPairScope));
+      const held_roots = (held.held_roots ?? []).filter((root) => {
+        if (root.candidate_id !== undefined) return false;
+        try {
+          return coordinates.has(controlPairScope(archiveMaterial(held, root)));
+        } catch {
+          return false;
+        }
+      });
+      this.privateAuthority = { held, authority: { ...held, held_roots } };
+    }
+    return this.privateAuthority.authority;
+  }
+
   private spawnPrivateChannel(channelKey: ChannelKey): void {
     const protocolRelays = () => this.relays();
     const currentState = (): CommunityState => this.state$.value;
@@ -2678,6 +3249,7 @@ export class ConcordCommunity {
       historySync: this.historySync,
       channelKey,
       material: () => this.material,
+      authorityMaterial: () => this.privateAuthorityMaterial(),
       signer: this.signer,
       pubkey: this.pubkey,
       pool: this.pool,
@@ -3019,7 +3591,9 @@ export class ConcordCommunity {
         } finally {
           announceCutoffs();
         }
-        this.rotation?.latch(material.root_epoch, hexToBytes(material.community_root));
+        if (this.deepCorrections.has(candidate)) {
+          this.rotation?.replaceLatch(material.root_epoch, hexToBytes(material.community_root));
+        } else this.rotation?.latch(material.root_epoch, hexToBytes(material.community_root));
         this.materialFailureReported = false;
         this.error$.next(null);
         if (next.control.signing) this.signers.register([next.control.signing]);

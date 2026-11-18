@@ -52,12 +52,7 @@ import type {
   JoinMaterial,
 } from "../../types.ts";
 import type { ConcordRumorStore } from "../storage/databases/factory.ts";
-import {
-  channelLiveAuthors,
-  type ChannelSyncContext,
-  syncChannelMessages,
-  syncChannelRekeys,
-} from "../sync/channel-sync.ts";
+import { type ChannelSyncContext, syncChannelMessages, syncChannelRekeys } from "../sync/channel-sync.ts";
 import { sharedSyncScheduler } from "../sync/budget.ts";
 import type { SyncPriority } from "../sync/scheduler.ts";
 import { LiveReceive } from "../sync/live-receive.ts";
@@ -83,6 +78,12 @@ export interface ConcordPrivateChannelOptions {
   /** Accessor for the community's CURRENT material — its root/held_roots move on a
    *  Refounding and the channel-rekey address keys on them. */
   material: () => JoinMaterial;
+  /**
+   * Accepted root and proven canonical ancestors for private Rekey authority. A fork-scoped parent must omit
+   * displaced or unproven roots from `held_roots`, even when `material` keeps them for readable history.
+   * Standalone users without a fork policy default to `material`.
+   */
+  authorityMaterial?: () => JoinMaterial;
   /** The user's signer, used for NIP-42 auth and for opening channel rekey blobs. */
   signer: ISigner;
   /** The logged-in user's hex pubkey — the identity rekey removal checks are made against. */
@@ -248,6 +249,7 @@ export class ConcordPrivateChannel {
   private currentController?: AbortController;
   private currentDraining?: Promise<void>;
   private authorityJob?: Promise<void>;
+  private authorityRead?: { sources: ReadonlySet<string>; controller: AbortController };
   private currentAdmitted = false;
   private currentIncomplete = false;
   private legacyWrite: Promise<void> = Promise.resolve();
@@ -317,11 +319,14 @@ export class ConcordPrivateChannel {
         },
         remove: async () => {
           const revision = this.authorityRevision;
+          const rekeyRevision = this.rekeyRevision;
           const key = this.channelKey;
+          const sources = this.rekeySources(key);
           const decision = await this.readRotation();
           if (
-            !this.disposed && revision === this.authorityRevision &&
-            key === this.channelKey && decision.kind === "removed"
+            !this.disposed && revision === this.authorityRevision && rekeyRevision === this.rekeyRevision &&
+            key === this.channelKey && decision.kind === "removed" &&
+            this.sameRekeySources(sources, this.rekeySources(key))
           ) this.handleRemoved();
         },
         fetch: () => this.reconcileForward(mergeRelaySets(this.opts.relays)),
@@ -329,7 +334,7 @@ export class ConcordPrivateChannel {
       });
       this.liveReceiver = new LiveReceive(
         this.opts.eventStore,
-        (author) => deriveChannelKeys(this.opts.material(), this.channelKey).planes.get(author),
+        (author) => this.receivePlane(author),
         (info, decoded) => this.route(info, decoded),
         () => !this.disposed,
         (cause) => this.failRotation(cause),
@@ -479,6 +484,7 @@ export class ConcordPrivateChannel {
   private async adoptChannelKey(next: ChannelKey): Promise<boolean> {
     let validatedRevision = -1;
     let validatedRekeyRevision = -1;
+    let validatedSources: ReadonlySet<string> = new Set();
     let validatedKey: ChannelKey | undefined;
     let validatedNext: ChannelKey | undefined;
     let validatedProof: { rekeyAuthor: string; chunks: string } | undefined;
@@ -487,9 +493,11 @@ export class ConcordPrivateChannel {
       const revision = this.authorityRevision;
       const rekeyRevision = this.rekeyRevision;
       const key = this.channelKey;
+      const sources = this.rekeySources(key);
       const decision = await this.readRotation();
       validatedRevision = revision;
       validatedRekeyRevision = rekeyRevision;
+      validatedSources = sources;
       validatedKey = key;
       validatedNext = decision.kind === "adopt" ? decision.next : undefined;
       validatedProof = decision.kind === "adopt" && this.opts.prepareKeyChange
@@ -500,7 +508,7 @@ export class ConcordPrivateChannel {
     };
     const stillCurrent = () =>
       !this.disposed && validatedRevision === this.authorityRevision && validatedRekeyRevision === this.rekeyRevision &&
-      validatedKey === this.channelKey;
+      validatedKey === this.channelKey && this.sameRekeySources(validatedSources, this.rekeySources(this.channelKey));
     if (!await valid() || !stillCurrent()) return false;
     const preparedFrom = validatedKey;
     const preparedNext = validatedNext!;
@@ -536,13 +544,13 @@ export class ConcordPrivateChannel {
     from: ChannelKey,
     winner: Extract<ChannelRekeyOutcome, { kind: "adopt" }>,
   ): { rekeyAuthor: string; chunks: string } | undefined {
-    const { nextRekey } = deriveChannelKeys(this.opts.material(), from);
+    const { nextRekey } = deriveChannelKeys(this.rekeyMaterial(), from);
     const rekeyAuthor = nextRekey[0]?.key.pk;
     if (!rekeyAuthor) return;
     const epoch = BigInt(from.epoch);
     const key = hexToBytes(from.key);
     const scoped = [...this.rekeyEvents.values()].flatMap((decoded) => {
-      if (decoded.author !== winner.rotator) return [];
+      if (decoded.author !== winner.rotator || !nextRekey.some(({ key }) => key.pk === decoded.wrapAuthor)) return [];
       const parsed = parseRekeyResult(decoded);
       return parsed.kind === "parsed" && parsed.value.scopeIdHex === from.id.toLowerCase() &&
           parsed.value.newEpoch === BigInt(winner.next.epoch)
@@ -579,11 +587,13 @@ export class ConcordPrivateChannel {
     const epoch = BigInt(key.epoch);
     const heldKey = hexToBytes(key.key);
     const seen = new Set<string>();
+    const material = this.rekeyMaterial();
+    const scope = this.rekeySources(key, material);
     const coverage = await this.schedule("history", (jobSignal) =>
       syncChannelRekeys({
-        ...this.syncContext(jobSignal),
+        ...this.syncContext(jobSignal, this.transport(), material),
         route: (_, decoded) => {
-          if (jobSignal.aborted) return;
+          if (jobSignal.aborted || !decoded.wrapAuthor || !scope.has(decoded.wrapAuthor)) return;
           const parsed = parseRekeyResult(decoded);
           if (
             parsed.kind !== "parsed" || parsed.value.scopeIdHex !== key.id.toLowerCase() ||
@@ -603,7 +613,8 @@ export class ConcordPrivateChannel {
 
     const revision = this.authorityRevision;
     const current = () =>
-      !this.disposed && !signal.aborted && snapshot === this.channelKey && revision === this.authorityRevision;
+      !this.disposed && !signal.aborted && snapshot === this.channelKey && revision === this.authorityRevision &&
+      this.sameRekeySources(scope, this.rekeySources(key));
     const { isAuthorized, verifyVac, pubkey, signer } = this.opts;
     let cutoff: number | undefined;
     for (const generation of generations.values()) {
@@ -657,11 +668,11 @@ export class ConcordPrivateChannel {
     if (this.disposed) return;
     // Jobs retain their own plane snapshots. A superseded fork may finish
     // decrypting, but may not repopulate a capability the engine no longer holds.
-    const currentInfo = [...deriveChannelKeys(this.opts.material(), this.channelKey).planes.values()].find((current) =>
-      current.type === info.type && current.epoch === info.epoch &&
-      bytesToHex(current.convKey) === bytesToHex(info.convKey)
-    );
-    if (!currentInfo) return;
+    const currentInfo = decoded.wrapAuthor && this.receivePlane(decoded.wrapAuthor);
+    if (
+      !currentInfo || currentInfo.type !== info.type || currentInfo.epoch !== info.epoch ||
+      bytesToHex(currentInfo.convKey) !== bytesToHex(info.convKey)
+    ) return;
     if (
       currentInfo.type === "channel" && currentInfo.retiredAt !== undefined &&
       decoded.rumor.created_at > currentInfo.retiredAt
@@ -689,6 +700,26 @@ export class ConcordPrivateChannel {
     }
   }
 
+  private rekeyMaterial(): JoinMaterial {
+    return this.opts.authorityMaterial?.() ?? this.opts.material();
+  }
+
+  private rekeySources(key: ChannelKey, material = this.rekeyMaterial()): Set<string> {
+    return new Set(deriveChannelKeys(material, key).nextRekey.map(({ key }) => key.pk));
+  }
+
+  private sameRekeySources(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+    return a.size === b.size && [...a].every((source) => b.has(source));
+  }
+
+  /** Read capability and authority are deliberately separate for an archived root. */
+  private receivePlane(author: string): PlaneInfo | undefined {
+    const readable = deriveChannelKeys(this.opts.material(), this.channelKey).planes.get(author);
+    if (readable?.type === "channel") return readable;
+    const authority = deriveChannelKeys(this.rekeyMaterial(), this.channelKey).planes.get(author);
+    return authority?.type === "rekey" ? authority : undefined;
+  }
+
   /** Install the synchronous source fence before epoch notifications; sweep writes drain independently. */
   private installRetirement(keys: ChannelKeys): void {
     if (!this.opts.retention) return;
@@ -706,7 +737,11 @@ export class ConcordPrivateChannel {
 
   /** Builds the context each sync pass runs against, snapshotting the community material
    *  and the merged transport set at call time. */
-  private syncContext(signal = this.cancellation.signal, relays = this.transport()): ChannelSyncContext {
+  private syncContext(
+    signal = this.cancellation.signal,
+    relays = this.transport(),
+    material = this.opts.material(),
+  ): ChannelSyncContext {
     return {
       pool: this.opts.pool,
       signers: this.signers,
@@ -714,7 +749,7 @@ export class ConcordPrivateChannel {
       signer: this.opts.signer,
       self: this.opts.pubkey,
       relays,
-      material: this.opts.material(),
+      material,
       isAuthorized: this.opts.isAuthorized,
       canRemoveSelf: this.opts.canRemoveSelf,
       verifyVac: this.opts.verifyVac,
@@ -744,7 +779,12 @@ export class ConcordPrivateChannel {
     if (this.disposed) return;
     this.keys = deriveChannelKeys(this.opts.material(), this.channelKey);
     this.installRetirement(this.keys);
-    const { authors } = channelLiveAuthors(this.opts.material(), this.channelKey);
+    const rekeys = deriveChannelKeys(this.rekeyMaterial(), this.channelKey).nextRekey;
+    if (
+      this.authorityRead &&
+      !this.sameRekeySources(this.authorityRead.sources, new Set(rekeys.map(({ key }) => key.pk)))
+    ) this.authorityRead.controller.abort();
+    const authors = [this.keys.current.pk, ...rekeys.map(({ key }) => key.pk)];
     // Computed ONCE and reused for the guard, the auth registration, the
     // subscription target, and the debug log's length (mirrors
     // `community.ts`'s `openLive()` `targets` local verbatim) — the previous
@@ -759,7 +799,7 @@ export class ConcordPrivateChannel {
     const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}`;
     if (sig === this.liveAuthors && this.liveSub && !this.liveSub.closed) return;
     this.liveAuthors = sig;
-    this.signers.register([this.keys.current, ...this.keys.nextRekey.map((r) => r.key)]);
+    this.signers.register([this.keys.current, ...rekeys.map(({ key }) => key)]);
     this.liveSub?.unsubscribe();
     const subscription = this.opts.pool
       .subscription(targets, [{ kinds: [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], authors }], {
@@ -781,9 +821,10 @@ export class ConcordPrivateChannel {
     const revision = this.authorityRevision;
     const rekeyRevision = this.rekeyRevision;
     const key = this.channelKey;
+    const sources = this.rekeySources(key);
     const outcome = await readChannelRekey(
       key,
-      [...this.rekeyEvents.values()],
+      [...this.rekeyEvents.values()].filter((decoded) => decoded.wrapAuthor && sources.has(decoded.wrapAuthor)),
       this.opts.isAuthorized,
       this.opts.pubkey,
       this.opts.signer,
@@ -791,7 +832,10 @@ export class ConcordPrivateChannel {
       this.opts.verifyVac,
     );
     if (this.disposed) return { kind: "none" };
-    if (revision !== this.authorityRevision || rekeyRevision !== this.rekeyRevision || key !== this.channelKey) {
+    if (
+      revision !== this.authorityRevision || rekeyRevision !== this.rekeyRevision || key !== this.channelKey ||
+      !this.sameRekeySources(sources, this.rekeySources(key))
+    ) {
       return this.readRotation();
     }
     return outcome;
@@ -1017,12 +1061,26 @@ export class ConcordPrivateChannel {
   private reconcileForward(relays?: string[]): Promise<void> {
     if (this.authorityJob) return this.authorityJob;
     this.authorityJob = (async () => {
-      let key: ChannelKey;
-      do {
-        key = this.channelKey;
-        await this.schedule("authority", (signal) => syncChannelRekeys(this.syncContext(signal, relays), key));
+      while (!this.disposed && !this.cancellation.signal.aborted) {
+        const key = this.channelKey;
+        const material = this.rekeyMaterial();
+        const sources = this.rekeySources(key, material);
+        const controller = new AbortController();
+        this.authorityRead = { sources, controller };
+        try {
+          await this.schedule(
+            "authority",
+            (signal) => syncChannelRekeys(this.syncContext(signal, relays ?? this.transport(), material), key),
+            controller.signal,
+          );
+        } catch (cause) {
+          if (!controller.signal.aborted) throw cause;
+        } finally {
+          this.authorityRead = undefined;
+        }
         await this.rotation.idle();
-      } while (!this.disposed && key !== this.channelKey);
+        if (key === this.channelKey && this.sameRekeySources(sources, this.rekeySources(key))) return;
+      }
     })().finally(() => this.authorityJob = undefined);
     return this.authorityJob;
   }

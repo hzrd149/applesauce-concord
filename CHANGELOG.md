@@ -34,6 +34,8 @@
 - Private-channel rekeys use the same verified retirement timestamp for both the publishing device and recipients.
 - Community synchronization reconciles adjacent fork corrections without retaining losing-branch authority or discarding
   unresolved authority requirements.
+- Historical fork corrections follow a verified continuation through the accepted current epoch before replacing
+  community material, preserving current access while required evidence is unavailable.
 
 ## 0.2.0 - 2026-11-18
 
