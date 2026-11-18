@@ -15,6 +15,7 @@
 - `ConcordClient.joinByLink` ignores unauthenticated relay events when selecting the current invite or revocation.
 - Direct Invite delivery now authenticates recipient relay lists and resolves equal-timestamp lists consistently before
   choosing inbox relays.
+- `ConcordClient.joinByLink()` now allows time for relay authentication approval without losing its network timeout.
 - Communities now follow `admin.editMetadata({ relays })` reactively, updating persisted relay snapshots, new invite
   bundles, connection status, and public/private channel transport.
 - `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers
