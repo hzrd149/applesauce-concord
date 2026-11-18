@@ -11,10 +11,15 @@ import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { retainChannelInput } from "../channel-input.ts";
 import { createMemoryDraftStore } from "../../storage/drafts/key-value.ts";
 import type { ConcordDraftStore } from "../../storage/drafts/types.ts";
+import type { EventTemplate } from "applesauce-core/helpers/event";
 
 const A = "aa".repeat(32);
 const B = "bb".repeat(32);
 const PRIVATE = "cc".repeat(32);
+const EMOJIS = [
+  { shortcode: "wave", url: "https://example.test/wave.png" },
+  { shortcode: "unused", url: "https://example.test/unused.png" },
+];
 
 async function setup(draftStore?: ConcordDraftStore) {
   const signer = new PrivateKeySigner();
@@ -66,6 +71,143 @@ function rumor(channel: string, content: string, time: number, kind = 9, tags: s
 }
 
 describe("community-owned channel objects", () => {
+  it("forwards emoji edits while preserving retained target kinds, expiration and channel binding", async () => {
+    const f = await setup();
+    try {
+      const channel = f.community.getChannel(A)!;
+      const originals = [9, 11, 1111].map((kind) => rumor(A, "original", 10, kind, [["expiration", "4000000000"]]));
+      for (const original of originals) await channel.rumorStore.add(original);
+      // The originals remain in the old public store after this channel becomes private.
+      f.community.state$.next({
+        ...f.community.state$.value,
+        channels: f.community.state$.value.channels.map((c) => c.channel_id === A ? { ...c, private: true } : c),
+      });
+      f.community.receiveChannelKeys([{ id: A, key: "11".repeat(32), epoch: 2, name: "a" }]);
+      const published: { kind: number; content: string; tags: string[][] }[] = [];
+      f.community.publishToPlane = async (target, event) => {
+        expect(target).toEqual({ plane: "channel", channelId: A });
+        published.push(event);
+        return "published";
+      };
+      for (const original of originals) {
+        expect(await channel.rumorStore.getEvent(original.id)).toBeUndefined();
+        await f.community.editMessage(A, original.id, "plain :wave:");
+        await channel.editMessage(original, "custom :wave:", EMOJIS);
+        const [plain, custom] = published.slice(-2);
+        for (const edit of [plain, custom]) {
+          expect(edit.kind).toBe(3302);
+          expect(edit.tags).toEqual(expect.arrayContaining([
+            ["e", original.id],
+            ["k", String(original.kind)],
+            ["expiration", "4000000000"],
+            ["channel", A],
+            ["epoch", "2"],
+          ]));
+        }
+        expect(plain.tags.filter((tag) => tag[0] === "emoji")).toEqual([]);
+        expect(custom.tags.filter((tag) => tag[0] === "emoji")).toEqual([
+          ["emoji", "wave", EMOJIS[0].url],
+        ]);
+      }
+      expect(() => channel.editMessage(rumor(B, "wrong channel", 1), ":wave:", EMOJIS))
+        .toThrow("another channel");
+      await expect(f.community.editMessage(PRIVATE, originals[0].id, ":wave:", EMOJIS))
+        .rejects.toThrow("key");
+      expect(published).toHaveLength(6);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("keeps plain and emoji thread replies rooted identically through both wrappers at every depth", async () => {
+    const f = await setup();
+    try {
+      const channel = f.community.getChannel(A)!;
+      const published: EventTemplate[] = [];
+      f.community.publishToPlane = async (_target, event) => {
+        published.push(event as EventTemplate);
+        return "published";
+      };
+      for (const kind of [9, 11]) {
+        const root = rumor(A, "root", 10, kind);
+        let parent = root;
+        for (let depth = 0; depth < 2; depth++) {
+          await f.community.replyToThread(A, parent, "reply :wave:");
+          await channel.replyToThread(parent, "reply :wave:", EMOJIS);
+          const [plain, custom] = published.slice(-2);
+          expect(plain.kind).toBe(1111);
+          expect(custom.kind).toBe(1111);
+          // Channel binding stamps the send's millisecond clock independently of thread metadata.
+          const threadTags = (event: EventTemplate) => event.tags.filter((tag) => !["emoji", "ms"].includes(tag[0]));
+          expect(threadTags(custom)).toEqual(threadTags(plain));
+          expect(custom.tags.filter((tag) => tag[0] === "emoji")).toEqual([
+            ["emoji", "wave", EMOJIS[0].url],
+          ]);
+          expect(plain.tags.filter((tag) => tag[0] === "emoji")).toEqual([]);
+          expect(custom.tags).toEqual(expect.arrayContaining([
+            ["E", root.id, "", root.pubkey],
+            ["K", String(root.kind)],
+            ["e", parent.id, "", parent.pubkey],
+            ["k", String(parent.kind)],
+            ["channel", A],
+            ["epoch", "0"],
+          ]));
+          parent = {
+            ...custom,
+            pubkey: f.community.pubkey,
+            id: getEventHash({ ...custom, pubkey: f.community.pubkey }),
+          };
+        }
+      }
+      expect(() => channel.replyToThread(rumor(B, "wrong channel", 1), ":wave:", EMOJIS))
+        .toThrow("another channel");
+      await expect(f.community.replyToThread(PRIVATE, rumor(PRIVATE, "root", 1), ":wave:", EMOJIS))
+        .rejects.toThrow("key");
+      expect(published).toHaveLength(8);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("sends emoji thread drafts through replyToThread and retains drafts with unsupported fields", async () => {
+    const f = await setup(createMemoryDraftStore());
+    try {
+      const channel = f.community.getChannel(A)!;
+      const root = rumor(A, "root", 10);
+      await channel.rumorStore.add(root);
+      const published: { kind: number; content: string; tags: string[][] }[] = [];
+      f.community.publishToPlane = async (_target, event) => {
+        published.push(event);
+        return "published";
+      };
+      const draft = channel.draft(root.id);
+      await draft.set({ text: "reply :wave:", emojis: EMOJIS });
+      await draft.send();
+      expect(await draft.load()).toBeUndefined();
+      expect(published[0].kind).toBe(1111);
+      expect(published[0].tags).toEqual(expect.arrayContaining([
+        ["emoji", "wave", EMOJIS[0].url],
+        ["E", root.id, "", root.pubkey],
+        ["e", root.id, "", root.pubkey],
+      ]));
+      for (
+        const extra of [
+          { files: [new File(["x"], "x")] },
+          { subject: "title" },
+          { replyTo: { id: root.id, author: root.pubkey } },
+        ]
+      ) {
+        await draft.set({ text: "keep :wave:", emojis: EMOJIS, ...extra });
+        await expect(draft.send()).rejects.toThrow("text and custom emoji only");
+        expect((await draft.load())?.text).toBe("keep :wave:");
+        await draft.clear();
+      }
+      expect(published).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
   it("updates private accessibility on key delivery and leave without replacing the handle", async () => {
     const f = await setup();
     try {
@@ -210,7 +352,7 @@ describe("community-owned channel objects", () => {
       expect(await channel.draft().load()).toBeUndefined();
 
       await channel.draft("root").set({ text: "reply", files: [file] });
-      await expect(channel.draft("root").send()).rejects.toThrow("text only");
+      await expect(channel.draft("root").send()).rejects.toThrow("text and custom emoji only");
       expect((await channel.draft("root").load())?.text).toBe("reply");
     } finally {
       f.close();
