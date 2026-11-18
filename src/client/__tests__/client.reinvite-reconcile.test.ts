@@ -198,8 +198,10 @@ it("Community List reconciliation replaces an older engine with the held epoch-3
     expect(restored.material.root_epoch).toBe(3);
     expect(restored.material.held_roots?.map((root) => root.epoch)).toEqual([1]);
     await waitFor(() => restored.phase$.value === "live");
-    const messages = await restored.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);
-    expect(messages.map((event) => event.content)).toContain("available after epoch-3 reconciliation");
+    await waitFor(async () => {
+      const messages = await restored.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);
+      return messages.some((event) => event.content === "available after epoch-3 reconciliation");
+    });
   } finally {
     sub.unsubscribe();
     f.client.dispose();

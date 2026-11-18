@@ -9,16 +9,31 @@
   readiness.
 - Community and private-channel `drain()` let apps await admitted writes after disposal before deleting external
   database partitions.
+- `Databases.createChannelInputStorage()` creates a paired store and retention owner for standalone private channels.
 
 ### Breaking Changes
 
 - Community and private-channel `start()` and `"live"` now mean current authority and ongoing synchronization are ready,
   not that guestbook, messages or history are complete; use data coverage and history status separately.
+- Standalone `ConcordPrivateChannel` now rejects a bare `AsyncRumorStore`; use the store and retention owner from
+  `Databases.createChannelInputStorage()`.
+- After a community fork correction, inherited private keys remain readable but writes require a locally created or
+  verified current-branch rekey capability, whose authorization is preserved in account storage.
 
 ### Changed
 
 - Community synchronization starts from accepted current keys and resolves required older control evidence without
   waiting for guestbook or message backfill, keeping current reads independent of gaps in older held keys.
+
+### Fixed
+
+- Background history can recover messages from channels that were public in a held epoch without changing the current
+  channel list or delaying readiness.
+- Cached channel messages preserve their verified source across restarts so messages dated after that source's
+  retirement are no longer shown.
+- Private-channel rekeys use the same verified retirement timestamp for both the publishing device and recipients.
+- Community synchronization reconciles adjacent fork corrections without retaining losing-branch authority or discarding
+  unresolved authority requirements.
 
 ## 0.2.0 - 2026-11-18
 

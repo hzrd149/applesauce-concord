@@ -39,6 +39,10 @@ export async function retainChannelInput(store: ConcordRumorStore, rumor: Rumor,
 
 async function retainDeletion(store: ConcordRumorStore, rumor: Rumor): Promise<void> {
   if (store.verifyEvent && !store.verifyEvent(rumor)) return;
+  if (store instanceof EventStore) {
+    exposeChannelInput(store, rumor);
+    return;
+  }
   const cached = await store.getEvent(rumor.id);
   if (cached) {
     if (EventStore.copySymbolsToDuplicateEvent(rumor, cached)) await store.update(cached);
@@ -47,13 +51,23 @@ async function retainDeletion(store: ConcordRumorStore, rumor: Rumor): Promise<v
   // Publish canonical memory identity only after the durable write succeeds.
   // Otherwise a failed write leaves a cache hit that suppresses every retry.
   const persisted = await store.database.add(rumor);
-  const canonical = store.memory.add(rumor);
-  const inserted = store.memory.add(persisted);
-  EventStore.copySymbolsToDuplicateEvent(persisted, inserted);
-  if (inserted === canonical) {
-    Object.defineProperty(inserted, EventStoreSymbol, { value: store, configurable: true, writable: true });
-    store.insert$.next(inserted);
-  } else if (EventStore.copySymbolsToDuplicateEvent(rumor, inserted)) {
-    await store.update(inserted);
+  exposeChannelInput(store, persisted, rumor);
+}
+
+/** Expose a committed Chat row through the SDK's canonical memory and insert/update streams. */
+export function exposeChannelInput(
+  store: ConcordRumorStore,
+  persisted: Rumor,
+  incoming: Rumor = persisted,
+): Rumor {
+  const existing = store.memory.getEvent(persisted.id);
+  if (existing) {
+    if (EventStore.copySymbolsToDuplicateEvent(incoming, existing)) store.update$.next(existing);
+    return existing;
   }
+  const canonical = store.memory.add(persisted);
+  EventStore.copySymbolsToDuplicateEvent(incoming, canonical);
+  Object.defineProperty(canonical, EventStoreSymbol, { value: store, configurable: true, writable: true });
+  store.insert$.next(canonical);
+  return canonical;
 }

@@ -1,7 +1,7 @@
 // CORD-04 §7 Edits: a curator republishes a Pin List entry with the Edit's own proof bundle, and the bundle needs the
 // Edit's original encrypted seal (createPinProof). The library does not retain seals beyond the wrap layer, so this
-// index records them at the single route funnel, after the channel binding check and before the rumor is stored, and
-// sync rebuilds it on every start() by re-routing retained and fetched wraps before the community is live. It holds
+// index records them at the route funnel, after the channel binding check and before the rumor is stored. Sync
+// rebuilds it on start() as retained and fetched wraps are routed. It holds
 // ciphertext seals plus the references to plane conversation keys that `keys.planes` already holds: no secret is
 // copied, nothing is logged, and nothing is persisted. Internal: not exported from any barrel.
 import { getEventHash, type NostrEvent, type Rumor } from "applesauce-core/helpers/event";
@@ -13,25 +13,36 @@ import { createPinProof, type PinProof, type VerifiedPin, verifyPinEntry } from 
 import { hasMalformedMs, rumorMs } from "../../helpers/stream.ts";
 import type { DecodedEvent } from "../../types.ts";
 
-/** The most Edit seals kept per channel. */
+/** The most distinct Edits kept per channel. */
 export const PIN_EDIT_SEALS_PER_CHANNEL = 512;
+
+/** The most independent source candidates retained for a single Edit. */
+export const PIN_EDIT_SOURCES_PER_EDIT = 4;
 
 /** An encrypted seal (kind 20013), the only kind a pin proof can disclose. */
 const ENCRYPTED_SEAL = 20013;
 
-/** What is kept per Edit: its seal, the key that opens it and what eviction orders by. */
-interface SealRecord {
+interface SealCandidate {
   seal: NostrEvent;
   convKey: Uint8Array;
   wrapId: string;
+  source?: string;
+}
+
+/** Candidates for one Edit and the authenticated rumor fields shared by all of them. */
+interface SealRecord {
+  candidates: SealCandidate[];
   /** The recomputed Edit id. */
   id: string;
   /** The message the Edit targets (first `e` tag) and who signed it: the pair "newest of its original" is judged on. */
   target: string;
   author: string;
   ms: number;
+  createdAt: number;
   /** The Edit's signed expiry in Unix seconds, if any (CORD-08 §3): the record is judged by it, not by a store row. */
   expiresAt?: number;
+  /** Proof already built (or refused, `null`), dropped whenever the candidate list changes. */
+  proof?: PinProof | null;
 }
 
 /** Whether a record's signed Edit has expired at `now` (Unix seconds), by the library's rule `expiration <= now`. */
@@ -47,22 +58,27 @@ function isOlder(a: SealRecord, b: SealRecord): boolean {
 /** Recovers the seal an Edit proof needs from wraps already routed, and builds self-checked proofs from it. */
 export class PinEditSeals {
   private readonly channels = new Map<string, Map<string, SealRecord>>();
-  /** Proofs already built (or refused, `null`) by channel and Edit id; dropped with the seal they came from. */
-  private readonly proofs = new Map<string, Map<string, PinProof | null>>();
 
   /**
    * Record the seal of a decoded channel-plane Edit. Anything else is ignored: other planes, other kinds, an Edit with
    * no target, a malformed `ms`, a seal that is not an encrypted seal, a decoded event without its seal, or an Edit
-   * already expired at `now`. The Edit is keyed by its recomputed id, never by the id the rumor claims. A duplicate
-   * keeps the seal of the lowest wrap id. Each note also forgets the channel's seals that expired by `now`. Over
+   * already expired at `now`. The Edit is keyed by its recomputed id, never by the id the rumor claims. Only the lowest
+   * wrap id per exact authenticated source is kept, so rewraps from one source cannot crowd out alternatives. Only
+   * pass an explicit source from an authenticated route. Each note also forgets seals that expired by `now`. Over
    * {@link PIN_EDIT_SEALS_PER_CHANNEL} the oldest Edit by rumor order goes, preferring one that a newer retained Edit of
    * the same message by the same author has superseded, so the newest provable Edit survives a busy channel.
    */
-  note(info: PlaneInfo, decoded: DecodedEvent, now: number = Date.now() / 1000): void {
+  note(
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    now: number = Date.now() / 1000,
+    source: string | undefined = decoded.wrapAuthor,
+  ): void {
     const channelId = info.channelId;
     const seal = decoded.seal;
     const rumor = decoded.rumor;
     if (info.type !== "channel" || !channelId || !seal || seal.kind !== ENCRYPTED_SEAL) return;
+    if (info.retiredAt !== undefined && rumor.created_at > info.retiredAt) return;
     if (!isValidEdit(rumor) || hasMalformedMs(rumor)) return;
     const target = rumor.tags.find((tag) => tag[0] === "e")?.[1];
     if (typeof target !== "string") return;
@@ -72,14 +88,14 @@ export class PinEditSeals {
     } catch {
       return; // Malformed relay input is skipped, never thrown.
     }
+    const candidate = { seal, convKey: info.convKey, wrapId: decoded.wrapId, source };
     const record: SealRecord = {
-      seal,
-      convKey: info.convKey,
-      wrapId: decoded.wrapId,
+      candidates: [candidate],
       id,
       target,
       author: rumor.pubkey,
       ms: rumorMs(rumor),
+      createdAt: rumor.created_at,
       expiresAt: rumorExpiration(rumor),
     };
     if (isExpired(record, now)) return;
@@ -87,12 +103,49 @@ export class PinEditSeals {
     if (!records) this.channels.set(channelId, records = new Map());
     const known = records.get(id);
     if (known) {
-      if (record.wrapId >= known.wrapId) return;
-      this.proofs.get(channelId)?.delete(id);
+      this.noteCandidate(known, candidate);
+    } else {
+      records.set(id, record);
     }
-    records.set(id, record);
-    for (const held of [...records.values()]) if (isExpired(held, now)) this.drop(channelId, held.id);
+    for (const held of records.values()) if (isExpired(held, now)) this.drop(channelId, held.id);
     if (records.size > PIN_EDIT_SEALS_PER_CHANNEL) this.evict(channelId, records);
+  }
+
+  /** Keep one candidate per source, upgrading an unlabelled wrap when its exact provenance becomes known. */
+  private noteCandidate(record: SealRecord, candidate: SealCandidate): void {
+    let candidates = record.candidates;
+    if (candidate.source === undefined && candidates.some((held) => held.wrapId === candidate.wrapId)) return;
+    if (candidate.source !== undefined) {
+      candidates = candidates.filter((held) => held.source !== undefined || held.wrapId !== candidate.wrapId);
+    }
+    const prior = candidates.find((held) => held.source === candidate.source);
+    if (!prior || candidate.wrapId < prior.wrapId) {
+      candidates = candidates.filter((held) => held !== prior).concat(candidate)
+        .sort((a, b) => a.wrapId < b.wrapId ? -1 : a.wrapId > b.wrapId ? 1 : 0)
+        .slice(0, PIN_EDIT_SOURCES_PER_EDIT);
+    }
+    if (
+      candidates.length !== record.candidates.length || candidates.some((held, i) => held !== record.candidates[i])
+    ) {
+      record.candidates = candidates;
+      record.proof = undefined;
+    }
+  }
+
+  /** Forget only chat seals from this address whose signed seconds exceed the accepted retirement cutoff. */
+  invalidateSource(channelId: string, source: string, cutoff: number): void {
+    const records = this.channels.get(channelId);
+    if (!records) return;
+    for (const record of records.values()) {
+      if (record.createdAt <= cutoff) continue;
+      const candidates = record.candidates.filter((candidate) => candidate.source !== source);
+      if (candidates.length === record.candidates.length) continue;
+      if (candidates.length === 0) this.drop(channelId, record.id);
+      else {
+        record.candidates = candidates;
+        record.proof = undefined;
+      }
+    }
   }
 
   /**
@@ -119,23 +172,25 @@ export class PinEditSeals {
       this.drop(channelId, id);
       return undefined;
     }
-    const memo = this.proofs.get(channelId)?.get(id);
-    if (memo !== undefined) return memo ?? undefined;
-    let built: PinProof | null = null;
-    try {
-      const candidate = createPinProof(record.seal, record.convKey);
-      // The self-check: the entry as it would be published must open to exactly this Edit (RESEARCH Pitfall 6).
-      if (verifyPinEntry({ ...pin.entry, edit: candidate }, channelId)?.edit?.id === id) built = candidate;
-    } catch {
-      built = null; // A seal the key cannot open yields no proof, not an error.
+    if (pin.rumor.id !== record.target || pin.rumor.pubkey !== record.author) return undefined;
+    if (record.proof !== undefined) return record.proof ?? undefined;
+    for (const { seal, convKey } of record.candidates) {
+      try {
+        const candidate = createPinProof(seal, convKey);
+        // The entry as it would be published must open to exactly this Edit.
+        if (verifyPinEntry({ ...pin.entry, edit: candidate }, channelId)?.edit?.id === id) {
+          record.proof = candidate;
+          return candidate;
+        }
+      } catch {
+        // A seal the key cannot open is skipped, not thrown.
+      }
     }
-    let memos = this.proofs.get(channelId);
-    if (!memos) this.proofs.set(channelId, memos = new Map());
-    memos.set(id, built);
-    return built ?? undefined;
+    record.proof = null;
+    return undefined;
   }
 
-  /** How many Edit seals a channel holds. */
+  /** How many distinct Edits a channel holds seals for. */
   size(channelId: string): number {
     return this.channels.get(channelId)?.size ?? 0;
   }
@@ -153,7 +208,6 @@ export class PinEditSeals {
   /** Forget every seal and proof of a channel. */
   dropChannel(channelId: string): void {
     this.channels.delete(channelId);
-    this.proofs.delete(channelId);
   }
 
   /** The ids of the channels that hold seals. */
@@ -164,7 +218,6 @@ export class PinEditSeals {
   /** Forget everything. */
   clear(): void {
     this.channels.clear();
-    this.proofs.clear();
   }
 
   /** Remove the oldest record by rumor order that is not the newest of its (message, author), else the oldest overall. */
@@ -192,7 +245,6 @@ export class PinEditSeals {
   private drop(channelId: string, id: string): void {
     const records = this.channels.get(channelId);
     records?.delete(id);
-    this.proofs.get(channelId)?.delete(id);
     if (records?.size === 0) this.dropChannel(channelId);
   }
 }

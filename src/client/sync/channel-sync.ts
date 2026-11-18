@@ -47,8 +47,16 @@ async function streamChannelAuthors(
 }
 
 /** Reconcile only this accepted channel capability, without reading older keys or rekeys. */
-export async function syncChannelMessages(ctx: ChannelSyncContext, channel: ChannelKey): Promise<StreamBatch> {
+export async function syncChannelMessages(
+  ctx: ChannelSyncContext,
+  channel: ChannelKey,
+  retiredAt?: number,
+): Promise<StreamBatch> {
   const keys = deriveChannelKeys(ctx.material, channel);
+  if (retiredAt !== undefined) {
+    const current = keys.planes.get(keys.current.pk)!;
+    keys.planes.set(keys.current.pk, { ...current, retiredAt });
+  }
   ctx.signers.register([keys.current]);
   return await streamChannelAuthors(ctx, [keys.current.pk], keys.planes);
 }
@@ -69,7 +77,7 @@ export async function syncChannelHistory(ctx: ChannelSyncContext, channel: Chann
   for (const held of [...(channel.held ?? [])].sort((a, b) => b.epoch - a.epoch)) {
     if (ctx.alive?.() === false) return;
     try {
-      await syncChannelMessages(ctx, { id: channel.id, name: channel.name, ...held });
+      await syncChannelMessages(ctx, { id: channel.id, name: channel.name, ...held }, held.retired_at);
     } catch (error) {
       failure ??= error;
     }

@@ -8,6 +8,7 @@ import type { ISigner } from "applesauce-signers";
 
 import { type ConcordStorage, normalizeStorage } from "../storage.ts";
 import { memoryStorage } from "../memory.ts";
+import { defaultStorage } from "../local-storage.ts";
 import { PendingRefoundingStore } from "../../../administration/pending-refounding-store.ts";
 import { CommunityListFragmentStore } from "../../../community-list/store.ts";
 
@@ -51,6 +52,52 @@ describe("normalizeStorage", () => {
   it("returns already-normalized storage unchanged", () => {
     const once = normalizeStorage(memoryStorage());
     expect(normalizeStorage(once)).toBe(once);
+  });
+
+  it("uses one normalized identity for repeated calls with the same adapter", () => {
+    const adapter = undefinedStore();
+    expect(normalizeStorage(adapter)).toBe(normalizeStorage(adapter));
+    expect(normalizeStorage(adapter)).not.toBe(normalizeStorage(undefinedStore()));
+  });
+});
+
+describe("defaultStorage", () => {
+  it("keeps browser-backed identities stable without sharing unrelated backends or memory fallbacks", async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const select = (value?: object): void => {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value });
+    };
+    const backend = () => {
+      const values = new Map<string, string>();
+      return {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => void values.set(key, value),
+        removeItem: (key: string) => void values.delete(key),
+      };
+    };
+    try {
+      const browser = backend();
+      select(browser);
+      const first = defaultStorage();
+      expect(defaultStorage()).toBe(first);
+      expect(normalizeStorage(defaultStorage())).toBe(normalizeStorage(first));
+      await first.setItem("concord:a", "browser");
+      select(backend());
+      expect(defaultStorage()).not.toBe(first);
+      expect(await defaultStorage().getItem("concord:a")).toBeNull();
+      select(browser);
+      expect(defaultStorage()).toBe(first);
+      expect(await defaultStorage().getItem("concord:a")).toBe("browser");
+
+      select();
+      const memory = defaultStorage();
+      await memory.setItem("concord:a", "memory");
+      expect(defaultStorage()).not.toBe(memory);
+      expect(await defaultStorage().getItem("concord:a")).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(globalThis, "localStorage", original);
+      else Reflect.deleteProperty(globalThis, "localStorage");
+    }
   });
 });
 

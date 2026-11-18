@@ -41,7 +41,8 @@ generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
   seconds. See [invites](./guide/invites).
 - **Do** read memberships from `client.memberships$`; the legacy `communityList$` and `CommunityListFactory` are
   import-only. See [the client](./guide/client).
-- **Do** use durable, encrypted-at-rest `storage` in real apps: it holds plaintext keys. See [storage](./guide/storage).
+- **Do** use durable, encrypted-at-rest `storage` in real apps: it holds keys and the verified sources of cached
+  messages. Use it alongside a durable message database. See [storage](./guide/storage).
 - **Do** give a custom `databaseFactory` a `drop()` method so leaving a community erases its local history; the
   IndexedDB factory has one, plus `deleteAll()` for logout. See [storage](./guide/storage#when-history-is-deleted).
 - **Do** keep composer text in `channel.draft()` and send it with `draft.send()`, which keeps edits made while sending;
@@ -51,9 +52,8 @@ generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
   data-plane attempts and relay outcomes; terminal coverage awaits admitted writes and can retain partial results
   despite failures. See [sync](./guide/client#how-sync-works).
 - **Do** use `historySync: "off"` to disable automatic backward message reads when needed; the default is
-  `"background"`, and required current authority reads still run without waiting for guestbook data. Exact older control
-  dependencies are resolved, but proactive broad historical control/fork reconciliation remains incomplete. See
-  [sync](./guide/client#how-sync-works).
+  `"background"`, and required current authority reads still run. Historical channel definitions can reveal older public
+  message streams without changing current authority. See [sync](./guide/client#how-sync-works).
 - **Do** call `dispose()` then await community or private-channel `drain()` before deleting app-managed database
   partitions; default in-memory live replay is not crash-durable. See [lifecycle](./guide/client#lifecycle).
 - **Don't** expect the library to run calls: it derives voice keys and carries presence; the app supplies the media

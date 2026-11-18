@@ -7,6 +7,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { foldControl } from "../control.ts";
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
@@ -22,6 +23,7 @@ import {
 } from "../keys.ts";
 import { channelGroupKey, channelRekeyGroupKey } from "../crypto.ts";
 import { decodeWrap } from "../gift-wrap.ts";
+import { decodeCommunityListFragment, encodeCommunityListFragment } from "../community-list-wire.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../types.ts";
 
 async function member() {
@@ -174,6 +176,59 @@ describe("channel-scoped rekey", () => {
     expect(droppedOutcome.kind).toBe("removed");
   });
 
+  it("uses the signed chunks' publication second locally and after verified read and serialization", async () => {
+    const { owner, ownerPub, material } = await genesis();
+    const channel = privateChannel();
+    const before = deriveChannelKeys(material, channel).current.pk;
+    const published = 1_760_000_000;
+    let now = published * 1000 + 999;
+    using _clock = stub(Date, "now", () => now);
+    // Force the wall clock across a second while the actual signing is in flight.
+    // The cutoff is the inner stamp, not the resulting wrap, seal or return time.
+    const sign = owner.signEvent.bind(owner);
+    using _signer = stub(owner, "signEvent", (event) => {
+      now += 1000;
+      return sign(event);
+    });
+    const keep = await Promise.all(Array.from({ length: 120 }, async () => (await member()).pub));
+    const plan = await buildChannelRekey(material, channel, owner, { self: ownerPub, recipients: [ownerPub, ...keep] });
+    const decoded = decodeChannelRekey(material, channel, plan.rekeyWraps);
+    expect(decoded.length).toBeGreaterThan(1);
+    expect(decoded.map((chunk) => chunk.ms)).toEqual(decoded.map(() => published * 1000 + 999));
+    expect(plan.rekeyWraps.every((wrap) => wrap.created_at > published)).toBe(true);
+    const outcome = await readChannelRekey(channel, decoded, (actor) => actor === ownerPub, ownerPub, owner);
+    if (outcome.kind !== "adopt") throw new Error("Expected verified channel rotation");
+    expect(plan.next.held).toEqual([{ epoch: channel.epoch, key: channel.key, retired_at: published }]);
+    expect(outcome.next).toEqual(plan.next);
+
+    const current = { ...material, channels: [outcome.next] };
+    const entry = { community_id: material.community_id, current, seed: current, added_at: 1 };
+    const json = encodeCommunityListFragment({ frags: 1, entries: [entry], tombstones: [] });
+    const restored = decodeCommunityListFragment(json).entries[0].current;
+    expect(restored.channels[0].held).toEqual(plan.next.held);
+    const keys = deriveChannelKeys(restored, restored.channels[0]);
+    expect(keys.planes.get(before)?.retiredAt).toBe(published);
+    expect(keys.planes.get(keys.current.pk)?.retiredAt).toBeUndefined();
+  });
+
+  it("keeps a known cutoff when the exact held message plane is repeated", async () => {
+    const { material } = await genesis();
+    const channel = privateChannel();
+    const before = deriveChannelKeys(material, channel).current.pk;
+    const rolled = rollForwardChannel(channel, bytesToHex(generateSecretKey()), 2, 123);
+    const duplicate = { epoch: channel.epoch, key: channel.key };
+    const fork = { ...duplicate, key: bytesToHex(generateSecretKey()), retired_at: 99 };
+    const saved = {
+      ...rolled,
+      held: [duplicate, ...rolled.held!, { ...duplicate, retired_at: 999 }, duplicate, fork],
+    };
+    const keys = deriveChannelKeys(material, saved);
+    expect(keys.held).toHaveLength(2);
+    expect(keys.planes.get(before)?.retiredAt).toBe(123);
+    expect(keys.planes.get(channelGroupKey(hexToBytes(fork.key), hexToBytes(channel.id), fork.epoch).pk)?.retiredAt)
+      .toBe(99);
+  });
+
   it("a Refounding bundles a channel Rekey sealed under the prior root (§94)", async () => {
     const { owner, ownerPub, material } = await genesis(true);
     const kept = await member();
@@ -310,6 +365,10 @@ describe("channel-scoped rekey", () => {
 
     const recipients = [rotatorA.pub, rotatorB.pub, self.pub];
     const isAuthorized = (r: string) => r === rotatorA.pub || r === rotatorB.pub;
+    const highPublished = 1_760_000_100;
+    const lowPublished = highPublished + 5;
+    let now = highPublished * 1000;
+    using _clock = stub(Date, "now", () => now);
 
     // rotatorA rotates first (HIGH) — a client reading ONLY this event settles
     // on HIGH, same as any normal single-rotator adoption.
@@ -326,13 +385,17 @@ describe("channel-scoped rekey", () => {
       self.signer,
     );
     expect(firstRead.kind).toBe("adopt");
-    if (firstRead.kind === "adopt") expect(firstRead.next.key).toBe(bytesToHex(highKey));
+    if (firstRead.kind === "adopt") {
+      expect(firstRead.next.key).toBe(bytesToHex(highKey));
+      expect(firstRead.next.held?.[0].retired_at).toBe(highPublished);
+    }
 
     // rotatorB's competing rotation (LOW) for the SAME epoch 1→2 slot arrives
     // LATE. A later full re-read — the mechanism `syncChannelEpochs`'s backward
     // `channel.held` pass drives (channel-sync.ts) — folds BOTH events together
     // and must heal DOWN to the strictly lower sibling, never staying pinned to
     // the already-seen HIGH one.
+    now = lowPublished * 1000;
     const lowPlan = await buildChannelRekey(material, channel, rotatorB.signer, {
       recipients,
       self: rotatorB.pub,
@@ -347,6 +410,7 @@ describe("channel-scoped rekey", () => {
     if (secondRead.kind === "adopt") {
       expect(secondRead.next.key).toBe(bytesToHex(lowKey));
       expect(secondRead.next.epoch).toBe(2);
+      expect(secondRead.next.held?.[0].retired_at).toBe(lowPublished);
     }
   });
 

@@ -27,3 +27,21 @@ export function dissolutionStorageKey(communityId: string): string {
 export function pendingRefoundingStorageKey(pubkey: string, communityId: string): string {
   return `concord:pending-refounding:v1:${bytesToHex(sha256(utf8ToBytes(`${pubkey}:${communityId}`)))}`;
 }
+
+/** One shard of the local write-ahead index for verified Chat wrap sources. */
+export function channelInputSourcesKey(pubkey: string, communityId: string, partition: string, shard: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId, partition]))));
+  return `concord:channel-input-sources:v1:${scope}:${shard}`;
+}
+
+/** The local index of Chat partitions with durable source records. */
+export function channelInputSourcePartitionsKey(pubkey: string, communityId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
+  return `concord:channel-input-partitions:v1:${scope}`;
+}
+
+/** Commitments of private channel writes positively verified on this device's accepted branch. */
+export function privateChannelWriteProofsKey(pubkey: string, communityId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
+  return `concord:private-channel-write-proofs:v1:${scope}`;
+}

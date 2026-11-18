@@ -8,7 +8,7 @@
 
 import { MessageAlreadyExpiredError, rumorExpiration, stampMessageExpiration } from "./expiration.ts";
 import { assertEnvelopeCap } from "./caps.ts";
-import { parseMs } from "./stream.ts";
+import { parseMs, rumorMs } from "./stream.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
@@ -57,6 +57,7 @@ import type {
   ChannelMetadata,
   CommunityState,
   DecodedEvent,
+  HeldKeyEntry,
   HeldRootEntry,
   JoinMaterial,
   RumorTemplate,
@@ -289,6 +290,7 @@ export function deriveConcordKeys(
   }
 
   const planes = new Map<string, PlaneInfo>(prior?.planes);
+  const archivedSources = new Map<string, string>();
   // CORD-06 §3: losing forks retain read capabilities, never current authority.
   // Archive derivation is independent of the current pair and tolerates old records.
   for (const held of material.held_roots ?? []) {
@@ -316,8 +318,16 @@ export function deriveConcordKeys(
       const derived = baseKeysFor(archived);
       planes.set(derived.control.pk, { type: "control", convKey: derived.control.convKey });
       planes.set(derived.guestbook.pk, { type: "guestbook", convKey: derived.guestbook.convKey, epoch: held.epoch });
+      const source = JSON.stringify([coordinate, held.prev_root, held.refounder, held.candidate_id, held.vac]);
       for (const channel of channels.filter((channel) => !channel.private)) {
         const key = channelKeyMemo(archived, channel)!;
+        const previousSource = archivedSources.get(key.pk);
+        // The same public address can appear under distinct split control pairs.
+        // Only an exact-source duplicate can fill its missing time.
+        if (
+          previousSource !== undefined && (previousSource !== source || planes.get(key.pk)?.retiredAt !== undefined)
+        ) continue;
+        archivedSources.set(key.pk, source);
         planes.set(key.pk, {
           type: "channel",
           convKey: key.convKey,
@@ -1013,6 +1023,11 @@ interface ValidatedRekeyCandidate {
   publishedAt?: number;
 }
 
+/** Convert a signed CORD-02 §4 chunk timestamp to the history filter's inclusive Unix second. */
+function rekeyPublicationSecond(ms: number): number | undefined {
+  return Number.isSafeInteger(ms) && ms > 0 ? Math.floor(ms / 1000) : undefined;
+}
+
 /**
  * Resolve authorized, complete, continuous next-epoch rotations (CORD-06 §2/§3).
  * The lowest decryptable key wins only when no opaque competitor prevents ranking.
@@ -1123,16 +1138,14 @@ async function readRekeyScoped(
       if (bytesToBase64(bytes) !== plain) throw new Error("noncanonical wrapped key encoding");
       const base = held.communityId ? decodeBaseWrappedKey(bytes, set.newEpoch, held.communityId) : undefined;
       const newKey = base ? base.community_root : decodeWrappedKey(bytes, held.scopeId, set.newEpoch);
-      const publishedMs = Math.max(...[...set.chunks.values()].map((chunk) => chunk.ms));
+      const publishedAt = rekeyPublicationSecond(Math.max(...[...set.chunks.values()].map((chunk) => chunk.ms)));
       decryptable.push({
         key: newKey,
         ...(base ? { base } : {}),
         rotator: set.rotator,
         candidateId: set.candidateId,
         ...(set.vac ? { vac: set.vac } : {}),
-        ...(Number.isSafeInteger(publishedMs) && publishedMs > 0
-          ? { publishedAt: Math.floor(publishedMs / 1000) }
-          : {}),
+        ...(publishedAt !== undefined ? { publishedAt } : {}),
       });
     } catch {
       // Successfully opened but invalid plaintext is deterministic rejection
@@ -1212,13 +1225,28 @@ export type ChannelRekeyOutcome =
  * Roll a single {@link ChannelKey} forward to a new key/epoch, retaining the
  * prior key in `held` (newest-first) so messages under prior channel epochs
  * still decode. Pure; the input is unchanged. Analog of {@link rollForward}.
+ *
+ * @param retiredAt - The verified rotation's publication time in Unix seconds, inclusive for prior-epoch rumors.
  */
-export function rollForwardChannel(channel: ChannelKey, newKey: string, newEpoch: number): ChannelKey {
+export function rollForwardChannel(
+  channel: ChannelKey,
+  newKey: string,
+  newEpoch: number,
+  retiredAt?: number,
+): ChannelKey {
+  const held = channel.held ?? [];
+  const sameCoordinate = (entry: HeldKeyEntry) => entry.epoch === channel.epoch && entry.key === channel.key;
+  const cutoff = Number.isSafeInteger(retiredAt)
+    ? retiredAt
+    : held.find((entry) => sameCoordinate(entry) && Number.isSafeInteger(entry.retired_at))?.retired_at;
   return {
     ...channel,
     key: newKey,
     epoch: newEpoch,
-    held: [{ epoch: channel.epoch, key: channel.key }, ...(channel.held ?? [])],
+    held: [
+      { epoch: channel.epoch, key: channel.key, ...(cutoff !== undefined ? { retired_at: cutoff } : {}) },
+      ...held.filter((entry) => !sameCoordinate(entry)),
+    ],
   };
 }
 
@@ -1233,7 +1261,12 @@ export interface ChannelKeys {
   /** Current-epoch channel message-plane key. */
   current: GroupKey;
   /** Prior-epoch message-plane keys (held), so old messages still decode. */
-  held: Array<{ epoch: number; key: GroupKey }>;
+  held: Array<{
+    epoch: number;
+    key: GroupKey;
+    /** Inclusive Unix-second cutoff for rumors on this retired plane, when known. */
+    retiredAt?: number;
+  }>;
   /** The next channel-epoch's rekey listen address, derived once per community
    *  root we hold — the current root (a standalone Rekey) and each held root (a
    *  Refounding-bundled channel rekey is sealed under the PRIOR root, CORD-06 §3). */
@@ -1252,13 +1285,26 @@ export function deriveChannelKeys(material: JoinMaterial, channel: ChannelKey): 
   const channelId = hexToBytes(channel.id);
   // Channel message keys depend only on `channel`; non-enumerable caches do not
   // survive rotation spreads. Root-dependent rekey addresses stay per-call.
-  const { current, held } = getOrComputeCachedValue(channel, ChannelPlaneKeysSymbol, () => ({
-    current: channelGroupKey(hexToBytes(channel.key), channelId, channel.epoch),
-    held: (channel.held ?? []).map((h) => ({
-      epoch: h.epoch,
-      key: channelGroupKey(hexToBytes(h.key), channelId, h.epoch),
-    })),
-  }));
+  const { current, held } = getOrComputeCachedValue(channel, ChannelPlaneKeysSymbol, () => {
+    const held = new Map<string, ChannelKeys["held"][number]>();
+    for (const h of channel.held ?? []) {
+      const id = `${h.epoch}:${h.key}`;
+      const previous = held.get(id);
+      const retiredAt = Number.isSafeInteger(h.retired_at) ? h.retired_at : undefined;
+      // Saved duplicates must not replace an established cutoff. A known cutoff
+      // may enrich a legacy copy, but competing cutoff values are not compared here.
+      if (previous && (previous.retiredAt !== undefined || retiredAt === undefined)) continue;
+      held.set(id, {
+        epoch: h.epoch,
+        key: previous?.key ?? channelGroupKey(hexToBytes(h.key), channelId, h.epoch),
+        ...(retiredAt !== undefined ? { retiredAt } : {}),
+      });
+    }
+    return {
+      current: channelGroupKey(hexToBytes(channel.key), channelId, channel.epoch),
+      held: [...held.values()],
+    };
+  });
 
   const newEpoch = nextEpochFor(channel.epoch);
   const roots = [material.community_root, ...(material.held_roots ?? []).map((r) => r.key)];
@@ -1268,10 +1314,16 @@ export function deriveChannelKeys(material: JoinMaterial, channel: ChannelKey): 
     .map((r) => ({ key: channelRekeyGroupKey(hexToBytes(r), channelId, newEpoch), epoch: newEpoch }));
 
   const planes = new Map<string, PlaneInfo>();
-  planes.set(current.pk, { type: "channel", convKey: current.convKey, channelId: channel.id, epoch: channel.epoch });
   for (const h of held) {
-    planes.set(h.key.pk, { type: "channel", convKey: h.key.convKey, channelId: channel.id, epoch: h.epoch });
+    planes.set(h.key.pk, {
+      type: "channel",
+      convKey: h.key.convKey,
+      channelId: channel.id,
+      epoch: h.epoch,
+      ...(h.retiredAt !== undefined ? { retiredAt: h.retiredAt } : {}),
+    });
   }
+  planes.set(current.pk, { type: "channel", convKey: current.convKey, channelId: channel.id, epoch: channel.epoch });
   for (const rk of nextRekey) {
     planes.set(rk.key.pk, { type: "rekey", convKey: rk.key.convKey, channelId: channel.id, epoch: newEpoch });
   }
@@ -1320,6 +1372,7 @@ export async function buildChannelRekey(
 
   const rekeyAddr = channelRekeyGroupKey(hexToBytes(opts.priorRoot ?? material.community_root), channelId, newEpoch);
   const rekeyWraps: NostrEvent[] = [];
+  let publishedMs = -Infinity;
   for (
     const rumor of buildRekeyRumors(
       {
@@ -1332,14 +1385,17 @@ export async function buildChannelRekey(
       blobs,
     )
   ) {
-    rekeyWraps.push(await giftWrap(rekeyAddr.sk, rekeyAddr.convKey, signer)(await rumor));
+    const chunk = await toRumor(signer)(await rumor);
+    publishedMs = Math.max(publishedMs, rumorMs(chunk));
+    const seal = await sealRumor(rekeyAddr.convKey, signer)(chunk);
+    rekeyWraps.push(await wrapSeal(rekeyAddr.sk, rekeyAddr.convKey)(seal));
   }
 
   return {
     rekeyWraps,
-    next: rollForwardChannel(channel, bytesToHex(newKey), newEpoch),
+    next: rollForwardChannel(channel, bytesToHex(newKey), newEpoch, rekeyPublicationSecond(publishedMs)),
     newEpoch,
-    // The exact address every wrap above was finalized under (`giftWrap(rekeyAddr.sk, ...)`).
+    // The exact address every wrap above was finalized under (`wrapSeal(rekeyAddr.sk, ...)`).
     // A caller that must NIP-42-authenticate these wraps MUST register this value, not
     // recompute the address from `material` after this call — `material` (and therefore a
     // recomputed address) can roll forward mid-await if a concurrent Refounding is adopted,
@@ -1385,7 +1441,7 @@ export async function readChannelRekey(
   if (scoped.kind === "adopt") {
     return {
       kind: "adopt",
-      next: rollForwardChannel(channel, bytesToHex(scoped.newKey), scoped.epoch),
+      next: rollForwardChannel(channel, bytesToHex(scoped.newKey), scoped.epoch, scoped.publishedAt),
       rotator: scoped.rotator,
       epoch: scoped.epoch,
       ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}),

@@ -27,6 +27,7 @@ export interface NormalizedConcordStorage {
 }
 
 const NORMALIZED: unique symbol = Symbol("concord.normalizedStorage");
+const wrappers = new WeakMap<ConcordStorage, NormalizedConcordStorage>();
 
 /**
  * Adapts any {@link ConcordStorage} so a missing key reads as `null` and writes resolve `void`. Synchronous throws
@@ -34,11 +35,14 @@ const NORMALIZED: unique symbol = Symbol("concord.normalizedStorage");
  */
 export function normalizeStorage(storage: ConcordStorage): NormalizedConcordStorage {
   if (NORMALIZED in storage) return storage as unknown as NormalizedConcordStorage;
+  const existing = wrappers.get(storage);
+  if (existing) return existing;
   const normalized = {
     [NORMALIZED]: true,
     getItem: async (key: string) => (await storage.getItem(key)) ?? null,
     setItem: async (key: string, value: string) => void await storage.setItem(key, value),
     removeItem: async (key: string) => void await storage.removeItem(key),
   };
+  wrappers.set(storage, normalized);
   return normalized;
 }

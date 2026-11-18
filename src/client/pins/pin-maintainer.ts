@@ -2,8 +2,8 @@
 // PIN_MESSAGES republishes the Pin List without that entry so every reader, not only readers who saw the deletion,
 // stops seeing it. Phase 1 duty ownership (D-09): the single owner of every timer and retry here is the community's
 // DutyScope; this module creates no timer of its own and stores no duty. Duties are derived from verified state each
-// time the head, the channel inputs or the authority change, keyed by channel and selected head hash, so a replay of
-// the same head publishes once and a new head supersedes the armed one. Internal: not exported from any barrel.
+// time the head, the channel inputs or the authority change, keyed by channel, selected head hash and cutoff revision,
+// so a new head or a cutoff revision supersedes old work. Internal: not exported from any barrel.
 import { combineLatest, distinctUntilChanged, map, type Observable, startWith, type Subscription } from "rxjs";
 import type { Rumor } from "applesauce-core/helpers/event";
 
@@ -18,7 +18,7 @@ import {
 import { type PinUpkeepPlan, type PinUpkeepStage, planPinUpkeep } from "../../helpers/pin-upkeep.ts";
 import type { CommunityState, ConcordSyncPhase, DecodedEvent } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
-import { DutyCancelledError, type DutyScope } from "../runtime/lifecycle.ts";
+import { DutyCancelledError, type DutyOptions, type DutyScope } from "../runtime/lifecycle.ts";
 import { PinEditSeals } from "./pin-edit-seals.ts";
 
 /**
@@ -81,7 +81,7 @@ export interface PinMaintainerHost {
   headHash(channelId: string): string | undefined;
   /** The exact content of that head. */
   headContent(channelId: string): string | undefined;
-  /** A channel's kind 5 deletions and Edits, as the store retains them. */
+  /** A channel's admitted inputs; emits after a cutoff advances, even if surviving rumor ids are unchanged. */
   channelInputs(channelId: string): Observable<Rumor[]>;
   /** Verify a Pin List entry for a channel (memoized by the host). */
   verify(entry: PinEntry, channelId: string): VerifiedPin | undefined;
@@ -109,6 +109,9 @@ export interface PinMaintainerOptions {
 
 interface Watch {
   rumors: Rumor[];
+  /** Reconciliation of a retired source fences duties planned from earlier channel inputs. */
+  cutoffRevision: number;
+  waitingForInputs: boolean;
   sub?: Subscription;
 }
 
@@ -131,6 +134,7 @@ export class PinMaintainer {
   private readonly reported = new Set<string>();
   /** Edit seals recovered at the route funnel, the one input an Edit proof needs that the library did not retain. */
   private readonly seals = new PinEditSeals();
+  private cutoffRevision = 0;
   private disposed = false;
 
   constructor(private readonly host: PinMaintainerHost, options: PinMaintainerOptions = {}) {
@@ -168,10 +172,26 @@ export class PinMaintainer {
 
   /**
    * Record a binding-checked channel-plane input at the route funnel, before its rumor is stored, so an Edit's seal is
-   * held by the time the Edit can be planned. Sync rebuilds this on every start() before the community is live.
+   * held by the time the Edit can be planned. Supply an explicit source only from an authenticated route.
    */
-  noteChannelInput(info: PlaneInfo, decoded: DecodedEvent): void {
+  noteChannelInput(info: PlaneInfo, decoded: DecodedEvent, source?: string): void {
+    if (source !== undefined) decoded = { ...decoded, wrapAuthor: source };
     if (!this.disposed) this.seals.note(info, decoded, this.host.duties().clock.now() / 1000);
+  }
+
+  /**
+   * Drop seals from the retired address and fence work planned from the old input snapshot, including a deletion
+   * omission already in signing. The host must next emit its cutoff-filtered inputs, even if the rumor ids did not
+   * change (an alternate source can keep the same Edit visible with a different seal).
+   */
+  invalidateChannelInputSource(channelId: string, source: string, cutoff: number): void {
+    if (this.disposed) return;
+    this.seals.invalidateSource(channelId, source, cutoff);
+    const watch = this.watched.get(channelId);
+    if (!watch) return;
+    watch.cutoffRevision = ++this.cutoffRevision;
+    watch.waitingForInputs = true;
+    this.host.duties().reevaluate();
   }
 
   /**
@@ -294,10 +314,11 @@ export class PinMaintainer {
     }
     for (const channelId of wanted) {
       if (this.watched.has(channelId)) continue;
-      const watch: Watch = { rumors: [] };
+      const watch: Watch = { rumors: [], cutoffRevision: this.cutoffRevision, waitingForInputs: true };
       this.watched.set(channelId, watch);
       watch.sub = this.host.channelInputs(channelId).subscribe((rumors) => {
         watch.rumors = rumors;
+        watch.waitingForInputs = false;
         this.evaluate(channelId);
       });
     }
@@ -329,6 +350,9 @@ export class PinMaintainer {
 
   private evaluate(channelId: string): void {
     if (this.disposed) return;
+    const watch = this.watched.get(channelId);
+    if (!watch || watch.waitingForInputs) return;
+    const cutoffRevision = watch.cutoffRevision;
     const headHash = this.host.headHash(channelId);
     if (headHash === undefined) return;
     const { plan, list } = this.plan(channelId);
@@ -351,17 +375,17 @@ export class PinMaintainer {
     // A channel that already made its share of publications waits for the window to free; the duty is deferred, not lost.
     const limitDelayMs = this.rateLimitDelay(channelId);
     const delayMs = Math.max(witnessDelayMs, limitDelayMs);
-    const eligible = () =>
+    const currentHead = () =>
       !this.disposed && this.host.phase() === "live" && this.host.canWrite() &&
       this.host.state().channels.some((value) => value.channel_id === channelId) &&
       this.host.headHash(channelId) === headHash;
-    const result = duties.request({
+    const request: DutyOptions = {
       key: `pin-upkeep:${channelId}:${headHash}`,
       slot: `pin-upkeep:${channelId}`,
       stage: plan.stage,
       delayMs,
       lifetimeMs: delayMs + PIN_UPKEEP_GRACE_MS,
-      eligible,
+      eligible: () => currentHead() && this.watched.get(channelId)?.cutoffRevision === cutoffRevision,
       run: async (context) => {
         // Nothing to publish at fire time (an Edit expired or lost its seal, a key went missing) is a cancellation,
         // not a success: settling would make every later request for this head answer quiet and drop new due work.
@@ -385,7 +409,10 @@ export class PinMaintainer {
         stamps.push(duties.clock.now());
         this.published.set(channelId, stamps);
       },
-    });
+    };
+    // A newly reconciled snapshot must not coalesce with a superseded attempt still inside a signer.
+    if (cutoffRevision !== 0) request.key += `:${cutoffRevision}`;
+    const result = duties.request(request);
     // The mark covers one reseal request, whether it armed a duty or coalesced into an armed one.
     if (rotating) this.rotated.delete(channelId);
     if (result === "armed" && limitDelayMs > 0) this.reportSkip("rate-limited", channelId, headHash);

@@ -2,8 +2,9 @@
 
 import type { ConcordDatabaseFactory } from "./databases/factory.ts";
 import type { ConcordMediaStoreFactory } from "./media/store.ts";
-import type { ConcordStorage } from "./key-value/storage.ts";
-import { dissolutionStorageKey, pendingRefoundingStorageKey } from "./key-value/keys.ts";
+import { type ConcordStorage, normalizeStorage } from "./key-value/storage.ts";
+import { dropCommunityChannelInputSources } from "../channels/channel-input-retention.ts";
+import { dissolutionStorageKey, pendingRefoundingStorageKey, privateChannelWriteProofsKey } from "./key-value/keys.ts";
 
 /** Internal deletion lane. Pending tasks are also synchronous reopen barriers. */
 export class StorageCleanup {
@@ -73,9 +74,15 @@ export async function dropCommunityPersistence(
   mediaFactory?: ConcordMediaStoreFactory,
 ): Promise<void> {
   const steps = [
-    () => databaseFactory?.drop?.(communityId),
+    async () => {
+      await databaseFactory?.drop?.(communityId);
+      if (!databaseFactory || databaseFactory.drop) {
+        await dropCommunityChannelInputSources(normalizeStorage(storage), pubkey, communityId);
+      }
+    },
     () => storage.removeItem(dissolutionStorageKey(communityId)),
     () => storage.removeItem(pendingRefoundingStorageKey(pubkey, communityId)),
+    () => storage.removeItem(privateChannelWriteProofsKey(pubkey, communityId)),
     () => mediaFactory?.drop(communityId),
   ];
   const results = await Promise.allSettled(steps.map((step) => Promise.resolve().then(step)));

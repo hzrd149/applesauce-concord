@@ -10,7 +10,7 @@ import type { PlaneInfo } from "../../../helpers/keys.ts";
 import { sealRumor } from "../../../operations/gift-wrap.ts";
 import { createPinProof, type PinEntry, verifyPinEntry } from "../../../helpers/pins.ts";
 import type { DecodedEvent } from "../../../types.ts";
-import { PIN_EDIT_SEALS_PER_CHANNEL, PinEditSeals } from "../pin-edit-seals.ts";
+import { PIN_EDIT_SEALS_PER_CHANNEL, PIN_EDIT_SOURCES_PER_EDIT, PinEditSeals } from "../pin-edit-seals.ts";
 
 const CHANNEL = "ab".repeat(32);
 const CONV_KEY = new Uint8Array(32).fill(2);
@@ -204,6 +204,60 @@ describe("PinEditSeals", () => {
     seals.note(info, { ...third.decoded, wrapId: "55".repeat(32) });
     expect(seals.size(CHANNEL)).toBe(1);
     expect(seals.proof(CHANNEL, target, first.rumor)?.seal.id).toBe(second.decoded.seal!.id);
+  });
+
+  it("retires only above-cutoff seals from the exact source and replaces their memo with a surviving proof", async () => {
+    const target = await pin("original");
+    const first = await edit(target.rumor, "corrected", 1_005, { wrapId: "11".repeat(32) });
+    const otherKey = new Uint8Array(32).fill(3);
+    const other = await edit(target.rumor, "corrected", 1_005, { wrapId: "ff".repeat(32), convKey: otherKey });
+    const retired = "31".repeat(32);
+    const alternate = "32".repeat(32);
+    const seals = new PinEditSeals();
+    // The sources deliberately share an epoch: only the authenticated outer pubkey distinguishes them.
+    seals.note(info, { ...first.decoded, wrapAuthor: retired });
+    seals.note({ ...info, convKey: otherKey }, other.decoded, undefined, alternate);
+    const cached = seals.proof(CHANNEL, target, first.rumor);
+    expect(cached?.seal.id).toBe(first.decoded.seal!.id);
+    seals.invalidateSource(CHANNEL, retired, first.rumor.created_at);
+    expect(seals.proof(CHANNEL, target, first.rumor)).toBe(cached);
+    seals.invalidateSource(CHANNEL, retired, first.rumor.created_at - 1);
+    const replacement = seals.proof(CHANNEL, target, first.rumor);
+    expect(replacement?.seal.id).toBe(other.decoded.seal!.id);
+    expect(verifyPinEntry({ ...target.entry, edit: replacement }, CHANNEL)?.edit?.id).toBe(first.rumor.id);
+    seals.invalidateSource(CHANNEL, alternate, first.rumor.created_at - 1);
+    expect(seals.size(CHANNEL)).toBe(0);
+    expect(seals.proof(CHANNEL, target, first.rumor)).toBeUndefined();
+  });
+
+  it("preserves unknown sources until the same authenticated wrap's source is recovered", async () => {
+    const target = await pin("original");
+    const revised = await edit(target.rumor, "corrected", 1_000);
+    const seals = new PinEditSeals();
+    const source = "31".repeat(32);
+    seals.note(info, revised.decoded);
+    seals.invalidateSource(CHANNEL, source, 1_000);
+    expect(seals.proof(CHANNEL, target, revised.rumor)).toBeDefined();
+    seals.note(info, { ...revised.decoded, wrapAuthor: source });
+    seals.invalidateSource(CHANNEL, source, 1_000);
+    expect(seals.proof(CHANNEL, target, revised.rumor)).toBeUndefined();
+  });
+
+  it("bounds independent source candidates rather than letting rewraps of one source consume the alternate budget", async () => {
+    const target = await pin("original");
+    const revised = await edit(target.rumor, "corrected", 1_000);
+    const seals = new PinEditSeals();
+    const hex = (n: number) => n.toString(16).padStart(64, "0");
+    for (let i = 1; i <= PIN_EDIT_SOURCES_PER_EDIT + 1; i++) {
+      for (let j = 0; j < PIN_EDIT_SOURCES_PER_EDIT; j++) {
+        seals.note(info, { ...revised.decoded, wrapId: hex(i * 100 + j), wrapAuthor: hex(i) });
+      }
+    }
+    for (let i = 1; i <= PIN_EDIT_SOURCES_PER_EDIT; i++) {
+      expect(seals.proof(CHANNEL, target, revised.rumor)).toBeDefined();
+      seals.invalidateSource(CHANNEL, hex(i), 1_000);
+    }
+    expect(seals.proof(CHANNEL, target, revised.rumor)).toBeUndefined();
   });
 
   it("dropChannel and clear release every seal", async () => {

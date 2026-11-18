@@ -68,9 +68,10 @@ An epoch is a counter on a key. It goes up only when someone is removed:
 - A **Refounding** replaces the community root, which moves control, guestbook and every public channel to new
   addresses. It needs `BAN`. The current control state is copied into the new epoch.
 
-New keys are delivered as encrypted per-member blobs. A member who finds no blob for themselves knows they were removed.
-Members keep the roots of earlier epochs, so old history stays readable. The client syncs by walking epochs in order and
-opens live subscriptions only at the newest one. See [Administration](./admin) for how to rotate keys.
+New keys are delivered as encrypted per-member blobs. A member is removed only when a complete, authorized rotation
+contains no blob for them. The client starts from accepted current keys and can backfill history under earlier keys it
+still holds. When a stream has a verified retirement time, messages dated at or before that second stay readable; later
+messages on the retired stream are not accepted. See [Administration](./admin) for how to rotate keys.
 
 ## Editions and folds
 

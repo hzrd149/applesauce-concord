@@ -42,6 +42,15 @@ describe("concord exports", () => {
     const rootFactory: RootDatabaseFactory = factory;
     expect(rootFactory("community", "control")).toBeUndefined();
   });
+  it("exposes standalone channel input storage through the Databases namespace only", () => {
+    expect(Object.keys(client.Databases).sort()).toEqual([
+      "createChannelInputStorage",
+      "createIndexedDBDatabaseFactory",
+    ]);
+    expect(root.Databases.createChannelInputStorage).toBe(client.Databases.createChannelInputStorage);
+    expect("createChannelInputStorage" in root).toBe(false);
+    expect("createChannelInputStorage" in client).toBe(false);
+  });
   it("root barrel exports exactly its 55 pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",

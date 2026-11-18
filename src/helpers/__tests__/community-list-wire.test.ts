@@ -464,6 +464,67 @@ describe("Armada-written fragments", () => {
     expect(rewritten.channel_cuts).toEqual([{ id: material.channels[0].id, epoch: 1 }]);
   });
 
+  it("keeps an established cutoff through cutoffless snapshots and conflicting copies of the same source", () => {
+    const prior = { epoch: 0, key: "99".repeat(32) };
+    const currentChannel = { ...material.channels[0], epoch: 1 };
+    const current = (retired_at?: number): JoinMaterial => {
+      const held = retired_at === undefined ? prior : { ...prior, retired_at };
+      return {
+        ...material,
+        root_epoch: 1,
+        channels: [{ ...currentChannel, held: [held] }],
+        held_roots: [held],
+      };
+    };
+    const snapshot = (value: JoinMaterial) => ({ ...entry, current: value, seed: value });
+    const accepted = snapshot(current(123));
+    for (const stale of [undefined, 999, 11]) {
+      const incoming = snapshot(current(stale));
+      const merged = mergeCommunities([accepted], [incoming], true)[0].current;
+      expect(merged.channels[0].held).toEqual([{ ...prior, retired_at: 123 }]);
+      expect(merged.held_roots).toEqual([{ ...prior, retired_at: 123 }]);
+    }
+    expect(mergeCommunities([snapshot(current())], [accepted])[0].current.channels[0].held)
+      .toEqual([{ ...prior, retired_at: 123 }]);
+  });
+
+  it("does not attach a cutoff from a different held control pair to an archived root", () => {
+    const key = "99".repeat(32);
+    const control_root = "12".repeat(32);
+    const control_pk = controlSignerGroupKey(hexToBytes(control_root), hexToBytes(material.community_id), 0).pk;
+    const reader = { epoch: 0, key, control_pk, retired_at: 123 };
+    const staff = { epoch: 0, key, control_pk, control_root };
+    const base = { ...material, root_epoch: 1 };
+    const merged = mergeCommunities(
+      [{ ...entry, current: { ...base, held_roots: [reader] } }],
+      [{ ...entry, current: { ...base, held_roots: [staff] } }],
+      true,
+    )[0].current;
+    expect(merged.held_roots).toHaveLength(2);
+    expect(merged.held_roots).toContainEqual(reader);
+    expect(merged.held_roots).toContainEqual(staff);
+  });
+
+  it("does not take the minimum cutoff across competing channel branches", () => {
+    const prior = { epoch: 1, key: "99".repeat(32) };
+    const branch = (key: string, retired_at: number): CommunityListCommunity => ({
+      ...entry,
+      current: {
+        ...material,
+        channels: [{ ...material.channels[0], key, epoch: 2, held: [{ ...prior, retired_at }] }],
+      },
+    });
+    const winner = branch("01".repeat(32), 500);
+    const competitor = branch("02".repeat(32), 100);
+    // The winner is selected by existing snapshot ordering. The competing
+    // branch's earlier claimed cutoff is not authoritative for that winner.
+    for (const [a, b] of [[winner, competitor], [competitor, winner]]) {
+      const [merged] = mergeCommunities([a], [b]);
+      expect(merged.current.channels[0].key).toBe(winner.current.channels[0].key);
+      expect(merged.current.channels[0].held).toContainEqual({ ...prior, retired_at: 500 });
+    }
+  });
+
   it("never writes provisional rotation evidence into held_roots", () => {
     const current = {
       ...material,

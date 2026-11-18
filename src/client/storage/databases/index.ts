@@ -5,6 +5,11 @@
  */
 export type { ConcordDatabaseFactory, ConcordRumorStore } from "./factory.ts";
 export {
+  type ChannelInputStorage,
+  type ChannelInputStorageOptions,
+  createChannelInputStorage,
+} from "./channel-input-storage.ts";
+export {
   type ConcordIndexedDBDatabaseFactory,
   type ConcordIndexedDBOptions,
   createIndexedDBDatabaseFactory,

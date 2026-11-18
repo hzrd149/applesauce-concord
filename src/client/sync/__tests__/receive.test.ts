@@ -22,7 +22,10 @@ it("receive reuse binds exact bytes and plane keys and keeps decoded evidence pr
   const original = structuredClone(wrap);
   const first = decode(wrap, info)!;
   expect(first.rumor.content).toBe("valid");
+  expect(first.wrapAuthor).toBe(wrap.pubkey);
+  first.wrapAuthor = "00".repeat(32);
   first.rumor.content = "changed";
+  expect(decode(structuredClone(wrap), info)?.wrapAuthor).toBe(wrap.pubkey);
   expect(decode(structuredClone(wrap), info)?.rumor.content).toBe("valid");
   wrap.content += "x";
   expect(decode(wrap, info)).toBeNull();

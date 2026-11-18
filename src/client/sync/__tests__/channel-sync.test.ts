@@ -8,6 +8,7 @@
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 import { BehaviorSubject, EMPTY, from, NEVER, Subject } from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
@@ -87,6 +88,11 @@ describe("syncChannelEpochs — D-04 backward re-read spine (ROTATE-06, channel 
     expect(bytesToHex(lowKey) < bytesToHex(highKey)).toBe(true); // sanity-check the hand derivation itself
 
     const recipients = [rotatorAPub, rotatorBPub, selfPub];
+    const highPublished = 1_760_000_100;
+    const lowPublished = highPublished + 5;
+    const followupPublished = lowPublished + 5;
+    let now = highPublished * 1000 + 123;
+    using _clock = stub(Date, "now", () => now);
 
     // rotatorA's rotation (HIGH) is what the walk originally adopted for epoch
     // 1→2 — the channel is already sitting at epoch 2 (HIGH), epoch 1 held.
@@ -99,6 +105,7 @@ describe("syncChannelEpochs — D-04 backward re-read spine (ROTATE-06, channel 
 
     // rotatorB's competing rotation (LOW) for the SAME epoch 1→2 slot arrives
     // LATE — appended to the relay only now.
+    now = lowPublished * 1000 + 456;
     const lowPlan = await buildChannelRekey(material, channelAtEpoch1, rotatorB, {
       recipients,
       self: rotatorBPub,
@@ -115,6 +122,7 @@ describe("syncChannelEpochs — D-04 backward re-read spine (ROTATE-06, channel 
     // it until it actually advances to epoch 2).
     const channelAtEpoch2Low: ChannelKey = { id: channelId, key: bytesToHex(lowKey), epoch: 2, name: "secret" };
     const epoch3Key = generateSecretKey();
+    now = followupPublished * 1000 + 789;
     const followupPlan = await buildChannelRekey(material, channelAtEpoch2Low, rotatorA, {
       recipients,
       self: rotatorAPub,
@@ -149,7 +157,7 @@ describe("syncChannelEpochs — D-04 backward re-read spine (ROTATE-06, channel 
         key: bytesToHex(highKey),
         epoch: 2,
         name: "secret",
-        held: [{ epoch: 1, key: epoch1Key }],
+        held: [{ epoch: 1, key: epoch1Key, retired_at: highPublished }],
       };
 
       const result = await syncChannelEpochs(ctx, channelAtEpoch2High);
@@ -162,8 +170,8 @@ describe("syncChannelEpochs — D-04 backward re-read spine (ROTATE-06, channel 
       // epoch 1 key underneath it), proving the abandoned HIGH branch at epoch 2
       // is fully discarded, not merely skipped over.
       expect(result.tipKey?.held).toEqual([
-        { epoch: 2, key: bytesToHex(lowKey) },
-        { epoch: 1, key: epoch1Key },
+        { epoch: 2, key: bytesToHex(lowKey), retired_at: followupPublished },
+        { epoch: 1, key: epoch1Key, retired_at: lowPublished },
       ]);
     } finally {
       store.dispose();

@@ -37,51 +37,53 @@ function transport() {
   let active = 0;
   let transferred = 0;
   const read = (filters: Filter[]) => defer(() => from(database.getByFilters(filters)));
-  const pool = {
-    status$: new BehaviorSubject({ [RELAY]: { connected: true } }),
-    relay: (url: string) => ({
-      url,
-      getSupported: async () => [77],
-      getLimitations: async () => null,
-      sync: (store: EventStore, f: Filter) =>
-        defer(() => {
-          authors.push(...f.authors ?? []);
-          active++;
-          return from(database.getByFilters([f]).filter((event) => !store.hasEvent(event.id))).pipe(
-            map((event) => {
-              // Client startup also syncs Community List fragments; count only the plane-wrap cache here.
-              if (event.kind === 1059) transferred++;
-              return { type: "received" as const, from: url, event };
-            }),
-            finalize(() => active--),
-          );
-        }),
-      request: (filters: Filter[]) => read(filters),
-    }),
-    request: (_relays: string[], filters: Filter | Filter[]) => read(Array.isArray(filters) ? filters : [filters]),
-    subscription: (_relays: string[], filters: Filter | Filter[]) => {
-      const fs = Array.isArray(filters) ? filters : [filters];
-      return live.pipe(
-        filter((event) =>
-          fs.some((f) =>
-            (!f.authors || f.authors.includes(event.pubkey)) && (!f.kinds || f.kinds.includes(event.kind)) &&
-            Object.entries(f).every(([key, values]) =>
-              !key.startsWith("#") ||
-              event.tags.some((tag) => tag[0] === key.slice(1) && (values as string[]).includes(tag[1]))
+  const poolFor = (reader: boolean) =>
+    ({
+      status$: new BehaviorSubject({ [RELAY]: { connected: true } }),
+      relay: (url: string) => ({
+        url,
+        getSupported: async () => [77],
+        getLimitations: async () => null,
+        sync: (store: EventStore, f: Filter) =>
+          defer(() => {
+            if (reader) authors.push(...f.authors ?? []);
+            active++;
+            return from(database.getByFilters([f]).filter((event) => !store.hasEvent(event.id))).pipe(
+              map((event) => {
+                // Client startup also syncs Community List fragments; count only the plane-wrap cache here.
+                if (reader && event.kind === 1059) transferred++;
+                return { type: "received" as const, from: url, event };
+              }),
+              finalize(() => active--),
+            );
+          }),
+        request: (filters: Filter[]) => read(filters),
+      }),
+      request: (_relays: string[], filters: Filter | Filter[]) => read(Array.isArray(filters) ? filters : [filters]),
+      subscription: (_relays: string[], filters: Filter | Filter[]) => {
+        const fs = Array.isArray(filters) ? filters : [filters];
+        return live.pipe(
+          filter((event) =>
+            fs.some((f) =>
+              (!f.authors || f.authors.includes(event.pubkey)) && (!f.kinds || f.kinds.includes(event.kind)) &&
+              Object.entries(f).every(([key, values]) =>
+                !key.startsWith("#") ||
+                event.tags.some((tag) => tag[0] === key.slice(1) && (values as string[]).includes(tag[1]))
+              )
             )
-          )
-        ),
-      );
-    },
-    publish: async (relays: string[], event: NostrEvent) => {
-      database.add(event);
-      published.push(event);
-      // Explicit delivery, not publish echo, drives each tested live transition.
-      return relays.map((from) => ({ ok: true, from }));
-    },
-  };
+          ),
+        );
+      },
+      publish: async (relays: string[], event: NostrEvent) => {
+        database.add(event);
+        published.push(event);
+        // Explicit delivery, not publish echo, drives each tested live transition.
+        return relays.map((from) => ({ ok: true, from }));
+      },
+    }) as unknown as RelayPool;
   return {
-    pool: pool as unknown as RelayPool,
+    pool: poolFor(true),
+    ownerPool: poolFor(false),
     database,
     published,
     live,
@@ -135,7 +137,7 @@ async function lifecycle(time: FakeTime) {
     pubkey: ownerPubkey,
     eventStore: ownerStore,
     storage: memoryStorage(),
-    pool: net.pool,
+    pool: net.ownerPool,
     relays: [RELAY],
   });
   const client = new ConcordClient({

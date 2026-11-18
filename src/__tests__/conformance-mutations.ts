@@ -2852,9 +2852,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (!isRumorExpired(rumor, now)) continue;\n    await store.remove(rumor);",
+        find: "    if (!isRumorExpired(rumor, now)) continue;\n    if (await store.remove(rumor)) removed++;",
         replace:
-          "    if (!isRumorExpired(rumor, now) && !(rumor.kind === 9 && rumor.created_at + 60 <= now)) continue;\n    await store.remove(rumor);",
+          "    if (!isRumorExpired(rumor, now) && !(rumor.kind === 9 && rumor.created_at + 60 <= now)) continue;\n    if (await store.remove(rumor)) removed++;",
       },
     ],
     note:
@@ -2880,8 +2880,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (!isRumorExpired(rumor, now)) continue;\n    await store.remove(rumor);",
-        replace: "    if (!isRumorExpired(rumor, now) || rumor.kind === 9) continue;\n    await store.remove(rumor);",
+        find: "    if (!isRumorExpired(rumor, now)) continue;\n    if (await store.remove(rumor)) removed++;",
+        replace:
+          "    if (!isRumorExpired(rumor, now) || rumor.kind === 9) continue;\n    if (await store.remove(rumor)) removed++;",
       },
     ],
     note:
@@ -2909,9 +2910,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (!isRumorExpired(rumor, now)) continue;\n    await store.remove(rumor);",
+        find: "    if (!isRumorExpired(rumor, now)) continue;\n    if (await store.remove(rumor)) removed++;",
         replace:
-          "    if (!isRumorExpired(rumor, now) || rumor.kind === 3302) continue;\n    await store.remove(rumor);",
+          "    if (!isRumorExpired(rumor, now) || rumor.kind === 3302) continue;\n    if (await store.remove(rumor)) removed++;",
       },
     ],
     note:
@@ -3066,8 +3067,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community.ts",
         find:
-          "        Promise.resolve().then(() => this.databaseFactory?.drop?.(this.communityId, `channel:${channelId}`)),",
-        replace: "        Promise.resolve(),",
+          "          drop ? () => Promise.resolve(drop.call(this.databaseFactory, this.communityId, partition)) : undefined,",
+        replace: "          undefined,",
       },
       {
         file: "client/community.ts",

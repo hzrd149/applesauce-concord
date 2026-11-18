@@ -7,7 +7,7 @@
 // follow channel Rekeys — scoped to a single channel. It carries no fold logic:
 // consumers read ban-aware `timeline()` inputs and retain `store` for diagnostics.
 
-import type { Debugger, EventStore } from "applesauce-core";
+import { AsyncRumorStore, type Debugger, type EventStore, RumorStore } from "applesauce-core";
 import {
   BehaviorSubject,
   combineLatest,
@@ -23,6 +23,7 @@ import {
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
+import { TimelineModel } from "applesauce-core/models";
 import type { ISigner } from "applesauce-signers";
 import type { RelayPool } from "applesauce-relay";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
@@ -39,7 +40,10 @@ import {
 } from "../../helpers/keys.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import { checkChatBinding } from "../../helpers/chat.ts";
-import { retainChannelInput } from "./channel-input.ts";
+import { checkContinuity, groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
+import { ChannelInputRetention } from "./channel-input-retention.ts";
+import { memoryStorage } from "../storage/key-value/memory.ts";
+import { normalizeStorage } from "../storage/key-value/storage.ts";
 import type {
   ChannelKey,
   ConcordPrivateChannelStatus,
@@ -58,13 +62,19 @@ import { sharedSyncScheduler } from "../sync/budget.ts";
 import type { SyncPriority } from "../sync/scheduler.ts";
 import { LiveReceive } from "../sync/live-receive.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "../administration/rotation.ts";
-import { ConcordChatTimelineModel, type ModerationAuthority } from "./timeline.ts";
+import { chatTimeline, type ModerationAuthority } from "./timeline.ts";
 
 /** Prepared durable channel change, with optional idempotent rollback for an abandoned commit. */
 export type PreparedChannelKeyChange = (() => void) & {
   /** Restore prior durable material and release preparation resources; safe to call more than once. */
   abort?: () => void | Promise<void>;
 };
+
+/** Verified delivery on the accepted root's forward rekey address. */
+export interface ChannelKeyChangeProof {
+  /** Exact outer author of every selected Rekey chunk, not the rotator's identity. */
+  rekeyAuthor: string;
+}
 
 /** Options for a {@link ConcordPrivateChannel}, wired by {@link ConcordCommunity}. */
 export interface ConcordPrivateChannelOptions {
@@ -83,6 +93,8 @@ export interface ConcordPrivateChannelOptions {
   eventStore: EventStore;
   /** The `channel:<id>` rumor store (owned by the community's store factory). */
   store: ConcordRumorStore;
+  /** Shared source-aware retention owner for a managed store, supplied by the parent community. */
+  retention?: Pick<ChannelInputRetention, "retain" | "install" | "restore" | "drain" | "visible">;
   /** Current resolved community bans for {@link ConcordPrivateChannel.timeline}.
    * Community-managed engines receive the parent's current ban stream. A standalone
    * engine must supply and maintain this source to enforce bans; omission explicitly
@@ -135,12 +147,18 @@ export interface ConcordPrivateChannelOptions {
    * uses it to index Edit seals for pin upkeep; standalone engines may omit it.
    */
   onChannelInput?: (info: PlaneInfo, decoded: DecodedEvent) => void;
-  /** Called when the channel key rolls forward (a Rekey) so the community persists it. */
+  /**
+   * Called before retained inputs from an exact source are hidden past its inclusive Unix-second cutoff.
+   * Configure this on the retention owner instead when injecting one.
+   */
+  onChannelInputSourceInvalidated?: (channelId: string, source: string, cutoff: number) => void;
+  /** Persist updated channel material after a Rekey or when history supplies a missing retirement cutoff. */
   onKeyChange?: (channelKey: ChannelKey) => void | Promise<void>;
   /** Internal two-phase parent boundary: persist first, then return the
    * synchronous parent-state commit that accompanies the channel commit.
-   * An abandoned prepared change awaits its optional abort before settling. */
-  prepareKeyChange?: (channelKey: ChannelKey) => Promise<PreparedChannelKeyChange>;
+   * An abandoned prepared change awaits its optional abort before settling.
+   * Proof is only provided for the selected forward Rekey on the current root's address, never for cutoff recovery. */
+  prepareKeyChange?: (channelKey: ChannelKey, proof?: ChannelKeyChangeProof) => Promise<PreparedChannelKeyChange>;
   /** Called when a channel Rekey excludes us from the channel. */
   onRemoved?: (channelId: string) => void;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
@@ -160,6 +178,7 @@ export interface ConcordPrivateChannelOptions {
  * consumers read {@link timeline} for ban-aware inputs and {@link store} for raw diagnostics.
  */
 export class ConcordPrivateChannel {
+  private readonly ownedRetention?: ChannelInputRetention;
   /** The channel's current epoch (bumps on each adopted Rekey). */
   readonly epoch$: BehaviorSubject<number>;
   /** The channel's sync-lifecycle phase (idle → syncing → live; removed/error). */
@@ -222,6 +241,7 @@ export class ConcordPrivateChannel {
   private readonly jobs = new Set<Promise<unknown>>();
   private liveReceiver!: LiveReceive;
   private authorityRevision = 0;
+  private rekeyRevision = 0;
   private walkRevision = 0;
   private currentJob?: Promise<void>;
   private currentJobKey?: ChannelKey;
@@ -229,6 +249,8 @@ export class ConcordPrivateChannel {
   private currentDraining?: Promise<void>;
   private authorityJob?: Promise<void>;
   private currentAdmitted = false;
+  private currentIncomplete = false;
+  private legacyWrite: Promise<void> = Promise.resolve();
   private readonly pendingForward = new Map<string, { key: ChannelKey; drained: Promise<void> }>();
   private historyWorker?: Promise<void>;
   private historyController?: AbortController;
@@ -244,6 +266,27 @@ export class ConcordPrivateChannel {
     this.log = options.logger ?? logger;
     this.syncLog = this.log.extend("sync");
     this.decodeLog = this.syncLog.extend("decode");
+    if (!options.retention) {
+      if (options.store instanceof AsyncRumorStore || !(options.store instanceof RumorStore)) {
+        throw new Error(
+          "Persistent private channels require Databases.createChannelInputStorage() and its retention owner",
+        );
+      }
+      this.ownedRetention = new ChannelInputRetention({
+        pubkey: options.pubkey,
+        communityId: options.material().community_id,
+        storage: normalizeStorage(memoryStorage()),
+        invalidateSource: (channelId, source, cutoff) => {
+          try {
+            options.onChannelInputSourceInvalidated?.(channelId, source, cutoff);
+          } catch (error) {
+            this.log("onChannelInputSourceInvalidated threw; retirement still applies: %O", error);
+          }
+        },
+      });
+      this.ownedRetention.attachMemory(`channel:${options.channelKey.id}`, options.store);
+      options = { ...options, retention: this.ownedRetention };
+    }
     this.opts = options;
     this.bans = (options.bans ?? of<ReadonlySet<string>>(new Set<string>())).pipe(
       takeUntil(this.timelineDisposed$),
@@ -258,6 +301,7 @@ export class ConcordPrivateChannel {
     try {
       this.channelKey = options.channelKey;
       this.keys = deriveChannelKeys(options.material(), options.channelKey);
+      this.installRetirement(this.keys);
       this.epoch$ = new BehaviorSubject<number>(options.channelKey.epoch);
       this.rotation = new RotationCoordinator({
         scopeId: options.channelKey.id,
@@ -265,7 +309,7 @@ export class ConcordPrivateChannel {
         read: () => this.readRotation(),
         keyOf: (next) => hexToBytes(next.key),
         adopt: async (next) => {
-          if (!await this.adoptChannelKey(next)) return false;
+          if (!await this.serializeLegacyWrite(() => this.adoptChannelKey(next))) return false;
           this.openLive();
           this.startMessageJobs();
           void this.reconcileForward().catch((cause) => this.failRotation(cause));
@@ -316,6 +360,7 @@ export class ConcordPrivateChannel {
         });
       });
     } catch (err) {
+      this.ownedRetention?.close();
       this.authoritySub?.unsubscribe();
       this.extrasSub?.unsubscribe();
       this.extras.dispose();
@@ -340,12 +385,12 @@ export class ConcordPrivateChannel {
    * @param filters Nostr filters, defaulting to every kind.
    */
   timeline(filters: Filter[] = [{}]): Observable<Rumor[]> {
-    return this.store.model(
-      ConcordChatTimelineModel,
+    return chatTimeline(
+      TimelineModel<Rumor>(filters, { batchWindow: false })(this.store),
       this.bans,
-      filters,
-      this.opts.canManageMetadata,
-      this.opts.canModerate,
+      this.opts.canManageMetadata ?? of(() => false),
+      this.opts.canModerate ?? of(() => false),
+      (rumor) => this.opts.retention!.visible(this.store, rumor),
     ).pipe(
       takeUntil(this.timelineDisposed$),
     );
@@ -355,6 +400,7 @@ export class ConcordPrivateChannel {
   async start(): Promise<void> {
     if (this.started || this.disposed) return;
     this.started = true;
+    this.installRetirement(this.keys);
     this.log("starting channel sync walk");
     await this.walk();
   }
@@ -372,6 +418,7 @@ export class ConcordPrivateChannel {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.ownedRetention?.close();
     this.cancellation.abort();
     this.liveReceiver.cancel();
     this.pendingForward.clear();
@@ -393,6 +440,7 @@ export class ConcordPrivateChannel {
     while (this.jobs.size) {
       await Promise.allSettled([...this.jobs]);
     }
+    await this.ownedRetention?.drain();
   }
 
   /** Calls {@link dispose} so `using` declarations release this at scope exit. */
@@ -430,39 +478,171 @@ export class ConcordPrivateChannel {
    *  reached `epoch$` but not storage would be lost on reload, leaving unreadable history. */
   private async adoptChannelKey(next: ChannelKey): Promise<boolean> {
     let validatedRevision = -1;
+    let validatedRekeyRevision = -1;
     let validatedKey: ChannelKey | undefined;
+    let validatedNext: ChannelKey | undefined;
+    let validatedProof: { rekeyAuthor: string; chunks: string } | undefined;
     const valid = async () => {
       if (this.disposed) return false;
       const revision = this.authorityRevision;
+      const rekeyRevision = this.rekeyRevision;
       const key = this.channelKey;
       const decision = await this.readRotation();
       validatedRevision = revision;
+      validatedRekeyRevision = rekeyRevision;
       validatedKey = key;
+      validatedNext = decision.kind === "adopt" ? decision.next : undefined;
+      validatedProof = decision.kind === "adopt" && this.opts.prepareKeyChange
+        ? this.winningCurrentProof(key, decision)
+        : undefined;
       return !this.disposed && decision.kind === "adopt" &&
         decision.next.epoch === next.epoch && decision.next.key === next.key;
     };
     const stillCurrent = () =>
-      !this.disposed && validatedRevision === this.authorityRevision && validatedKey === this.channelKey;
+      !this.disposed && validatedRevision === this.authorityRevision && validatedRekeyRevision === this.rekeyRevision &&
+      validatedKey === this.channelKey;
     if (!await valid() || !stillCurrent()) return false;
+    const preparedFrom = validatedKey;
+    const preparedNext = validatedNext!;
+    const preparedProof = validatedProof;
     const commitParent = this.opts.prepareKeyChange
-      ? await this.opts.prepareKeyChange(next)
-      : (await this.opts.onKeyChange?.(next), undefined);
+      ? await this.opts.prepareKeyChange(preparedNext, preparedProof && { rekeyAuthor: preparedProof.rekeyAuthor })
+      : (await this.opts.onKeyChange?.(preparedNext), undefined);
     let committed = false;
     try {
-      if (!await valid() || !stillCurrent()) return false;
+      if (
+        !await valid() || !stillCurrent() || validatedKey !== preparedFrom ||
+        validatedNext?.held?.[0]?.retired_at !== preparedNext.held?.[0]?.retired_at ||
+        validatedProof?.rekeyAuthor !== preparedProof?.rekeyAuthor || validatedProof?.chunks !== preparedProof?.chunks
+      ) return false;
       // No public channel signal is emitted before the persistence barrier. The
       // parent commit is synchronous, then the channel epoch is published from a
       // key set derived against that same committed parent material.
       commitParent?.();
       committed = true;
-      const keys = deriveChannelKeys(this.opts.material(), next);
-      this.channelKey = next;
+      const keys = deriveChannelKeys(this.opts.material(), preparedNext);
+      this.installRetirement(keys);
+      this.channelKey = preparedNext;
       this.keys = keys;
-      this.epoch$.next(next.epoch);
+      this.epoch$.next(preparedNext.epoch);
       return true;
     } finally {
       if (!committed) await commitParent?.abort?.();
     }
+  }
+
+  /** Bind only the selected CORD-06 winner's complete set to the accepted root, never a sibling or a held-only address. */
+  private winningCurrentProof(
+    from: ChannelKey,
+    winner: Extract<ChannelRekeyOutcome, { kind: "adopt" }>,
+  ): { rekeyAuthor: string; chunks: string } | undefined {
+    const { nextRekey } = deriveChannelKeys(this.opts.material(), from);
+    const rekeyAuthor = nextRekey[0]?.key.pk;
+    if (!rekeyAuthor) return;
+    const epoch = BigInt(from.epoch);
+    const key = hexToBytes(from.key);
+    const scoped = [...this.rekeyEvents.values()].flatMap((decoded) => {
+      if (decoded.author !== winner.rotator) return [];
+      const parsed = parseRekeyResult(decoded);
+      return parsed.kind === "parsed" && parsed.value.scopeIdHex === from.id.toLowerCase() &&
+          parsed.value.newEpoch === BigInt(winner.next.epoch)
+        ? [parsed.value]
+        : [];
+    });
+    const set = groupRotations(scoped).find((candidate) =>
+      candidate.complete && checkContinuity(candidate, epoch, key).ok
+    );
+    if (!set) return;
+    const chunks = [...set.chunks.values()].map((chunk) => chunk.wrapId).sort();
+    if (chunks.some((id) => this.rekeyEvents.get(id)?.wrapAuthor !== rekeyAuthor)) return;
+    return { rekeyAuthor, chunks: chunks.join(",") };
+  }
+
+  /** Legacy callbacks perform their write immediately, so never let a slow write race a newer one. */
+  private serializeLegacyWrite<T>(run: () => Promise<T>): Promise<T> {
+    if (this.opts.prepareKeyChange) return run();
+    const job = this.legacyWrite.then(run);
+    this.legacyWrite = job.then(() => {}, () => {});
+    return job;
+  }
+
+  /** Recover only an unambiguous signed cutoff for a held edge with an already accepted adjacent successor. */
+  private async hydrateRetirement(key: ChannelKey, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || this.opts.historySync === "off") return;
+    const snapshot = this.channelKey;
+    const records = snapshot.held?.filter((held) => held.epoch === key.epoch && held.key === key.key);
+    if (!records?.length || records.some((held) => held.retired_at !== undefined)) return;
+    const successors = [snapshot, ...snapshot.held ?? []].filter((held) => held.epoch === key.epoch + 1);
+    if (new Set(successors.map((held) => held.key)).size !== 1) return;
+    const successor = successors[0];
+    const generations = new Map<string, DecodedEvent[]>();
+    const epoch = BigInt(key.epoch);
+    const heldKey = hexToBytes(key.key);
+    const seen = new Set<string>();
+    const coverage = await this.schedule("history", (jobSignal) =>
+      syncChannelRekeys({
+        ...this.syncContext(jobSignal),
+        route: (_, decoded) => {
+          if (jobSignal.aborted) return;
+          const parsed = parseRekeyResult(decoded);
+          if (
+            parsed.kind !== "parsed" || parsed.value.scopeIdHex !== key.id.toLowerCase() ||
+            parsed.value.newEpoch !== epoch + 1n || !checkContinuity(parsed.value, epoch, heldKey).ok ||
+            seen.has(decoded.rumor.id)
+          ) return;
+          // Rekey resumption can restamp chunks. Never merge signed generations to infer a historical time.
+          const coordinate = `${decoded.author}:${decoded.ms}`;
+          const generation = generations.get(coordinate) ?? [];
+          if (seen.size >= 1024) throw new Error("Private retirement evidence limit reached");
+          seen.add(decoded.rumor.id);
+          generation.push(decoded);
+          generations.set(coordinate, generation);
+        },
+      }, key), signal);
+    if (coverage.cancelled || !coverage.complete || signal.aborted || snapshot !== this.channelKey) return;
+
+    const revision = this.authorityRevision;
+    const current = () =>
+      !this.disposed && !signal.aborted && snapshot === this.channelKey && revision === this.authorityRevision;
+    const { isAuthorized, verifyVac, pubkey, signer } = this.opts;
+    let cutoff: number | undefined;
+    for (const generation of generations.values()) {
+      const outcome = await readChannelRekey(key, generation, isAuthorized, pubkey, signer, undefined, verifyVac);
+      if (!current() || outcome.diagnostics?.some((item) => item.status === "parked")) return;
+      if (outcome.kind !== "adopt" || outcome.next.epoch !== successor.epoch || outcome.next.key !== successor.key) {
+        continue;
+      }
+      const time = outcome.next.held?.[0]?.retired_at;
+      if (time === undefined || (cutoff !== undefined && cutoff !== time)) return;
+      cutoff = time;
+    }
+    if (cutoff === undefined || !current()) return;
+    const enriched = {
+      ...snapshot,
+      held: snapshot.held!.map((entry) =>
+        entry.epoch === key.epoch && entry.key === key.key ? { ...entry, retired_at: cutoff } : entry
+      ),
+    };
+    await this.serializeLegacyWrite(async () => {
+      if (!current()) return;
+      const commitParent = this.opts.prepareKeyChange
+        ? await this.opts.prepareKeyChange(enriched)
+        : (await this.opts.onKeyChange?.(enriched), undefined);
+      let committed = false;
+      try {
+        if (!current()) return;
+        commitParent?.();
+        committed = true;
+        const keys = deriveChannelKeys(this.opts.material(), enriched);
+        this.installRetirement(keys);
+        this.channelKey = enriched;
+        this.keys = keys;
+        if (this.historySnapshot === snapshot) this.historySnapshot = enriched;
+        this.rotation.notify();
+      } finally {
+        if (!committed) await commitParent?.abort?.();
+      }
+    });
   }
 
   /** Feed a wrap into the channel directly (an optimistic echo of a rekey the
@@ -477,11 +657,14 @@ export class ConcordPrivateChannel {
     if (this.disposed) return;
     // Jobs retain their own plane snapshots. A superseded fork may finish
     // decrypting, but may not repopulate a capability the engine no longer holds.
+    const currentInfo = [...deriveChannelKeys(this.opts.material(), this.channelKey).planes.values()].find((current) =>
+      current.type === info.type && current.epoch === info.epoch &&
+      bytesToHex(current.convKey) === bytesToHex(info.convKey)
+    );
+    if (!currentInfo) return;
     if (
-      ![...deriveChannelKeys(this.opts.material(), this.channelKey).planes.values()].some((current) =>
-        current.type === info.type && current.epoch === info.epoch &&
-        bytesToHex(current.convKey) === bytesToHex(info.convKey)
-      )
+      currentInfo.type === "channel" && currentInfo.retiredAt !== undefined &&
+      decoded.rumor.created_at > currentInfo.retiredAt
     ) return;
     if (info.type === "channel") {
       // CORD-03 §3: drop any rumor whose channel/epoch binding doesn't match the
@@ -491,17 +674,25 @@ export class ConcordPrivateChannel {
       // state derives reactively from `insert$`, so fire-and-forget while surfacing errors. The
       // input is reported only once retention judged it live (CORD-08 §3). The callback cannot veto
       // retention: its wrap is already stored, so a throw would recur on every later route.
-      await retainChannelInput(this.opts.store, decoded.rumor, () => {
+      const accepted = () => {
         try {
-          this.opts.onChannelInput?.(info, decoded);
+          this.opts.onChannelInput?.(currentInfo, decoded);
         } catch (error) {
           this.log("onChannelInput threw; the input is retained anyway: %O", error);
         }
-      });
+      };
+      await this.opts.retention!.retain(this.opts.store, decoded, currentInfo, accepted);
     } else if (info.type === "rekey") {
+      if (!this.rekeyEvents.has(decoded.wrapId)) this.rekeyRevision++;
       this.rekeyEvents.set(decoded.wrapId, decoded);
       this.rotation.notify();
     }
+  }
+
+  /** Install the synchronous source fence before epoch notifications; sweep writes drain independently. */
+  private installRetirement(keys: ChannelKeys): void {
+    if (!this.opts.retention) return;
+    void this.track(this.opts.retention.install(keys.planes)).catch((cause) => this.backgroundFailed(cause));
   }
 
   /** The merged transport target for this channel: `opts.relays` unioned with
@@ -552,6 +743,7 @@ export class ConcordPrivateChannel {
   private openLive(): void {
     if (this.disposed) return;
     this.keys = deriveChannelKeys(this.opts.material(), this.channelKey);
+    this.installRetirement(this.keys);
     const { authors } = channelLiveAuthors(this.opts.material(), this.channelKey);
     // Computed ONCE and reused for the guard, the auth registration, the
     // subscription target, and the debug log's length (mirrors
@@ -587,6 +779,7 @@ export class ConcordPrivateChannel {
    *  construction — unusable candidates come back as diagnostics, never as throws. */
   private async readRotation(): Promise<ChannelRekeyOutcome> {
     const revision = this.authorityRevision;
+    const rekeyRevision = this.rekeyRevision;
     const key = this.channelKey;
     const outcome = await readChannelRekey(
       key,
@@ -598,7 +791,9 @@ export class ConcordPrivateChannel {
       this.opts.verifyVac,
     );
     if (this.disposed) return { kind: "none" };
-    if (revision !== this.authorityRevision || key !== this.channelKey) return this.readRotation();
+    if (revision !== this.authorityRevision || rekeyRevision !== this.rekeyRevision || key !== this.channelKey) {
+      return this.readRotation();
+    }
     return outcome;
   }
 
@@ -614,9 +809,9 @@ export class ConcordPrivateChannel {
 
   /** Backfills the newly adopted epoch's message plane, so messages published between the
    *  rotation and the live subscription opening are not missed. */
-  private async catchUpCurrent(controller?: AbortController, admitted?: () => void): Promise<void> {
+  private catchUpCurrent(controller?: AbortController, admitted?: () => void) {
     const key = this.channelKey;
-    await this.schedule(
+    return this.schedule(
       "current",
       (signal) => {
         admitted?.();
@@ -645,12 +840,14 @@ export class ConcordPrivateChannel {
   }
 
   private startMessageJobs(): void {
+    if (this.disposed || this.cancellation.signal.aborted) return;
+    const prior = this.currentJobKey;
+    const moved = prior !== undefined && this.channelCoordinate(prior) !== this.channelCoordinate(this.channelKey);
     // One cancelled predecessor may drain alongside the newly accepted tip.
     // Further rotations coalesce to the latest key rather than enqueueing producers.
-    if (this.currentJob && this.currentJobKey !== this.channelKey) {
-      if (this.currentAdmitted && this.currentJobKey) {
-        const key = this.currentJobKey;
-        const coordinate = this.channelCoordinate(key);
+    if (moved) {
+      if (this.currentAdmitted && (this.currentJob || this.currentIncomplete)) {
+        const coordinate = this.channelCoordinate(prior);
         if (!this.pendingForward.has(coordinate)) {
           if (this.pendingForward.size >= 256) {
             this.backgroundFailed(
@@ -658,13 +855,15 @@ export class ConcordPrivateChannel {
             );
           } else {
             this.pendingForward.set(coordinate, {
-              key: { id: key.id, name: key.name, epoch: key.epoch, key: key.key },
-              drained: this.currentJob,
+              key: { id: prior.id, name: prior.name, epoch: prior.epoch, key: prior.key },
+              drained: this.currentJob ?? Promise.resolve(),
             });
           }
         }
         if (!this.historyActiveForward) this.historyController?.abort();
       }
+    }
+    if (this.currentJob && moved) {
       this.currentController?.abort();
       if (!this.currentDraining) {
         this.currentDraining = this.currentJob;
@@ -678,24 +877,39 @@ export class ConcordPrivateChannel {
     }
     if (!this.currentJob && !this.disposed) {
       const key = this.channelKey;
+      const lifetime = this.cancellation;
       const controller = new AbortController();
       this.currentController = controller;
       this.currentJobKey = key;
       this.currentAdmitted = false;
+      this.currentIncomplete = false;
       const job = this.catchUpCurrent(controller, () => {
         if (this.currentJobKey === key) this.currentAdmitted = true;
       })
+        .then((batch) => {
+          if (this.currentJobKey !== key || controller.signal.aborted) return;
+          this.currentIncomplete = !batch.complete;
+          if (!batch.cancelled && !batch.complete) {
+            this.backgroundFailed(new Error("Private current message coverage incomplete: not every relay completed"));
+          }
+        })
         .catch((cause) => {
-          if (!controller.signal.aborted) this.backgroundFailed(cause);
+          if (this.currentJobKey === key && !controller.signal.aborted) {
+            this.currentIncomplete = true;
+            if (!lifetime.signal.aborted) this.backgroundFailed(cause);
+          }
         })
         .finally(() => {
           if (this.currentJob !== job) return;
           this.currentJob = undefined;
-          if (!this.disposed && key !== this.channelKey) {
+          if (
+            !this.disposed && !this.cancellation.signal.aborted &&
+            (lifetime !== this.cancellation || this.channelCoordinate(key) !== this.channelCoordinate(this.channelKey))
+          ) {
             this.startMessageJobs();
           }
         });
-      this.currentJob = job;
+      this.currentJob = this.track(job);
     }
     this.startHistoryWorker();
   }
@@ -724,9 +938,10 @@ export class ConcordPrivateChannel {
     }
     if (this.historyActiveKey && !this.holdsChannelCapability(this.historyActiveKey)) this.historyController?.abort();
     if (this.historyWorker || (!this.pendingForward.size && !this.historyRemaining.length)) return;
+    const lifetime = this.cancellation.signal;
     this.historySyncing$.next(true);
     const worker = this.track((async () => {
-      while (!this.disposed && !this.cancellation.signal.aborted) {
+      while (!this.disposed && !lifetime.aborted) {
         const forward = this.pendingForward.values().next().value;
         const key = forward?.key ?? this.historyRemaining[0];
         if (!key) return;
@@ -735,11 +950,12 @@ export class ConcordPrivateChannel {
         this.historyController = controller;
         this.historyActiveKey = key;
         this.historyActiveForward = !!forward;
+        let cancelled = false;
         try {
           // Cancelled current admissions drain before their continuation opens;
           // the latest-current lane never waits for this barrier.
           if (forward) await forward.drained;
-          if (this.disposed || controller.signal.aborted) continue;
+          if (this.disposed || lifetime.aborted || controller.signal.aborted) continue;
           if (!this.holdsChannelCapability(key)) {
             controller.abort();
             this.pendingForward.delete(coordinate);
@@ -748,18 +964,32 @@ export class ConcordPrivateChannel {
             );
             continue;
           }
+          if (!forward) {
+            await this.hydrateRetirement(key, AbortSignal.any([lifetime, controller.signal])).catch((cause) => {
+              if (!lifetime.aborted && !controller.signal.aborted) this.backgroundFailed(cause);
+            });
+          }
+          if (lifetime.aborted || controller.signal.aborted) continue;
           const batch = await this.schedule(
             "history",
-            (signal) => syncChannelMessages(this.syncContext(signal), key),
+            (signal) =>
+              syncChannelMessages(
+                this.syncContext(signal),
+                key,
+                this.channelKey.held?.find((held) =>
+                  held.epoch === key.epoch && held.key === key.key && held.retired_at !== undefined
+                )?.retired_at,
+              ),
             controller.signal,
           );
+          cancelled = batch.cancelled;
           if (!batch.cancelled && !batch.complete) {
             this.backgroundFailed(new Error("Private message history coverage incomplete: not every relay completed"));
           }
         } catch (cause) {
-          if (!controller.signal.aborted) this.backgroundFailed(cause);
+          if (!lifetime.aborted && !controller.signal.aborted) this.backgroundFailed(cause);
         } finally {
-          if (!controller.signal.aborted) {
+          if (!lifetime.aborted && !controller.signal.aborted && !cancelled) {
             this.pendingForward.delete(coordinate);
             this.historyRemaining = this.historyRemaining.filter((entry) =>
               this.channelCoordinate(entry) !== coordinate

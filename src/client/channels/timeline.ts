@@ -23,12 +23,16 @@ export function ConcordChatTimelineModel(
   return (store) => chatTimeline(store.timeline(filters, { batchWindow: false }), bans, canManageMetadata, canModerate);
 }
 
-/** Shared projection for store models and channel-scoped merged history. */
+/**
+ * Shared projection for store models and channel-scoped merged history.
+ * `admitted` gates even cached inputs on every projection, before deletion effects are folded.
+ */
 export function chatTimeline(
   inputs: Observable<Rumor[]>,
   bans: Observable<ReadonlySet<string>>,
   canManageMetadata: Observable<(author: string) => boolean>,
   canModerate: Observable<ModerationAuthority>,
+  admitted?: (rumor: Rumor) => boolean,
 ): Observable<Rumor[]> {
   return combineLatest([
     inputs,
@@ -37,7 +41,8 @@ export function chatTimeline(
     canModerate,
     concat(of(0), interval(1000)),
   ]).pipe(
-    map(([rumors, currentBans, authorized, moderates]) => {
+    map(([snapshot, currentBans, authorized, moderates]) => {
+      const rumors = admitted ? snapshot.filter(admitted) : snapshot;
       const removed = moderatorDeleted(rumors, moderates);
       return rumors.filter((rumor) =>
         !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) && !removed.has(rumor.id) &&

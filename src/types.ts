@@ -122,6 +122,8 @@ export interface DecodedEvent {
   author: string;
   /** The outer wrap's event id, used to dedupe a rumor delivered by several relays. */
   wrapId: string;
+  /** Authenticated outer stream address when decoded by the client receive boundary; absent on reconstructed rumors. */
+  wrapAuthor?: string;
   /** Which seal carried this rumor: a plaintext seal survives a re-wrap, an encrypted one does not. */
   sealKind: number;
   /** millisecond-resolution ordering time (CORD-02 §4) */

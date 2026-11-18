@@ -254,6 +254,25 @@ function mergeCommunity(
   const seed = earliest(x.seed, y.seed);
   const retainHistory = (selected: JoinMaterial, anchor = false): JoinMaterial => {
     const records = new Map<string, HeldRootEntry>();
+    const acceptedCutoffs = new Map<string, number>();
+    const cutoffSource = (entry: HeldRootEntry) =>
+      canonicalJson([
+        entry.epoch,
+        entry.key,
+        entry.control_pk,
+        entry.control_root,
+        entry.prev_root,
+        entry.candidate_id,
+        entry.vac,
+        entry.refounder,
+      ]);
+    if (preserveCurrent) {
+      for (const entry of (anchor ? x.seed : x.current).held_roots ?? []) {
+        if (entry == null || entry.retired_at === undefined || !Number.isSafeInteger(entry.retired_at)) continue;
+        const id = cutoffSource(entry);
+        if (!acceptedCutoffs.has(id)) acceptedCutoffs.set(id, entry.retired_at);
+      }
+    }
     for (const source of [x.current, x.seed, y.current, y.seed]) {
       if (
         source.community_id !== selected.community_id || source.owner !== selected.owner ||
@@ -286,22 +305,18 @@ function mergeCommunity(
           });
           // CORD-06 §3: keep provisional evidence distinct from established
           // history; its identifier/provenance must never become a held anchor.
-          const id = canonicalJson([
-            entry.epoch,
-            entry.key,
-            entry.control_pk,
-            entry.prev_root,
-            entry.candidate_id,
-            entry.vac,
-            entry.refounder,
-          ]);
+          const id = cutoffSource(entry);
           const old = records.get(id);
           const best = !old || canonicalJson(entry) < canonicalJson(old) ? entry : old;
+          // A cutoff belongs to the exact historical source, not just the read
+          // root. Prefer an established local cutoff to a stale copy; otherwise
+          // use a known value from the selected record rather than taking a min.
+          const { retired_at: _retiredAt, ...rest } = best;
+          const cutoff = acceptedCutoffs.get(id) ??
+            [best, best === old ? entry : old].find((record) => Number.isSafeInteger(record?.retired_at))?.retired_at;
           records.set(id, {
-            ...best,
-            ...(old?.control_root || entry.control_root
-              ? { control_root: old?.control_root ?? entry.control_root }
-              : {}),
+            ...rest,
+            ...(cutoff !== undefined ? { retired_at: cutoff } : {}),
           });
         } catch { /* Malformed saved capability cannot abort this total merge. */ }
       }
@@ -316,7 +331,10 @@ function mergeCommunity(
   const cuts = mergeChannelCuts(x.channel_cuts, y.channel_cuts);
   let mergedCurrent = retainHistory(conflictingHeldPair ? current : preserveHeldControl(current, seed));
   if (x.current.root_epoch === y.current.root_epoch && x.current.community_id === y.current.community_id) {
-    mergedCurrent = { ...mergedCurrent, channels: unionChannelKeys(x.current.channels, y.current.channels) };
+    mergedCurrent = {
+      ...mergedCurrent,
+      channels: unionChannelKeys(x.current.channels, y.current.channels, preserveCurrent),
+    };
   }
   if (cuts) mergedCurrent = { ...mergedCurrent, channels: applyChannelCuts(mergedCurrent.channels, cuts) };
   const merged: CommunityListCommunity = {
@@ -366,10 +384,20 @@ function applyChannelCuts(channels: ChannelKey[], cuts: ChannelCut[]): ChannelKe
 
 /**
  * Union two copies' Private Channel keys by id so a partial copy never displaces a held key: the higher channel epoch
- * wins, ties go to the lower canonical bytes, and the losing key is kept as a prior so its history stays readable.
+ * wins, ties go to the lower canonical bytes without local history, and the losing key is kept as a prior so its
+ * history stays readable.
  */
-function unionChannelKeys(a: ChannelKey[] | undefined, b: ChannelKey[] | undefined): ChannelKey[] {
+function unionChannelKeys(
+  a: ChannelKey[] | undefined,
+  b: ChannelKey[] | undefined,
+  preserveCurrent: boolean,
+): ChannelKey[] {
   const byId = new Map<string, ChannelKey>();
+  const localById = new Map(
+    (Array.isArray(a) ? a : []).filter((channel) => typeof channel?.id === "string").map(
+      (channel) => [channel.id.toLowerCase(), channel],
+    ),
+  );
   for (const raw of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
     if (!raw || typeof raw.id !== "string") continue;
     const channel = { ...raw, id: raw.id.toLowerCase() };
@@ -378,21 +406,40 @@ function unionChannelKeys(a: ChannelKey[] | undefined, b: ChannelKey[] | undefin
       byId.set(channel.id, channel);
       continue;
     }
+    const { held: _channelHeld, ...channelTip } = channel;
+    const { held: _prevHeld, ...prevTip } = prev;
+    const candidateBytes = canonicalJson(channelTip);
+    const previousBytes = canonicalJson(prevTip);
     const channelWins = channel.epoch !== prev.epoch
       ? channel.epoch > prev.epoch
-      : canonicalJson(channel) < canonicalJson(prev);
+      : candidateBytes === previousBytes
+      ? canonicalJson(channel) < canonicalJson(prev)
+      : candidateBytes < previousBytes;
     const [winner, loser] = channelWins ? [channel, prev] : [prev, channel];
-    if (winner.key === loser.key && winner.epoch === loser.epoch) {
+    const sameTip = winner.key === loser.key && winner.epoch === loser.epoch;
+    if (sameTip && !winner.held?.length && !loser.held?.length) {
       byId.set(channel.id, winner);
       continue;
     }
+    const local = preserveCurrent ? localById.get(channel.id) : undefined;
+    const accepted = local?.key === winner.key && local.epoch === winner.epoch ? local.held ?? [] : [];
     const held = new Map<string, HeldKeyEntry>();
-    for (const prior of [...(winner.held ?? []), { epoch: loser.epoch, key: loser.key }, ...(loser.held ?? [])]) {
+    for (
+      const prior of [
+        ...accepted,
+        ...(winner.held ?? []),
+        { epoch: loser.epoch, key: loser.key },
+        ...(loser.held ?? []),
+      ]
+    ) {
       if (!prior || typeof prior.key !== "string" || (prior.epoch === winner.epoch && prior.key === winner.key)) {
         continue;
       }
       const id = `${prior.epoch}:${prior.key}`;
-      if (!held.has(id)) held.set(id, prior);
+      const existing = held.get(id);
+      if (!existing || (!Number.isSafeInteger(existing.retired_at) && Number.isSafeInteger(prior.retired_at))) {
+        held.set(id, prior);
+      }
     }
     byId.set(channel.id, {
       ...winner,

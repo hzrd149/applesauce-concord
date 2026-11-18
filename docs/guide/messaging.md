@@ -92,8 +92,9 @@ The kinds you will see:
 - Anything else sent with `sendEvent` arrives unchanged.
 
 See [Kinds](../reference/kinds) for the full list. Sort messages with `rumorMs(rumor)` rather than `created_at`, so
-messages sent in the same second keep their order. `community.channelStore(channelId)` is the raw store underneath; it
-still contains banned authors, so do not render from it.
+messages sent in the same second keep their order. Raw managed stores such as `community.channelStore(channelId)` are
+for trusted diagnostics, not rendering or writing. Don't call `add` or update rows directly: that bypasses verified
+intake. Use the channel's send methods and observe its timeline instead.
 
 ### Edits
 

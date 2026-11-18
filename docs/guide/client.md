@@ -32,8 +32,8 @@ The constructor does no network or storage I/O. Only `signer` is required.
 - `signer`: the user's signer. It needs NIP-44 to save the Community List and follow Refoundings.
 - `pool` (default: a client-owned `RelayPool`): every subscription and publish goes through it.
 - `eventStore` (default: a new `EventStore` wired to the pool): the shared store for gift wraps and the user's lists.
-- `storage` (default `KeyValue.defaultStorage()`): key/value store for the membership mirror and recovery records. See
-  [Storage](./storage).
+- `storage` (default `KeyValue.defaultStorage()`): key/value store for memberships, recovery and cached message sources.
+  Use durable storage with a durable message database. See [Storage](./storage).
 - `databaseFactory` (default: in memory): per-plane databases for decrypted messages. See [Storage](./storage).
 - `uploader` (default: none): encrypts and uploads files. Needed for attachments and community images.
 - `draftStore` (default: in memory): keeps composer drafts and their attachments across reloads. See
@@ -222,8 +222,10 @@ Prefer `canModerate$` over combining `canDo` and `standingOf` yourself.
 - **Backfill optionally.** `"background"` reads older held message capabilities newest-first; `"off"` skips that
   automatic walk, not current reads or authority evidence needed to validate transitions. The client passes its policy
   to community and private-channel engines; their construction options also accept `historySync`. Exact older control
-  dependencies are resolved when needed, including Grants cited only by a rekey; proactive broad historical control and
-  fork reconciliation is not yet complete.
+  dependencies are resolved when needed, including Grants cited only by a rekey.
+- **Discover historical public chat separately.** Background sync can read older channel definitions using held roots,
+  including when today's channel is private or no longer listed. This finds message streams without changing the current
+  channel list or permissions. Missing older keys or definitions can leave gaps without blocking current reads.
 - **Render partial results.** Verified messages reach their owning stores incrementally. `syncCoverage$` reports each
   attempted community data-plane read, including current guestbook, not a complete inventory of keys or all planes; a
   missing entry is not proof of completion. Terminal outcomes wait for admitted storage writes, and partial successes

@@ -442,8 +442,13 @@ export class CommunityPins {
    * Record a binding-checked channel-plane input before it is stored, so a later pin edit refresh can prove an Edit
    * from its seal (CORD-04 §7). A no-op when upkeep is off.
    */
-  noteChannelInput(info: PlaneInfo, decoded: DecodedEvent): void {
-    this.maintainer?.noteChannelInput(info, decoded);
+  noteChannelInput(info: PlaneInfo, decoded: DecodedEvent, source?: string): void {
+    this.maintainer?.noteChannelInput(info, decoded, source);
+  }
+
+  /** Retire chat-derived evidence past this address's cutoff; Control Pin List proofs remain independent (CORD-04 §7). */
+  invalidateChannelInputSource(channelId: string, source: string, cutoff: number): void {
+    this.maintainer?.invalidateChannelInputSource(channelId, source, cutoff);
   }
 
   /** Forget the Edit seals whose signed expiry passed by `now`, in Unix seconds (CORD-08 §3). A no-op when upkeep is off. */

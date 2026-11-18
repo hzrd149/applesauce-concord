@@ -45,6 +45,7 @@ import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import { DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { ConcordClient } from "../src/client/client.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
+import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
 import { type FakeRelayPool, fakeRelayPool, Gate, ManualClock } from "../src/client/__tests__/test-utils.ts";
 
 import { settle } from "../src/client/__tests__/settle.ts";
@@ -2057,17 +2058,17 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
     await settle();
     const edit = await newestOfKind(community, generalId, 3302);
     const planes = (community as unknown as { keys: ConcordKeys }).keys.planes;
-    let decoded: ReturnType<typeof decodeWrap> = null;
+    let decoded: ReturnType<typeof decodeReceivedWrap> = null;
     let info: PlaneInfo | undefined;
     for (const wrap of net.published) {
       info = planes.get(wrap.pubkey);
-      decoded = info?.type === "channel" ? decodeWrap(wrap, info.convKey) : null;
+      decoded = info?.type === "channel" ? decodeReceivedWrap(wrap, info) : null;
       if (decoded && getEventHash(decoded.rumor) === getEventHash(edit)) break;
     }
     if (!decoded || !info) throw new Error("no published wrap carries the Edit");
     const internals = community as unknown as {
       pinning: { maintainer: { seals: { size(id: string): number; clear(): void } } };
-      route(info: PlaneInfo, decoded: NonNullable<ReturnType<typeof decodeWrap>>): Promise<void>;
+      route(info: PlaneInfo, decoded: NonNullable<ReturnType<typeof decodeReceivedWrap>>): Promise<void>;
     };
     const route = () => internals.route(info!, decoded!);
     return { edit, route, seals: internals.pinning.maintainer.seals };

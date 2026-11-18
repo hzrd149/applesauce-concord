@@ -427,6 +427,71 @@ describe("PinMaintainer upkeep", () => {
     }
   });
 
+  it("abandons an Edit proof while signing and retries from the same rumor's surviving source", async () => {
+    const mine = await pinned("original", selfSigner);
+    const first = await editOf(mine.rumor, selfSigner, "corrected", 1_005);
+    const other = await editOf(mine.rumor, selfSigner, "corrected", 1_005);
+    const retired = "31".repeat(32);
+    const alternate = "32".repeat(32);
+    const h = harness([mine]);
+    h.control.hold = deferred();
+    h.control.entered = deferred();
+    try {
+      h.maintainer.noteChannelInput(CHANNEL_PLANE, { ...first.decoded, wrapId: "11".repeat(32), wrapAuthor: retired });
+      h.maintainer.noteChannelInput(CHANNEL_PLANE, { ...other.decoded, wrapAuthor: alternate });
+      h.inputs$.next([first.rumor]);
+      h.clock.tick(0);
+      await h.control.entered.promise;
+      h.maintainer.invalidateChannelInputSource(CHANNEL, retired, 1_000);
+      h.inputs$.next(h.inputs$.value); // The same rumor still has admissible chat evidence.
+      h.control.hold.resolve();
+      await h.scope.idle();
+      expect(h.calls).toHaveLength(0);
+      expect(h.diagnostics).toEqual([]);
+      await h.tick(0);
+      expect(h.calls).toHaveLength(1);
+      const [entry] = JSON.parse(h.calls[0].content).entries;
+      expect(entry.edit.seal.id).toBe(other.seal.id);
+      expect(verifyPinEntry(entry, CHANNEL)?.edit?.id).toBe(first.rumor.id);
+    } finally {
+      h.control.hold.resolve();
+      h.dispose();
+    }
+  });
+
+  it("fences a signing omission until cutoff-filtered inputs arrive without stripping a proven Control Edit", async () => {
+    const mine = await pinned("do not omit", selfSigner);
+    const original = await pinned("original", selfSigner);
+    const revised = await editOf(original.rumor, selfSigner, "corrected", 1_005);
+    const proven = { ...original, entry: { ...original.entry, edit: createPinProof(revised.seal, CONV_KEY) } };
+    const h = harness([mine, proven]);
+    h.control.hold = deferred();
+    h.control.entered = deferred();
+    try {
+      const retired = "31".repeat(32);
+      h.maintainer.noteChannelInput(CHANNEL_PLANE, { ...revised.decoded, wrapAuthor: retired });
+      h.inputs$.next([revised.rumor, deletionOf(mine.rumor)]);
+      h.clock.tick(0);
+      await h.control.entered.promise;
+      h.maintainer.invalidateChannelInputSource(CHANNEL, retired, 19);
+      h.control.hold.resolve();
+      await h.scope.idle();
+      expect(h.calls).toHaveLength(0);
+      h.inputs$.next([]);
+      await h.tick(0);
+      expect(h.calls).toHaveLength(0);
+
+      // An independently admitted deletion may still omit its target without stripping a Control proof of another pin.
+      h.delete(mine);
+      await h.tick(0);
+      expect(h.calls).toHaveLength(1);
+      expect(JSON.parse(h.calls[0].content).entries).toEqual([proven.entry]);
+    } finally {
+      h.control.hold.resolve();
+      h.dispose();
+    }
+  });
+
   // Non-vacuity: remove the live-channel conjunct from eligible and let plan() treat a missing channel as a public one.
   // The armed duty then fires on the still-served head and publishes, so the no-publication assertion fails.
   it("a channel deleted while armed is not maintained", async () => {

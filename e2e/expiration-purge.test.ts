@@ -815,15 +815,14 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
 
   it("the open-time sweep runs once per store and never after dispose", async () => {
     const inner = persistentStores();
-    // Counts the expiry sweep's full-timeline reads. The observed-authors fold reads the same filter when a store joins
-    // it, so a read counts as a sweep only when it comes from the expiration module.
+    // The expiry sweep enumerates the durable partition with one filter array; normal hydrated reads use single filters.
     const sweeps = new Map<string, number>();
     const factory: ConcordDatabaseFactory = (communityId, planeKey) => {
       const store = inner.factory(communityId, planeKey);
       if (!store || !planeKey.startsWith("channel:")) return store;
       const original = store.getTimeline.bind(store);
       store.getTimeline = ((filters: Parameters<typeof original>[0]) => {
-        if (JSON.stringify(filters) === "[{}]" && new Error().stack?.includes("expiration-purge.ts")) {
+        if (JSON.stringify(filters) === "[{}]") {
           sweeps.set(planeKey, (sweeps.get(planeKey) ?? 0) + 1);
         }
         return original(filters);
@@ -859,14 +858,14 @@ describe("cache hydration (EXP-02, CORD-08 §3)", () => {
 
   it("a failing open-time sweep is reported as expiration-purge with the channel id and never thrown", async () => {
     const inner = persistentStores();
-    // Only the sweep's own read fails: the observed-authors fold reads the same store and would otherwise error too.
+    // Reject the raw expiry enumeration, but not the normal consumer reads.
     const factory: ConcordDatabaseFactory = (communityId, planeKey) => {
       const store = inner.factory(communityId, planeKey);
       if (!store || !planeKey.startsWith("channel:")) return store;
       const original = store.getTimeline.bind(store);
       store.getTimeline =
         ((filters: Parameters<typeof original>[0]) =>
-          new Error().stack?.includes("expiration-purge.ts")
+          JSON.stringify(filters) === "[{}]"
             ? Promise.reject(new Error("disk read failed"))
             : original(filters)) as typeof store.getTimeline;
       return store;

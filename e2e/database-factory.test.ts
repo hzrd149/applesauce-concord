@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { AsyncRumorStore, RumorStore } from "applesauce-core";
 import { PrivateKeySigner } from "applesauce-signers";
 import { ConcordCommunity } from "../src/client/community.ts";
-import type { ConcordDatabaseFactory, ConcordDiagnostic } from "../src/client/index.ts";
+import { type ConcordDatabaseFactory, type ConcordDiagnostic, Databases } from "../src/client/index.ts";
 import { dissolutionStorageKey, pendingRefoundingStorageKey } from "../src/client/storage/key-value/keys.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { asyncMemoryDatabase, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
@@ -15,6 +15,7 @@ it("client-owned stores isolate community/private databases and reopen durable h
   const net = fakeRelayPool();
   const databases = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
   const requests: string[] = [];
+  const storage = memoryStorage();
   const databaseFactory: ConcordDatabaseFactory = (communityId, planeKey) => {
     const key = `${communityId}/${planeKey}`;
     requests.push(key);
@@ -25,7 +26,7 @@ it("client-owned stores isolate community/private databases and reopen durable h
   };
   let reopened: ConcordCommunity | undefined;
   try {
-    const client = h.client(signer, net.pool, memoryStorage(), { databaseFactory, pinUpkeep: false });
+    const client = h.client(signer, net.pool, storage, { databaseFactory, pinUpkeep: false });
     await client.start();
     const first = await client.createNewCommunity("First", "", ["wss://fake"]);
     const second = await client.createNewCommunity("Second", "", ["wss://fake"]);
@@ -46,6 +47,16 @@ it("client-owned stores isolate community/private databases and reopen durable h
     expect(await first.rumorStore.getTimeline([{ kinds: [9] }])).toHaveLength(0);
     expect(await second.rumorStore.getTimeline([{ kinds: [9] }])).toHaveLength(0);
     const material = first.material;
+    const pubkey = await signer.getPublicKey();
+    expect(() =>
+      Databases.createChannelInputStorage({
+        pubkey,
+        communityId: first.communityId,
+        channelKey: material.channels.find((channel) => channel.id === privateId)!,
+        storage,
+        database: databases.get(`${first.communityId}/channel:${privateId}`)!,
+      })
+    ).toThrow("active owner");
     let disposals = 0;
     const dispose = privateStore.dispose.bind(privateStore);
     privateStore.dispose = () => {
@@ -54,16 +65,17 @@ it("client-owned stores isolate community/private databases and reopen durable h
     };
     first.dispose();
     expect(disposals).toBe(1);
+    await first.drain();
     expect(await databases.get(`${first.communityId}/channel:${privateId}`)!.getTimeline([{ kinds: [9] }]))
       .toEqual(saved);
 
     reopened = new ConcordCommunity({
       material,
       signer,
-      pubkey: await signer.getPublicKey(),
+      pubkey,
       pool: net.pool,
       eventStore: h.stores[0],
-      storage: memoryStorage(),
+      storage,
       databaseFactory,
       pinUpkeep: false,
     });

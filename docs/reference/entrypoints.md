@@ -25,6 +25,8 @@ When to use which:
 
 - **Building an app:** use `ConcordClient` from the root or `/client`. It covers joining, messaging, admin, invites and
   key rotation.
+- **Persisting a standalone private channel:** use `Databases.createChannelInputStorage()` from the root or `/client`;
+  see [standalone private-channel storage](../guide/storage#standalone-private-channels).
 - **Bots, tests or protocol tooling:** use `/factories` and `/operations` to build rumors and `/helpers` to derive keys
   and decode. You then own sync order, authority checks and persistence yourself.
 

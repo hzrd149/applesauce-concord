@@ -13,6 +13,7 @@ import type { ChannelMetadata } from "../../types.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
 import type { ConcordRumorStore } from "../storage/databases/factory.ts";
+import { channelInputsForExpiry } from "./channel-input-retention.ts";
 
 /** What {@link CommunityExpiration} needs from its community: plain getters, so it is testable without an engine. */
 export interface CommunityExpirationHost {
@@ -75,11 +76,10 @@ export async function sweepExpired(
   alive: () => boolean = () => true,
 ): Promise<number> {
   let removed = 0;
-  for (const rumor of await store.getTimeline([{}])) {
+  for (const rumor of await channelInputsForExpiry(store)) {
     if (!alive()) break;
     if (!isRumorExpired(rumor, now)) continue;
-    await store.remove(rumor);
-    removed++;
+    if (await store.remove(rumor)) removed++;
   }
   return removed;
 }

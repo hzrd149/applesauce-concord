@@ -52,17 +52,17 @@ interface RecordedVerdict {
 }
 
 const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
-  // Measured in the implementation working tree over this base (not a clean scratch-clone sweep):
-  // suppress both private partition drops, run `deno task test e2e/expiration-purge.test.ts --filter "purge reach"`,
-  // observe this exact retained-database assertion fail, then restore both drop calls.
+  // Measured in an isolated snapshot of the implementation working tree over this base, not at the clean commit.
+  // The `purge reach` describe in e2e/expiration-purge.test.ts passed unmodified. With both drop sites suppressed
+  // and the sweep's runtime-only `--no-check` mode, only the post-leave empty-database assertion failed.
   {
     row: "EXP-01.private-leave-erasure",
     verdict: "killed",
     mutation: "private-leave-persistence-retained",
-    digest: "a430dcbe74898fd359feb73311281392dc5a8a9d41f94e360c4269d130c0a04d",
+    digest: "9efee3752d66d6cfa4d738694fb39316a799a3df11747742acc886f5b3a650e6",
     failing:
       "purge reach (EXP-01, CORD-08 §3) > private channel leave erases its database and later purges do not reopen it",
-    sweptAt: "00d5fb78909e8be143cfdb0312999a8e5279a9a5",
+    sweptAt: "6a973953e7e8441b8560d8d666adca79be969730",
   },
   {
     row: "LIST-01.dirty-reflects-relay-copy",
@@ -968,14 +968,16 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     failing: "the receive boundary refuses an already-expired Chat rumor whatever its outer tag says (CORD-08 §2, §3)",
     sweptAt: "02e5c7651346e962c501187e3177638a7509ee47",
   },
+  // Rechecked the purge guard in an isolated working-tree snapshot over this base: the unmodified test
+  // passed, and applying the timer to older Chat removed the unstamped message.
   {
     row: "EXP-05.non-retroactive",
     verdict: "killed",
-    mutation: "exp-community-timer-unread",
-    digest: "0c5fa775c5326f3ff45ea43a0be83540d0ae493aa9ff3ea8bdc42be76646287f",
+    mutation: "exp-purge-applies-current-timer",
+    digest: "0690dec0f0797fb9ee838dbe329985f133ffc1ee727e7e39f8ab851452c2112a",
     failing:
       "purge reach (EXP-01, CORD-08 §3) > timer changes are not retroactive: only messages stamped under a timer expire (CORD-08 §2)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "6a973953e7e8441b8560d8d666adca79be969730",
   },
   {
     row: "EXP-05.stamp-durable",
@@ -994,23 +996,25 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
       "cache hydration (EXP-02, CORD-08 §3) > retained deletion tombstones survive purge and hydration and a purged target is never resurrected (D-15)",
     sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
   },
+  // Both EXP-06 purge guards were rechecked separately in isolated working-tree snapshots over this base:
+  // the unmodified cases passed, and each mutation failed its cited purge removal assertion.
   {
     row: "EXP-06.purge-pinned",
     verdict: "killed",
     mutation: "exp-purge-skips-chat-messages",
-    digest: "d4606064db710094da99516a1c6965c194c169c52926a6319732c81d0770798d",
+    digest: "3bcd54ef4598ade19185b3deb7ade182aaacc9a58e50e6016713569ce72fcf53",
     failing:
       "ConcordCommunity pins and expiration purge (EXP-06) > purge removes an expired pinned message while the pin stays hidden and no Control edition is published (EXP-06)",
-    sweptAt: "5f3b586e195d3214ac176b96a71557f5a7dfe3e6",
+    sweptAt: "6a973953e7e8441b8560d8d666adca79be969730",
   },
   {
     row: "EXP-06.purge-wins",
     verdict: "killed",
     mutation: "exp-purge-skips-edits",
-    digest: "74ba19e6a5acb430c3c61e8c5da4a3f8bfac2518baebcd1a3ec9f4dc6d86bd49",
+    digest: "0abc9856c5d23892a5b90d3ad2df399d48ebb1051bf5a3f0d28cea6a4a1ea8d6",
     failing:
       "ConcordCommunity pins and expiration purge (EXP-06) > purge removes an expired newest Edit even when a pin then shows older bundled text (D-19)",
-    sweptAt: "5f3b586e195d3214ac176b96a71557f5a7dfe3e6",
+    sweptAt: "6a973953e7e8441b8560d8d666adca79be969730",
   },
   {
     row: "REL-01.exp-malformed-timer-off",

@@ -25,7 +25,7 @@ Each kind of storage has its own namespace, exported from `@applesauce/concord` 
 holding its interface and the prebuilt stores:
 
 - `KeyValue`: `ConcordStorage`, `memoryStorage()`, `defaultStorage()` and `normalizeStorage()`.
-- `Databases`: `ConcordDatabaseFactory` and `createIndexedDBDatabaseFactory()`.
+- `Databases`: `ConcordDatabaseFactory`, `createIndexedDBDatabaseFactory()` and `createChannelInputStorage()`.
 - `Drafts`: `ConcordDraftStore` and the memory, key/value, IndexedDB and SQLite draft stores (see
   [Drafts](./messaging#drafts)).
 - `Media`: `ConcordUploader`.
@@ -150,6 +150,11 @@ Each community keeps one rumor store per plane: the control plane, the guestbook
 private channel on its own. `databaseFactory(communityId, planeKey)` is called the first time a plane is needed. Return
 a database to persist that plane, or `undefined` to keep it in memory.
 
+When you set a persistent `databaseFactory` on `ConcordClient` or `ConcordCommunity`, pair it with account-scoped
+key/value `storage` that lasts as long as the database. Concord uses it to remember the verified stream behind each
+cached message and apply its retirement cutoff after restart. The default in-memory fallback cannot preserve that
+information across restarts; a failed write, including a browser storage quota error, fails intake of that message.
+
 ### Browser IndexedDB
 
 The built-in factory persists every plane in IndexedDB, with a separate database per account, community and plane:
@@ -158,7 +163,7 @@ The built-in factory persists every plane in IndexedDB, with a separate database
 import { ConcordClient, Databases } from "@applesauce/concord/client";
 
 const databaseFactory = Databases.createIndexedDBDatabaseFactory(await signer.getPublicKey());
-const client = new ConcordClient({ signer, databaseFactory });
+const client = new ConcordClient({ signer, storage: durableAccountStorage, databaseFactory });
 await client.start();
 
 // at account teardown: release the client first, then the connections
@@ -191,7 +196,38 @@ Good to know:
 - Your app owns the connections. Disposing a community releases its stores but never closes or erases a database.
 - Stored rumors are decrypted messages, including the keys of attached files. Treat the database as sensitive.
 - Only decrypted and verified rumors reach a database, never raw relay data.
-- Nothing is trimmed automatically. Any size limit or eviction is up to your database.
+- Set size limits or general cache eviction in your database; Concord enforces message expiry and known stream
+  retirement cutoffs.
+
+### Standalone private channels
+
+If you construct `ConcordPrivateChannel` directly, don't pass a bare `AsyncRumorStore`. Create the store and its
+retention owner together using the channel key you've already accepted, so the factory can apply its known cutoffs
+before you read the store. Persist updated keys in `onKeyChange` and restore them with the same account, community,
+channel, database and key/value storage on restart. Use one handle per channel for that account and community, and omit
+`database` for an in-memory store.
+
+```ts
+import { ConcordPrivateChannel, Databases } from "@applesauce/concord/client";
+
+const input = Databases.createChannelInputStorage({ pubkey, communityId, channelKey, storage, database });
+const channel = new ConcordPrivateChannel({
+  ...channelOptions,
+  channelKey,
+  store: input.store,
+  retention: input.retention,
+  onKeyChange: saveChannelKey,
+});
+await channel.start();
+
+// Teardown: stop the engine before releasing or deleting its store.
+channel.dispose();
+await channel.drain();
+await input.dispose(); // keeps saved data
+// To erase it instead: await input.drop(deleteChannelDatabase);
+```
+
+The handle drains its own writes but does not close your database connection.
 
 ### When history is deleted
 

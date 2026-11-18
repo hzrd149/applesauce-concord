@@ -48,7 +48,7 @@ export function decodeReceivedWrap(event: NostrEvent, info: PlaneInfo): DecodedE
     if (info.type === "channel" && info.retiredAt !== undefined && decoded.rumor.created_at > info.retiredAt) {
       return null;
     }
-    return decoded;
+    return { ...decoded, wrapAuthor: wire.pubkey };
   } catch {
     return null;
   }
