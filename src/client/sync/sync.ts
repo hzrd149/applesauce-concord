@@ -208,10 +208,13 @@ function newAttempt(ctx: SyncContext, material: JoinMaterial): SyncAttempt {
   };
 }
 
-function retainControl(attempt: SyncAttempt, event: DecodedEvent): void {
+function retainControl(attempt: SyncAttempt, event: DecodedEvent, current?: string): void {
   const id = event.author + ":" + event.rumor.id;
   const prior = attempt.history.get(id);
-  if (!prior || event.wrapId < prior.wrapId) attempt.history.set(id, event);
+  if (
+    !prior || (event.wrapAuthor === current && prior.wrapAuthor !== current) ||
+    ((event.wrapAuthor === current) === (prior.wrapAuthor === current) && event.wrapId < prior.wrapId)
+  ) attempt.history.set(id, event);
 }
 
 /**
@@ -355,7 +358,7 @@ async function syncEpochWithAttempt(
     coreDecoded++;
     if (info.type === "control") {
       control.push(d);
-      retainControl(attempt, d);
+      retainControl(attempt, d, keys.control.pk);
     } else if (info.type === "guestbook") guestbook.push(d);
     else if (info.type === "dissolved") dissolved.push(d);
     else if (info.type === "rekey") rekey.push(d);
@@ -457,7 +460,7 @@ async function syncEpochWithAttempt(
         if (!decoded) continue;
         const id = decoded.author + ":" + decoded.rumor.id;
         if (attempt.history.has(id)) continue;
-        retainControl(attempt, decoded);
+        retainControl(attempt, decoded, keys.control.pk);
         control.push(decoded);
         await emit(info, decoded);
       }
@@ -476,7 +479,7 @@ async function syncEpochWithAttempt(
         if (!unresolved.some((pending) => matchesControlEvidence(event, pending, binding))) continue;
         const id = event.author + ":" + event.rumor.id;
         if (attempt.history.has(id)) continue;
-        retainControl(attempt, event);
+        retainControl(attempt, event, keys.control.pk);
         control.push(event);
         await emit(info, event);
       }

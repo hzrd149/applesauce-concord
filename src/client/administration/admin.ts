@@ -745,6 +745,11 @@ export class ConcordCommunityAdmin {
     }
   }
 
+  /** Convert a Roles v2 channel between public and private without changing its identity. */
+  setChannelPrivacy(channelId: string, makePrivate: boolean): Promise<void> {
+    return this.opts.community.setChannelPrivacy(channelId, makePrivate);
+  }
+
   /**
    * Mint a Role (CORD-04 §2). A server-scoped role (the default) grants rank
    * community-wide; a channel-scoped role (`{kind:"channel", channel_id}`) is the
@@ -1125,9 +1130,18 @@ export class ConcordCommunityAdmin {
     const standing = this.standingOf(member);
     if (!standing.rank) return;
     const roles = new Set(standing.roleIds);
-    const ids = [...verification.heads.values()].filter((head) =>
-      head.edition.author === member && head.edition.rumor.tags.some(([tag, value]) => tag === "eh" && value === "2")
-    ).sort((a, b) =>
+    const verified = [...verification.heads.values()];
+    const witnessed = new Set(verified.flatMap((head) => [head.hash, head.prevHash]));
+    const ids = verified.filter((head) => {
+      if (
+        head.edition.author !== member ||
+        !head.edition.rumor.tags.some(([tag, value]) => tag === "eh" && value === "2")
+      ) return false;
+      if (head.vsk !== VSK.TENURE) return true;
+      const body = parseRosterJson(head.edition.rumor.content) as Record<string, unknown>;
+      return readTenureEntries(body.sealed)?.every((entry) => entry.heads.every((hash) => witnessed.has(hash))) ===
+        true;
+    }).sort((a, b) =>
       Number(b.vsk <= VSK.BANLIST || b.vsk === VSK.ROLE_V2 || b.vsk === VSK.TENURE) -
         Number(a.vsk <= VSK.BANLIST || a.vsk === VSK.ROLE_V2 || a.vsk === VSK.TENURE) || a.eid.localeCompare(b.eid)
     );
@@ -1161,7 +1175,7 @@ export class ConcordCommunityAdmin {
     ) return;
     const stillHeads = new Set(retained);
     const sealed = old.flatMap((entry) => {
-      const heads = entry.heads.filter((hash) => stillHeads.has(hash) && !retained.includes(hash));
+      const heads = entry.heads.filter((hash) => stillHeads.has(hash));
       return heads.length ? [{ ...entry, heads }] : [];
     });
     sealed.push({ rank: standing.rank, permissions: permissions.toString(), heads: retained });

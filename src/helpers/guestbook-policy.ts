@@ -1,4 +1,5 @@
-import type { CommunityState, DecodedEvent, Rumor, RumorTemplate } from "../types.ts";
+import type { EventTemplate } from "applesauce-core/helpers/event";
+import type { CommunityState, DecodedEvent, Rumor } from "../types.ts";
 import { PERM } from "../types.ts";
 import { refoundAuthority, vacVerifier } from "./permissions.ts";
 import { hasMalformedMs } from "./stream.ts";
@@ -100,7 +101,7 @@ export function timedGuestbookDraft(
   vac: [string, string, string] | undefined,
   ms: number,
   until?: number,
-): RumorTemplate {
+): EventTemplate {
   const seconds = Math.floor(ms / 1000);
   return {
     kind,

@@ -816,7 +816,11 @@ export class ConcordPrivateChannel {
     const policy = this.opts.writerChat?.policy();
     if (!policy) return;
     const material = this.rekeyMaterial();
-    const keys = deriveChannelKeys(this.opts.material(), this.channelKey);
+    const committed = this.opts.material();
+    // A verified rotation can commit in the parent before this observer catches
+    // up. Use the committed key so a send never returns to the retired plane.
+    const held = committed.channels.find(({ id }) => id === this.channelId);
+    const keys = deriveChannelKeys(committed, held ?? this.channelKey);
     const { ledger, judgment } = policy;
     const self = this.opts.pubkey;
     const permitted = self === judgment.owner ||

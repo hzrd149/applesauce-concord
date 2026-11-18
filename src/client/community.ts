@@ -13,6 +13,7 @@ import {
   distinctUntilChanged,
   filter,
   firstValueFrom,
+  fromEvent,
   lastValueFrom,
   map,
   type Observable,
@@ -98,6 +99,7 @@ import {
   epochKeyCommitment,
   grantLocator,
   type GroupKey,
+  guestbookGroupKey,
   pinsLocator,
   writerGroupKey,
   writersLocator,
@@ -110,6 +112,7 @@ import { CommunityPins, hasRetainedEdition, privateChannelKeyOf } from "./pins/p
 import { hasChannelKey } from "../helpers/community.ts";
 import {
   base64ToBytes,
+  checkContinuity,
   decodeWrappedKey,
   findBlob,
   groupRotations,
@@ -142,6 +145,7 @@ import {
   vacVerifier,
 } from "../helpers/permissions.ts";
 import { channelRestrictionRequired } from "../helpers/channel-permissions.ts";
+import { sealChannelMetadataV2 } from "../helpers/channel-metadata-v2.ts";
 import {
   type ChannelChatJudgment,
   type ChannelChatReadKey,
@@ -153,7 +157,9 @@ import {
   openChannelChat,
   routeChannelChat,
   type RoutedChannelChat,
+  writerPostingAllowed,
   type WriterPostingMaterial,
+  writerTakeBackFrom,
 } from "./channels/writer-chat.ts";
 import { buildChannelAccessWraps, collectChannelDelivery, openChannelAccess } from "./channels/access-delivery.ts";
 import { HeldWriterChat } from "./channels/held-writer-chat.ts";
@@ -172,7 +178,7 @@ import {
 } from "../helpers/invite-bundle.ts";
 import { DissolutionFactory } from "../factories/control.ts";
 import { JoinLeaveFactory, KickFactory } from "../factories/guestbook.ts";
-import { JOIN_LEAVE_KIND, JOIN_VERB } from "../helpers/guestbook.ts";
+import { JOIN_LEAVE_KIND, JOIN_VERB, KICK_KIND, SNAPSHOT_KIND } from "../helpers/guestbook.ts";
 import {
   activeMemberTimeout,
   MAX_TIMEOUT_SECONDS,
@@ -216,6 +222,7 @@ import {
   type WriterBackstopAction,
   WriterBackstopCoordinator,
   type WriterBackstopSnapshot,
+  writerClosingStops,
   writerDeliveryCoverage,
 } from "./channels/writer-backstop.ts";
 import {
@@ -287,7 +294,12 @@ import {
 } from "./media/services.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
 import { defaultStorage } from "./storage/key-value/local-storage.ts";
-import { dissolutionStorageKey, privateChannelWriteProofsKey, writerMintKey } from "./storage/key-value/keys.ts";
+import {
+  dissolutionStorageKey,
+  privateChannelWriteProofsKey,
+  writerBackstopAttemptsKey,
+  writerMintKey,
+} from "./storage/key-value/keys.ts";
 import { dropCommunityPersistence, type StorageCleanup, storageCleanupFor } from "./storage/cleanup.ts";
 import { PendingRefoundingStore } from "./administration/pending-refounding-store.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "./invites/invite-manager.ts";
@@ -674,19 +686,23 @@ export class ConcordCommunity {
   private readonly writerBackstop: WriterBackstopCoordinator;
   private readonly writerBackstopNotice = new Map<string, string>();
   private readonly channelAccessEvidence = new Map<string, Map<string, ChannelDelivery>>();
+  private readonly truncatedChannelAccess = new Set<string>();
   private readonly priorWriterEvidence = new Map<string, Set<string>>();
   private readonly heldWriterChat = new HeldWriterChat();
   private readonly publicWriterProvenance = new Map<string, WriterChatProvenance>();
   private readonly publicWriterSources = new Map<string, Map<string, OpenChannelChat>>();
   private readonly publicWriterReplay = new Map<string, AbortController>();
   private readonly publicWriterReviewVersion = new Map<string, string>();
-  private readonly publicWriterRetry = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly publicWriterChecked = new Map<string, Set<string>>();
+  private readonly publicWriterFence = new Map<string, number>();
+  private readonly publicWriterFenceReady = new Set<string>();
+  private readonly publicWriterFenceLoading = new Set<string>();
   private readonly publicWriterBlocked = new Map<string, Set<string>>();
   private readonly publicWriterVisibility$ = new Subject<void>();
   private readonly writerCertifiers = new Map<string, Map<number, Uint8Array>>();
   private readonly channelReadHistory = new Map<string, Map<number, ChannelChatReadKey>>();
   private readonly liveGuestbookEvidence = new Map<string, DecodedEvent>();
+  private readonly writerEligibilitySince = new Map<string, number>();
   private readonly trustedControlDrafts = new WeakSet<object>();
   private lastV2DataAuthors = "";
   private cachedV2Planes?: {
@@ -1303,18 +1319,34 @@ export class ConcordCommunity {
 
   /** Deletes everything this device persisted for the community once the account left or was removed. */
   private dropPersistence(): Promise<void> {
+    const channelIds = new Set([
+      ...this.state$.value.channels.map(({ channel_id }) => channel_id),
+      ...this.material.channels.map(({ id }) => id),
+      ...this.publicWriterProvenance.keys(),
+    ]);
     this.mediaResolver.retire();
     this.dataSync.cancel();
     this.liveReceive.cancel();
     return this.cleanup.enqueue(this.communityId, undefined, async () => {
       await this.drain();
       const errors: unknown[] = [];
+      const writer = await Promise.allSettled([...channelIds].map((id) => this.dropWriterPersistence(id)));
+      for (const result of writer) if (result.status === "rejected") errors.push(result.reason);
       await dropCommunityPersistence(this.storage, this.databaseFactory, this.pubkey, this.communityId, (error) => {
         errors.push(error);
         this.diagnostics.report({ stage: "storage-cleanup", error });
       }, this.mediaFactory);
       if (errors.length) throw new Error("community storage cleanup failed");
-    }, () => {});
+    }, (error) => this.diagnostics.report({ stage: "storage-cleanup", error }));
+  }
+
+  private async dropWriterPersistence(channelId: string): Promise<void> {
+    await Promise.all([
+      this.publicWriterJournal(channelId).clear(),
+      this.storage.removeItem(writerMintKey(this.pubkey, this.communityId, channelId)),
+      this.storage.removeItem(writerBackstopAttemptsKey(this.pubkey, this.communityId, channelId)),
+    ]);
+    this.publicWriterProvenance.delete(channelId);
   }
 
   /** Retry pending local deletions, including after disposal; failed scopes remain inaccessible. */
@@ -2257,21 +2289,40 @@ export class ConcordCommunity {
     }
     const planes = new Map<string, PlaneInfo>();
     const fallback = channels.filter((channel) => !channel.private);
+    const converted = channels.filter((channel) =>
+      channel.private && typeof channel.public_until === "number" && Number.isSafeInteger(channel.public_until)
+    );
     const signers: GroupKey[] = [];
     const retired = new Map<string, number>();
     for (const root of this.retiredPublicRoots()) {
       const id = canonicalJson([root.epoch, root.key]);
       retired.set(id, Math.min(retired.get(id) ?? Infinity, root.retired_at!));
     }
-    for (const held of this.historicalRoots()) {
+    for (
+      const held of [
+        ...this.historicalRoots(),
+        ...(converted.length
+          ? [{
+            key: this.material.community_root,
+            epoch: this.material.root_epoch,
+          }]
+          : []),
+      ]
+    ) {
       try {
         const publicDefinitions = new Map(fallback.map((channel) => [channel.channel_id, channel]));
+        for (const channel of converted) publicDefinitions.set(channel.channel_id, { ...channel, private: false });
         for (const channel of this.historicChannels.get(archiveCoordinate(held)) ?? []) {
           publicDefinitions.set(channel.channel_id, channel);
         }
         const keys = deriveConcordKeys(archiveMaterial(this.material, held), [...publicDefinitions.values()]);
-        for (const key of keys.channels.values()) {
+        for (const [id, key] of keys.channels) {
+          if (held.epoch === this.material.root_epoch && !converted.some((channel) => channel.channel_id === id)) {
+            continue;
+          }
           const plane = archiveChannelPlane(keys, key.pk, retired.get(canonicalJson([held.epoch, held.key])))!;
+          const cutoff = converted.find((channel) => channel.channel_id === id)?.public_until;
+          if (typeof cutoff === "number") plane.beforeMs = cutoff;
           const previous = planes.get(key.pk);
           // Multiple archived records can name the same plane. Never loosen its accepted cutoff.
           if (previous?.retiredAt !== undefined && (plane.retiredAt ?? Infinity) >= previous.retiredAt) continue;
@@ -2815,7 +2866,10 @@ export class ConcordCommunity {
               histories.map((history, i) =>
                 history.filter((rumor) =>
                   this.channelRetention.visible(stores[i], rumor) &&
-                  (stores[i] !== this.rumorStore || this.mayDisplayPublicWriterRumor(channelId, rumor))
+                  (stores[i] !== this.rumorStore || (
+                    this.mayDisplayPublicWriterRumor(channelId, rumor) &&
+                    this.mayDisplayPublicHistory(channelId, rumor)
+                  ))
                 )
               )
             ),
@@ -3091,6 +3145,7 @@ export class ConcordCommunity {
     ) {
       return "permission";
     }
+    return undefined;
   }
 
   /** Timeout a member until a Unix second, or lift their timeout by passing zero (CORD-04 §8). */
@@ -3252,8 +3307,6 @@ export class ConcordCommunity {
   private cancelPublicWriterWork(): void {
     this.writerBackstop.dispose();
     for (const controller of this.publicWriterReplay.values()) controller.abort();
-    for (const timer of this.publicWriterRetry.values()) clearTimeout(timer);
-    this.publicWriterRetry.clear();
     this.writerPosting.clear();
     this.writerCertifiers.clear();
     this.publicWriterVisibility$.complete();
@@ -3262,11 +3315,20 @@ export class ConcordCommunity {
   private mayDisplayPublicWriterRumor(channelId: string, rumor: Rumor): boolean {
     if (rumor.pubkey === this.pubkey || ![9, 11, 1111, 3302].includes(rumor.kind)) return true;
     if (this.publicWriterBlocked.get(channelId)?.has(rumor.id)) return false;
-    if (!this.state$.value.controlVerification?.writerLedgers?.has(channelId)) {
-      return !rumor.tags.some(([name]) => name === "wepoch") &&
-        this.writerPolicy(channelId)?.ledger !== "unavailable";
-    }
-    return this.publicWriterChecked.get(channelId)?.has(rumor.id) === true;
+    if (this.publicWriterChecked.get(channelId)?.has(rumor.id)) return true;
+    if (rumor.tags.some(([name]) => name === "wepoch")) return false;
+    if (!this.state$.value.everyone) return true;
+    return this.publicWriterFenceReady.has(channelId) &&
+      rumorMs(rumor) < (this.publicWriterFence.get(channelId) ?? Infinity) &&
+      this.writerPolicy(channelId)?.ledger !== "unavailable";
+  }
+
+  private mayDisplayPublicHistory(channelId: string, rumor: Rumor): boolean {
+    const state = this.state$.value;
+    if (!state.everyone) return true;
+    const channel = state.channels.find((entry) => entry.channel_id === channelId);
+    if (!channel?.private) return true;
+    return typeof channel.public_until === "number" && rumorMs(rumor) < channel.public_until;
   }
 
   private trackPublicWriterChat(channelId: string, chat: OpenChannelChat, standing: boolean): void {
@@ -3287,6 +3349,34 @@ export class ConcordCommunity {
   private reviewPublicWriterSources(channelId: string): void {
     const policy = this.writerPolicy(channelId);
     if (!policy) return;
+    if (!this.publicWriterFenceReady.has(channelId) && !this.publicWriterFenceLoading.has(channelId)) {
+      this.publicWriterFenceLoading.add(channelId);
+      const pending = this.publicWriterJournal(channelId).readFence().then((from) => {
+        if (from !== undefined) {
+          this.publicWriterFence.set(channelId, Math.min(from, this.publicWriterFence.get(channelId) ?? Infinity));
+        }
+      }, (error) => {
+        this.publicWriterFence.set(channelId, 0);
+        this.diagnostics.report({ stage: "storage-cleanup", key: channelId, error });
+      }).finally(() => {
+        this.publicWriterFenceLoading.delete(channelId);
+        this.publicWriterFenceReady.add(channelId);
+        if (!this.disposed && !this.sealed) this.publicWriterVisibility$.next();
+      }).then(() => undefined);
+      this.pendingRouteWrites.add(pending);
+      void pending.finally(() => this.pendingRouteWrites.delete(pending));
+    }
+    if (policy.ledger && policy.ledger !== "unavailable") {
+      const from = writerTakeBackFrom(undefined, policy.ledger);
+      if (from !== undefined && from < (this.publicWriterFence.get(channelId) ?? Infinity)) {
+        this.publicWriterFence.set(channelId, from);
+        const pending = this.publicWriterJournal(channelId).keepFence(from).catch((error) =>
+          this.diagnostics.report({ stage: "storage-cleanup", key: channelId, error })
+        ).then(() => undefined);
+        this.pendingRouteWrites.add(pending);
+        void pending.finally(() => this.pendingRouteWrites.delete(pending));
+      }
+    }
     const material = this.material;
     const state = this.state$.value;
     const ledger = policy.ledger && policy.ledger !== "unavailable" ? policy.ledger.head.hash : policy.ledger;
@@ -3314,20 +3404,26 @@ export class ConcordCommunity {
     if (!state.controlVerification?.writerLedgers?.has(channelId) || this.publicWriterReplay.has(channelId)) return;
     const controller = new AbortController();
     this.publicWriterReplay.set(channelId, controller);
-    let needsRetry = false;
     const work = async () => {
       for await (const origins of this.publicWriterJournal(channelId).scan(0, controller.signal)) {
         if (this.disposed || this.sealed || this.material !== material || controller.signal.aborted) break;
+        let invalid: OpenChannelChat | undefined;
+        let uncertain = false;
+        let admitted = false;
         for (const origin of origins) {
           const read = this.dataPlane(origin.readAddress);
           if (!read || read.type !== "channel" || read.channelId !== channelId || read.epoch !== origin.readEpoch) {
+            uncertain = true;
             continue;
           }
           const source = writerChatOriginSource(origin, {
             channelId,
             read: { address: origin.readAddress, epoch: read.epoch, convKey: read.convKey, beforeMs: read.beforeMs },
           });
-          if (!source) continue;
+          if (!source) {
+            uncertain = true;
+            continue;
+          }
           const address = origin.writerAddress ?? origin.readAddress;
           const incoming = await firstValueFrom(
             this.pool.request(
@@ -3335,6 +3431,7 @@ export class ConcordCommunity {
               [{ ids: [origin.wrapId], authors: [address], kinds: [GIFT_WRAP_KIND], limit: 1 }],
             ).pipe(
               filter((wire) => wire.id === origin.wrapId && wire.pubkey === address && verifyReceiveEnvelope(wire)),
+              takeUntil(fromEvent(controller.signal, "abort")),
               takeUntil(this.disposed$),
               timeout(5_000),
             ),
@@ -3342,21 +3439,32 @@ export class ConcordCommunity {
           ).catch(() => undefined);
           if (this.disposed || this.sealed || this.material !== material || controller.signal.aborted) continue;
           if (!incoming) {
-            needsRetry = true;
+            uncertain = true;
             continue;
           }
           const chat = openChannelChat(incoming, source);
-          if (!chat || !sameWriterChatOrigin(origin, chat)) continue;
+          if (!chat || !sameWriterChatOrigin(origin, chat)) {
+            uncertain = true;
+            continue;
+          }
           const latest = this.writerPolicy(channelId);
           if (!latest) break;
           const verdict = judgeChannelChat(chat, { ...latest.judgment, takeBack: true });
           const standing = verdict === "standing";
           const held = !standing &&
             this.heldWriterChat.ingest(incoming, source, { ...latest.judgment, takeBack: true });
-          if (held && (held.verdict === "held" || held.verdict === "future") && !held.retained) continue;
-          this.trackPublicWriterChat(channelId, chat, standing);
-          if (standing) break;
+          if (held && (held.verdict === "held" || held.verdict === "future") && !held.retained) {
+            uncertain = true;
+            continue;
+          }
+          if (standing) {
+            this.trackPublicWriterChat(channelId, chat, true);
+            admitted = true;
+            break;
+          }
+          invalid = chat;
         }
+        if (!admitted && !uncertain && invalid) this.trackPublicWriterChat(channelId, invalid, false);
       }
     };
     const job = work().then(() => undefined, (error) => {
@@ -3368,16 +3476,6 @@ export class ConcordCommunity {
       this.pendingRouteWrites.delete(job);
       this.publicWriterReplay.delete(channelId);
       if (this.disposed || this.sealed || this.material !== material) return;
-      if (needsRetry && !this.publicWriterRetry.has(channelId)) {
-        this.publicWriterRetry.set(
-          channelId,
-          setTimeout(() => {
-            this.publicWriterRetry.delete(channelId);
-            this.publicWriterReviewVersion.delete(channelId);
-            if (!this.disposed && !this.sealed) this.reviewPublicWriterSources(channelId);
-          }, 3_000),
-        );
-      }
       this.reviewPublicWriterSources(channelId);
     });
   }
@@ -3398,20 +3496,31 @@ export class ConcordCommunity {
     const isBanned = (member: string) => state.banlist.has(member);
     const nowMs = Date.now();
     const verifyKick = vacVerifier(state, PERM.KICK);
-    const departures = foldWriterDepartures(this.liveGuestbookEvidence.values(), {
-      owner: this.material.owner,
-      nowMs,
-      isBanned,
-      authorizesKick: (event, target) => {
-        const citation = event.rumor.tags.find(([tag]) => tag === "vac");
-        return verifyKick(
-          event.author,
-          citation?.length === 4 ? [citation[1], citation[2], citation[3]] : undefined,
-          target,
-        );
+    const lineage = this.privateAuthorityMaterial();
+    const guestbookSources = new Map<string, string | undefined>();
+    for (const source of [lineage, ...explicitAncestors(lineage)]) {
+      const key = guestbookGroupKey(hexToBytes(source.community_root), hexToBytes(this.communityId), source.root_epoch);
+      guestbookSources.set(key.pk, source.root_epoch > 0 ? source.refounder : undefined);
+    }
+    const departures = foldWriterDepartures(
+      [...this.liveGuestbookEvidence.values()].filter((event) =>
+        !!event.wrapAuthor && guestbookSources.has(event.wrapAuthor)
+      ),
+      {
+        owner: this.material.owner,
+        nowMs,
+        isBanned,
+        authorizesKick: (event, target) => {
+          const citation = event.rumor.tags.find(([tag]) => tag === "vac");
+          return verifyKick(
+            event.author,
+            citation?.length === 4 ? [citation[1], citation[2], citation[3]] : undefined,
+            target,
+          );
+        },
+        authorizesSnapshot: (event) => !!event.wrapAuthor && guestbookSources.get(event.wrapAuthor) === event.author,
       },
-      authorizesSnapshot: (event) => this.material.root_epoch > 0 && event.author === this.material.refounder,
-    });
+    );
     return {
       ledger,
       judgment: {
@@ -3497,39 +3606,81 @@ export class ConcordCommunity {
       hexToBytes(channelId),
       this.material.root_epoch,
     );
-    const closeStops = new Map<string, number>();
-    if (active) {
-      for (const { event, source } of this.publicWriterSources.get(channelId)?.values() ?? []) {
-        if (source.writer?.epoch !== active.epoch) continue;
-        for (const entry of policy.judgment.departures(event.author)) {
-          if (entry.kickedAt !== undefined && entry.from <= event.ms && (entry.to ?? Infinity) > active.at) {
-            closeStops.set(
-              event.author,
-              Math.min(closeStops.get(event.author) ?? Infinity, Math.max(active.at, entry.from)),
-            );
-          }
-        }
-      }
-    }
+    const closeStops = ledger
+      ? writerClosingStops(ledger, policy.judgment.departures, [
+        ...(this.privateChannels.get(channelId)?.knownWriterPosts() ?? []),
+        ...[...this.publicWriterSources.get(channelId)?.values() ?? []].flatMap(({ event, source }) =>
+          source.writer
+            ? [{
+              author: event.author,
+              ms: event.ms,
+              writerEpoch: source.writer.epoch,
+              writerAddress: source.writer.writer,
+            }]
+            : []
+        ),
+      ])
+      : undefined;
+    if (members.get(this.pubkey)?.poster && members.get(this.pubkey)?.present) {
+      if (!this.writerEligibilitySince.has(channelId)) this.writerEligibilitySince.set(channelId, Date.now());
+    } else this.writerEligibilitySince.delete(channelId);
     return {
       communityId: this.communityId,
       channelId,
       rootEpoch: this.material.root_epoch,
-      rootAddress: this.keys.control.pk,
+      rootAddress: controlPairScope(this.material),
       ledger,
       restricted,
       actor: this.pubkey,
       members,
       complete: {
         control: completeRead || this.currentReadReady,
-        memberlist: completeRead || this.syncCoverage$.value.get(this.keys.guestbook.pk)?.state === "complete",
-        access: completeRead || this.syncCoverage$.value.get(access.pk)?.state === "complete",
+        memberlist: this.completeWriterGuestbook() &&
+          (completeRead || this.syncCoverage$.value.get(this.keys.guestbook.pk)?.state === "complete"),
+        access: !this.truncatedChannelAccess.has(access.pk) &&
+          (completeRead || this.syncCoverage$.value.get(access.pk)?.state === "complete"),
       },
       deliveries: [...(this.channelAccessEvidence.get(access.pk)?.values() ?? [])],
       hasWriter: !!active && this.writerPosting.get(channelId)?.has(active.epoch) === true,
       hasCertifier: !!active && this.writerCertifiers.get(channelId)?.has(active.epoch) === true,
       closeStops,
+      eligibleSinceMs: this.writerEligibilitySince.get(channelId),
     };
+  }
+
+  private completeWriterGuestbook(): boolean {
+    if (this.material.root_epoch === 0) return true;
+    const refounder = this.material.refounder;
+    if (!refounder) return false;
+    const groups = new Map<string, { parts: number; seen: Set<number> }>();
+    for (const event of this.liveGuestbookEvidence.values()) {
+      if (
+        event.wrapAuthor !== this.keys.guestbook.pk || event.author !== refounder ||
+        event.rumor.kind !== SNAPSHOT_KIND
+      ) continue;
+      try {
+        const content: unknown = JSON.parse(event.rumor.content);
+        if (!Array.isArray(content) || !content.every((id) => typeof id === "string" && /^[0-9a-f]{64}$/i.test(id))) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      const tags = event.rumor.tags.filter(([name]) => name === "snap");
+      if (tags.length !== 1 || tags[0].length !== 4) continue;
+      const [, id, part, count] = tags[0];
+      const i = Number(part), n = Number(count);
+      if (
+        !/^[0-9a-f]{64}$/.test(id) || !/^[1-9][0-9]*$/.test(part) || !/^[1-9][0-9]*$/.test(count) ||
+        !Number.isSafeInteger(n) || n > 0xffffffff || !Number.isSafeInteger(i) || i > n
+      ) continue;
+      const key = `${id}:${event.ms}`;
+      const group = groups.get(key) ?? { parts: n, seen: new Set<number>() };
+      if (group.parts !== n) return false;
+      group.seen.add(i);
+      groups.set(key, group);
+    }
+    return groups.size > 0 && [...groups.values()].every(({ parts, seen }) => parts === seen.size);
   }
 
   private notifyWriterBackstop(channelId: string): void {
@@ -3605,7 +3756,8 @@ export class ConcordCommunity {
     const assertCurrent = () => {
       signal.throwIfAborted();
       if (
-        !this.sameMaterialCoordinate(initial, this.material) || this.keys.control.pk !== checked.rootAddress ||
+        !this.sameMaterialCoordinate(initial, this.material) ||
+        controlPairScope(this.material) !== checked.rootAddress ||
         !this.writerPolicy(channelId)?.judgment.isMember(this.pubkey) ||
         !refoundAuthority(this.state$.value, PERM.MANAGE_CHANNELS)(this.pubkey)
       ) {
@@ -3634,7 +3786,10 @@ export class ConcordCommunity {
     const evidence = this.channelAccessEvidence.get(address) ?? new Map<string, ChannelDelivery>();
     if (evidence.has(delivery.source.rumor.id)) return;
     evidence.set(delivery.source.rumor.id, delivery);
-    if (evidence.size > 1024) evidence.delete(evidence.keys().next().value!);
+    if (evidence.size > 1024) {
+      evidence.delete(evidence.keys().next().value!);
+      this.truncatedChannelAccess.add(address);
+    }
     this.channelAccessEvidence.set(address, evidence);
   }
 
@@ -3652,6 +3807,13 @@ export class ConcordCommunity {
     const read = this.keys.channels.get(channelId);
     if (!read || channel.private) throw new Error("channel read key is unavailable");
     const writer = policy.ledger && policy.ledger !== "unavailable" ? policy.ledger.activeWriter : undefined;
+    const mayPost = !writer || !channelKindMoves(draft.kind) || this.pubkey === this.material.owner ||
+      (policy.ledger !== "unavailable" && writerPostingAllowed(
+        policy.ledger,
+        this.pubkey,
+        policy.judgment.nowMs,
+        policy.judgment.departures(this.pubkey),
+      ));
     const route = routeChannelChat(
       draft,
       this.communityId,
@@ -3660,7 +3822,7 @@ export class ConcordCommunity {
       this.pubkey,
       { address: read.pk, convKey: read.convKey, secret: read.sk, epoch: this.channelEpoch(channelId) },
       policy.ledger,
-      policy.judgment.canSend(this.pubkey, draft.kind) &&
+      mayPost && policy.judgment.canSend(this.pubkey, draft.kind) &&
         (!channelKindMoves(draft.kind) || !writer || policy.judgment.isMember(this.pubkey)),
       writer && this.writerPosting.get(channelId)?.get(writer.epoch),
     );
@@ -3863,7 +4025,8 @@ export class ConcordCommunity {
       ((communityChannelPermissions(snapshot, id, member) ?? 0n) & bit) === bit;
     for (const channel of state.channels) {
       const id = channel.channel_id;
-      if (channel.private) {
+      // Conversion has already rotated and delivered its first private key.
+      if (channel.private && !before.channels.some((prior) => prior.channel_id === id && !prior.private)) {
         const current = this.material.channels.find((entry) => entry.id === id);
         if (current) {
           const canRead = [...known].filter((member) => includes(state, id, member, PERM.VIEW_CHANNEL));
@@ -4033,8 +4196,15 @@ export class ConcordCommunity {
       const current = this.state$.value.controlVerification?.writerLedgers?.get(channelId)?.activeWriter;
       if (
         this.material !== branch || current?.writer !== active.writer ||
-        members.some((member) => !this.writerPolicy(channelId)?.judgment.canSend(member, 9)) ||
-        managers.some((manager) => !refoundAuthority(this.state$.value, PERM.MANAGE_CHANNELS)(manager))
+        members.some((member) => {
+          const policy = this.writerPolicy(channelId);
+          return !policy?.judgment.isMember(member) || !policy.judgment.canSend(member, 9) ||
+            !writerPostingAllowed(policy.ledger, member, policy.judgment.nowMs, policy.judgment.departures(member));
+        }) ||
+        managers.some((manager) =>
+          !this.writerPolicy(channelId)?.judgment.isMember(manager) ||
+          !refoundAuthority(this.state$.value, PERM.MANAGE_CHANNELS)(manager)
+        )
       ) {
         throw new Error("writer delivery entitlement changed");
       }
@@ -4150,7 +4320,8 @@ export class ConcordCommunity {
           const served = writerDeliveryCoverage(snapshot);
           const facts = snapshot.members.get(member);
           return facts?.kicked === true ||
-            (facts?.wasWriter === true && served.mintComplete && !served.mintWriters.has(member));
+            (facts?.wasWriter === true && snapshot.complete.access && served.mintComplete &&
+              !served.mintWriters.has(member));
         },
       };
     });
@@ -4206,6 +4377,12 @@ export class ConcordCommunity {
       if (proof) this.privateWriteProofs.add(proof);
       this.keys = next;
       this.installChannelCutoffs();
+      const engine = this.privateChannels.get(channel.id);
+      if (engine && engine.epoch$.value !== channel.epoch) {
+        void this.retirePrivateEngine(engine);
+        this.privateChannels.delete(channel.id);
+        this.privateChannelsChanged$.next();
+      }
       this.rewireState();
       this.materialChanged$.next();
     } finally {
@@ -4238,10 +4415,14 @@ export class ConcordCommunity {
         ? [result.value]
         : [];
     });
-    const verified = groupRotations(parsed).filter((candidate) =>
-      candidate.complete && channelRotationAuthority(this.state$.value)(candidate.rotator) &&
-      channelRotationVac(this.state$.value)(candidate.rotator, candidate.vac)
-    );
+    const verified = groupRotations(parsed).filter((candidate) => {
+      const state = this.state$.value;
+      if (!candidate.complete || !channelRotationVac(state)(candidate.rotator, candidate.vac)) return false;
+      const conversion = checkContinuity(candidate, epoch - 1n, hexToBytes(initial.community_root)).ok;
+      return conversion
+        ? refoundAuthority(state, PERM.MANAGE_CHANNELS)(candidate.rotator)
+        : epoch > 1n && channelRotationAuthority(state)(candidate.rotator);
+    });
     const keys: string[] = [];
     for (const candidate of verified) {
       const match = findBlob(candidate, rekeyLocator(candidate.rotator, this.pubkey, id, epoch));
@@ -4357,11 +4538,8 @@ export class ConcordCommunity {
       // A relay change may be folded before the rest of a sync's Control history arrives.
       if (fresh) this.mirrorControlWrap(decoded, [...this.relayMirrors]);
     }
-    if (info.type === "guestbook") {
-      this.liveGuestbookEvidence.set(decoded.rumor.id, decoded);
-      if (this.liveGuestbookEvidence.size > 4096) {
-        this.liveGuestbookEvidence.delete(this.liveGuestbookEvidence.keys().next().value!);
-      }
+    if (info.type === "guestbook" && [JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND].includes(decoded.rumor.kind)) {
+      this.liveGuestbookEvidence.set(decoded.wrapAuthor + ":" + decoded.rumor.id, decoded);
     }
     let privateInput = false;
     let recheckWriter: (() => boolean) | undefined;
@@ -5650,6 +5828,179 @@ export class ConcordCommunity {
     return id;
   }
 
+  /** Convert a Roles v2 channel without changing its identity or reopening its old write plane (CORD-03 §2). */
+  async setChannelPrivacy(channelId: string, makePrivate: boolean): Promise<void> {
+    await this.terminalReady;
+    this.assertActive();
+    const state = this.state$.value;
+    const current = state.channels.find((channel) => channel.channel_id === channelId);
+    const head = state.controlVerification?.heads.get(channelId);
+    if (!state.everyone || !current || !head || !refoundAuthority(state, PERM.MANAGE_CHANNELS)(this.pubkey)) {
+      throw new Error("cannot change channel privacy without current channel management");
+    }
+    if (current.private === makePrivate) return;
+    if (current.private && current.metadataReadable !== true) {
+      throw new Error("cannot convert private metadata that was not opened");
+    }
+    const {
+      channel_id: _id,
+      private: _private,
+      deleted: _deleted,
+      sealedEpoch: _epoch,
+      metadataReadable: _readable,
+      creator: _creator,
+      public_until: _publicUntil,
+      prev: _prev,
+      ...details
+    } = current;
+    const guard = { expectedHead: head.hash };
+    if (!makePrivate) {
+      await this.admin.publishEdition(
+        VSK.CHANNEL,
+        channelId,
+        JSON.stringify({ ...details, private: false }),
+        true,
+        guard,
+      );
+      return;
+    }
+    const prior = this.material;
+    const vac = await this.admin.vacFor(this.pubkey);
+    const recipients: string[] = [];
+    const projectPrivacy = (latest: CommunityState): CommunityState => ({
+      ...latest,
+      channels: latest.channels.map((channel) =>
+        channel.channel_id === channelId ? { ...channel, private: true, creator: this.pubkey } : channel
+      ),
+    });
+    const assertCurrent = () => {
+      this.assertActive();
+      const latest = this.state$.value;
+      const projected = projectPrivacy(latest);
+      if (
+        !this.sameMaterialCoordinate(prior, this.material) ||
+        latest.controlVerification?.heads.get(channelId)?.hash !== head.hash ||
+        !vacVerifier(latest, PERM.MANAGE_CHANNELS)(this.pubkey, vac) ||
+        recipients.some((member) =>
+          (member !== this.pubkey && member !== prior.owner && !latest.members.has(member)) ||
+          ((communityChannelPermissions(projected, channelId, member) ?? 0n) & PERM.VIEW_CHANNEL) === 0n
+        )
+      ) throw new Error("channel privacy changed during conversion");
+    };
+    assertCurrent();
+    const known = prior.channels.find((held) => held.id === channelId);
+    const epoch = await this.latestPrivateChannelEpoch(channelId, known?.epoch ?? 0, assertCurrent);
+    const now = Date.now();
+    const latest = this.state$.value;
+    const projected = projectPrivacy(latest);
+    for (const member of new Set([prior.owner, this.pubkey, ...latest.members])) {
+      if (((communityChannelPermissions(projected, channelId, member) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n) {
+        recipients.push(member);
+      }
+    }
+    if (!recipients.includes(this.pubkey) || !recipients.includes(prior.owner)) {
+      throw new Error("private conversion has no authorized owner or creator");
+    }
+    const plan = await buildChannelRekey(
+      prior,
+      {
+        id: channelId,
+        epoch,
+        key: prior.community_root,
+        name: current.name,
+      },
+      this.signer,
+      { recipients: [...recipients], self: this.pubkey, vac, assertCurrent },
+    );
+    this.signers.register([plan.rekeyKey]);
+    for (const wrap of plan.rekeyWraps) {
+      assertCurrent();
+      requirePublishAck(
+        "private channel conversion",
+        await this.pool.publish(
+          this.transport(),
+          wrap,
+          this.streamPublishOptions(wrap),
+        ),
+      );
+    }
+    const nextChannel = { ...plan.next, held: known ? [known, ...known.held ?? []] : undefined };
+    // The pre-conversion community root is a continuity commitment, never a
+    // private history capability: drop the synthetic predecessor from plan.next.
+    const release = await this.acquireMaterialTransition();
+    try {
+      assertCurrent();
+      const material = this.material;
+      const channels = [...material.channels.filter(({ id }) => id !== channelId), nextChannel];
+      const next = deriveConcordKeys({ ...material, channels }, state.channels, this.keys);
+      const scope = controlBranchScope(material);
+      const proof = scope && this.privateWriteProof(scope, nextChannel);
+      if (proof) await this.savePrivateWriteProofs(proof);
+      assertCurrent();
+      await this.onMaterialChange?.(next.material);
+      assertCurrent();
+      if (proof) this.privateWriteProofs.add(proof);
+      this.keys = next;
+      this.materialChanged$.next();
+    } finally {
+      release();
+    }
+    const content = sealChannelMetadataV2({
+      channel: channelId,
+      epoch: nextChannel.epoch,
+      key: hexToBytes(nextChannel.key),
+      prevHash: head.hash,
+      fields: { ...details, creator: this.pubkey, public_until: now },
+    });
+    await this.admin.publishEdition(VSK.CHANNEL, channelId, content, "private channel metadata", guard);
+  }
+
+  private async latestPrivateChannelEpoch(channelId: string, from: number, assertCurrent: () => void): Promise<number> {
+    const material = this.privateAuthorityMaterial();
+    const roots = [material, ...explicitAncestors(material)];
+    let highest = from;
+    for (let attempts = 0; attempts < 256; attempts++) {
+      const epoch = highest + 1;
+      const keys = roots.map((root) =>
+        channelRekeyGroupKey(
+          hexToBytes(root.community_root),
+          hexToBytes(channelId),
+          epoch,
+        )
+      );
+      const planes = new Map(keys.map((key): [string, PlaneInfo] => [
+        key.pk,
+        { type: "channel-bootstrap", convKey: key.convKey, channelId, epoch },
+      ]));
+      this.signers.register(keys);
+      const batch = await syncAuthorBatch(
+        this.syncContext(),
+        [...planes.keys()],
+        planes,
+        epoch,
+        sharedSyncScheduler(this.eventStore),
+      );
+      assertCurrent();
+      if (!batch.complete) throw new Error("private channel rotation history is incomplete");
+      const parsed = batch.events.flatMap((wire) => {
+        const info = planes.get(wire.pubkey);
+        const decoded = info && decodeReceivedWrap(wire, info);
+        const result = decoded && parseRekeyResult(decoded);
+        return result?.kind === "parsed" && result.value.scopeIdHex === channelId &&
+            result.value.newEpoch === BigInt(epoch) && result.value.prevEpoch === BigInt(epoch - 1)
+          ? [result.value]
+          : [];
+      });
+      if (
+        !groupRotations(parsed).some((rotation) =>
+          rotation.complete && channelRotationVac(this.state$.value)(rotation.rotator, rotation.vac)
+        )
+      ) return highest;
+      highest = epoch;
+    }
+    throw new Error("private channel rotation discovery requires more history");
+  }
+
   /** Retire a channel; its id is never reused. Delegates to the admin surface. */
   deleteChannel(channelId: string): Promise<void> {
     return this.admin.deleteChannel(channelId);
@@ -5762,11 +6113,23 @@ export class ConcordCommunity {
     // CORD-04/D-08: cite our own Grant (undefined for the owner) so a receiver
     // can vac-verify this channel rekey against its folded Roster.
     const vac = await this.admin.vacFor(this.pubkey);
+    const assertAuthority = () => {
+      assertCurrent();
+      const latest = this.state$.value;
+      if (
+        !channelRotationAuthority(latest)(this.pubkey) || !channelRotationVac(latest)(this.pubkey, vac) ||
+        [...excluded].some((member) => !channelRotationAuthority(latest, member)(this.pubkey)) ||
+        (latest.everyone &&
+          recipients.some((member) =>
+            ((communityChannelPermissions(latest, channelId, member) ?? 0n) & PERM.VIEW_CHANNEL) === 0n
+          ))
+      ) throw new Error("channel rotation authority changed");
+    };
     const plan = await buildChannelRekey(this.material, channelKey, this.signer, {
       recipients,
       self: this.pubkey,
       vac,
-      assertCurrent,
+      assertCurrent: assertAuthority,
     });
 
     const relays = this.transport();
@@ -5775,26 +6138,45 @@ export class ConcordCommunity {
     // roll forward mid-flight (via a concurrent `adoptRefounding()` on `checkRekey`'s
     // 200ms timer) after the awaits above, desyncing a recomputed address from what
     // the wraps actually carry.
-    assertCurrent();
+    assertAuthority();
     this.signers.register([plan.rekeyKey]);
     this.publishLog("rotating channel=%s", channelId.slice(0, 8));
     for (const wrap of plan.rekeyWraps) {
-      assertCurrent();
-      await reportUnacknowledgedPublish(
-        "channel-rekey-publish",
-        this.pool.publish(relays, wrap, this.streamPublishOptions(wrap)),
-        (error) => this.diagnostics.report({ stage: "channel-rekey-publish", key: channelId, error }),
-      );
+      assertAuthority();
+      const published = this.pool.publish(relays, wrap, this.streamPublishOptions(wrap));
+      if (state.everyone) requirePublishAck("private channel rotation", await published);
+      else {await reportUnacknowledgedPublish(
+          "channel-rekey-publish",
+          published,
+          (error) => this.diagnostics.report({ stage: "channel-rekey-publish", key: channelId, error }),
+        );}
     }
 
     // Optimistically hand the rekey to the channel's sub-engine so it adopts the
     // new key immediately (which persists it via onKeyChange); fall back to
     // persisting directly if no sub-engine is running yet.
-    assertCurrent();
+    assertAuthority();
     this.pinning.noteRotation(channelId);
     const engine = this.privateChannels.get(channelId);
     if (engine) { for (const wrap of plan.rekeyWraps) engine.ingest(wrap); }
     else await this.persistChannelKey(plan.next);
+    if (state.everyone && refoundAuthority(this.state$.value, PERM.MANAGE_CHANNELS)(this.pubkey)) {
+      await firstValueFrom(
+        this.materialChanged$.pipe(
+          startWith(undefined),
+          filter(() => this.material.channels.some(({ id, epoch }) => id === channelId && epoch >= plan.newEpoch)),
+          takeUntil(this.disposed$),
+          timeout(5_000),
+        ),
+        { defaultValue: undefined },
+      );
+      if (
+        !this.disposed && !this.sealed &&
+        this.material.channels.some(({ id, epoch }) => id === channelId && epoch === plan.newEpoch)
+      ) {
+        await this.admin.editChannel(channelId, {});
+      }
+    }
   }
 
   /** Publish the community's dissolution. Owner only, and irreversible — the marker is a
@@ -6316,6 +6698,24 @@ export class ConcordCommunity {
     // CORD-06 §3: retries resume signed work, never caller replacement options.
     opts = (stored && resumedRequest(stored)) ?? opts;
     const recipients = refoundingRecipients(this.pubkey, opts);
+    if (!stored && this.state$.value.everyone) {
+      const current = this.state$.value;
+      const requested = new Map((opts.channelRekeys ?? []).map(({ channelId, keep }) => [channelId, keep]));
+      const bundled = current.channels.flatMap((channel) => {
+        if (!channel.private || !this.material.channels.some(({ id }) => id === channel.channel_id)) return [];
+        const entitled = recipients.filter((member) =>
+          ((communityChannelPermissions(current, channel.channel_id, member) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n
+        );
+        if ((requested.get(channel.channel_id) ?? []).some((member) => !entitled.includes(member))) {
+          throw new Error("bundled private channel rotation includes an ineligible recipient");
+        }
+        if (!entitled.includes(this.pubkey)) {
+          throw new Error("cannot safely rotate a held private channel without current access");
+        }
+        return [{ channelId: channel.channel_id, keep: entitled }];
+      });
+      opts = { ...opts, channelRekeys: bundled };
+    }
     const exactSuccessor = stored && isPreparedSuccessor(stored, this.material);
     if (stored && isCompletedRefounding(stored, this.material)) {
       // Mandatory work is durably complete. A cosmetic snapshot is never replayed after its intent was written,
@@ -6346,8 +6746,8 @@ export class ConcordCommunity {
       throw new Error("pending refounding awaits verified predecessor Control");
     }
     if (!refoundAuthority(state)(this.pubkey)) throw new Error("need BAN or ownership to refound");
-    if (opts.channelRekeys?.length && !refoundAuthority(state, PERM.MANAGE_CHANNELS)(this.pubkey)) {
-      throw new Error("need MANAGE_CHANNELS for bundled private channel rekeys");
+    if (opts.channelRekeys?.length && !channelRotationAuthority(state)(this.pubkey)) {
+      throw new Error("need channel authority for bundled private channel rekeys");
     }
 
     // CORD-04/CORD-06 §3: excluding a member is acting on them — the rotator must
@@ -6358,7 +6758,7 @@ export class ConcordCommunity {
       if (!refoundAuthority(state, PERM.BAN, target)(this.pubkey)) {
         throw new Error(`cannot exclude ${target} — you do not outrank them`);
       }
-      if (opts.channelRekeys?.length && !refoundAuthority(state, PERM.MANAGE_CHANNELS, target)(this.pubkey)) {
+      if (opts.channelRekeys?.length && !channelRotationAuthority(state, target)(this.pubkey)) {
         throw new Error(`cannot exclude ${target} from bundled channels — you do not outrank them`);
       }
     }
@@ -6391,10 +6791,17 @@ export class ConcordCommunity {
       if (
         this.disposed || this.sealed || !same || !refoundAuthority(current)(this.pubkey) ||
         (vac !== undefined && !vacVerifier(current, PERM.BAN)(this.pubkey, vac)) ||
-        (opts.channelRekeys?.length && !refoundAuthority(current, PERM.MANAGE_CHANNELS)(this.pubkey)) ||
+        (opts.channelRekeys?.length && !channelRotationAuthority(current)(this.pubkey)) ||
+        (!!current.everyone &&
+          opts.channelRekeys?.some(({ channelId, keep }) =>
+            keep.some((member) =>
+              !recipients.includes(member) ||
+              ((communityChannelPermissions(current, channelId, member) ?? 0n) & PERM.VIEW_CHANNEL) === 0n
+            )
+          )) ||
         [...excluded].some((target) =>
           !refoundAuthority(current, PERM.BAN, target)(this.pubkey) ||
-          (opts.channelRekeys?.length && !refoundAuthority(current, PERM.MANAGE_CHANNELS, target)(this.pubkey))
+          (opts.channelRekeys?.length && !channelRotationAuthority(current, target)(this.pubkey))
         )
       ) {
         throw new Error("refounding preparation changed; operation blocked");
@@ -6471,11 +6878,11 @@ export class ConcordCommunity {
           const successor = await readChannelRekey(
             channel,
             events,
-            refoundAuthority(state, PERM.MANAGE_CHANNELS),
+            channelRotationAuthority(state),
             this.pubkey,
             this.rekeySigner,
             undefined,
-            vacVerifier(state, PERM.MANAGE_CHANNELS),
+            channelRotationVac(state),
           );
           assertCurrent();
           if (successor.kind !== "adopt") throw new Error("refounding bundled channel rekey does not retain actor");
@@ -6721,11 +7128,11 @@ export class ConcordCommunity {
         this.disposed || this.sealed || canonicalJson(this.material) !== material || stateIdentity() !== fingerprint ||
         winningEvidenceIdentity() !== winningEvidence ||
         !refoundAuthority(state)(this.pubkey) ||
-        (pending.plan.channelRekeyWraps.length > 0 && !refoundAuthority(state, PERM.MANAGE_CHANNELS)(this.pubkey)) ||
+        (pending.plan.channelRekeyWraps.length > 0 && !channelRotationAuthority(state)(this.pubkey)) ||
         (pending.preparation?.excluded ?? []).some((target) =>
           !refoundAuthority(state, PERM.BAN, target)(this.pubkey) ||
           (pending.plan.channelRekeyWraps.length > 0 &&
-            !refoundAuthority(state, PERM.MANAGE_CHANNELS, target)(this.pubkey))
+            !channelRotationAuthority(state, target)(this.pubkey))
         )
       ) throw new Error("losing refounding recovery changed; operation blocked");
     };

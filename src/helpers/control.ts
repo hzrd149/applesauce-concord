@@ -591,10 +591,11 @@ function foldControlMode(
   const everyoneId = everyoneLocator(cid);
   const everyoneKey = "entity:" + VSK.ROLE + ":" + everyoneId;
   const legacyChannelSet = legacyChannels && new Set(legacyChannels);
-  let incomplete = [...events, ...restored].some((event) => {
+  const unprojectable = new Set([...events, ...restored].flatMap((event) => {
     const wire = readEditionWire64(event, binding);
-    return wire !== undefined && wire.version > BigInt(Number.MAX_SAFE_INTEGER);
-  });
+    return wire !== undefined && wire.version > BigInt(Number.MAX_SAFE_INTEGER) ? [wire.eid] : [];
+  }));
+  let incomplete = unprojectable.size > 0;
   const pauseLocator = signalLocator(cid, PAUSE_SIGNAL_ID);
   const retained = new Map<string, Candidate>();
   for (const edition of parsed) {
@@ -1125,7 +1126,7 @@ function foldControlMode(
       )
     ) historical.add(c);
   }
-  const suspended = new Set<string>();
+  const suspended = new Set(unprojectable);
   const removals = new Map<string, VerifiedControlHead>();
   const appliedDocuments = new Map<string, Candidate>();
   const writerLedgers = new Map<string, WritersLedgerState>();

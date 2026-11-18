@@ -52,7 +52,7 @@ describe("edition builder", () => {
     expect(aclLocator(cid, channel, "everyone", everyone))
       .toBe("5b337620f7f8d929a0434be597e20ce5c4440bce8c377eb41e0b3b250b6a0ffe");
     expect(aclLocator(cid, channel, "role", role)).toBe(
-      "cf60d1469c48371fe46a8a2643b4dc0e9da025ba3ac1b08c07acc63ca27d1393a",
+      "cf60d1469c48371fe46a8a2643b4dc0e9da025ba3ac1b08c07acc63ca27d1393",
     );
     expect(aclLocator(cid, channel, "member", member))
       .toBe("1ac57124b4398297a2ac7c96099cef0f21b206e3602921f740c89408c3e69ed1");

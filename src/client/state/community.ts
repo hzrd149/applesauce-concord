@@ -99,7 +99,7 @@ export function ConcordCommunityStateModel(
             control.banlist,
             standing,
             nowMs,
-            snapshotAuthorities(material),
+            control.everyone ? material.root_epoch > 0 ? material.refounder : undefined : snapshotAuthorities(material),
             vacVerifier(control, PERM.KICK),
             control.bannedAt,
           ),

@@ -245,6 +245,34 @@ async function fixture() {
 }
 
 describe("Roles v2 community workflows", () => {
+  it("keeps the channel ID and changes the write plane when a public channel goes private", async () => {
+    const f = await fixture();
+    try {
+      const { community: owner } = await f.open(f.owner, f.initial);
+      const { community: outsider } = await f.open(f.observer, memberMaterial(f.initial));
+      await owner.admin.activateRolesV2();
+      await owner.sendMessage(f.general, "Public before conversion");
+      const publicAddress = channelGroupKey(hexToBytes(f.initial.community_root), hexToBytes(f.general), 0).pk;
+      await owner.admin.setChannelPrivacy(f.general, true);
+      await waitFor(() =>
+        outsider.state$.value.channels.some(({ channel_id, private: isPrivate }) =>
+          channel_id === f.general && isPrivate
+        )
+      );
+      expect(await firstValueFrom(outsider.getChannel(f.general)!.accessible$)).toBe(false);
+      const held = owner.material.channels.find(({ id }) => id === f.general)!;
+      expect(held.epoch).toBe(1);
+      expect(await shows(owner, f.general, "Public before conversion")).toBe(true);
+      const from = f.net.published.length;
+      await owner.sendMessage(f.general, "Private after conversion");
+      const addresses = f.net.published.slice(from).map(({ pubkey }) => pubkey);
+      expect(addresses).not.toContain(publicAddress);
+      expect(addresses).toContain(channelGroupKey(hexToBytes(held.key), hexToBytes(f.general), held.epoch).pk);
+    } finally {
+      await f.close();
+    }
+  });
+
   it("edits unmarked Community metadata through the public API and publishes a bound continuation", async () => {
     const f = await fixture();
     try {
