@@ -1,6 +1,7 @@
 import { hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import type { DecodedEvent } from "../types.ts";
+import type { DecodedEvent, EditionVersion } from "../types.ts";
 import { editionHash } from "./crypto.ts";
+import { parseEditionVersion } from "./edition-version.ts";
 
 const HEX = /^[0-9a-f]{64}$/i;
 const UNSIGNED = /^(0|[1-9][0-9]*)$/;
@@ -10,7 +11,7 @@ const TAGS = new Set(["vsk", "eid", "ev", "ep", "vac", "eh", "eb"]);
 export interface EditionWire {
   vsk: number;
   eid: string;
-  version: number;
+  version: EditionVersion;
   prevHash?: string;
   hash: string;
   marked: boolean;
@@ -33,7 +34,7 @@ export function readEditionWire(
   expectedBinding?: string,
 ): EditionWire | undefined {
   const wire = readEditionWire64(input, expectedBinding);
-  if (wire && wire.version <= BigInt(Number.MAX_SAFE_INTEGER)) return { ...wire, version: Number(wire.version) };
+  if (wire) return { ...wire, version: parseEditionVersion(wire.version)! };
   return undefined;
 }
 

@@ -823,7 +823,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
       const rival = await EditionFactory.create({
         vsk: VSK.PINS,
         eid: head.eid,
-        version: head.version + 1,
+        version: Number(head.version) + 1,
         prevHash: head.hash,
         content: encodePinList([]),
       });
@@ -832,7 +832,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
       expect(computeEditionHash({
         vsk: VSK.PINS,
         eid: head.eid,
-        version: head.version + 1,
+        version: Number(head.version) + 1,
         prevHash: head.hash,
         content: encodePinList([]),
       })).toBe(community.state$.value.controlVerification!.heads.get(head.eid)!.hash);
@@ -1433,7 +1433,7 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
       const conversion = await EditionFactory.create({
         vsk: VSK.CHANNEL,
         eid: id,
-        version: channelHead.version + 1,
+        version: Number(channelHead.version) + 1,
         prevHash: channelHead.hash,
         content: JSON.stringify({ ...JSON.parse(channelHead.edition.rumor.content), private: false }),
       });
@@ -1652,7 +1652,7 @@ describe("ConcordCommunity pin regressions across heads and Refoundings", () => 
       if (!winner) throw new Error("the sibling edition was not published");
       // The maintainer built version N + 1 on the winning head and omitted the entry again.
       const head = pinHead(community, generalId);
-      expect(head.version).toBe(ownHead.version + 1);
+      expect(head.version).toBe(Number(ownHead.version) + 1);
       const headRumor = head.edition.rumor;
       expect(headRumor.tags.find((tag) => tag[0] === "ep")?.[1]).toBe(
         computeEditionHash({
@@ -2176,7 +2176,7 @@ async function bannedCurator(
   const rumor = await EditionFactory.create({
     vsk: VSK.PINS,
     eid: pinsLocator(cid, channelId),
-    version: base.version + 1,
+    version: Number(base.version) + 1,
     prevHash: base.hash,
     content: encodePinList(entries),
     vac: [grantEid, String(grant.version), grant.hash],
@@ -2188,7 +2188,7 @@ async function bannedCurator(
 
   await community.ban(curator);
   await settle();
-  return { curator, baseHash: base.hash, baseVersion: base.version, baseEditions };
+  return { curator, baseHash: base.hash, baseVersion: Number(base.version), baseEditions };
 }
 
 describe("banned pinners (DEC-04, D-16)", () => {
@@ -2381,7 +2381,7 @@ describe("ConcordCommunity Pin List limits and form (CORD-04 §7)", () => {
         const edition = await EditionFactory.create({
           vsk: VSK.PINS,
           eid: first.eid,
-          version: previous.version + 1,
+          version: Number(previous.version) + 1,
           prevHash: previous.hash,
           content,
         });
@@ -2389,7 +2389,7 @@ describe("ConcordCommunity Pin List limits and form (CORD-04 §7)", () => {
         await dutiesSettled(community);
         const head = pinHead(community, generalId);
         // The violating edition folds and chains like any other: it is the head, linked to its predecessor.
-        expect(head.version).toBe(first.version + 1 + index);
+        expect(head.version).toBe(Number(first.version) + 1 + index);
         expect(head.prevHash).toBe(previous.hash);
         expect(head.edition.rumor.content).toBe(content);
         // Every reader treats its content as an empty list, so the entry disappears without a refusal.
@@ -2403,7 +2403,7 @@ describe("ConcordCommunity Pin List limits and form (CORD-04 §7)", () => {
       await community.setPins(generalId, [entry]);
       await dutiesSettled(community);
       const head = pinHead(community, generalId);
-      expect(head.version).toBe(first.version + 3);
+      expect(head.version).toBe(Number(first.version) + 3);
       expect(head.prevHash).toBe(previous.hash);
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["kept pin"]);
     } finally {

@@ -667,17 +667,32 @@ export async function buildRefounding(
     }
   }
   if (opts.state.everyone) {
+    const inventory = new Map(
+      material.channels.filter(({ id }) =>
+        opts.state.channels.some((channel) => channel.channel_id === id && channel.private && !channel.deleted)
+      ).map((channel) => [channel.id, channel]),
+    );
     for (const entry of opts.channelRekeys ?? []) {
-      const held = material.channels.find((channel) => channel.id === entry.channel.id);
+      const held = inventory.get(entry.channel.id);
       if (
         !held || held.key !== entry.channel.key || held.epoch !== entry.channel.epoch ||
-        !opts.state.channels.some((channel) => channel.channel_id === held.id && channel.private) ||
+        !entry.recipients.includes(opts.self) ||
         entry.recipients.some((recipient) =>
           !recipients.includes(recipient) ||
+          (recipient !== material.owner && recipient !== opts.self && !opts.state.members.has(recipient)) ||
           ((communityChannelPermissions(opts.state, held.id, recipient) ?? 0n) & PERM.VIEW_CHANNEL) === 0n
         )
       ) throw new Error("refounding cannot deliver a private channel key outside current entitlement");
+      const expected = recipients.filter((recipient) =>
+        (recipient === material.owner || recipient === opts.self || opts.state.members.has(recipient)) &&
+        ((communityChannelPermissions(opts.state, held.id, recipient) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n
+      );
+      if (expected.some((recipient) => !entry.recipients.includes(recipient))) {
+        throw new Error("refounding omitted an eligible private channel reader");
+      }
+      inventory.delete(held.id);
     }
+    if (inventory.size) throw new Error("refounding must rotate every held private channel");
   }
   signer = guardedSigner(signer, opts.self, opts.assertCurrent);
   if (await signer.getPublicKey() !== opts.self) throw new Error("refounding signer does not match actor");

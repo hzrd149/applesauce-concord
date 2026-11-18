@@ -7,15 +7,17 @@ import { addNameValueTag, setSingletonTag } from "applesauce-core/operations/tag
 import type { EditionInput } from "../helpers/editions.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { editionBinding } from "../helpers/crypto.ts";
+import { parseEditionVersion } from "../helpers/edition-version.ts";
 
 /** Fill an edition rumor's content + edition-machinery tags (CORD-04). */
 export function includeEdition(input: EditionInput): EventOperation {
+  const version = parseEditionVersion(input.version);
+  if (version === undefined || version === 0) throw new Error("invalid edition version");
   if (input.vsk >= 13 && !input.communityId) throw new Error("this edition kind requires a community binding");
   if (input.communityId) {
     const binding = editionBinding(hexToBytes(input.communityId));
     if (
       !/^[0-9a-f]{64}$/i.test(input.communityId) || !/^[0-9a-f]{64}$/i.test(input.eid) ||
-      !Number.isSafeInteger(input.version) || input.version < 1 ||
       (input.prevHash !== undefined && !/^[0-9a-f]{64}$/i.test(input.prevHash))
     ) throw new Error("invalid marked edition headers");
     return async (draft) => ({

@@ -31,7 +31,6 @@ import type { EventTemplate } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { TimelineModel } from "applesauce-core/models";
 import type { ISigner } from "applesauce-signers";
-import { PrivateKeySigner } from "applesauce-signers";
 import type { RelayPool } from "applesauce-relay";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
 
@@ -1068,14 +1067,8 @@ export class ConcordPrivateChannel {
     return key.pk === address ? key : undefined;
   }
 
-  private readonly onWriterAuthRequired: StreamSigners["onAuthRequired"] = async (ctx) => {
-    const missingPubkeys: string[] = [];
-    for (const address of ctx.missingPubkeys ?? []) {
-      const writer = this.writerAuthKey(address);
-      if (writer) await ctx.relay.authenticate(new PrivateKeySigner(writer.sk));
-      else if (this.signers.get(address)) missingPubkeys.push(address);
-    }
-    if (missingPubkeys.length) await this.signers.onAuthRequired({ ...ctx, missingPubkeys });
+  private readonly onWriterAuthRequired: StreamSigners["onAuthRequired"] = (ctx) => {
+    return this.signers.withTransientKey((address) => this.writerAuthKey(address))(ctx);
   };
 
   private sourceInfo(source: ChannelChatSource): PlaneInfo {

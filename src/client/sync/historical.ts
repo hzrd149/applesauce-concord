@@ -213,7 +213,7 @@ export function mergeControlVerification(
   const merge = (left: Map<string, VerifiedControlHead>, right: Map<string, VerifiedControlHead>) => {
     const combined = new Map(left);
     for (const [id, head] of right) {
-      if (head.version >= (combined.get(id)?.version ?? 0)) combined.set(id, head);
+      if (BigInt(head.version) >= BigInt(combined.get(id)?.version ?? 0)) combined.set(id, head);
     }
     return combined;
   };

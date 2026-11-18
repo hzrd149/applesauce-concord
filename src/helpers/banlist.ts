@@ -10,7 +10,8 @@
 
 import { isHexKey } from "applesauce-core/helpers/string";
 
-import { type CommunityState, type DecodedEvent, PERM, VSK } from "../types.ts";
+import { type CommunityState, type DecodedEvent, type EditionVersion, PERM, VSK } from "../types.ts";
+import { compareEditionVersions, parseEditionVersion } from "./edition-version.ts";
 import { CONTROL_KIND } from "./control.ts";
 import type { EditionRef } from "./edition-lineage.ts";
 import { refoundAuthority } from "./permissions.ts";
@@ -191,7 +192,7 @@ export function newestOwnBanlistEdition(
   eid: string,
   self: string,
 ): DecodedEvent | undefined {
-  let best: { record: DecodedEvent; version: number } | undefined;
+  let best: { record: DecodedEvent; version: EditionVersion } | undefined;
   try {
     for (const record of retained) {
       const rumor = record?.rumor;
@@ -200,9 +201,9 @@ export function newestOwnBanlistEdition(
       if (tag("vsk") !== String(VSK.BANLIST) || tag("eid")?.toLowerCase() !== eid.toLowerCase()) continue;
       const text = tag("ev") ?? "1";
       if (!/^[1-9][0-9]*$/.test(text)) continue;
-      const version = Number(text);
-      if (!Number.isSafeInteger(version)) continue;
-      const better = !best || version > best.version ||
+      const version = parseEditionVersion(text);
+      if (version === undefined) continue;
+      const better = !best || compareEditionVersions(version, best.version) > 0 ||
         (version === best.version &&
           (record.ms > best.record.ms || (record.ms === best.record.ms && rumor.id < best.record.rumor.id)));
       if (better) best = { record, version };

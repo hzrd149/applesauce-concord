@@ -17,6 +17,9 @@
 
 ### Breaking Changes
 
+- Control edition APIs now use `EditionVersion`: safe counters remain numbers and larger counters are exact decimal
+  strings, so use `BigInt(version)` for arithmetic across the full range.
+
 - `Role` now covers both legacy positions and Roles v2 rank keys; narrow the role before reading `position` or `scope`,
   and publish Roles v2 Control edits through `community.admin` rather than `publishToPlane`.
 - Community and private-channel `start()` and `"live"` now mean current authority and ongoing synchronization are ready,

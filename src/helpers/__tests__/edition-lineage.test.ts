@@ -237,7 +237,7 @@ describe("walkEditionChain", () => {
     // A head whose own record is not retained cannot be verified.
     expect(walkEditionChain(c[4].ref, events(c.slice(0, 4))).complete).toBe(false);
     // Entity mismatch: records of another entity are ignored.
-    const other = chain(5).map((b) => edition(b.ref.version, undefined, "[]", "22".repeat(32)));
+    const other = chain(5).map((b) => edition(Number(b.ref.version), undefined, "[]", "22".repeat(32)));
     expect(walkEditionChain(c[4].ref, events(other)).complete).toBe(false);
   });
 

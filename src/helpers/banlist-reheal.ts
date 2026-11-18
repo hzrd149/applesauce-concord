@@ -9,7 +9,7 @@
 
 import { isHexKey } from "applesauce-core/helpers/string";
 
-import { type DecodedEvent, type VerifiedControlHead, VSK } from "../types.ts";
+import { type DecodedEvent, type EditionVersion, type VerifiedControlHead, VSK } from "../types.ts";
 import {
   type BanlistIntent,
   newestOwnBanlistEdition,
@@ -25,6 +25,7 @@ import {
   walkEditionChain,
 } from "./edition-lineage.ts";
 import { readEditionWire } from "./edition-wire.ts";
+import { offsetEditionVersion } from "./edition-version.ts";
 
 /** Input to {@link planBanlistReHeal}. */
 export interface BanlistReHealInput {
@@ -72,7 +73,7 @@ interface Candidate {
 /** The own edition ref a retained record denotes, or undefined when it cannot be hashed. */
 function refOf(record: DecodedEvent, eid: string): EditionRef | undefined {
   const wire = readEditionWire(record);
-  return wire?.eid === eid && wire.vsk === VSK.BANLIST && wire.version > 0 ? wire : undefined;
+  return wire?.eid === eid && wire.vsk === VSK.BANLIST && wire.version !== 0 ? wire : undefined;
 }
 
 /**
@@ -124,7 +125,7 @@ export function planBanlistReHeal(input: BanlistReHealInput): BanlistReHealPlan 
 
     const maxDepth = input.maxDepth ?? DEFAULT_EDITION_LINEAGE_DEPTH;
     const headSet = new Set(headContent.map((entry) => entry.toLowerCase()));
-    const chains = new Map<number, ReturnType<typeof walkEditionChain>>();
+    const chains = new Map<EditionVersion, ReturnType<typeof walkEditionChain>>();
     const healed: string[] = [];
     let fromSession = false;
     for (const [member, candidate] of candidates) {
@@ -133,7 +134,7 @@ export function planBanlistReHeal(input: BanlistReHealInput): BanlistReHealPlan 
       const lineage = classifyEditionLineage(candidate.ref, head, retained, { maxDepth });
       if (lineage.kind === "unknown") continue;
 
-      const minVersion = Math.max(1, candidate.ref.version - 1);
+      const minVersion = candidate.ref.version === 1 ? 1 : offsetEditionVersion(candidate.ref.version, -1);
       let chain = chains.get(minVersion);
       if (!chain) chains.set(minVersion, chain = walkEditionChain(head, retained, { minVersion, maxDepth }));
       if (!chain.complete) continue;

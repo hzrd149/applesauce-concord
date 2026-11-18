@@ -2,9 +2,10 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { editionBinding, grantLocator } from "../../helpers/crypto.ts";
 import { readEditionWire } from "../../helpers/edition-wire.ts";
+import { compareEditionVersions } from "../../helpers/edition-version.ts";
 import { resolveEditionPin } from "../../helpers/editions.ts";
 import { isCurrentStaff } from "../../helpers/permissions.ts";
-import { type CommunityState, type DecodedEvent, type JoinMaterial, VSK } from "../../types.ts";
+import { type CommunityState, type DecodedEvent, type EditionVersion, type JoinMaterial, VSK } from "../../types.ts";
 
 /** One selected authenticated own Grant that may promote this holder to hold the control signing key. */
 export interface PromotionCandidate {
@@ -28,7 +29,7 @@ export function selectPromotionCandidates(
   const cid = hexToBytes(material.community_id);
   const binding = editionBinding(cid);
   const eid = grantLocator(cid, pubkey);
-  const out: Array<{ version: number; candidate: PromotionCandidate }> = [];
+  const out: Array<{ version: EditionVersion; candidate: PromotionCandidate }> = [];
   for (const edition of decoded) {
     const header = readEditionWire(edition, binding);
     if (header?.eid !== eid || header.vsk !== VSK.GRANT || header.version === 0) continue;
@@ -56,7 +57,9 @@ export function selectPromotionCandidates(
       });
     } catch { /* Bad delivery cannot veto a valid candidate. */ }
   }
-  return out.sort((a, b) => b.version - a.version || (a.candidate.identity < b.candidate.identity ? -1 : 1))
+  return out.sort((a, b) =>
+    compareEditionVersions(b.version, a.version) || (a.candidate.identity < b.candidate.identity ? -1 : 1)
+  )
     .map(({ candidate }) => candidate);
 }
 

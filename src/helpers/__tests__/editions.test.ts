@@ -1,6 +1,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { hexToBytes } from "@noble/hashes/utils.js";
+import { EditionFactory } from "../../factories/control.ts";
 
 import { VSK } from "../../types.ts";
 import {
@@ -12,10 +13,23 @@ import {
   tenureLocator,
   writersLocator,
 } from "../crypto.ts";
+import { offsetEditionVersion, parseEditionVersion } from "../edition-version.ts";
 import { computeEditionHash, resolveEditionPin } from "../editions.ts";
 import type { DecodedEvent } from "../../types.ts";
 
 describe("edition builder", () => {
+  it("preserves the exact successor across the JS integer boundary and refuses u64 overflow", async () => {
+    const version = offsetEditionVersion(Number.MAX_SAFE_INTEGER, 1);
+    expect(version).toBe("9007199254740992");
+    expect(offsetEditionVersion(version, 1)).toBe("9007199254740993");
+    const max = "18446744073709551615";
+    const draft = await EditionFactory.create({ vsk: 0, eid: "11".repeat(32), version: max, content: "{}" });
+    expect(draft.tags).toContainEqual(["ev", max]);
+    expect(() => offsetEditionVersion(max, 1)).toThrow(RangeError);
+    expect(parseEditionVersion("18446744073709551616")).toBeUndefined();
+    expect(parseEditionVersion(Number.MAX_SAFE_INTEGER + 1)).toBeUndefined();
+  });
+
   it("computeEditionHash matches editionHash", () => {
     const eid = "11".repeat(32);
     const content = JSON.stringify({ name: "x" });

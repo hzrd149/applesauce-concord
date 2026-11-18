@@ -255,7 +255,7 @@ export interface AuthorityEpochOptions {
 /** An exact dependency is a synchronization request, never a waiver of authority (CORD-04 §1/§5). */
 function matchesControlEvidence(event: DecodedEvent, pending: ControlPendingEvidence, binding: string): boolean {
   const wire = readEditionWire(event, binding);
-  return !!wire && wire.version > 0 && wire.eid === pending.eid.toLowerCase() &&
+  return !!wire && wire.version !== 0 && wire.eid === pending.eid.toLowerCase() &&
     (pending.version !== undefined || pending.hash !== undefined) &&
     (pending.version === undefined || pending.version === wire.version) &&
     (pending.hash === undefined || pending.hash.toLowerCase() === wire.hash);

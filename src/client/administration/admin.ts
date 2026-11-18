@@ -43,6 +43,8 @@ import { parseCategory } from "../../helpers/categories.ts";
 import { type ChannelSyncEdition, judgeChannelSync, parseChannelSync } from "../../helpers/channel-sync.ts";
 import { parseRosterJson, readRosterId, readTenureEntries } from "../../helpers/roles-v2.ts";
 import { readEditionWire } from "../../helpers/edition-wire.ts";
+import { offsetEditionVersion } from "../../helpers/edition-version.ts";
+import type { EditionVersion } from "../../types.ts";
 import { editionBinding, writersLocator } from "../../helpers/crypto.ts";
 import { buildWritersAppend } from "../../helpers/writers.ts";
 import {
@@ -102,13 +104,13 @@ export interface EditionGuard {
    * over when the entity has no selected verified head: the new edition takes the next version and cites its hash, so
    * the entity's version keeps climbing (CORD-04 §1). Ignored while a verified head is selected.
    */
-  chainOver?: { version: number; hash: string };
+  chainOver?: { version: EditionVersion; hash: string };
 }
 
 /** An entity's current head edition — what the next version must chain to. */
 export interface EditionHead {
   /** The head's `ev` version. The next edition must be exactly one higher. */
-  version: number;
+  version: EditionVersion;
   /** The head's `edition_hash`, cited as the next edition's `ep` tag. */
   hash: string;
   /** The head's JSON content, so an edit can patch the current value rather than replace it blind. */
@@ -336,7 +338,7 @@ export class ConcordCommunityAdmin {
           ? { edition: currentEdition, document: currentDocument }
           : undefined;
         const draft: ChannelSyncEdition = {
-          edition: { ...schema, version: (head?.version ?? 0) + 1, prevHash: head?.hash, hash: "" },
+          edition: { ...schema, version: offsetEditionVersion(head?.version ?? 0, 1), prevHash: head?.hash, hash: "" },
           document,
         };
         if (
@@ -473,7 +475,7 @@ export class ConcordCommunityAdmin {
       throw guard.headChanged?.() ?? new Error("edition head changed since it was read");
     }
     const prior = latest ?? guard.chainOver;
-    const version = prior ? prior.version + 1 : 1;
+    const version = offsetEditionVersion(prior?.version ?? 0, 1);
     const state = this.opts.state();
     const noCitation = state.everyone && (vsk === VSK.ACL || vsk === VSK.CHANNEL_SYNC);
     const mayOmit = state.everyone && (vsk === VSK.ROLE_V2 || vsk === VSK.TENURE ||

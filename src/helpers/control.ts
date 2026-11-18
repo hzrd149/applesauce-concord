@@ -7,7 +7,7 @@
 // owner-first to break the apparent circularity (CORD-04 §1).
 
 import { getEventHash } from "applesauce-core/helpers/event";
-import type { Rumor } from "../types.ts";
+import type { EditionVersion, Rumor } from "../types.ts";
 import { PERM, VSK } from "../types.ts";
 import type {
   ChannelKey,
@@ -64,7 +64,12 @@ import {
 } from "./writers.ts";
 import { openChannelMetadataV2, parseChannelMetadataV2 } from "./channel-metadata-v2.ts";
 import type { EditionPin } from "./editions.ts";
-import { readEditionWire, readEditionWire64 } from "./edition-wire.ts";
+import { readEditionWire } from "./edition-wire.ts";
+import {
+  compareEditionVersions as compareVersion,
+  offsetEditionVersion as stepVersion,
+  parseEditionVersion,
+} from "./edition-version.ts";
 import {
   parseRosterJson,
   readEveryoneRole,
@@ -119,7 +124,7 @@ export const MAX_ROLES = 100;
 interface Edition {
   vsk: number;
   eid: string;
-  version: number;
+  version: EditionVersion;
   prev?: string;
   marked: boolean;
   vac?: EditionPin;
@@ -189,12 +194,12 @@ export function hasGenesisAnchor(
 function headCandidates(editions: Edition[]): Edition[] {
   if (editions.length === 0) return [];
   // Per-version winner: equal version → lower rumor id (deterministic tiebreak).
-  const byVersion = new Map<number, Edition>();
+  const byVersion = new Map<EditionVersion, Edition>();
   for (const e of editions) {
     const w = byVersion.get(e.version);
     if (!w || e.rumorId < w.rumorId) byVersion.set(e.version, e);
   }
-  return [...byVersion.keys()].sort((a, b) => b - a).map((version) => byVersion.get(version)!);
+  return [...byVersion.keys()].sort((a, b) => compareVersion(b, a)).map((version) => byVersion.get(version)!);
 }
 
 // Type-derived channel rules require validation or stripping for every declared field.
@@ -433,7 +438,7 @@ function verified(c: Candidate): VerifiedControlHead {
 }
 
 function candidateOrder(a: Candidate, b: Candidate): number {
-  return a.edition.version - b.edition.version ||
+  return compareVersion(a.edition.version, b.edition.version) ||
     a.edition.rumorId.localeCompare(b.edition.rumorId) ||
     a.edition.selfHash.localeCompare(b.edition.selfHash) ||
     a.edition.author.localeCompare(b.edition.author);
@@ -591,11 +596,7 @@ function foldControlMode(
   const everyoneId = everyoneLocator(cid);
   const everyoneKey = "entity:" + VSK.ROLE + ":" + everyoneId;
   const legacyChannelSet = legacyChannels && new Set(legacyChannels);
-  const unprojectable = new Set([...events, ...restored].flatMap((event) => {
-    const wire = readEditionWire64(event, binding);
-    return wire !== undefined && wire.version > BigInt(Number.MAX_SAFE_INTEGER) ? [wire.eid] : [];
-  }));
-  let incomplete = unprojectable.size > 0;
+  let incomplete = false;
   const pauseLocator = signalLocator(cid, PAUSE_SIGNAL_ID);
   const retained = new Map<string, Candidate>();
   for (const edition of parsed) {
@@ -709,7 +710,7 @@ function foldControlMode(
           v2 && (edition.eid === everyoneId ||
             (!edition.marked && legacyChannelSet && !legacyChannelSet.has(edition.eid)))
         ) continue;
-        if (v2 || (isCustomRecord(body) && body.private === true && ("epoch" in body || "sealed" in body))) {
+        if (v2 || (edition.marked && isCustomRecord(body) && body.private === true && "sealed" in body)) {
           const channel = parseChannelMetadataV2(
             { vsk: edition.vsk, eid: edition.eid, prevHash: edition.prev },
             edition.content,
@@ -842,29 +843,29 @@ function foldControlMode(
       c.pins = grantCandidates.filter((g) =>
         g.grant!.member === c.edition.author &&
         g.edition.eid === grantLocator(cid, c.edition.author) &&
-        g.edition.eid === c.pin![0] && g.edition.version === Number(c.pin![1]) &&
+        g.edition.eid === c.pin![0] && String(g.edition.version) === c.pin![1] &&
         g.edition.selfHash === c.pin![2]
       );
     }
     if (
       !c.pins.length && c.pin && c.pin[0] === grantLocator(cid, c.edition.author) &&
-      !grantCandidates.some((g) => g.edition.eid === c.pin![0] && g.edition.version === Number(c.pin![1]))
+      !grantCandidates.some((g) => g.edition.eid === c.pin![0] && String(g.edition.version) === c.pin![1])
     ) {
       // A compacted plane keeps only Grant heads: a citation of a superseded Grant version that is no longer held is
       // answered by the author's later retained Grants, as Armada does. Current standing still decides authority.
       c.pins = grantCandidates.filter((g) =>
         g.grant!.member === c.edition.author && g.edition.eid === c.pin![0] &&
-        g.edition.version > Number(c.pin![1])
+        compareVersion(g.edition.version, c.pin![1]) > 0
       );
     }
     if (!c.pins.length) {
       note({
         eid: c.pin?.[0] ?? grantLocator(cid, c.edition.author),
-        version: c.pin ? Number(c.pin[1]) || undefined : undefined,
+        version: c.pin ? parseEditionVersion(c.pin[1]) : undefined,
         hash: c.pin?.[2],
         actor: c.edition.author,
         reason: c.pin && grantCandidates.some((g) =>
-            g.edition.eid === c.pin![0] && g.edition.version === Number(c.pin![1])
+            g.edition.eid === c.pin![0] && String(g.edition.version) === c.pin![1]
           )
           ? "pin-mismatch"
           : "missing-pin",
@@ -895,7 +896,7 @@ function foldControlMode(
     if (c.channel?.deleted || c.category?.deleted || (v2 && c.role?.deleted) || c.sync || c.writers) return true;
     const head = ownerHeads.get(entityKey(c.edition));
     // CORD-04 §1: authority first, so at the owner's version only the owner's own lowest-id edition competes.
-    return !head || c.edition.version > head.version ||
+    return !head || compareVersion(c.edition.version, head.version) > 0 ||
       (c.edition.version === head.version && c.edition.author === owner && c.edition.rumorId <= head.rumorId);
   };
   // A lower staff edition can be the required link to a higher owner edition.
@@ -906,7 +907,7 @@ function foldControlMode(
     return c.edition.version === 1 || floor?.hash === c.edition.selfHash ||
       candidates.some((next) =>
         entityKey(next.edition) === entityKey(c.edition) &&
-        next.edition.version === c.edition.version + 1 && next.edition.prev === c.edition.selfHash
+        BigInt(next.edition.version) === BigInt(c.edition.version) + 1n && next.edition.prev === c.edition.selfHash
       );
   };
   const bans = candidates.filter((c) =>
@@ -967,7 +968,9 @@ function foldControlMode(
   const isSelfRemoval = (c: Candidate): boolean =>
     !v2 && !!c.grant &&
     c.grant.member === c.edition.author && c.grant.role_ids.length === 0 &&
-    c.pins.some((p) => c.edition.version === p.edition.version + 1 && c.edition.prev === p.edition.selfHash);
+    c.pins.some((p) =>
+      BigInt(c.edition.version) === BigInt(p.edition.version) + 1n && c.edition.prev === p.edition.selfHash
+    );
   const isVerifiedRoleFloor = (c: Candidate): boolean => {
     const floor = continuity?.heads.get(c.edition.eid);
     return !!floor && floor.vsk === c.edition.vsk && floor.version === c.edition.version &&
@@ -977,7 +980,7 @@ function foldControlMode(
   const syncPair = (c: Candidate): [ChannelSyncEdition, Candidate | undefined] => {
     const e = c.edition;
     const preceding = nodes.get(entityKey(e))?.candidates.find((p) =>
-      p.sync && p.edition.selfHash === e.prev && p.edition.version + 1 === e.version
+      p.sync && p.edition.selfHash === e.prev && BigInt(p.edition.version) + 1n === BigInt(e.version)
     );
     return [asSync(c), preceding];
   };
@@ -1042,25 +1045,34 @@ function foldControlMode(
           for (const prior of candidates) {
             if (
               prior.role && prior.edition.eid === c.edition.eid &&
-              prior.edition.version === c.edition.version - 1 && prior.edition.selfHash === c.edition.prev
+              BigInt(prior.edition.version) === BigInt(c.edition.version) - 1n &&
+              prior.edition.selfHash === c.edition.prev
             ) {
               add(historyKey(prior));
             }
           }
           if (
-            c.edition.version > 1 && !isVerifiedRoleFloor(c) &&
+            c.edition.version !== 1 && !isVerifiedRoleFloor(c) &&
             !candidates.some((prior) =>
               prior.role && prior.edition.eid === c.edition.eid &&
-              prior.edition.version === c.edition.version - 1 && prior.edition.selfHash === c.edition.prev
+              BigInt(prior.edition.version) === BigInt(c.edition.version) - 1n &&
+              prior.edition.selfHash === c.edition.prev
             )
-          ) note({ eid: c.edition.eid, version: c.edition.version - 1, hash: c.edition.prev, reason: "chain-gap" });
+          ) {
+            note({
+              eid: c.edition.eid,
+              version: stepVersion(c.edition.version, -1),
+              hash: c.edition.prev,
+              reason: "chain-gap",
+            });
+          }
         }
         if (c.grant) {
           addRoles([c]);
           // The target standing immediately before this transition, rather
           // than the self-referential post-grant rank.
           const earlier = (memberGrants.get(c.grant.member) ?? []).filter((g) =>
-            g.edition.version < c.edition.version ||
+            compareVersion(g.edition.version, c.edition.version) < 0 ||
             (g.edition.author === owner && g.edition.version === c.edition.version)
           );
           for (const g of earlier) add(historyKey(g));
@@ -1126,7 +1138,7 @@ function foldControlMode(
       )
     ) historical.add(c);
   }
-  const suspended = new Set(unprojectable);
+  const suspended = new Set<string>();
   const removals = new Map<string, VerifiedControlHead>();
   const appliedDocuments = new Map<string, Candidate>();
   const writerLedgers = new Map<string, WritersLedgerState>();
@@ -1191,7 +1203,7 @@ function foldControlMode(
     note({
       eid,
       actor: c.edition.author,
-      version: c.pin && Number.isSafeInteger(Number(c.pin[1])) ? Number(c.pin[1]) : undefined,
+      version: c.pin ? parseEditionVersion(c.pin[1]) : undefined,
       hash: c.pin?.[2],
       reason: exact ? "pin-mismatch" : "missing-pin",
     });
@@ -1205,7 +1217,7 @@ function foldControlMode(
   };
   const predecessor = (c: Candidate): Candidate | undefined => {
     const prior = (memberGrants.get(c.grant!.member) ?? []).filter((g) =>
-      historical.has(g) && g.edition.version < c.edition.version
+      historical.has(g) && compareVersion(g.edition.version, c.edition.version) < 0
     );
     const head = headCandidates(prior.map((g) => g.edition))[0];
     return prior.find((g) => g.edition === head);
@@ -1221,16 +1233,18 @@ function foldControlMode(
         !prior.some((g) => g.edition.version === missing.version && g.edition.selfHash === missing.hash)
       )
     ) return false;
-    const anchor = floor && floor.version <= head.version
+    const anchor = floor && compareVersion(floor.version, head.version) <= 0
       ? prior.find((g) => g.edition.selfHash === floor.hash && g.edition.version === floor.version)
       : prior.filter((g) => g.edition.version === 1).sort(candidateOrder)[0];
     // Fresh compacted owner-rooted Grants may bootstrap; retained floors cannot.
-    if (!anchor) return !floor || floor.version > head.version;
+    if (!anchor) return !floor || compareVersion(floor.version, head.version) > 0;
     const linked = new Set([anchor]);
     for (const g of [...prior].sort(candidateOrder)) {
       if (g.edition.version === anchor.edition.version && g.edition.prev === anchor.edition.prev) linked.add(g);
       if (
-        [...linked].some((p) => g.edition.version === p.edition.version + 1 && g.edition.prev === p.edition.selfHash)
+        [...linked].some((p) =>
+          BigInt(g.edition.version) === BigInt(p.edition.version) + 1n && g.edition.prev === p.edition.selfHash
+        )
       ) {
         linked.add(g);
       }
@@ -1246,7 +1260,7 @@ function foldControlMode(
     ) return false;
     if (c.grant!.member === c.edition.author) return true;
     const targetCandidates = (memberGrants.get(c.grant!.member) ?? []).filter((g) =>
-      historical.has(g) && (g.edition.version < c.edition.version ||
+      historical.has(g) && (compareVersion(g.edition.version, c.edition.version) < 0 ||
         (g.edition.author === owner && g.edition.version === c.edition.version))
     );
     const targetHead = headCandidates(targetCandidates.map((g) => g.edition))[0];
@@ -1254,7 +1268,8 @@ function foldControlMode(
     if (
       !targetSupportReady(
         targetChainReady(targetCandidates) && (c.edition.version === 1 ||
-          (!!prior && prior.edition.version === c.edition.version - 1 && prior.edition.selfHash === c.edition.prev)),
+          (!!prior && BigInt(prior.edition.version) === BigInt(c.edition.version) - 1n &&
+            prior.edition.selfHash === c.edition.prev)),
         prior?.grant?.role_ids,
         (rid) => roles.has(rid) && !suspended.has(rid),
       )
@@ -1274,13 +1289,17 @@ function foldControlMode(
     if (c.grant) rank = grantRank(c);
     // CORD-04 §3: check the newest admitted earlier version independently of the chosen link.
     const prior = same.filter((p) =>
-      (eligible.has(p) || (p.edition.author === owner && !p.legacyLink)) && p.edition.version < e.version
+      (eligible.has(p) || (p.edition.author === owner && !p.legacyLink)) &&
+      compareVersion(p.edition.version, e.version) < 0
     );
-    const previousVersion = prior.reduce((version, p) => Math.max(version, p.edition.version), 0);
+    const previousVersion = prior.reduce<EditionVersion>(
+      (version, p) => compareVersion(version, p.edition.version) < 0 ? p.edition.version : version,
+      0,
+    );
     for (const p of prior) if (p.edition.version === previousVersion) rank = higher(rank, claim(p));
     let predecessor = e.prev;
-    for (let version = e.version - 1; predecessor && version > 0; version--) {
-      const links = same.filter((p) => p.edition.version === version && p.edition.selfHash === predecessor);
+    for (let version = BigInt(e.version) - 1n; predecessor && version > 0n; version--) {
+      const links = same.filter((p) => BigInt(p.edition.version) === version && p.edition.selfHash === predecessor);
       if (!links.length) break;
       for (const p of links) if (!p.legacyLink) rank = higher(rank, claim(p));
       if (links.some((p) => eligible.has(p) || p.legacyLink)) break;
@@ -1289,7 +1308,7 @@ function foldControlMode(
     if (c.role?.deleted) {
       for (const p of same) {
         if (
-          p.edition.version >= e.version &&
+          compareVersion(p.edition.version, e.version) >= 0 &&
           (eligible.has(p) || (p.edition.author === owner && !p.legacyLink))
         ) rank = higher(rank, claim(p));
       }
@@ -1336,7 +1355,7 @@ function foldControlMode(
         if (c.edition.prev && !predecessor) {
           note({
             eid: c.edition.eid,
-            version: c.edition.version - 1,
+            version: stepVersion(c.edition.version, -1),
             hash: c.edition.prev,
             reason: "chain-gap",
           });
@@ -1380,7 +1399,8 @@ function foldControlMode(
           (c.edition.version === 1 || isVerifiedRoleFloor(c) ||
             candidates.some((prior) =>
               verifiedRoles.has(prior) && prior.edition.eid === c.edition.eid &&
-              prior.edition.version === c.edition.version - 1 && prior.edition.selfHash === c.edition.prev &&
+              BigInt(prior.edition.version) === BigInt(c.edition.version) - 1n &&
+              prior.edition.selfHash === c.edition.prev &&
               compareRanks(roleRank(prior.role), rankOfStanding(s)) > 0
             ));
       case VSK.GRANT:
@@ -1413,7 +1433,7 @@ function foldControlMode(
     let head: Edition | undefined;
     for (const e of editions) {
       if (
-        !head || e.version > head.version ||
+        !head || compareVersion(e.version, head.version) > 0 ||
         (e.version === head.version &&
           (compareRanks(rankOf(e), rankOf(head)) || e.rumorId.localeCompare(head.rumorId)) < 0)
       ) head = e;
@@ -1454,7 +1474,7 @@ function foldControlMode(
       }
       if (node.historical) continue;
       if (v2) {
-        const ranks = new Map<number, Rank>();
+        const ranks = new Map<EditionVersion, Rank>();
         for (const c of eligible) {
           if (!c.role && !c.grant) continue;
           const touched = modernTargetRank(c, c.role ? verifiedRoles : historical);
@@ -1499,7 +1519,7 @@ function foldControlMode(
       const deletions = eligible.filter((c) => c.channel?.deleted || c.category?.deleted || (v2 && c.role?.deleted));
       const head = deletions.length
         ? deletions.sort((a, b) =>
-          b.edition.version - a.edition.version || a.edition.rumorId.localeCompare(b.edition.rumorId)
+          compareVersion(b.edition.version, a.edition.version) || a.edition.rumorId.localeCompare(b.edition.rumorId)
         )[0].edition
         : authorityHead(eligible.map((c) => c.edition));
       let winner = eligible.find((c) => c.edition === head);
@@ -1522,7 +1542,7 @@ function foldControlMode(
         const banned = banlist.has(floor.edition.author) && (!old || !sealsFor(old).length);
         const floorAdmitted = old && eligible.includes(old);
         const eligibleOwnerAdvance = winner && winner.edition.author === owner &&
-          (winner.edition.version > floor.version ||
+          (compareVersion(winner.edition.version, floor.version) > 0 ||
             (winner.edition.version === floor.version && winner.edition.rumorId < floor.edition.rumor.id));
         if (!banned && !floorAdmitted && !eligibleOwnerAdvance && floor.vsk !== VSK.ROLE) {
           const allRosterServed = [...(continuity?.heads.values() ?? [])].every((held) =>
@@ -1530,10 +1550,10 @@ function foldControlMode(
             isServed(held.edition)
           );
           const preceding = eligible.find((p) =>
-            p.edition.version === floor.version - 1 && p.edition.selfHash === floor.prevHash &&
+            BigInt(p.edition.version) === BigInt(floor.version) - 1n && p.edition.selfHash === floor.prevHash &&
             (p.edition.author === owner || p.edition.version === 1 ||
               node.candidates.some((pp) =>
-                isServed(pp.edition) && pp.edition.version + 1 === p.edition.version &&
+                isServed(pp.edition) && BigInt(pp.edition.version) + 1n === BigInt(p.edition.version) &&
                 pp.edition.selfHash === p.edition.prev
               ))
           );
@@ -1568,7 +1588,7 @@ function foldControlMode(
         : eligible.filter((c) => c.edition.version === 1).sort(candidateOrder)[0];
       if (
         !anchor && v2 && floor?.vsk === VSK.ROLE && winner.edition.vsk === VSK.ROLE_V2 &&
-        winner.edition.version === floor.version + 1 && winner.edition.prev === floor.hash
+        BigInt(winner.edition.version) === BigInt(floor.version) + 1n && winner.edition.prev === floor.hash
       ) anchor = winner;
       if (anchor && !winner.channel?.deleted && !winner.category?.deleted && !(v2 && winner.role?.deleted)) {
         const linked = new Set([anchor]);
@@ -1579,7 +1599,7 @@ function foldControlMode(
           if (c.edition.version === anchor.edition.version && c.edition.prev === anchor.edition.prev) linked.add(c);
           if (
             [...linked].some((p) =>
-              c.edition.version === p.edition.version + 1 && c.edition.prev === p.edition.selfHash
+              BigInt(c.edition.version) === BigInt(p.edition.version) + 1n && c.edition.prev === p.edition.selfHash
             )
           ) {
             linked.add(c);
@@ -1588,23 +1608,24 @@ function foldControlMode(
         const reachableHead = authorityHead([...linked].filter((c) => eligible.includes(c)).map((c) => c.edition));
         anchor = [...linked].find((c) => c.edition === reachableHead)!;
         const anchorVersion = anchor.edition.version;
-        const higher = eligible.filter((c) => c.edition.version > anchorVersion);
+        const higher = eligible.filter((c) => compareVersion(c.edition.version, anchorVersion) > 0);
         if (higher.length) {
           suspended.add(anchor.edition.eid);
           // Request the exact first missing predecessor on each authorized
           // higher path. Invalid or unauthorized orphans never reach here.
           for (const c of higher) {
             let missing = c;
-            while (missing.edition.version > anchor.edition.version + 1) {
+            while (BigInt(missing.edition.version) > BigInt(anchor.edition.version) + 1n) {
               const predecessor = eligible.find((p) =>
-                p.edition.version === missing.edition.version - 1 && p.edition.selfHash === missing.edition.prev
+                BigInt(p.edition.version) === BigInt(missing.edition.version) - 1n &&
+                p.edition.selfHash === missing.edition.prev
               );
               if (!predecessor) break;
               missing = predecessor;
             }
             note({
               eid: c.edition.eid,
-              version: missing.edition.version - 1,
+              version: stepVersion(missing.edition.version, -1),
               hash: missing.edition.prev,
               reason: "chain-gap",
             });
@@ -1632,8 +1653,10 @@ function foldControlMode(
         if (hasValue(winner)) appliedDocuments.set(key, winner);
         else {
           let prev = winner.edition.prev;
-          for (let version = winner.edition.version - 1; prev && version > 0; version--) {
-            const parent = node.candidates.find((p) => p.edition.version === version && p.edition.selfHash === prev);
+          for (let version = BigInt(winner.edition.version) - 1n; prev && version > 0n; version--) {
+            const parent = node.candidates.find((p) =>
+              BigInt(p.edition.version) === version && p.edition.selfHash === prev
+            );
             if (!parent) break;
             if (eligible.includes(parent) && hasValue(parent)) {
               appliedDocuments.set(key, parent);
@@ -1675,14 +1698,14 @@ function foldControlMode(
         };
         // Walk the chain's versions upward carrying the standing list: an edition rewrites only the entries its author
         // may act on and the rest carry over, and an author the standing list bans cannot edit it.
-        const byVersion = new Map<number, Candidate[]>();
+        const byVersion = new Map<EditionVersion, Candidate[]>();
         for (const c of eligible) {
-          if (c.edition.vsk !== VSK.BANLIST || c.edition.version > winner.edition.version) continue;
+          if (c.edition.vsk !== VSK.BANLIST || compareVersion(c.edition.version, winner.edition.version) > 0) continue;
           byVersion.set(c.edition.version, [...(byVersion.get(c.edition.version) ?? []), c]);
         }
         let standingList = new Set<string>();
         let appliedBanlist: Candidate | undefined;
-        for (const version of [...byVersion.keys()].sort((a, b) => a - b)) {
+        for (const version of [...byVersion.keys()].sort(compareVersion)) {
           const group = byVersion.get(version)!.sort((a, b) =>
             compareRanks(rankOf(a.edition), rankOf(b.edition)) ||
             a.edition.rumorId.localeCompare(b.edition.rumorId)
@@ -1791,7 +1814,7 @@ function foldControlMode(
       grantHistory.set(
         eid,
         current.sort((a, b) =>
-          a.version - b.version ||
+          compareVersion(a.version, b.version) ||
           a.edition.rumor.id.localeCompare(b.edition.rumor.id)
         ),
       );

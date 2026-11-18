@@ -26,6 +26,8 @@ import { grantLocator } from "./crypto.ts";
 import { EDIT_KIND, newestValidEdit } from "./edit.ts";
 import { resolveEditionPin } from "./editions.ts";
 import { readEditionWire } from "./edition-wire.ts";
+import { compareEditionVersions, parseEditionVersion } from "./edition-version.ts";
+import type { EditionVersion } from "../types.ts";
 import { isRumorExpired } from "./expiration.ts";
 import { vacVerifier } from "./permissions.ts";
 import type { PinEntry, PinListForm, PinListRead, PinProof, VerifiedPin } from "./pins.ts";
@@ -148,7 +150,7 @@ export function isEditionRejectedByStanding(edition: DecodedEvent, state: Commun
 /** A rejected edition a first Pin List write chains over: its version and `edition_hash` (CORD-04 §1). */
 export interface EditionChainBase {
   /** The rejected edition's `ev` version; the new edition takes the next one. */
-  version: number;
+  version: EditionVersion;
   /** The rejected edition's `edition_hash`, cited as the new edition's `ep`. */
   hash: string;
 }
@@ -175,8 +177,10 @@ export function rejectedChainBase(
       if (wire?.eid !== eid || wire.vsk !== VSK.PINS) continue;
       if (!isEditionRejectedByStanding(edition, state)) continue;
       const { version, hash } = wire;
-      if (version < 1 || !Number.isSafeInteger(version + 1)) continue;
-      if (best && (version < best.version || (version === best.version && rumor.id >= best.id))) continue;
+      if (version === 0 || parseEditionVersion(BigInt(version) + 1n) === undefined) continue;
+      if (
+        best && (compareEditionVersions(version, best.version) < 0 || (version === best.version && rumor.id >= best.id))
+      ) continue;
       best = { version, hash, id: rumor.id };
     } catch {
       // A malformed retained edition is no chain link; the remaining editions are still judged.

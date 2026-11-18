@@ -8,8 +8,9 @@
 import { hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { isHexKey } from "applesauce-core/helpers/string";
 import { editionHash } from "./crypto.ts";
-import type { DecodedEvent } from "../types.ts";
+import type { DecodedEvent, EditionVersion } from "../types.ts";
 import { readEditionWire } from "./edition-wire.ts";
+import { parseEditionVersion } from "./edition-version.ts";
 
 /** The fields an edition's hash is computed over. `vac` is authority machinery
  *  that rides the rumor's tags rather than the hash preimage, which is why
@@ -20,7 +21,7 @@ export interface EditionInput {
   /** The entity coordinate this edition versions: 32-byte hex. */
   eid: string;
   /** This edition's version, counting from 1. Highest wins, downgrades refused. */
-  version: number;
+  version: EditionVersion;
   /** The previous edition_hash, hex. Omitted on the first edition, which is what
    *  roots the per-entity hash chain. */
   prevHash?: string;
@@ -41,9 +42,11 @@ export function computeEditionHash(input: Omit<EditionInput, "vac">): string {
   if ((input.communityId !== undefined || input.vsk >= 13) && !input.signer) {
     throw new Error("the marked edition hash requires the signer");
   }
+  const version = parseEditionVersion(input.version);
+  if (version === undefined) throw new RangeError("edition version is outside u64");
   return editionHash(
     hexToBytes(input.eid),
-    input.version,
+    BigInt(version),
     input.prevHash ? hexToBytes(input.prevHash) : undefined,
     utf8ToBytes(input.content),
     input.signer === undefined ? undefined : hexToBytes(input.signer),
@@ -61,8 +64,8 @@ export type EditionPin = [eid: string, version: string, hash: string];
  *  two are distinguished rather than collapsed into one failure. */
 export type EditionPinResult =
   | { kind: "matched"; edition: DecodedEvent }
-  | { kind: "missing"; eid: string; version: number }
-  | { kind: "mismatch"; eid: string; version: number }
+  | { kind: "missing"; eid: string; version: EditionVersion }
+  | { kind: "mismatch"; eid: string; version: EditionVersion }
   | { kind: "malformed" };
 
 /** Resolve an exact CORD-04 `(coordinate, version, edition_hash)` citation. */
@@ -77,8 +80,8 @@ export function resolveEditionPin(
     typeof eid !== "string" || !isHexKey(eid) || typeof versionText !== "string" ||
     !/^[1-9][0-9]*$/.test(versionText) || typeof expectedHash !== "string" || !isHexKey(expectedHash)
   ) return { kind: "malformed" };
-  const version = Number(versionText);
-  if (!Number.isSafeInteger(version) || version < 1) return { kind: "malformed" };
+  const version = parseEditionVersion(versionText);
+  if (version === undefined) return { kind: "malformed" };
 
   let foundVersion = false;
   for (const edition of editions) {

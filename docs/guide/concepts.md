@@ -107,6 +107,8 @@ The rules:
 - Authority must trace back to the owner, and a demoted admin's old grants stop counting.
 - Roles v2 can preserve specific past decisions when a member loses authority without letting that member sign new ones
   using their old standing.
+- Edition APIs return safe counters as numbers and larger counters as decimal strings. Use `BigInt(version)` to do
+  arithmetic without losing precision.
 
 A ban is cooperative: honest clients ignore the banned member, but that member keeps their keys until a Refounding. See
 [Administration](./admin).

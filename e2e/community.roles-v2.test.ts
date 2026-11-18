@@ -12,6 +12,7 @@ import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/co
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
 import { foldControl, hasGenesisAnchor } from "../src/helpers/control.ts";
+import { resolveEditionPin } from "../src/helpers/editions.ts";
 import { communityId, controlSignerGroupKey, encodeControlRootDelivery } from "../src/helpers/crypto.ts";
 import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
 import { rewrapSeal } from "../src/operations/gift-wrap.ts";
@@ -21,7 +22,7 @@ const RELAY = "wss://roles-v2.invalid/";
 const bytes = (n: number) => new Uint8Array(32).fill(n);
 const hex = (n: number) => bytesToHex(bytes(n));
 
-function u64(n: number) {
+function u64(n: number | bigint) {
   const out = new Uint8Array(8);
   new DataView(out.buffer).setBigUint64(0, BigInt(n));
   return out;
@@ -33,7 +34,7 @@ function lp(s: string) {
 }
 
 // CORD-04 §1: construct citation bytes independently of the edition writer/parser.
-function hash(id: string, version: number, previous: string | undefined, content: string, signer?: string) {
+function hash(id: string, version: number | bigint, previous: string | undefined, content: string, signer?: string) {
   return bytesToHex(sha256(concatBytes(
     lp("vector-community/v1/edition"),
     hexToBytes(id),
@@ -143,7 +144,7 @@ async function fixture() {
   function edition(
     vsk: number,
     id: string,
-    version: number,
+    version: number | bigint,
     previous: string | undefined,
     body: unknown,
     options: { binding?: string; vac?: [string, string, string] } = {},
@@ -257,6 +258,45 @@ async function fixture() {
 }
 
 describe("signed Roles v2 Control snapshots", () => {
+  it("distinguishes adjacent high u64 Grant citations across compaction and refuses a downgrade", async () => {
+    const f = await fixture();
+    const lo = 9_007_199_254_740_992n;
+    const hi = lo + 1n;
+    const max = (1n << 64n) - 1n;
+    const body = { member: f.staffPk, role_ids: [f.rid] };
+    const earlier = f.edition(3, f.gid, lo, f.gap, body, { binding: f.binding });
+    const earlierHash = hash(f.gid, lo, f.gap, earlier.content, f.ownerPk);
+    const successor = f.edition(3, f.gid, hi, earlierHash, body, { binding: f.binding });
+    const currentHash = hash(f.gid, hi, earlierHash, successor.content, f.ownerPk);
+    const oldGrant = (await f.carry(f.owner, earlier)).decoded;
+    const grant = (await f.carry(f.owner, successor)).decoded;
+    const roster = [f.activation.decoded, f.role.decoded];
+    const active = (await f.carry(
+      f.staff,
+      f.edition(0, f.eid, max, f.ep, f.body, {
+        binding: f.binding,
+        vac: [f.gid, String(hi), currentHash],
+      }),
+    )).decoded;
+    const stale = (await f.carry(
+      f.staff,
+      f.edition(0, f.eid, max, f.ep, f.body, {
+        binding: f.binding,
+        vac: [f.gid, String(lo), earlierHash],
+      }),
+    )).decoded;
+    const verified = foldControl([...roster, grant, active], f.fresh);
+    expect(verified.metadata?.name).toBe(f.body.name);
+    expect(verified.controlVerification?.heads.get(f.gid)?.version).toBe(String(hi));
+    expect(verified.controlVerification?.heads.get(f.eid)?.version).toBe(String(max));
+    expect(resolveEditionPin([grant], [f.gid, String(hi), earlierHash]).kind).toBe("mismatch");
+    expect(foldControl([...roster, oldGrant, grant, stale], f.fresh).metadata?.name).toBe(f.body.name);
+    expect(foldControl([...roster, oldGrant, active], f.fresh).metadata).toBeUndefined();
+    const tracked = foldControl([...roster, oldGrant, active], f.fresh, verified.controlVerification);
+    expect(tracked.controlVerification?.heads.get(f.gid)?.version).toBe(String(hi));
+    expect(resolveEditionPin([active], [f.eid, String(max + 1n), currentHash]).kind).toBe("malformed");
+  });
+
   it("keeps epoch-1 legacy authority and unmarked metadata readable", async () => {
     const f = await fixture();
     const grant = f.edition(3, f.gid, 1, undefined, { member: f.staffPk, role_ids: [f.rid] });

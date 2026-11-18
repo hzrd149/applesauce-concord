@@ -501,13 +501,16 @@ export interface VerifiedControlHead {
   vsk: number;
   /** Canonical entity coordinate. */
   eid: string;
-  /** Positive, safe edition version. */
-  version: number;
+  /** Positive edition version, as a canonical decimal string above the safe integer range. */
+  version: EditionVersion;
   /** Hash of the original content bytes and edition chain fields. */
   hash: string;
   /** Exact preceding edition hash, when supplied. */
   prevHash?: string;
 }
+
+/** A CORD-04 uint64 edition counter: safe integer or canonical decimal string above the safe range. */
+export type EditionVersion = number | string;
 
 /** Historically authorized, correctly typed and coordinate-bound Grant evidence. */
 export interface VerifiedGrantEdition extends VerifiedControlHead {
@@ -522,7 +525,7 @@ export interface ControlPendingEvidence {
   /** Entity or cited Grant coordinate needing evidence. */
   eid: string;
   /** Exact requested version, when known. */
-  version?: number;
+  version?: EditionVersion;
   /** Exact requested hash, when known. */
   hash?: string;
   /** Actor whose action is parked. */

@@ -82,6 +82,7 @@ export class ConcordChannel {
         })
       ),
       distinctUntilChanged(sameChannelMessages),
+      takeUntil(community.disposed$),
       // Drop the last projection on both ref-count teardown and community disposal.
       share({ connector: () => new ReplaySubject<ConcordChannelMessage[]>(1) }),
     );
