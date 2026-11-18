@@ -4,11 +4,12 @@
 import type { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { createSyncLoader } from "applesauce-loaders/loaders";
-import { filter, firstValueFrom, forkJoin, Observable, takeUntil, toArray } from "rxjs";
+import { filter, firstValueFrom, forkJoin, fromEvent, Observable, takeUntil, toArray } from "rxjs";
 
 import { BACKFILL_KINDS } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import { addWrap, createReceiveDecoder, verifyReceiveEnvelope } from "./receive.ts";
+import type { SyncScheduler } from "./scheduler.ts";
 import type { SyncContext } from "./sync.ts";
 
 /** What one author batch synced: the accepted wraps and the arrivals refused at the loader boundary. */
@@ -16,6 +17,47 @@ export interface SyncBatch {
   events: NostrEvent[];
   dropped: number;
   skipped: number;
+}
+
+function cancellation(ctx: SyncContext): Observable<void> {
+  return new Observable<void>((subscriber) => {
+    if (ctx.alive?.() === false) {
+      subscriber.next();
+      return;
+    }
+    if (ctx.onCancel) return ctx.onCancel(() => subscriber.next());
+    if (!ctx.alive) return;
+    const timer = setInterval(() => {
+      if (ctx.alive?.() === false) subscriber.next();
+    }, 50);
+    return () => clearInterval(timer);
+  });
+}
+
+async function acquire<T>(
+  ctx: SyncContext,
+  scheduler: SyncScheduler | undefined,
+  drain: (signal?: AbortSignal) => Promise<T>,
+): Promise<T | undefined> {
+  if (!scheduler) return await drain();
+  // Observe cancellation before admission as well as during transport, and do
+  // not release a running slot until the loader has actually unsubscribed.
+  const controller = new AbortController();
+  const subscription = cancellation(ctx).subscribe(() => controller.abort());
+  try {
+    const { result } = await scheduler.schedule("authority", async (signal) => {
+      const outcome = await drain(signal);
+      signal.throwIfAborted();
+      return outcome;
+    }, controller.signal);
+    const outcome = await result;
+    return controller.signal.aborted ? undefined : outcome;
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    return undefined;
+  } finally {
+    subscription.unsubscribe();
+  }
 }
 
 /**
@@ -28,6 +70,7 @@ export async function syncAuthorBatch(
   authors: string[],
   planes?: ReadonlyMap<string, PlaneInfo>,
   epoch?: number,
+  scheduler?: SyncScheduler,
 ): Promise<SyncBatch> {
   const batch: SyncBatch = { events: [], dropped: 0, skipped: 0 };
   if (authors.length === 0 || ctx.alive?.() === false) return batch;
@@ -74,31 +117,23 @@ export async function syncAuthorBatch(
       getEvent: (id) => ctx.eventStore.getEvent(id),
       hasEvent: (id) => ctx.eventStore.hasEvent(id),
     };
-  const loader = createSyncLoader({ eventStore: guarded, pool: ctx.pool });
-  const { events$, status$ } = loader({
-    relays: ctx.relays,
-    filter: { kinds: BACKFILL_KINDS, authors },
-    waitForAuth: authors.filter((pk) => ctx.signers.get(pk) !== undefined),
-    onAuthRequired: ctx.onAuthRequired,
+  const result = await acquire(ctx, scheduler, (signal) => {
+    const loader = createSyncLoader({ eventStore: guarded, pool: ctx.pool });
+    const { events$, status$ } = loader({
+      relays: ctx.relays,
+      filter: { kinds: BACKFILL_KINDS, authors },
+      waitForAuth: authors.filter((pk) => ctx.signers.get(pk) !== undefined),
+      onAuthRequired: ctx.onAuthRequired,
+    });
+    // Observe final status in the same shared run: all-relay failure must not
+    // masquerade as successful empty history.
+    signal?.throwIfAborted();
+    const cancelled$ = signal ? fromEvent(signal, "abort") : cancellation(ctx);
+    return firstValueFrom(
+      forkJoin({ events: events$.pipe(filter(accepts), toArray()), status: status$ }).pipe(takeUntil(cancelled$)),
+      { defaultValue: undefined },
+    );
   });
-  // Completion means all relays settled, including failures. Observe status in
-  // the same shared run so an unavailable history cannot masquerade as an empty one.
-  const cancelled$ = new Observable<void>((subscriber) => {
-    if (ctx.alive?.() === false) {
-      subscriber.next();
-      return;
-    }
-    if (ctx.onCancel) return ctx.onCancel(() => subscriber.next());
-    if (!ctx.alive) return;
-    const timer = setInterval(() => {
-      if (ctx.alive?.() === false) subscriber.next();
-    }, 50);
-    return () => clearInterval(timer);
-  });
-  const result = await firstValueFrom(
-    forkJoin({ events: events$.pipe(filter(accepts), toArray()), status: status$ }).pipe(takeUntil(cancelled$)),
-    { defaultValue: undefined },
-  );
   if (!result || ctx.alive?.() === false) return batch;
   const outcomes = Object.values(result.status.relays);
   if (outcomes.length > 0 && !outcomes.some((relay) => relay.state === "complete")) {

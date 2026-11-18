@@ -25,6 +25,7 @@ import { parseRekeyResult } from "../../helpers/rekey.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { decodeReceivedWrap } from "./receive.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
+import type { SyncScheduler } from "./scheduler.ts";
 import { foldMembers, snapshotAuthorities } from "../../helpers/guestbook.ts";
 import { refoundAuthority, resolveStanding, vacVerifier } from "../../helpers/permissions.ts";
 import { shouldAdoptRotation } from "../administration/rotation.ts";
@@ -177,6 +178,16 @@ export async function syncAuthors(
   return (await syncAuthorBatch(ctx, authors, planes)).events;
 }
 
+/** Internal finite authority fetch; selection and routing belong to the caller, outside the budget. */
+export async function syncAuthorityAuthors(
+  ctx: SyncContext,
+  scheduler: SyncScheduler,
+  authors: string[],
+  planes: ReadonlyMap<string, PlaneInfo>,
+): Promise<NostrEvent[]> {
+  return (await syncAuthorBatch(ctx, authors, planes, undefined, scheduler)).events;
+}
+
 interface SyncAttempt {
   history: Map<string, DecodedEvent>;
   verification?: ControlVerification;
@@ -218,11 +229,14 @@ export async function syncEpoch(
 
 /** Scheduling hooks for an accepted epoch's authority read, separate from data completion. */
 export interface AuthorityEpochOptions {
+  /** Budget only individual relay acquisitions, not routing, dependency resolution or successor selection. */
+  transportScheduler?: SyncScheduler;
   /** Resolve this finite set of exact control dependencies using authenticated,
    * canonical held planes, even when optional history is disabled. The caller
    * verifies wrap/seal bytes and branch provenance; this helper admits only
    * requested edition coordinates, versions and hashes, then refolds authority.
-   * Never return an indiscriminate archived plane or losing-fork heads.
+   * Never return an indiscriminate archived plane or losing-fork heads. The resolver
+   * runs outside the budget; use {@link syncAuthorityAuthors} for each relay read.
    */
   resolveControlEvidence?: (pending: readonly ControlPendingEvidence[]) => Promise<DecodedEvent[]>;
   /** Schedule independently owned data work from the initial current control fold,
@@ -326,7 +340,13 @@ async function syncEpochWithAttempt(
   const guestbook: DecodedEvent[] = [];
   const dissolved: DecodedEvent[] = [];
   const rekey: DecodedEvent[] = [];
-  const coreBatch = await syncAuthorBatch(ctx, coreAuthors, keys.planes, epochMaterial.root_epoch);
+  const coreBatch = await syncAuthorBatch(
+    ctx,
+    coreAuthors,
+    keys.planes,
+    epochMaterial.root_epoch,
+    authority?.transportScheduler,
+  );
   const coreFetched = coreBatch.events;
   // CORD-02 §9: death wins the whole fetched batch, before any epoch work is routed.
   for (const event of coreFetched) {
@@ -448,7 +468,13 @@ async function syncEpochWithAttempt(
       attempt.requested.add(requestKey);
       // Outer wraps contain no eid/ev/hash tags. Author filters are hints;
       // verify every returned signature and bind it to this exact held plane.
-      const fetched = await syncAuthors(ctx, [author], attempt.held);
+      const fetched = (await syncAuthorBatch(
+        ctx,
+        [author],
+        attempt.held,
+        undefined,
+        authority?.transportScheduler,
+      )).events;
       for (const event of fetched) {
         if (ctx.alive?.() === false) break;
         if (event.pubkey !== author) continue;
@@ -619,7 +645,7 @@ async function syncEpochWithAttempt(
     }
   } else if (!ctx.signer.nip44) {
     transition = "cannot-follow";
-  } else {
+  } else if (!authority || ctx.alive?.() !== false) {
     const outcome = await readRekey(
       keys,
       candidateRekeys,

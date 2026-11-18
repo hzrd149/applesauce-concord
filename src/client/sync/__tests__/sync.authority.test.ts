@@ -6,7 +6,7 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { ChatMessageFactory } from "applesauce-common/factories";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { from, Subject } from "rxjs";
+import { from, Observable, Subject } from "rxjs";
 
 import { DissolutionFactory, EditionFactory } from "../../../factories/control.ts";
 import { createLegacyCommunity, historicalBaseRotation } from "../../../helpers/__tests__/test-utils.ts";
@@ -15,10 +15,33 @@ import { computeEditionHash } from "../../../helpers/editions.ts";
 import { deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
 import { bindToChannel } from "../../../operations/channel.ts";
 import { type DecodedEvent, type JoinMaterial, PERM, VSK } from "../../../types.ts";
+import { settle } from "../../__tests__/settle.ts";
 import { deferred, fakeRelayPool, Gate, gatedSigner } from "../../__tests__/test-utils.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import { decodeReceivedWrap } from "../receive.ts";
-import { syncAuthorityEpoch, syncAuthors, type SyncContext, syncEpoch } from "../sync.ts";
+import { type ScheduledSyncTask, type SyncPriority, SyncScheduler } from "../scheduler.ts";
+import { syncAuthorityAuthors, syncAuthorityEpoch, syncAuthors, type SyncContext, syncEpoch } from "../sync.ts";
+
+// With no admitted queue, an authority job can only be admitted if it has a
+// transport slot. Capture admission so a regression fails without waiting for a
+// timer or for the intentionally parked blocker to finish.
+class ObservedScheduler extends SyncScheduler {
+  authorityAdmission?: Promise<ScheduledSyncTask<unknown>>;
+
+  constructor() {
+    super({ concurrency: 2, currentReserve: 0, historyReserve: 0, maxQueued: 0 });
+  }
+
+  override schedule<T>(
+    priority: SyncPriority,
+    task: (signal: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<ScheduledSyncTask<T>> {
+    const admission = super.schedule(priority, task, signal);
+    if (priority === "authority") this.authorityAdmission = admission;
+    return admission;
+  }
+}
 
 async function fixture() {
   const owner = new PrivateKeySigner(generateSecretKey());
@@ -74,29 +97,85 @@ async function fixture() {
 }
 
 describe("syncAuthorityEpoch — accepted current authority without chat replay", () => {
-  it("preserves dissolution precedence without scheduling data or selecting a successor", async () => {
-    const f = await fixture();
-    try {
-      f.events.push(
-        (await wrapForTarget(
-          f.keys,
-          { plane: "dissolved" },
-          f.owner,
-          await DissolutionFactory.create(f.material.community_id),
-        )).wrap,
-      );
-      const result = await syncAuthorityEpoch(f.ctx, f.material, undefined, {
-        onReady: () => {
-          throw new Error("dissolution must stop data admission");
-        },
-      });
-      expect(result.transition).toBe("dissolved");
-      expect(result.selectedTransition).toBeUndefined();
-      expect(f.routed).toEqual(["dissolved"]);
-    } finally {
-      f.store.dispose();
-    }
-  });
+  for (const outcome of ["settles", "dissolves"] as const) {
+    it(`holds current data admission behind a slow core relay that ${outcome}`, async () => {
+      const f = await fixture();
+      const scheduler = new SyncScheduler();
+      const slow = new Subject<NostrEvent>();
+      const slowOpened = deferred();
+      const fastSettled = deferred();
+      const ready: boolean[] = [];
+      let work: ReturnType<typeof syncAuthorityEpoch> | undefined;
+      try {
+        const tombstone = outcome === "dissolves"
+          ? (await wrapForTarget(
+            f.keys,
+            { plane: "dissolved" },
+            f.owner,
+            await DissolutionFactory.create(f.material.community_id),
+          )).wrap
+          : undefined;
+        // The loader normalizes relay URLs before resolving them through the pool.
+        const fastUrl = "wss://fast/";
+        const slowUrl = "wss://slow/";
+        const pool = {
+          relay: (url: string) => ({
+            url,
+            getSupported: async () => [],
+            getLimitations: async () => ({ max_limit: 500 }),
+            request: () =>
+              url === fastUrl
+                ? new Observable<NostrEvent>((subscriber) => {
+                  for (const event of f.events) subscriber.next(event);
+                  subscriber.complete();
+                  fastSettled.resolve();
+                })
+                : new Observable<NostrEvent>((subscriber) => {
+                  const subscription = slow.subscribe(subscriber);
+                  slowOpened.resolve();
+                  return subscription;
+                }),
+          }),
+        } as unknown as SyncContext["pool"];
+        work = syncAuthorityEpoch({ ...f.ctx, pool, relays: [fastUrl, slowUrl] }, f.material, undefined, {
+          transportScheduler: scheduler,
+          onReady: (keys) => ready.push(keys.channels.has(f.genesis.generalChannelId)),
+        });
+        expect(
+          await Promise.race([
+            Promise.all([fastSettled.promise, slowOpened.promise]).then(() => "slow parked"),
+            work.then(() => "authority settled"),
+            settle().then(() => "core requests did not reach both peers"),
+          ]),
+        ).toBe("slow parked");
+        await settle();
+        // The verified fast wraps have reached the canonical store. Neither routing
+        // nor data admission is permitted before the slow peer's terminal outcome.
+        expect(f.events.length).toBeGreaterThan(0);
+        expect(f.events.every((event) => f.store.hasEvent(event.id))).toBe(true);
+        expect(f.routed).toEqual([]);
+        expect(ready).toEqual([]);
+
+        if (tombstone) slow.next(tombstone);
+        slow.complete();
+        const result = await work;
+        expect(result.selectedTransition).toBeUndefined();
+        if (tombstone) {
+          expect(result.transition).toBe("dissolved");
+          expect(f.routed).toEqual(["dissolved"]);
+          expect(ready).toEqual([]);
+        } else {
+          expect(result.transition).toBe("tip");
+          expect(f.routed).toContain("control");
+          expect(ready).toEqual([true]);
+        }
+      } finally {
+        slow.complete();
+        await Promise.allSettled([work, scheduler.dispose()]);
+        f.store.dispose();
+      }
+    });
+  }
 
   it("reads sparse accepted epoch 3 directly, ignoring old exclusion and missing epoch-2 capability", async () => {
     const f = await fixture();
@@ -292,7 +371,10 @@ describe("syncAuthorityEpoch — accepted current authority without chat replay"
 
   it("starts current reads before requesting the exact missing chain link, without repeating unchanged descriptors", async () => {
     const f = await fixture();
+    const scheduler = new ObservedScheduler();
+    const releaseBulk = deferred();
     try {
+      await scheduler.schedule("history", () => releaseBulk.promise);
       const info = f.keys.planes.get(f.keys.control.pk)!;
       const first = f.events.map((event) => decodeReceivedWrap(event, info)!)
         .find((event) => event.rumor.tags.some((tag) => tag[0] === "vsk" && tag[1] === String(VSK.METADATA)))!;
@@ -342,7 +424,8 @@ describe("syncAuthorityEpoch — accepted current authority without chat replay"
       let requests = 0;
       let ready = 0;
       const result = await syncAuthorityEpoch(f.ctx, f.material, undefined, {
-        resolveControlEvidence: (pending) => {
+        transportScheduler: scheduler,
+        resolveControlEvidence: async (pending) => {
           requests++;
           expect(pending).toEqual([{
             eid: f.material.community_id,
@@ -350,7 +433,19 @@ describe("syncAuthorityEpoch — accepted current authority without chat replay"
             hash: secondHash,
             reason: "chain-gap",
           }]);
-          return Promise.resolve([second]);
+          const oldKeys = deriveConcordKeys(f.old, []);
+          scheduler.authorityAdmission = undefined;
+          const acquire = syncAuthorityAuthors(f.ctx, scheduler, [oldKeys.control.pk], oldKeys.planes);
+          // A resolver running under an outer authority job would wait on itself.
+          const admitted = await Promise.race([scheduler.authorityAdmission!, "still queued"]);
+          if (admitted === "still queued") {
+            releaseBulk.resolve();
+            await acquire;
+            throw new Error("exact dependency fetch was nested under an authority slot");
+          }
+          await acquire;
+          expect(f.requests).toContain(oldKeys.control.pk);
+          return [second];
         },
         onReady: () => {
           ready++;
@@ -361,6 +456,8 @@ describe("syncAuthorityEpoch — accepted current authority without chat replay"
       expect(result.controlVerification?.heads.get(f.material.community_id)?.version).toBe(3);
       expect(result.controlVerification?.suspended.has(f.material.community_id)).toBe(false);
     } finally {
+      releaseBulk.resolve();
+      await scheduler.dispose();
       f.store.dispose();
     }
   });
@@ -410,6 +507,115 @@ describe("syncAuthorityEpoch — accepted current authority without chat replay"
       call?.release();
       await work;
       f.store.dispose();
+    }
+  });
+
+  it("lets another community drain authority transport while a signer is parked and bulk fills the other slot", async () => {
+    const first = await fixture();
+    const second = await fixture();
+    const scheduler = new ObservedScheduler();
+    const releaseBulk = deferred();
+    const decrypt = new Gate<[string, string], string>();
+    let call: Awaited<ReturnType<typeof decrypt.next>> | undefined;
+    let work: ReturnType<typeof syncAuthorityEpoch> | undefined;
+    let otherWork: ReturnType<typeof syncAuthorityEpoch> | undefined;
+    try {
+      const rotation = await historicalBaseRotation(first.keys, first.owner, {
+        self: first.ownerPub,
+        recipients: [first.ownerPub, first.self],
+        heads: [],
+        channels: [],
+      });
+      first.events.push(...rotation.rekeyWraps);
+      await scheduler.schedule("history", () => releaseBulk.promise);
+      work = syncAuthorityEpoch(
+        { ...first.ctx, signer: gatedSigner(first.reader, { decrypt }) },
+        first.material,
+        undefined,
+        { transportScheduler: scheduler },
+      );
+      call = await decrypt.next();
+      scheduler.authorityAdmission = undefined;
+      otherWork = syncAuthorityEpoch(
+        { ...second.ctx, eventStore: first.store },
+        second.material,
+        undefined,
+        { transportScheduler: scheduler },
+      );
+      expect(scheduler.authorityAdmission).toBeDefined();
+      expect(await Promise.race([scheduler.authorityAdmission!, "still queued"])).not.toBe("still queued");
+      expect((await otherWork).transition).toBe("tip");
+      expect(second.requests).toContain(second.keys.control.pk);
+      call.release();
+      call = undefined;
+      expect((await work).adoptedMaterial?.community_root).toBe(rotation.next.material.community_root);
+    } finally {
+      releaseBulk.resolve();
+      call?.release();
+      await Promise.allSettled([work, otherWork, scheduler.dispose()]);
+      first.store.dispose();
+      second.store.dispose();
+    }
+  });
+
+  it("cancels queued and active authority fetches without starting queued relay requests", async () => {
+    const active = await fixture();
+    const queued = await fixture();
+    const scheduler = new ObservedScheduler();
+    const releaseBulk = deferred();
+    const subscribed = deferred();
+    let unsubscribed = false;
+    const stopActive = new Subject<void>();
+    const stopQueued = new Subject<void>();
+    function cancellable(ctx: SyncContext, stop: Subject<void>): SyncContext {
+      return {
+        ...ctx,
+        onCancel: (cancel) => {
+          const sub = stop.subscribe(cancel);
+          return () => sub.unsubscribe();
+        },
+      };
+    }
+    let running: Promise<NostrEvent[]> | undefined;
+    let waiting: Promise<NostrEvent[]> | undefined;
+    try {
+      await scheduler.schedule("history", () => releaseBulk.promise);
+      active.net.setRequest(() =>
+        new Observable<NostrEvent>(() => {
+          subscribed.resolve();
+          return () => {
+            unsubscribed = true;
+          };
+        })
+      );
+      running = syncAuthorityAuthors(
+        cancellable(active.ctx, stopActive),
+        scheduler,
+        [active.keys.control.pk],
+        active.keys.planes,
+      );
+      await subscribed.promise;
+      waiting = syncAuthorityAuthors(
+        cancellable(queued.ctx, stopQueued),
+        scheduler,
+        [queued.keys.control.pk],
+        queued.keys.planes,
+      );
+      stopQueued.next();
+      expect(await waiting).toEqual([]);
+      expect(queued.requests).toEqual([]);
+      stopActive.next();
+      expect(await running).toEqual([]);
+      expect(unsubscribed).toBe(true);
+      expect(stopActive.observed).toBe(false);
+      expect(stopQueued.observed).toBe(false);
+    } finally {
+      releaseBulk.resolve();
+      stopActive.complete();
+      stopQueued.complete();
+      await Promise.allSettled([running, waiting, scheduler.dispose()]);
+      active.store.dispose();
+      queued.store.dispose();
     }
   });
 
