@@ -73,6 +73,27 @@
   wrap.
 - `docs/guide/concepts.md` explains planes, editions, and authority; `docs/agents.md` lists consumer-facing rules.
 
+## Streaming and relay resilience
+
+- Default to RxJS streams for Nostr reads: authenticate and admit arrivals incrementally, update reactive projections,
+  and reevaluate decisions as their required evidence becomes available. A slow, silent, or offline relay must not hold
+  back usable results already returned by other relays.
+- Keep usable-state readiness separate from finite-read completion, per-relay coverage, and historical completeness. Do
+  not turn incremental loaders into all-relay readiness barriers with `toArray()`, `forkJoin`, or `lastValueFrom()`;
+  finite aggregation belongs only at a boundary that actually requires a complete snapshot.
+- Use the installed Applesauce loader/relay completion, liveness, cancellation, and AUTH mechanisms before adding custom
+  orchestration. Check their actual semantics: generic completion, timeout, or a skipped relay is not proof of EOSE or
+  complete evidence, and an unknown relay is not automatically known unhealthy.
+- Advance epochs from verified protocol evidence, not an arbitrary relay quorum or an implicit requirement that all
+  configured relays finish. Document any required proof barrier, keep late evidence actionable, and preserve
+  dissolution, revocation, source-isolation, and serialized commit checks.
+- Keep ingress bounded and cancellation drainable; incremental processing must not hide an unbounded queue or move the
+  wait into persistence, signer calls, or observer notification. Separate read projections from irreversible authority
+  effects where incomplete evidence requires it.
+- Test a healthy relay alongside slow and never-completing peers: content and eligible decisions must progress before
+  those peers settle, coverage must remain honest, and late conflicting evidence and disposal must behave correctly.
+  Assert public observables and startup behavior, not merely internal event arrival.
+
 ## Protocol and release constraints
 
 - Consult CORD specifications and the admin/invite guides before changing semantics: an invite bundle's `expires_at` is
@@ -80,6 +101,8 @@
   `src/` paths when older docs mention `packages/concord`.
 - Cite actual CORD sections in protocol code; `src/__tests__/cord-wire-fixtures.ts` supplies the citation guard
   registry.
+- Pin the normative Concord revision when implementing protocol changes, and compare its wire, authority, and compaction
+  rules with the implementation; a passing legacy suite is not evidence of compatibility with a newer revision.
 - Verify relay-returned data before retaining it; filters are not proof. Authority requires permission bits and strict
   rank against the owner-rooted chain. Keep rumor signing at the seal/wrap boundary.
 - Synchronization starts at accepted current material; authority progression must not depend on bulk message history.
