@@ -279,6 +279,7 @@ export function validateChannelDelivery(
     if (
       kind === "read" && (
         epoch < heldChannelEpoch || epoch - heldChannelEpoch > 1024 || epoch - reachedChannelEpoch > 1 ||
+        (authority.heldChannelEpoch !== epoch && !authority.canReadHistory(recipient, channelId)) ||
         authority.cutFromRead?.(recipient, channelId, epoch)
       )
     ) return;

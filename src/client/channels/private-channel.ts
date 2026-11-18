@@ -477,6 +477,7 @@ export class ConcordPrivateChannel {
   async refreshForCommunityEpoch(): Promise<void> {
     if (!this.started || this.disposed) return;
     await this.walk();
+    this.refreshWriterChat();
   }
 
   /** Tears down subscriptions and the rotation coordinator. The rumor store belongs to the
@@ -991,7 +992,9 @@ export class ConcordPrivateChannel {
       candidate.address === prior.read.address && candidate.epoch === prior.read.epoch &&
       bytesToHex(candidate.convKey) === bytesToHex(prior.read.convKey)
     );
-    return read ? { ...prior, read } : undefined;
+    if (!read) return;
+    const beforeMs = Math.min(prior.read.beforeMs ?? Infinity, read.beforeMs ?? Infinity);
+    return { ...prior, read: { ...read, beforeMs: Number.isFinite(beforeMs) ? beforeMs : undefined } };
   }
 
   private async refetchWriterInput(id: string, source: ChannelChatSource): Promise<NostrEvent | undefined> {
@@ -1286,8 +1289,12 @@ export class ConcordPrivateChannel {
       onAuthRequired: this.onWriterAuthRequired,
     });
     let complete = true;
-    const run = async () => {
-      if (access && !controller.signal.aborted) {
+    const failed = (cause: unknown) => {
+      complete = false;
+      if (!controller.signal.aborted) this.backgroundFailed(cause);
+    };
+    const readAccess = async () => {
+      if (access) {
         const info: PlaneInfo = { type: "rekey", convKey: access.key.convKey };
         const batch = await this.schedule(
           "authority",
@@ -1309,15 +1316,38 @@ export class ConcordPrivateChannel {
         );
         complete &&= batch.complete;
       }
+    };
+    const readChat = async () => {
+      const groups: { read: ChannelChatReadKey; selected: typeof windows; current: boolean }[] = [];
+      if (activeWriter?.root === this.rekeyMaterial().root_epoch) {
+        groups.push({
+          read: currentRead,
+          selected: windows.filter(({ epoch }) => epoch === activeWriter.epoch),
+          current: true,
+        });
+      }
       for (const read of reads) {
+        groups.push({
+          read,
+          selected: read.address === currentRead.address
+            ? windows.filter(({ epoch }) =>
+              epoch !== activeWriter?.epoch || activeWriter.root !== this.rekeyMaterial().root_epoch
+            )
+            : windows,
+          current: false,
+        });
+      }
+      for (const { read, selected, current } of groups) {
         if (controller.signal.aborted) break;
         const sources = new Map<string, ChannelChatSource[]>();
-        for (const { writer, epoch } of windows) {
+        for (const { writer, epoch } of selected) {
           const candidates = sources.get(writer) ?? [];
           candidates.push({ channelId: this.channelId, read, writer: { writer, epoch } });
           sources.set(writer, candidates);
         }
-        if (history && this.opts.writerChat?.readHistory?.().some(({ address }) => address === read.address)) {
+        if (
+          !current && history && this.opts.writerChat?.readHistory?.().some(({ address }) => address === read.address)
+        ) {
           sources.set(read.address, [...sources.get(read.address) ?? [], { channelId: this.channelId, read }]);
         }
         const authors = [...sources.keys()];
@@ -1326,7 +1356,7 @@ export class ConcordPrivateChannel {
         if (this.writerReads.has(key)) continue;
         const info = this.sourceInfo({ read, channelId: this.channelId });
         const batch = await this.schedule(
-          read.address === currentRead.address && authors.includes(activeWriter?.writer ?? "") ? "current" : "history",
+          current ? "current" : "history",
           (signal) =>
             streamAuthorBatch(
               {
@@ -1352,15 +1382,16 @@ export class ConcordPrivateChannel {
               new Map(authors.map((author) => [author, info])),
             ),
           controller.signal,
-        );
-        if (batch.complete) this.writerReads.add(key);
+        ).catch((cause) => {
+          failed(cause);
+          return undefined;
+        });
+        if (batch?.complete) this.writerReads.add(key);
         else complete = false;
       }
     };
-    void this.track(run()).catch((cause) => {
-      complete = false;
-      if (!controller.signal.aborted) this.backgroundFailed(cause);
-    }).finally(() => {
+    // Current writer Chat progresses even when an access relay is waiting on AUTH.
+    void this.track(Promise.all([readAccess().catch(failed), readChat().catch(failed)])).finally(() => {
       if (!complete && this.writerTransport === controller) this.writerTransportKey = "";
     });
   }

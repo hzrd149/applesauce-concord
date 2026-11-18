@@ -165,6 +165,20 @@ describe("CORD-03 §1/§5 restricted Channel envelopes", () => {
         reachedChannelEpoch: 1,
       })))?.material,
     ).toEqual(history);
+    const [currentRead] = await buildChannelAccessWraps({
+      plane: access,
+      epoch: 1,
+      material: { kind: "read", secret: writerSecret },
+      recipients: [by],
+      createdAt: TIME / 1000,
+    }, owner);
+    const readDelivery = openChannelAccess(currentRead, access)!;
+    expect(
+      await collectChannelDelivery(readDelivery, author, () => ({
+        ...authority,
+        canReadHistory: () => false,
+      })),
+    ).toBeUndefined();
     const mixed = await giftWrap(readKey.sk, read.convKey, owner)({
       kind: 3303,
       created_at: TIME / 1000,
