@@ -2,7 +2,8 @@
 import type { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { createSyncLoader, type SyncRelayStatus } from "applesauce-loaders/loaders";
-import { concatWith, defer, from, ignoreElements, ReplaySubject, takeUntil } from "rxjs";
+import { Relay, RelayLiveness } from "applesauce-relay";
+import { concatWith, defer, EMPTY, from, ignoreElements, ReplaySubject, takeUntil, tap } from "rxjs";
 
 import { BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
@@ -47,6 +48,38 @@ export interface StreamLimits {
   maxPendingBytes?: number;
 }
 
+/** Accepted-current authority only: report clean relay coverage without ending the shared load. */
+export interface IncomingAuthorityStream {
+  onCleanRelay: (pendingPeers: boolean) => void;
+  onAdmitted?: (info: PlaneInfo, event: DecodedEvent) => void;
+}
+
+/** Observe the SDK's AUTH-aware REQ lifecycle without changing its completion policy. */
+function requestAuthorityPage(
+  relay: Pick<Relay, "request">,
+  filters: Parameters<Relay["request"]>[0],
+  options: Parameters<Relay["request"]>[1],
+): ReturnType<Relay["request"]> {
+  // Non-SDK transport adapters implement the finite request contract themselves.
+  if (!(relay instanceof Relay)) return relay.request(filters, options);
+  return defer(() => {
+    let eose = false;
+    return relay.request(filters, {
+      ...options,
+      complete: (messages) =>
+        messages.pipe(
+          tap((message) => {
+            if (message.type === "EOSE") eose = true;
+          }),
+          ignoreElements(),
+        ),
+    }).pipe(concatWith(defer(() => {
+      if (!eose) throw new Error("Authority page ended without EOSE");
+      return EMPTY;
+    })));
+  });
+}
+
 /** Transport was stopped before retaining an excess arrival; retry reconciliation after draining. */
 export class SyncIngressOverflow extends Error {
   override name = "SyncIngressOverflow";
@@ -88,6 +121,7 @@ export async function streamAuthorBatch(
   authors: string[],
   planes: ReadonlyMap<string, PlaneInfo>,
   limits: StreamLimits = {},
+  authority?: IncomingAuthorityStream,
 ): Promise<StreamBatch> {
   const maxPending = limits.maxPending ?? 64;
   const maxBytes = limits.maxPendingBytes ?? 4 * 1024 * 1024;
@@ -174,7 +208,8 @@ export async function streamAuthorBatch(
       return null;
     }
     const size = new TextEncoder().encode(JSON.stringify(event)).byteLength;
-    if (pending.size >= maxPending || size > maxBytes - bytes) {
+    const terminal = authority && verified.info.type === "dissolved";
+    if (!terminal && (pending.size >= maxPending || size > maxBytes - bytes)) {
       recordTransportError(new SyncIngressOverflow("Sync ingress limit reached; drain and retry reconciliation"));
       stop();
       return null;
@@ -187,7 +222,8 @@ export async function streamAuthorBatch(
     }
     pending.add(canonical.id);
     bytes += size;
-    tail = tail.then(async () => {
+    authority?.onAdmitted?.(accepted.info, accepted.decoded);
+    const route = async () => {
       try {
         // Do not discard admitted work on cancellation: settlement is the cleanup barrier.
         let outcome: StreamRouteOutcome | undefined;
@@ -204,10 +240,26 @@ export async function streamAuthorBatch(
         pending.delete(canonical.id);
         bytes -= size;
       }
-    });
+    };
+    if (terminal) {
+      // CORD-02 §9: a verified owner tombstone must reach the terminal latch
+      // even while an ordinary route is waiting on its database.
+      const terminal = route();
+      tail = tail.then(() => terminal);
+    } else tail = tail.then(route);
     return canonical;
   };
   try {
+    if (authority) {
+      const terminalAuthors = authors.filter((author) => planes.get(author)?.type === "dissolved");
+      if (terminalAuthors.length) {
+        for (const event of ctx.eventStore.getByFilters({ kinds: BACKFILL_KINDS, authors: terminalAuthors })) {
+          if (stopped) break;
+          admit(event, true);
+          await tail;
+        }
+      }
+    }
     // No local replay queue: one verified canonical wrap is routed and awaited at a time.
     for (
       const event of ctx.eventStore.getByFilters({
@@ -236,15 +288,20 @@ export async function streamAuthorBatch(
         };
       const { status$, events$ } = createSyncLoader({
         eventStore: guarded,
-        request: (relay, filters, options) =>
-          ctx.pool.relay(relay).request(filters, options).pipe(
+        liveness: authority ? ctx.pool.liveness?.find((source) => source instanceof RelayLiveness) : undefined,
+        request: (relay, filters, options) => {
+          const target = ctx.pool.relay(relay);
+          return (authority ? requestAuthorityPage(target, filters, options) : target.request(filters, options)).pipe(
             concatWith(defer(() => from(tail).pipe(ignoreElements()))),
-          ),
+          );
+        },
         getSupported: async () => null,
         sync: () => {
           throw new Error("Incremental bounded ingestion requires paginated requests");
         },
-        getMaxLimit: async (relay) => {
+        // Start authority REQ immediately instead of holding it behind NIP-11 HTTP.
+        // The loader then paginates to an empty page rather than trusting a short one.
+        getMaxLimit: authority ? undefined : async (relay) => {
           const advertised = (await ctx.pool.relay(relay).getLimitations?.())?.max_limit;
           // Unknown caps must stay unknown: treating our requested limit as an advertised cap would
           // make the loader trust a silently-clamped short page and skip the rest of history.
@@ -265,11 +322,19 @@ export async function streamAuthorBatch(
       const events = events$.pipe(takeUntil(stop$)).subscribe({
         error: recordTransportError,
       });
+      const clean = new Set<string>();
       try {
         await new Promise<void>((resolve) => {
           status$.pipe(takeUntil(stop$)).subscribe({
             next: (status) => {
               result.relays = status.relays;
+              if (authority && !writeError && !transportError && !stopped) {
+                for (const relay of Object.values(status.relays)) {
+                  if (relay.state !== "complete" || clean.has(relay.relay)) continue;
+                  clean.add(relay.relay);
+                  authority.onCleanRelay(!status.done);
+                }
+              }
               if (!status.done) return;
               const outcomes = Object.values(status.relays);
               if (outcomes.length && !outcomes.some((relay) => relay.state === "complete")) {

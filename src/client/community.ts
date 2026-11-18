@@ -8,6 +8,7 @@
 // epoch-atomic sync, and publishes.
 
 import {
+  asyncScheduler,
   BehaviorSubject,
   combineLatest,
   distinctUntilChanged,
@@ -169,7 +170,13 @@ import {
   VSK,
 } from "../types.ts";
 import { type ChannelView, channelViews, sameChannelViews } from "./channels/channel-view.ts";
-import { planeStoreKey, syncAuthorityAuthors, syncAuthorityEpoch } from "./sync/sync.ts";
+import {
+  completeOwnerGeneration,
+  incomingCore,
+  planeStoreKey,
+  syncAuthorityAuthors,
+  syncAuthorityEpoch,
+} from "./sync/sync.ts";
 import {
   archiveChannelPlane,
   archiveChannels,
@@ -510,6 +517,18 @@ export class ConcordCommunity {
   private restoreBranchWork?: Promise<void>;
   private pendingRemoval?: { keys: ConcordKeys; material: JoinMaterial };
   private currentReadReady = false;
+  private incomingAuthorityPending = false;
+  private incomingProjection = false;
+  private readonly incomingAuthorityWork = new Set<Promise<unknown>>();
+  private incomingStartup?: Promise<void>;
+  private incomingUsable?: Promise<void>;
+  private reportIncomingUsable?: () => void;
+  private pendingReadiness?: Subscription;
+  private readonly incomingPredecessors = new Set<string>();
+  private incomingPredecessorRetire?: () => void;
+  private incomingCurrentRetire?: () => void;
+  private incomingCorrectionRetire?: () => void;
+  private readonly incomingRekeys = new Subject<DecodedEvent>();
   /** The community's current root epoch (bumps on each adopted Refounding). */
   readonly epoch$: BehaviorSubject<number>;
   /** The last sync error message, or null. */
@@ -627,6 +646,7 @@ export class ConcordCommunity {
   private rotation!: RotationCoordinator<ConcordKeys>;
   private readonly rotationOrigins = new WeakMap<ConcordKeys, JoinMaterial>();
   private readonly rotationGuards = new WeakMap<ConcordKeys, () => Promise<boolean>>();
+  private readonly admittedRotationGuards = new WeakMap<ConcordKeys, () => boolean>();
   private predecessorCache?: { material: JoinMaterial; keys?: ConcordKeys };
   private materialFailureReported = false;
   private readonly syncCancelled = new Subject<void>();
@@ -737,7 +757,10 @@ export class ConcordCommunity {
     this.liveReceive = new LiveReceive(
       this.eventStore,
       (author) => this.readablePlane(author),
-      (info, decoded) => this.route(info, decoded),
+      (info, decoded) =>
+        info.type === "control" && decoded.wrapAuthor !== this.keys.control.pk
+          ? Promise.resolve()
+          : this.route(info, decoded, undefined, true),
       () => !this.disposed && !this.sealed,
       (cause) => this.failRotation(cause),
     );
@@ -904,8 +927,8 @@ export class ConcordCommunity {
         refoundRefusal: (stored) => this.refoundingRefusal(stored),
         diagnostics: this.diagnostics,
         state$: this.state$,
-        phase: () => this.phase$.value,
-        phase$: this.phase$,
+        phase: () => this.authorityPhase(),
+        phase$: this.phase$.pipe(map(() => this.authorityPhase())),
         epoch: () => this.material.root_epoch,
         canWrite: () => !this.disposed && !this.sealed && !!this.keys.control.signing && this.canDo(PERM.BAN),
         current: (record) => this.eventStore.getEvent(record.wrapId)?.pubkey === this.keys.control.pk,
@@ -966,13 +989,13 @@ export class ConcordCommunity {
         banlist$: this.banlist$,
         canPin: () => this.canDo(PERM.PIN_MESSAGES),
         privateChannelKey: (id) => privateChannelKeyOf(this.keys, id),
-        phase: () => this.phase$.value,
+        phase: () => this.authorityPhase(),
         retainedEdition: (eid) => hasRetainedEdition(this.controlHistory.values(), eid, this.state$.value),
         rejectedEditionBase: (eid) => rejectedChainBase(this.controlHistory.values(), eid, this.state$.value),
         duties: () => this.duties,
         diagnostics: this.diagnostics,
         self: this.pubkey,
-        phase$: this.phase$,
+        phase$: this.phase$.pipe(map(() => this.authorityPhase())),
         canWrite: () => !this.disposed && !this.sealed && !!this.keys.control.signing && this.canDo(PERM.PIN_MESSAGES),
         upkeep: options.pinUpkeep !== false,
         publishEdition: (vsk, eid, content, required, guard) =>
@@ -1032,7 +1055,7 @@ export class ConcordCommunity {
       });
       combineLatest([this.metadata$, this.phase$]).pipe(
         // Never replace material underneath the epoch walk's commit guard.
-        filter(([, phase]) => phase === "live"),
+        filter(() => this.authorityPhase() === "live"),
         map(([metadata]) => metadataRelays(metadata?.relays)),
         filter((relays): relays is string[] => relays !== undefined),
         takeUntil(this.disposed$),
@@ -1279,12 +1302,13 @@ export class ConcordCommunity {
     }, () => {}).then(() => {
       if (!this.disposed && !this.cleanup.blocked(this.communityId, channelId)) {
         this.materialChanged$.next();
-        if (this.phase$.value === "live") this.reconcilePrivateChannels(this.state$.value.channels);
+        if (this.authorityPhase() === "live") this.reconcilePrivateChannels(this.state$.value.channels);
       }
     });
   }
 
   private reconcileMediaAccess(state: CommunityState = this.state$.value): void {
+    if (this.incomingAuthorityPending) return;
     const current = new Map<string, boolean>();
     for (const channel of state.channels) {
       // Restored control history may already contain a deletion/conversion, with no accessible session snapshot.
@@ -1395,17 +1419,57 @@ export class ConcordCommunity {
   }
 
   /** Start at accepted current material and follow authority forward independently of message backfill.
-   * Resolves with current live synchronization established; inspect syncCoverage$ for finite data coverage. */
+   * Resolves with current reads established, while other relays may still be reconciling.
+   * Inspect syncCoverage$ for finite data coverage, and can$ for authority-dependent actions. */
   async start(): Promise<void> {
     await this.terminalReady;
-    if (this.started || this.disposed || this.sealed) return;
+    if (this.disposed || this.sealed) return;
+    if (this.started) return await this.incomingUsable;
     this.started = true;
     // A fresh lifecycle walk clears a prior fatal lifecycle/sync error.
     this.error$.next(null);
+    this.incomingAuthorityPending = true;
+    this.incomingProjection = false;
+    let usable!: () => void;
+    const ready = new Promise<void>((resolve) => usable = resolve);
+    this.reportIncomingUsable = () => {
+      if (this.disposed || this.sealed) return;
+      if (this.phase$.value === "syncing") this.phase$.next("live");
+      usable();
+    };
+    const controller = new AbortController();
+    const cancel = this.syncCancelled.subscribe(() => controller.abort());
+    const work = Promise.resolve().then(() => this.startIncoming(controller.signal)).finally(() => {
+      cancel.unsubscribe();
+      if (this.incomingStartup === work) {
+        this.pendingReadiness?.unsubscribe();
+        this.pendingReadiness = undefined;
+        this.reportIncomingUsable = undefined;
+        this.incomingStartup = undefined;
+      }
+    });
+    this.incomingStartup = work;
+    this.incomingUsable = Promise.race([work, ready]);
     this.phase$.next("syncing");
-    this.restoreScopedControlFloors();
-    this.log("accepted-current authority synchronization starting");
+    await this.incomingUsable;
+  }
+
+  /** UI readiness is not permission to run duties or destructively change material. */
+  private authorityPhase(): ConcordSyncPhase {
+    return this.incomingAuthorityPending && this.phase$.value === "live" ? "syncing" : this.phase$.value;
+  }
+
+  private async startIncoming(signal: AbortSignal): Promise<void> {
+    if (this.disposed || this.sealed) return;
     try {
+      this.restoreScopedControlFloors();
+      // Start accepted-coordinate reads as soon as local terminal restoration
+      // has finished, independently of the authority reconciliation.
+      this.currentReadReady = true;
+      this.openLive();
+      this.startCurrentData();
+      this.reconcilePrivateChannels(this.state$.value.channels, true);
+      this.log("accepted-current authority synchronization starting");
       let retries = 0;
       while (!this.disposed && !this.sealed) {
         const initialMaterial = this.material;
@@ -1414,12 +1478,45 @@ export class ConcordCommunity {
         const walkSigners = new StreamSigners();
         const context = {
           ...this.syncContext(),
+          signer: this.deepHistorySigner(signal),
           signers: walkSigners,
           onAuthRequired: walkSigners.onAuthRequired,
         };
+        let provisional = false;
+        let fastOwner = false;
+        let handoff: (() => void) | undefined;
+        let retireCurrent: (() => void) | undefined;
+        const current = () =>
+          !this.disposed && !this.sealed && this.sameMaterialCoordinate(initialMaterial, this.material);
         const epoch = await syncAuthorityEpoch(context, initialMaterial, undefined, {
           transportScheduler: sharedSyncScheduler(this.eventStore),
           resolveControlEvidence: (pending) => this.resolveControlDependencies(initialMaterial, pending),
+          incoming: {
+            liveRekeys: this.incomingRekeys,
+            advancing: (detach) => {
+              fastOwner = true;
+              provisional = true;
+              handoff = detach;
+            },
+            alive: current,
+            onCoordinateLost: (cancel) => this.onAuthorityCoordinateLost(initialMaterial, cancel),
+            usable: () => {
+              if (this.disposed || this.sealed || !this.sameMaterialCoordinate(initialMaterial, this.material)) return;
+              provisional = true;
+              this.reportIncomingUsable?.();
+            },
+            track: (work, retire) => {
+              retireCurrent = retire;
+              this.incomingCurrentRetire = retire;
+              this.trackIncoming(work);
+            },
+            route: (info, event) => {
+              // A delayed predecessor Control wrap belongs only in the signed
+              // cache. Never fold it into the successor's Control partition.
+              if (info.type === "control" && !this.sameMaterialCoordinate(initialMaterial, this.material)) return;
+              return this.route(info, event, undefined, true);
+            },
+          },
           onReady: (keys) => {
             if (this.disposed || this.sealed || !this.sameMaterialCoordinate(initialMaterial, this.material)) return;
             this.keys = deriveConcordKeys(this.material, this.state$.value.channels, keys);
@@ -1430,7 +1527,9 @@ export class ConcordCommunity {
             this.startCurrentData();
           },
         });
-        if (this.disposed || this.sealed || epoch.transition === "dissolved") return;
+        if (this.disposed || this.sealed) return;
+        if (!current()) continue;
+        if (epoch.transition === "dissolved") return;
         this.controlVerification = mergeControlVerification(
           epoch.controlVerification ?? this.controlVerification,
           this.qualifiedRestoredVerification,
@@ -1438,7 +1537,6 @@ export class ConcordCommunity {
         for (const event of epoch.controlHistory ?? []) {
           this.controlHistory.set(event.author + ":" + event.rumor.id, event);
         }
-        if (!this.sameMaterialCoordinate(initialMaterial, this.material)) continue;
         if (epoch.transition === "removed") {
           if (await this.removeIfCurrent(epoch.keys, initialMaterial)) return;
           if (!this.unresolvedRestoredFloors.size) {
@@ -1452,14 +1550,28 @@ export class ConcordCommunity {
         ) {
           const next = deriveConcordKeys(epoch.adoptedMaterial, this.state$.value.channels, epoch.keys);
           if (epoch.selectedTransition) {
-            this.rotationGuards.set(next, () => this.startupTransitionsCurrent([epoch.selectedTransition!]));
+            const selection = epoch.selectedTransition;
+            this.rotationGuards.set(next, () => this.startupTransitionsCurrent([selection], fastOwner));
+            const identity = this.rekeyIdentity(selection.keys, selection.events);
+            this.admittedRotationGuards.set(next, () => this.admittedRekeyIdentity(selection.keys) === identity);
           }
           if (!await this.commitMaterial(next, initialMaterial)) {
+            retireCurrent?.();
             if (++retries >= 3) throw new Error("startup transition reevaluation exhausted");
             continue;
           }
           retries = 0;
+          if (provisional) this.incomingPredecessors.add(epoch.keys.nextBaseRekey.key.pk);
           this.openLive();
+          handoff?.();
+          // Keep the immediate predecessor's finite read alive. Rehome older
+          // predecessors in the live subscription before stopping their
+          // finite acquisition; no unbounded pile of detached read jobs.
+          this.incomingPredecessorRetire?.();
+          this.incomingPredecessorRetire = provisional ? retireCurrent : undefined;
+          this.startCurrentData();
+          if (provisional) this.rotation.notify();
+          for (const engine of this.privateChannels.values()) void engine.refreshForCommunityEpoch();
           continue;
         }
         const accepted = this.unresolvedRestoredFloors.size
@@ -1470,7 +1582,10 @@ export class ConcordCommunity {
           continue;
         }
         if (this.disposed) return;
+        this.incomingAuthorityPending = false;
         this.phase$.next("live");
+        this.reconcileMediaAccess();
+        this.duties.reevaluate();
         this.expiry.live();
         // CORD-02 §5: start held private streams once all tip planes have settled,
         // even when the quiet tip produces no later state emission.
@@ -1484,13 +1599,34 @@ export class ConcordCommunity {
         return;
       }
     } catch (err) {
-      if (this.disposed) return;
+      if (this.disposed || this.sealed) return;
       this.started = false;
+      // A failed coverage attempt is not an empty proof. Continue observing
+      // cached current data, while authority still awaits a retry.
       this.currentReadReady = false;
       this.liveSub?.unsubscribe();
       this.error$.next(err instanceof Error ? err.message : String(err));
       this.phase$.next("error");
     }
+  }
+
+  private trackIncoming(work: Promise<unknown>): void {
+    this.incomingAuthorityWork.add(work);
+    void work.catch((cause) => {
+      if (!this.disposed && !this.sealed) this.syncLog("incoming authority read incomplete: %O", cause);
+    }).finally(() => this.incomingAuthorityWork.delete(work));
+  }
+
+  private onAuthorityCoordinateLost(material: JoinMaterial, cancel: () => void): () => void {
+    const changed = this.materialChanged$.subscribe(() => {
+      if (!this.sameMaterialCoordinate(material, this.material)) cancel();
+    });
+    const disposed = this.syncCancelled.subscribe(cancel);
+    if (this.disposed || this.sealed || !this.sameMaterialCoordinate(material, this.material)) cancel();
+    return () => {
+      changed.unsubscribe();
+      disposed.unsubscribe();
+    };
   }
 
   private startCurrentData(): void {
@@ -1514,7 +1650,7 @@ export class ConcordCommunity {
 
   private startHistoricalData(): void {
     this.startDeepHistory();
-    if (this.historySync === "off" || this.disposed || this.sealed || this.phase$.value !== "live") return;
+    if (this.historySync === "off" || this.disposed || this.sealed || this.authorityPhase() !== "live") return;
     const coordinates = new Set(this.historicalRoots().map(archiveCoordinate));
     for (const id of this.historicChannels.keys()) {
       if (!coordinates.has(id)) {
@@ -1551,7 +1687,7 @@ export class ConcordCommunity {
   }
 
   private startDeepHistory(): void {
-    if (this.disposed || this.sealed || this.phase$.value !== "live" || !this.signer.nip44) return;
+    if (this.disposed || this.sealed || this.authorityPhase() !== "live" || !this.signer.nip44) return;
     const edges = this.deepEdges();
     const previous = this.deepHistory;
     const initial = this.material;
@@ -2316,7 +2452,13 @@ export class ConcordCommunity {
         }, []);
         const signers = new StreamSigners();
         if (keys.control.signing) signers.register([keys.control.signing]);
-        const context = { ...this.syncContext(), signers, onAuthRequired: signers.onAuthRequired };
+        const context = {
+          ...this.syncContext(),
+          signers,
+          onAuthRequired: signers.onAuthRequired,
+          alive: () => !this.disposed && !this.sealed && this.sameMaterialCoordinate(material, this.material),
+          onCancel: (cancel: () => void) => this.onAuthorityCoordinateLost(material, cancel),
+        };
         const wraps = await syncAuthorityAuthors(
           context,
           sharedSyncScheduler(this.eventStore),
@@ -2345,8 +2487,11 @@ export class ConcordCommunity {
     return [...evidence.values()];
   }
 
-  private assertActive(): void {
+  private assertActive(allowWhileReading = false): void {
     if (this.disposed || this.sealed) throw new Error(this.sealed ? "community dissolved" : "community disposed");
+    if (this.incomingAuthorityPending && this.incomingProjection && !allowWhileReading) {
+      throw new Error("community authority is still synchronizing");
+    }
   }
 
   /** CORD-06 §3: an inherited sibling-only key remains readable, not a winning write capability. */
@@ -2403,6 +2548,7 @@ export class ConcordCommunity {
     this.assertActive();
     const release = await this.acquireMaterialTransition();
     try {
+      this.assertActive();
       const current = this.material;
       const next = addChannelKey(this.keys, channelId, name);
       const scope = controlBranchScope(current);
@@ -2505,6 +2651,7 @@ export class ConcordCommunity {
     this.duties.dispose();
     this.syncCancelled.next();
     this.syncCancelled.complete();
+    this.incomingRekeys.complete();
     this.stateSub?.unsubscribe();
     this.liveSub?.unsubscribe();
     this.transportSub.unsubscribe();
@@ -2522,11 +2669,16 @@ export class ConcordCommunity {
 
   /** Await already-admitted data writes after disposal, before an app deletes external database partitions. */
   async drain(): Promise<void> {
+    await this.incomingStartup;
+    const release = await this.acquireMaterialTransition();
+    release();
+    if (this.terminalWrite) await Promise.allSettled([this.terminalWrite]);
     await this.historyRead;
     await this.historyRekeyRead;
     await this.siblingStage?.pending;
     await this.deepHistory?.pending;
     await this.restoreBranchWork;
+    while (this.incomingAuthorityWork.size) await Promise.allSettled([...this.incomingAuthorityWork]);
     await this.dataSync.drain();
     await this.liveReceive.drain();
     while (this.pendingChannelDrains.size) await Promise.allSettled([...this.pendingChannelDrains]);
@@ -2573,7 +2725,7 @@ export class ConcordCommunity {
       .find((event) => decodeWrap(structuredClone(event), convKey)?.rumor.id === newest.id);
     // A standing Join whose wrap we no longer hold still stands: publish nothing rather than a second Join.
     if (!wrap) return true;
-    this.assertActive();
+    this.assertActive(true);
     reportUnacknowledgedPublish(
       "plane-publish",
       this.pool.publish(this.transport(), wrap, this.streamPublishOptions(wrap)),
@@ -2740,9 +2892,13 @@ export class ConcordCommunity {
    *  combine it with the tiny dissolved-plane signal and mirror to `state$`. */
   private rewireState(): void {
     this.stateSub?.unsubscribe();
-    const control = this.storeFor(this.controlPlaneKey());
-    const guestbook = this.storeFor(this.guestbookPlaneKey());
-    const dissolved = this.storeFor("dissolved");
+    this.stateSub = undefined;
+    const material = this.material;
+    // Creating the new epoch's own stores must not recursively install a
+    // second observer that would survive the next branch change.
+    const control = this.storeFor(this.controlPlaneKey(), false);
+    const guestbook = this.storeFor(this.guestbookPlaneKey(), false);
+    const dissolved = this.storeFor("dissolved", false);
     // The live `observed` set is scoped to current-epoch guestbook (added by the
     // model itself, below) + channel activity only. Control/dissolved/rekey are
     // protocol/tombstone traffic, not "publishing" — excluding them also keeps the
@@ -2754,7 +2910,7 @@ export class ConcordCommunity {
     const observed = [...this.stores.entries()].filter(([key]) => key === "channels" || key.startsWith("channel:")).map(
       ([, s]) => s,
     );
-    const state$ = control.model(ConcordCommunityStateModel, this.material, {
+    const state$ = control.model(ConcordCommunityStateModel, material, {
       guestbook,
       observed,
       controlVerification: this.controlVerification,
@@ -2764,37 +2920,53 @@ export class ConcordCommunity {
       .pipe(
         map((rumors) => this.sealed || rumors.some((r) => isDissolution(r, this.material))),
       );
-    this.stateSub = combineLatest([state$, dissolved$]).subscribe(([state, dissolved]) => {
-      if (this.sealed) return;
-      if (dissolved) {
-        this.sealCommunity();
-        return;
-      }
-      this.controlVerification = mergeControlVerification(
-        state.controlVerification,
-        this.qualifiedRestoredVerification,
-      );
-      this.state$.next(this.parkUnresolvedControl({ ...state, dissolved: this.sealed }));
-      this.duties.reevaluate();
-      this.schedulePromotion();
-      if (this.phase$.value === "live" && this.rotation && !this.authorityNotificationQueued) {
-        this.authorityNotificationQueued = true;
-        queueMicrotask(() => {
-          this.authorityNotificationQueued = false;
-          if (!this.disposed && !this.sealed && this.phase$.value === "live") {
-            this.rotation.notify();
-            this.startDeepHistory();
-          }
-        });
-      }
-      if (this.phase$.value === "live" || this.currentReadReady) this.reconcileLive(state.channels);
-    });
+    const subscription = combineLatest([state$, dissolved$]).pipe(takeUntil(this.disposed$)).subscribe(
+      ([state, dissolved]) => {
+        if (this.sealed || !this.sameMaterialCoordinate(material, this.material)) return;
+        if (dissolved) {
+          this.sealCommunity();
+          return;
+        }
+        this.controlVerification = mergeControlVerification(
+          state.controlVerification,
+          this.qualifiedRestoredVerification,
+        );
+        this.state$.next(this.parkUnresolvedControl({ ...state, dissolved: this.sealed }));
+        if (
+          this.incomingProjection && this.incomingAuthorityPending && this.phase$.value === "syncing" &&
+          (state.metadata || state.channels.length)
+        ) {
+          // Allow synchronous route and settlement notifications to finish in
+          // the same turn, but never wait for another page or relay to render.
+          this.pendingReadiness ??= asyncScheduler.schedule(() => {
+            this.pendingReadiness = undefined;
+            this.reportIncomingUsable?.();
+          });
+        }
+        if (!this.incomingAuthorityPending) this.duties.reevaluate();
+        this.schedulePromotion();
+        if (this.authorityPhase() === "live" && this.rotation && !this.authorityNotificationQueued) {
+          this.authorityNotificationQueued = true;
+          queueMicrotask(() => {
+            this.authorityNotificationQueued = false;
+            if (!this.disposed && !this.sealed && this.authorityPhase() === "live") {
+              this.rotation.notify();
+              this.startDeepHistory();
+            }
+          });
+        }
+        if (this.phase$.value === "live" || this.currentReadReady) this.reconcileLive(state.channels);
+      },
+    );
+    if (this.stateSub || !this.sameMaterialCoordinate(material, this.material)) subscription.unsubscribe();
+    else this.stateSub = subscription;
   }
 
   /** CORD-04 §3: only the selected authenticated own Grant is used; see {@link selectPromotionCandidate}. */
   private promotionCandidate(): PromotionCandidate | undefined {
     if (
-      this.disposed || this.sealed || this.phase$.value !== "live" || this.keys.control.signing || !this.signer.nip44
+      this.disposed || this.sealed || this.authorityPhase() !== "live" || this.keys.control.signing ||
+      !this.signer.nip44
     ) return;
     return selectPromotionCandidate(this.state$.value, this.material, this.pubkey);
   }
@@ -2802,7 +2974,7 @@ export class ConcordCommunity {
   /** Coalesce synchronous fold notifications and isolate untrusted deliveries
    * from fatal sync/rotation state. An eligible edition is attempted once. */
   private schedulePromotion(): void {
-    if (this.disposed || this.sealed || this.phase$.value !== "live" || this.promotionQueued) return;
+    if (this.disposed || this.sealed || this.authorityPhase() !== "live" || this.promotionQueued) return;
     this.promotionQueued = true;
     queueMicrotask(() => {
       this.promotionQueued = false;
@@ -2908,8 +3080,9 @@ export class ConcordCommunity {
     info: PlaneInfo,
     decoded: DecodedEvent,
     report?: (outcome: StreamRouteOutcome) => void,
+    incoming = false,
   ): Promise<void> {
-    const write = this.routeInput(info, decoded);
+    const write = this.routeInput(info, decoded, incoming);
     this.pendingRouteWrites.add(write);
     try {
       const outcome = await write;
@@ -2921,7 +3094,11 @@ export class ConcordCommunity {
     }
   }
 
-  private async routeInput(info: PlaneInfo, decoded: DecodedEvent): Promise<StreamRouteOutcome | undefined> {
+  private async routeInput(
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    incoming: boolean,
+  ): Promise<StreamRouteOutcome | undefined> {
     if (this.disposed) return "rejected";
     if (info.type === "rekey") {
       // Deep authors deliver evidence into the authenticated signed cache only.
@@ -2959,9 +3136,10 @@ export class ConcordCommunity {
     if (info.type === "control") {
       const id = decoded.author + ":" + decoded.rumor.id;
       const fresh = !this.controlHistory.has(id);
+      if (fresh && incoming && this.incomingAuthorityPending) this.incomingProjection = true;
       this.controlHistory.set(id, decoded);
       // A relay change may be folded before the rest of a sync's Control history arrives.
-      if (fresh) this.mirrorControlWrap(decoded, [...this.relayMirrors]);
+      if (fresh && !this.incomingAuthorityPending) this.mirrorControlWrap(decoded, [...this.relayMirrors]);
     }
     let privateInput = false;
     if (info.type === "channel") {
@@ -3022,7 +3200,12 @@ export class ConcordCommunity {
     ) {
       if (this.qualifyRestoredFloors([decoded.rumor.id])) this.rewireState();
     }
-    if (info.type === "rekey" && this.phase$.value === "live") this.rotation.notify();
+    if (info.type === "rekey") {
+      if (this.incomingAuthorityPending) this.incomingRekeys.next(decoded);
+      if (this.authorityPhase() === "live" || this.incomingPredecessors.has(decoded.wrapAuthor ?? "")) {
+        this.rotation.notify();
+      }
+    }
     return undefined;
   }
 
@@ -3126,7 +3309,9 @@ export class ConcordCommunity {
         guestbook.pk,
         dissolved.pk,
         nextBaseRekey.key.pk,
-        ...(this.historySync === "off" ? [] : this.rootRekeyKeys().map((keys) => keys.nextBaseRekey.key.pk)),
+        ...(this.historySync === "off"
+          ? [...this.incomingPredecessors]
+          : this.rootRekeyKeys().map((keys) => keys.nextBaseRekey.key.pk)),
         ...(this.historySync === "off" ? [] : this.deepRekeyKeys().map((keys) => keys.nextBaseRekey.key.pk)),
         ...this.publicChannelKeys().map((k) => k.pk),
       ]),
@@ -3172,7 +3357,22 @@ export class ConcordCommunity {
         waitForAuth,
         onAuthRequired: this.signers.onAuthRequired,
       })
-      .subscribe((event) => this.liveReceive.ingest(event as NostrEvent));
+      .subscribe({
+        next: (event) => {
+          const plane = this.keys.planes.get(event.pubkey);
+          if (plane?.type === "dissolved") {
+            const decoded = decodeReceivedWrap(event, plane);
+            if (decoded && addWrap(this.eventStore, event, plane)) {
+              void this.route(plane, decoded).catch((cause) => this.failRotation(cause));
+            }
+          } else this.liveReceive.ingest(event as NostrEvent);
+        },
+        error: (cause) => {
+          // All live peers failing is not authoritative proof of an empty feed.
+          // Finite reconciliation owns error/coverage; a later start may reopen.
+          this.syncLog("current live transport incomplete: %O", cause);
+        },
+      });
     this.log("live subscription open targets=%d", targets.length);
   }
 
@@ -3184,6 +3384,7 @@ export class ConcordCommunity {
     if (this.disposed || this.sealed || (this.phase$.value !== "live" && !this.currentReadReady)) return;
     const before = new Set(this.keys.channels.keys());
     this.keys = deriveConcordKeys(this.material, channels, this.keys);
+    this.reconcilePrivateChannels(channels, this.authorityPhase() !== "live");
 
     // Public channels ride the community live sub — catch up any newly revealed.
     const publicIds = new Set(channels.filter((c) => !c.private && !c.deleted).map((c) => c.channel_id));
@@ -3196,12 +3397,11 @@ export class ConcordCommunity {
       this.startHistoricalData();
     }
     this.openLive();
-    if (this.phase$.value === "live") this.reconcilePrivateChannels(channels);
   }
 
   /** Spawn a sub-engine for every private channel we hold a key for, and dispose
    *  those whose channel was deleted. */
-  private reconcilePrivateChannels(channels: CommunityState["channels"]): void {
+  private reconcilePrivateChannels(channels: CommunityState["channels"], readOnly = false): void {
     const live = new Set<string>();
     for (const c of channels) {
       if (!c.private || c.deleted) continue;
@@ -3211,6 +3411,7 @@ export class ConcordCommunity {
       live.add(c.channel_id);
       if (!this.privateChannels.has(c.channel_id)) this.spawnPrivateChannel(key);
     }
+    if (readOnly) return;
     for (const [id, engine] of this.privateChannels) {
       if (live.has(id)) continue;
       void this.retirePrivateEngine(engine);
@@ -3245,7 +3446,7 @@ export class ConcordCommunity {
     this.persistMaterialInBackground(this.keys.material);
     this.materialChanged$.next();
     this.reconcileMediaAccess();
-    if (this.phase$.value === "live") this.reconcilePrivateChannels(this.state$.value.channels);
+    if (this.authorityPhase() === "live") this.reconcilePrivateChannels(this.state$.value.channels);
     return true;
   }
 
@@ -3291,6 +3492,7 @@ export class ConcordCommunity {
   private spawnPrivateChannel(channelKey: ChannelKey): void {
     const protocolRelays = () => this.relays();
     const currentState = (): CommunityState => this.state$.value;
+    const authorityReady = (): boolean => !this.incomingAuthorityPending && !this.disposed && !this.sealed;
     const self = this.pubkey;
     const engine = new ConcordPrivateChannel({
       historySync: this.historySync,
@@ -3316,14 +3518,14 @@ export class ConcordCommunity {
       transportRelays: this.relays$,
       logger: this.log.extend("channel").extend(channelKey.id.slice(0, 8)),
       rotationDiagnostics: this.rotationDiagnostics,
-      authorityChanges: this.state$,
+      authorityChanges: combineLatest([this.state$, this.phase$]),
       get isAuthorized() {
-        return refoundAuthority(currentState(), PERM.MANAGE_CHANNELS);
+        return authorityReady() ? refoundAuthority(currentState(), PERM.MANAGE_CHANNELS) : () => false;
       },
       // A rotator may only remove US if they also strictly outrank us (CORD-04),
       // so an under-ranked channel manager can't rekey a higher-ranked member out.
       get canRemoveSelf() {
-        return refoundAuthority(currentState(), PERM.MANAGE_CHANNELS, self);
+        return authorityReady() ? refoundAuthority(currentState(), PERM.MANAGE_CHANNELS, self) : () => false;
       },
       // D-08/D-12: vac-verify against the CURRENT folded state (rebuilt fresh
       // per call, mirroring admin.hasPerm's freshness) for MANAGE_CHANNELS.
@@ -3331,7 +3533,9 @@ export class ConcordCommunity {
         return vacVerifier(currentState(), PERM.MANAGE_CHANNELS);
       },
       prepareKeyChange: (ck, proof) => this.prepareChannelKeyChange(ck, proof?.rekeyAuthor),
-      onRemoved: (id) => this.onPrivateChannelRemoved(id),
+      onRemoved: (id) => {
+        if (authorityReady()) this.onPrivateChannelRemoved(id);
+      },
       onChannelInput: (info, decoded) => this.pinning.noteChannelInput(info, decoded),
     });
     this.privateChannels.set(channelKey.id, engine);
@@ -3464,12 +3668,38 @@ export class ConcordCommunity {
     return fields.every((field) => left[field] === right[field]);
   }
 
+  /** CORD-06 §2: only authenticated evidence at this exact predecessor can fence installation. */
+  private relevantRekeys(keys: ConcordKeys, events: Iterable<DecodedEvent>): DecodedEvent[] {
+    const material = keys.material;
+    const commitment = bytesToHex(epochKeyCommitment(material.root_epoch, hexToBytes(material.community_root)));
+    return currentBaseRekeys(material, events).filter((event) => {
+      const parsed = parseRekeyResult(event);
+      return parsed.kind === "parsed" && parsed.value.prevEpoch === BigInt(material.root_epoch) &&
+        parsed.value.prevCommit === commitment;
+    });
+  }
+
+  private rekeyIdentity(keys: ConcordKeys, records: Iterable<DecodedEvent>): string {
+    return canonicalJson([...new Set(this.relevantRekeys(keys, records).map((record) => record.rumor.id))].sort());
+  }
+
+  private admittedRekeyIdentity(keys: ConcordKeys): string {
+    const author = keys.nextBaseRekey.key.pk;
+    const info = keys.planes.get(author)!;
+    const records = this.eventStore.getByFilters({ authors: [author], kinds: [GIFT_WRAP_KIND] }).flatMap((wrap) => {
+      const decoded = decodeReceivedWrap(wrap, info);
+      return decoded ? [decoded] : [];
+    });
+    return this.rekeyIdentity(keys, records);
+  }
+
   /** Revalidate the walk's signed selections against shared CURRENT authority.
    * CORD-06 §2/§3: rerun whole-pair selection, retaining continuity, chunk and
    * exact citation checks. Evidence/authority changes during any async check
    * retire the entire captured completion, including all its intermediate hops. */
   private async startupTransitionsCurrent(
     transitions: NonNullable<import("./sync/sync.ts").EpochWalkResult["selectedTransitions"]>,
+    fastOwner = false,
   ): Promise<boolean> {
     const identity = (events: DecodedEvent[]) =>
       canonicalJson([...new Set(events.map((event) => event.rumor.id))].sort());
@@ -3490,7 +3720,7 @@ export class ConcordCommunity {
       if (identity(currentEvents) !== identity(relevant(transition.keys.material, transition.events))) return false;
       const outcome = await this.selectRootRekey(
         transition.keys,
-        currentEvents,
+        fastOwner ? completeOwnerGeneration(transition.keys.material.owner, currentEvents) : currentEvents,
         state,
         transition.heldNext,
       );
@@ -3578,7 +3808,8 @@ export class ConcordCommunity {
     try {
       for (let attempt = 0; attempt < 3 && !this.disposed && !this.sealed; attempt++) {
         const guard = this.rotationGuards.get(candidate);
-        if (guard && !await guard()) return false;
+        const admittedCurrent = this.admittedRotationGuards.get(candidate);
+        if ((guard && !await guard()) || admittedCurrent?.() === false) return false;
         if (this.disposed || this.sealed) return false;
         const current = this.material;
         if (!this.sameMaterialCoordinate(initial, current)) return false;
@@ -3615,7 +3846,7 @@ export class ConcordCommunity {
         // The async guard's resolution yields a microtask. Repeat the exact,
         // synchronous proof immediately before exposing keys to catch cache-only
         // evidence that arrived during that handoff.
-        if (correction && !correction.proofCurrent()) {
+        if ((correction && !correction.proofCurrent()) || admittedCurrent?.() === false) {
           if (this.siblingStage?.next === candidate) this.siblingStage = undefined;
           if (saved) await this.persistHeldMaterial();
           return false;
@@ -3720,6 +3951,7 @@ export class ConcordCommunity {
     const timeline = await Promise.resolve(this.storeFor("rekey").getTimeline([{}]));
     if (this.disposed || this.sealed || !sameRotationInputs(state, this.state$.value)) return false;
     const events = currentBaseRekeys(keys.material, timeline.map(decodedFromRumor));
+    const admitted = this.admittedRekeyIdentity(keys);
     const identity = (evidence: DecodedEvent[]) =>
       canonicalJson([...new Set(evidence.map((event) => event.rumor.id))].sort());
     const decision = await readRekey(
@@ -3736,6 +3968,8 @@ export class ConcordCommunity {
     if (
       this.disposed || this.sealed || decision.kind !== "removed" ||
       !this.sameMaterialCoordinate(initial, this.material) || !sameRotationInputs(state, this.state$.value) ||
+      this.admittedRekeyIdentity(keys) !== admitted ||
+      (this.incomingAuthorityPending && admitted !== this.rekeyIdentity(keys, events)) ||
       identity(events) !== identity(currentBaseRekeys(keys.material, latest.map(decodedFromRumor)))
     ) return false;
     this.handleRemoved();
@@ -3747,6 +3981,7 @@ export class ConcordCommunity {
    *  the sync walk makes per epoch. */
   private async readRootRotation(): Promise<RekeyOutcome> {
     if (this.disposed || this.sealed || this.phase$.value !== "live") return { kind: "none" };
+    const pending = this.incomingAuthorityPending;
     const initial = this.material;
     const state = this.state$.value;
     // `getTimeline` is sync for an in-memory store and a Promise for an async-database-backed one.
@@ -3755,12 +3990,15 @@ export class ConcordCommunity {
     if (rekeyEvents.length === 0) return { kind: "none" };
     const diagnostics: NonNullable<RekeyOutcome["diagnostics"]> = [];
     for (const keys of this.rootRekeyKeys(initial)) {
-      const events = currentBaseRekeys(keys.material, rekeyEvents);
-      if (!events.length) continue;
       const predecessor = keys.material.root_epoch < initial.root_epoch;
+      const ownerCorrection = pending && predecessor && this.incomingPredecessors.has(keys.nextBaseRekey.key.pk);
+      if (pending && !ownerCorrection) continue;
+      const events = this.relevantRekeys(keys, rekeyEvents);
+      const candidates = ownerCorrection ? completeOwnerGeneration(initial.owner, events) : events;
+      if (!candidates.length) continue;
       const outcome = await this.selectRootRekey(
         keys,
-        events,
+        candidates,
         state,
         predecessor ? initial : undefined,
       );
@@ -3780,9 +4018,15 @@ export class ConcordCommunity {
           // when it delivers that same epoch, never an older intermediate root.
           (outcome.epoch === initial.root_epoch && outcome.next.material.community_root < initial.community_root))
       ) {
-        const next = predecessor ? this.preparedSiblingCorrection(outcome.next, initial, state, events) : outcome.next;
+        const next = predecessor
+          ? this.preparedSiblingCorrection(outcome.next, initial, state, events, ownerCorrection)
+          : outcome.next;
         if (!next) continue;
         this.rotationOrigins.set(next, initial);
+        if (ownerCorrection) {
+          const identity = this.rekeyIdentity(keys, events);
+          this.admittedRotationGuards.set(next, () => this.admittedRekeyIdentity(keys) === identity);
+        }
         // CORD-04 §5/CORD-06 §3: capture selected receive evidence and shared
         // current authority. A sibling or demotion during storage retires this
         // completion; the coordinator folds the newest snapshot before retrying.
@@ -3798,7 +4042,7 @@ export class ConcordCommunity {
             rotator: outcome.rotator,
             material: outcome.next.material,
             ...(predecessor ? { heldNext: initial } : {}),
-          }]);
+          }], ownerCorrection);
           const proof = this.correctionStage.get(next);
           if (proof && !proof.proofCurrent()) {
             if (this.siblingStage?.next === next) this.siblingStage = undefined;
@@ -3809,7 +4053,7 @@ export class ConcordCommunity {
         return { ...outcome, next, diagnostics };
       }
       const retained = outcome.kind === "none" ? outcome.retainedMaterial : outcome.next.material;
-      if (retained?.held_roots?.length) {
+      if (!pending && retained?.held_roots?.length) {
         const next = deriveConcordKeys(
           this.reconcileMaterial({ ...initial, held_roots: retained.held_roots }, initial, initial),
           state.channels,
@@ -3864,6 +4108,7 @@ export class ConcordCommunity {
     initial: JoinMaterial,
     state: CommunityState,
     events: DecodedEvent[],
+    ownerCorrection = false,
   ): ConcordKeys | undefined {
     const id = canonicalJson([
       initial.community_root,
@@ -3884,7 +4129,7 @@ export class ConcordCommunity {
       attempts: unchanged ? previous.attempts + 1 : 1,
     };
     this.siblingStage = stage;
-    stage.pending = this.stageSiblingCorrection(candidate, initial, state).then((next) => {
+    stage.pending = this.stageSiblingCorrection(candidate, initial, state, ownerCorrection).then((next) => {
       stage.next = next;
     }).catch((cause) => {
       if (!this.disposed && !this.sealed) this.syncLog("historical correction unavailable: %O", cause);
@@ -3910,6 +4155,7 @@ export class ConcordCommunity {
     candidate: ConcordKeys,
     initial: JoinMaterial,
     state: CommunityState,
+    ownerCorrection: boolean,
   ): Promise<ConcordKeys | undefined> {
     if (this.unresolvedRestoredFloors.size) return;
     const alive = () =>
@@ -3919,12 +4165,32 @@ export class ConcordCommunity {
     const next = deriveConcordKeys(material, []);
     const signers = new StreamSigners();
     signers.register([next.dissolved, ...(next.control.signing ? [next.control.signing] : [])]);
-    await syncAuthorityAuthors(
-      { ...this.syncContext(), signers, onAuthRequired: signers.onAuthRequired, alive },
-      sharedSyncScheduler(this.eventStore),
-      [next.control.pk, next.dissolved.pk],
-      next.planes,
-    );
+    const context = { ...this.syncContext(), signers, onAuthRequired: signers.onAuthRequired, alive };
+    const authors = [next.control.pk, next.dissolved.pk];
+    const scheduler = sharedSyncScheduler(this.eventStore);
+    if (ownerCorrection) {
+      let clean!: () => void;
+      const ready = new Promise<void>((resolve) => clean = resolve);
+      this.incomingCorrectionRetire?.();
+      const read = incomingCore(
+        context,
+        next,
+        authors,
+        {
+          scheduler,
+          track: (work, retire) => {
+            this.incomingCorrectionRetire = retire;
+            this.trackIncoming(work);
+          },
+          route: async (info, event) => {
+            if (info.type === "dissolved") await this.route(info, event);
+          },
+          onCleanRelay: clean,
+        },
+      );
+      await Promise.race([ready, read.settled]);
+      read.handoff();
+    } else await syncAuthorityAuthors(context, scheduler, authors, next.planes);
     if (!alive()) return;
     const ancestors = explicitAncestors(material).map((ancestor) => deriveConcordKeys(ancestor, []));
     const dissolvedInfo = next.planes.get(next.dissolved.pk)!;
@@ -4012,6 +4278,7 @@ export class ConcordCommunity {
       if (!this.disposed && !this.sealed && this.phase$.value === "live") this.rotation.notify();
       return false;
     }
+    if (this.incomingAuthorityPending) this.incomingCurrentRetire?.();
     this.openLive();
     this.startCurrentData();
     this.startHistoricalData();
@@ -5516,6 +5783,11 @@ export class ConcordCommunity {
     const assertCurrent = () => {
       if (this.disposed) throw new Error("community disposed during publication");
       if (this.sealed && !selfDelete) throw new Error("community dissolved");
+      // A join is self-authored and does not depend on a provisional Roster.
+      const standing = target.plane === "guestbook" && rumor.kind === JOIN_LEAVE_KIND;
+      if (this.incomingAuthorityPending && this.incomingProjection && !selfDelete && !standing) {
+        throw new Error("community authority is still synchronizing");
+      }
       if (
         target.plane === "channel" &&
         this.state$.value.channels.find((channel) => channel.channel_id === target.channelId)?.private !== false
@@ -5586,12 +5858,12 @@ export class ConcordCommunity {
 
   /** Whether the logged-in user holds `perm` (and outranks `targetPosition`) — snapshot. */
   canDo(perm: bigint, targetPosition = 0xffffffff): boolean {
-    return !this.sealed && !this.disposed && this.admin.canDo(perm, targetPosition);
+    return !this.sealed && !this.disposed && !this.incomingAuthorityPending && this.admin.canDo(perm, targetPosition);
   }
 
   /** Reactive {@link canDo} — prefer this in a render path. */
   can$(perm: bigint, targetPosition = 0xffffffff): Observable<boolean> {
-    return this.state$.pipe(
+    return combineLatest([this.state$, this.phase$]).pipe(
       map(() => this.canDo(perm, targetPosition)),
       distinctUntilChanged(),
     );
@@ -5605,8 +5877,11 @@ export class ConcordCommunity {
    * forget the self-check.
    */
   canModerate$(member: string, perm: bigint): Observable<boolean> {
-    return this.state$.pipe(
-      map((state) => member !== this.pubkey && refoundAuthority(state, perm, member)(this.pubkey)),
+    return combineLatest([this.state$, this.phase$]).pipe(
+      map(([state]) =>
+        !this.incomingAuthorityPending && !this.sealed &&
+        member !== this.pubkey && refoundAuthority(state, perm, member)(this.pubkey)
+      ),
       distinctUntilChanged(),
     );
   }

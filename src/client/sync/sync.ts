@@ -1,6 +1,5 @@
 // Epoch synchronization (CORD-06): the compatibility walk fetches every plane;
-// accepted-current authority reads select successors independently of public chat.
-// The sync loader uses NIP-77 when supported, otherwise paginated REQ.
+// accepted-current authority streams paginated REQ and follows verified owner proof independently.
 
 import type { Debugger, EventStore } from "applesauce-core";
 import type { SyncAuthHandler } from "applesauce-loaders/loaders";
@@ -8,6 +7,7 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import { BehaviorSubject, filter, firstValueFrom, type Observable } from "rxjs";
 
 import type { StreamSigners } from "../runtime/auth.ts";
 import {
@@ -21,10 +21,12 @@ import {
 import { CONTROL_KIND, foldControl, isDissolution } from "../../helpers/control.ts";
 import { computeEditionHash, resolveEditionPin } from "../../helpers/editions.ts";
 import { epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
-import { parseRekeyResult } from "../../helpers/rekey.ts";
+import { groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
+import { hasMalformedMs } from "../../helpers/stream.ts";
 import { decodeReceivedWrap } from "./receive.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
+import { streamAuthorBatch } from "./sync-stream.ts";
 import type { SyncScheduler } from "./scheduler.ts";
 import { foldMembers, snapshotAuthorities } from "../../helpers/guestbook.ts";
 import { refoundAuthority, resolveStanding, vacVerifier } from "../../helpers/permissions.ts";
@@ -229,6 +231,16 @@ export async function syncEpoch(
 
 /** Scheduling hooks for an accepted epoch's authority read, separate from data completion. */
 export interface AuthorityEpochOptions {
+  /** Engine-owned incoming transport, which can outlive the epoch it started on. */
+  incoming?: {
+    track: (work: Promise<unknown>, retire: () => void) => void;
+    route: (info: PlaneInfo, event: DecodedEvent) => void | Promise<void>;
+    usable: () => void;
+    advancing?: (handoff: () => void) => void;
+    alive?: () => boolean;
+    onCoordinateLost?: SyncContext["onCancel"];
+    liveRekeys?: Observable<DecodedEvent>;
+  };
   /** Budget only individual relay acquisitions, not routing, dependency resolution or successor selection. */
   transportScheduler?: SyncScheduler;
   /** Resolve this finite set of exact control dependencies using authenticated,
@@ -246,6 +258,144 @@ export interface AuthorityEpochOptions {
    * each scheduled job's errors, cancellation and drain.
    */
   onReady?: (keys: ConcordKeys) => void;
+}
+
+/** CORD-06 §2: partial coverage must not synthesize a set from retry generations. */
+export function completeOwnerGeneration(
+  owner: string,
+  candidates: readonly DecodedEvent[],
+): DecodedEvent[] {
+  const generations = new Map<number, DecodedEvent[]>();
+  for (const candidate of candidates) {
+    if (hasMalformedMs(candidate.rumor)) continue;
+    if (candidate.author !== owner) return [];
+    const parsed = parseRekeyResult(candidate);
+    if (parsed.kind !== "parsed") continue;
+    const generation = generations.get(parsed.value.ms) ?? [];
+    generation.push(candidate);
+    generations.set(parsed.value.ms, generation);
+  }
+  const ordered = [...generations.entries()].sort(([left], [right]) => right - left);
+  return ordered.find(([, events]) => {
+    const idsByIndex = new Map<number, string>();
+    const sets = groupRotations(events.flatMap((event) => {
+      const parsed = parseRekeyResult(event);
+      return parsed.kind === "parsed" ? [parsed.value] : [];
+    }));
+    return sets.length === 1 && sets[0].complete && events.every((event) => {
+      const parsed = parseRekeyResult(event);
+      if (parsed.kind !== "parsed") return false;
+      const existing = idsByIndex.get(parsed.value.chunkIndex);
+      if (existing && existing !== event.rumor.id) return false;
+      idsByIndex.set(parsed.value.chunkIndex, event.rumor.id);
+      return true;
+    });
+  })?.[1] ?? [];
+}
+
+/** CORD-06 §2–3: only an owner-signed positive successor can leave a partially reconciled startup read. */
+async function incomingOwnerSuccessor(
+  ctx: SyncContext,
+  keys: ConcordKeys,
+  events: DecodedEvent[],
+  control: ReadonlyMap<string, DecodedEvent>,
+  verification: ControlVerification | undefined,
+  evidenceCurrent: () => boolean,
+): Promise<EpochResult | undefined> {
+  const material = keys.material;
+  const commitment = bytesToHex(epochKeyCommitment(material.root_epoch, hexToBytes(material.community_root)));
+  const candidates = currentBaseRekeys(material, events).filter((event) => {
+    const parsed = parseRekeyResult(event);
+    return parsed.kind === "parsed" && parsed.value.prevEpoch === BigInt(material.root_epoch) &&
+      parsed.value.prevCommit === commitment;
+  });
+  const generation = completeOwnerGeneration(material.owner, candidates);
+  if (!ctx.signer.nip44 || !generation.length) return;
+  const state = foldControl([...control.values()], material, verification);
+  const outcome = await readRekey(
+    keys,
+    generation,
+    (rotator) => rotator === material.owner,
+    ctx.self,
+    ctx.signer,
+    state.channels,
+    undefined,
+    vacVerifier(state, PERM.BAN),
+  );
+  if (ctx.alive?.() === false || !evidenceCurrent() || outcome.kind !== "adopt") return;
+  return {
+    epoch: material.root_epoch,
+    keys,
+    transition: "adopt",
+    adoptedMaterial: outcome.next.material,
+    selectedTransition: { keys, events: candidates, rotator: outcome.rotator, material: outcome.next.material },
+    rumors: 0,
+  };
+}
+
+interface IncomingCoreOptions {
+  scheduler?: SyncScheduler;
+  track: NonNullable<AuthorityEpochOptions["incoming"]>["track"];
+  route: (info: PlaneInfo, event: DecodedEvent) => Promise<void>;
+  onCleanRelay: (pendingPeers: boolean) => void;
+  onAdmitted?: (info: PlaneInfo, event: DecodedEvent) => void;
+}
+
+/**
+ * One guarded loader run. A verified rollover can hand off a still-observed
+ * predecessor to the community; transport and admitted writes remain tracked.
+ */
+export function incomingCore(
+  ctx: SyncContext,
+  keys: ConcordKeys,
+  authors: string[],
+  { scheduler, track, route, onCleanRelay, onAdmitted }: IncomingCoreOptions,
+): { settled: Promise<void>; handoff: () => void } {
+  const controller = new AbortController();
+  const retire = () => controller.abort();
+  const cleanup = ctx.onCancel?.(retire);
+  let handoff!: () => void;
+  const detached = new Promise<void>((resolve) => handoff = resolve);
+  const run = async () => {
+    const signal = controller.signal;
+    const batch = await streamAuthorBatch(
+      {
+        ...ctx,
+        alive: () => !signal.aborted && ctx.alive?.() !== false,
+        onCancel: (cancel) => {
+          signal.addEventListener("abort", cancel, { once: true });
+          if (signal.aborted) cancel();
+          return () => signal.removeEventListener("abort", cancel);
+        },
+        route,
+      },
+      authors,
+      keys.planes,
+      { maxPending: 512 },
+      { onCleanRelay, onAdmitted },
+    );
+    if (
+      !batch.cancelled && ctx.alive?.() !== false &&
+      !Object.values(batch.relays).some((relay) => relay.state === "complete")
+    ) throw new Error("Incoming authority synchronization incomplete: no relay completed");
+  };
+  const settled = (async () => {
+    if (!scheduler) return await run();
+    let work: Promise<void> | undefined;
+    try {
+      const scheduled = await scheduler.schedule("authority", (signal) => {
+        signal.addEventListener("abort", retire, { once: true });
+        work = run();
+        return Promise.race([work, detached]).finally(() => signal.removeEventListener("abort", retire));
+      }, controller.signal);
+      await scheduled.result;
+      await work;
+    } catch (err) {
+      if (!controller.signal.aborted) throw err;
+    }
+  })().finally(cleanup);
+  track(settled, retire);
+  return { settled, handoff };
 }
 
 /** An exact dependency is a synchronization request, never a waiver of authority (CORD-04 §1/§5). */
@@ -287,8 +437,9 @@ function matchesControlEvidence(event: DecodedEvent, pending: ControlPendingEvid
  * Read authority at exactly the accepted material supplied by the caller, without
  * reconstructing an enrollment from historical capabilities. CORD-04 §5/CORD-06
  * §3: rotation authority uses verified control support, not observed chat presence.
- * Control, dissolution and rekey retain their read barrier; guestbook and public
- * chat are independent data reads and are never fetched here.
+ * Incoming engine runs can select a positive owner-signed successor before
+ * relay completion; delegated decisions keep the settled-evidence path.
+ * Guestbook and chat are independent data reads and are never fetched here.
  * Pass the returned control history and verification in the next call's context.
  * This function selects a successor but never commits or installs its material.
  */
@@ -312,6 +463,7 @@ async function syncEpochWithAttempt(
 ): Promise<EpochResult> {
   let rumors = 0;
   const emit = async (info: PlaneInfo, d: DecodedEvent) => {
+    if (authority?.incoming?.alive?.() === false) return;
     await ctx.route(info, d);
     rumors++;
   };
@@ -340,63 +492,154 @@ async function syncEpochWithAttempt(
   const guestbook: DecodedEvent[] = [];
   const dissolved: DecodedEvent[] = [];
   const rekey: DecodedEvent[] = [];
-  const coreBatch = await syncAuthorBatch(
-    ctx,
-    coreAuthors,
-    keys.planes,
-    epochMaterial.root_epoch,
-    authority?.transportScheduler,
-  );
-  const coreFetched = coreBatch.events;
-  // CORD-02 §9: death wins the whole fetched batch, before any epoch work is routed.
-  for (const event of coreFetched) {
-    const info = keys.planes.get(event.pubkey);
-    if (info?.type !== "dissolved") continue;
-    const decoded = decodeReceivedWrap(event, info);
-    if (!decoded || !isDissolution(decoded.rumor, epochMaterial)) continue;
-    await emit(info, decoded);
-    return { epoch: epochMaterial.root_epoch, keys, transition: "dissolved", rumors };
-  }
+  if (authority?.incoming) {
+    const incoming = authority.incoming;
+    let accepting = true;
+    let tombstone = false;
+    let settled = false;
+    let revision = 0;
+    let pendingRekeys = 0;
+    const changes = new BehaviorSubject(0);
+    const seenRekeys = new Set<string>();
+    const rememberRekey = (event: DecodedEvent) => {
+      if (seenRekeys.has(event.rumor.id)) return false;
+      seenRekeys.add(event.rumor.id);
+      rekey.push(event);
+      return true;
+    };
+    const live = incoming.liveRekeys?.subscribe((event) => {
+      if (accepting && event.wrapAuthor === keys.nextBaseRekey.key.pk && rememberRekey(event)) {
+        changes.next(++revision);
+      }
+    });
+    const run = incomingCore(ctx, keys, coreAuthors, {
+      scheduler: authority.transportScheduler,
+      track: incoming.track,
+      route: async (info, event) => {
+        if (accepting) {
+          if (info.type === "control") retainControl(attempt, event);
+          else if (info.type === "rekey") rememberRekey(event);
+        }
+        await incoming.route(info, event);
+        if (!accepting) return;
+        rumors++;
+        if (info.type === "rekey") {
+          pendingRekeys--;
+          changes.next(++revision);
+        }
+      },
+      onCleanRelay: (pendingPeers) => {
+        if (!accepting || !pendingPeers) return;
+        // A clean source has completed this acquisition's foreground work.
+        // The owning community still bounds, observes and drains its tail.
+        run.handoff();
+        incoming.usable();
+        changes.next(++revision);
+      },
+      onAdmitted: (info) => {
+        if (!accepting) return;
+        if (info.type === "dissolved") tombstone = true;
+        if (info.type === "rekey") {
+          pendingRekeys++;
+          revision++;
+        }
+      },
+    });
+    const terminal = run.settled.finally(() => {
+      settled = true;
+      changes.next(++revision);
+    });
+    void terminal.catch(() => {});
+    try {
+      let checked = -1;
+      while (!settled && !tombstone && ctx.alive?.() !== false && incoming.alive?.() !== false) {
+        const routed = await firstValueFrom(changes.pipe(filter((value) => value > checked)));
+        if (settled || tombstone || ctx.alive?.() === false || incoming.alive?.() === false) break;
+        checked = routed;
+        if (pendingRekeys === 0 && routed === revision) {
+          const early = await incomingOwnerSuccessor(
+            ctx,
+            keys,
+            rekey,
+            attempt.history,
+            attempt.verification,
+            () => !tombstone && incoming.alive?.() !== false && pendingRekeys === 0 && routed === revision,
+          );
+          if (early) {
+            incoming.advancing?.(run.handoff);
+            return { ...early, rumors };
+          }
+        }
+      }
+      await terminal;
+      if (tombstone || ctx.alive?.() === false || incoming.alive?.() === false) {
+        return { epoch: epochMaterial.root_epoch, keys, transition: "dissolved", rumors };
+      }
+    } finally {
+      // The engine keeps the transport alive, but this attempt's evidence snapshot is closed.
+      accepting = false;
+      live?.unsubscribe();
+      changes.complete();
+    }
+  } else {
+    const coreBatch = await syncAuthorBatch(
+      ctx,
+      coreAuthors,
+      keys.planes,
+      epochMaterial.root_epoch,
+      authority?.transportScheduler,
+    );
+    const coreFetched = coreBatch.events;
+    // CORD-02 §9: death wins the whole fetched batch, before any epoch work is routed.
+    for (const event of coreFetched) {
+      const info = keys.planes.get(event.pubkey);
+      if (info?.type !== "dissolved") continue;
+      const decoded = decodeReceivedWrap(event, info);
+      if (!decoded || !isDissolution(decoded.rumor, epochMaterial)) continue;
+      await emit(info, decoded);
+      return { epoch: epochMaterial.root_epoch, keys, transition: "dissolved", rumors };
+    }
 
-  let coreDecoded = 0;
-  let coreDropped = coreBatch.dropped;
-  // Wraps that never reached the decode boundary at all (no plane matches the
-  // author). Counted so the aggregate always sums: fetched = decoded + dropped
-  // + skipped — otherwise `fetched=10 decoded=0 dropped=0` reads as "all fine".
-  let coreSkipped = coreBatch.skipped;
-  for (const ev of coreFetched) {
-    if (ctx.alive?.() === false) break;
-    const info = keys.planes.get(ev.pubkey);
-    if (!info) {
-      coreSkipped++;
-      continue;
+    let coreDecoded = 0;
+    let coreDropped = coreBatch.dropped;
+    // Wraps that never reached the decode boundary at all (no plane matches the
+    // author). Counted so the aggregate always sums: fetched = decoded + dropped
+    // + skipped — otherwise `fetched=10 decoded=0 dropped=0` reads as "all fine".
+    let coreSkipped = coreBatch.skipped;
+    for (const ev of coreFetched) {
+      if (ctx.alive?.() === false) break;
+      const info = keys.planes.get(ev.pubkey);
+      if (!info) {
+        coreSkipped++;
+        continue;
+      }
+      const d = decodeReceivedWrap(ev, info);
+      if (!d) {
+        coreDropped++;
+        ctx.decodeLogger("dropped wrap=%s plane=%s epoch=%d", ev.id.slice(0, 8), info.type, epochMaterial.root_epoch);
+        continue;
+      }
+      coreDecoded++;
+      if (info.type === "control") {
+        control.push(d);
+        retainControl(attempt, d);
+      } else if (info.type === "guestbook") guestbook.push(d);
+      else if (info.type === "dissolved") dissolved.push(d);
+      else if (info.type === "rekey") rekey.push(d);
+      else continue;
+      await emit(info, d);
     }
-    const d = decodeReceivedWrap(ev, info);
-    if (!d) {
-      coreDropped++;
-      ctx.decodeLogger("dropped wrap=%s plane=%s epoch=%d", ev.id.slice(0, 8), info.type, epochMaterial.root_epoch);
-      continue;
-    }
-    coreDecoded++;
-    if (info.type === "control") {
-      control.push(d);
-      retainControl(attempt, d);
-    } else if (info.type === "guestbook") guestbook.push(d);
-    else if (info.type === "dissolved") dissolved.push(d);
-    else if (info.type === "rekey") rekey.push(d);
-    else continue;
-    await emit(info, d);
+    // D-05 litmus: this MUST fire even when coreFetched.length === 0 — a zero-event
+    // sync must read `fetched=0`, distinct from an arrived-but-undecryptable sync.
+    ctx.logger(
+      "core planes epoch=%d fetched=%d decoded=%d dropped=%d skipped=%d",
+      epochMaterial.root_epoch,
+      coreFetched.length + coreBatch.dropped + coreBatch.skipped,
+      coreDecoded,
+      coreDropped,
+      coreSkipped,
+    );
   }
-  // D-05 litmus: this MUST fire even when coreFetched.length === 0 — a zero-event
-  // sync must read `fetched=0`, distinct from an arrived-but-undecryptable sync.
-  ctx.logger(
-    "core planes epoch=%d fetched=%d decoded=%d dropped=%d skipped=%d",
-    epochMaterial.root_epoch,
-    coreFetched.length + coreBatch.dropped + coreBatch.skipped,
-    coreDecoded,
-    coreDropped,
-    coreSkipped,
-  );
 
   // 3. Fold control → channels, re-derive to reveal the channel addresses, then
   //    full-sync only the PUBLIC channel planes. Public channels derive from the
@@ -455,8 +698,9 @@ async function syncEpochWithAttempt(
     ])).values()].slice(0, 64);
   }
   for (const pending of requests) {
+    if (authority?.incoming?.alive?.() === false) break;
     for (const [author, info] of attempt.held) {
-      if (ctx.alive?.() === false) break;
+      if (ctx.alive?.() === false || authority?.incoming?.alive?.() === false) break;
       const requestKey = JSON.stringify([
         epochMaterial.community_id,
         pending.eid,
@@ -469,7 +713,13 @@ async function syncEpochWithAttempt(
       // Outer wraps contain no eid/ev/hash tags. Author filters are hints;
       // verify every returned signature and bind it to this exact held plane.
       const fetched = (await syncAuthorBatch(
-        ctx,
+        authority?.incoming?.alive
+          ? {
+            ...ctx,
+            alive: () => ctx.alive?.() !== false && authority.incoming?.alive?.() !== false,
+            onCancel: authority.incoming.onCoordinateLost,
+          }
+          : ctx,
         [author],
         attempt.held,
         undefined,
@@ -488,7 +738,7 @@ async function syncEpochWithAttempt(
       }
     }
   }
-  if (authority?.resolveControlEvidence && ctx.alive?.() !== false) {
+  if (authority?.resolveControlEvidence && ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
     const unresolved = requests.filter((pending) =>
       ![...attempt.history.values()].some((event) => matchesControlEvidence(event, pending))
     );
@@ -645,7 +895,7 @@ async function syncEpochWithAttempt(
     }
   } else if (!ctx.signer.nip44) {
     transition = "cannot-follow";
-  } else if (!authority || ctx.alive?.() !== false) {
+  } else if (!authority || ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
     const outcome = await readRekey(
       keys,
       candidateRekeys,

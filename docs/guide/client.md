@@ -218,11 +218,11 @@ Prefer `canModerate$` over combining `canDo` and `standingOf` yourself.
 
 - **Start from accepted current keys.** Older held keys need not form an unbroken chain to the current epoch; a missing
   intermediate epoch does not prevent reading the current one or other held history.
-- **Separate authority from data.** Current control, dissolution and transition evidence retain their required barrier;
-  current guestbook and public messages stream independently and do not block valid forward Refoundings.
-- **Treat readiness as readiness, not completeness.** `community.start()` resolves after current authority is usable and
-  ongoing live synchronization is established. `"live"` does not mean current messages or older history are complete,
-  and `client.start()` does not wait for every community to become live.
+- **Render current reads as they arrive.** Metadata, channels, guestbook and public messages can update during startup.
+  A verified owner successor can advance the epoch without waiting for an unresponsive relay.
+- **Treat readiness as readiness, not completeness.** `community.start()` and `"live"` signal that current reads are
+  usable, not that every relay has answered or that administrative actions are available. Use `can$` for permissions
+  while authority is still being checked. `client.start()` does not wait for every community to become live.
 - **Backfill optionally.** `"background"` reads older held message capabilities newest-first; `"off"` skips that
   automatic walk, not current reads or authority evidence needed to validate transitions. The client passes its policy
   to community and private-channel engines; their construction options also accept `historySync`. Exact older control

@@ -15,8 +15,8 @@
 
 ### Breaking Changes
 
-- Community and private-channel `start()` and `"live"` now mean current authority and ongoing synchronization are ready,
-  not that guestbook, messages or history are complete; use data coverage and history status separately.
+- Community and private-channel `start()` and `"live"` signal usable current reads, not complete relay coverage; use
+  coverage and permission observations separately.
 - Standalone `ConcordPrivateChannel` now rejects a bare `AsyncRumorStore`; use the store and retention owner from
   `Databases.createChannelInputStorage()`.
 - After a community fork correction, inherited private keys remain readable but writes require a locally created or
@@ -29,6 +29,8 @@
 
 ### Fixed
 
+- Community startup serves verified current state and follows an owner-signed successor without waiting for silent
+  relays to finish.
 - `admin.refound()` recognizes its own received rotation and resumes pending publication without mistaking that progress
   for a competing state change.
 - Community rekey checks reuse successful signer decryptions within the client session without reusing authority
