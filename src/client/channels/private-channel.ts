@@ -71,7 +71,9 @@ import { RotationCoordinator, type RotationDiagnostic } from "../administration/
 import { chatTimeline, type ModerationAuthority } from "./timeline.ts";
 import { type ChannelAccessPlane, openChannelAccess, type ReceivedChannelDelivery } from "./access-delivery.ts";
 import { HeldWriterChat } from "./held-writer-chat.ts";
+import type { SeenWriterPost } from "./writer-backstop.ts";
 import { sameWriterChatOrigin, writerChatOriginSource, WriterChatProvenance } from "./writer-chat-provenance.ts";
+import { readWriterCertificate, verifyWriterCertificate } from "../../helpers/writers.ts";
 import {
   bindOpenedChannelChat,
   type ChannelChatJudgment,
@@ -84,6 +86,7 @@ import {
   openChannelChat,
   routeChannelChat,
   type RoutedChannelChat,
+  writerPostingAllowed,
   type WriterPostingMaterial,
   writerTakeBackFrom,
 } from "./writer-chat.ts";
@@ -327,6 +330,8 @@ export class ConcordPrivateChannel {
     wrapId: string;
   }[]>();
   private readonly writerDisplayRevision$ = new BehaviorSubject(0);
+  private writerEvidenceCoordinate?: string;
+  private readonly writerPostEvidence = new Map<string, SeenWriterPost>();
   private writerLedger: ChannelPostingLedger;
   private writerWork: Promise<void> = Promise.resolve();
   private writerReads = new Set<string>();
@@ -540,6 +545,7 @@ export class ConcordPrivateChannel {
     if (this.writerFuture !== undefined) clearTimeout(this.writerFuture);
     this.heldWriterChat.clear(this.channelId);
     this.writerDisplayApproved.clear();
+    this.writerPostEvidence.clear();
     this.writerDisplayRevision$.complete();
     this.liveReceiver.cancel();
     this.pendingForward.clear();
@@ -814,7 +820,9 @@ export class ConcordPrivateChannel {
     const { ledger, judgment } = policy;
     const self = this.opts.pubkey;
     const permitted = self === judgment.owner ||
-      (!judgment.isBanned(self) && judgment.isMember(self) && judgment.canSend(self, draft.kind));
+      (!judgment.isBanned(self) && judgment.isMember(self) && judgment.canSend(self, draft.kind) &&
+        (!channelKindMoves(draft.kind) ||
+          writerPostingAllowed(ledger, self, judgment.nowMs, judgment.departures(self))));
     const writer = ledger && ledger !== "unavailable" && ledger.activeWriter
       ? this.opts.writerChat?.postingMaterial(ledger.activeWriter.epoch)
       : undefined;
@@ -853,6 +861,46 @@ export class ConcordPrivateChannel {
       ? this.heldWriterChat.flagged(this.channelId, this.opts.pubkey, { ...policy.judgment, ledger: policy.ledger })
         .map(({ event }) => event.rumor)
       : [];
+  }
+
+  /** Authenticated, current-epoch writer posts already seen by this device, for manager closing stops. */
+  knownWriterPosts(): readonly SeenWriterPost[] {
+    const ledger = this.opts.writerChat?.policy()?.ledger;
+    const active = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
+    return active && this.writerEvidenceCoordinate === `${active.epoch}:${active.writer}`
+      ? [...this.writerPostEvidence.values()]
+      : [];
+  }
+
+  private noteWriterPost(chat: OpenChannelChat, judgment: ChannelChatJudgment): void {
+    const ledger = judgment.ledger;
+    const active = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
+    const { source: { writer }, event: { rumor, author, ms } } = chat;
+    if (
+      !active || !writer || writer.writer !== active.writer || writer.epoch !== active.epoch ||
+      ![9, 11, 1111, 3302].includes(rumor.kind) || ms > judgment.nowMs + 3_600_000 ||
+      (active.certifier && !verifyWriterCertificate(
+        readWriterCertificate(rumor.tags),
+        judgment.communityId,
+        this.channelId,
+        active.epoch,
+        author,
+        active.certifier,
+      ))
+    ) return;
+    const coordinate = `${active.epoch}:${active.writer}`;
+    if (this.writerEvidenceCoordinate !== coordinate) {
+      this.writerEvidenceCoordinate = coordinate;
+      this.writerPostEvidence.clear();
+    }
+    if (ms > (this.writerPostEvidence.get(author)?.ms ?? -1)) {
+      this.writerPostEvidence.set(author, {
+        author,
+        ms,
+        writerAddress: active.writer,
+        writerEpoch: active.epoch,
+      });
+    }
   }
 
   private updateWriterDisplayPolicy(notify = true): void {
@@ -1094,6 +1142,7 @@ export class ConcordPrivateChannel {
     const policy = this.opts.writerChat?.policy();
     if (!policy) return;
     const judgment = { ...policy.judgment, ledger: policy.ledger };
+    this.noteWriterPost(chat, judgment);
     const verdict = judgeChannelChat(chat, judgment);
     if (verdict === "standing") {
       const info = this.sourceInfo(chat.source);
@@ -1210,7 +1259,9 @@ export class ConcordPrivateChannel {
           unresolved = true;
           continue;
         }
-        const verdict = judgeChannelChat(chat, { ...current.judgment, ledger: current.ledger, takeBack: true });
+        const judgment = { ...current.judgment, ledger: current.ledger, takeBack: true };
+        this.noteWriterPost(chat, judgment);
+        const verdict = judgeChannelChat(chat, judgment);
         if (verdict === "standing") {
           standing = chat;
           break;

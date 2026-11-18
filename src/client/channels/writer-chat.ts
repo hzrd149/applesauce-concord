@@ -150,6 +150,20 @@ export interface WriterDepartureSpan {
   readonly kickedAt?: number;
 }
 
+/** An honest writer never uses a retained capability after an authorized Kick in its epoch, even after a Join. */
+export function writerPostingAllowed(
+  ledger: ChannelPostingLedger,
+  member: string,
+  nowMs: number,
+  departures: readonly WriterDepartureSpan[],
+): boolean {
+  if (ledger === "unavailable") return false;
+  const active = ledger?.activeWriter;
+  if (!active) return true;
+  const window = ledger.windows.find(({ epoch, writer }) => epoch === active.epoch && writer === active.writer);
+  return !!window && !window.stops.has(member) && !departureCuts(window, nowMs, window.to ?? Infinity, departures);
+}
+
 /** Only the Roster and accepted root lineage can verify the sources of a Kick or snapshot. */
 export interface WriterDepartureAuthority {
   readonly owner: string;

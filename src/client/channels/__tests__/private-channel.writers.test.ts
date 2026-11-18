@@ -221,6 +221,8 @@ it("private reader backfills the current writer stream without its signing key; 
     expect(routed.address).toBe(f.writer.pk);
     expect(routed.convKey).toEqual(f.read.current.convKey);
     expect(routed.signingKey).not.toEqual(f.read.current.sk);
+    f.update({ departures: () => [{ from: NOW + 1, to: NOW + 4, kickedAt: NOW + 2 }] });
+    expect(f.engine.routeWriterChat(post("rejoined after Kick, still stopped", NOW + 8000))).toBeUndefined();
     f.update({ isMember: () => false });
     expect(f.engine.routeWriterChat(post("left", NOW + 8000))).toBeUndefined();
   } finally {
@@ -315,6 +317,12 @@ it("private live routing holds unauthorized posts, rejudges departures and follo
     await f.engine.drain();
     expect(f.store.getTimeline([{}]).map(({ content }) => content)).toEqual(["certified"]);
     expect(f.callbacks).toEqual(["certified"]);
+    expect(f.engine.knownWriterPosts()).toEqual([{
+      author: f.memberKey,
+      ms: NOW + 5000,
+      writerAddress: f.writer.pk,
+      writerEpoch: 1,
+    }]);
     const stop = await f.append({ at: NOW + 7000, from: NOW + 5000, stop: f.memberKey }, f.base);
     const stopped = foldWritersLedger([f.base, stop], f.policy)!;
     f.update({ ledger: stopped, departures: () => [{ from: NOW + 5000 }] });
