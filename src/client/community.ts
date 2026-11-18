@@ -89,6 +89,7 @@ import {
 import {
   controlKeyFor,
   decodeControlRootDelivery,
+  editionBinding,
   encodeControlRootDelivery,
   epochKeyCommitment,
   grantLocator,
@@ -120,6 +121,7 @@ import {
   PLAINTEXT_SEAL_KIND,
 } from "../helpers/gift-wrap.ts";
 import { resolveEditionPin } from "../helpers/editions.ts";
+import { readEditionWire } from "../helpers/edition-wire.ts";
 import { checkChatBinding } from "../helpers/chat.ts";
 import { ChannelInputRetention } from "./channels/channel-input-retention.ts";
 import {
@@ -359,6 +361,7 @@ function sameStanding(a: Standing, b: Standing): boolean {
   return (
     a.isOwner === b.isOwner &&
     a.position === b.position &&
+    a.rank === b.rank &&
     a.permissions === b.permissions &&
     a.roleIds.length === b.roleIds.length &&
     a.roleIds.every((id, i) => id === b.roleIds[i])
@@ -1989,6 +1992,10 @@ export class ConcordCommunity {
               [])
               .map((head) => head.edition),
             vac,
+            {
+              settledCitation: !!state.everyone,
+              editionBinding: editionBinding(hexToBytes(keys.material.community_id)),
+            },
           ),
       );
       if (!alive()) return false;
@@ -4175,7 +4182,7 @@ export class ConcordCommunity {
    */
   createRole(
     name: string,
-    position: number,
+    position: number | string,
     permissions: bigint,
     scope: RoleScope = { kind: "server" },
   ): Promise<string> {
@@ -4559,6 +4566,11 @@ export class ConcordCommunity {
    */
   private controlHeadsWithSeals(verification = this.state$.value.controlVerification): DecodedEvent[] {
     if (!verification || verification.communityId !== this.communityId) return [];
+    if (
+      verification.incomplete ||
+      (verification.activation && verification.suspended.size > 0)
+    ) throw new Error("refounding aborted: unresolved Control evidence");
+    const binding = editionBinding(hexToBytes(this.communityId));
     const decoded: DecodedEvent[] = [];
     for (const [pk, info] of this.keys.planes) {
       if (info.type !== "control") continue;
@@ -4573,17 +4585,22 @@ export class ConcordCommunity {
       }
     }
     const recovered: DecodedEvent[] = [];
-    for (const head of verification.heads.values()) {
+    for (
+      const head of [
+        ...verification.heads.values(),
+        ...(verification.compactionSupport ?? []),
+      ]
+    ) {
       if (verification.suspended.has(head.eid)) continue;
       const original = decoded.find((d) => {
         try {
           // CORD-04 §1: match the selected edition, including its actor, schema,
           // chain and verbatim content. Hash equality alone omits schema/actor.
-          const tag = (name: string) => d.rumor.tags.find((t) => t[0] === name)?.[1];
+          const wire = readEditionWire(d, binding);
           return d.rumor.id === head.edition.rumor.id && d.author === head.edition.author &&
             d.rumor.id === getEventHash(d.rumor) && d.rumor.content === head.edition.rumor.content &&
-            tag("vsk") === String(head.vsk) && tag("eid") === head.eid && tag("ep") === head.prevHash &&
-            resolveEditionPin([d], [head.eid, String(head.version), head.hash]).kind === "matched";
+            wire?.vsk === head.vsk && wire.eid === head.eid && wire.prevHash === head.prevHash &&
+            wire.version === head.version && wire.hash === head.hash;
         } catch {
           return false;
         }

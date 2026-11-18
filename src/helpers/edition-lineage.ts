@@ -24,7 +24,7 @@
 import { isHexKey } from "applesauce-core/helpers/string";
 import type { DecodedEvent } from "../types.ts";
 import { canonicalJson } from "./community-list.ts";
-import { computeEditionHash } from "./editions.ts";
+import { readEditionWire } from "./edition-wire.ts";
 
 /** The default number of versions {@link classifyEditionLineage} will walk
  *  between the head and the own edition before answering `depth-cap`. */
@@ -45,7 +45,7 @@ export interface EditionRef {
 
 /** A retained control edition. Only the rumor is read, and it is read
  *  defensively because retained history comes from relays. */
-export type EditionRecord = Pick<DecodedEvent, "rumor">;
+export type EditionRecord = Pick<DecodedEvent, "rumor"> & Partial<Pick<DecodedEvent, "author">>;
 
 /** Why a lineage could not be decided. Callers must treat every reason as
  *  "do nothing". */
@@ -104,44 +104,17 @@ export interface EditionChainOptions {
   maxDepth?: number;
 }
 
-const VERSION_TEXT = /^[1-9][0-9]*$/;
-
 interface ReadEdition {
   version: number;
   prevHash?: string;
   content: string;
-  vsk: number;
+  hash: string;
 }
 
 /** Tolerant reader for one retained record of the entity `eid`; never throws. */
 function readEdition(record: EditionRecord, eid: string): ReadEdition | undefined {
-  const rumor = record?.rumor;
-  if (!rumor || typeof rumor.content !== "string" || !Array.isArray(rumor.tags)) return undefined;
-  if (!rumor.tags.every((t) => Array.isArray(t) && t.every((v) => typeof v === "string"))) return undefined;
-  const tag = (name: string) => rumor.tags.find((t) => t[0] === name)?.[1];
-  if (rumor.kind !== 3308 || tag("eid")?.toLowerCase() !== eid.toLowerCase()) return undefined;
-  const versionText = tag("ev") ?? "1";
-  if (!VERSION_TEXT.test(versionText)) return undefined;
-  const version = Number(versionText);
-  if (!Number.isSafeInteger(version)) return undefined;
-  const prevHash = tag("ep");
-  if (prevHash !== undefined && !isHexKey(prevHash)) return undefined;
-  return { version, prevHash, content: rumor.content, vsk: Number(tag("vsk") ?? 0) };
-}
-
-/** Recompute an edition's hash from what it actually carries; undefined if it cannot be hashed. */
-function hashOf(edition: ReadEdition, eid: string): string | undefined {
-  try {
-    return computeEditionHash({
-      vsk: edition.vsk,
-      eid,
-      version: edition.version,
-      prevHash: edition.prevHash,
-      content: edition.content,
-    }).toLowerCase();
-  } catch {
-    return undefined;
-  }
+  const wire = readEditionWire(record);
+  return wire?.eid === eid.toLowerCase() ? { ...wire, content: record.rumor.content } : undefined;
 }
 
 function validRef(ref: EditionRef): boolean {
@@ -199,11 +172,9 @@ export function classifyEditionLineage(
     for (const record of retained) {
       const read = readEdition(record, head.eid);
       if (!read) continue;
-      const hash = hashOf(read, head.eid);
-      if (!hash) continue;
       let hashes = byVersion.get(read.version);
       if (!hashes) byVersion.set(read.version, hashes = new Map());
-      hashes.set(hash, read.prevHash?.toLowerCase());
+      hashes.set(read.hash, read.prevHash);
     }
   } catch {
     return unknown("malformed");
@@ -261,11 +232,9 @@ export function walkEditionChain(
     for (const record of retained) {
       const read = readEdition(record, head.eid);
       if (!read) continue;
-      const hash = hashOf(read, head.eid);
-      if (!hash) continue;
       let hashes = byVersion.get(read.version);
       if (!hashes) byVersion.set(read.version, hashes = new Map());
-      hashes.set(hash, read);
+      hashes.set(read.hash, read);
     }
 
     const links: EditionChainLink[] = [];
@@ -315,7 +284,7 @@ export function editionAdditions<T>(
     for (const record of retained) {
       const candidate = readEdition(record, eid);
       if (!candidate || candidate.version !== read.version - 1) continue;
-      if (hashOf(candidate, eid) !== read.prevHash.toLowerCase()) continue;
+      if (candidate.hash !== read.prevHash) continue;
       const before = parse(candidate.content);
       if (!before) continue;
       const known = new Set(before.map(key));

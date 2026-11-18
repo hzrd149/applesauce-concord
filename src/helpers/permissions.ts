@@ -1,11 +1,12 @@
 // CORD-04 permission / roster resolution.
 
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { grantLocator } from "./crypto.ts";
+import { editionBinding, grantLocator } from "./crypto.ts";
 import { PERM, VSK } from "../types.ts";
 import type { CommunityState, PermName, Role } from "../types.ts";
 import { resolveEditionPin } from "./editions.ts";
 import { stateTargetSupportReady } from "./authority-support.ts";
+import { resolveChannelPermissions } from "./channel-permissions.ts";
 
 /** Parse a role's permission bits from their decimal string form, defaulting to
  *  no bits when the value is unparseable — a malformed role confers nothing
@@ -43,6 +44,8 @@ export interface Standing {
   permissions: bigint;
   /** lowest (highest-authority) position among held roles; owner is 0 */
   position: number;
+  /** Highest v2 Role's key; numeric positions are not used for v2 authority. */
+  rank?: string;
   /** True only for the community owner, whose authority is proven by the
    *  community_id itself (CORD-02) rather than by any role. */
   isOwner: boolean;
@@ -51,6 +54,15 @@ export interface Standing {
 }
 
 const ROLELESS_POSITION = 0xffffffff;
+
+/** Compare verified v2 ranks bytewise and legacy ranks numerically, with owner first and roleless last. */
+export function compareRanks(a: number | string, b: number | string): number {
+  if (a === b) return 0;
+  if (a === 0 || b === ROLELESS_POSITION) return -1;
+  if (b === 0 || a === ROLELESS_POSITION) return 1;
+  if (typeof a !== typeof b) return typeof a === "number" ? -1 : 1;
+  return a < b ? -1 : 1;
+}
 
 /**
  * Resolve a member's standing from the folded roster.
@@ -61,29 +73,31 @@ export function resolveStanding(
   owner: string,
   roles: Map<string, Role>,
   grants: Map<string, string[]>,
+  everyone: bigint = 0n,
 ): Standing {
   if (member === owner) {
-    let all = 0n;
-    for (const p of Object.values(PERM)) all |= p;
-    return { permissions: all, position: 0, isOwner: true, roleIds: [] };
+    return { permissions: (1n << 64n) - 1n, position: 0, isOwner: true, roleIds: grants.get(member) ?? [] };
   }
   const roleIds = grants.get(member) ?? [];
-  let permissions = 0n;
+  let permissions = everyone;
   let position = ROLELESS_POSITION;
+  let rank: string | undefined;
   for (const id of roleIds) {
     const role = roles.get(id);
     if (!role || role.deleted) continue; // a deleted role confers nothing
     permissions |= parsePermissions(role.permissions);
-    if (role.position < position) position = role.position;
+    if (role.position !== undefined && role.position < position) position = role.position;
+    if (role.rank !== undefined && (rank === undefined || role.rank < rank)) rank = role.rank;
   }
-  return { permissions, position, isOwner: false, roleIds };
+  return { permissions, position, ...(rank !== undefined ? { rank } : {}), isOwner: false, roleIds };
 }
 
 /** Actor may act on target: holds the bit AND strictly outranks the target. */
 export function canActOn(actor: Standing, target: Standing, required: bigint): boolean {
+  if (target.isOwner) return false;
   if (actor.isOwner) return true;
   if (!hasPerm(actor.permissions, required)) return false;
-  return actor.position < target.position;
+  return compareRanks(actor.rank ?? actor.position, target.rank ?? target.position) < 0;
 }
 
 /** CORD-04 §§1–5: only the verified, currently supported roster conveys authority. */
@@ -93,14 +107,60 @@ function currentStanding(state: CommunityState, roles: Map<string, Role>, member
     return undefined;
   }
   const eid = grantLocator(hexToBytes(state.material.community_id), member);
-  if (verification.suspended.has(eid) || verification.heads.get(eid)?.vsk !== VSK.GRANT) return undefined;
+  if (
+    verification.suspended.has(eid) ||
+    (!state.everyone && verification.heads.get(eid)?.vsk !== VSK.GRANT)
+  ) return undefined;
   const supported = new Map<string, Role>();
   for (const id of state.grants.get(member) ?? []) {
-    if (verification.suspended.has(id) || verification.heads.get(id)?.vsk !== VSK.ROLE) continue;
+    if (
+      verification.suspended.has(id) ||
+      verification.heads.get(id)?.vsk !== (state.everyone ? VSK.ROLE_V2 : VSK.ROLE)
+    ) continue;
     const role = roles.get(id);
     if (role) supported.set(id, role);
   }
-  return resolveStanding(member, state.material.owner, supported, state.grants);
+  const everyone = state.everyone && verification.activation &&
+      !verification.suspended.has(verification.activation.witness.eid)
+    ? parsePermissions(state.everyone.permissions)
+    : 0n;
+  return resolveStanding(member, state.material.owner, supported, state.grants, everyone);
+}
+
+/** Resolve the current channel policy, separately from possession of the decryption or writer key (CORD-04 §8). */
+export function communityChannelPermissions(
+  state: CommunityState,
+  channelId: string,
+  member: string,
+): bigint | undefined {
+  const current = state.channels.find((channel) => channel.channel_id === channelId);
+  if (!current || state.banlist.has(member)) return;
+  const roles = new Map(state.roles.map((role) => [role.role_id, role]));
+  if (!state.everyone) {
+    const standing = resolveStanding(member, state.material.owner, roles, state.grants);
+    const mayRead = !current.private || member === state.material.owner ||
+      standing.roleIds.some((id) => roles.get(id)?.scope?.channel_id === channelId && !roles.get(id)?.deleted);
+    return standing.permissions | (mayRead
+      ? PERM.VIEW_CHANNEL | PERM.SEND_MESSAGES |
+        PERM.SEND_IN_THREADS | PERM.ATTACH_FILES | PERM.ADD_REACTIONS | PERM.READ_MESSAGE_HISTORY
+      : 0n);
+  }
+  const scope = state.channelSync?.get(channelId) ?? channelId;
+  if (
+    !state.channelOverwrites || !state.channelSync || state.suspendedChannelPolicy?.has(channelId) ||
+    state.suspendedChannelPolicy?.has(scope) || state.controlVerification?.suspended.has(channelId)
+  ) return;
+  const standing = currentStanding(state, roles, member);
+  return resolveChannelPermissions({
+    member,
+    owner: state.material.owner,
+    private: current.private,
+    creator: current.private && typeof current.creator === "string" ? current.creator : undefined,
+    serverPermissions: standing?.permissions,
+    roleIds: standing?.roleIds.filter((id) => roles.has(id) && !roles.get(id)?.deleted) ?? [],
+    scope,
+    overwrites: state.channelOverwrites.get(scope) ?? [],
+  });
 }
 
 /** Whether a member currently has any Control Plane staff bit through verified,
@@ -173,7 +233,18 @@ export function vacVerifier(
       const verification = state.controlVerification;
       if (!verification || verification.communityId !== state.material.community_id) return false;
       const eid = grantLocator(hexToBytes(state.material.community_id), rotator);
-      if (vac[0]?.toLowerCase() !== eid) return false;
+      if (
+        vac[0]?.toLowerCase() !== eid || !/^[1-9][0-9]*$/.test(vac[1]) ||
+        !/^[0-9a-f]{64}$/i.test(vac[2])
+      ) return false;
+      if (state.everyone) {
+        const grant = verification.heads.get(eid);
+        if (!grant || grant.vsk !== VSK.GRANT || verification.suspended.has(eid)) return false;
+        const floor = BigInt(vac[1]);
+        const version = BigInt(grant.version);
+        return (version > floor || (version === floor && grant.hash === vac[2].toLowerCase())) &&
+          refoundAuthority(state, requiredPerm, actionTarget)(rotator);
+      }
       const history = (verification.grantHistory.get(eid) ?? []).filter((entry) => {
         if (
           entry.vsk !== VSK.GRANT || entry.eid !== eid || entry.member !== rotator ||
@@ -186,7 +257,14 @@ export function vacVerifier(
           "role_ids" in body && Array.isArray(body.role_ids) &&
           body.role_ids.every((id: unknown) => typeof id === "string");
       });
-      if (resolveEditionPin(history.map((entry) => entry.edition), vac).kind !== "matched") return false;
+      if (
+        resolveEditionPin(
+          history.map((entry) => entry.edition),
+          vac,
+          editionBinding(hexToBytes(state.material.community_id)),
+        )
+          .kind !== "matched"
+      ) return false;
       return refoundAuthority(state, requiredPerm, actionTarget)(rotator);
     } catch {
       // Malformed caller evidence must park this action, never abort a fold.

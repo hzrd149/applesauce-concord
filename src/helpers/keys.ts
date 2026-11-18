@@ -85,11 +85,12 @@ export function classifyRotationAuthority(
   owner: string,
   controlEditions: Iterable<DecodedEvent>,
   isCurrentlyAuthorized: (rotator: string, vac: EditionPin) => boolean,
-  opts: { mismatchExhausted?: boolean } = {},
+  opts: { mismatchExhausted?: boolean; settledCitation?: boolean; editionBinding?: string } = {},
 ): RotationAuthorityOutcome {
   if (rotator === owner) return vac === undefined ? { kind: "eligible" } : { kind: "malformed" };
   if (!vac) return { kind: "malformed" };
-  const citation = resolveEditionPin(controlEditions, vac);
+  if (opts.settledCitation && isCurrentlyAuthorized(rotator, vac)) return { kind: "eligible" };
+  const citation = resolveEditionPin(controlEditions, vac, opts.editionBinding);
   if (citation.kind === "mismatch" && opts.mismatchExhausted) {
     return { kind: "rejected", reason: "citation-mismatch" };
   }
@@ -409,6 +410,8 @@ export async function wrapForTarget(
     ephemeralSk?: Uint8Array;
     assertCurrent?: () => void;
     messageExpiration?: number;
+    /** Restricted chat signs at a verified writer address but uses the channel read conversation key. */
+    channelRoute?: { address: string; signingKey: Uint8Array; convKey: Uint8Array };
   } = {},
 ): Promise<{ wrap: NostrEvent; rumorId: string; key: GroupKey }> {
   // CORD-02 §5/§9: plane policy is fixed; generic CORD-01 builders remain flexible.
@@ -416,7 +419,8 @@ export async function wrapForTarget(
   if (opts.plaintext !== undefined && opts.plaintext !== plaintext) {
     throw new Error(`invalid seal type for ${target.plane} plane`);
   }
-  const key = planeKeyFor(keys, target);
+  const route = target.plane === "channel" ? opts.channelRoute : undefined;
+  const key = route ? { pk: route.address, sk: route.signingKey, convKey: route.convKey } : planeKeyFor(keys, target);
   // CORD-02 §4: keep the bind-time created_at only when it was stamped together with a valid
   // `ms` tag (one clock read), so created_at * 1000 + ms is the true send time; any other
   // rumor is stamped at wrap time. Build the rumor first so we can return its id, then seal +
@@ -597,6 +601,10 @@ export async function buildRefounding(
   if (JSON.stringify(coordinate(opts.state.material)) !== JSON.stringify(coordinate(material))) {
     throw new Error("refounding state does not match current material");
   }
+  if (
+    opts.state.controlVerification?.incomplete ||
+    (opts.state.controlVerification?.activation && opts.state.controlVerification.suspended.size > 0)
+  ) throw new Error("refounding aborted: unresolved Control evidence");
   if (!refoundAuthority(opts.state)(opts.self) || !vacVerifier(opts.state, PERM.BAN)(opts.self, opts.vac)) {
     throw new Error("missing current verified refounding authority");
   }

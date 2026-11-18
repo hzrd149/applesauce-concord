@@ -431,7 +431,14 @@ export class BanlistWriter {
       const edition: EditionRef = {
         eid,
         version,
-        hash: computeEditionHash({ vsk: VSK.BANLIST, eid, version, prevHash: head.hash, content: text }),
+        hash: computeEditionHash({
+          vsk: VSK.BANLIST,
+          eid,
+          version,
+          prevHash: head.hash,
+          content: text,
+          signer: host.state().everyone ? host.self : undefined,
+        }),
         prevHash: head.hash,
       };
       for (const member of members) this.record(member, "ban", seqs.get(member) ?? 0, edition, epoch);
@@ -532,7 +539,14 @@ export class BanlistWriter {
       return {
         eid,
         version,
-        hash: computeEditionHash({ vsk: VSK.BANLIST, eid, version, prevHash: head?.hash, content }),
+        hash: computeEditionHash({
+          vsk: VSK.BANLIST,
+          eid,
+          version,
+          prevHash: head?.hash,
+          content,
+          signer: host.state().everyone ? host.self : undefined,
+        }),
         prevHash: head?.hash,
       };
     }

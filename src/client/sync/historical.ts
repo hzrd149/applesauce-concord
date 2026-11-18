@@ -173,6 +173,8 @@ export function controlFloors(verification: ControlVerification): VerifiedContro
     ...verification.heads.values(),
     ...verification.removals.values(),
     ...[...verification.grantHistory.values()].flat(),
+    ...(verification.activation ? [verification.activation.witness] : []),
+    ...(verification.compactionSupport ?? []),
   ];
 }
 
@@ -193,6 +195,9 @@ export function continuingControlVerification(
       heads: new Map([...previous.heads].filter(([, head]) => supported(head))),
       removals: new Map([...previous.removals].filter(([, head]) => supported(head))),
       grantHistory: new Map([...previous.grantHistory].map(([id, heads]) => [id, heads.filter(supported)])),
+      activation: previous.activation && supported(previous.activation.witness) ? previous.activation : undefined,
+      compactionSupport: previous.compactionSupport?.filter(supported),
+      writerLedgers: undefined, // rebuild address windows only from evidence on the surviving branch
       pending: [],
       suspended: new Set(),
     },
@@ -223,6 +228,10 @@ export function mergeControlVerification(
     heads: merge(observed.heads, tracked.heads),
     removals: merge(observed.removals, tracked.removals),
     grantHistory,
+    activation: tracked.activation ?? observed.activation,
+    compactionSupport: [...new Map(
+      [...(observed.compactionSupport ?? []), ...(tracked.compactionSupport ?? [])].map((head) => [head.hash, head]),
+    ).values()],
   };
 }
 

@@ -24,7 +24,7 @@ import {
   type EditionRef,
   walkEditionChain,
 } from "./edition-lineage.ts";
-import { computeEditionHash } from "./editions.ts";
+import { readEditionWire } from "./edition-wire.ts";
 
 /** Input to {@link planBanlistReHeal}. */
 export interface BanlistReHealInput {
@@ -71,13 +71,8 @@ interface Candidate {
 
 /** The own edition ref a retained record denotes, or undefined when it cannot be hashed. */
 function refOf(record: DecodedEvent, eid: string): EditionRef | undefined {
-  const tag = (name: string) => record.rumor.tags.find((t) => t[0] === name)?.[1];
-  const version = Number(tag("ev") ?? "1");
-  const prevHash = tag("ep");
-  if (!Number.isSafeInteger(version) || version < 1) return undefined;
-  if (prevHash !== undefined && !isHexKey(prevHash)) return undefined;
-  const hash = computeEditionHash({ vsk: VSK.BANLIST, eid, version, prevHash, content: record.rumor.content });
-  return { eid, version, hash, ...(prevHash ? { prevHash } : {}) };
+  const wire = readEditionWire(record);
+  return wire?.eid === eid && wire.vsk === VSK.BANLIST && wire.version > 0 ? wire : undefined;
 }
 
 /**

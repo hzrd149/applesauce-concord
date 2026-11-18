@@ -22,7 +22,8 @@ export function stateTargetSupportReady(state: CommunityState, member: string): 
     !verification.suspended.has(eid) && (ids === undefined || verification.heads.get(eid)?.vsk === VSK.GRANT),
     ids,
     (id) =>
-      !verification.suspended.has(id) && verification.heads.get(id)?.vsk === VSK.ROLE &&
-      state.roles.some((role) => role.role_id === id),
+      !verification.suspended.has(id) &&
+      (!!state.everyone ||
+        (verification.heads.get(id)?.vsk === VSK.ROLE && state.roles.some((role) => role.role_id === id))),
   );
 }

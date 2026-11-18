@@ -5,15 +5,20 @@ import type { EventOperation } from "applesauce-core/factories";
 import { modifyPublicTags } from "applesauce-core/operations";
 import { addNameValueTag, setSingletonTag } from "applesauce-core/operations/tag/common";
 import type { EditionInput } from "../helpers/editions.ts";
+import { hexToBytes } from "@noble/hashes/utils.js";
+import { editionBinding } from "../helpers/crypto.ts";
 
 /** Fill an edition rumor's content + edition-machinery tags (CORD-04). */
 export function includeEdition(input: EditionInput): EventOperation {
+  if (input.vsk >= 13 && !input.communityId) throw new Error("this edition kind requires a community binding");
   const tags = modifyPublicTags(
     setSingletonTag(["vsk", String(input.vsk)]),
     setSingletonTag(["eid", input.eid]),
     setSingletonTag(["ev", String(input.version)]),
     input.prevHash ? setSingletonTag(["ep", input.prevHash]) : undefined,
     input.vac ? addNameValueTag(["vac", ...input.vac], false) : undefined,
+    input.communityId ? setSingletonTag(["eh", "2"]) : undefined,
+    input.communityId ? setSingletonTag(["eb", editionBinding(hexToBytes(input.communityId))]) : undefined,
   );
   return async (draft) => ({ ...(await tags(draft)), content: input.content });
 }
