@@ -11,6 +11,7 @@ import {
   BehaviorSubject,
   combineLatest,
   distinctUntilChanged,
+  filter,
   lastValueFrom,
   map,
   type Observable,
@@ -41,6 +42,7 @@ import type { PublishOptions, RelayAuthHandler, RelayPool } from "applesauce-rel
 
 import { logger } from "../logger.ts";
 import { DutyScope } from "./runtime/lifecycle.ts";
+import { metadataRelays } from "./state/metadata-relays.ts";
 import { assertBaseRotationSupported } from "../helpers/keys.ts";
 import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
 import { CommunityExpiration, type ConcordPurgeScheduleOptions, openEach } from "./channels/expiration-purge.ts";
@@ -61,6 +63,7 @@ import {
   inboxRelaysFrom,
   inviteDeliveryRelays,
   RELAY_LIST_KIND,
+  sameRelaySet,
 } from "../helpers/relays.ts";
 import {
   addChannelKey,
@@ -363,6 +366,9 @@ export class ConcordCommunity {
   readonly connected$: Observable<boolean>;
   /** A flat snapshot of the community's status, for UI to react to as one value. */
   readonly status$: Observable<ConcordCommunityStatus>;
+  /** The relays this community currently dials: its protocol relays (or the client defaults)
+   *  merged with `extraRelays` and session-local migration overlap; never written into content. */
+  readonly relays$: Observable<string[]>;
 
   /** Every action that requires authority — metadata, channels, roles, members,
    *  invites, refounding, dissolution — as one intent-shaped surface. This is the
@@ -416,10 +422,9 @@ export class ConcordCommunity {
   private readonly onInviteCreated?: (invite: ConcordInviteLink) => void | Promise<void>;
   private readonly onInviteRevoked?: (invite: ConcordInviteLink) => void | Promise<void>;
   private readonly onRefounded?: (communityId: string) => void;
-  /** The RAW `extraRelays` option, kept unresolved so {@link spawnPrivateChannel}
-   *  can pass it through to each sub-engine's OWN holder rather than a resolved
-   *  snapshot (D-13) — the sub-engine must stay reactive to its own subscription. */
-  private readonly extraRelaysOption?: ExtraRelaysOption;
+  /** Session-local overlap keeps lagging peers reachable; never serialized into material. */
+  private readonly previousRelays = new Set<string>();
+  private readonly relayMirrors = new Set<string>();
   /** The per-engine transport-only extras holder (D-04) — merges into every
    *  network target this engine dials via {@link transport}; `relays()` itself
    *  is never touched. */
@@ -427,10 +432,7 @@ export class ConcordCommunity {
 
   /** The current key state; rolled forward on a Refounding. */
   private keys: ConcordKeys;
-  /** Emits whenever `this.keys.material.channels` mutates out-of-band (a Direct
-   *  Invite grant, a channel Rekey, a voluntary leave, or a fresh mint) — CHAN-06:
-   *  `channels$` combines this with the control-plane `channels` slice so its
-   *  `accessible` flag reacts to key-holding changes with no simultaneous fold. */
+  /** Emits on material changes, including channel-key deliveries and folded relay adoption. */
   private readonly materialChanged$ = new Subject<void>();
   /** Pin reads and the explicit replacement write (CORD-04 §7). */
   private readonly pinning: CommunityPins;
@@ -444,11 +446,8 @@ export class ConcordCommunity {
   private stateSub?: Subscription;
   private authorityNotificationQueued = false;
   private liveSub?: Subscription;
-  /** Reacts to every later `extraRelays` emission (D-08/D-09): re-opens the live
-   *  subscription once one already exists, so a no-op emission before `start()`
-   *  has ever gone live cannot prematurely open a socket, and a real later
-   *  change re-derives the merged set via `openLive()`'s own widened guard. */
-  private extrasSub: Subscription;
+  /** Reopens live subscriptions when the shared transport stream changes. */
+  private transportSub: Subscription;
   private liveAuthors = "";
   private readonly rotationDiagnostics = new Subject<RotationDiagnostic>();
   /** Rotation decisions for this community's root and for every private channel it spawns,
@@ -522,7 +521,6 @@ export class ConcordCommunity {
     this.onInviteCreated = options.onInviteCreated;
     this.onInviteRevoked = options.onInviteRevoked;
     this.onRefounded = options.onRefounded;
-    this.extraRelaysOption = options.extraRelays;
     // Seed extras before deriving status observables. If construction fails,
     // release this subscription only: the rest of the instance may be uninitialized.
     this.extras = new ExtraRelays(options.extraRelays);
@@ -568,12 +566,21 @@ export class ConcordCommunity {
         distinctUntilChanged(sameSet),
       );
 
-      // Reactive (D-08): switchMap over the extras holder's relays$ so a later
-      // extraRelays emission re-derives connected$, rather than freezing at a
-      // construction-time snapshot. Routes its merge through transport() (not
-      // the switchMap's own emitted value) so it stays the class's one literal
-      // merge point (D-04).
-      this.connected$ = this.extras.relays$.pipe(switchMap(() => connectedRelays$(this.pool, this.transport())));
+      // The epoch covers a Refounding's new relay set; materialChanged$ covers other material writes.
+      this.relays$ = combineLatest([
+        this.extras.relays$,
+        this.epoch$,
+        this.materialChanged$.pipe(startWith(undefined)),
+      ]).pipe(
+        map(() => this.transport()),
+        distinctUntilChanged(sameRelaySet),
+        takeUntil(this.disposed$),
+        shareReplay({ bufferSize: 1, refCount: true }),
+      );
+      this.connected$ = this.relays$.pipe(
+        switchMap((relays) => connectedRelays$(this.pool, relays)),
+        takeUntil(this.disposed$),
+      );
       this.status$ = combineLatest({
         phase: this.phase$,
         epoch: this.epoch$,
@@ -588,6 +595,7 @@ export class ConcordCommunity {
         distinctUntilChanged(
           (a, b) => a.phase === b.phase && a.epoch === b.epoch && a.connected === b.connected && a.error === b.error,
         ),
+        takeUntil(this.disposed$),
         shareReplay(1),
       );
 
@@ -731,9 +739,16 @@ export class ConcordCommunity {
       // synchronously at construction (even with no `extraRelays` configured), and
       // an unguarded subscribe would open the live socket here, before `start()`
       // ever runs (a timing regression D-14's byte-identical requirement forbids).
-      this.extrasSub = this.extras.relays$.subscribe(() => {
+      this.transportSub = this.relays$.subscribe(() => {
         if (!this.disposed && !this.sealed && this.liveSub) this.openLive();
       });
+      combineLatest([this.metadata$, this.phase$]).pipe(
+        // Never replace material underneath the epoch walk's commit guard.
+        filter(([, phase]) => phase === "live"),
+        map(([metadata]) => metadataRelays(metadata?.relays)),
+        filter((relays): relays is string[] => relays !== undefined),
+        takeUntil(this.disposed$),
+      ).subscribe((relays) => this.adoptMetadataRelays(relays));
     } catch (err) {
       this.extras.dispose();
       throw err;
@@ -1005,7 +1020,7 @@ export class ConcordCommunity {
     this.syncCancelled.complete();
     this.stateSub?.unsubscribe();
     this.liveSub?.unsubscribe();
-    this.extrasSub.unsubscribe();
+    this.transportSub.unsubscribe();
     this.extras.dispose();
     this.rotation.dispose();
     this.rotationDiagnostics.complete();
@@ -1350,7 +1365,13 @@ export class ConcordCommunity {
         await this.terminalWrite;
       }
     } else if (this.sealed && !await this.pinning.isHistoricalSelfDelete(info, decoded.rumor)) return;
-    if (info.type === "control") this.controlHistory.set(decoded.author + ":" + decoded.rumor.id, decoded);
+    if (info.type === "control") {
+      const id = decoded.author + ":" + decoded.rumor.id;
+      const fresh = !this.controlHistory.has(id);
+      this.controlHistory.set(id, decoded);
+      // A relay change may be folded before the rest of a sync's Control history arrives.
+      if (fresh) this.mirrorControlWrap(decoded, [...this.relayMirrors]);
+    }
     if (info.type === "channel") {
       const epoch = info.epoch ?? channelEpochOf(this.keys, info.channelId!);
       // CORD-03 §3: drop any rumor whose channel/epoch binding doesn't match the
@@ -1374,12 +1395,41 @@ export class ConcordCommunity {
   }
 
   /** The merged transport target for this community: {@link relays}'s protocol
-   *  set unioned with the current extras snapshot (D-04) — the ONLY merge point
+   *  set unioned with extras and session-local migration overlap — the ONLY merge point
    *  in this class. `relays()` is the community's protocol relay set and is the
    *  only thing ever written into published content; `transport()` is the
    *  network target set and is never written anywhere. */
   private transport(): string[] {
-    return this.extras.merge(this.relays());
+    const current = this.extras.merge(this.relays());
+    return this.previousRelays.size ? mergeRelaySets(current, [...this.previousRelays]) : current;
+  }
+
+  /** CORD-02 §6, §8: the verified fold owns relay snapshots; overlap is transport-only. */
+  private adoptMetadataRelays(relays: string[]): void {
+    if (this.disposed || this.sealed || sameRelaySet(relays, this.material.relays)) return;
+    const previous = this.relays();
+    for (const relay of previous) this.previousRelays.add(relay);
+    const added = relays.filter((relay) => !previous.includes(relay));
+    for (const relay of added) this.relayMirrors.add(relay);
+    this.keys = { ...this.keys, material: { ...this.material, relays } };
+    // Include verified history so new invites/devices can bootstrap on the adopted set.
+    for (const decoded of this.controlHistory.values()) this.mirrorControlWrap(decoded, added);
+    this.persistMaterialInBackground(this.material);
+    this.materialChanged$.next();
+  }
+
+  /** CORD-02 §6: rebroadcast retained, verified Control wraps without re-signing rumors. */
+  private mirrorControlWrap(decoded: DecodedEvent, relays: string[]): void {
+    if (!relays.length || this.disposed || this.sealed) return;
+    const wrap = this.eventStore.getEvent(decoded.wrapId);
+    if (!wrap) return;
+    reportUnacknowledgedPublish(
+      "relay-migration",
+      Promise.resolve().then(() =>
+        this.disposed || this.sealed ? [] : this.pool.publish(relays, wrap, this.streamPublishOptions(wrap))
+      ),
+      (error) => this.diagnostics.report({ stage: "plane-publish", plane: "control", error }),
+    );
   }
 
   /** Builds the context one sync pass runs against, snapshotting the merged transport set
@@ -1564,6 +1614,7 @@ export class ConcordCommunity {
   /** Starts the sub-engine for one private channel we hold a key for, wiring its authority
    *  predicates and key-persistence callbacks back into this community. */
   private spawnPrivateChannel(channelKey: ChannelKey): void {
+    const protocolRelays = () => this.relays();
     const currentState = (): CommunityState => this.state$.value;
     const self = this.pubkey;
     const engine = new ConcordPrivateChannel({
@@ -1580,10 +1631,11 @@ export class ConcordCommunity {
       bans: this.banlist$,
       canManageMetadata: this.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),
       canModerate: this.state$.pipe(map((state) => moderationAuthority(state))),
-      relays: this.relays(),
-      // Pass the ORIGINAL (unresolved) option through — not a resolved snapshot
-      // (D-13) — so the sub-engine builds its own holder and stays reactive.
-      extraRelays: this.extraRelaysOption,
+      get relays() {
+        return protocolRelays();
+      },
+      // Follow the parent's complete reactive transport, including migration overlap.
+      transportRelays: this.relays$,
       logger: this.log.extend("channel").extend(channelKey.id.slice(0, 8)),
       rotationDiagnostics: this.rotationDiagnostics,
       authorityChanges: this.state$,

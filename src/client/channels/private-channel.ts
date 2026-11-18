@@ -93,6 +93,9 @@ export interface ConcordPrivateChannelOptions {
    *  shape of relay-target strings and `pool.status$` lookup keys for that
    *  configuration. */
   extraRelays?: ExtraRelaysOption;
+  /** Parent-owned resolved transport, including relay migration overlap. When supplied,
+   * overrides the standalone `relays`/`extraRelays` transport merge. */
+  transportRelays?: Observable<string[]>;
   /** May `rotator` rotate this channel at all — holds `MANAGE_CHANNELS` (CORD-04).
    *  Gates adoption and validity. */
   isAuthorized: (rotator: string) => boolean;
@@ -209,7 +212,7 @@ export class ConcordPrivateChannel {
     );
     // Seed extras before deriving status observables. If construction fails,
     // release this subscription only: the rest of the instance may be uninitialized.
-    this.extras = new ExtraRelays(options.extraRelays);
+    this.extras = new ExtraRelays(options.transportRelays ?? options.extraRelays);
     // Phase 17 RESID-01 mirrors the community boundary: per-relay AUTH failures
     // remain on the operation and structured `:auth` diagnostic paths. They
     // never enter fatal lifecycle UI state and therefore need no recovery latch.
@@ -459,7 +462,7 @@ export class ConcordPrivateChannel {
    *  for network targets only (pool subscription/request/publish, auth), never
    *  for anything written into signed or published content. */
   private transport(): string[] {
-    return this.extras.merge(this.opts.relays);
+    return this.opts.transportRelays ? this.extras.current : this.extras.merge(this.opts.relays);
   }
 
   /** Builds the context each sync pass runs against, snapshotting the community material

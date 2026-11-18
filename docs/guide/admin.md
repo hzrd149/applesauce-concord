@@ -7,6 +7,22 @@ action, and the key rotations that actually cut someone off.
 It assumes you have a running community from the [client](./client) and know the vocabulary from [concepts](./concepts).
 Full signatures live in the [JSR API docs](https://jsr.io/@applesauce/concord/doc).
 
+## Changing relays
+
+`community.admin.editMetadata({ relays })` publishes a relay change that members adopt automatically after folding it.
+Connection status and public/private channel subscriptions follow the new set. Readers consider the first five distinct
+entries and discard unsafe URLs; an unusable or empty list leaves the current set intact.
+
+Subscribe to `community.relays$` to display the relays this device currently uses.
+
+The adopted relays are saved in the membership snapshot and used in new invite bundles. Publish the updated Community
+List with `client.saveCommunityList()`, or enable `autoSaveCommunityList`, to share that snapshot with your other
+devices.
+
+During the current session, previous relays remain additional read/write targets so lagging members can receive the
+change and subsequent messages. The client attempts to rebroadcast retained Control history for fresh-device bootstrap;
+this does not migrate old chat history. Existing invite links keep their published bootstrap snapshots.
+
 ## Permissions
 
 Authority is rooted at the community owner. Every authority action is a signed edition on the Control Plane, and every
