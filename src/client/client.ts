@@ -947,7 +947,7 @@ export class ConcordClient {
           waitForAuth: true,
           onAuthRequired: this.userOnAuthRequired,
           // Let the relay suspend the network budget while the user approves AUTH;
-          // its separate, bounded authTimeout still limits an unanswered prompt.
+          // its separate, bounded AUTH deadline still limits an unanswered prompt.
           timeout: 10000,
         })
         .pipe(

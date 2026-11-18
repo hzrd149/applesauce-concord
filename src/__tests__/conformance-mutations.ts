@@ -3468,8 +3468,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["FORUM-05.reply-root-inheritance"],
     sites: [{
       file: "client/channels/messaging.ts",
-      find: "CommentFactory.create(parent, body)",
-      replace: "CommentFactory.create(parent.kind === 1111 ? { ...parent, kind: 9 } : parent, body)",
+      find: "CommentFactory.create(parent, body, { emojis })",
+      replace: "CommentFactory.create(parent.kind === 1111 ? { ...parent, kind: 9 } : parent, body, { emojis })",
     }],
     note:
       "A reply inherits its parent's uppercase root tags (CORD-03 §3); presenting a reply parent as a plain kind 9 message roots every deeper reply at its immediate parent instead of the thread root.",
