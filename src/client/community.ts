@@ -49,7 +49,7 @@ import { DutyScope } from "./runtime/lifecycle.ts";
 import { RekeyDecryptionCache, rekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import { metadataRelays } from "./state/metadata-relays.ts";
 import { assertBaseRotationSupported } from "../helpers/keys.ts";
-import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
+import { connectedRelays$, lookupRelayStatus, StreamSigners } from "./runtime/auth.ts";
 import { CommunityExpiration, type ConcordPurgeScheduleOptions, openEach } from "./channels/expiration-purge.ts";
 import { addWrap, createReceiveDecoder, decodeReceivedWrap, verifyReceiveEnvelope } from "./sync/receive.ts";
 import {
@@ -4454,14 +4454,18 @@ export class ConcordCommunity {
     }
   }
 
-  private async onWrap(event: NostrEvent): Promise<void> {
-    if (this.disposed) return;
+  private resumeOwedPublicWriterOrigin(event: NostrEvent): void {
     const owed = this.owedPublicWriterOrigins.get(event.id);
     if (owed && !owed.arrival && event.pubkey === owed.address && verifyReceiveEnvelope(event)) {
       owed.arrival = structuredClone(event);
       this.publicWriterReviewVersion.delete(owed.channelId);
       this.reviewPublicWriterSources(owed.channelId);
     }
+  }
+
+  private async onWrap(event: NostrEvent): Promise<void> {
+    if (this.disposed) return;
+    this.resumeOwedPublicWriterOrigin(event);
     const decode = createReceiveDecoder();
     const info = this.readablePlane(event.pubkey);
     if (!info) return;
@@ -4848,7 +4852,21 @@ export class ConcordCommunity {
         waitForAuth,
         onAuthRequired: this.signers.onAuthRequired,
       })
-      .subscribe((event) => this.liveReceive.ingest(event as NostrEvent));
+      .subscribe((event) => {
+        this.resumeOwedPublicWriterOrigin(event as NostrEvent);
+        this.liveReceive.ingest(event as NostrEvent);
+      });
+    let connected = new Set<string>();
+    this.liveSub.add(this.pool.status$.subscribe((statuses) => {
+      const next = new Set(targets.filter((url) => lookupRelayStatus(statuses, url)?.connected));
+      const recovered = [...next].some((url) => !connected.has(url));
+      connected = next;
+      if (!recovered || !this.owedPublicWriterOrigins.size) return;
+      for (const id of new Set([...this.owedPublicWriterOrigins.values()].map(({ channelId }) => channelId))) {
+        this.publicWriterReviewVersion.delete(id);
+        this.reviewPublicWriterSources(id);
+      }
+    }));
     this.log("live subscription open targets=%d", targets.length);
   }
 

@@ -7,7 +7,7 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/
 import { EventMemory, EventStore } from "applesauce-core";
 import { getEventHash, type NostrEvent } from "applesauce-core/helpers/event";
 import { type Filter, matchFilter } from "applesauce-core/helpers/filter";
-import type { RelayPool } from "applesauce-relay";
+import type { RelayPool, RelayStatus } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject, defer, EMPTY, filter, firstValueFrom, from, Subject, switchMap, take } from "rxjs";
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
@@ -33,9 +33,12 @@ function fakeNetwork() {
   const requested: Filter[] = [];
   const published: NostrEvent[] = [];
   const gates = new Map<string, BehaviorSubject<boolean>>();
+  const missing = new Set<string>();
+  const status$ = new Subject<Record<string, RelayStatus>>();
   const request = (filters: Filter[]) =>
     defer(() => {
       requested.push(...filters);
+      if (filters.some(({ ids }) => ids?.some((id) => missing.has(id)))) return EMPTY;
       const id = filters.flatMap((entry) => entry.ids ?? []).find((id) => gates.has(id));
       const gate = id === undefined ? undefined : gates.get(id);
       const read = () => from(db.getByFilters(filters));
@@ -56,7 +59,7 @@ function fakeNetwork() {
     live.next(event);
   };
   const pool = {
-    status$: new Subject(),
+    status$,
     relay: () => relay,
     request: (_relays: string[], filters: Filter[]) => request(filters),
     subscription: (_relays: string[], filters: Filter[]) =>
@@ -77,7 +80,22 @@ function fakeNetwork() {
       gate.complete();
     };
   };
-  return { db, pool, serve, accepts, requested, published, hold };
+  const reconnect = () => {
+    status$.next({});
+    status$.next({
+      [RELAY]: {
+        url: RELAY,
+        connected: true,
+        ready: true,
+        authenticated: false,
+        authenticatedAs: null,
+        authenticatedPubkeys: [],
+        authentications: {},
+        challenge: null,
+      },
+    });
+  };
+  return { db, pool, serve, accepts, requested, published, hold, missing, reconnect };
 }
 
 // CORD-04 §1 and CORD-02 Appendix A: build genesis and check the transition using
@@ -525,6 +543,38 @@ describe("Roles v2 community workflows", () => {
         release();
       }
       await waitFor(async () => !await shows(reader, f.general, "Writer post after the departure time"));
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("retries an owed exact take-back when a relay recovers without sending the old post", async () => {
+    const f = await fixture();
+    try {
+      const { community: owner } = await f.open(f.owner, f.initial);
+      await restrictGeneral(owner, f.general, f.memberPk);
+      const writer = minted(f.net.db, f.initial, f.general).find(({ entry }) => entry.root === 0)!;
+      const { community: poster } = await f.open(f.member, memberMaterial(f.initial));
+      const { community: reader } = await f.open(f.observer, memberMaterial(f.initial));
+      const leave = await wrapForTarget(
+        f.initialKeys,
+        { plane: "guestbook" },
+        f.member,
+        await JoinLeaveFactory.create("leave", { ms: Date.now() }),
+      );
+      const before = f.net.published.length;
+      await poster.sendMessage(f.general, "Remains visible until exact proof");
+      const post = f.net.published.slice(before).find(({ pubkey }) => pubkey === writer.entry.writer)!;
+      await waitFor(() => shows(reader, f.general, "Remains visible until exact proof"));
+      f.net.requested.length = 0;
+      f.net.missing.add(post.id);
+      f.net.serve(leave.wrap);
+      await waitFor(() => f.net.requested.some(({ ids }) => ids?.includes(post.id)));
+      await settle();
+      expect(await shows(reader, f.general, "Remains visible until exact proof")).toBe(true);
+      f.net.missing.delete(post.id);
+      f.net.reconnect();
+      await waitFor(async () => !await shows(reader, f.general, "Remains visible until exact proof"));
     } finally {
       await f.close();
     }

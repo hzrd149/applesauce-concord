@@ -3783,9 +3783,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-head-replaces-list"],
     sites: [{
       file: "helpers/control.ts",
-      find:
-        "  return [...byVersion.keys()].sort((a, b) => compareVersion(b, a)).map((version) => byVersion.get(version)!);",
-      replace: "  return [...byVersion.keys()].sort(compareVersion).map((version) => byVersion.get(version)!);",
+      find: "!head || compareVersion(e.version, head.version) > 0 ||",
+      replace: "!head || compareVersion(e.version, head.version) < 0 ||",
     }],
     note:
       "The fold takes the highest version and refuses to downgrade (CORD-04 §1); taking the lowest brings back a lifted ban and the whole stale list.",
