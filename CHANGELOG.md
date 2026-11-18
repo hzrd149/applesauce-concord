@@ -6,6 +6,8 @@
 
 - Community and channel `editMessage` and `replyToThread` accept custom emoji definitions, including thread reply
   drafts.
+- `ConcordCommunity.privateChannelStatus$` exposes sync, connection, epoch and error snapshots for spawned private
+  channels.
 - `ConcordCommunity.relays$` exposes the current transport relay set, including extra relays and migration overlap.
 - `decryptionCache` lets clients reuse decrypted Community and Invite Lists across sessions, with optional cache support
   on list casts and unlock helpers.
@@ -18,6 +20,7 @@
 - Direct Invite delivery now authenticates recipient relay lists and resolves equal-timestamp lists consistently before
   choosing inbox relays.
 - `ConcordClient.joinByLink()` now allows time for relay authentication approval without losing its network timeout.
+- Private-channel `status$` releases relay status observers on unsubscribe and disposal, including late subscriptions.
 - Communities now follow `admin.editMetadata({ relays })` reactively, updating persisted relay snapshots, new invite
   bundles, connection status, and public/private channel transport.
 - `communityListDirty$` no longer flags unchanged memberships restored at startup, while auto-save still recovers

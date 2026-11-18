@@ -152,6 +152,10 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `metadata$`: name, description, relays, icon, banner.
 - `channels$`: stable channel objects for the live channels. See [Messaging](./messaging).
 - `channelViews$`: channel metadata with an `accessible` flag (`false` for a private channel you hold no key for).
+- `privateChannelStatus$`: a map from channel id to sync phase, epoch, connection and error state for spawned
+  private-channel engines; use it for per-channel progress indicators independently of community sync. It starts empty
+  until channel metadata and keys spawn engines, not as a complete inventory of held keys. Entries disappear when
+  metadata is deleted or removed, or the key is dropped; the stream completes on disposal.
 - `roles$`, `grants$`, `members$`, `banlist$`: roles, role assignments, members and banned users.
 - `inviteLinks$`: live invite links; non-empty means the community is public.
 - `dissolved$`: whether the owner dissolved the community.
