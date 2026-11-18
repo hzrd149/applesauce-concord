@@ -275,7 +275,10 @@ export function validateChannelDelivery(
   const material = decodeChannelDelivery(plaintext, channelId, epoch, kind);
   if (!material) return;
   if (kind === "read" || kind === "history") {
-    if (!authority.canRead(recipient, channelId) || !authority.canRead(author, channelId)) return;
+    if (
+      !authority.canRead(recipient, channelId) ||
+      (!authority.canRead(author, channelId) && !authority.manages(author, channelId))
+    ) return;
     if (
       kind === "read" && (
         epoch < heldChannelEpoch || epoch - heldChannelEpoch > 1024 || epoch - reachedChannelEpoch > 1 ||

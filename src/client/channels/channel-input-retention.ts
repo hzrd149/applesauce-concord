@@ -57,6 +57,7 @@ interface FenceNotice {
 export class ChannelInputRetention {
   private readonly partitions = new Map<string, Partition>();
   private readonly stores = new WeakMap<ConcordRumorStore, Partition>();
+  private readonly writerDisplay = new WeakMap<ConcordRumorStore, (rumor: Rumor) => boolean>();
   private readonly dropping = new Map<string, Promise<void>>();
   private readonly cutoffs = new Map<string, Cutoff>();
   private readonly coordinates = new Map<string, number>();
@@ -123,6 +124,7 @@ export class ChannelInputRetention {
     decoded: DecodedEvent,
     info: PlaneInfo,
     accepted?: () => void,
+    recheckWriter?: () => boolean,
   ): Promise<boolean> {
     const partition = this.stores.get(store);
     if (!partition) return Promise.reject(new Error("Channel input store does not belong to this owner"));
@@ -135,7 +137,7 @@ export class ChannelInputRetention {
       (info.retiredAt !== undefined && rumor.created_at > info.retiredAt)
     ) return Promise.resolve(false);
     this.observe(rumor);
-    return partition.enqueue(() => partition.retain(rumor, author, accepted));
+    return partition.enqueue(() => partition.retain(rumor, author, accepted, recheckWriter));
   }
 
   /** Fence committed retirement cutoffs synchronously, then sweep affected rows. Pass only accepted descriptors.
@@ -263,7 +265,14 @@ export class ChannelInputRetention {
   /** Synchronous source gate for cached snapshots. Effect folds keep their own signed-expiry semantics. */
   visible(store: ConcordRumorStore, rumor: Rumor): boolean {
     this.observe(rumor);
-    return this.stores.get(store)?.visible(rumor) ?? false;
+    return this.stores.get(store)?.visible(rumor) === true && (this.writerDisplay.get(store)?.(rumor) ?? true);
+  }
+
+  /** A reversible writer-policy projection for already loaded Chat. Does not authorize persistence or raw diagnostics. */
+  setWriterDisplayFence(store: ConcordRumorStore, permits?: (rumor: Rumor) => boolean): void {
+    if (!this.stores.has(store)) throw new Error("Channel input store does not belong to this owner");
+    if (permits) this.writerDisplay.set(store, permits);
+    else this.writerDisplay.delete(store);
   }
 
   /** Drain admitted writes and sweeps before the parent disposes database connections. */
@@ -545,10 +554,11 @@ class Partition {
       (this.tracksExpiry(rumor) && (getExpirationTimestamp(rumor) || Infinity) <= unixNow());
   }
 
-  async retain(rumor: Rumor, author?: string, accepted?: () => void): Promise<boolean> {
+  async retain(rumor: Rumor, author?: string, accepted?: () => void, recheckWriter?: () => boolean): Promise<boolean> {
     this.owner.observe(rumor);
+    const writerAllows = () => recheckWriter?.() ?? true;
     if (
-      this.retired || (author ? !this.owner.allows(author, rumor) : this.owner.ambiguous(rumor)) ||
+      this.retired || !writerAllows() || (author ? !this.owner.allows(author, rumor) : this.owner.ambiguous(rumor)) ||
       isRumorExpired(rumor) || !HEX_ID.test(rumor.id) || this.store.verifyEvent?.(rumor) === false
     ) return false;
     // The SDK rounds its clock. A still-live Edit in its final half-second can supply a Pin seal
@@ -564,7 +574,7 @@ class Partition {
     const previous = this.db ? await this.db.getEvent(rumor.id) : this.store.memory.getEvent(rumor.id);
     if (author) {
       const before = (await this.shard(rumor.id)).get(rumor.id);
-      if (this.retired || !this.owner.allows(author, rumor)) return false;
+      if (this.retired || !writerAllows() || !this.owner.allows(author, rumor)) return false;
       if (!previous || !this.admissible(rumor)) this.unpublished.add(rumor.id);
       if (!before?.authors.includes(author)) {
         await this.setSources(rumor.id, {
@@ -573,7 +583,7 @@ class Partition {
         });
       }
     }
-    if (!this.visibleAtCommit(rumor)) return false;
+    if (!writerAllows() || !this.visibleAtCommit(rumor)) return false;
     if (!previous) this.unpublished.add(rumor.id);
     let persisted = previous ?? rumor;
     if (this.db && !previous) {
@@ -583,16 +593,16 @@ class Partition {
         throw new Error("Chat database returned a different rumor");
       }
     }
-    if (!this.visibleAtCommit(rumor)) {
+    if (!writerAllows() || !this.visibleAtCommit(rumor)) {
       if (!this.retired && this.db) {
-        if (this.expired(rumor)) await this.remove(rumor.id);
+        if (this.expired(rumor) || (!writerAllows() && !previous)) await this.remove(rumor.id);
         else await this.reconcile(rumor);
       }
       return false;
     }
     // If the incoming source retired during a duplicate write, the row can still have another valid source.
     if (!author || this.owner.allows(author, rumor)) accepted?.();
-    if (!this.visibleAtCommit(rumor)) return false;
+    if (!writerAllows() || !this.visibleAtCommit(rumor)) return false;
     this.unpublished.delete(rumor.id);
     this.pendingRemovals.delete(rumor.id);
     this.cleanupIndex.delete(rumor.id);

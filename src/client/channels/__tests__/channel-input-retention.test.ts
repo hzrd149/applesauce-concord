@@ -184,6 +184,51 @@ it("an in-flight stale database add never appears in memory, raw reads or a time
   }
 });
 
+it("writer display fence does not destructively purge a cache and writer recheck fences an asynchronous insert", async () => {
+  const storage = kv();
+  const db = asyncMemoryDatabase();
+  const owner = new ChannelInputRetention({ storage, pubkey: AUTHOR, communityId: COMMUNITY });
+  using store = owner.open(`channel:${CHANNEL}`, db);
+  const cached = message(10, CHANNEL, 9, [["wepoch", "1"]]);
+  const late = message(11, CHANNEL, 9, [["wepoch", "1"]]);
+  await owner.retain(store, decoded(cached), plane());
+  let admitted = false;
+  owner.setWriterDisplayFence(store, () => admitted);
+  expect(owner.visible(store, cached)).toBe(false);
+  expect(db.mem.hasEvent(cached.id)).toBe(true);
+  admitted = true;
+  expect(owner.visible(store, cached)).toBe(true);
+  const started = deferred();
+  const release = deferred();
+  const add = db.add;
+  db.add = async (event) => {
+    const result = await add(event);
+    started.resolve();
+    await release.promise;
+    return result;
+  };
+  const published: string[] = [];
+  const sub = store.insert$.subscribe((row) => published.push(row.id));
+  const pending = owner.retain(store, decoded(late), plane(), undefined, () => admitted);
+  try {
+    await started.promise;
+    admitted = false;
+    release.resolve();
+    expect(await pending).toBe(false);
+    expect(published).toEqual([]);
+    expect(db.mem.hasEvent(late.id)).toBe(false);
+    expect(db.mem.hasEvent(cached.id)).toBe(true);
+    owner.setWriterDisplayFence(store);
+    expect(owner.visible(store, cached)).toBe(true);
+  } finally {
+    release.resolve();
+    await pending;
+    sub.unsubscribe();
+    owner.close();
+    await owner.drain();
+  }
+});
+
 it("durable restart needs no history or wrap cache and quarantines only ambiguous legacy rows", async () => {
   const storage = kv();
   const db = asyncMemoryDatabase();

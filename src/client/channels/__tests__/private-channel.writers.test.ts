@@ -1,11 +1,11 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { EventStore, RumorStore } from "applesauce-core";
-import type { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
+import type { EventTemplate, NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { EMPTY, from, Subject } from "rxjs";
+import { EMPTY, firstValueFrom, from, Subject } from "rxjs";
 import { controlGroupKey, writerGroupKey } from "../../../helpers/crypto.ts";
 import { decodeWrap } from "../../../helpers/gift-wrap.ts";
 import { deriveChannelKeys } from "../../../helpers/keys.ts";
@@ -18,6 +18,8 @@ import {
 } from "../../../helpers/writers.ts";
 import { giftWrap } from "../../../operations/gift-wrap.ts";
 import type { ChannelKey, JoinMaterial } from "../../../types.ts";
+import { memoryStorage } from "../../storage/key-value/memory.ts";
+import { type NormalizedConcordStorage, normalizeStorage } from "../../storage/key-value/storage.ts";
 import { buildChannelAccessWraps } from "../access-delivery.ts";
 import { ConcordPrivateChannel } from "../private-channel.ts";
 import type { ChannelChatJudgment, WriterPostingMaterial } from "../writer-chat.ts";
@@ -39,7 +41,11 @@ function post(content: string, at: number, epoch = 2): EventTemplate {
   };
 }
 
-async function fixture() {
+async function fixture(options: {
+  provenanceStorage?: NormalizedConcordStorage;
+  cached?: readonly Rumor[];
+  alternateRead?: { retiredAt?: number };
+} = {}) {
   const owner = new PrivateKeySigner(new Uint8Array(32).fill(6));
   const me = new PrivateKeySigner(new Uint8Array(32).fill(7));
   const member = new PrivateKeySigner(new Uint8Array(32).fill(8));
@@ -52,7 +58,12 @@ async function fixture() {
     key: "09".repeat(32),
     epoch: 2,
     name: "private",
-    held: [{ epoch: 1, key: "0a".repeat(32), retired_at: NOW / 1000 + 10 }],
+    held: [
+      { epoch: 1, key: "0a".repeat(32), retired_at: NOW / 1000 + 10 },
+      ...(options.alternateRead
+        ? [{ epoch: 2, key: "11".repeat(32), retired_at: options.alternateRead.retiredAt }]
+        : []),
+    ],
   };
   const material: JoinMaterial = {
     community_id: CID,
@@ -92,6 +103,7 @@ async function fixture() {
   const live: string[][] = [];
   const requests: string[][] = [];
   const relayEvents: NostrEvent[] = [];
+  const exactReads: string[][] = [];
   const pool = {
     relay: () => ({
       url: relays[0],
@@ -112,6 +124,10 @@ async function fixture() {
       live.push(filters[0].authors);
       return feed;
     },
+    request: (_relays: string[], { ids, authors }: { ids: string[]; authors: string[] }) => {
+      exactReads.push(ids);
+      return from(relayEvents.filter((event) => ids.includes(event.id) && authors.includes(event.pubkey)));
+    },
   } as unknown as RelayPool;
   let judgment: ChannelChatJudgment = {
     communityId: CID,
@@ -130,6 +146,7 @@ async function fixture() {
   const callbacks: string[] = [];
   const eventStore = new EventStore();
   const store = new RumorStore();
+  for (const cached of options.cached ?? []) store.add(cached);
   const engine = new ConcordPrivateChannel({
     channelKey: channel,
     material: () => ({ ...material, root_epoch: 1, community_root: "12".repeat(32) }),
@@ -147,6 +164,7 @@ async function fixture() {
       policy: () => ({ ledger: judgment.ledger, judgment }),
       postingMaterial: () => postingMaterial,
       receiveDelivery: ({ rootEpoch }) => void deliveries.push(rootEpoch),
+      provenanceStorage: options.provenanceStorage,
     },
   });
   return {
@@ -165,6 +183,7 @@ async function fixture() {
     feed,
     live,
     requests,
+    exactReads,
     relayEvents,
     store,
     engine,
@@ -206,6 +225,78 @@ it("private reader backfills the current writer stream without its signing key; 
     expect(f.engine.routeWriterChat(post("left", NOW + 8000))).toBeUndefined();
   } finally {
     await f.close();
+  }
+});
+
+it("restart quarantines cached writer rows until the original signed wrap can be reverified and rejudges a later departure", async () => {
+  const storage = normalizeStorage(memoryStorage());
+  const first = await fixture({ provenanceStorage: storage });
+  const signed = await first.signed(post("persistent", NOW + 5000));
+  let cached: Rumor;
+  try {
+    await first.engine.start();
+    first.feed.next(signed);
+    await first.engine.drain();
+    cached = first.store.getTimeline([{}])[0];
+    expect(cached.content).toBe("persistent");
+  } finally {
+    await first.close();
+  }
+  const reader = await fixture({ provenanceStorage: storage, cached: [cached] });
+  try {
+    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
+    expect(reader.store.hasEvent(cached.id)).toBe(true);
+    await reader.engine.start();
+    await reader.engine.drain();
+    expect(reader.exactReads).toContainEqual([signed.id]);
+    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
+    expect(reader.store.hasEvent(cached.id)).toBe(true);
+    reader.feed.next({ ...signed, content: signed.content + "A" });
+    await reader.engine.drain();
+    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
+    reader.relayEvents.push(signed);
+    reader.engine.refreshWriterChat();
+    await reader.engine.drain();
+    expect((await firstValueFrom(reader.engine.timeline())).map(({ id }) => id)).toEqual([cached.id]);
+    reader.update({ departures: () => [{ from: NOW + 4999 }] });
+    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
+    await reader.engine.drain();
+    expect(reader.store.hasEvent(cached.id)).toBe(false);
+  } finally {
+    await reader.close();
+  }
+});
+
+it("a persisted alternate exact writer route preserves the same rumor when the other read source retires", async () => {
+  const storage = normalizeStorage(memoryStorage());
+  const first = await fixture({ provenanceStorage: storage, alternateRead: {} });
+  const draft = post("multiple authenticated read lanes", NOW + 15_000);
+  const alternate = await first.signed(draft, first.read.held[1].key);
+  const normal = await first.signed(draft);
+  let cached: Rumor;
+  try {
+    await first.engine.start();
+    first.feed.next(alternate);
+    first.feed.next(normal);
+    await first.engine.drain();
+    cached = first.store.getTimeline([{}])[0];
+    expect(cached.content).toBe(draft.content);
+  } finally {
+    await first.close();
+  }
+  const reader = await fixture({
+    provenanceStorage: storage,
+    cached: [cached],
+    alternateRead: { retiredAt: NOW / 1000 + 5 },
+  });
+  try {
+    reader.relayEvents.push(alternate, normal);
+    await reader.engine.start();
+    await reader.engine.drain();
+    expect((await firstValueFrom(reader.engine.timeline())).map(({ id }) => id)).toEqual([cached.id]);
+    expect(reader.store.getTimeline([{}])).toHaveLength(1);
+  } finally {
+    await reader.close();
   }
 });
 

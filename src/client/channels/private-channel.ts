@@ -14,6 +14,7 @@ import {
   filter,
   firstValueFrom,
   fromEvent,
+  map,
   type Observable,
   of,
   ReplaySubject,
@@ -46,11 +47,12 @@ import {
 } from "../../helpers/keys.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import { checkChatBinding } from "../../helpers/chat.ts";
+import { rumorMs } from "../../helpers/stream.ts";
 import { channelAccessGroupKey, writerGroupKey } from "../../helpers/crypto.ts";
 import { checkContinuity, groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
 import { ChannelInputRetention } from "./channel-input-retention.ts";
 import { memoryStorage } from "../storage/key-value/memory.ts";
-import { normalizeStorage } from "../storage/key-value/storage.ts";
+import { type NormalizedConcordStorage, normalizeStorage } from "../storage/key-value/storage.ts";
 import type {
   ChannelKey,
   ConcordPrivateChannelStatus,
@@ -69,11 +71,13 @@ import { RotationCoordinator, type RotationDiagnostic } from "../administration/
 import { chatTimeline, type ModerationAuthority } from "./timeline.ts";
 import { type ChannelAccessPlane, openChannelAccess, type ReceivedChannelDelivery } from "./access-delivery.ts";
 import { HeldWriterChat } from "./held-writer-chat.ts";
+import { sameWriterChatOrigin, writerChatOriginSource, WriterChatProvenance } from "./writer-chat-provenance.ts";
 import {
   bindOpenedChannelChat,
   type ChannelChatJudgment,
   type ChannelChatReadKey,
   type ChannelChatSource,
+  channelKindMoves,
   type ChannelPostingLedger,
   judgeChannelChat,
   type OpenChannelChat,
@@ -94,6 +98,10 @@ export interface PrivateChannelWriterChat {
   readonly receiveDelivery?: (received: ReceivedChannelDelivery) => void | Promise<void>;
   /** Shared across managed engines to enforce the per-community held limit. */
   readonly held?: HeldWriterChat;
+  /** Account-scoped durable storage for verified wrap identities, never Chat plaintext or signing keys. */
+  readonly provenanceStorage?: NormalizedConcordStorage;
+  /** Notify the owning timeline when cached rows become displayable or are fenced. */
+  readonly onWriterVisibilityChanged?: () => void;
 }
 
 /** Prepared durable channel change, with optional idempotent rollback for an abandoned commit. */
@@ -132,7 +140,9 @@ export interface ConcordPrivateChannelOptions {
   /** The `channel:<id>` rumor store (owned by the community's store factory). */
   store: ConcordRumorStore;
   /** Shared source-aware retention owner for a managed store, supplied by the parent community. */
-  retention?: Pick<ChannelInputRetention, "retain" | "install" | "restore" | "drain" | "visible">;
+  retention?:
+    & Pick<ChannelInputRetention, "retain" | "install" | "restore" | "drain" | "visible">
+    & Partial<Pick<ChannelInputRetention, "setWriterDisplayFence">>;
   /** Current resolved community bans for {@link ConcordPrivateChannel.timeline}.
    * Community-managed engines receive the parent's current ban stream. A standalone
    * engine must supply and maintain this source to enforce bans; omission explicitly
@@ -300,12 +310,23 @@ export class ConcordPrivateChannel {
   private historySnapshot?: ChannelKey;
   private historyRemaining: ChannelKey[] = [];
   private readonly heldWriterChat: HeldWriterChat;
-  private readonly writerInputs = new Map<string, {
-    wrapId: string;
+  private readonly writerProvenance?: WriterChatProvenance;
+  private writerReview?: Promise<void>;
+  private writerReviewDirty = false;
+  private writerReviewFrom?: number;
+  private writerDisplayFrom?: number;
+  private writerFenceReady = true;
+  private writerFenceHydration?: Promise<void>;
+  private writerReviewStarted = false;
+  private writerDisplayLedger: ChannelPostingLedger;
+  private writerDisplayJudgment?: ChannelChatJudgment;
+  private readonly writerDisplayApproved = new Map<string, {
     source: ChannelChatSource;
+    author: string;
     ms: number;
-    owed?: boolean;
-  }>();
+    wrapId: string;
+  }[]>();
+  private readonly writerDisplayRevision$ = new BehaviorSubject(0);
   private writerLedger: ChannelPostingLedger;
   private writerWork: Promise<void> = Promise.resolve();
   private writerReads = new Set<string>();
@@ -348,6 +369,30 @@ export class ConcordPrivateChannel {
     }
     this.opts = options;
     this.heldWriterChat = options.writerChat?.held ?? new HeldWriterChat();
+    if (options.writerChat) {
+      this.writerProvenance = new WriterChatProvenance({
+        pubkey: options.pubkey,
+        communityId: options.material().community_id,
+        channelId: options.channelKey.id,
+      }, options.writerChat.provenanceStorage ?? normalizeStorage(memoryStorage()));
+      this.updateWriterDisplayPolicy(false);
+      options.retention?.setWriterDisplayFence?.(options.store, (rumor) => this.writerDisplayPermits(rumor));
+      if (options.writerChat.provenanceStorage) {
+        this.writerFenceReady = false;
+        this.writerFenceHydration = this.track(
+          this.writerProvenance.readFence().then((cutoff) => {
+            if (cutoff !== undefined) this.writerDisplayFrom = Math.min(cutoff, this.writerDisplayFrom ?? Infinity);
+          }).catch((cause) => {
+            // Corrupt privacy state may conceal pending Chat, never make it visible.
+            this.writerDisplayFrom = 0;
+            this.backgroundFailed(cause);
+          }).finally(() => {
+            this.writerFenceReady = true;
+            if (!this.disposed) this.notifyWriterVisibility();
+          }),
+        );
+      }
+    }
     this.bans = (options.bans ?? of<ReadonlySet<string>>(new Set<string>())).pipe(
       takeUntil(this.timelineDisposed$),
     );
@@ -452,7 +497,10 @@ export class ConcordPrivateChannel {
    */
   timeline(filters: Filter[] = [{}]): Observable<Rumor[]> {
     return chatTimeline(
-      TimelineModel<Rumor>(filters, { batchWindow: false })(this.store),
+      combineLatest([TimelineModel<Rumor>(filters, { batchWindow: false })(this.store), this.writerDisplayRevision$])
+        .pipe(
+          map(([rumors]) => rumors),
+        ),
       this.bans,
       this.opts.canManageMetadata ?? of(() => false),
       this.opts.canModerate ?? of(() => false),
@@ -467,6 +515,7 @@ export class ConcordPrivateChannel {
     if (this.started || this.disposed) return;
     this.started = true;
     this.installRetirement(this.keys);
+    this.startWriterReview();
     this.log("starting channel sync walk");
     await this.walk();
   }
@@ -490,7 +539,8 @@ export class ConcordPrivateChannel {
     this.writerTransport?.abort();
     if (this.writerFuture !== undefined) clearTimeout(this.writerFuture);
     this.heldWriterChat.clear(this.channelId);
-    this.writerInputs.clear();
+    this.writerDisplayApproved.clear();
+    this.writerDisplayRevision$.complete();
     this.liveReceiver.cancel();
     this.pendingForward.clear();
     this.historyRemaining = [];
@@ -791,7 +841,9 @@ export class ConcordPrivateChannel {
     if (!this.started || this.disposed || !this.opts.writerChat) return;
     this.openLive();
     this.startWriterReads();
-    void this.queueWriter(() => this.rejudgeWriterInputs()).catch((cause) => this.backgroundFailed(cause));
+    this.updateWriterDisplayPolicy();
+    this.startWriterReview();
+    void this.queueWriter(() => this.rejudgeHeldWriterInputs()).catch((cause) => this.backgroundFailed(cause));
   }
 
   /** Unauthorized messages visible only to the current Channel manager, outside retained history. */
@@ -801,6 +853,68 @@ export class ConcordPrivateChannel {
       ? this.heldWriterChat.flagged(this.channelId, this.opts.pubkey, { ...policy.judgment, ledger: policy.ledger })
         .map(({ event }) => event.rumor)
       : [];
+  }
+
+  private updateWriterDisplayPolicy(notify = true): void {
+    const policy = this.opts.writerChat?.policy();
+    const ledger = policy?.ledger;
+    this.writerDisplayJudgment = policy && { ...policy.judgment, ledger, takeBack: true };
+    const prior = this.writerDisplayLedger;
+    if (
+      ledger === prior || (ledger !== "unavailable" && prior !== "unavailable" &&
+        ledger?.head.hash === prior?.head.hash)
+    ) {
+      if (notify && policy) this.notifyWriterVisibility();
+      return;
+    }
+    this.writerDisplayLedger = ledger;
+    const cutoff = ledger === "unavailable" ? undefined : writerTakeBackFrom(
+      prior === "unavailable" ? undefined : prior,
+      ledger,
+    );
+    if (cutoff !== undefined) {
+      this.writerDisplayFrom = Math.min(this.writerDisplayFrom ?? Infinity, cutoff);
+      if (this.writerProvenance) {
+        void this.track(this.writerProvenance.keepFence(cutoff))
+          .catch((cause) => this.backgroundFailed(cause));
+      }
+    }
+    if (notify) this.notifyWriterVisibility();
+  }
+
+  private writerDisplayPermits(rumor: Rumor): boolean {
+    if (!channelKindMoves(rumor.kind) || rumor.pubkey === this.opts.pubkey) return true;
+    if (!this.writerFenceReady || this.writerDisplayLedger === "unavailable") return false;
+    if (
+      !rumor.tags.some(([tag]) => tag === "wepoch") &&
+      (this.writerDisplayFrom === undefined || rumorMs(rumor) < this.writerDisplayFrom)
+    ) return true;
+    const judgment = this.writerDisplayJudgment;
+    return !!judgment && !!this.writerDisplayApproved.get(rumor.id)?.some(({ source, author, ms, wrapId }) => {
+      const current = this.refreshChatSource(source);
+      return current && judgeChannelChat({
+            source: current,
+            event: { rumor, author, ms, wrapId, sealKind: 20013 },
+          }, judgment) === "standing";
+    });
+  }
+
+  private approveWriterDisplay(chat: OpenChannelChat): boolean {
+    const { event: { rumor: { id }, author, ms, wrapId }, source } = chat;
+    const candidates = this.writerDisplayApproved.get(id) ?? [];
+    if (candidates.length >= 16 || candidates.some(({ wrapId: held }) => held === wrapId)) return false;
+    candidates.push({ source, author, ms, wrapId });
+    this.writerDisplayApproved.set(id, candidates);
+    return true;
+  }
+
+  private notifyWriterVisibility(): void {
+    this.writerDisplayRevision$.next(this.writerDisplayRevision$.value + 1);
+    try {
+      this.opts.writerChat?.onWriterVisibilityChanged?.();
+    } catch (error) {
+      this.log("onWriterVisibilityChanged threw: %O", error);
+    }
   }
 
   private queueWriter(task: () => Promise<void>): Promise<void> {
@@ -922,26 +1036,57 @@ export class ConcordPrivateChannel {
     };
   }
 
-  private async retainChat(info: PlaneInfo, decoded: DecodedEvent, late = false): Promise<boolean> {
+  private async retainChat(
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    late = false,
+    recheckWriter?: () => boolean,
+    beforeExpose?: () => void,
+  ): Promise<boolean> {
     return await this.opts.retention!.retain(
       this.opts.store,
       decoded,
       info,
-      late ? undefined : () => {
+      () => {
+        beforeExpose?.();
+        if (late) return;
         try {
           this.opts.onChannelInput?.(info, decoded);
         } catch (error) {
           this.log("onChannelInput threw; the input is retained anyway: %O", error);
         }
       },
+      recheckWriter,
     );
   }
 
-  private rememberWriterInput(chat: OpenChannelChat): void {
-    const { event, source } = chat;
-    if (event.rumor.kind === 9 || event.rumor.kind === 1111 || event.rumor.kind === 3302) {
-      this.writerInputs.set(event.rumor.id, { wrapId: event.wrapId, ms: event.ms, source });
-    }
+  private writerChatStillStands(chat: OpenChannelChat, takeBack = false): boolean {
+    const latest = this.opts.writerChat?.policy();
+    const source = this.refreshChatSource(chat.source);
+    return !this.disposed && !!source && !!latest && judgeChannelChat(
+          { ...chat, source },
+          { ...latest.judgment, ledger: latest.ledger, takeBack },
+        ) === "standing";
+  }
+
+  private async retainWriterChat(chat: OpenChannelChat, late = false): Promise<void> {
+    const id = chat.event.rumor.id;
+    await this.writerProvenance?.record(chat);
+    if (!this.writerChatStillStands(chat)) return;
+    this.updateWriterDisplayPolicy(false);
+    const wasApproved = this.writerDisplayApproved.has(id);
+    let addedApproval = false;
+    const retained = await this.retainChat(
+      this.sourceInfo(chat.source),
+      chat.event,
+      late,
+      () => this.writerChatStillStands(chat),
+      () => {
+        addedApproval = this.approveWriterDisplay(chat);
+      },
+    );
+    if (!retained && !wasApproved) this.writerDisplayApproved.delete(id);
+    if (retained && addedApproval) this.notifyWriterVisibility();
   }
 
   private async acceptWriterInput(wrap: NostrEvent | undefined, chat: OpenChannelChat): Promise<void> {
@@ -953,25 +1098,10 @@ export class ConcordPrivateChannel {
     if (verdict === "standing") {
       const info = this.sourceInfo(chat.source);
       if (wrap) addWrap(this.opts.eventStore, wrap, info);
-      if (await this.retainChat(info, chat.event)) this.rememberWriterInput(chat);
+      await this.retainWriterChat(chat);
     } else if (wrap && (verdict === "held" || verdict === "future")) {
-      const held = this.heldWriterChat.ingest(wrap, chat.source, judgment);
+      this.heldWriterChat.ingest(wrap, chat.source, judgment);
       if (verdict === "future") this.scheduleWriterFuture(chat.event.ms - judgment.nowMs);
-      // A verified source replay can also recheck retained plaintext from a former session,
-      // without inventing its original address/epoch from its date or the displayed text.
-      const { rumor, author } = chat.event;
-      if (
-        held.verdict === "held" && held.retained && policy.ledger !== "unavailable" && chat.source.writer &&
-        author !== this.opts.pubkey && !this.writerInputs.has(rumor.id) && await this.opts.store.getEvent(rumor.id)
-      ) {
-        const current = this.opts.writerChat?.policy();
-        if (
-          !this.disposed && current && current.ledger !== "unavailable" &&
-          judgeChannelChat(chat, { ...current.judgment, ledger: current.ledger, takeBack: true }) === "held"
-        ) {
-          await this.opts.store.remove(rumor.id);
-        }
-      }
     }
   }
 
@@ -983,7 +1113,7 @@ export class ConcordPrivateChannel {
     this.writerFuture = setTimeout(() => {
       this.writerFuture = undefined;
       this.writerFutureAt = undefined;
-      void this.queueWriter(() => this.rejudgeWriterInputs()).catch((cause) => this.backgroundFailed(cause));
+      void this.queueWriter(() => this.rejudgeHeldWriterInputs()).catch((cause) => this.backgroundFailed(cause));
     }, Math.max(1, delay));
   }
 
@@ -1001,65 +1131,133 @@ export class ConcordPrivateChannel {
     const author = source.writer?.writer ?? source.read.address;
     const event = this.opts.eventStore.getEvent(id);
     if (event && openChannelChat(event, source)) return event;
-    const signal = this.cancellation.signal;
-    if (signal.aborted || !this.opts.pool.request) return;
+    if (this.cancellation.signal.aborted || !this.opts.pool.request) return;
     try {
-      return await firstValueFrom(
-        this.opts.pool.request(this.transport(), { ids: [id], authors: [author], kinds: [GIFT_WRAP_KIND] }, {
-          waitForAuth: this.signers.get(author) || this.writerAuthKey(author) ? [author] : [],
-          onAuthRequired: this.onWriterAuthRequired,
-        }).pipe(
-          filter((wrap) => wrap.id === id && openChannelChat(wrap, source) !== undefined),
-          takeUntil(fromEvent(signal, "abort")),
-          timeout({ first: 4000 }),
-        ),
-        { defaultValue: undefined },
-      );
+      return await this.schedule("history", (signal) =>
+        firstValueFrom(
+          this.opts.pool.request(this.transport(), { ids: [id], authors: [author], kinds: [GIFT_WRAP_KIND] }, {
+            waitForAuth: this.signers.get(author) || this.writerAuthKey(author) ? [author] : [],
+            onAuthRequired: this.onWriterAuthRequired,
+          }).pipe(
+            filter((wrap) => wrap.id === id && openChannelChat(wrap, source) !== undefined),
+            takeUntil(fromEvent(signal, "abort")),
+            timeout({ first: 4000 }),
+          ),
+          { defaultValue: undefined },
+        ));
     } catch {
       // Missing, failed or incomplete fetches leave the take-back owed until a later read.
       return undefined;
     }
   }
 
-  private async rejudgeWriterInputs(): Promise<void> {
+  private startWriterReview(): void {
+    if (!this.writerProvenance || this.disposed) return;
+    this.writerReviewDirty = true;
+    if (this.writerReview) return;
+    const run = async () => {
+      await this.writerFenceHydration;
+      while (this.writerReviewDirty && !this.disposed) {
+        this.writerReviewDirty = false;
+        await this.rejudgeRetainedWriterInputs();
+      }
+    };
+    const review = run();
+    this.writerReview = review;
+    void this.track(review).catch((cause) => this.backgroundFailed(cause)).finally(() => {
+      if (this.writerReview === review) this.writerReview = undefined;
+      if (this.writerReviewDirty && !this.disposed) this.startWriterReview();
+    });
+  }
+
+  private async rejudgeRetainedWriterInputs(): Promise<void> {
     const policy = this.opts.writerChat?.policy();
-    if (!policy || this.disposed) return;
+    const index = this.writerProvenance;
+    if (!policy || !index || this.disposed || policy.ledger === "unavailable") return;
     const prior = this.writerLedger;
-    if (policy.ledger !== "unavailable") this.writerLedger = policy.ledger;
-    const cutoff = prior !== "unavailable" && policy.ledger !== "unavailable"
-      ? writerTakeBackFrom(prior, policy.ledger)
-      : undefined;
-    for (const [id, input] of policy.ledger === "unavailable" ? [] : this.writerInputs) {
-      if (this.disposed) return;
-      // Departure support can change without a ledger append. Writer provenance therefore never skips rejudgment.
-      if (!input.source.writer && cutoff !== undefined && input.ms >= cutoff) input.owed = true;
-      if (!input.source.writer && !input.owed) continue;
-      const source = this.refreshChatSource(input.source);
-      if (!source) continue;
-      const wrap = await this.refetchWriterInput(input.wrapId, source);
-      if (this.disposed || !wrap) continue;
-      const currentSource = this.refreshChatSource(source);
-      const chat = currentSource && openChannelChat(wrap, currentSource);
-      if (!chat) continue;
-      if (chat.event.author === this.opts.pubkey) {
-        input.owed = false;
+    this.writerLedger = policy.ledger;
+    const cutoff = Math.min(
+      this.writerReviewFrom ?? Infinity,
+      this.writerReviewStarted ? Infinity : this.writerDisplayFrom ?? Infinity,
+      writerTakeBackFrom(
+        prior === "unavailable" ? undefined : prior,
+        policy.ledger,
+      ) ?? Infinity,
+    );
+    this.writerReviewStarted = true;
+    this.writerReviewFrom = undefined;
+    const controller = this.cancellation.signal;
+    for await (const origins of index.scan(0, controller)) {
+      if (this.disposed || controller.aborted) return;
+      const { id, author, ms } = origins[0];
+      if (author === this.opts.pubkey || (!(ms >= cutoff) && !origins.some(({ writerAddress }) => writerAddress))) {
         continue;
       }
-      const current = this.opts.writerChat?.policy();
-      if (!current || current.ledger === "unavailable") continue;
-      const today = { ...current.judgment, ledger: current.ledger, takeBack: true };
-      const verdict = judgeChannelChat(chat, today);
-      if (verdict === "standing") {
-        input.owed = false;
+      if (!await this.opts.store.getEvent(id)) continue;
+      let unresolved = false;
+      let standing: OpenChannelChat | undefined;
+      const verified: { wrap: NostrEvent; chat: OpenChannelChat }[] = [];
+      for (const origin of origins) {
+        const held = this.writerReadKeys(true).find((key) =>
+          key.address === origin.readAddress && key.epoch === origin.readEpoch
+        );
+        const source = held && writerChatOriginSource(origin, { channelId: this.channelId, read: held });
+        const wrap = source && await this.refetchWriterInput(origin.wrapId, source);
+        const currentSource = source && this.refreshChatSource(source);
+        const chat = wrap && currentSource && openChannelChat(wrap, currentSource);
+        const current = this.opts.writerChat?.policy();
+        if (!chat || !wrap || !sameWriterChatOrigin(origin, chat) || !current || current.ledger === "unavailable") {
+          unresolved = true;
+          continue;
+        }
+        const verdict = judgeChannelChat(chat, { ...current.judgment, ledger: current.ledger, takeBack: true });
+        if (verdict === "standing") {
+          standing = chat;
+          break;
+        }
+        verified.push({ wrap, chat });
+      }
+      if (standing) {
+        if (this.writerChatStillStands(standing, true) && this.approveWriterDisplay(standing)) {
+          this.notifyWriterVisibility();
+        }
         continue;
       }
-      if (verdict === "held") {
-        const held = this.heldWriterChat.ingest(wrap, source, today);
-        if (held.verdict !== "held" || !held.retained) continue;
+      if (unresolved || !verified.length) {
+        if (ms >= cutoff) this.writerReviewFrom = Math.min(this.writerReviewFrom ?? Infinity, cutoff);
+        continue;
       }
-      await this.opts.store.remove(id);
-      this.writerInputs.delete(id);
+      await this.queueWriter(async () => {
+        const latestOrigins = await index.read(id);
+        const current = this.opts.writerChat?.policy();
+        if (
+          !current || current.ledger === "unavailable" || latestOrigins.length !== origins.length ||
+          latestOrigins.some((origin, i) => origin.wrapId !== origins[i].wrapId)
+        ) return;
+        const today = { ...current.judgment, ledger: current.ledger, takeBack: true };
+        let toHold: { wrap: NostrEvent; source: ChannelChatSource } | undefined;
+        for (const known of verified) {
+          const source = this.refreshChatSource(known.chat.source);
+          if (!source) return;
+          const verdict = judgeChannelChat({ ...known.chat, source }, today);
+          if (verdict === "standing") return;
+          if (verdict === "held") toHold ??= { wrap: known.wrap, source };
+        }
+        if (toHold) {
+          const held = this.heldWriterChat.ingest(toHold.wrap, toHold.source, today);
+          if (held.verdict !== "held" || !held.retained) {
+            if (ms >= cutoff) this.writerReviewFrom = Math.min(this.writerReviewFrom ?? Infinity, cutoff);
+            return;
+          }
+        }
+        this.writerDisplayApproved.delete(id);
+        this.notifyWriterVisibility();
+        await this.opts.store.remove(id);
+      });
     }
+  }
+
+  private async rejudgeHeldWriterInputs(): Promise<void> {
     const latest = this.opts.writerChat?.policy();
     if (!latest || this.disposed) return;
     const judgment = { ...latest.judgment, ledger: latest.ledger };
@@ -1067,7 +1265,7 @@ export class ConcordPrivateChannel {
       const chat of this.heldWriterChat.rejudge(this.channelId, judgment, (prior) => this.refreshChatSource(prior))
     ) {
       if (this.disposed) return;
-      if (await this.retainChat(this.sourceInfo(chat.source), chat.event, true)) this.rememberWriterInput(chat);
+      await this.retainWriterChat(chat, true);
     }
     const nextFuture = this.heldWriterChat.nextFuture(this.channelId, judgment.nowMs);
     if (nextFuture !== undefined) this.scheduleWriterFuture(nextFuture - judgment.nowMs);
@@ -1093,7 +1291,7 @@ export class ConcordPrivateChannel {
       // key that opened it.
       if (!checkChatBinding(decoded.rumor.tags, this.channelId, info.epoch ?? this.channelKey.epoch)) return;
       if (decoded.rumor.tags.some(([name]) => name === "wepoch")) return;
-      if (this.opts.writerChat?.policy()) {
+      if (this.opts.writerChat) {
         const wrap = this.opts.eventStore.getEvent(decoded.wrapId);
         const guard = currentInfo.retiredAt;
         const source: ChannelChatSource = {
@@ -1109,9 +1307,16 @@ export class ConcordPrivateChannel {
         if (chat) {
           await this.queueWriter(async () => {
             const read = this.refreshChatSource(chat.source);
-            if (read) await this.acceptWriterInput(wrap, { ...chat, source: read });
+            if (!read) return;
+            const bound = { ...chat, source: read };
+            if (this.opts.writerChat?.policy()) await this.acceptWriterInput(wrap, bound);
+            else {
+              await this.writerProvenance?.record(bound);
+              if (this.opts.writerChat?.policy()) await this.acceptWriterInput(wrap, bound);
+              else if (!this.disposed) await this.retainChat(currentInfo, decoded);
+            }
           });
-        }
+        } else if (!this.opts.writerChat.policy()) await this.retainChat(currentInfo, decoded);
       } else await this.retainChat(currentInfo, decoded);
     } else if (info.type === "rekey") {
       if (!this.rekeyEvents.has(decoded.wrapId)) this.rekeyRevision++;
