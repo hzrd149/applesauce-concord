@@ -228,6 +228,7 @@ describe("concord exports", () => {
       "controlKeyFor",
       "controlSignerGroupKey",
       "createCommunity",
+      "createGenesisAnchorTracker",
       "createPinProof",
       "currentBaseRekeys",
       "decodeBaseWrappedKey",

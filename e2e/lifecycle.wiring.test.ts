@@ -331,7 +331,7 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
     });
   }
 
-  it("stop() during the kind-13302 read cancels the kind-33302 read start() would issue next", async () => {
+  it("stop() during the startup list reads cancels both and issues no further read", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const net = fakeRelayPool();
     let legacyReads = 0;
@@ -341,7 +341,10 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
         legacyReads++;
         return new Subject<NostrEvent>();
       }
-      if (filters.some((f) => f.kinds?.includes(COMMUNITY_LIST_FRAGMENT_KIND))) fragmentReads++;
+      if (filters.some((f) => f.kinds?.includes(COMMUNITY_LIST_FRAGMENT_KIND))) {
+        fragmentReads++;
+        return new Subject<NostrEvent>();
+      }
       return EMPTY;
     });
     const clock = new ManualClock();
@@ -351,12 +354,17 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
     client.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
     try {
       const starting = client.start();
-      for (let i = 0; i < 200 && legacyReads === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      // The import-only 13302 read runs beside the 33302 fragment read.
+      for (let i = 0; i < 200 && (legacyReads === 0 || fragmentReads === 0); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
       expect(legacyReads).toBe(1);
+      expect(fragmentReads).toBe(1);
       client.stop();
       await starting;
       await settle();
-      expect(fragmentReads).toBe(0);
+      expect(legacyReads).toBe(1);
+      expect(fragmentReads).toBe(1);
       expect(diagnostics.filter((d) => d.stage === "community-list-read")).toHaveLength(0);
       expect(internals.listDuties.pending).toBe(0);
       expect(client.communityListSync.status.knowledge).toBe("unknown");

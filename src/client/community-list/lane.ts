@@ -198,7 +198,7 @@ export class CommunityListLane {
 
   /**
    * Restore the stored fragment record first (CORD-02 §8, D-04): its verified winners stay locked and are never read
-   * evidence. Then ingest the store's fragments as they arrive, watch the relays, run the kind-13302 import read, then
+   * evidence. Then ingest the store's fragments as they arrive, watch the relays, and run the kind-13302 import read beside
    * this lifecycle's read step; afterwards a relay-set change or any loss of read evidence arms the read duty.
    */
   async start(): Promise<CommunityListReadResult> {
@@ -220,9 +220,11 @@ export class CommunityListLane {
         onRelays: () => this.watching && this.requestRead(),
       }).subscribe({ error: (error) => diagnostics.report({ stage: "fragment-subscription", error }) }),
     );
-    await this.readKind(COMMUNITY_LIST_KIND); // import-only (D-22): never read evidence
-    if (this.isClosed) return CANCELLED;
+    // The import-only kind-13302 read (D-22, never read evidence) runs beside the fragment read, so startup waits for
+    // the slower of the two rather than their sum; start() still returns only after both settle.
+    const imported = this.readKind(COMMUNITY_LIST_KIND);
     const result = await this.read();
+    await imported;
     if (this.isClosed) return result;
     // IN-01: a read another read superseded is not a failure.
     if (result.error && !result.cancelled && !result.superseded) {

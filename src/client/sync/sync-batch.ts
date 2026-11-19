@@ -5,7 +5,7 @@ import type { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { DecodedEvent } from "../../types.ts";
 import { createSyncLoader } from "applesauce-loaders/loaders";
-import { filter, firstValueFrom, forkJoin, fromEvent, Observable, takeUntil, toArray } from "rxjs";
+import { filter, firstValueFrom, forkJoin, fromEvent, merge, Observable, Subject, takeUntil, tap, toArray } from "rxjs";
 
 import { BACKFILL_KINDS } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
@@ -65,6 +65,13 @@ async function acquire<T>(
   }
 }
 
+/** Optional early-stop for {@link syncAuthorBatch}. */
+export interface SyncBatchOptions {
+  /** Called with each accepted arrival; returning true ends the read early with the arrivals so far (incomplete).
+   *  Use only for a decision that one-way evidence settles, never for one drawn from absence. */
+  until?: (event: NostrEvent, decode: SyncBatch["decode"]) => boolean;
+}
+
 /**
  * `syncAuthors` with its counts: keeps rejected-arrival diagnostics without retaining rejected wire objects. Drops are
  * logged with the plane's own epoch (a rekey address derives at the next epoch), falling back to the walk's `epoch`,
@@ -76,12 +83,17 @@ export async function syncAuthorBatch(
   planes?: ReadonlyMap<string, PlaneInfo>,
   epoch?: number,
   scheduler?: SyncScheduler,
+  options: SyncBatchOptions = {},
 ): Promise<SyncBatch> {
   // Scoped to this batch and released with it, so it may hold every accepted wrap's decode.
   const decode = createReceiveDecoder(Infinity);
   const batch: SyncBatch = { events: [], dropped: 0, skipped: 0, decode };
   if (authors.length === 0 || ctx.alive?.() === false) return batch;
   const requested = new Set(authors);
+  const { until } = options;
+  const arrived: NostrEvent[] = [];
+  const satisfied$ = new Subject<void>();
+  let satisfied = false;
   const accepts = (event: NostrEvent): boolean => {
     if (ctx.alive?.() === false) return false;
     if (!BACKFILL_KINDS.includes(event.kind) || !requested.has(event.pubkey)) {
@@ -135,12 +147,31 @@ export async function syncAuthorBatch(
     // masquerade as successful empty history.
     signal?.throwIfAborted();
     const cancelled$ = signal ? fromEvent(signal, "abort") : cancellation(ctx);
+    const accepted$ = events$.pipe(
+      filter(accepts),
+      tap((event) => {
+        arrived.push(event);
+        if (!satisfied && until?.(event, decode)) {
+          satisfied = true;
+          satisfied$.next();
+        }
+      }),
+    );
     return firstValueFrom(
-      forkJoin({ events: events$.pipe(filter(accepts), toArray()), status: status$ }).pipe(takeUntil(cancelled$)),
+      forkJoin({ events: accepted$.pipe(toArray()), status: status$ }).pipe(
+        takeUntil(merge(cancelled$, satisfied$)),
+      ),
       { defaultValue: undefined },
     );
   });
-  if (!result || ctx.alive?.() === false) return batch;
+  if (ctx.alive?.() === false) return batch;
+  if (satisfied) {
+    // Settled by one-way evidence before every relay finished: keep what arrived, and say the read is incomplete.
+    batch.events = [...new Map(arrived.map((event) => [event.id, event])).values()];
+    batch.complete = false;
+    return batch;
+  }
+  if (!result) return batch;
   const outcomes = Object.values(result.status.relays);
   batch.complete = outcomes.length > 0 && outcomes.every((relay) => relay.state === "complete");
   if (outcomes.length > 0 && !outcomes.some((relay) => relay.state === "complete")) {

@@ -250,22 +250,30 @@ export async function streamAuthorBatch(
     return canonical;
   };
   try {
+    const terminalAuthors = authority ? authors.filter((author) => planes.get(author)?.type === "dissolved") : [];
     if (authority) {
-      const terminalAuthors = authors.filter((author) => planes.get(author)?.type === "dissolved");
       if (terminalAuthors.length) {
-        for (const event of ctx.eventStore.getByFilters({ kinds: BACKFILL_KINDS, authors: terminalAuthors })) {
+        for (
+          const event of ctx.eventStore.getByFilters({
+            kinds: [...BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND],
+            authors: terminalAuthors,
+          })
+        ) {
           if (stopped) break;
           admit(event, true);
           await tail;
         }
       }
     }
-    // No local replay queue: one verified canonical wrap is routed and awaited at a time.
+    // No local replay queue: one verified canonical wrap is routed and awaited at a time. Terminal authors were
+    // replayed above, so they are not read and decoded a second time.
+    const replayAuthors = terminalAuthors.length
+      ? authors.filter((author) => !terminalAuthors.includes(author))
+      : authors;
     for (
-      const event of ctx.eventStore.getByFilters({
-        kinds: [...BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND],
-        authors,
-      })
+      const event of replayAuthors.length
+        ? ctx.eventStore.getByFilters({ kinds: [...BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND], authors: replayAuthors })
+        : []
     ) {
       if (stopped) break;
       admit(event, true);

@@ -9,6 +9,8 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import { logger } from "../../../logger.ts";
 import { anchoredLegacyCommunity, genesisControlWraps } from "../../../helpers/__tests__/test-utils.ts";
 import { createCommunity } from "../../../helpers/community.ts";
+import { hasGenesisAnchor } from "../../../helpers/control.ts";
+import { concat, from, NEVER } from "rxjs";
 import {
   assertBundleMatchesHeld,
   authenticateCommunityRoot,
@@ -47,7 +49,29 @@ describe("authenticateCommunityRoot (CORD-05 §1)", () => {
     const owner = new PrivateKeySigner(generateSecretKey());
     const genesis = await anchoredLegacyCommunity(owner, { name: "Real", relays: ["wss://fake"] });
     const decoded = await read(genesis.material, genesis.anchor);
-    expect(decoded.length).toBe(genesis.anchor.length);
+    expect(hasGenesisAnchor(genesis.material, decoded)).toBe(true);
+  });
+
+  it("settles on the first anchor without waiting for a relay that never finishes", async () => {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const genesis = await anchoredLegacyCommunity(owner, { name: "Real", relays: ["wss://fake"] });
+    const joiner = new PrivateKeySigner(generateSecretKey());
+    const net = fakeRelayPool({ events: [] });
+    net.pool.relay("wss://fake").request = () => concat(from(genesis.anchor), NEVER);
+    const store = new EventStore();
+    try {
+      const decoded = await authenticateCommunityRoot({
+        pool: net.pool,
+        relays: ["wss://fake"],
+        signer: joiner,
+        self: await joiner.getPublicKey(),
+        logger,
+        eventStore: store,
+      }, genesis.material);
+      expect(hasGenesisAnchor(genesis.material, decoded)).toBe(true);
+    } finally {
+      store.dispose();
+    }
   });
 
   it("refuses a real identity paired with an attacker-chosen root", async () => {
@@ -104,7 +128,7 @@ describe("authenticateCommunityRoot (CORD-05 §1)", () => {
     const anchor = await genesisControlWraps(genesis, owner);
     const { control_root: _root, ...member } = genesis.material;
     const decoded = await read(member, anchor);
-    expect(decoded.length).toBe(anchor.length);
+    expect(hasGenesisAnchor(member, decoded)).toBe(true);
   });
 });
 

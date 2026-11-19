@@ -170,20 +170,37 @@ export function hasGenesisAnchor(
   material: Pick<JoinMaterial, "community_id" | "owner" | "root_epoch">,
   events: Iterable<DecodedEvent>,
 ): boolean {
+  const anchored = createGenesisAnchorTracker(material);
+  let found = false;
+  for (const event of events) found = anchored(event);
+  return found;
+}
+
+/**
+ * Incremental {@link hasGenesisAnchor}: feed authenticated Control Plane events one at a time as they arrive; each call
+ * returns whether the events fed so far carry the genesis anchor (CORD-05 §1). A `true` verdict never reverts, so a
+ * streaming read may stop at the first one; a `false` verdict is only meaningful once a complete read has been fed.
+ */
+export function createGenesisAnchorTracker(
+  material: Pick<JoinMaterial, "community_id" | "owner" | "root_epoch">,
+): (event: DecodedEvent) => boolean {
   let metadata = false;
   let ownerMetadata = false;
   let ownerEdition = false;
   const binding = editionBinding(hexToBytes(material.community_id));
-  for (const event of events) {
+  const anchored = () => material.root_epoch === 0 ? ownerMetadata : metadata && ownerEdition;
+  return (event) => {
+    if (anchored()) return true;
     const edition = parseEdition(event, binding);
-    if (!edition) continue;
-    const byOwner = edition.author === material.owner;
-    const bound = edition.vsk === VSK.METADATA && edition.eid === material.community_id;
-    if (bound) metadata = true;
-    if (bound && byOwner) ownerMetadata = true;
-    if (byOwner) ownerEdition = true;
-  }
-  return material.root_epoch === 0 ? ownerMetadata : metadata && ownerEdition;
+    if (edition) {
+      const byOwner = edition.author === material.owner;
+      const bound = edition.vsk === VSK.METADATA && edition.eid === material.community_id;
+      if (bound) metadata = true;
+      if (bound && byOwner) ownerMetadata = true;
+      if (byOwner) ownerEdition = true;
+    }
+    return anchored();
+  };
 }
 
 /**

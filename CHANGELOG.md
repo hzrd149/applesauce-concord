@@ -4,6 +4,8 @@
 
 ### Added
 
+- `createGenesisAnchorTracker()` checks Control Plane events for the genesis anchor one at a time, so a streaming read
+  can stop at the first anchor.
 - Communities using Roles v2 support rank keys, channel and category permissions, sealed decisions, and restricted
   posting with writer certificates.
 - Community `syncCoverage$` includes ingestion counts separating confirmed channel retention, rejected inputs, duplicate
@@ -35,6 +37,9 @@
 
 ### Fixed
 
+- Joining a new community settles root authentication on the first genesis anchor instead of waiting for every relay,
+  and client `start()` runs the legacy Community List import and Invite List reads beside the fragment read rather than
+  one after another.
 - Community authority checks, history sync and the Direct Invite inbox no longer re-verify and re-decrypt the same gift
   wraps on every pass, and a burst of Community List fragment arrivals is unlocked and adopted once.
 - IndexedDB rumor databases and retained channel stores now load only the newest rows a limited query needs, and

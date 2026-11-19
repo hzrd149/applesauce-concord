@@ -608,6 +608,9 @@ export class ConcordClient {
     await this.reconcileCommunities();
     if (!live()) return;
     this.watchLists();
+    // The Invite List read is independent of the Community List: run it beside the lane rather than after it.
+    const invitesStarted = this.invites.start(this.requireUser());
+    void invitesStarted.catch(() => {}); // awaited below; observed now in case start() returns early
     // D-31: this lifecycle's lane ingests stored fragments, reads both list kinds and records the read evidence; only
     // its completed, fully ingested read lets a gated write publish (CR-01). The duty scope is read now (tests swap it).
     const lane = (this.listLane = new CommunityListLane({
@@ -641,7 +644,7 @@ export class ConcordClient {
     if (!live()) return;
     await this.reconcileCommunities();
     if (!live()) return;
-    await this.invites.start(this.requireUser());
+    await invitesStarted;
     if (!live()) return;
     await this.startDirectInvites();
     if (!live()) return;

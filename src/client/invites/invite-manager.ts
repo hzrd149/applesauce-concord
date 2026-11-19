@@ -11,7 +11,8 @@ import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-co
 import { type Debugger, type EventStore, mapEventsToStore } from "applesauce-core";
 import {
   BehaviorSubject,
-  firstValueFrom,
+  ignoreElements,
+  lastValueFrom,
   map,
   type Observable,
   of,
@@ -19,7 +20,6 @@ import {
   type Subscription,
   switchMap,
   timeout,
-  toArray,
 } from "rxjs";
 import type { User } from "applesauce-core/casts";
 import { setHiddenContentCache } from "applesauce-core/helpers";
@@ -331,14 +331,16 @@ export class ConcordInviteManager {
   async refresh(): Promise<void> {
     this.log("refreshing invite list");
     if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
-    await firstValueFrom(
+    // Arrivals are stored (and reconciled by the cast subscription) as they come; nothing is buffered here.
+    await lastValueFrom(
       this.pool
         .request(this.transport(), [{ kinds: [INVITE_LIST_KIND], authors: [this.pubkey] }], {
           waitForAuth: [this.pubkey],
           onAuthRequired: this.userOnAuthRequired,
         })
-        .pipe(mapEventsToStore(this.eventStore), toArray(), timeout(8000)),
-    ).catch(() => []);
+        .pipe(mapEventsToStore(this.eventStore), ignoreElements(), timeout(8000)),
+      { defaultValue: undefined },
+    ).catch(() => {});
   }
 
   /** Decrypts the held list with the user's signer, then folds it in. The deliberate

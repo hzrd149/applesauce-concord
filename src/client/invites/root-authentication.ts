@@ -8,7 +8,7 @@ import type { ISigner } from "applesauce-signers";
 import { StreamSigners } from "../runtime/auth.ts";
 import { syncAuthorBatch } from "../sync/sync-batch.ts";
 import { decodeReceivedWrap } from "../sync/receive.ts";
-import { hasGenesisAnchor } from "../../helpers/control.ts";
+import { createGenesisAnchorTracker } from "../../helpers/control.ts";
 import { GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import { deriveConcordKeys, type PlaneInfo } from "../../helpers/keys.ts";
 import type { DecodedEvent, JoinMaterial } from "../../types.ts";
@@ -97,7 +97,8 @@ export async function authenticateCommunityRoot(
   // Wraps already held were authenticated when they arrived: an anchor among them needs no network read.
   const local = ctx.eventStore.getByFilters({ kinds: [GIFT_WRAP_KIND], authors: [keys.control.pk] })
     .flatMap((event) => decodeReceivedWrap(event, info) ?? []);
-  if (hasGenesisAnchor(material, local)) return local;
+  const anchored = createGenesisAnchorTracker(material);
+  if (local.reduce((found, event) => anchored(event) || found, false)) return local;
   const signers = new StreamSigners();
   let batch;
   try {
@@ -116,12 +117,24 @@ export async function authenticateCommunityRoot(
       },
       [keys.control.pk],
       new Map([[keys.control.pk, info]]),
+      undefined,
+      undefined,
+      // An anchor never reverts, so the first one settles the join without waiting on slower relays.
+      {
+        until: (event, decode) => {
+          const decoded = decode(event, info);
+          return !!decoded && anchored(decoded);
+        },
+      },
     );
   } catch (cause) {
     throw new CommunityRootUnverifiedError("unreachable", { cause });
   }
   const decoded = batch.events.flatMap((event) => batch.decode(event, info) ?? []);
   if (decoded.length === 0) throw new CommunityRootUnverifiedError("empty");
-  if (!hasGenesisAnchor(material, decoded)) throw new CommunityRootUnverifiedError("no-anchor");
+  // The tracker has seen every local and accepted arrival; reaching here means the whole batch held no anchor.
+  if (!decoded.reduce((found, event) => anchored(event) || found, false)) {
+    throw new CommunityRootUnverifiedError("no-anchor");
+  }
   return decoded;
 }
