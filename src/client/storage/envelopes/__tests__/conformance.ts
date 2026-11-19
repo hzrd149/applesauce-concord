@@ -516,6 +516,57 @@ export function envelopeDatabaseConformance(name: string, create: () => ConcordE
       }
     });
 
+    scoped(
+      "admits only one writer mint from two handles and rejects stale retirement or proof",
+      async (db, lease, open) => {
+        const peer = open("account", "community");
+        const first = new ConcordEnvelopeStore(db);
+        const second = new ConcordEnvelopeStore(peer);
+        const checkpoint = "writer-mint";
+        let changes = 0;
+        const observed = db.changes$.subscribe(() => changes++);
+        try {
+          const left = await first.partition(lease.partition);
+          const right = await second.partition(lease.partition);
+          const [expectLeft, expectRight] = await Promise.all([
+            left.checkpoint(checkpoint),
+            right.checkpoint(checkpoint),
+          ]);
+          expect(expectLeft).toBeUndefined();
+          expect(expectRight).toBeUndefined();
+          const writes = await Promise.allSettled([
+            left.setCheckpoint(checkpoint, "left mint", { compare: { expected: expectLeft } }),
+            right.setCheckpoint(checkpoint, "right mint", { compare: { expected: expectRight } }),
+          ]);
+          expect(writes.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+          const conflict = writes.find((write) => write.status === "rejected");
+          expect(conflict?.reason).toBeInstanceOf(EnvelopeConflictError);
+          const winner = await db.checkpoint(checkpoint, lease);
+          expect(winner).toBe(writes[0].status === "fulfilled" ? "left mint" : "right mint");
+
+          // A stale cleanup cannot clear an accepted preparation it never observed.
+          await expect(right.setCheckpoint(checkpoint, undefined, { compare: { expected: undefined } })).rejects
+            .toBeInstanceOf(EnvelopeConflictError);
+          let checks = 0;
+          await expect(left.setCheckpoint(checkpoint, "superseded", {
+            compare: { expected: winner, stillCurrent: () => ++checks === 1 },
+          })).rejects.toBeInstanceOf(EnvelopeConflictError);
+          expect(checks).toBe(2);
+          expect(await peer.checkpoint(checkpoint, lease)).toBe(winner);
+          await right.setCheckpoint(checkpoint, { epoch: 2, state: ["pending"] }, { compare: { expected: winner } });
+          await left.setCheckpoint(checkpoint, undefined, { compare: { expected: { state: ["pending"], epoch: 2 } } });
+          expect(await right.checkpoint(checkpoint)).toBeUndefined();
+          expect(changes).toBe(0); // Internal checkpoints do not publish envelope invalidations, failed CAS included.
+        } finally {
+          observed.unsubscribe();
+          first.dispose();
+          second.dispose();
+          await Promise.all([first.drain(), second.drain()]);
+          await peer.close();
+        }
+      },
+    );
+
     scoped("gives a fresh store normal access to old child names only after a whole-community erase and reopen", async (
       db,
       lease,

@@ -5,6 +5,7 @@ import {
   type ConcordEnvelopeDatabase,
   type Envelope,
   type EnvelopeChange,
+  type EnvelopeCheckpointCompare,
   type EnvelopeDatabaseIdentity,
   type EnvelopeFilters,
   type EnvelopeGroup,
@@ -68,6 +69,11 @@ export interface EnvelopeWorkOptions {
 /** Optional authority guard rechecked in the retention transaction before commit. */
 export interface EnvelopeTransitionOptions extends EnvelopeWorkOptions {
   stillCurrent?: () => boolean;
+}
+
+/** Optional exact comparison and synchronous proof guard for a checkpoint write. */
+export interface EnvelopeCheckpointWriteOptions extends EnvelopeWorkOptions {
+  compare?: EnvelopeCheckpointCompare;
 }
 
 /** Receipt for a validated add, independent from any optimistic read projection. */
@@ -544,11 +550,20 @@ export class ConcordEnvelopeStore {
   }
 
   /** Store a durable checkpoint inside the provided generation. */
-  setCheckpoint(name: string, value: unknown, lease: PartitionLease, options: EnvelopeWorkOptions = {}): Promise<void> {
+  setCheckpoint(
+    name: string,
+    value: unknown,
+    lease: PartitionLease,
+    options: EnvelopeCheckpointWriteOptions = {},
+  ): Promise<void> {
     const snapshot = structuredClone(value);
+    const compare = options.compare && {
+      expected: structuredClone(options.compare.expected),
+      stillCurrent: options.compare.stillCurrent,
+    };
     return this.work(
-      async () => this.database.setCheckpoint(name, snapshot, await this.boundLease(lease)),
-      [name, snapshot],
+      async () => this.database.setCheckpoint(name, snapshot, await this.boundLease(lease), compare),
+      [name, snapshot, compare?.expected],
       options,
       "authority",
       lease.partition,
@@ -1119,7 +1134,7 @@ export class ConcordEnvelopePartition {
   }
 
   /** Persist a checkpoint scoped to this lease. */
-  setCheckpoint(name: string, value: unknown, options?: EnvelopeWorkOptions): Promise<void> {
+  setCheckpoint(name: string, value: unknown, options?: EnvelopeCheckpointWriteOptions): Promise<void> {
     return this.store.setCheckpoint(name, value, this.lease, options);
   }
 

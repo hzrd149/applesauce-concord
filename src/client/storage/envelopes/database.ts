@@ -214,6 +214,13 @@ export interface TakeBackUpdate {
   record?: TakeBackRecord;
 }
 
+/** Write a checkpoint only while its exact prior JSON value and the caller's proof still hold. */
+export interface EnvelopeCheckpointCompare {
+  /** `undefined` requires that the checkpoint does not exist. */
+  expected: unknown;
+  stillCurrent?: () => boolean;
+}
+
 /** Atomic retention update. Held admission can evict across partitions with explicit matching leases. */
 export interface RetentionTransition {
   /** Optional CAS for decisions depending on the complete relation set, rather than one exact wrap. */
@@ -345,7 +352,12 @@ export interface ConcordEnvelopeDatabase {
     query?: { id?: string; prefix?: string },
   ): Promise<PageResult<TakeBackRecord>>;
   checkpoint<T>(name: string, scope: EnvelopeScope): Promise<T | undefined>;
-  setCheckpoint(name: string, value: unknown, lease: PartitionLease): Promise<void>;
+  setCheckpoint(
+    name: string,
+    value: unknown,
+    lease: PartitionLease,
+    compare?: EnvelopeCheckpointCompare,
+  ): Promise<void>;
   /** Fence and erase database content, not the physical schema or lifecycle fence. */
   drop(expectedGeneration?: string): Promise<void>;
   /** Release this connection without erasing content. Only the owner calls this. */
