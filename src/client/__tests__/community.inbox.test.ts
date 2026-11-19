@@ -2,7 +2,8 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { finalizeEvent, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
-import { from, throwError } from "rxjs";
+import { concat, from, NEVER, throwError } from "rxjs";
+import { FakeTime } from "@std/testing/time";
 
 import { STOCK_RELAYS } from "../../helpers/invite-bundle.ts";
 import { inviteDeliveryRelays } from "../../helpers/relays.ts";
@@ -19,14 +20,18 @@ function list(kind = 10050, tags = [["relay", inbox]], created_at = 10, key = se
 }
 
 // Exercise the lookup boundary without starting unrelated community subscriptions.
-async function lookup(events: unknown[], fail = false): Promise<string[]> {
+async function lookup(events: unknown[], fail = false, silent = false): Promise<string[]> {
   const context = {
     transport: () => transport,
     pool: {
       request: (relays: string[], filters: unknown) => {
         expect(relays).toEqual([...new Set([...transport, ...STOCK_RELAYS])]);
-        expect(filters).toEqual([{ kinds: [10050, 10002], authors: [member] }]);
-        return fail ? throwError(() => new Error("offline")) : from(events);
+        expect(filters).toEqual([
+          { kinds: [10050], authors: [member], limit: 1 },
+          { kinds: [10002], authors: [member], limit: 1 },
+        ]);
+        if (fail) return throwError(() => new Error("offline"));
+        return silent ? concat(from(events), NEVER) : from(events);
       },
     },
   };
@@ -37,6 +42,13 @@ async function lookup(events: unknown[], fail = false): Promise<string[]> {
 }
 
 describe("recipient inbox lookup", () => {
+  it("keeps lists already received when a relay never finishes", async () => {
+    using time = new FakeTime();
+    const result = lookup([list(10050, [["relay", inbox]])], false, true);
+    await time.tickAsync(6000);
+    expect(await result).toEqual([inbox]);
+  });
+
   it("rejects another author's signed DM and NIP-65 lists even if the relay ignores filters", async () => {
     const other = generateSecretKey();
     expect(

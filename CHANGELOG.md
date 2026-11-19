@@ -35,6 +35,10 @@
 
 ### Fixed
 
+- Private channel grant delivery keeps a member's inbox relays found within the lookup window instead of falling back to
+  the community relays when another relay stays silent.
+- Channel `pins$` no longer recomputes on every ordinary chat message, and community startup no longer reads the whole
+  cached Control history to restore verified floors.
 - Public and private channel history no longer applies permanent writer take-backs from provisional startup state.
 - Rotated communities keep Control caches separate across forks so stale permissions do not carry onto the winning
   branch.

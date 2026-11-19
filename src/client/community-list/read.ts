@@ -4,6 +4,7 @@
 // incomplete and must not be treated as an empty list (LIST-01, D-13, D-21).
 
 import {
+  count,
   distinctUntilChanged,
   filter,
   firstValueFrom,
@@ -15,7 +16,6 @@ import {
   takeUntil,
   tap,
   timer,
-  toArray,
 } from "rxjs";
 import { type EventStore, mapEventsToStore } from "applesauce-core";
 import { onlyEvents } from "applesauce-relay/operators";
@@ -176,7 +176,7 @@ async function readUserListOnce(options: UserListReadOptions): Promise<UserListR
   let snapshot: SyncLoaderStatus | undefined;
   await firstValueFrom(
     forkJoin([
-      events$.pipe(filter(accepts), tap((event) => events.push(event)), toArray()),
+      events$.pipe(filter(accepts), tap((event) => events.push(event)), count()),
       status$.pipe(tap((status) => (snapshot = status))),
     ]).pipe(takeUntil(merge(cancelled$, timer(options.deadlineMs ?? COMMUNITY_LIST_READ_DEADLINE_MS)))),
     { defaultValue: undefined },

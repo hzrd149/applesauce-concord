@@ -27,6 +27,7 @@ import {
   switchMap,
   takeUntil,
   timeout,
+  timer,
 } from "rxjs";
 import { AsyncRumorStore, type Debugger, EventStore, mapEventsToTimeline, RumorStore } from "applesauce-core";
 import { TimelineModel } from "applesauce-core/models";
@@ -1592,7 +1593,9 @@ export class ConcordCommunity {
     if (!this.restoredBranchVerification || !this.unresolvedRestoredFloors.size || this.restoreBranchWork) return;
     const partition = this.controlPlaneKey();
     const store = this.controlStore;
-    const work = Promise.resolve().then(() => store.getByFilters([{}])).then((rumors) => {
+    // Only unresolved floors can change qualification; point-read them instead of scanning the partition.
+    const ids = [...this.unresolvedRestoredFloors.keys()];
+    const work = Promise.resolve().then(() => store.getByFilters([{ ids }])).then((rumors) => {
       if (this.disposed || this.sealed || partition !== this.controlPlaneKey()) return;
       if (
         this.qualifyRestoredFloors(rumors.flatMap((rumor) => {
@@ -3032,7 +3035,11 @@ export class ConcordCommunity {
     }, undefined);
     if (newest?.content.trim() !== JOIN_VERB) return false;
     const { pk, convKey } = this.keys.guestbook;
-    const wrap = this.eventStore.getByFilters({ kinds: [GIFT_WRAP_KIND], authors: [pk] })
+    // Live evidence already maps our Join to its wrap; only scan and decrypt the plane when it was not observed live.
+    const observed = this.liveGuestbookEvidence.get(pk + ":" + newest.id)?.wrapId;
+    const held = observed ? this.eventStore.getEvent(observed) : undefined;
+    const wrap = held?.kind === GIFT_WRAP_KIND && held.pubkey === pk ? held : this.eventStore
+      .getByFilters({ kinds: [GIFT_WRAP_KIND], authors: [pk] })
       .find((event) => decodeWrap(structuredClone(event), convKey)?.rumor.id === newest.id);
     // A standing Join whose wrap we no longer hold still stands: publish nothing rather than a second Join.
     if (!wrap) return true;
@@ -4340,7 +4347,8 @@ export class ConcordCommunity {
     const certifier = generateSecretKey();
     const writer = writerGroupKey(writerSecret, hexToBytes(channelId), epoch);
     const certifierPubkey = getPublicKey(certifier);
-    const at = writerEntryTime(Date.now(), prior, await this.heldPostTimes(channelId));
+    const now = Date.now();
+    const at = writerEntryTime(now, prior, await this.heldPostTimes(channelId, now));
     const writerPolicy = this.writerPolicy(channelId);
     const members = [...new Set([this.pubkey, this.material.owner, ...state.members, ...state.grants.keys()])]
       .filter((member) => writerPolicy?.judgment.isMember(member));
@@ -4741,7 +4749,7 @@ export class ConcordCommunity {
       channelId,
       this.pubkey,
       now,
-      { at: writerEntryTime(now, prior.head, await this.heldPostTimes(channelId)), stop: member, from },
+      { at: writerEntryTime(now, prior.head, await this.heldPostTimes(channelId, now)), stop: member, from },
       prior.head,
     ).content;
     await this.admin.publishEdition(VSK.WRITERS, eid, content, "writer ledger stop", {
@@ -4765,7 +4773,7 @@ export class ConcordCommunity {
         channelId,
         this.pubkey,
         now,
-        { open: true, at: writerEntryTime(now, prior, await this.heldPostTimes(channelId)) },
+        { open: true, at: writerEntryTime(now, prior, await this.heldPostTimes(channelId, now)) },
         prior,
       ).content,
       "writer ledger reopen",
@@ -4779,10 +4787,13 @@ export class ConcordCommunity {
     );
   }
 
-  private async heldPostTimes(channelId: string): Promise<number[]> {
+  /** Post times that can still raise a Writer entry time: only posts at or after `nowMs` matter. */
+  private async heldPostTimes(channelId: string, nowMs: number): Promise<number[]> {
+    // `ms` is 0..999 within `created_at`, so a post at or after `nowMs` has `created_at >= floor(nowMs / 1000)`.
+    const since = Math.floor(nowMs / 1000);
     const histories = await Promise.all(
       this.channelHistoryStores(channelId).map((store) =>
-        store.getByFilters([{ "#channel": [channelId], kinds: [9, 11, 1111, 3302] }])
+        store.getByFilters([{ "#channel": [channelId], kinds: [9, 11, 1111, 3302], since }])
       ),
     );
     return histories.flatMap((history) => history.map(rumorMs));
@@ -7131,10 +7142,10 @@ export class ConcordCommunity {
   private async recipientInboxRelays(member: string): Promise<string[]> {
     const events = await lastValueFrom(
       this.pool
-        .request([...new Set([...this.transport(), ...STOCK_RELAYS])], [{
-          kinds: [DM_RELAYS_KIND, RELAY_LIST_KIND],
-          authors: [member],
-        }])
+        .request([...new Set([...this.transport(), ...STOCK_RELAYS])], [
+          { kinds: [DM_RELAYS_KIND], authors: [member], limit: 1 },
+          { kinds: [RELAY_LIST_KIND], authors: [member], limit: 1 },
+        ])
         .pipe(
           filter((event) => {
             try {
@@ -7148,7 +7159,8 @@ export class ConcordCommunity {
             }
           }),
           mapEventsToTimeline(),
-          timeout(6000),
+          // A silent relay ends the lookup with the lists already received instead of discarding them.
+          takeUntil(timer(6000)),
         ),
       { defaultValue: [] as NostrEvent[] },
     ).catch(() => [] as NostrEvent[]);

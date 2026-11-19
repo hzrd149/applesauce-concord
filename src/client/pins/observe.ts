@@ -65,8 +65,18 @@ export function observePins(
   options: ConcordPinsModelOptions = {},
 ): Observable<VerifiedPin[]> {
   const clock = options.now ?? (() => Date.now() / 1000);
+  // Projection reads only this channel's deletions and Edits; ordinary messages must not re-run it.
+  const effects = inputs.pipe(
+    map((rumors) =>
+      rumors.filter((rumor) =>
+        (rumor.kind === 5 || rumor.kind === EDIT_KIND) &&
+        rumor.tags.find((tag) => tag[0] === "channel")?.[1] === channelId
+      )
+    ),
+    distinctUntilChanged((a, b) => a.length === b.length && a.every((rumor, i) => rumor.id === b[i].id)),
+  );
   return combineLatest([
-    inputs,
+    effects,
     list,
     options.bans ?? of(new Set<string>()),
   ]).pipe(
@@ -76,7 +86,7 @@ export function observePins(
         // One projection serves display and boundary: a pin is expired exactly when its expiresAt (the earlier
         // of the original's and the shown Edit's) has passed.
         const all = projectPins(read, channelId, {
-          rumors: rumors.filter((rumor) => rumor.tags.find((tag) => tag[0] === "channel")?.[1] === channelId),
+          rumors,
           now,
           showExpired: true,
           isBanned: (pubkey) => bans.has(pubkey),

@@ -6,10 +6,16 @@ import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject } from "rxjs";
 import { EDIT_KIND } from "../../../helpers/edit.ts";
-import { createPinProof, type PinEntry, type PinListRead, type VerifiedPin } from "../../../helpers/pins.ts";
+import {
+  createPinProof,
+  type PinEntry,
+  type PinListRead,
+  type VerifiedPin,
+  verifyPinEntry,
+} from "../../../helpers/pins.ts";
 import { retainChannelInput } from "../../channels/channel-input.ts";
 import { sealRumor } from "../../../operations/gift-wrap.ts";
-import { ConcordPinsModel } from "../observe.ts";
+import { ConcordPinsModel, observePins } from "../observe.ts";
 
 const channel = "ab".repeat(32);
 const key = new Uint8Array(32).fill(2);
@@ -53,6 +59,32 @@ async function observe(
     store.dispose();
   }
 }
+
+describe("observePins", () => {
+  it("does not re-project pins when only ordinary messages arrive", async () => {
+    const { original, list } = await pinned();
+    const inputs = new BehaviorSubject<Rumor[]>([original]);
+    let verified = 0;
+    const seen: VerifiedPin[][] = [];
+    const sub = observePins(channel, inputs, new BehaviorSubject(list), {
+      now: () => 100,
+      verify: (entry, id) => {
+        verified++;
+        return verifyPinEntry(entry, id);
+      },
+    }).subscribe((pins) => seen.push(pins));
+    try {
+      const before = verified;
+      inputs.next([original, build(9, "chatter", 11), build(9, "more chatter", 12)]);
+      expect(verified).toBe(before);
+      inputs.next([original, build(9, "chatter", 11), edit(original, "fixed", 20)]);
+      expect(verified).toBeGreaterThan(before);
+      expect(seen.at(-1)?.[0].text).toBe("fixed");
+    } finally {
+      sub.unsubscribe();
+    }
+  });
+});
 
 describe("ConcordPinsModel", () => {
   it("ConcordPinsModel re-emits when a newer Edit arrives", async () => {
