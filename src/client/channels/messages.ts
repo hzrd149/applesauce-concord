@@ -1,7 +1,7 @@
 import type { Rumor } from "applesauce-core/helpers/event";
 import { type Filter, matchFilter } from "applesauce-core/helpers/filter";
 import { isAuthorDeleted } from "../../helpers/author-deletion.ts";
-import { newestValidEdit } from "../../helpers/edit.ts";
+import { EDIT_KIND, newestValidEdit } from "../../helpers/edit.ts";
 import { rumorMs } from "../../helpers/stream.ts";
 
 /** A displayed message keeps its authenticated original separate from its edited body. */
@@ -77,9 +77,29 @@ export function selectChannelInputs(rumors: Rumor[], filters: Filter[]): Rumor[]
 
 /** Project visible messages and replies without modifying authenticated originals. */
 export function channelMessages(channelId: string, rumors: Rumor[]): ConcordChannelMessage[] {
-  return rumors.filter((rumor) => [9, 11, 1111].includes(rumor.kind) && !isAuthorDeleted(rumor, rumors))
+  // Index deletions and Edits by target once, so each message reads only its own effects rather than every rumor.
+  const deletions: Rumor[] = [];
+  const deletedBy = new Map<string, Rumor[]>();
+  const editsOf = new Map<string, Rumor[]>();
+  for (const rumor of rumors) {
+    if (rumor.kind === 5) {
+      deletions.push(rumor);
+      for (const target of new Set(rumor.tags.flatMap((tag) => tag[0] === "e" && tag[1] ? [tag[1]] : []))) {
+        deletedBy.set(target, [...deletedBy.get(target) ?? [], rumor]);
+      }
+    } else if (rumor.kind === EDIT_KIND) {
+      const target = rumor.tags.find((tag) => tag[0] === "e")?.[1];
+      if (target) editsOf.set(target, [...editsOf.get(target) ?? [], rumor]);
+    }
+  }
+  const now = Date.now() / 1000;
+  return rumors.filter((rumor) =>
+    [9, 11, 1111].includes(rumor.kind) && !isAuthorDeleted(rumor, deletedBy.get(rumor.id) ?? [])
+  )
     .map((rumor): ConcordChannelMessage => {
-      const edit = newestValidEdit(rumor, rumors, { channelId, deletions: rumors, now: Date.now() / 1000 });
+      const edits = editsOf.get(rumor.id);
+      // An Edit's deletion targets its recomputed id, so its candidates see every deletion; there are few of each.
+      const edit = edits && newestValidEdit(rumor, edits, { channelId, deletions, now });
       return { rumor, edit, content: edit?.content ?? rumor.content };
     });
 }

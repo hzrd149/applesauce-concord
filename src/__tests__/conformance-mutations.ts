@@ -2307,8 +2307,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/timeline.ts",
-        find: "!currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&",
-        replace: "!currentBans.has(rumor.pubkey) && !(isRumorExpired(rumor) && false) &&",
+        find: "!(expiration !== undefined && expiration <= now) &&",
+        replace: "!(expiration !== undefined && expiration <= now && false) &&",
       },
     ],
     note:
@@ -2321,12 +2321,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/timeline.ts",
-        find: "concat(of(0), interval(1000))",
-        replace: "concat(of(0), interval(2_147_483_647))",
+        find: "expand(({ delay }) => delay === undefined ? EMPTY : timer(delay).pipe(map(compute)))",
+        replace: "expand(() => EMPTY)",
       },
     ],
     note:
-      "A message stored before its expiry passed must still disappear without new traffic (CORD-08 \u00a73); the one-second re-check is what hides it, and a clock that never ticks keeps it displayed.",
+      "A message stored before its expiry passed must still disappear without new traffic (CORD-08 \u00a73); the re-check at the next expiry boundary is what hides it, and a clock that never fires keeps it displayed.",
   },
   {
     id: "exp-open-sweep-skipped",
@@ -3735,8 +3735,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-drops-chat-events"],
     sites: [{
       file: "client/channels/timeline.ts",
-      find: "!currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) &&",
-      replace: "!isRumorExpired(rumor) &&",
+      find: "return !currentBans.has(rumor.pubkey) &&",
+      replace: "return true &&",
     }],
     note:
       "The ban-aware channel timeline drops every rumor of a banned author (CORD-04 §4); without the filter their messages, reactions and edits reach every fold.",

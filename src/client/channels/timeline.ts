@@ -1,8 +1,10 @@
 import type { Model } from "applesauce-core/event-store";
 import type { Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { isRumorExpired, TIMER_NOTICE_KIND } from "../../helpers/expiration.ts";
-import { combineLatest, concat, interval, map, of } from "rxjs";
+import { rumorExpiration, TIMER_NOTICE_KIND } from "../../helpers/expiration.ts";
+import { combineLatest, EMPTY, expand, map, of, switchMap, timer } from "rxjs";
+
+const MAX_TIMER_MS = 2_147_483_647;
 import type { Observable } from "rxjs";
 
 /**
@@ -34,19 +36,26 @@ export function chatTimeline(
   canModerate: Observable<ModerationAuthority>,
   admitted?: (rumor: Rumor) => boolean,
 ): Observable<Rumor[]> {
-  return combineLatest([
-    inputs,
-    bans,
-    canManageMetadata,
-    canModerate,
-    concat(of(0), interval(1000)),
-  ]).pipe(
-    map(([snapshot, currentBans, authorized, moderates]) => {
+  return combineLatest([inputs, bans, canManageMetadata, canModerate]).pipe(
+    switchMap(([snapshot, currentBans, authorized, moderates]) => {
       const rumors = admitted ? snapshot.filter(admitted) : snapshot;
       const removed = moderatorDeleted(rumors, moderates);
-      return rumors.filter((rumor) =>
-        !currentBans.has(rumor.pubkey) && !isRumorExpired(rumor) && !removed.has(rumor.id) &&
-        (rumor.kind !== TIMER_NOTICE_KIND || authorized(rumor.pubkey))
+      const compute = () => {
+        const now = Date.now() / 1000;
+        let next = Infinity;
+        const visible = rumors.filter((rumor) => {
+          const expiration = rumorExpiration(rumor);
+          if (expiration !== undefined && expiration > now) next = Math.min(next, expiration);
+          return !currentBans.has(rumor.pubkey) && !(expiration !== undefined && expiration <= now) &&
+            !removed.has(rumor.id) && (rumor.kind !== TIMER_NOTICE_KIND || authorized(rumor.pubkey));
+        });
+        // Re-evaluate only at the next expiry boundary of any held rumor (messages and Edits alike), not on a fixed tick.
+        const delay = Number.isFinite(next) ? Math.min(MAX_TIMER_MS, Math.ceil((next - now) * 1000)) : undefined;
+        return { visible, delay };
+      };
+      return of(compute()).pipe(
+        expand(({ delay }) => delay === undefined ? EMPTY : timer(delay).pipe(map(compute))),
+        map(({ visible }) => visible),
       );
     }),
   );
