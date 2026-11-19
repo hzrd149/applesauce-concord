@@ -101,8 +101,12 @@
   `src/` paths when older docs mention `packages/concord`.
 - Cite actual CORD sections in protocol code; `src/__tests__/cord-wire-fixtures.ts` supplies the citation guard
   registry.
-- Pin the normative Concord revision when implementing protocol changes, and compare its wire, authority, and compaction
-  rules with the implementation; a passing legacy suite is not evidence of compatibility with a newer revision.
+- The CORD specs (`01.md`–`08.md`) live in the `refs/concord` git submodule (upstream `concord-protocol/concord`); read
+  them there. Always follow the latest upstream spec over backwards compatibility with older revisions:
+  `git submodule update --remote refs/concord` before protocol work.
+- Pin the normative Concord revision when implementing protocol changes (keep `cord-wire-fixtures.ts` matching the
+  submodule commit), and compare its wire, authority, and compaction rules with the implementation; a passing legacy
+  suite is not evidence of compatibility with a newer revision.
 - Verify relay-returned data before retaining it; filters are not proof. Authority requires permission bits and strict
   rank against the owner-rooted chain. Keep rumor signing at the seal/wrap boundary.
 - Synchronization starts at accepted current material; authority progression must not depend on bulk message history.
