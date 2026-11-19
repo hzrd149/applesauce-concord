@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { type WritersEdition, type WritersLedgerState } from "../../../helpers/writers.ts";
+import type { WritersEdition, WritersLedgerState } from "../../../helpers/writers.ts";
 import {
   type ChannelChatJudgment,
   judgeChannelChat,
