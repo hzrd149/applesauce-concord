@@ -165,6 +165,8 @@ export class CommunityListLane {
   private beginning = false;
   /** Fragment ids queued, ingested or published by this lane; nothing here is shared with another lane (CR-01). */
   private readonly known = new Set<string>();
+  /** Hydration ingests still queued; the last one unlocks for the whole burst. */
+  private hydrating = 0;
   /** Fragment ids whose receive resolved in this lane, or that it published: the lane's view of the store (D-31). */
   private readonly ingested = new Set<string>();
   /** Saves enqueued and not yet started; a re-queue waits only while none is (WR-01). */
@@ -544,12 +546,18 @@ export class CommunityListLane {
       if (this.known.has(event.id)) continue;
       this.known.add(event.id);
       queued = true;
+      this.hydrating++;
       void this.enqueue(async () => {
-        if (!this.ingested.has(event.id)) { // a save step may have ingested it first
-          await this.options.sync.receive(event, false);
-          this.ingested.add(event.id);
+        try {
+          if (!this.ingested.has(event.id)) { // a save step may have ingested it first
+            await this.options.sync.receive(event, false);
+            this.ingested.add(event.id);
+          }
+        } finally {
+          this.hydrating--;
         }
-        if (!this.isClosed && this.options.autoUnlock) await this.unlockBody();
+        // A burst of arrivals unlocks and adopts once, after the last queued ingest.
+        if (!this.isClosed && this.options.autoUnlock && this.hydrating === 0) await this.unlockBody(true);
       }).then(() => (this.renew(), this.considerRepair(false)), (error) => this.ingestFailed(event, error));
     }
     if (queued) this.options.host.retire();
@@ -604,10 +612,15 @@ export class CommunityListLane {
     return this.isClosed ? CANCELLED : result;
   }
 
-  /** Decrypt every stored fragment, adopt their document and release a held save without awaiting it. */
-  private async unlockBody(): Promise<void> {
+  /** Decrypt every stored fragment, adopt their document and release a held save without awaiting it. With
+   *  `arrivals`, fragments this lane ingested and already decrypted are not authenticated again. */
+  private async unlockBody(arrivals = false): Promise<void> {
     const { sync, host, eventStore } = this.options;
+    const unlocked = arrivals
+      ? new Set(sync.fragments.indexes.map((index) => sync.fragments.get(index)?.id))
+      : undefined;
     for (const event of eventStore.getTimeline(this.filter)) {
+      if (unlocked?.has(event.id) && this.ingested.has(event.id)) continue;
       await sync.receive(event, true);
       this.ingested.add(event.id);
       if (this.isClosed) return;

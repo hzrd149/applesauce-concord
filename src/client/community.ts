@@ -744,6 +744,9 @@ export class ConcordCommunity {
   private readonly writerDeliveryReplayProofs = new Map<string, string>();
   private readonly channelReadHistory = new Map<string, Map<number, ChannelChatReadKey>>();
   private readonly liveGuestbookEvidence = new Map<string, DecodedEvent>();
+  /** Byte-keyed decode memo for held planes that authority guards and folds re-read repeatedly. A hit is the same
+   *  verification and decryption of the exact signed bytes under the same plane capability. */
+  private readonly decodeHeld = createReceiveDecoder(4096);
   private writerGuestbookRevision = 0;
   private readonly writerEligibilitySince = new Map<string, number>();
   private readonly trustedControlDrafts = new WeakSet<object>();
@@ -2016,7 +2019,7 @@ export class ConcordCommunity {
     // An accepted-link proof can report only proof/undefined. Handle global
     // owner dissolution here, outside all staging callbacks.
     for (const wrap of this.eventStore.getByFilters({ authors: [dissolvedAuthor], kinds: [GIFT_WRAP_KIND] })) {
-      const event = decodeReceivedWrap(wrap, dissolvedPlane);
+      const event = this.decodeHeld(wrap, dissolvedPlane);
       if (event) {
         await this.route(dissolvedPlane, event);
         return false;
@@ -2087,7 +2090,7 @@ export class ConcordCommunity {
     const cached = (keys: ConcordKeys, author: string) => {
       const descriptor = keys.planes.get(author)!;
       return this.eventStore.getByFilters({ authors: [author], kinds: [GIFT_WRAP_KIND] })
-        .filter((wrap) => wrap.pubkey === author && decodeReceivedWrap(wrap, descriptor));
+        .filter((wrap) => wrap.pubkey === author && this.decodeHeld(wrap, descriptor));
     };
     const readRekeys: DeepCorrectionOptions<StagedCorrection>["readRekeys"] = async ({ keys }) => {
       const author = keys.nextBaseRekey.key.pk;
@@ -4974,7 +4977,7 @@ export class ConcordCommunity {
     };
     if (!authority()) return;
     const parsed = this.eventStore.getByFilters({ authors: [source], kinds: [GIFT_WRAP_KIND] }).flatMap((wrap) => {
-      const event = decodeReceivedWrap(wrap, info);
+      const event = this.decodeHeld(wrap, info);
       const result = event && parseRekeyResult(event);
       return result?.kind === "parsed" && result.value.scopeIdHex === id &&
           result.value.newEpoch === epoch && result.value.prevEpoch === epoch - 1n
@@ -5789,7 +5792,7 @@ export class ConcordCommunity {
     const author = keys.nextBaseRekey.key.pk;
     const info = keys.planes.get(author)!;
     return this.eventStore.getByFilters({ authors: [author], kinds: [GIFT_WRAP_KIND] }).flatMap((wrap) => {
-      const decoded = decodeReceivedWrap(wrap, info);
+      const decoded = this.decodeHeld(wrap, info);
       return decoded ? [decoded] : [];
     });
   }
@@ -6186,7 +6189,7 @@ export class ConcordCommunity {
     const pk = keys.control.pk;
     const info = keys.planes.get(pk)!;
     return this.eventStore.getByFilters({ authors: [pk], kinds: [GIFT_WRAP_KIND] }).flatMap((wrap) => {
-      const event = decodeReceivedWrap(wrap, info);
+      const event = this.decodeHeld(wrap, info);
       return event ? [event] : [];
     });
   }
@@ -6319,7 +6322,7 @@ export class ConcordCommunity {
       const lineage = ancestors.map((keys) => this.cachedControl(keys));
       const dissolved = this.eventStore.getByFilters({ authors: [next.dissolved.pk], kinds: [GIFT_WRAP_KIND] })
         .flatMap((wrap) => {
-          const decoded = decodeReceivedWrap(wrap, dissolvedInfo);
+          const decoded = this.decodeHeld(wrap, dissolvedInfo);
           return decoded ? [decoded] : [];
         });
       const identity = canonicalJson(
@@ -6703,7 +6706,7 @@ export class ConcordCommunity {
       if (!batch.complete) throw new Error("private channel rotation history is incomplete");
       const parsed = batch.events.flatMap((wire) => {
         const info = planes.get(wire.pubkey);
-        const decoded = info && decodeReceivedWrap(wire, info);
+        const decoded = info && batch.decode(wire, info);
         const result = decoded && parseRekeyResult(decoded);
         return result?.kind === "parsed" && result.value.scopeIdHex === channelId &&
             result.value.newEpoch === BigInt(epoch) && result.value.prevEpoch === BigInt(epoch - 1)

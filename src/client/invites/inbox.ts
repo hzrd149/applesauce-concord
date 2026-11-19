@@ -50,6 +50,9 @@ export function ConcordDirectInvitesModel(
       .timeline({ kinds: [kinds.GiftWrap], "#p": [pubkey] }, { batchWindow: false })
       .pipe(watchEventsUpdates(store));
 
+    // Unlocked wraps that are not valid invites (ordinary NIP-17 messages) never become invites; skip them on later
+    // emissions instead of re-reading their plaintext.
+    const ignored = new Set<string>();
     return combineLatest([wraps$, dismissed]).pipe(
       map(([wraps, hidden]) => {
         const pending: NostrEvent[] = [];
@@ -57,20 +60,32 @@ export function ConcordDirectInvitesModel(
         const invites: DirectInviteRumor[] = [];
         const now = unixNow();
         const seen = new Set<string>();
+        const candidates: { wrap: NostrEvent; rumor?: DirectInviteRumor }[] = [];
 
-        for (const wrap of [...wraps].sort(newestFirst)) {
+        for (const wrap of wraps) {
+          if (ignored.has(wrap.id)) continue;
           // A locked wrap waits for an unlock; an unlocked one that is not a valid invite never becomes one.
           // Armada's id-less invite rumors leave applesauce's unlock flag unset even once both layers are open.
           const rumor = readDirectInviteRumor(wrap);
           if (!rumor && !isGiftWrapUnlocked(wrap)) {
-            if (isValidDirectInvite(wrap) && !hidden.has(wrap.id)) pending.push(wrap);
+            if (isValidDirectInvite(wrap)) candidates.push({ wrap });
             continue;
           }
+          if (!rumor || !getDirectInviteBundle(rumor)) {
+            ignored.add(wrap.id);
+            continue;
+          }
+          candidates.push({ wrap, rumor });
+        }
 
-          if (!rumor || seen.has(rumor.id)) continue;
-          const bundle = getDirectInviteBundle(rumor);
-          if (!bundle) continue;
+        for (const { wrap, rumor } of candidates.sort((a, b) => newestFirst(a.wrap, b.wrap))) {
+          if (!rumor) {
+            if (!hidden.has(wrap.id)) pending.push(wrap);
+            continue;
+          }
+          if (seen.has(rumor.id)) continue;
           seen.add(rumor.id);
+          const bundle = getDirectInviteBundle(rumor)!;
 
           all.push(rumor);
           const isDismissed = hidden.has(wrap.id) || hidden.has(rumor.id);

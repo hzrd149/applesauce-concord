@@ -94,8 +94,9 @@ export function addWrap(eventStore: Pick<EventStore, "add">, wire: NostrEvent, i
   return outer && outer <= unixNow() && verifyReceiveEnvelope(wire) ? wire : null;
 }
 
-/** Reuse authenticated bytes within one receive operation, independently of SDK symbols. */
-export function createReceiveDecoder(): (event: NostrEvent, info: PlaneInfo) => DecodedEvent | null {
+/** Reuse authenticated bytes, independently of SDK symbols. The key binds every signed field and the plane
+ *  capability, so a hit is the same verification and decryption result; `capacity` bounds it least-recently-used. */
+export function createReceiveDecoder(capacity = 256): (event: NostrEvent, info: PlaneInfo) => DecodedEvent | null {
   const cache = new Map<string, DecodedEvent | null>();
   return (event, info) => {
     try {
@@ -122,11 +123,13 @@ export function createReceiveDecoder(): (event: NostrEvent, info: PlaneInfo) => 
       ]);
       if (cache.has(key)) {
         const decoded = cache.get(key)!;
+        cache.delete(key);
+        cache.set(key, decoded);
         // Store consumers may attach metadata or mutate rumors; keep cached evidence private.
         return decoded && !(info.type === "channel" && isRumorExpired(decoded.rumor)) ? structuredClone(decoded) : null;
       }
       const decoded = decodeReceivedWrap(wire, info);
-      if (cache.size >= 256) cache.delete(cache.keys().next().value!);
+      if (cache.size >= capacity) cache.delete(cache.keys().next().value!);
       cache.set(key, decoded && structuredClone(decoded));
       return decoded;
     } catch {

@@ -271,6 +271,24 @@ describe("CommunityListLane (D-31)", () => {
     }
   });
 
+  it("a burst of store arrivals unlocks and adopts once instead of once per fragment", async () => {
+    const f = await fixture({ autoUnlock: true });
+    try {
+      f.eventStore.add(await f.fragment(0, [entry(1)], 4, 1_000));
+      const lane = f.lane();
+      expect((await lane.start()).recorded).toBe(true);
+      await settle();
+      f.calls.length = 0;
+      const burst = await Promise.all([1, 2, 3].map((index) => f.fragment(index, [entry(index + 1)], 4, 1_000)));
+      for (const event of burst) f.eventStore.add(event);
+      await settle();
+      expect(f.calls.filter((call) => call === "adopt")).toHaveLength(1);
+      expect(f.sync.fragments.indexes).toEqual([0, 1, 2, 3]);
+    } finally {
+      await f.teardown();
+    }
+  });
+
   it("close() clears read evidence and stops ingesting store arrivals", async () => {
     const f = await fixture();
     try {

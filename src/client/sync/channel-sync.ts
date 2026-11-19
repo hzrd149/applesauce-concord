@@ -172,7 +172,7 @@ async function syncRekeyAndAdvance(
   let decodedCount = 0;
   for (const ev of batch.events) {
     const info = keys.planes.get(ev.pubkey);
-    const decoded = info?.type === "rekey" ? decodeReceivedWrap(ev, info) : null;
+    const decoded = info?.type === "rekey" ? batch.decode(ev, info) : null;
     if (!info || !decoded) continue; // Unreachable: the batch returned only wraps a rekey plane opens.
     decodedCount++;
     rekeyEvents.push(decoded);

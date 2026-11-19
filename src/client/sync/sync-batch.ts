@@ -3,6 +3,7 @@
 // public `syncAuthors` keeps its signature.
 import type { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { DecodedEvent } from "../../types.ts";
 import { createSyncLoader } from "applesauce-loaders/loaders";
 import { filter, firstValueFrom, forkJoin, fromEvent, Observable, takeUntil, toArray } from "rxjs";
 
@@ -19,6 +20,8 @@ export interface SyncBatch {
   skipped: number;
   /** All requested relay reads completed; use only for duties requiring a complete snapshot. */
   complete?: boolean;
+  /** Decode a batch wrap, reusing the authentication and decryption already done at the loader boundary. */
+  decode: (event: NostrEvent, info: PlaneInfo) => DecodedEvent | null;
 }
 
 function cancellation(ctx: SyncContext): Observable<void> {
@@ -74,10 +77,11 @@ export async function syncAuthorBatch(
   epoch?: number,
   scheduler?: SyncScheduler,
 ): Promise<SyncBatch> {
-  const batch: SyncBatch = { events: [], dropped: 0, skipped: 0 };
+  // Scoped to this batch and released with it, so it may hold every accepted wrap's decode.
+  const decode = createReceiveDecoder(Infinity);
+  const batch: SyncBatch = { events: [], dropped: 0, skipped: 0, decode };
   if (authors.length === 0 || ctx.alive?.() === false) return batch;
   const requested = new Set(authors);
-  const decode = createReceiveDecoder();
   const accepts = (event: NostrEvent): boolean => {
     if (ctx.alive?.() === false) return false;
     if (!BACKFILL_KINDS.includes(event.kind) || !requested.has(event.pubkey)) {

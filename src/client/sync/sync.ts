@@ -651,7 +651,7 @@ async function syncEpochWithAttempt(
     for (const event of coreFetched) {
       const info = keys.planes.get(event.pubkey);
       if (info?.type !== "dissolved") continue;
-      const decoded = decodeReceivedWrap(event, info);
+      const decoded = coreBatch.decode(event, info);
       if (!decoded || !isDissolution(decoded.rumor, epochMaterial)) continue;
       await emit(info, decoded);
       return { epoch: epochMaterial.root_epoch, keys, transition: "dissolved", rumors };
@@ -670,7 +670,7 @@ async function syncEpochWithAttempt(
         coreSkipped++;
         continue;
       }
-      const d = decodeReceivedWrap(ev, info);
+      const d = coreBatch.decode(ev, info);
       if (!d) {
         coreDropped++;
         ctx.decodeLogger("dropped wrap=%s plane=%s epoch=%d", ev.id.slice(0, 8), info.type, epochMaterial.root_epoch);
@@ -841,7 +841,7 @@ async function syncEpochWithAttempt(
         channelSkipped++;
         continue;
       }
-      const d = decodeReceivedWrap(ev, info);
+      const d = channelBatch.decode(ev, info);
       if (!d) {
         channelDropped++;
         // The channel plane carries its OWN epoch (RESEARCH Pitfall 3) — report it
@@ -1095,7 +1095,7 @@ export async function syncEpochs(ctx: SyncContext, material: JoinMaterial): Prom
     for (const event of batch.events) {
       if (ctx.alive?.() === false) break;
       const info = tipKeys.planes.get(event.pubkey)!;
-      const decoded = decodeReceivedWrap(event, info);
+      const decoded = batch.decode(event, info);
       if (decoded) await ctx.route(info, decoded);
     }
   }

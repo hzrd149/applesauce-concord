@@ -99,9 +99,9 @@ export async function authenticateCommunityRoot(
     .flatMap((event) => decodeReceivedWrap(event, info) ?? []);
   if (hasGenesisAnchor(material, local)) return local;
   const signers = new StreamSigners();
-  let events;
+  let batch;
   try {
-    ({ events } = await syncAuthorBatch(
+    batch = await syncAuthorBatch(
       {
         pool: ctx.pool,
         signers,
@@ -116,11 +116,11 @@ export async function authenticateCommunityRoot(
       },
       [keys.control.pk],
       new Map([[keys.control.pk, info]]),
-    ));
+    );
   } catch (cause) {
     throw new CommunityRootUnverifiedError("unreachable", { cause });
   }
-  const decoded = events.flatMap((event) => decodeReceivedWrap(event, info) ?? []);
+  const decoded = batch.events.flatMap((event) => batch.decode(event, info) ?? []);
   if (decoded.length === 0) throw new CommunityRootUnverifiedError("empty");
   if (!hasGenesisAnchor(material, decoded)) throw new CommunityRootUnverifiedError("no-anchor");
   return decoded;
