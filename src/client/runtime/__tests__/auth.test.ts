@@ -111,6 +111,28 @@ describe("StreamSigners.addSecretKey", () => {
 // ---- StreamSigners.onAuthRequired: scoping (CAUTH-01/T-15-01) ---------------
 
 describe("StreamSigners.onAuthRequired scoping", () => {
+  it("rechecks eligibility between answers and does not retain transient credentials", async () => {
+    const holder = new StreamSigners();
+    const retained = makeGroupKey();
+    const transient = makeGroupKey();
+    holder.register([retained]);
+    const { relay, recorder } = authSpyRelay("wss://relay.example", "ok");
+    let allowed = true;
+    const handler = holder.withTransientKey(
+      (pk) => pk === transient.pk ? transient : undefined,
+      () => {
+        const result = allowed;
+        allowed = false;
+        return result;
+      },
+    );
+    await handler(ctx(relay, [transient.pk, retained.pk]));
+    expect(recorder.map((entry) => entry.pubkey)).toEqual([transient.pk]);
+    expect(holder.pubkeys()).toEqual([retained.pk]);
+    await handler(ctx(relay, [retained.pk]));
+    expect(recorder).toHaveLength(1);
+  });
+
   it("authenticates exactly the intersection of missingPubkeys and the held registry", async () => {
     const holder = new StreamSigners();
     const a = makeGroupKey();

@@ -142,13 +142,23 @@ export class StreamSigners {
   readonly onAuthRequired: RelayAuthHandler & SyncAuthHandler = (ctx: StreamAuthContext) => this.answer(ctx);
 
   /** Resolve an additional scoped capability at challenge time without retaining its secret. */
-  withTransientKey(resolve: (pubkey: string) => GroupKey | undefined): RelayAuthHandler & SyncAuthHandler {
-    return (ctx: StreamAuthContext) => this.answer(ctx, resolve);
+  withTransientKey(
+    resolve: (pubkey: string) => GroupKey | undefined,
+    allows?: (pubkey: string) => boolean,
+  ): RelayAuthHandler & SyncAuthHandler {
+    return (ctx: StreamAuthContext) => this.answer(ctx, resolve, allows);
   }
 
-  private async answer(ctx: StreamAuthContext, resolve?: (pubkey: string) => GroupKey | undefined): Promise<void> {
+  private async answer(
+    ctx: StreamAuthContext,
+    resolve?: (pubkey: string) => GroupKey | undefined,
+    allows?: (pubkey: string) => boolean,
+  ): Promise<void> {
     let answered = 0;
+    let requested = 0;
     for (const pk of ctx.missingPubkeys ?? []) {
+      if (allows && !allows(pk)) continue;
+      requested++;
       const key = resolve?.(pk);
       const signer = key?.pk === pk ? new PrivateKeySigner(key.sk) : this.registry.get(pk);
       if (!signer) continue;
@@ -169,13 +179,13 @@ export class StreamSigners {
       }
     }
 
-    if (Array.isArray(ctx.missingPubkeys) && ctx.missingPubkeys.length > 0 && answered === 0) {
+    if (requested > 0 && answered === 0) {
       authLog(
         "stream-key auth: no signer held for any of %d requested pubkeys relay=%s",
-        ctx.missingPubkeys.length,
+        requested,
         ctx.url,
       );
-      this.failNoSigner(ctx.url, ctx.missingPubkeys.length);
+      this.failNoSigner(ctx.url, requested);
     }
   }
 }
