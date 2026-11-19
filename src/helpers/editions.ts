@@ -42,11 +42,9 @@ export function computeEditionHash(input: Omit<EditionInput, "vac">): string {
   if ((input.communityId !== undefined || input.vsk >= 13) && !input.signer) {
     throw new Error("the marked edition hash requires the signer");
   }
-  const version = parseEditionVersion(input.version);
-  if (version === undefined) throw new RangeError("edition version is outside u64");
   return editionHash(
     hexToBytes(input.eid),
-    BigInt(version),
+    input.version,
     input.prevHash ? hexToBytes(input.prevHash) : undefined,
     utf8ToBytes(input.content),
     input.signer === undefined ? undefined : hexToBytes(input.signer),

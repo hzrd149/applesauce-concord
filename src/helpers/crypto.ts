@@ -5,6 +5,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 import { numberToBytesBE } from "@noble/curves/utils.js";
+import { parseEditionVersion } from "./edition-version.ts";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { base64 } from "@scure/base";
 
@@ -366,18 +367,20 @@ const EDITION_LABEL = "vector-community/v1/edition";
  */
 export function editionHash(
   entityId: Uint8Array,
-  version: number | bigint,
+  version: number | string | bigint,
   prev: Uint8Array | undefined,
   contentBytes: Uint8Array,
   signer?: Uint8Array,
 ): string {
+  const counter = parseEditionVersion(version);
+  if (counter === undefined) throw new RangeError("edition version is outside u64");
   const labelBytes = utf8ToBytes(EDITION_LABEL);
   const prevPart = prev ? concatBytes(new Uint8Array([0x01]), prev) : concatBytes(new Uint8Array([0x00]), ZERO_32);
   const preimage = concatBytes(
     numberToBytesBE(labelBytes.length, 8),
     labelBytes,
     entityId,
-    numberToBytesBE(version, 8),
+    numberToBytesBE(BigInt(counter), 8),
     prevPart,
     numberToBytesBE(contentBytes.length, 8),
     contentBytes,

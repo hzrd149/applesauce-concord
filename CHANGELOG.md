@@ -37,6 +37,7 @@
 
 - Community startup serves verified current state and follows an owner-signed successor without waiting for silent
   relays to finish.
+- Verified stream events remain readable when their signed rumor omits its ID.
 - `admin.refound()` recognizes its own received rotation and resumes pending publication without mistaking that progress
   for a competing state change.
 - Community rekey checks reuse successful signer decryptions within the client session without reusing authority

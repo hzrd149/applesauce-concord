@@ -3,7 +3,14 @@
 // probing different keys; use decodeWrapCached only with the known plane key.
 
 import { safeParse, setCachedValue } from "applesauce-core/helpers";
-import { isRumor, kinds, type NostrEvent, verifyRumor, verifyWrappedEvent } from "applesauce-core/helpers/event";
+import {
+  getEventHash,
+  isRumor,
+  kinds,
+  type NostrEvent,
+  verifyRumor,
+  verifyWrappedEvent,
+} from "applesauce-core/helpers/event";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { assertEnvelopeCap } from "./caps.ts";
 import { rumorMs } from "./stream.ts";
@@ -56,8 +63,8 @@ export function getWrapSeal(wrap: RawEvent, convKey: Uint8Array): NostrEvent | n
 /**
  * Read the rumor out of a seal — plaintext seals carry the rumor JSON verbatim,
  * encrypted seals hide it under `convKey`. Returns `null` on a parse failure,
- * when the rumor is not a well-formed unsigned event whose `id` matches its
- * hash, or when the rumor's author does not match the key that signed the seal
+ * when the rumor is not a well-formed unsigned event, its supplied `id` does
+ * not match its hash, or its author does not match the key that signed the seal
  * (CORD-01 author binding).
  */
 export function getSealRumor(seal: NostrEvent, convKey: Uint8Array): Rumor | null {
@@ -65,13 +72,17 @@ export function getSealRumor(seal: NostrEvent, convKey: Uint8Array): Rumor | nul
   try {
     const json = seal.kind === PLAINTEXT_SEAL_KIND ? seal.content : nip44.decrypt(seal.content, convKey);
     assertEnvelopeCap(json);
-    const rumor = safeParse<Rumor>(json);
+    const draft = safeParse<Rumor>(json);
+    if (!draft || typeof draft !== "object" || draft.pubkey !== seal.pubkey) return null;
+    // CORD-01 Stream Event: the runtime gets a canonical rumor ID, but the
+    // separately retained seal must keep its original signed content bytes.
+    const missingId = !Object.hasOwn(draft, "id");
+    const rumor = missingId ? { ...draft, id: "0".repeat(64) } : draft;
     // Shape and id check (the same gate RumorStore applies on add), so folds that
     // read decoded rumors directly never see a non-string content or bad tags.
-    if (!isRumor(rumor) || !verifyRumor(rumor)) return null;
-    // Author binding: the rumor must be authored by the same key that sealed it.
-    if (rumor.pubkey !== seal.pubkey) return null;
-    return rumor;
+    if (!isRumor(rumor)) return null;
+    if (missingId) return { ...rumor, id: getEventHash(rumor) };
+    return verifyRumor(rumor) ? rumor : null;
   } catch {
     return null;
   }

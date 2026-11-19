@@ -28,6 +28,11 @@ describe("edition builder", () => {
     expect(() => offsetEditionVersion(max, 1)).toThrow(RangeError);
     expect(parseEditionVersion("18446744073709551616")).toBeUndefined();
     expect(parseEditionVersion(Number.MAX_SAFE_INTEGER + 1)).toBeUndefined();
+    const entity = hexToBytes("11".repeat(32));
+    expect(editionHash(entity, max, undefined, new Uint8Array())).toBe(
+      editionHash(entity, BigInt(max), undefined, new Uint8Array()),
+    );
+    expect(() => editionHash(entity, Number.MAX_SAFE_INTEGER + 1, undefined, new Uint8Array())).toThrow(RangeError);
   });
 
   it("computeEditionHash matches editionHash", () => {
