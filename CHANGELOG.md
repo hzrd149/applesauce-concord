@@ -35,6 +35,8 @@
 
 ### Fixed
 
+- IndexedDB rumor databases and retained channel stores now load only the newest rows a limited query needs, and
+  addressable lookups read one coordinate instead of every version from that author.
 - Private channel grant delivery keeps a member's inbox relays found within the lookup window instead of falling back to
   the community relays when another relay stays silent.
 - Channel `pins$` no longer recomputes on every ordinary chat message, and community startup no longer reads the whole

@@ -736,3 +736,29 @@ it("engine-less community cleanup preserves provenance after a failed database d
   expect(storage.rows.size).toBe(0);
   expect(db.mem.hasEvent(row.id)).toBe(false);
 });
+
+it("bounds limited reads in the database and widens only when hidden rows fill the window", async () => {
+  const storage = kv();
+  const db = asyncMemoryDatabase();
+  const owner = new ChannelInputRetention({ storage, pubkey: AUTHOR, communityId: COMMUNITY });
+  using store = owner.open(`channel:${CHANNEL}`, db);
+  const rows = Array.from({ length: 100 }, (_, i) => message(i + 1));
+  for (const row of rows) await owner.retain(store, decoded(row), plane());
+  const limits: (number | undefined)[] = [];
+  const getTimeline = db.getTimeline.bind(db);
+  db.getTimeline = (filters) => {
+    for (const filter of Array.isArray(filters) ? filters : [filters]) limits.push(filter.limit);
+    return getTimeline(filters);
+  };
+  expect((await store.getTimeline({ kinds: [9], limit: 3 })).map((row) => row.id)).toEqual(
+    rows.slice(-3).reverse().map((row) => row.id),
+  );
+  expect(limits).toEqual([16]);
+  limits.length = 0;
+  // Unindexed foreign rows count against the database limit but not the visible result; the read widens past them.
+  const foreign = Array.from({ length: 20 }, (_, i) => message(200 + i, OTHER));
+  for (const row of foreign) await db.add(row);
+  expect(await store.getTimeline({ kinds: [9], limit: 3 })).toHaveLength(3);
+  expect(limits.every((limit) => limit !== undefined)).toBe(true);
+  expect(await store.getTimeline({ kinds: [9], limit: 0 })).toEqual([]);
+});

@@ -880,11 +880,24 @@ class RetainedAsyncRumorStore extends AsyncRumorStore {
 
   private query(filters: Filter | Filter[], timeline: boolean, removal = false): Promise<Rumor[]> {
     const list = Array.isArray(filters) ? filters : [filters];
+    const read = (filter: Filter) => timeline ? this.database.getTimeline(filter) : this.database.getByFilters(filter);
+    const counts = (row: Rumor) =>
+      removal ? this.partition.mayRemove(row) : !isRumorExpired(row) && this.partition.visible(row);
+    // Visibility is decided after the read, so a limited filter widens its database limit until enough rows count.
+    const limited = async (filter: Filter, limit: number): Promise<Rumor[]> => {
+      if (limit === 0) return [];
+      for (let window = Math.max(limit, 16);; window *= 4) {
+        const rows = await read({ ...filter, limit: window });
+        if (rows.length < window) return rows;
+        await this.partition.load(rows);
+        if (rows.filter(counts).length >= limit) return rows;
+      }
+    };
     return this.partition.readRows(
       () =>
         Promise.all(
-          list.map(({ limit: _limit, ...filter }) =>
-            timeline ? this.database.getTimeline(filter) : this.database.getByFilters(filter)
+          list.map(({ limit, ...filter }) =>
+            limit === undefined || !Number.isSafeInteger(limit) || limit < 0 ? read(filter) : limited(filter, limit)
           ),
         ),
       (groups) => groups.flat(),

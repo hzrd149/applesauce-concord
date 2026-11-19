@@ -1,5 +1,5 @@
 import type { IAsyncEventDatabase } from "applesauce-core";
-import { isReplaceable, type Rumor } from "applesauce-core/helpers/event";
+import { isAddressableKind, isReplaceable, type Rumor } from "applesauce-core/helpers/event";
 import { type Filter, matchFilter } from "applesauce-core/helpers/filter";
 import type { NostrIDBDatabase } from "nostr-idb/database";
 
@@ -189,15 +189,21 @@ export class IndexedDBRumorDatabase implements IAsyncEventDatabase<Rumor> {
 
   private async history(kind: number, pubkey: string, identifier?: string): Promise<Rumor[] | undefined> {
     if (!isReplaceable(kind)) return undefined;
-    const events = (await this.query({ kinds: [kind], authors: [pubkey] })).filter((event) =>
-      (event.tags.find((tag) => tag[0] === "d")?.[1] ?? "") === (identifier ?? "")
+    const d = identifier ?? "";
+    // `d` is indexed, so narrow addressable coordinates in the database; an empty identifier also matches rows with no
+    // `d` tag, which the tags index cannot express.
+    const filter: Filter = isAddressableKind(kind) && d
+      ? { kinds: [kind], authors: [pubkey], "#d": [d] }
+      : { kinds: [kind], authors: [pubkey] };
+    const events = (await this.query(filter)).filter((event) =>
+      (event.tags.find((tag) => tag[0] === "d")?.[1] ?? "") === d
     );
     return events.length ? events : undefined;
   }
 
   private async query(filters: Filter | Filter[]): Promise<Rumor[]> {
     const db = await this.open();
-    const { getEventsForFilter } = await import("nostr-idb/database");
+    const { getIdsForFilter } = await import("nostr-idb/database");
     const selected = new Map<string, Rumor>();
     for (const filter of Array.isArray(filters) ? filters : [filters]) {
       if (
@@ -205,33 +211,86 @@ export class IndexedDBRumorDatabase implements IAsyncEventDatabase<Rumor> {
         (filter.since !== undefined && filter.until !== undefined && filter.since > filter.until)
       ) continue;
       // nostr-idb's ids query assumes replaceable UID keys; retained-history rows are keyed by rumor id.
-      // Its time query applies limits before checking unindexed tags, so apply limits after all predicates.
+      // It cannot match long tag names, so select keys by indexed fields and apply every predicate to loaded rows.
       const indexed: Filter = { ...filter, limit: undefined };
       const unindexed = Object.keys(filter).filter((key) => (key[0] === "#" || key[0] === "&") && key.length > 2);
       for (const key of unindexed) Reflect.deleteProperty(indexed, key);
-      // Give empty/unindexed-only filters a time index, without scanning all dates for selective indexed queries.
-      const hasTagIndex = Object.keys(indexed).some((key) =>
-        (key[0] === "#" || key[0] === "&") && key.length === 2 &&
-        (Reflect.get(indexed, key) as string[] | undefined)?.length
-      );
-      if (
-        !indexed.ids && !indexed.authors && !indexed.kinds && !hasTagIndex &&
-        indexed.since === undefined && indexed.until === undefined
-      ) indexed.since = 0;
-      const candidates = filter.ids
-        ? (await Promise.all(filter.ids.map((id) => db.get("events", id)))).flatMap((row) =>
-          row ? [row.event as Rumor] : []
-        )
-        : await getEventsForFilter<Rumor>(db, indexed);
-      const matches = candidates.filter((rumor) =>
+      const matches = (rumor: Rumor) =>
         matchFilter(indexed, rumor) &&
         (filter.until === undefined || rumor.created_at <= filter.until) &&
-        matchesUnindexed(filter, unindexed, rumor)
-      ).sort(newest);
-      for (const rumor of filter.limit === undefined ? matches : matches.slice(0, filter.limit)) {
+        matchesUnindexed(filter, unindexed, rumor);
+      const limit = filter.limit;
+      let rows: Rumor[];
+      if (filter.ids) {
+        rows = (await Promise.all(filter.ids.map((id) => db.get("events", id)))).flatMap((row) =>
+          row ? [row.event as Rumor] : []
+        );
+      } else {
+        // Candidate selection reads index keys only; rows are loaded below. nostr-idb rejects filters whose only
+        // selectors are empty or unindexed, so give those the whole time index as their candidate set.
+        const selector: Filter = { ...indexed };
+        const selective = indexed.authors || indexed.kinds || indexed.since !== undefined ||
+          indexed.until !== undefined || Object.keys(indexed).some((key) =>
+            (key[0] === "#" || key[0] === "&") && (Reflect.get(indexed, key) as string[] | undefined)?.length
+          );
+        if (!selective) {
+          for (const key of Object.keys(selector)) {
+            Reflect.deleteProperty(selector, key);
+          }
+        }
+        const keys = await getIdsForFilter(db, selector) as Set<string>;
+        rows = limit === undefined || keys.size <= limit * 2
+          ? await this.load(db, keys)
+          : await this.newest(db, keys, filter, limit, matches);
+      }
+      const matched = rows.filter(matches).sort(newest);
+      for (const rumor of limit === undefined ? matched : matched.slice(0, limit)) {
         selected.set(rumor.id, wireRumor(rumor));
       }
     }
     return [...selected.values()].sort(newest);
+  }
+
+  /** Load candidate rows by primary key. */
+  private async load(db: NostrIDBDatabase, keys: Iterable<string>): Promise<Rumor[]> {
+    const tx = db.transaction("events", "readonly");
+    const rows = await Promise.all([...keys].map((key) => tx.store.get(key)));
+    await tx.done;
+    return rows.flatMap((row) => row ? [row.event as Rumor] : []);
+  }
+
+  /** Walk the time index newest first, loading only candidates until `limit` rows match, plus any equal-second ties. */
+  private async newest(
+    db: NostrIDBDatabase,
+    keys: Set<string>,
+    filter: Filter,
+    limit: number,
+    matches: (rumor: Rumor) => boolean,
+  ): Promise<Rumor[]> {
+    const range = filter.since !== undefined && filter.until !== undefined
+      ? IDBKeyRange.bound(filter.since, filter.until)
+      : filter.since !== undefined
+      ? IDBKeyRange.lowerBound(filter.since)
+      : filter.until !== undefined
+      ? IDBKeyRange.upperBound(filter.until)
+      : null;
+    const tx = db.transaction("events", "readonly");
+    const rows: Rumor[] = [];
+    let cutoff: number | undefined;
+    let cursor = await tx.store.index("created_at").openKeyCursor(range, "prev");
+    while (cursor) {
+      if (cutoff !== undefined && (cursor.key as number) < cutoff) break;
+      const key = cursor.primaryKey as string;
+      if (keys.has(key)) {
+        const rumor = (await tx.store.get(key))?.event as Rumor | undefined;
+        if (rumor && matches(rumor)) {
+          rows.push(rumor);
+          if (cutoff === undefined && rows.length >= limit) cutoff = cursor.key as number;
+        }
+      }
+      cursor = await cursor.continue();
+    }
+    await tx.done;
+    return rows;
   }
 }

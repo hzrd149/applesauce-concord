@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { stub } from "@std/testing/mock";
+import { spy, stub } from "@std/testing/mock";
 import { AsyncRumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { createIndexedDBDatabaseFactory } from "../factory.ts";
@@ -75,6 +75,42 @@ describe("IndexedDB rumor databases", () => {
       expect(await db.remove(older)).toBe(false);
       expect(await db.removeByFilters({})).toBe(1);
       expect(await db.getTimeline({})).toEqual([]);
+    } finally {
+      await factory.close();
+    }
+  });
+
+  it("loads only the rows a limited query needs, keeping equal-second ties deterministic", async () => {
+    const factory = createIndexedDBDatabaseFactory(account, { prefix: crypto.randomUUID() });
+    try {
+      const db = factory("community", "channels")!;
+      const rows = Array.from({ length: 300 }, (_, i) => rumor(i + 1, [["channel", i % 2 ? "a" : "b"]]));
+      const tieA = rumor(500, [["channel", "a"], ["x", "1"]]);
+      const tieB = rumor(500, [["channel", "a"], ["x", "2"]]);
+      await Promise.all([...rows, tieA, tieB].map((e) => db.add(e)));
+      const [lower, higher] = [tieA, tieB].sort((a, b) => a.id.localeCompare(b.id));
+      using get = spy(IDBObjectStore.prototype, "get");
+      expect(await db.getTimeline({ kinds: [9], limit: 1 })).toEqual([lower]);
+      expect(await db.getTimeline({ "#channel": ["a"], limit: 3 })).toEqual([lower, higher, rows[299]]);
+      expect(await db.getTimeline({ "#channel": ["b"], until: 100, limit: 2 })).toEqual([rows[98], rows[96]]);
+      expect(await db.getTimeline({ limit: 2 })).toEqual([lower, higher]);
+      expect(get.calls.length).toBeLessThan(20);
+      expect(await db.getTimeline({ kinds: [9] })).toHaveLength(302);
+    } finally {
+      await factory.close();
+    }
+  });
+
+  it("reads one addressable coordinate through the d-tag index", async () => {
+    const factory = createIndexedDBDatabaseFactory(account, { prefix: crypto.randomUUID() });
+    try {
+      const db = factory("community", "control")!;
+      const others = Array.from({ length: 50 }, (_, i) => rumor(i + 1, [["d", `other-${i}`]], 30001));
+      const wanted = rumor(100, [["d", "wanted"]], 30001);
+      await Promise.all([...others, wanted].map((e) => db.add(e)));
+      using get = spy(IDBObjectStore.prototype, "get");
+      expect(await db.getReplaceable(30001, account, "wanted")).toEqual(wanted);
+      expect(get.calls.length).toBeLessThan(5);
     } finally {
       await factory.close();
     }
