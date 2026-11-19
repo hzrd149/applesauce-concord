@@ -469,7 +469,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "list-wire-seed-name-not-rewritten",
     digest: "33fec524089ac5fc1f39c63d4e1c6cafca479c295ab471bc5f812f1ca7fdcad9",
     failing:
-      "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
+      "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and excludes local lineage without modifying recovery state",
     sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
   },
   {
@@ -487,7 +487,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "list-wire-local-fields-written",
     digest: "3074b2357746785de9d6b3b5b62647ca7397794328e25c63b629c0c76e5983e6",
     failing:
-      "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
+      "CORD-02 §8 fragment wire boundary > rewrites seed cosmetics and excludes local lineage without modifying recovery state",
     sweptAt: "2d985abfbc40370d20ddd957ee93272fa87b50d2",
   },
   {

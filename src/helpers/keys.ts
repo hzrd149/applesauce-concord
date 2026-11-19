@@ -32,6 +32,7 @@ import type { ControlKey, GroupKey } from "./crypto.ts";
 import { channelKeyFor } from "./community.ts";
 import { type EditionPin, type EditionPinResult, resolveEditionPin } from "./editions.ts";
 import { readEditionWire } from "./edition-wire.ts";
+import { isPrivateHistoryRead } from "./local-material.ts";
 import {
   base64ToBytes,
   buildRekeyRumors,
@@ -70,6 +71,7 @@ import type {
   HeldKeyEntry,
   HeldRootEntry,
   JoinMaterial,
+  PrivateHistoryRead,
   RumorTemplate,
 } from "../types.ts";
 
@@ -138,15 +140,12 @@ export interface PlaneInfo {
   beforeMs?: number;
   /** Candidate held read keys for a retired writer window whose ledger does not name the read root. */
   writerReads?: readonly { address: string; epoch: number; convKey: Uint8Array; beforeMs?: number }[];
+  /** This address belongs to the private partition even once the channel is public. */
+  privateChannel?: true;
 }
 
-/**
- * Every cryptographic key a member holds for a community at its current epoch —
- * the single state object. Derived purely from {@link JoinMaterial} + the folded
- * channels via {@link deriveConcordKeys}; `material` is the persisted source of
- * truth the rest is a function of.
- */
-export interface ConcordKeys {
+/** Channel-independent key material at the current root and its held archives. */
+export interface BaseKeys {
   /** The persisted membership/key material this derives from. */
   material: JoinMaterial;
   /** Control read address/key with an optional held staff wrap signer (CORD-02 §5). */
@@ -159,6 +158,14 @@ export interface ConcordKeys {
   /** The NEXT epoch's base-rekey listen address (CORD-06 §2): a Refounding
    *  publishes the new community_root here, keyed by the PRIOR root. */
   nextBaseRekey: { key: GroupKey; epoch: number };
+  /** Base read routes, including retained roots' historical addresses. */
+  planes: ReadonlyMap<string, PlaneInfo>;
+  /** Retained root descriptors with their exact material coordinates. */
+  archived: readonly { held: HeldRootEntry; material: JoinMaterial }[];
+}
+
+/** Current channel write routes and the full decrypt-side plane lookup. */
+export interface ChannelPlanes {
   /** channel_id -> group key (public derived from root; private from its key). */
   channels: Map<string, GroupKey>;
   /** channel_id -> the epoch its key derives at (for the CORD-03 receive binding). */
@@ -168,6 +175,9 @@ export interface ConcordKeys {
   planes: Map<string, PlaneInfo>;
 }
 
+/** Composed key view for callers that consume both base and channel capabilities. */
+export interface ConcordKeys extends Omit<BaseKeys, "planes" | "archived">, ChannelPlanes {}
+
 /** The epoch a channel's chat key derives at: its own for a private channel, the
  *  community root epoch for a public one. */
 export function channelEpochOf(keys: ConcordKeys, channelId: string): number {
@@ -176,7 +186,7 @@ export function channelEpochOf(keys: ConcordKeys, channelId: string): number {
 
 /** The base (channel-independent) group keys, a pure function of `material`.
  *  Memoized on the material object (see {@link baseKeysFor}). */
-interface BaseKeys {
+interface BaseGroupKeys {
   control: ControlKey;
   guestbook: GroupKey;
   dissolved: GroupKey;
@@ -190,7 +200,8 @@ interface BaseKeys {
  */
 const BaseKeysSymbol = Symbol.for("concord-base-keys");
 const ChannelKeysSymbol = Symbol.for("concord-channel-keys");
-const ArchivedMaterialsSymbol = Symbol.for("concord-archived-materials");
+const BasePlanesSymbol = Symbol.for("concord-base-planes");
+const PrivateHistoryPlanesSymbol = Symbol.for("concord-private-history-planes");
 /** Memoizes a Private Channel's current + held message-plane keys on its
  *  {@link ChannelKey} object (see {@link deriveChannelKeys}). */
 const ChannelPlaneKeysSymbol = Symbol.for("concord-channel-plane-keys");
@@ -248,7 +259,7 @@ function guardedSigner(signer: ISigner, actor: string, assertCurrent?: () => voi
 }
 
 /** The base keys for `material`, derived once and memoized on it. */
-function baseKeysFor(material: JoinMaterial): BaseKeys {
+function baseKeysFor(material: JoinMaterial): BaseGroupKeys {
   return getOrComputeCachedValue(material, BaseKeysSymbol, () => {
     const cid = hexToBytes(material.community_id);
     const root = hexToBytes(material.community_root);
@@ -260,6 +271,64 @@ function baseKeysFor(material: JoinMaterial): BaseKeys {
       nextBaseRekey: { key: baseRekeyGroupKey(root, cid, nextEpoch), epoch: nextEpoch },
     };
   });
+}
+
+/** Derive channel-independent routes once per material value, including archived branch coordinates. */
+export function deriveBaseKeys(material: JoinMaterial): BaseKeys {
+  const cache = getOrComputeCachedValue(
+    material,
+    BasePlanesSymbol,
+    (): { held?: JoinMaterial["held_roots"]; value?: BaseKeys } => ({}),
+  );
+  if (cache.value && cache.held === material.held_roots) return cache.value;
+  const value = (() => {
+    const keys = baseKeysFor(material);
+    const { control, guestbook, dissolved, nextBaseRekey } = keys;
+    const planes = new Map<string, PlaneInfo>();
+    const archived: { held: HeldRootEntry; material: JoinMaterial }[] = [];
+    const archives = new Map<string, JoinMaterial>();
+    // CORD-06 §3: retained root forks can be read, but do not confer current authority.
+    for (const held of material.held_roots ?? []) {
+      try {
+        const coordinate = JSON.stringify([held.key, held.epoch, held.control_pk, held.control_root]);
+        let archive = archives.get(coordinate);
+        if (!archive) {
+          const { control_pk: _pk, control_root: _root, ...base } = material;
+          archive = {
+            ...base,
+            community_root: held.key,
+            root_epoch: held.epoch,
+            ...(held.control_pk === undefined ? {} : { control_pk: held.control_pk }),
+            ...(held.control_root === undefined ? {} : { control_root: held.control_root }),
+          };
+          archives.set(coordinate, archive);
+        }
+        const derived = baseKeysFor(archive);
+        archived.push({ held, material: archive });
+        planes.set(derived.control.pk, { type: "control", convKey: derived.control.convKey });
+        planes.set(derived.guestbook.pk, { type: "guestbook", convKey: derived.guestbook.convKey, epoch: held.epoch });
+        const { key, epoch } = derived.nextBaseRekey;
+        planes.set(key.pk, { type: "rekey", convKey: key.convKey, epoch });
+      } catch { /* A malformed saved descriptor cannot interrupt current reads. */ }
+    }
+    planes.set(control.pk, { type: "control", convKey: control.convKey });
+    planes.set(guestbook.pk, { type: "guestbook", convKey: guestbook.convKey, epoch: material.root_epoch });
+    planes.set(dissolved.pk, {
+      type: "dissolved",
+      convKey: dissolved.convKey,
+      communityId: material.community_id,
+      owner: material.owner,
+    });
+    planes.set(nextBaseRekey.key.pk, {
+      type: "rekey",
+      convKey: nextBaseRekey.key.convKey,
+      epoch: nextBaseRekey.epoch,
+    });
+    return { material, ...keys, planes, archived };
+  })();
+  cache.held = material.held_roots;
+  cache.value = value;
+  return value;
 }
 
 /** A channel's Chat-Plane group key for `material`, memoized on `material` keyed
@@ -282,22 +351,25 @@ function channelKeyMemo(material: JoinMaterial, channel: ChannelMetadata): Group
   return gk;
 }
 
-/**
- * Derive the full key state for `material` at its current epoch. Pass `prior` to
- * retain its (prior-epoch) plane addresses in the returned `planes` map — a
- * Refounding rolls the current epoch forward but already-fetched history must
- * still decode at the addresses it was wrapped under.
- */
-export function deriveConcordKeys(
+/** Derive routes from committed capabilities; prior planes can never restore a removed capability. */
+export function deriveChannelPlanes(
   material: JoinMaterial,
-  channels: ChannelMetadata[],
+  channels: readonly ChannelMetadata[],
   prior?: ConcordKeys,
-): ConcordKeys {
-  const { control, guestbook, dissolved, nextBaseRekey } = baseKeysFor(material);
-  const nextEpoch = nextBaseRekey.epoch;
+): ChannelPlanes {
+  return channelPlanesFor(material, channels, prior, true);
+}
 
+function channelPlanesFor(
+  material: JoinMaterial,
+  channels: readonly ChannelMetadata[],
+  prior: ConcordKeys | undefined,
+  includeHeldPrivate: boolean,
+): ChannelPlanes {
+  const base = deriveBaseKeys(material);
   const channelKeys = new Map<string, GroupKey>();
   const channelEpochs = new Map<string, number>();
+  const privateIds = new Set<string>();
   for (const ch of channels) {
     const gk = channelKeyMemo(material, ch);
     if (!gk) continue; // CHAN-01: keyless private channel — no entry, no epoch, no plane
@@ -306,40 +378,33 @@ export function deriveConcordKeys(
     // CHAN-03: the epoch the held key actually derived at, never ch.epoch ?? 1
     // off the edition (that field no longer exists post-D-01).
     channelEpochs.set(ch.channel_id, ch.private ? held!.epoch : material.root_epoch);
+    if (held) privateIds.add(ch.channel_id);
   }
 
-  const planes = new Map<string, PlaneInfo>(prior?.planes);
+  const planes = new Map<string, PlaneInfo>(base.planes);
+  // CORD-03 §2: retain only pre-conversion public posts once the channel stands private.
+  const publicHistory = channels.flatMap((channel) =>
+    !channel.private ? [channel] : Number.isSafeInteger(channel.public_until)
+      ? [
+        { ...channel, private: false },
+      ]
+      : []
+  );
   const archivedSources = new Map<string, string>();
-  // CORD-06 §3: losing forks retain read capabilities, never current authority.
-  // Archive derivation is independent of the current pair and tolerates old records.
-  for (const held of material.held_roots ?? []) {
+  for (const { held, material: archive } of base.archived) {
     try {
-      // Keep archive objects stable so their base/channel memoization survives live updates.
-      // Scope secrets to the owning material; object spreads must not inherit this cache.
-      const archives = getOrComputeCachedValue(
-        material,
-        ArchivedMaterialsSymbol,
-        () => new Map<string, JoinMaterial>(),
-      );
-      const coordinate = JSON.stringify([held.key, held.epoch, held.control_pk, held.control_root]);
-      let archived = archives.get(coordinate);
-      if (!archived) {
-        const { control_pk: _pk, control_root: _root, ...base } = material;
-        archived = {
-          ...base,
-          community_root: held.key,
-          root_epoch: held.epoch,
-          ...(held.control_pk !== undefined ? { control_pk: held.control_pk } : {}),
-          ...(held.control_root !== undefined ? { control_root: held.control_root } : {}),
-        };
-        archives.set(coordinate, archived);
-      }
-      const derived = baseKeysFor(archived);
-      planes.set(derived.control.pk, { type: "control", convKey: derived.control.convKey });
-      planes.set(derived.guestbook.pk, { type: "guestbook", convKey: derived.guestbook.convKey, epoch: held.epoch });
-      const source = JSON.stringify([coordinate, held.prev_root, held.refounder, held.candidate_id, held.vac]);
-      for (const channel of channels.filter((channel) => !channel.private)) {
-        const key = channelKeyMemo(archived, channel)!;
+      const source = JSON.stringify([
+        held.key,
+        held.epoch,
+        held.control_pk,
+        held.control_root,
+        held.prev_root,
+        held.refounder,
+        held.candidate_id,
+        held.vac,
+      ]);
+      for (const channel of publicHistory) {
+        const key = channelKeyMemo(archive, channel)!;
         const previousSource = archivedSources.get(key.pk);
         // The same public address can appear under distinct split control pairs.
         // Only an exact-source duplicate can fill its missing time.
@@ -353,26 +418,199 @@ export function deriveConcordKeys(
           channelId: channel.channel_id,
           epoch: held.epoch,
           ...(Number.isSafeInteger(held.retired_at) ? { retiredAt: held.retired_at } : {}),
+          ...(typeof channel.public_until === "number" && Number.isSafeInteger(channel.public_until)
+            ? { beforeMs: channel.public_until }
+            : {}),
         });
       }
     } catch { /* A malformed saved descriptor cannot interrupt current reads. */ }
   }
-  planes.set(control.pk, { type: "control", convKey: control.convKey });
-  // The Guestbook rides the epoch (CORD-02 §5): stamp it so `planeStoreKey`
-  // (client/sync/sync.ts) can key its store per epoch, unlike control/dissolved.
-  planes.set(guestbook.pk, { type: "guestbook", convKey: guestbook.convKey, epoch: material.root_epoch });
-  planes.set(dissolved.pk, {
-    type: "dissolved",
-    convKey: dissolved.convKey,
-    communityId: material.community_id,
-    owner: material.owner,
-  });
-  planes.set(nextBaseRekey.key.pk, { type: "rekey", convKey: nextBaseRekey.key.convKey, epoch: nextEpoch });
+  for (const channel of publicHistory) {
+    if (typeof channel.public_until !== "number" || !Number.isSafeInteger(channel.public_until)) continue;
+    const key = channelKeyMemo(material, channel)!;
+    planes.set(key.pk, {
+      type: "channel",
+      channelId: channel.channel_id,
+      convKey: key.convKey,
+      epoch: material.root_epoch,
+      beforeMs: channel.public_until,
+    });
+  }
+  for (const [address, info] of privateHistoryPlanes(material)) planes.set(address, info);
+  for (const held of includeHeldPrivate ? material.channels : []) {
+    if (!privateIds.has(held.id)) continue;
+    for (const { key, epoch, retiredAt } of channelMessageKeys(held).held) {
+      const previous = planes.get(key.pk);
+      planes.set(key.pk, {
+        type: "channel",
+        channelId: held.id,
+        epoch,
+        convKey: key.convKey,
+        privateChannel: true,
+        ...(retiredAt === undefined ? {} : { retiredAt }),
+        ...(previous?.privateChannel ? earlierCutoffs(previous, { retiredAt }) : {}),
+      });
+    }
+  }
   for (const [channelId, key] of channelKeys) {
-    planes.set(key.pk, { type: "channel", convKey: key.convKey, channelId, epoch: channelEpochs.get(channelId) });
+    planes.set(key.pk, {
+      type: "channel",
+      convKey: key.convKey,
+      channelId,
+      epoch: channelEpochs.get(channelId),
+      ...(privateIds.has(channelId) ? { privateChannel: true } : {}),
+    });
+  }
+  // A cache hint may reuse a descriptor, but is never a source of readable routes.
+  if (prior?.material === material) {
+    for (const [address, info] of planes) {
+      const previous = prior.planes.get(address);
+      if (
+        previous && previous.convKey === info.convKey && previous.type === info.type &&
+        previous.channelId === info.channelId && previous.epoch === info.epoch &&
+        previous.retiredAt === info.retiredAt &&
+        previous.beforeMs === info.beforeMs && previous.privateChannel === info.privateChannel &&
+        previous.communityId === info.communityId && previous.owner === info.owner &&
+        previous.writerEpoch === undefined &&
+        previous.readAddress === undefined && previous.writerReads === undefined
+      ) planes.set(address, previous);
+    }
   }
 
-  return { material, control, guestbook, dissolved, nextBaseRekey, channels: channelKeys, channelEpochs, planes };
+  return { channels: channelKeys, channelEpochs, planes };
+}
+
+/** Transitional composition of independently derived base and channel routes. */
+export function deriveConcordKeys(
+  material: JoinMaterial,
+  channels: readonly ChannelMetadata[],
+  prior?: ConcordKeys,
+): ConcordKeys {
+  const { control, guestbook, dissolved, nextBaseRekey } = deriveBaseKeys(material);
+  // Existing hosted engines still own their active channel histories. The split
+  // plane boundary supplies those routes to consumers as they move off this wrapper.
+  const composed = {
+    material,
+    control,
+    guestbook,
+    dissolved,
+    nextBaseRekey,
+    ...channelPlanesFor(material, channels, prior, false),
+  };
+  // The transitional facade still recovers original *Control seals* from its wrap cache,
+  // including on rollover after a root's retirement. Live authority always uses `control`.
+  // Private or other routes must never survive a capability removal via this compatibility hint.
+  if (
+    prior?.material.community_id === material.community_id && prior.material.owner === material.owner &&
+    prior.material.owner_salt === material.owner_salt
+  ) {
+    for (const [address, plane] of prior.planes) {
+      if (plane.type === "control" && !composed.planes.has(address)) composed.planes.set(address, plane);
+    }
+  }
+  return composed;
+}
+
+function earlierCutoffs(
+  a: Pick<PlaneInfo, "retiredAt" | "beforeMs">,
+  b: Pick<PlaneInfo, "retiredAt" | "beforeMs">,
+): Pick<PlaneInfo, "retiredAt" | "beforeMs"> {
+  const retiredAt = Math.min(a.retiredAt ?? Infinity, b.retiredAt ?? Infinity);
+  const beforeMs = Math.min(a.beforeMs ?? Infinity, b.beforeMs ?? Infinity);
+  return {
+    ...(Number.isFinite(retiredAt) ? { retiredAt } : {}),
+    ...(Number.isFinite(beforeMs) ? { beforeMs } : {}),
+  };
+}
+
+function privateHistoryPlane(read: PrivateHistoryRead): PlaneInfo | undefined {
+  if (!isPrivateHistoryRead(read)) return undefined;
+  return {
+    type: "channel",
+    channelId: read.channel_id,
+    epoch: read.epoch,
+    convKey: hexToBytes(read.conv_key),
+    privateChannel: true,
+    ...(read.retired_at === undefined ? {} : { retiredAt: read.retired_at }),
+    ...(read.before_ms === undefined ? {} : { beforeMs: read.before_ms }),
+  };
+}
+
+/** Reconstruct locally archived private message routes without a private signer or Control fold. */
+export function privateHistoryPlanes(material: JoinMaterial): ReadonlyMap<string, PlaneInfo> {
+  return getOrComputeCachedValue(material, PrivateHistoryPlanesSymbol, () => {
+    const planes = new Map<string, PlaneInfo>();
+    const conflicts = new Set<string>();
+    for (const read of Array.isArray(material.private_history) ? material.private_history : []) {
+      const info = privateHistoryPlane(read);
+      if (!info || conflicts.has(read.address)) continue;
+      const old = planes.get(read.address);
+      if (
+        old && (
+          old.channelId !== info.channelId || old.epoch !== info.epoch || bytesToHex(old.convKey) !== read.conv_key
+        )
+      ) {
+        planes.delete(read.address);
+        conflicts.add(read.address);
+      } else {
+        planes.set(read.address, old ? { ...old, ...earlierCutoffs(old, info) } : info);
+      }
+    }
+    return planes;
+  });
+}
+
+/**
+ * CORD-03 §2: retain private-era readability on verified conversion to public,
+ * but drop the active private key and all historical private signing material.
+ */
+export function convertPrivateChannelMaterial(
+  material: JoinMaterial,
+  channelId: string,
+  beforeMs?: number,
+): JoinMaterial {
+  const channel = material.channels.find(({ id }) => id === channelId);
+  if (!channel) return material;
+  if (beforeMs !== undefined && (!Number.isSafeInteger(beforeMs) || beforeMs < 0)) {
+    throw new RangeError("invalid private history conversion cutoff");
+  }
+  const { current, held } = channelMessageKeys(channel);
+  const reads = [{ key: current, epoch: channel.epoch, retiredAt: undefined }, ...held].map(
+    ({ key, epoch, retiredAt }): PrivateHistoryRead => ({
+      channel_id: channelId,
+      epoch,
+      address: key.pk,
+      conv_key: bytesToHex(key.convKey),
+      ...(retiredAt === undefined ? {} : { retired_at: retiredAt }),
+      ...(beforeMs === undefined ? {} : { before_ms: beforeMs }),
+    }),
+  );
+  const next: JoinMaterial = {
+    ...material,
+    channels: material.channels.filter(({ id }) => id !== channelId),
+    private_history: [...(material.private_history ?? []), ...reads],
+  };
+  // Collapse duplicates without mixing same-epoch addresses or loosening a committed cutoff.
+  const retained = [...privateHistoryPlanes(next)].map(([address, plane]): PrivateHistoryRead => ({
+    channel_id: plane.channelId!,
+    epoch: plane.epoch!,
+    address,
+    conv_key: bytesToHex(plane.convKey),
+    ...(plane.retiredAt === undefined ? {} : { retired_at: plane.retiredAt }),
+    ...(plane.beforeMs === undefined ? {} : { before_ms: plane.beforeMs }),
+  }));
+  return { ...next, private_history: retained };
+}
+
+/** Remove both current and historical private read capabilities after verified removal or explicit leave. */
+export function removePrivateChannelMaterial(material: JoinMaterial, channelId: string): JoinMaterial {
+  const channels = material.channels.filter(({ id }) => id !== channelId);
+  const history = material.private_history?.filter((read) => read?.channel_id !== channelId);
+  if (channels.length === material.channels.length && history?.length === material.private_history?.length) {
+    return material;
+  }
+  const { private_history: _removed, ...rest } = material;
+  return { ...rest, channels, ...(history?.length ? { private_history: history } : {}) };
 }
 
 /** Which plane to wrap an event for. */
@@ -1404,11 +1642,11 @@ export interface ChannelKeys {
  * message plane derives from the channel's OWN secret/epoch — independent of the
  * community root — so it is stable across Refoundings.
  */
-export function deriveChannelKeys(material: JoinMaterial, channel: ChannelKey): ChannelKeys {
+function channelMessageKeys(channel: ChannelKey): { current: GroupKey; held: ChannelKeys["held"] } {
   const channelId = hexToBytes(channel.id);
   // Channel message keys depend only on `channel`; non-enumerable caches do not
   // survive rotation spreads. Root-dependent rekey addresses stay per-call.
-  const { current, held } = getOrComputeCachedValue(channel, ChannelPlaneKeysSymbol, () => {
+  return getOrComputeCachedValue(channel, ChannelPlaneKeysSymbol, () => {
     const held = new Map<string, ChannelKeys["held"][number]>();
     for (const h of channel.held ?? []) {
       const id = `${h.epoch}:${h.key}`;
@@ -1417,18 +1655,25 @@ export function deriveChannelKeys(material: JoinMaterial, channel: ChannelKey): 
       // Saved duplicates must not replace an established cutoff. A known cutoff
       // may enrich a legacy copy, but competing cutoff values are not compared here.
       if (previous && (previous.retiredAt !== undefined || retiredAt === undefined)) continue;
-      held.set(id, {
-        epoch: h.epoch,
-        key: previous?.key ?? channelGroupKey(hexToBytes(h.key), channelId, h.epoch),
-        ...(retiredAt !== undefined ? { retiredAt } : {}),
-      });
+      try {
+        held.set(id, {
+          epoch: h.epoch,
+          key: previous?.key ?? channelGroupKey(hexToBytes(h.key), channelId, h.epoch),
+          ...(retiredAt !== undefined ? { retiredAt } : {}),
+        });
+      } catch { /* Invalid historical descriptors cannot interrupt current reads. */ }
     }
     return {
       current: channelGroupKey(hexToBytes(channel.key), channelId, channel.epoch),
       held: [...held.values()],
     };
   });
+}
 
+/** Derive a Private Channel's current and retained chat routes plus its next rekey addresses. */
+export function deriveChannelKeys(material: JoinMaterial, channel: ChannelKey): ChannelKeys {
+  const channelId = hexToBytes(channel.id);
+  const { current, held } = channelMessageKeys(channel);
   const newEpoch = nextEpochFor(channel.epoch);
   const roots = [material.community_root, ...(material.held_roots ?? []).map((r) => r.key)];
   const seenRoot = new Set<string>();
@@ -1443,10 +1688,17 @@ export function deriveChannelKeys(material: JoinMaterial, channel: ChannelKey): 
       convKey: h.key.convKey,
       channelId: channel.id,
       epoch: h.epoch,
+      privateChannel: true,
       ...(h.retiredAt !== undefined ? { retiredAt: h.retiredAt } : {}),
     });
   }
-  planes.set(current.pk, { type: "channel", convKey: current.convKey, channelId: channel.id, epoch: channel.epoch });
+  planes.set(current.pk, {
+    type: "channel",
+    convKey: current.convKey,
+    channelId: channel.id,
+    epoch: channel.epoch,
+    privateChannel: true,
+  });
   for (const rk of nextRekey) {
     planes.set(rk.key.pk, { type: "rekey", convKey: rk.key.convKey, channelId: channel.id, epoch: newEpoch });
   }

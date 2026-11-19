@@ -374,6 +374,23 @@ export interface ChannelKey {
    *  root. */
   held?: HeldKeyEntry[];
 }
+
+/** A previously held private message plane, with no signing or key-rotation secret (CORD-03 §2/§5). */
+export interface PrivateHistoryRead {
+  /** The channel whose private history this capability opens. */
+  channel_id: string;
+  /** The channel epoch, independent of the community root epoch. */
+  epoch: number;
+  /** The exact message-plane pubkey, distinguishing competing keys at the same epoch. */
+  address: string;
+  /** Hex-encoded NIP-44 conversation key. */
+  conv_key: string;
+  /** Inclusive Unix-second retirement cutoff, when known. */
+  retired_at?: number;
+  /** Exclusive Unix-millisecond privacy-conversion cutoff, when known. */
+  before_ms?: number;
+}
+
 /** Everything needed to read a community: its identity, root key, epoch, channels and relays. */
 export interface JoinMaterial {
   /** The community's identifier, derived from the owner and their salt. */
@@ -394,6 +411,8 @@ export interface JoinMaterial {
   prev_root?: string;
   /** Per-channel key material for the private channels this material grants. */
   channels: ChannelKey[];
+  /** Locally retained read-only private history; never included in an invite or a membership snapshot. */
+  private_history?: PrivateHistoryRead[];
   /** The community's relays, as known when the material was minted. */
   relays: string[];
   /** The community's name, as known when the material was minted. */
@@ -414,7 +433,8 @@ export interface JoinMaterial {
 
 /** The join material an invite link hands over, plus the link's own presentation and limits (CORD-05 §1). */
 export interface InviteBundle
-  extends Omit<JoinMaterial, "control_root" | "held_roots" | "prev_root" | "rev" | "unheld_channels"> {
+  extends
+    Omit<JoinMaterial, "control_root" | "held_roots" | "prev_root" | "rev" | "unheld_channels" | "private_history"> {
   /** Legacy member-safe history accepted on input; ordinary producers grant the current epoch only. */
   held_roots?: HeldKeyEntry[];
   /** The community icon, so a join preview can render before the invitee joins. */

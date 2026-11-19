@@ -176,7 +176,7 @@ describe("channel-scoped rekey", () => {
     expect(droppedOutcome.kind).toBe("removed");
   });
 
-  it("uses the signed chunks' publication second locally and after verified read and serialization", async () => {
+  it("uses the signed chunks' publication second after a verified read and local restart", async () => {
     const { owner, ownerPub, material } = await genesis();
     const channel = privateChannel();
     const before = deriveChannelKeys(material, channel).current.pk;
@@ -204,7 +204,8 @@ describe("channel-scoped rekey", () => {
     const current = { ...material, channels: [outcome.next] };
     const entry = { community_id: material.community_id, current, seed: current, added_at: 1 };
     const json = encodeCommunityListFragment({ frags: 1, entries: [entry], tombstones: [] });
-    const restored = decodeCommunityListFragment(json).entries[0].current;
+    expect(decodeCommunityListFragment(json).entries[0].current.channels[0].held).toBeUndefined();
+    const restored = JSON.parse(JSON.stringify(current)) as JoinMaterial;
     expect(restored.channels[0].held).toEqual(plan.next.held);
     const keys = deriveChannelKeys(restored, restored.channels[0]);
     expect(keys.planes.get(before)?.retiredAt).toBe(published);

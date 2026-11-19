@@ -1050,7 +1050,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
     ],
     note:
-      "A snapshot is the membership subset plus Armada's held_roots, never the icon, link fields or transition state (CORD-02 §8); writing them spends bytes on every device and leaks invite attribution.",
+      "A snapshot is the membership subset, never the icon, link fields or transition state (CORD-02 §8); writing them spends bytes on every device and leaks invite attribution.",
   },
   {
     id: "list-merge-current-keeps-lower-epoch",

@@ -28,7 +28,33 @@ export * from "./community-list-wire.ts";
 export * from "./invite-list.ts";
 export * from "./rekey.ts";
 export * from "./community.ts";
-export * from "./keys.ts";
+export {
+  addChannelKey,
+  assertBaseRotationSupported,
+  buildChannelRekey,
+  buildRefounding,
+  channelEpochOf,
+  type ChannelKeys,
+  type ChannelRekeyOutcome,
+  classifyRotationAuthority,
+  type ConcordKeys,
+  currentBaseRekeys,
+  deriveChannelKeys,
+  deriveConcordKeys,
+  type PlaneInfo,
+  planeKeyFor,
+  readChannelRekey,
+  readRekey,
+  type RefoundingPlan,
+  type RekeyCandidateDiagnostic,
+  type RekeyDiagnosticReason,
+  type RekeyOutcome,
+  rollForward,
+  rollForwardChannel,
+  type RotationAuthorityOutcome,
+  wrapForTarget,
+  type WrapTarget,
+} from "./keys.ts";
 export * from "./edition-lineage.ts";
 export * from "./editions.ts";
 export * from "./chat.ts";

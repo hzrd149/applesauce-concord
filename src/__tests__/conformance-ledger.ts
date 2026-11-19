@@ -1963,7 +1963,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(
         WIRE,
         "uses base64url, inherits identity, elides equal seeds and preserves staff roots",
-        "rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
+        "rewrites seed cosmetics and excludes local lineage without modifying recovery state",
       ),
     ],
   },
@@ -1979,7 +1979,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     tests: [
       ...refs(
         WIRE,
-        "rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
+        "rewrites seed cosmetics and excludes local lineage without modifying recovery state",
         "retains an older seed anchor and rewrites matching channel names without serializing channel history",
       ),
     ],
@@ -1990,14 +1990,14 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     spec: "CORD-02 §8",
     level: "MUST",
     rule:
-      "A snapshot carries the membership subset plus control_root when the member holds it, and never the icon, the invite-link fields or transition state (prior roots ride as hex `held_roots` for Armada).",
+      "A snapshot carries the membership subset plus control_root when the member holds it, never the icon, invite-link fields, intermediate key caches or local transition state.",
     phase: 6,
     status: "covered",
     tests: [
       ...refs(
         WIRE,
         "uses base64url, inherits identity, elides equal seeds and preserves staff roots",
-        "rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state",
+        "rewrites seed cosmetics and excludes local lineage without modifying recovery state",
         "never writes the icon, invite-link fields or transition state into a membership snapshot (CORD-02 §8)",
       ),
     ],

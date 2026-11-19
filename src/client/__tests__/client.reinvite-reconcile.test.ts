@@ -99,7 +99,7 @@ async function fixture(autoUnlock = true) {
     tags: [["d", "0"]],
     content: await reader.nip44!.encrypt(
       pubkey,
-      encodeCommunityListFragment({ frags: 1, entries: [entry(current)], tombstones: [] }),
+      encodeCommunityListFragment({ frags: 1, entries: [{ ...entry(current), seed: old }], tombstones: [] }),
     ),
   });
   const storage = memoryStorage();
@@ -196,7 +196,9 @@ it("Community List reconciliation replaces an older engine with the held epoch-3
     await waitFor(async () => (await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch === 3);
     const restored = f.client.getCommunity(f.current.community_id)!;
     expect(restored.material.root_epoch).toBe(3);
-    expect(restored.material.held_roots?.map((root) => root.epoch)).toEqual([1]);
+    const membership = (await readMirrorDocument(f.storage, f.pubkey))?.entries[0];
+    expect(membership?.seed.root_epoch).toBe(1);
+    expect(membership?.current.held_roots).toBeUndefined();
     await waitFor(() => restored.phase$.value === "live");
     await waitFor(async () => {
       const messages = await restored.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);

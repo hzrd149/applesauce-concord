@@ -24,8 +24,9 @@ import type {
   JoinMaterial,
 } from "../types.ts";
 import { canonicalWire, mergeOpaque } from "./community-list-canonical.ts";
-import { snapshotRevision } from "./community-list-wire.ts";
+import { decodeLegacyCommunityList, snapshotRevision } from "./community-list-wire.ts";
 import { controlKeyFor } from "./crypto.ts";
+import { applyChannelEpochFloors, channelEpochFloors } from "./local-material.ts";
 
 /** Concord community list kind (CORD-02 §8). */
 export const COMMUNITY_LIST_KIND = 13302;
@@ -103,7 +104,16 @@ export function canonicalJson(value: unknown): string {
 }
 
 /** Fields of join material that are local recovery state or invite-only, never part of a membership snapshot. */
-const LOCAL_SNAPSHOT_FIELDS = ["held_roots", "prev_root", "refounder", "icon", "expires_at", "creator_npub", "label"];
+const LOCAL_SNAPSHOT_FIELDS = [
+  "held_roots",
+  "private_history",
+  "prev_root",
+  "refounder",
+  "icon",
+  "expires_at",
+  "creator_npub",
+  "label",
+];
 /** The 32-byte fields of a snapshot that CORD-02 §8 names, compared as lowercase hex. */
 const NAMED_KEY_FIELDS = ["community_id", "owner", "owner_salt", "community_root", "control_pk", "control_root"];
 
@@ -126,11 +136,11 @@ export function canonicalSnapshotBytes(material: JoinMaterial): string {
   delete out.unheld_channels;
   out.channels = [
     ...held.map((channel) => {
-      const { held: _held, ...rest } = channel ?? {};
+      const { held: _held, priors: _priors, ...rest } = (channel ?? {}) as ChannelKey & { priors?: unknown };
       return { ...rest, id: String(rest.id).toLowerCase(), key: String(rest.key).toLowerCase() };
     }),
     ...unheld.map((channel) => {
-      const { key: _key, ...rest } = channel;
+      const { key: _key, held: _held, priors: _priors, ...rest } = channel;
       return { ...rest, id: String(rest.id).toLowerCase() };
     }),
   ].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -336,12 +346,25 @@ function mergeCommunity(
       channels: unionChannelKeys(x.current.channels, y.current.channels, preserveCurrent),
     };
   }
-  if (cuts) mergedCurrent = { ...mergedCurrent, channels: applyChannelCuts(mergedCurrent.channels, cuts) };
+  // Local historical private capabilities survive a remote snapshot refresh, but a previous membership's
+  // capabilities never cross a rejoin. The owning copy is authoritative, including an explicit absence.
+  const heldPrivateHistory = x.added_at !== y.added_at
+    ? (x.added_at > y.added_at ? x.current : y.current).private_history
+    : preserveCurrent && sameIdentity
+    ? x.current.private_history
+    : current.private_history;
+  const { private_history: _privateHistory, ...read } = mergedCurrent;
+  const retained = Array.isArray(heldPrivateHistory) && heldPrivateHistory.length && sameIdentity
+    ? heldPrivateHistory
+    : undefined;
+  const floors = channelEpochFloors(cuts, retained);
+  mergedCurrent = applyChannelEpochFloors(retained ? { ...read, private_history: retained } : read, floors);
+  const { private_history: _seedHistory, ...seedWithoutPrivateHistory } = seed;
   const merged: CommunityListCommunity = {
     ...mergeOpaque(x, y),
     community_id: x.community_id,
     current: mergedCurrent,
-    seed: retainHistory(preserveHeldControl(seed, current), true),
+    seed: applyChannelEpochFloors(retainHistory(preserveHeldControl(seedWithoutPrivateHistory, current), true), floors),
     added_at: Math.max(x.added_at, y.added_at),
   };
   if (cuts) merged.channel_cuts = cuts;
@@ -371,15 +394,6 @@ function mergeChannelCuts(a: unknown, b: unknown): ChannelCut[] | undefined {
   }
   if (!byId.size) return undefined;
   return [...byId].map(([id, epoch]) => ({ id, epoch })).sort((p, q) => (p.id < q.id ? -1 : p.id > q.id ? 1 : 0));
-}
-
-/** Drop held channel keys a cut has floored out. */
-function applyChannelCuts(channels: ChannelKey[], cuts: ChannelCut[]): ChannelKey[] {
-  const floor = new Map(cuts.map((c) => [c.id, c.epoch]));
-  return channels.filter((channel) => {
-    const cut = floor.get(String(channel?.id).toLowerCase());
-    return cut === undefined || channel.epoch >= cut;
-  });
 }
 
 /**
@@ -573,7 +587,7 @@ export function isCommunityListUnlocked(event: NostrEvent): boolean {
 export function getCommunityList(event: NostrEvent): ParsedCommunityList | undefined {
   const json = getHiddenContent(event);
   if (json === undefined) return undefined;
-  return getOrComputeCachedValue(event, CommunityListSymbol, () => parseCommunityList(json));
+  return getOrComputeCachedValue(event, CommunityListSymbol, () => decodeLegacyCommunityList(json));
 }
 
 /** The live community memberships derived from the unlocked list, or undefined if locked. */
