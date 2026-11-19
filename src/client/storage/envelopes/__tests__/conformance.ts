@@ -316,6 +316,42 @@ export function envelopeDatabaseConformance(name: string, create: () => ConcordE
       expect(next.rows.map((value) => value.wrapId)).toEqual([values[2].wrapId]);
     });
 
+    scoped("seeks sparse expiries and resumes the exact order after removing a page", async (db, lease) => {
+      // More recent non-expiring wraps than a scan can inspect in one call.
+      for (let start = 100; start < 2200; start += 100) {
+        await db.put(
+          Array.from({ length: 100 }, (_, offset) => fixture(lease.partition, start + offset, { wrapAt: 100 })),
+          lease,
+        );
+      }
+      const a = { ...fixture(lease.partition, 1, { wrapAt: 5 }), expiresAt: 10 };
+      const b = { ...fixture(lease.partition, 2, { wrapAt: 6 }), expiresAt: 10 };
+      const c = { ...fixture(lease.partition, 3, { wrapAt: 6 }), expiresAt: 10 };
+      const boundary = { ...fixture(lease.partition, 4), expiresAt: 20 };
+      const future = { ...fixture(lease.partition, 5), expiresAt: 21 };
+      await db.put([a, boundary, future, c, b], lease);
+
+      const query = { order: "expiry", expiresBy: 20 } as const;
+      const first = await db.envelopes(query, lease, { limit: 2 });
+      expect(first.rows.map(({ wrapId }) => wrapId)).toEqual([b.wrapId, c.wrapId]);
+      expect(first.cursor).toBeDefined();
+      await expect(db.envelopes({ expiresBy: 20 }, lease, { limit: 2, cursor: first.cursor })).rejects
+        .toBeInstanceOf(TypeError);
+      await expect(db.envelopes(query, { ...lease, channelId: "chat" }, { limit: 2, cursor: first.cursor })).rejects
+        .toBeInstanceOf(TypeError);
+
+      await db.remove(first.rows.map(({ wrapId }) => wrapId), lease);
+      await expect(db.envelopes(query, lease, { limit: 5, cursor: first.cursor })).rejects
+        .toBeInstanceOf(StaleEnvelopeCursorError);
+      const next = await db.envelopes(query, lease, { limit: 5, cursor: first.cursor, consistency: "reconcile" });
+      expect(next.changed).toBe(true);
+      expect(next.cursor).toBeUndefined();
+      expect(next.rows.map(({ wrapId }) => wrapId)).toEqual([a.wrapId, boundary.wrapId]);
+      expect((await db.envelopes({ order: "expiry", wrapIds: ["w0100"] }, lease, { limit: 5 })).rows).toEqual([]);
+      expect((await db.envelopes({ order: "expiry", wrapIds: [future.wrapId] }, lease, { limit: 5 })).rows)
+        .toHaveLength(1);
+    });
+
     scoped("enforces channel, author and community held limits and evicts the farthest time", async (db, lease) => {
       const holds = Array.from({ length: 51 }, (_, i) => fixture(lease.partition, i, { ms: i === 0 ? 0 : 10_000 + i }));
       const held = { disposition: "held" as const, judgmentRevision: 1 };

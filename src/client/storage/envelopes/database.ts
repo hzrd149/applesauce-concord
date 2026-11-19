@@ -119,9 +119,11 @@ export interface EnvelopeQuery {
   author?: string;
   minMs?: number;
   maxMs?: number;
+  /** Search the sparse expiry index, earliest first, skipping records with no expiry. */
+  order?: "expiry";
   expiresBy?: number;
   beforeRevision?: number;
-  /** Restrict to insertions after this partition revision; selects insertion order instead of wrap time. */
+  /** Restrict to insertions after this partition revision; defaults to insertion order unless expiry order was requested. */
   addedAfterRevision?: number;
   /** Include insertions through this partition revision. */
   addedThroughRevision?: number;

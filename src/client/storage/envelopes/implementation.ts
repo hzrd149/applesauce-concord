@@ -658,11 +658,13 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
     });
   }
 
-  /** Page exact envelope evidence in unique wrap order. */
+  /** Page exact envelope evidence in wrap order unless an indexed sweep order is selected. */
   envelopes(query: EnvelopeQuery, scope: EnvelopeScope, page: Page): Promise<PageResult<StoredEnvelope>> {
     if (query.wrapIds) checkIds(query.wrapIds);
     const afterRevision = query.addedAfterRevision;
     const throughRevision = query.addedThroughRevision;
+    const expiresBy = query.expiresBy;
+    const byExpiry = query.order === "expiry";
     for (const revision of [afterRevision, throughRevision]) {
       if (
         revision !== undefined &&
@@ -671,7 +673,7 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
         throw new RangeError("Invalid insertion revision boundary");
       }
     }
-    const byInsertion = afterRevision !== undefined || throughRevision !== undefined;
+    const byInsertion = !byExpiry && (afterRevision !== undefined || throughRevision !== undefined);
     const ids = query.wrapIds && new Set(query.wrapIds);
     const name = binding("envelopes", this.identity, scope, query);
     return this.backend.run(false, async (tx) => {
@@ -680,7 +682,9 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
       const start = pageStart(page, name, revision);
       if (!state) return { rows: [], revision };
       const p = scope.partition;
-      const [index, prefix]: [string, Key] = byInsertion
+      const [index, prefix]: [string, Key] = byExpiry
+        ? ["expiry", [p]]
+        : byInsertion
         ? scope.channelId === undefined ? ["added", [p]] : ["addedChannel", [p, scope.channelId]]
         : query.rumorId !== undefined
         ? ["relation", [p, query.rumorId]]
@@ -708,7 +712,8 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
       async function* exact(): AsyncGenerator<{ key: Key; row: EnvelopeRow }> {
         if (ids?.size !== 1) return;
         const row = await tx.get("envelopes", [p, ids.values().next().value!]);
-        if (row && (!start || compareKey(row.order, start.key) > 0)) yield { key: row.order, row };
+        const key = row && (byExpiry ? row.expiry : row.order);
+        if (row && key && (!start || compareKey(key, start.key) > 0)) yield { key, row };
       }
       const baseline = start?.revision ?? revision;
       const upper = Math.min(throughRevision ?? baseline, baseline);
@@ -717,13 +722,15 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
           (byInsertion && afterRevision !== undefined ? [...prefix, afterRevision + 1] : undefined);
         for await (const candidate of tx.scan("envelopes", index, prefix, after)) {
           if (byInsertion && candidate.row.addedRevision > upper) break;
+          if (byExpiry && expiresBy !== undefined && (candidate.key[1] as number) > expiresBy) break;
           yield candidate;
         }
       }
       const result = await collect(
         !byInsertion && ids && ids.size <= 1 ? exact() : scanned(),
         ({ value, addedRevision }) =>
-          addedRevision <= upper && matchesScope(value, scope) &&
+          addedRevision <= upper && (afterRevision === undefined || addedRevision > afterRevision) &&
+            matchesScope(value, scope) &&
             matchesEnvelope(value, query, ids)
             ? value
             : undefined,
