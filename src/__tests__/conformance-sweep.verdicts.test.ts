@@ -1354,9 +1354,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.ban-derived-coordinate",
     verdict: "killed",
     mutation: "ban-coordinate-unchecked",
-    digest: "fca011661ccb18e947746afe4228b226996528d42da8aff18db5f86a011a75b7",
+    digest: "499e4fb5fb1761c9e939c385b6c2318449a62ece5e0457962b68c7dca6c0c02a",
     failing: "control fold > folds the banlist only at its derived coordinate",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "50a7b1da2b6fadc3bbc7d438622a5458811edaf3",
   },
   {
     row: "REL-01.ban-drops-authority-actions",
@@ -1379,10 +1379,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.ban-head-replaces-list",
     verdict: "killed",
     mutation: "ban-head-lowest-version",
-    digest: "638569995ec4ad44747103d3f7230149c45fb7d5d0d4f72bfac15c717987257b",
+    digest: "7c552a95b2279ffd869b22c645b98e3785ffa16b5c1704bf4869577a54fb4758",
     failing:
       "Banlist fold (CORD-04 §§1, 3, 4, 5) > replaces the whole list with the highest version and refuses to downgrade (CORD-04 §1, §4)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "50a7b1da2b6fadc3bbc7d438622a5458811edaf3",
   },
   {
     row: "REL-01.ban-member-vanishes",
@@ -1422,10 +1422,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.ban-strict-outrank",
     verdict: "killed",
     mutation: "ban-fold-rank-not-strict",
-    digest: "2f54a037c8ca917f82bf8c47a8490d7b75b52b84460ff7a999975025f374ac13",
+    digest: "29c0afecce7ee8eefbde361269115cd1f11c04e6a2c8b85f02c3502e77bbe2d2",
     failing:
       "Banlist fold (CORD-04 §§1, 3, 4, 5) > honors a Banlist entry only when its signer strictly outranks the target: a peer is not banned (CORD-04 §3)",
-    sweptAt: "2d985abfbc40370d20ddd957ee93272fa87b50d2",
+    sweptAt: "50a7b1da2b6fadc3bbc7d438622a5458811edaf3",
   },
   {
     row: "REL-01.ban-wire-lowercase-hex",
