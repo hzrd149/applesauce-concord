@@ -26,7 +26,6 @@ import { editionBinding, epochKeyCommitment, grantLocator } from "../../helpers/
 import { groupRotations, parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { hasMalformedMs } from "../../helpers/stream.ts";
-import { decodeReceivedWrap } from "./receive.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
 import { streamAuthorBatch } from "./sync-stream.ts";
 import type { SyncScheduler } from "./scheduler.ts";
@@ -754,10 +753,11 @@ async function syncEpochWithAttempt(
       pending,
     ])).values()].slice(0, 64);
   }
+  // A held author's plane read does not depend on which request asked for it: mark every (request, author) pair as
+  // before, but read each needed author once, together, instead of once per request.
+  const needed = new Set<string>();
   for (const pending of requests) {
-    if (authority?.incoming?.alive?.() === false) break;
-    for (const [author, info] of attempt.held) {
-      if (ctx.alive?.() === false || authority?.incoming?.alive?.() === false) break;
+    for (const author of attempt.held.keys()) {
       const requestKey = JSON.stringify([
         epochMaterial.community_id,
         pending.eid,
@@ -767,32 +767,36 @@ async function syncEpochWithAttempt(
       ]);
       if (attempt.requested.has(requestKey)) continue;
       attempt.requested.add(requestKey);
-      // Outer wraps contain no eid/ev/hash tags. Author filters are hints;
-      // verify every returned signature and bind it to this exact held plane.
-      const fetched = (await syncAuthorBatch(
-        authority?.incoming?.alive
-          ? {
-            ...ctx,
-            alive: () => ctx.alive?.() !== false && authority.incoming?.alive?.() !== false,
-            onCancel: authority.incoming.onCoordinateLost,
-          }
-          : ctx,
-        [author],
-        attempt.held,
-        undefined,
-        authority?.transportScheduler,
-      )).events;
-      for (const event of fetched) {
-        if (ctx.alive?.() === false) break;
-        if (event.pubkey !== author) continue;
-        const decoded = decodeReceivedWrap(event, info);
-        if (!decoded) continue;
-        const id = decoded.author + ":" + decoded.rumor.id;
-        if (attempt.history.has(id)) continue;
-        retainControl(attempt, decoded, keys.control.pk);
-        control.push(decoded);
-        await emit(info, decoded);
-      }
+      needed.add(author);
+    }
+  }
+  if (needed.size && ctx.alive?.() !== false && authority?.incoming?.alive?.() !== false) {
+    // Outer wraps contain no eid/ev/hash tags. Author filters are hints;
+    // verify every returned signature and bind it to this exact held plane.
+    const batch = await syncAuthorBatch(
+      authority?.incoming?.alive
+        ? {
+          ...ctx,
+          alive: () => ctx.alive?.() !== false && authority.incoming?.alive?.() !== false,
+          onCancel: authority.incoming.onCoordinateLost,
+        }
+        : ctx,
+      [...needed],
+      attempt.held,
+      undefined,
+      authority?.transportScheduler,
+    );
+    for (const event of batch.events) {
+      if (ctx.alive?.() === false) break;
+      const info = needed.has(event.pubkey) ? attempt.held.get(event.pubkey) : undefined;
+      if (!info) continue;
+      const decoded = batch.decode(event, info);
+      if (!decoded) continue;
+      const id = decoded.author + ":" + decoded.rumor.id;
+      if (attempt.history.has(id)) continue;
+      retainControl(attempt, decoded, keys.control.pk);
+      control.push(decoded);
+      await emit(info, decoded);
     }
   }
   if (authority?.resolveControlEvidence && ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
