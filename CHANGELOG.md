@@ -35,6 +35,9 @@
 
 ### Fixed
 
+- Public and private channel history no longer applies permanent writer take-backs from provisional startup state.
+- Rotated communities keep Control caches separate across forks so stale permissions do not carry onto the winning
+  branch.
 - Community startup serves verified current state and follows an owner-signed successor without waiting for silent
   relays to finish.
 - Verified stream events remain readable when their signed rumor omits its ID.

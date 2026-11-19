@@ -200,12 +200,21 @@ export class WriterChatProvenance {
   }
 
   /** Preserve the earliest timestamp rejudged from an actually settled Writers ledger. */
-  async keepFence(fromMs: number): Promise<void> {
+  async keepFence(fromMs: number, current: () => boolean): Promise<boolean> {
     if (!unsigned(fromMs)) throw new Error("Invalid writer Chat fence time");
     const key = this.fenceKey();
-    await schedule(this.storage, key, async () => {
-      const before = this.parseFence(await this.storage.getItem(key));
-      if (fromMs < (before ?? Infinity)) await this.storage.setItem(key, String(fromMs));
+    return await schedule(this.storage, key, async () => {
+      if (!current()) return false;
+      const raw = await this.storage.getItem(key);
+      if (!current()) return false;
+      if (fromMs >= (this.parseFence(raw) ?? Infinity)) return true;
+      await this.storage.setItem(key, String(fromMs));
+      if (current()) return true;
+      // Storage adapters cannot cancel an admitted write. Restore the prior
+      // settled floor in the same serialized lane before any later fence or read.
+      if (raw === null) await this.storage.removeItem(key);
+      else await this.storage.setItem(key, raw);
+      return false;
     });
   }
 

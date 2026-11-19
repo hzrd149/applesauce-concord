@@ -52,6 +52,61 @@ function decoded(rumor: Rumor, wrapAuthor = A): DecodedEvent {
   return { rumor, wrapAuthor, wrapId: wrapAuthor, author: AUTHOR, sealKind: 20013, ms: rumor.created_at * 1000 };
 }
 
+it("rechecks writer take-back inside the partition queue without deleting rows or source indexes", async () => {
+  const storage = kv();
+  const db = asyncMemoryDatabase();
+  const owner = new ChannelInputRetention({ storage, pubkey: AUTHOR, communityId: COMMUNITY });
+  using store = owner.open(`channel:${CHANNEL}`, db);
+  const target = message(11);
+  await owner.retain(store, decoded(target), plane());
+  await owner.retain(store, decoded(target, B), plane());
+  const before = [...storage.rows.entries()];
+  const blocker = message(12);
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const add = db.add.bind(db);
+  db.add = async (row) => {
+    if (row.id === blocker.id) {
+      entered.resolve();
+      await release.promise;
+    }
+    return await add(row);
+  };
+  const writing = store.add(blocker);
+  await entered.promise;
+  let current = true;
+  let removals = 0;
+  const obsolete = owner.removeWriterInput(store, target.id, () => current, () => removals++);
+  current = false;
+  release.resolve();
+  await writing;
+  expect(await obsolete).toBe(false);
+  expect(removals).toBe(0);
+  expect(await store.getEvent(target.id)).toBeDefined();
+  for (const [key, value] of before) expect(storage.rows.get(key)).toBe(value);
+
+  const removing = deferred<void>();
+  const finish = deferred<void>();
+  const remove = db.remove.bind(db);
+  db.remove = async (id) => {
+    removing.resolve();
+    await finish.promise;
+    return await remove(id);
+  };
+  const settled = owner.removeWriterInput(store, target.id, () => true, () => removals++);
+  await removing.promise;
+  let drained = false;
+  const drain = owner.drain().then(() => drained = true);
+  await Promise.resolve();
+  expect(drained).toBe(false);
+  expect(removals).toBe(1);
+  finish.resolve();
+  expect(await settled).toBe(true);
+  await drain;
+  expect(await db.getEvent(target.id)).toBeUndefined();
+  expect([...storage.rows.values()].some((value) => value.includes(target.id))).toBe(false);
+});
+
 it("attached memory store keeps a same-epoch alternate and fences only the affected exact source", async () => {
   const notifications: unknown[] = [];
   const owner = new ChannelInputRetention({

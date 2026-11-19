@@ -93,6 +93,8 @@ import {
 /** Account-scoped writer policy; the engine never treats a held secret as Roster authority. */
 export interface PrivateChannelWriterChat {
   readonly policy: () => { ledger: ChannelPostingLedger; judgment: ChannelChatJudgment } | undefined;
+  /** Managed engines return the settled Control pair, or no authority for retained-Chat take-backs. */
+  readonly takeBackScope?: () => string | undefined;
   readonly postingMaterial: (epoch: number) => WriterPostingMaterial | undefined;
   /** Previously delivered decryption-only history keys, not candidates for current-key adoption or publication. */
   readonly readHistory?: () => readonly ChannelChatReadKey[];
@@ -144,7 +146,7 @@ export interface ConcordPrivateChannelOptions {
   /** Shared source-aware retention owner for a managed store, supplied by the parent community. */
   retention?:
     & Pick<ChannelInputRetention, "retain" | "install" | "restore" | "drain" | "visible">
-    & Partial<Pick<ChannelInputRetention, "setWriterDisplayFence">>;
+    & Partial<Pick<ChannelInputRetention, "setWriterDisplayFence" | "removeWriterInput">>;
   /** Current resolved community bans for {@link ConcordPrivateChannel.timeline}.
    * Community-managed engines receive the parent's current ban stream. A standalone
    * engine must supply and maintain this source to enforce bans; omission explicitly
@@ -317,16 +319,19 @@ export class ConcordPrivateChannel {
   private writerReviewDirty = false;
   private writerReviewFrom?: number;
   private writerDisplayFrom?: number;
+  private writerFenceWrite?: Promise<void>;
   private writerFenceReady = true;
   private writerFenceHydration?: Promise<void>;
   private writerReviewStarted = false;
   private writerDisplayLedger: ChannelPostingLedger;
+  private writerDisplayCutoff?: number;
   private writerDisplayJudgment?: ChannelChatJudgment;
   private readonly writerDisplayApproved = new Map<string, {
     source: ChannelChatSource;
     author: string;
     ms: number;
     wrapId: string;
+    settledCoordinate?: string;
   }[]>();
   private readonly writerDisplayRevision$ = new BehaviorSubject(0);
   private writerEvidenceCoordinate?: string;
@@ -379,7 +384,6 @@ export class ConcordPrivateChannel {
         communityId: options.material().community_id,
         channelId: options.channelKey.id,
       }, options.writerChat.provenanceStorage ?? normalizeStorage(memoryStorage()));
-      this.updateWriterDisplayPolicy(false);
       options.retention?.setWriterDisplayFence?.(options.store, (rumor) => this.writerDisplayPermits(rumor));
       if (options.writerChat.provenanceStorage) {
         this.writerFenceReady = false;
@@ -410,6 +414,7 @@ export class ConcordPrivateChannel {
     try {
       this.channelKey = options.channelKey;
       this.keys = deriveChannelKeys(options.material(), options.channelKey);
+      if (options.writerChat) this.updateWriterDisplayPolicy(false);
       this.installRetirement(this.keys);
       this.epoch$ = new BehaviorSubject<number>(options.channelKey.epoch);
       this.rotation = new RotationCoordinator({
@@ -910,51 +915,92 @@ export class ConcordPrivateChannel {
     const policy = this.opts.writerChat?.policy();
     const ledger = policy?.ledger;
     this.writerDisplayJudgment = policy && { ...policy.judgment, ledger, takeBack: true };
-    const prior = this.writerDisplayLedger;
-    if (
-      ledger === prior || (ledger !== "unavailable" && prior !== "unavailable" &&
-        ledger?.head.hash === prior?.head.hash)
-    ) {
-      if (notify && policy) this.notifyWriterVisibility();
-      return;
+    if (this.writerDisplayLedger !== ledger) {
+      this.writerDisplayCutoff = ledger === "unavailable" ? undefined : writerTakeBackFrom(undefined, ledger);
     }
     this.writerDisplayLedger = ledger;
-    const cutoff = ledger === "unavailable" ? undefined : writerTakeBackFrom(
-      prior === "unavailable" ? undefined : prior,
-      ledger,
-    );
-    if (cutoff !== undefined) {
-      this.writerDisplayFrom = Math.min(this.writerDisplayFrom ?? Infinity, cutoff);
-      if (this.writerProvenance) {
-        void this.track(this.writerProvenance.keepFence(cutoff))
-          .catch((cause) => this.backgroundFailed(cause));
+    const scope = this.writerTakeBackScope();
+    if (scope && ledger && ledger !== "unavailable") {
+      const cutoff = this.writerDisplayCutoff;
+      if (
+        cutoff !== undefined && cutoff < (this.writerDisplayFrom ?? Infinity) &&
+        this.writerProvenance && !this.writerFenceWrite
+      ) {
+        const guard = () => {
+          const now = this.opts.writerChat?.policy()?.ledger;
+          return this.writerTakeBackScope() === scope && !!now && now !== "unavailable" &&
+            now.head.hash === ledger.head.hash;
+        };
+        const job = this.writerProvenance.keepFence(cutoff, guard).then((committed) => {
+          if (!committed || !guard()) return;
+          this.writerDisplayFrom = Math.min(this.writerDisplayFrom ?? Infinity, cutoff);
+          this.notifyWriterVisibility();
+        }).catch((cause) => this.backgroundFailed(cause)).finally(() => {
+          this.writerFenceWrite = undefined;
+          if (!this.disposed && !guard()) this.updateWriterDisplayPolicy();
+        });
+        this.writerFenceWrite = job;
+        void this.track(job);
       }
     }
     if (notify) this.notifyWriterVisibility();
   }
 
+  private writerDisplayCoordinate(): string {
+    const material = this.opts.material();
+    return JSON.stringify([
+      material.community_id,
+      material.root_epoch,
+      material.community_root,
+      material.control_pk,
+      this.keys.current.pk,
+    ]);
+  }
+
+  private writerTakeBackScope(): string | undefined {
+    if (this.disposed || !this.opts.writerChat) return;
+    const parent = this.opts.writerChat.takeBackScope;
+    const scope = parent ? parent() : "";
+    if (scope === undefined) return;
+    return `${scope}:${this.writerDisplayCoordinate()}`;
+  }
+
   private writerDisplayPermits(rumor: Rumor): boolean {
     if (!channelKindMoves(rumor.kind) || rumor.pubkey === this.opts.pubkey) return true;
-    if (!this.writerFenceReady || this.writerDisplayLedger === "unavailable") return false;
+    if (!this.writerFenceReady) return false;
+    const settled = this.writerTakeBackScope() !== undefined;
+    const ledger = this.writerDisplayLedger;
+    const cutoff = settled ? this.writerDisplayCutoff : undefined;
     if (
       !rumor.tags.some(([tag]) => tag === "wepoch") &&
-      (this.writerDisplayFrom === undefined || rumorMs(rumor) < this.writerDisplayFrom)
+      rumorMs(rumor) < Math.min(cutoff ?? Infinity, this.writerDisplayFrom ?? Infinity) &&
+      ledger !== "unavailable"
     ) return true;
-    const judgment = this.writerDisplayJudgment;
-    return !!judgment && !!this.writerDisplayApproved.get(rumor.id)?.some(({ source, author, ms, wrapId }) => {
+    const coordinate = this.writerDisplayCoordinate();
+    return !!this.writerDisplayApproved.get(rumor.id)?.some(({ source, author, ms, wrapId, settledCoordinate }) => {
+      // An earlier approval on this exact pair stands until settled review
+      // disproves every exact origin. Missing wraps/keys are not that proof.
+      if (settledCoordinate === coordinate) return true;
       const current = this.refreshChatSource(source);
-      return current && judgeChannelChat({
-            source: current,
-            event: { rumor, author, ms, wrapId, sealKind: 20013 },
-          }, judgment) === "standing";
+      if (!current) return false;
+      const chat = { source: current, event: { rumor, author, ms, wrapId, sealKind: 20013 } };
+      const judgment = this.writerDisplayJudgment;
+      return !!judgment && judgeChannelChat(chat, { ...judgment, takeBack: settled }) === "standing";
     });
   }
 
   private approveWriterDisplay(chat: OpenChannelChat): boolean {
     const { event: { rumor: { id }, author, ms, wrapId }, source } = chat;
     const candidates = this.writerDisplayApproved.get(id) ?? [];
-    if (candidates.length >= 16 || candidates.some(({ wrapId: held }) => held === wrapId)) return false;
-    candidates.push({ source, author, ms, wrapId });
+    const settledCoordinate = this.writerTakeBackScope() ? this.writerDisplayCoordinate() : undefined;
+    const existing = candidates.find((candidate) => candidate.wrapId === wrapId);
+    if (existing) {
+      if (!settledCoordinate || existing.settledCoordinate === settledCoordinate) return false;
+      existing.settledCoordinate = settledCoordinate;
+      return true;
+    }
+    if (candidates.length >= 16) return false;
+    candidates.push({ source, author, ms, wrapId, settledCoordinate });
     this.writerDisplayApproved.set(id, candidates);
     return true;
   }
@@ -1198,7 +1244,7 @@ export class ConcordPrivateChannel {
   }
 
   private startWriterReview(): void {
-    if (!this.writerProvenance || this.disposed) return;
+    if (!this.writerProvenance || !this.writerTakeBackScope()) return;
     this.writerReviewDirty = true;
     if (this.writerReview) return;
     const run = async () => {
@@ -1219,9 +1265,10 @@ export class ConcordPrivateChannel {
   private async rejudgeRetainedWriterInputs(): Promise<void> {
     const policy = this.opts.writerChat?.policy();
     const index = this.writerProvenance;
-    if (!policy || !index || this.disposed || policy.ledger === "unavailable") return;
+    const scope = this.writerTakeBackScope();
+    const currentAuthority = () => !!scope && this.writerTakeBackScope() === scope;
+    if (!policy || !index || !scope || policy.ledger === "unavailable") return;
     const prior = this.writerLedger;
-    this.writerLedger = policy.ledger;
     const cutoff = Math.min(
       this.writerReviewFrom ?? Infinity,
       this.writerReviewStarted ? Infinity : this.writerDisplayFrom ?? Infinity,
@@ -1230,16 +1277,16 @@ export class ConcordPrivateChannel {
         policy.ledger,
       ) ?? Infinity,
     );
-    this.writerReviewStarted = true;
-    this.writerReviewFrom = undefined;
+    let owed: number | undefined;
     const controller = this.cancellation.signal;
     for await (const origins of index.scan(0, controller)) {
-      if (this.disposed || controller.aborted) return;
+      if (!currentAuthority() || controller.aborted) return;
       const { id, author, ms } = origins[0];
       if (author === this.opts.pubkey || (!(ms >= cutoff) && !origins.some(({ writerAddress }) => writerAddress))) {
         continue;
       }
       if (!await this.opts.store.getEvent(id)) continue;
+      if (!currentAuthority()) return;
       let unresolved = false;
       let standing: OpenChannelChat | undefined;
       const verified: { wrap: NostrEvent; chat: OpenChannelChat }[] = [];
@@ -1249,6 +1296,7 @@ export class ConcordPrivateChannel {
         );
         const source = held && writerChatOriginSource(origin, { channelId: this.channelId, read: held });
         const wrap = source && await this.refetchWriterInput(origin.wrapId, source);
+        if (!currentAuthority()) return;
         const currentSource = source && this.refreshChatSource(source);
         const chat = wrap && currentSource && openChannelChat(wrap, currentSource);
         const current = this.opts.writerChat?.policy();
@@ -1272,36 +1320,52 @@ export class ConcordPrivateChannel {
         continue;
       }
       if (unresolved || !verified.length) {
-        if (ms >= cutoff) this.writerReviewFrom = Math.min(this.writerReviewFrom ?? Infinity, cutoff);
+        if (ms >= cutoff) owed = Math.min(owed ?? Infinity, cutoff);
         continue;
       }
       await this.queueWriter(async () => {
         const latestOrigins = await index.read(id);
-        const current = this.opts.writerChat?.policy();
         if (
-          !current || current.ledger === "unavailable" || latestOrigins.length !== origins.length ||
+          !currentAuthority() || latestOrigins.length !== origins.length ||
           latestOrigins.some((origin, i) => origin.wrapId !== origins[i].wrapId)
         ) return;
-        const today = { ...current.judgment, ledger: current.ledger, takeBack: true };
-        let toHold: { wrap: NostrEvent; source: ChannelChatSource } | undefined;
-        for (const known of verified) {
-          const source = this.refreshChatSource(known.chat.source);
-          if (!source) return;
-          const verdict = judgeChannelChat({ ...known.chat, source }, today);
-          if (verdict === "standing") return;
-          if (verdict === "held") toHold ??= { wrap: known.wrap, source };
-        }
-        if (toHold) {
-          const held = this.heldWriterChat.ingest(toHold.wrap, toHold.source, today);
-          if (held.verdict !== "held" || !held.retained) {
-            if (ms >= cutoff) this.writerReviewFrom = Math.min(this.writerReviewFrom ?? Infinity, cutoff);
-            return;
+        const canRemove = (): boolean => {
+          const current = this.opts.writerChat?.policy();
+          if (!currentAuthority() || !current || current.ledger === "unavailable") return false;
+          const today = { ...current.judgment, ledger: current.ledger, takeBack: true };
+          let toHold: { wrap: NostrEvent; source: ChannelChatSource } | undefined;
+          for (const known of verified) {
+            const source = this.refreshChatSource(known.chat.source);
+            if (!source) return false;
+            const verdict = judgeChannelChat({ ...known.chat, source }, today);
+            if (verdict === "standing") return false;
+            if (verdict === "held") toHold ??= { wrap: known.wrap, source };
           }
+          if (toHold) {
+            const held = this.heldWriterChat.ingest(toHold.wrap, toHold.source, today);
+            if (held.verdict !== "held" || !held.retained) return false;
+          }
+          return currentAuthority();
+        };
+        const admitted = () => {
+          this.writerDisplayApproved.delete(id);
+          this.notifyWriterVisibility();
+        };
+        const retention = this.opts.retention!;
+        if (retention.removeWriterInput) {
+          if (!await retention.removeWriterInput(this.opts.store, id, canRemove, admitted) && ms >= cutoff) {
+            owed = Math.min(owed ?? Infinity, cutoff);
+          }
+        } else if (this.opts.store instanceof RumorStore && canRemove()) {
+          this.opts.store.remove(id);
+          admitted();
         }
-        this.writerDisplayApproved.delete(id);
-        this.notifyWriterVisibility();
-        await this.opts.store.remove(id);
       });
+    }
+    if (currentAuthority() && !controller.aborted) {
+      this.writerLedger = policy.ledger;
+      this.writerReviewStarted = true;
+      this.writerReviewFrom = owed;
     }
   }
 

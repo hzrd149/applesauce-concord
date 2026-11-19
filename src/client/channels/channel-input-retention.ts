@@ -140,6 +140,21 @@ export class ChannelInputRetention {
     return partition.enqueue(() => partition.retain(rumor, author, accepted, recheckWriter));
   }
 
+  /** Remove a retained Writer input only if the take-back still stands inside the owning mutation queue. */
+  removeWriterInput(
+    store: ConcordRumorStore,
+    id: string,
+    current: () => boolean,
+    admitted: () => void,
+  ): Promise<boolean> {
+    const partition = this.stores.get(store);
+    if (!partition) return Promise.reject(new Error("Channel input store does not belong to this owner"));
+    return partition.enqueue(async () => {
+      if (this.closed || !current()) return false;
+      return partition.remove(id, admitted);
+    });
+  }
+
   /** Fence committed retirement cutoffs synchronously, then sweep affected rows. Pass only accepted descriptors.
    * Supply an archive revision when hidden channel cutoffs can change independently of the visible plane map.
    * Reinstalling the same cutoffs retries incomplete sweeps; undefined or stale cutoffs never widen the fence. */
@@ -701,13 +716,14 @@ class Partition {
     await this.remove(rumor.id);
   }
 
-  async remove(id: string): Promise<boolean> {
+  async remove(id: string, admitted?: () => void): Promise<boolean> {
     if (this.retired) return false;
     const existed = this.store.memory.hasEvent(id);
     this.unpublished.add(id);
     this.pendingRemovals.add(id);
     this.removalRevision++;
     this.unexpose(id);
+    admitted?.();
     const removed = await this.db?.remove(id) ?? existed;
     // Keep the rejected provenance until the row really is gone. Do not turn tombstoned rows into legacy rows.
     this.cleanupIndex.add(id);

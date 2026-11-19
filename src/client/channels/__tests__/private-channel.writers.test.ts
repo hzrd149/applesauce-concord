@@ -5,7 +5,7 @@ import type { EventTemplate, NostrEvent, Rumor } from "applesauce-core/helpers/e
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { EMPTY, firstValueFrom, from, Subject } from "rxjs";
+import { EMPTY, firstValueFrom, from, type Observable, Subject } from "rxjs";
 import { controlGroupKey, writerGroupKey } from "../../../helpers/crypto.ts";
 import { decodeWrap } from "../../../helpers/gift-wrap.ts";
 import { deriveChannelKeys } from "../../../helpers/keys.ts";
@@ -18,6 +18,8 @@ import {
 } from "../../../helpers/writers.ts";
 import { giftWrap } from "../../../operations/gift-wrap.ts";
 import type { ChannelKey, JoinMaterial } from "../../../types.ts";
+import { deferred } from "../../__tests__/test-utils.ts";
+import { waitFor } from "../../__tests__/settle.ts";
 import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { type NormalizedConcordStorage, normalizeStorage } from "../../storage/key-value/storage.ts";
 import { buildChannelAccessWraps } from "../access-delivery.ts";
@@ -45,6 +47,8 @@ async function fixture(options: {
   provenanceStorage?: NormalizedConcordStorage;
   cached?: readonly Rumor[];
   alternateRead?: { retiredAt?: number };
+  takeBackScope?: () => string | undefined;
+  exact?: (ids: string[], candidates: NostrEvent[]) => Observable<NostrEvent>;
 } = {}) {
   const owner = new PrivateKeySigner(new Uint8Array(32).fill(6));
   const me = new PrivateKeySigner(new Uint8Array(32).fill(7));
@@ -126,7 +130,8 @@ async function fixture(options: {
     },
     request: (_relays: string[], { ids, authors }: { ids: string[]; authors: string[] }) => {
       exactReads.push(ids);
-      return from(relayEvents.filter((event) => ids.includes(event.id) && authors.includes(event.pubkey)));
+      const candidates = relayEvents.filter((event) => ids.includes(event.id) && authors.includes(event.pubkey));
+      return options.exact ? options.exact(ids, candidates) : from(candidates);
     },
   } as unknown as RelayPool;
   let judgment: ChannelChatJudgment = {
@@ -162,6 +167,7 @@ async function fixture(options: {
     onChannelInput: (_info, decoded) => callbacks.push(decoded.rumor.content),
     writerChat: {
       policy: () => ({ ledger: judgment.ledger, judgment }),
+      takeBackScope: options.takeBackScope,
       postingMaterial: () => postingMaterial,
       receiveDelivery: ({ rootEpoch }) => void deliveries.push(rootEpoch),
       provenanceStorage: options.provenanceStorage,
@@ -186,6 +192,7 @@ async function fixture(options: {
     exactReads,
     relayEvents,
     store,
+    eventStore,
     engine,
     callbacks,
     deliveries,
@@ -260,12 +267,61 @@ it("restart quarantines cached writer rows until the original signed wrap can be
     reader.engine.refreshWriterChat();
     await reader.engine.drain();
     expect((await firstValueFrom(reader.engine.timeline())).map(({ id }) => id)).toEqual([cached.id]);
+    reader.relayEvents.length = 0;
     reader.update({ departures: () => [{ from: NOW + 4999 }] });
-    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
     await reader.engine.drain();
+    expect((await firstValueFrom(reader.engine.timeline())).map(({ id }) => id)).toEqual([cached.id]);
+    expect(reader.store.hasEvent(cached.id)).toBe(true);
+    reader.relayEvents.push(signed);
+    reader.engine.refreshWriterChat();
+    await reader.engine.drain();
+    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
     expect(reader.store.hasEvent(cached.id)).toBe(false);
   } finally {
     await reader.close();
+  }
+});
+
+it("a suspended private take-back cannot remove retained Chat after its Control pair changes", async () => {
+  const relay = new Subject<NostrEvent>();
+  const entered = deferred<void>();
+  let scope: string | undefined = "settled-high";
+  let block = false;
+  const f = await fixture({
+    takeBackScope: () => scope,
+    exact: (_ids, candidates) => {
+      if (!block) return from(candidates);
+      entered.resolve();
+      return relay;
+    },
+  });
+  try {
+    const wire = await f.signed(post("verified before correction", NOW + 5000));
+    await f.engine.start();
+    f.feed.next(wire);
+    await f.engine.drain();
+    const cached = f.store.getTimeline([{}])[0];
+    expect(cached?.content).toBe("verified before correction");
+    f.eventStore.remove(wire.id);
+    block = true;
+    f.update({ departures: () => [{ from: NOW + 4999 }] });
+    let requested = false;
+    void entered.promise.then(() => requested = true);
+    await waitFor(() => requested);
+
+    scope = undefined; // correction in progress; no take-back can commit
+    f.engine.refreshWriterChat();
+    scope = "settled-low";
+    f.update({ departures: () => [] });
+    block = false;
+    f.relayEvents.push(wire);
+    relay.next(wire);
+    await f.engine.drain();
+    expect(f.store.hasEvent(cached.id)).toBe(true);
+    expect((await firstValueFrom(f.engine.timeline())).map(({ id }) => id)).toContain(cached.id);
+  } finally {
+    relay.complete();
+    await f.close();
   }
 });
 

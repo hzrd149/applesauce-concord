@@ -150,6 +150,9 @@ Each community keeps one rumor store per plane: the control plane, the guestbook
 private channel on its own. `databaseFactory(communityId, planeKey)` is called the first time a plane is needed. Return
 a database to persist that plane, or `undefined` to keep it in memory.
 
+Keep the full `planeKey` when naming a database: after the first community rotation each Control pair has its own cache.
+On upgrade, Concord can re-fetch Control for a rotated community rather than reuse unscoped cache rows.
+
 When you set a persistent `databaseFactory` on `ConcordClient` or `ConcordCommunity`, pair it with account-scoped
 key/value `storage` that lasts as long as the database. Concord uses it to remember the verified stream behind each
 cached message and apply its retirement cutoff after restart. The default in-memory fallback cannot preserve that

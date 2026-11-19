@@ -325,8 +325,8 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   /** Automatically backfill older held epochs; defaults to `"background"`. `"off"` preserves local history
    * but disables proactive backward reads, not evidence required to validate a forward transition. */
   historySync?: "background" | "off";
-  /** Same-community verified floor to restore after truncating the control
-   * cache. Complete retained histories reconstruct continuity automatically. */
+  /** Settled same-community floor to restore after truncating the Control cache.
+   * Do not persist a read-only startup projection as accepted authority. */
   controlVerification?: ControlVerification;
   /** The membership/key material for this community (from an invite or the list). */
   material: JoinMaterial;
@@ -579,6 +579,7 @@ export class ConcordCommunity {
     id: string;
     state: CommunityState;
     proofRevision: number;
+    floorRevision: number;
     pending?: Promise<void>;
     next?: ConcordKeys;
     attempts: number;
@@ -643,6 +644,12 @@ export class ConcordCommunity {
    *  otherwise the `applesauce:concord` module base (D-01/D-02). */
   private readonly log: Debugger;
   private controlVerification?: ControlVerification;
+  // Current read projections may fold before the root authority barrier settles.
+  // Only this separate snapshot can require continuity on a later root fork.
+  private settledControlVerification?: ControlVerification;
+  private settledControlInput?: ControlVerification;
+  private settledControlIdentity = "";
+  private settledControlRevision = 0;
   private controlHistory = new Map<string, DecodedEvent>();
   /** The `:sync` sub-logger, derived ONCE in the constructor — handed to every
    *  sync context this instance builds. `syncContext()` runs once per
@@ -720,15 +727,23 @@ export class ConcordCommunity {
   private readonly publicWriterReviewVersion = new Map<string, string>();
   private readonly publicWriterChecked = new Map<string, Set<string>>();
   private readonly publicWriterFence = new Map<string, number>();
+  private readonly publicWriterCutoffs = new WeakMap<
+    NonNullable<Exclude<ChannelPostingLedger, "unavailable">>,
+    number
+  >();
+  private readonly publicWriterFenceWrites = new Map<string, Promise<void>>();
   private readonly publicWriterFenceReady = new Set<string>();
   private readonly publicWriterFenceLoading = new Set<string>();
   private readonly publicWriterBlocked = new Map<string, Set<string>>();
+  private readonly publicWriterDecisionScope = new Map<string, string>();
+  private writerPair?: { material: JoinMaterial; scope: string };
   private readonly publicWriterVisibility$ = new Subject<void>();
   private readonly writerCertifiers = new Map<string, Map<number, Uint8Array>>();
   private readonly writerDeliveryReplays = new Map<string, Promise<void>>();
   private readonly writerDeliveryReplayProofs = new Map<string, string>();
   private readonly channelReadHistory = new Map<string, Map<number, ChannelChatReadKey>>();
   private readonly liveGuestbookEvidence = new Map<string, DecodedEvent>();
+  private writerGuestbookRevision = 0;
   private readonly writerEligibilitySince = new Map<string, number>();
   private readonly trustedControlDrafts = new WeakSet<object>();
   private lastV2DataAuthors = "";
@@ -790,7 +805,10 @@ export class ConcordCommunity {
       ? options.controlVerification
       : undefined;
     if (restored && controlBranchScope(options.material)) this.restoredBranchVerification = restored;
-    else this.controlVerification = restored;
+    else {
+      this.controlVerification = restored;
+      this.settleControlVerification(restored);
+    }
     this.log = options.logger ?? logger;
     this.syncLog = this.log.extend("sync");
     this.decodeLog = this.syncLog.extend("decode");
@@ -1312,8 +1330,11 @@ export class ConcordCommunity {
   }
 
   private controlPlaneKey(material = this.material): string {
-    const scope = controlBranchScope(material);
-    return scope ? `control@${scope}` : "control";
+    // An early owner successor is allowed to paint before reconciliation
+    // settles. Its plaintext must never enter the predecessor's persistent
+    // partition, even if the two coordinates are opened in a different order
+    // after restart. Keep the existing genesis partition; only later epochs can be siblings.
+    return material.root_epoch === 0 ? "control" : `control@${controlPairScope(material)}`;
   }
 
   /**
@@ -1536,7 +1557,34 @@ export class ConcordCommunity {
       reason: "missing-pin",
     }]));
     this.controlVerification = mergeControlVerification(this.controlVerification, verification);
+    this.settleControlVerification(mergeControlVerification(this.settledControlVerification, verification));
     return true;
+  }
+
+  /** CORD-04 §§1,5: tracking floors come from committed authority, not a painted successor fold. */
+  private settleControlVerification(verification?: ControlVerification): void {
+    if (this.settledControlInput === verification) return;
+    this.settledControlInput = verification;
+    const identity = verification
+      ? canonicalJson(
+        controlFloors(verification).map((head) =>
+          canonicalJson([head.eid, head.hash, head.edition.rumor.id, head.edition.wrapAuthor])
+        ).sort(),
+      )
+      : "";
+    if (identity === this.settledControlIdentity) return;
+    this.settledControlIdentity = identity;
+    this.settledControlVerification = verification && {
+      ...verification,
+      heads: new Map(verification.heads),
+      grantHistory: new Map([...verification.grantHistory].map(([eid, history]) => [eid, history.slice()])),
+      removals: new Map(verification.removals),
+      suspended: new Set(verification.suspended),
+      pending: verification.pending.slice(),
+      compactionSupport: verification.compactionSupport?.slice(),
+      writerLedgers: undefined, // windows rebuild from their authenticated origins
+    };
+    this.settledControlRevision++;
   }
 
   /** Cached rows in this exact scoped Control partition survived the same verified ingestion boundary. */
@@ -1742,6 +1790,9 @@ export class ConcordCommunity {
         }
         if (this.disposed) return;
         this.incomingAuthorityPending = false;
+        if (this.sameMaterialCoordinate(this.state$.value.material, this.material)) {
+          this.settleControlVerification(this.controlVerification);
+        }
         this.phase$.next("live");
         this.reconcileMediaAccess();
         this.duties.reevaluate();
@@ -1749,6 +1800,7 @@ export class ConcordCommunity {
         // CORD-02 §5: start held private streams once all tip planes have settled,
         // even when the quiet tip produces no later state emission.
         this.reconcileLive(this.state$.value.channels);
+        this.refreshWriterTakeBack();
         this.schedulePromotion();
         this.rotation.notify();
         void this.replayLocalPredecessor().catch((cause) => this.failMaterialTransition(cause));
@@ -1942,8 +1994,10 @@ export class ConcordCommunity {
   private async reconcileDeepHistory(attempt: DeepHistoryAttempt): Promise<boolean> {
     const { initial, state, controller, relays } = attempt;
     const signal = controller.signal;
+    const floorRevision = this.settledControlRevision;
     const alive = () =>
-      !signal.aborted && !this.disposed && !this.sealed && this.phase$.value === "live" &&
+      !signal.aborted && !this.disposed && !this.sealed && this.authorityPhase() === "live" &&
+      floorRevision === this.settledControlRevision &&
       this.sameMaterial(initial, this.material) && sameRotationInputs(state, this.state$.value) &&
       (relays === undefined || sameRelaySet(relays, this.transport()));
     if (!alive() || this.unresolvedRestoredFloors.size) return false;
@@ -1977,9 +2031,10 @@ export class ConcordCommunity {
     const material = archiveDisplacedTip({ ...stage.final.material, channels: initial.channels }, initial);
     const next = deriveConcordKeys(material, stage.projection.state.channels, stage.final);
     this.deepCorrections.add(next);
-    this.correctionStage.set(next, { ...stage.projection, proofCurrent: stage.proofCurrent });
+    const proofCurrent = () => floorRevision === this.settledControlRevision && stage.proofCurrent();
+    this.correctionStage.set(next, { ...stage.projection, proofCurrent });
     this.rotationOrigins.set(next, initial);
-    this.rotationGuards.set(next, async () => stage.proofCurrent());
+    this.rotationGuards.set(next, async () => proofCurrent());
     return !await this.adoptRefounding(next);
   }
 
@@ -2051,7 +2106,6 @@ export class ConcordCommunity {
         keys,
         ancestors,
         rekeys,
-        captured,
         accepted,
         alive,
         acquire,
@@ -2168,7 +2222,6 @@ export class ConcordCommunity {
     keys: ConcordKeys,
     ancestors: ConcordKeys[],
     rekeys: readonly DecodedEvent[],
-    captured: CommunityState,
     accepted: JoinMaterial,
     alive: () => boolean,
     acquire: (keys: ConcordKeys, author: string, identity: string) => Promise<boolean>,
@@ -2215,7 +2268,7 @@ export class ConcordCommunity {
     );
     const atCapturedTip = keys.material.root_epoch >= accepted.root_epoch;
     const floors = atCapturedTip
-      ? continuingControlVerification(captured.controlVerification, new Set(control.map((event) => event.rumor.id)))
+      ? continuingControlVerification(this.settledControlVerification, new Set(control.map((event) => event.rumor.id)))
       : { verification: undefined, unresolved: [] };
     if (floors.unresolved.length) return { kind: "parked" };
     const supported = new Map(control.map((event) => [event.rumor.id, event]));
@@ -3203,6 +3256,9 @@ export class ConcordCommunity {
           state.controlVerification,
           this.qualifiedRestoredVerification,
         );
+        if (!this.incomingAuthorityPending && (this.started || this.controlHistory.size > 0)) {
+          this.settleControlVerification(this.controlVerification);
+        }
         this.state$.next(this.parkUnresolvedControl({ ...state, dissolved: this.sealed }));
         // A synchronous consumer or channel bootstrap may have installed a
         // replacement observer, including for the same root coordinate.
@@ -3522,6 +3578,35 @@ export class ConcordCommunity {
     return journal;
   }
 
+  /** CORD-03 §1: only the settled branch may take back already retained Chat. */
+  private writerTakeBackScope(): string | undefined {
+    const material = this.material;
+    if (
+      this.disposed || this.sealed || this.authorityPhase() !== "live" ||
+      this.state$.value.controlVerification?.incomplete ||
+      !this.sameMaterialCoordinate(this.state$.value.material, material)
+    ) return;
+    const stage = this.siblingStage;
+    if (
+      stage && (stage.pending || stage.next || stage.retry !== undefined) &&
+      this.sameMaterialCoordinate(stage.state.material, material)
+    ) return;
+    return this.writerPairScope();
+  }
+
+  private writerPairScope(): string {
+    const material = this.material;
+    if (this.writerPair?.material !== material) this.writerPair = { material, scope: controlPairScope(material) };
+    return this.writerPair.scope;
+  }
+
+  private refreshWriterTakeBack(): void {
+    for (const channel of this.state$.value.channels) {
+      if (!channel.private) this.reviewPublicWriterSources(channel.channel_id);
+    }
+    for (const engine of this.privateChannels.values()) engine.refreshWriterChat();
+  }
+
   private cancelPublicWriterWork(): void {
     this.writerBackstop.dispose();
     for (const controller of this.publicWriterReplay.values()) controller.abort();
@@ -3533,13 +3618,43 @@ export class ConcordCommunity {
 
   private mayDisplayPublicWriterRumor(channelId: string, rumor: Rumor): boolean {
     if (rumor.pubkey === this.pubkey || ![9, 11, 1111, 3302].includes(rumor.kind)) return true;
-    if (this.publicWriterBlocked.get(channelId)?.has(rumor.id)) return false;
-    if (this.publicWriterChecked.get(channelId)?.has(rumor.id)) return true;
+    if (this.publicWriterDecisionScope.get(channelId) === this.writerPairScope()) {
+      if (this.publicWriterBlocked.get(channelId)?.has(rumor.id)) return false;
+      if (this.publicWriterChecked.get(channelId)?.has(rumor.id)) return true;
+    }
+    const chat = this.publicWriterSources.get(channelId)?.get(rumor.id);
+    if (chat && this.publicWriterChatStands(channelId, chat)) return true;
     if (rumor.tags.some(([name]) => name === "wepoch")) return false;
     if (!this.state$.value.everyone) return true;
+    const ledger = this.writerPolicy(channelId)?.ledger;
+    const acceptedCut = this.writerTakeBackScope() && ledger && ledger !== "unavailable"
+      ? this.publicWriterCutoff(ledger)
+      : Infinity;
     return this.publicWriterFenceReady.has(channelId) &&
-      rumorMs(rumor) < (this.publicWriterFence.get(channelId) ?? Infinity) &&
-      this.writerPolicy(channelId)?.ledger !== "unavailable";
+      rumorMs(rumor) < Math.min(acceptedCut, this.publicWriterFence.get(channelId) ?? Infinity) &&
+      ledger !== "unavailable";
+  }
+
+  private publicWriterCutoff(ledger: NonNullable<Exclude<ChannelPostingLedger, "unavailable">>): number {
+    const stored = this.publicWriterCutoffs.get(ledger);
+    if (stored !== undefined) return stored;
+    const cutoff = writerTakeBackFrom(undefined, ledger) ?? Infinity;
+    this.publicWriterCutoffs.set(ledger, cutoff);
+    return cutoff;
+  }
+
+  private publicWriterChatStands(channelId: string, chat: OpenChannelChat): boolean {
+    const policy = this.writerPolicy(channelId);
+    const plane = this.readablePlane(chat.source.writer?.writer ?? chat.source.read.address);
+    const read = this.dataPlane(chat.source.read.address);
+    if (
+      !policy || plane?.type !== "channel" || plane.channelId !== channelId ||
+      read?.type !== "channel" || read.channelId !== channelId || read.epoch !== chat.source.read.epoch ||
+      bytesToHex(read.convKey) !== bytesToHex(chat.source.read.convKey) ||
+      chat.event.ms >= (read.beforeMs ?? Infinity) || chat.event.rumor.created_at > (read.retiredAt ?? Infinity)
+    ) return false;
+    const verdict = judgeChannelChat(chat, policy.judgment);
+    return verdict === "standing" || (verdict === "held" && !policy.ledger && !chat.source.writer);
   }
 
   private mayDisplayPublicHistory(channelId: string, rumor: Rumor): boolean {
@@ -3552,16 +3667,24 @@ export class ConcordCommunity {
 
   private trackPublicWriterChat(channelId: string, chat: OpenChannelChat, standing: boolean): void {
     const tracked = this.publicWriterSources.get(channelId) ?? new Map();
-    const known = this.publicWriterChecked.get(channelId) ?? new Set<string>();
-    const blocked = this.publicWriterBlocked.get(channelId) ?? new Set<string>();
     tracked.set(chat.event.rumor.id, chat);
     if (tracked.size > 1024) tracked.delete(tracked.keys().next().value!);
-    known.add(chat.event.rumor.id);
-    if (standing) blocked.delete(chat.event.rumor.id);
-    else blocked.add(chat.event.rumor.id);
     this.publicWriterSources.set(channelId, tracked);
-    this.publicWriterChecked.set(channelId, known);
-    this.publicWriterBlocked.set(channelId, blocked);
+    const scope = this.writerTakeBackScope();
+    if (scope) {
+      if (this.publicWriterDecisionScope.get(channelId) !== scope) {
+        this.publicWriterChecked.delete(channelId);
+        this.publicWriterBlocked.delete(channelId);
+        this.publicWriterDecisionScope.set(channelId, scope);
+      }
+      const known = this.publicWriterChecked.get(channelId) ?? new Set<string>();
+      const blocked = this.publicWriterBlocked.get(channelId) ?? new Set<string>();
+      known.add(chat.event.rumor.id);
+      if (standing) blocked.delete(chat.event.rumor.id);
+      else blocked.add(chat.event.rumor.id);
+      this.publicWriterChecked.set(channelId, known);
+      this.publicWriterBlocked.set(channelId, blocked);
+    }
     this.publicWriterVisibility$.next();
   }
 
@@ -3585,22 +3708,41 @@ export class ConcordCommunity {
       this.pendingRouteWrites.add(pending);
       void pending.finally(() => this.pendingRouteWrites.delete(pending));
     }
-    if (policy.ledger && policy.ledger !== "unavailable") {
-      const from = writerTakeBackFrom(undefined, policy.ledger);
-      if (from !== undefined && from < (this.publicWriterFence.get(channelId) ?? Infinity)) {
-        this.publicWriterFence.set(channelId, from);
-        const pending = this.publicWriterJournal(channelId).keepFence(from).catch((error) =>
-          this.diagnostics.report({ stage: "storage-cleanup", key: channelId, error })
-        ).then(() => undefined);
+    const scope = this.writerTakeBackScope();
+    const current = () => !!scope && this.writerTakeBackScope() === scope;
+    if (scope && policy.ledger && policy.ledger !== "unavailable") {
+      const hash = policy.ledger.head.hash;
+      const from = this.publicWriterCutoff(policy.ledger);
+      if (
+        from < (this.publicWriterFence.get(channelId) ?? Infinity) &&
+        !this.publicWriterFenceWrites.has(channelId)
+      ) {
+        const guard = () => {
+          const latest = this.writerPolicy(channelId)?.ledger;
+          return current() && !!latest && latest !== "unavailable" && latest.head.hash === hash;
+        };
+        const pending = this.publicWriterJournal(channelId).keepFence(from, guard).then((committed) => {
+          if (!committed || !guard()) return;
+          this.publicWriterFence.set(channelId, Math.min(from, this.publicWriterFence.get(channelId) ?? Infinity));
+          this.publicWriterVisibility$.next();
+        }, (error) => this.diagnostics.report({ stage: "storage-cleanup", key: channelId, error })).then(() =>
+          undefined
+        );
+        this.publicWriterFenceWrites.set(channelId, pending);
         this.pendingRouteWrites.add(pending);
-        void pending.finally(() => this.pendingRouteWrites.delete(pending));
+        void pending.finally(() => {
+          this.pendingRouteWrites.delete(pending);
+          this.publicWriterFenceWrites.delete(channelId);
+          if (!this.disposed && !this.sealed && !guard()) this.reviewPublicWriterSources(channelId);
+        });
       }
     }
     const material = this.material;
     const state = this.state$.value;
     const ledger = policy.ledger && policy.ledger !== "unavailable" ? policy.ledger.head.hash : policy.ledger;
     const version = JSON.stringify([
-      material.community_root,
+      controlPairScope(material),
+      scope,
       ledger,
       [...(state.controlVerification?.heads.values() ?? [])].map((head) => head.hash),
       [...this.liveGuestbookEvidence.keys()],
@@ -3620,15 +3762,21 @@ export class ConcordCommunity {
         );
       }
     }
-    if (!state.controlVerification?.writerLedgers?.has(channelId) || this.publicWriterReplay.has(channelId)) return;
+    if (!scope || !state.controlVerification?.writerLedgers?.has(channelId) || this.publicWriterReplay.has(channelId)) {
+      return;
+    }
     const controller = new AbortController();
     this.publicWriterReplay.set(channelId, controller);
+    const membershipRevision = this.writerGuestbookRevision;
+    const proofCurrent = () =>
+      current() && this.material === material && !controller.signal.aborted &&
+      this.writerGuestbookRevision === membershipRevision && this.state$.value.members === state.members &&
+      sameRotationInputs(state, this.state$.value);
     const work = async () => {
       for await (const origins of this.publicWriterJournal(channelId).scan(0, controller.signal)) {
-        if (this.disposed || this.sealed || this.material !== material || controller.signal.aborted) break;
-        let invalid: OpenChannelChat | undefined;
+        if (!proofCurrent()) break;
+        const verified: { chat: OpenChannelChat; wrap: NostrEvent }[] = [];
         let uncertain = false;
-        let admitted = false;
         for (const origin of origins) {
           const read = this.dataPlane(origin.readAddress);
           if (!read || read.type !== "channel" || read.channelId !== channelId || read.epoch !== origin.readEpoch) {
@@ -3662,7 +3810,7 @@ export class ConcordCommunity {
             ),
             { defaultValue: undefined },
           ).catch(() => undefined);
-          if (this.disposed || this.sealed || this.material !== material || controller.signal.aborted) continue;
+          if (!proofCurrent()) return;
           const incoming = fetched ?? obligation?.arrival;
           if (!incoming) {
             uncertain = true;
@@ -3675,24 +3823,25 @@ export class ConcordCommunity {
             uncertain = true;
             continue;
           }
-          const latest = this.writerPolicy(channelId);
-          if (!latest) break;
-          const verdict = judgeChannelChat(chat, { ...latest.judgment, takeBack: true });
-          const standing = verdict === "standing";
-          const held = !standing &&
-            this.heldWriterChat.ingest(incoming, source, { ...latest.judgment, takeBack: true });
-          if (held && (held.verdict === "held" || held.verdict === "future") && !held.retained) {
-            uncertain = true;
-            continue;
-          }
-          if (standing) {
-            this.trackPublicWriterChat(channelId, chat, true);
-            admitted = true;
-            break;
-          }
-          invalid = chat;
+          verified.push({ chat, wrap: incoming });
         }
-        if (!admitted && !uncertain && invalid) this.trackPublicWriterChat(channelId, invalid, false);
+        if (!verified.length) continue;
+        const latestOrigins = await this.publicWriterJournal(channelId).read(origins[0].id);
+        if (!proofCurrent()) return;
+        if (canonicalJson(latestOrigins) !== canonicalJson(origins)) {
+          this.publicWriterReviewVersion.delete(channelId);
+          continue;
+        }
+        const judgment = { ...policy.judgment, takeBack: true };
+        const standing = verified.find(({ chat }) => judgeChannelChat(chat, judgment) === "standing");
+        if (standing) this.trackPublicWriterChat(channelId, standing.chat, true);
+        else if (!uncertain) {
+          for (const { chat, wrap } of verified) {
+            const held = this.heldWriterChat.ingest(wrap, chat.source, judgment);
+            if ((held.verdict === "held" || held.verdict === "future") && !held.retained) uncertain = true;
+          }
+          if (!uncertain && proofCurrent()) this.trackPublicWriterChat(channelId, verified[0].chat, false);
+        }
       }
     };
     const job = work().then(() => undefined, (error) => {
@@ -3703,7 +3852,8 @@ export class ConcordCommunity {
     void job.finally(() => {
       this.pendingRouteWrites.delete(job);
       this.publicWriterReplay.delete(channelId);
-      if (this.disposed || this.sealed || this.material !== material) return;
+      if (this.disposed || this.sealed) return;
+      if (!proofCurrent()) this.publicWriterReviewVersion.delete(channelId);
       this.reviewPublicWriterSources(channelId);
     });
   }
@@ -4964,7 +5114,9 @@ export class ConcordCommunity {
       if (fresh && !this.incomingAuthorityPending) this.mirrorControlWrap(decoded, [...this.relayMirrors]);
     }
     if (info.type === "guestbook" && [JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND].includes(decoded.rumor.kind)) {
-      this.liveGuestbookEvidence.set(decoded.wrapAuthor + ":" + decoded.rumor.id, decoded);
+      const evidence = decoded.wrapAuthor + ":" + decoded.rumor.id;
+      if (!this.liveGuestbookEvidence.has(evidence)) this.writerGuestbookRevision++;
+      this.liveGuestbookEvidence.set(evidence, decoded);
     }
     let privateInput = false;
     let recheckWriter: (() => boolean) | undefined;
@@ -5032,21 +5184,23 @@ export class ConcordCommunity {
         const standing = verdict === "standing" ||
           (verdict === "held" && policy.ledger === undefined && !info.writerEpoch);
         if (!privateInput) {
-          await this.publicWriterJournal(info.channelId!).record(chat);
+          // A signed origin can be retained while startup is still painting,
+          // but a projected read cutoff may not become durable provenance.
+          await this.publicWriterJournal(info.channelId!).record(
+            this.writerTakeBackScope() ? chat : {
+              ...chat,
+              source: { ...chat.source, read: { ...chat.source.read, beforeMs: undefined } },
+            },
+          );
           if (this.disposed || this.sealed) return;
-          if (!standing) {
+          if (!this.publicWriterChatStands(info.channelId!, chat)) {
             const wrap = this.eventStore.getEvent(decoded.wrapId);
-            if (wrap) this.heldWriterChat.ingest(wrap, chat.source, policy.judgment);
+            const latest = this.writerPolicy(info.channelId!);
+            if (wrap && latest) this.heldWriterChat.ingest(wrap, chat.source, latest.judgment);
             return;
           }
           this.trackPublicWriterChat(info.channelId!, chat, true);
-          recheckWriter = () => {
-            const now = this.writerPolicy(info.channelId!);
-            if (!now) return false;
-            const currentVerdict = judgeChannelChat(chat, now.judgment);
-            return currentVerdict === "standing" ||
-              (currentVerdict === "held" && now.ledger === undefined && !info.writerEpoch);
-          };
+          recheckWriter = () => this.publicWriterChatStands(info.channelId!, chat);
         } else if (!standing) return;
       }
     }
@@ -5058,7 +5212,7 @@ export class ConcordCommunity {
     const store = info.type === "channel"
       ? (privateInput ? this.channelStore(info.channelId!) : this.rumorStore)
       : info.type === "control"
-      ? this.controlStore
+      ? this.storeFor(controlPartition!)
       : info.type === "guestbook"
       ? this.guestbookStore
       : this.storeFor(planeStoreKey(info));
@@ -5448,6 +5602,7 @@ export class ConcordCommunity {
       authorityChanges: combineLatest([this.state$, this.phase$]),
       writerChat: {
         policy: () => this.writerPolicy(channelKey.id),
+        takeBackScope: () => this.writerTakeBackScope(),
         postingMaterial: (epoch) => this.writerPosting.get(channelKey.id)?.get(epoch),
         readHistory: () => [...(this.channelReadHistory.get(channelKey.id)?.values() ?? [])],
         held: this.heldWriterChat,
@@ -5804,6 +5959,7 @@ export class ConcordCommunity {
               this.retainControlSource(event);
             }
             this.controlVerification = correction.verification;
+            this.settleControlVerification(correction.verification);
             // Async stores cannot leave yesterday's losing authority visible while
             // their new branch subscription opens.
             this.state$.next(stagedState!);
@@ -5819,6 +5975,7 @@ export class ConcordCommunity {
         if (next.control.signing) this.signers.register([next.control.signing]);
         this.trimStaleGuestbookStores();
         this.rewireState();
+        if (correction) this.refreshWriterTakeBack();
         this.materialChanged$.next();
         this.epoch$.next(material.root_epoch);
         return true;
@@ -6065,6 +6222,7 @@ export class ConcordCommunity {
     ]);
     const previous = this.siblingStage;
     const unchanged = previous?.id === id && previous.proofRevision === this.historyProofRevision &&
+      previous.floorRevision === this.settledControlRevision &&
       sameRotationInputs(previous.state, state);
     if (unchanged && (previous.next || previous.retry !== undefined || previous.attempts >= 3)) return previous.next;
     if (previous?.pending) return;
@@ -6073,6 +6231,7 @@ export class ConcordCommunity {
       id,
       state,
       proofRevision: this.historyProofRevision,
+      floorRevision: this.settledControlRevision,
       attempts: unchanged ? previous.attempts + 1 : 1,
     };
     this.siblingStage = stage;
@@ -6085,14 +6244,14 @@ export class ConcordCommunity {
       if (this.disposed || this.sealed || this.siblingStage !== stage) return;
       if (
         stage.next || !sameRotationInputs(state, this.state$.value) ||
-        stage.proofRevision !== this.historyProofRevision
+        stage.proofRevision !== this.historyProofRevision || stage.floorRevision !== this.settledControlRevision
       ) this.rotation.notify();
       else if (stage.attempts < 3) {
         stage.retry = setTimeout(() => {
           stage.retry = undefined;
           if (!this.disposed && !this.sealed && this.siblingStage === stage) this.rotation.notify();
         }, stage.attempts * 1_000);
-      }
+      } else this.refreshWriterTakeBack();
     });
     return undefined;
   }
@@ -6105,9 +6264,12 @@ export class ConcordCommunity {
     ownerCorrection: boolean,
   ): Promise<ConcordKeys | undefined> {
     if (this.unresolvedRestoredFloors.size) return;
+    const settled = this.settledControlVerification;
+    const floorRevision = this.settledControlRevision;
+    const floorCurrent = () => floorRevision === this.settledControlRevision;
     const alive = () =>
       !this.disposed && !this.sealed && this.sameMaterialCoordinate(initial, this.material) &&
-      sameRotationInputs(state, this.state$.value);
+      sameRotationInputs(state, this.state$.value) && floorCurrent();
     const material = archiveDisplacedTip(candidate.material, initial);
     const next = deriveConcordKeys(material, []);
     const signers = new StreamSigners();
@@ -6162,7 +6324,7 @@ export class ConcordCommunity {
     const supported = new Map(control.map((event) => [event.rumor.id, event]));
     for (const events of lineage) for (const event of events) supported.set(event.rumor.id, event);
     const { verification, unresolved } = continuingControlVerification(
-      state.controlVerification,
+      settled,
       new Set(supported.keys()),
     );
     if (unresolved.length) {
@@ -6182,7 +6344,7 @@ export class ConcordCommunity {
       state: projection,
       control: [...retained.values()],
       verification,
-      proofCurrent: () => snapshot().identity === identity,
+      proofCurrent: () => floorCurrent() && snapshot().identity === identity,
     });
     return next;
   }
