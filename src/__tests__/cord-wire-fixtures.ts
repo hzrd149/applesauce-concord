@@ -1,4 +1,4 @@
-// Vendored from github.com/concord-protocol/concord's examples.md (main).
+// Vendored from github.com/concord-protocol/concord's examples.md at the pinned revision below.
 // Examples are non-normative: the CORD wins on disagreement. Compare tag sets
 // without ordering, which reflects factory composition rather than a spec rule.
 
@@ -13,6 +13,7 @@ export type CordWireExample = {
 export const CORD_EXAMPLES_SOURCE = {
   repo: "github.com/concord-protocol/concord",
   branch: "main",
+  revision: "e28efe0ae4e41eb635df29932c93b58ca84cac72",
   file: "examples.md",
 };
 
@@ -155,17 +156,15 @@ export function tagValues(tags: readonly (readonly string[])[], name: string): s
 // Keep independent of implementation constants; fixture tests verify cap
 // literals against their verbatim source sentences.
 
-export const CORD_SECTIONS_SOURCE = {
+export const CORD_SECTIONS_SOURCE: { repo: string; revision: string; files: string } = {
   repo: "github.com/concord-protocol/concord",
-  revision: "f84d55523593688c70c1b1a1b765992103157f1b",
+  revision: CORD_EXAMPLES_SOURCE.revision,
   files: "01.md through 08.md (the repo does not use a `CORD-NN.md` naming convention)",
 };
 
 /**
- * Every CORD-01..07 section identifier, transcribed from the live repo's
- * pinned `##`/`###` headers. CORD-01 uses named, unnumbered sections; every
- * other document numbers its sections, plus CORD-02's two lettered
- * appendices. `citationsOutsideRegistry` below accepts both shapes.
+ * Citable CORD-01..08 section identifiers transcribed from the pinned
+ * headers. The registry accepts named sections, numbers and lettered appendices.
  */
 export const CORD_SECTIONS: Record<string, readonly string[]> = {
   "CORD-01": [
@@ -182,8 +181,8 @@ export const CORD_SECTIONS: Record<string, readonly string[]> = {
   "CORD-04": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
   "CORD-05": ["1", "2", "3", "4", "5", "6"],
   "CORD-06": ["1", "2", "3"],
-  "CORD-07": ["1", "2", "3", "4", "5", "6", "7"],
-  "CORD-08": ["1", "2", "3", "4"],
+  "CORD-07": ["1", "2", "3", "4", "5", "6", "7", "8"],
+  "CORD-08": ["1", "2", "3", "4", "Registry"],
 };
 
 /**
