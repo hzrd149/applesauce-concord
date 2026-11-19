@@ -453,6 +453,8 @@ describe("ConcordEnvelopeStore", () => {
   });
 
   it("advances over empty sparse pages with an actual adapter byte cap and yields to authority", async () => {
+    // Budgets include both NIP-01 and protocol-time secondary tag keys.
+    const scanBytes = 900;
     const started = gate();
     const release = gate();
     let calls = 0;
@@ -460,7 +462,7 @@ describe("ConcordEnvelopeStore", () => {
     class Adapter extends MemoryEnvelopeDatabase {
       override async rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page): Promise<PageResult<Rumor>> {
         calls++;
-        expect(page.maxBytes).toBe(600);
+        expect(page.maxBytes).toBe(scanBytes);
         expect(page.limit).toBe(2);
         if (calls === 1) {
           started.open();
@@ -474,7 +476,7 @@ describe("ConcordEnvelopeStore", () => {
       }
     }
     const db = new Adapter();
-    const store = new ConcordEnvelopeStore(db, { maxScanBytes: 600, concurrency: 2 });
+    const store = new ConcordEnvelopeStore(db, { maxScanBytes: scanBytes, concurrency: 2 });
     const partition = await store.partition("channels");
     const control = await store.partition("control");
     try {

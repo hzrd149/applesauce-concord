@@ -43,6 +43,7 @@ export interface RumorRow {
   author: Key;
   kind: Key;
   tags: Key[];
+  chronologicalTags?: Key[];
   value: Rumor;
 }
 
@@ -70,6 +71,8 @@ export interface CheckpointRow {
 /** Encoded partition lifecycle; the empty partition name is reserved for database metadata. */
 export interface LifecycleRow extends PartitionState {
   obligationRevision: number;
+  /** Root generation that owns a content partition; absent on the root lifecycle record. */
+  communityGeneration?: string;
   openedPartitions?: boolean;
   insertionRevision?: number;
 }
@@ -149,6 +152,7 @@ export const schema: Record<Table, TableSchema> = {
       author: { keyPath: "author" },
       kind: { keyPath: "kind" },
       tags: { keyPath: "tags", multiEntry: true },
+      chronologicalTags: { keyPath: "chronologicalTags", multiEntry: true },
     },
   },
   relations: { primary: ["partition", "rumorId", "wrapId"], indexes: {} },

@@ -24,11 +24,19 @@ export function valueBytes(value: unknown): number {
 
 /** Approximate serialized envelope/index material for scheduler admission and bounded batches. */
 export function envelopeWriteBytes(
-  envelope: { sources: readonly unknown[]; wrapId: string; rumorId: string; partition: string },
+  envelope: {
+    sources: readonly unknown[];
+    wrapId: string;
+    rumorId: string;
+    partition: string;
+    rumor: { tags: string[][] };
+  },
 ): number {
   const keys = envelope.sources.length + 1;
   const keyBytes = envelope.wrapId.length + envelope.rumorId.length + envelope.partition.length + 100;
-  return valueBytes(envelope) + 32 * (keys * keyBytes + valueBytes(envelope.sources));
+  const tagIndexBytes = valueBytes(envelope.rumor.tags) +
+    envelope.rumor.tags.length * (envelope.partition.length + envelope.rumorId.length + 32);
+  return valueBytes(envelope) + 32 * (keys * keyBytes + valueBytes(envelope.sources)) + tagIndexBytes * 2;
 }
 
 /** Check count and byte limits at database entry, even when the store scheduler is bypassed. */

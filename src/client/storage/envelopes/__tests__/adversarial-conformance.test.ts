@@ -60,7 +60,7 @@ const adapters: Record<string, (work: (pair: Pair) => Promise<void>) => Promise<
   },
 };
 
-type Access = { table: Table; index: string; prefix: Key };
+type Access = { table: Table; index: string; prefix: Key; after?: Key };
 type Loaded = { table: Table; id?: string; bytes: number; mode: "scan" | "get"; transaction: number };
 
 /** Observe rows materialized at the real adapter boundary, including filtered misses and one-row lookahead. */
@@ -94,7 +94,7 @@ function record(db: Handle) {
           return tx.exists!(table, index, prefix);
         }),
         async *scan<K extends Table>(table: K, index: string, prefix: Key, after?: Key) {
-          scans.push({ table, index, prefix });
+          scans.push(after === undefined ? { table, index, prefix } : { table, index, prefix, after });
           for await (const entry of tx.scan(table, index, prefix, after)) {
             load(table, entry.row, "scan");
             yield entry;
@@ -123,6 +123,77 @@ async function putInBatches(db: Handle, rows: readonly Envelope[], lease: Partit
 
 for (const [name, withAdapters] of Object.entries(adapters)) {
   describe(`${name} adversarial envelope database conformance`, () => {
+    it("seeks a sparse protocol-time tag and an exclusive same-millisecond ID without loading neighboring rumors", () =>
+      withAdapters(async ([db]) => {
+        const lease = await db.openPartition("channels");
+        const accepted = { rootId: "accepted", rootEpoch: 1, controlAddress: "control" };
+        const target = (n: number, ms: number, channel = "chat", root = accepted): Envelope => {
+          const row = fixture(lease.partition, n, { ms, channel, source: root });
+          return { ...row, rumor: { ...row.rumor, tags: [...row.rumor.tags, ["e", "target"], ["e", "target"]] } };
+        };
+        const newer = target(1, 10_300);
+        const anchor = target(2, 10_200);
+        const tie = target(3, 10_200);
+        const wrongScope = target(4, 10_200, "other-channel");
+        const wrongSource = target(5, 10_200, "chat", { ...accepted, rootId: "fork" });
+        const older = target(6, 10_100);
+        await putInBatches(db, [
+          older,
+          wrongScope,
+          wrongSource,
+          tie,
+          anchor,
+          newer,
+          ...Array.from({ length: 128 }, (_, i) => fixture(lease.partition, i + 20, { ms: 10_200, source: accepted })),
+        ], lease);
+        const filters = { "&channel": ["chat"], "#e": ["target"], "&other": ["first"], "#other": ["first", "second"] };
+        const scope = {
+          ...lease,
+          order: "protocol" as const,
+          beforeProtocol: { ms: anchor.ms, id: anchor.rumorId },
+          source: accepted,
+        };
+        const work = record(db);
+        try {
+          const first = await db.rumors(filters, scope, { limit: 1 });
+          expect(first.rows.map(({ id }) => id)).toEqual([tie.rumorId]);
+          expect(work.scans).toEqual([{
+            table: "rumors",
+            index: "chronologicalTags",
+            prefix: ["channels", "e", "target"],
+            after: ["channels", "e", "target", -anchor.ms, anchor.rumorId],
+          }]);
+          expect(work.rows("rumors").map(({ id }) => id)).toEqual([tie.rumorId]);
+          expect(work.rows("envelopes")).toEqual([]);
+          expect(first.cursor).toBeDefined();
+
+          work.clear();
+          const next = await db.rumors(filters, scope, { limit: 4, cursor: first.cursor });
+          expect(next.rows.map(({ id }) => id)).toEqual([older.rumorId]);
+          expect(next.cursor).toBeUndefined();
+          expect(work.rows("rumors").map(({ id }) => id)).toEqual([
+            wrongScope.rumorId,
+            wrongSource.rumorId,
+            older.rumorId,
+          ]);
+          await expect(db.rumors(filters, { ...scope, beforeProtocol: undefined }, { limit: 5, cursor: first.cursor }))
+            .rejects.toBeInstanceOf(TypeError);
+          expect(await db.count(filters, scope)).toBe(2);
+          expect(await db.count({}, { ...scope, beforeProtocol: { ms: older.ms, id: older.rumorId } })).toBe(0);
+          expect((await db.rumors({ ids: [anchor.rumorId] }, scope, { limit: 1 })).rows).toEqual([]);
+          expect((await db.rumors(
+            [
+              { "&channel": ["chat"], "#e": ["target"], ids: [tie.rumorId] },
+              { "&channel": ["chat"], ids: [older.rumorId] },
+            ],
+            scope,
+            { limit: 5 },
+          )).rows.map(({ id }) => id)).toEqual([tie.rumorId, older.rumorId]);
+        } finally {
+          work.restore();
+        }
+      }));
+
     it("bounds work for sparse source, disposition and filter queries even when no row is returned", () =>
       withAdapters(async ([db]) => {
         const lease = await db.openPartition("sparse");

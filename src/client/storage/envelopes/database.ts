@@ -8,7 +8,8 @@ import type { DecodedEvent } from "../../../types.ts";
 export interface EnvelopeSource {
   rootId: string;
   rootEpoch: number;
-  controlAddress: string;
+  /** Present only when the evidence authenticates an exact Control lineage. */
+  controlAddress?: string;
   branch?: string;
   readAddress?: string;
   readEpoch?: number;
@@ -37,6 +38,8 @@ export interface EnvelopeProjection {
     admittedHistory?: boolean;
     silent?: boolean;
     admissionPolicy?: string;
+    /** Retained for a specific verified effect; never ordinary display or posting activity. */
+    effectOnly?: "pin-self-scrub";
   }[];
 }
 
@@ -109,6 +112,8 @@ export interface EnvelopeScope {
   hasHeldSource?: boolean;
   /** `protocol` uses CORD millisecond ordering instead of NIP-01 seconds. */
   order?: "nip01" | "protocol";
+  /** Exclusive continuation for protocol-ordered rumors: older milliseconds or a higher ID at the same millisecond. */
+  beforeProtocol?: { ms: number; id: string };
 }
 
 /** Select envelope rows (not distinct rumors); all supplied clauses intersect. */

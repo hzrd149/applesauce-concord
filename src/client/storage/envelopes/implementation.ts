@@ -73,6 +73,41 @@ const authorMaxCount = 50;
 
 class Capacity extends Error {}
 
+/** A seek is safe only if the tag pair is necessary in every active OR branch. */
+function commonTagSeek(filters: ReturnType<typeof filterList>): [string, string] | undefined {
+  const candidates = filters.map((filter) => {
+    const pairs = new Map<string, [string, string]>();
+    for (const [key, values] of Object.entries(filter)) {
+      if ((key[0] !== "#" && key[0] !== "&") || key.length < 2 || !Array.isArray(values)) continue;
+      const name = key.slice(1);
+      const strings = values.filter((value): value is string => typeof value === "string");
+      if (key[0] === "&") {
+        for (const value of strings) pairs.set(JSON.stringify([name, value]), [name, value]);
+      } else {
+        const required = Reflect.get(filter, `&${name}`) as string[] | undefined;
+        const alternatives = [...new Set(strings)].filter((value) => !required?.includes(value));
+        const [value] = alternatives;
+        if (alternatives.length === 1) pairs.set(JSON.stringify([name, value]), [name, value]);
+      }
+    }
+    return pairs;
+  });
+  const common = [...candidates[0]].filter(([key]) => candidates.every((pairs) => pairs.has(key))).map(([, pair]) =>
+    pair
+  );
+  // Exact targets are typically more selective than their channel.
+  return common.find(([name]) => name === "e") ?? common.find(([name]) => name !== "channel") ?? common[0];
+}
+
+function protocolBoundary(scope: EnvelopeScope): Key | undefined {
+  if (!scope.beforeProtocol) return undefined;
+  const { ms, id } = scope.beforeProtocol;
+  if (scope.order !== "protocol" || !Number.isSafeInteger(ms) || !id || id.length > 512) {
+    throw new TypeError("A protocol boundary requires protocol order, an integer millisecond, and a rumor ID");
+  }
+  return [-ms, id];
+}
+
 function checkEnvelopeBatch(values: readonly Envelope[]): void {
   checkBatch(values);
   let bytes = 0;
@@ -103,7 +138,10 @@ async function checked(
   partitionName(scope.partition);
   const [global, state] = await Promise.all([root(tx), tx.get("lifecycle", [scope.partition])]);
   checkCommunity(global, scope.communityGeneration);
-  if (global?.state !== "open" || state?.state !== "open") {
+  if (
+    global?.state !== "open" || state?.state !== "open" ||
+    state.communityGeneration !== global.generation
+  ) {
     if (scope.generation !== undefined) throw new StalePartitionLeaseError();
     return undefined;
   }
@@ -230,7 +268,10 @@ function validateProjection(projection: EnvelopeProjection): EnvelopeProjection 
     sourceAdmissions && (
       sourceAdmissions.length > 128 ||
       new Set(sourceAdmissions.map(({ sourceKey }) => sourceKey)).size !== sourceAdmissions.length ||
-      sourceAdmissions.some((source) => !["pending", "history", "held", "hidden"].includes(source.disposition))
+      sourceAdmissions.some((source) =>
+        !["pending", "history", "held", "hidden"].includes(source.disposition) ||
+        (source.effectOnly !== undefined && source.effectOnly !== "pin-self-scrub")
+      )
     )
   ) throw new TypeError("Invalid per-source admissions");
   return {
@@ -238,13 +279,16 @@ function validateProjection(projection: EnvelopeProjection): EnvelopeProjection 
     judgmentRevision,
     admittedHistory,
     silent,
-    sourceAdmissions: sourceAdmissions?.map(({ sourceKey, disposition, admittedHistory, silent, admissionPolicy }) => ({
-      sourceKey,
-      disposition,
-      admittedHistory,
-      silent,
-      admissionPolicy,
-    })),
+    sourceAdmissions: sourceAdmissions?.map(
+      ({ sourceKey, disposition, admittedHistory, silent, admissionPolicy, effectOnly }) => ({
+        sourceKey,
+        disposition,
+        admittedHistory,
+        silent,
+        admissionPolicy,
+        effectOnly,
+      }),
+    ),
   };
 }
 
@@ -317,6 +361,12 @@ async function insert(
   const rumor: Rumor = previous?.value ??
     { id: rumorId, pubkey, kind, created_at, content, tags: tags.map((tag) => [...tag]) };
   if (!previous) {
+    const pairs = [...new Map(
+      tags.filter((tag) => tag.length >= 2).map(([name, value]): [string, [string, string]] => [
+        JSON.stringify([name, value]),
+        [name, value],
+      ]),
+    ).values()];
     await tx.put("rumors", {
       partition,
       id: rumorId,
@@ -325,12 +375,8 @@ async function insert(
       chronological: [partition, -ms, rumorId],
       author: [partition, pubkey, -created_at, rumorId],
       kind: [partition, kind, -created_at, rumorId],
-      tags: [...new Map(
-        tags.filter((tag) => tag.length >= 2).map(([name, value]) => [
-          JSON.stringify([name, value]),
-          [partition, name, value, -created_at, rumorId],
-        ]),
-      ).values()],
+      tags: pairs.map(([name, value]) => [partition, name, value, -created_at, rumorId]),
+      chronologicalTags: pairs.map(([name, value]) => [partition, name, value, -ms, rumorId]),
       value: rumor,
     });
   }
@@ -542,9 +588,13 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
         (expectedCommunityGeneration !== undefined && expectedCommunityGeneration !== global.generation)
       ) throw new StalePartitionLeaseError();
       const prior = await tx.get("lifecycle", [partition]);
-      if (prior?.state === "open") return { partition, generation: prior.generation };
-      if (prior && (prior.state !== "erased" || !reopen)) throw new StalePartitionLeaseError();
+      const sameRoot = prior?.communityGeneration === global.generation;
+      if (prior && sameRoot && prior.state === "open") return { partition, generation: prior.generation };
+      // Reopening the community already paid its cleanup barrier. Only a private partition
+      // erased inside this same root still needs explicit reopening.
+      if (prior && (prior.state !== "erased" || (sameRoot && !reopen))) throw new StalePartitionLeaseError();
       const next = newLifecycle(partition, (prior?.revision ?? 0) + 1);
+      next.communityGeneration = global.generation;
       await tx.put("lifecycle", next);
       global.openedPartitions = true;
       await bump(tx, global);
@@ -559,6 +609,9 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
     return this.backend.run(false, async (tx) => {
       if (expectedCommunityGeneration !== undefined) checkCommunity(await root(tx), expectedCommunityGeneration);
       const state = await tx.get("lifecycle", [partition]);
+      if (expectedCommunityGeneration !== undefined && state?.communityGeneration !== expectedCommunityGeneration) {
+        return undefined;
+      }
       return state && publicState(state);
     });
   }
@@ -610,7 +663,11 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
       const start = pageStart(page, query, revision);
       return await collect(
         tx.scan("lifecycle", "", [], start?.key),
-        (row) => row.partition ? publicState(row) : undefined,
+        (row) =>
+          row.partition && (expectedCommunityGeneration === undefined ||
+              row.communityGeneration === expectedCommunityGeneration)
+            ? publicState(row)
+            : undefined,
         page,
         query,
         revision,
@@ -750,19 +807,17 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
     filters: ReturnType<typeof filterList>,
     after?: Key,
   ) {
-    if (!filters.length || filters.every((filter) => filter.limit === 0 || filter.search)) return;
+    const active = filters.filter((filter) => filter.limit !== 0 && !filter.search);
+    if (!active.length) return;
     const p = scope.partition;
-    const only = filters.length === 1 ? filters[0] : undefined;
-    const chosen = only &&
-      Object.entries(only).find(([key, value]) =>
-        (key.startsWith("#") || key.startsWith("&")) && Array.isArray(value) && value.length === 1 &&
-        (!key.startsWith("#") ||
-          !(Reflect.get(only, `&${key.slice(1)}`) as string[] | undefined)?.includes(String(value[0])))
-      );
-    const [index, prefix]: [string, Key] = scope.order === "protocol"
+    const only = active.length === 1 ? active[0] : undefined;
+    const chosen = commonTagSeek(active);
+    const protocol = scope.order === "protocol";
+    const boundary = protocolBoundary(scope);
+    const [index, prefix]: [string, Key] = chosen
+      ? [protocol ? "chronologicalTags" : "tags", [p, ...chosen]]
+      : protocol
       ? ["chronological", [p]]
-      : chosen
-      ? ["tags", [p, chosen[0].slice(1), (chosen[1] as string[])[0]]]
       : only?.authors?.length === 1
       ? ["author", [p, only.authors[0]]]
       : only?.kinds?.length === 1
@@ -774,8 +829,11 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
       if (ids.length === 1) {
         const row = await tx.get("rumors", [p, ids[0]]);
         if (!row) return;
-        const key = scope.order === "protocol" ? row.chronological : row.order;
-        if (!after || compareKey(key, after) > 0) yield { key, row };
+        const key = protocol ? row.chronological : row.order;
+        if (
+          (!after || compareKey(key, after) > 0) &&
+          (!boundary || compareKey(key, [p, ...boundary]) > 0)
+        ) yield { key, row };
         return;
       }
     }
@@ -785,8 +843,12 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
     const since = filters.every((filter) => filter.since !== undefined)
       ? Math.min(...filters.map((filter) => filter.since!))
       : undefined;
-    const bounded = scope.order !== "protocol";
-    const lower = bounded && until !== undefined ? [...prefix, -until] : undefined;
+    const bounded = !protocol;
+    const lower = boundary
+      ? [...prefix, ...boundary]
+      : bounded && until !== undefined
+      ? [...prefix, -until]
+      : undefined;
     const start = lower && (!after || compareKey(after, lower) < 0) ? lower : after;
     for await (const entry of tx.scan("rumors", index, prefix, start)) {
       if (bounded && since !== undefined && entry.row.value.created_at < since) break;
@@ -797,6 +859,7 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
   /** Read deduplicated rumors in NIP-01 order, or the requested CORD millisecond order. */
   rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page): Promise<PageResult<Rumor>> {
     const list = filterList(filters);
+    protocolBoundary(scope);
     const query = binding("rumors", this.identity, scope, list);
     return this.backend.run(false, async (tx) => {
       const state = await checked(tx, scope);
@@ -831,10 +894,12 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
   /** Count the union of filtered rumors; selective native counts skip payloads, and fallback yields between batches. */
   async count(filters: EnvelopeFilters, scope: EnvelopeScope): Promise<number> {
     const list = filterList(filters);
+    protocolBoundary(scope);
     const filter = list.length === 1 ? list[0] : undefined;
     if (
       filter && !scope.source && scope.planeType === undefined && scope.channelId === undefined &&
-      scope.epoch === undefined && scope.disposition === undefined && scope.hasHeldSource === undefined
+      scope.epoch === undefined && scope.disposition === undefined && scope.hasHeldSource === undefined &&
+      scope.beforeProtocol === undefined
     ) {
       const p = scope.partition;
       const restrictions = Object.entries(filter).filter(([key, value]) => key !== "limit" && value !== undefined);
@@ -1090,6 +1155,17 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
       projection.admittedHistory ??= row.value.projection.admittedHistory ??
         (projection.disposition === "history" || undefined);
       projection.sourceAdmissions ??= row.value.projection.sourceAdmissions;
+      // An effect-only admission is evidence of how this source was originally admitted.
+      // A newer visibility pass, including unban, may not turn it into ordinary content.
+      const restricted = row.value.projection.sourceAdmissions?.filter(({ effectOnly }) => effectOnly !== undefined);
+      if (restricted?.length && projection.sourceAdmissions) {
+        const bySource = new Map(projection.sourceAdmissions.map((source) => [source.sourceKey, source]));
+        for (const previous of restricted) {
+          const updated = bySource.get(previous.sourceKey);
+          bySource.set(previous.sourceKey, updated ? { ...updated, effectOnly: previous.effectOnly } : previous);
+        }
+        projection.sourceAdmissions = [...bySource.values()];
+      }
       if (
         projection.sourceAdmissions?.some((admission) =>
           !row.value.sources.some((source) => sourceKey(source) === admission.sourceKey)

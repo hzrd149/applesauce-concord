@@ -16,6 +16,7 @@ import {
   StalePartitionLeaseError,
 } from "../database.ts";
 import { decodedFromEnvelope, sourceKey } from "../evidence.ts";
+import { ConcordEnvelopeStore } from "../store.ts";
 
 /** Common trusted-input fixture. Signature verification is performed by ingress, not these adapters. */
 export function fixture(
@@ -159,6 +160,59 @@ export function envelopeDatabaseConformance(name: string, create: () => ConcordE
         .toBeInstanceOf(TypeError);
       expect(await db.count({}, lease)).toBe(0);
     });
+
+    scoped(
+      "persists effect-only admission across observation merges and later visibility repairs",
+      async (db, lease) => {
+        const event = fixture(lease.partition, 1);
+        const deletion = { ...event, rumor: { ...event.rumor, kind: 5 } };
+        const alternate = { ...deletion.sources[0], rootId: "alternate" };
+        const key = sourceKey(deletion.sources[0]);
+        await db.transition({
+          put: [deletion],
+          mark: [{
+            wrapId: deletion.wrapId,
+            expectedRevision: 0,
+            projection: {
+              disposition: "hidden",
+              judgmentRevision: 1,
+              sourceAdmissions: [{ sourceKey: key, disposition: "hidden", effectOnly: "pin-self-scrub" }],
+            },
+          }],
+        }, lease);
+        await db.put([{ ...deletion, sources: [...deletion.sources, alternate] }], lease);
+        // A later policy projection must not turn the originally restricted source into ordinary history.
+        await db.mark(
+          [deletion.wrapId],
+          {
+            disposition: "history",
+            judgmentRevision: 2,
+            sourceAdmissions: [{ sourceKey: key, disposition: "history" }],
+          },
+          lease,
+          1,
+        );
+        expect((await db.envelopes({}, lease, { limit: 1 })).rows[0].projection.sourceAdmissions?.[0])
+          .toMatchObject({ sourceKey: key, effectOnly: "pin-self-scrub" });
+        await db.mark(
+          [deletion.wrapId],
+          {
+            disposition: "history",
+            judgmentRevision: 3,
+            sourceAdmissions: [{ sourceKey: sourceKey(alternate), disposition: "history" }],
+          },
+          lease,
+          2,
+        );
+        const rows = (await db.envelopes({}, lease, { limit: 1 })).rows;
+        expect(rows[0].projection.sourceAdmissions?.find((entry) => entry.sourceKey === key))
+          .toMatchObject({ effectOnly: "pin-self-scrub" });
+        expect(
+          rows[0].projection.sourceAdmissions?.find((entry) => entry.sourceKey === sourceKey(alternate))?.effectOnly,
+        )
+          .toBeUndefined();
+      },
+    );
 
     scoped("finds held-source repairs even when another source keeps the wrap visible", async (db, lease) => {
       const envelope = fixture(lease.partition, 1);
@@ -459,6 +513,52 @@ export function envelopeDatabaseConformance(name: string, create: () => ConcordE
         expect(await db.count({}, unrelated)).toBe(1);
       } finally {
         await eraser.close();
+      }
+    });
+
+    scoped("gives a fresh store normal access to old child names only after a whole-community erase and reopen", async (
+      db,
+      lease,
+      open,
+    ) => {
+      const peer = open("account", "community");
+      const oldStore = new ConcordEnvelopeStore(db);
+      let fresh: ConcordEnvelopeStore | undefined;
+      try {
+        const old = await oldStore.partition(lease.partition);
+        const root = await db.communityState();
+        const other = await oldStore.partition("control");
+        const wrap = fixture(lease.partition, 1);
+        await db.put([wrap], old.lease);
+        await db.setCheckpoint("retired", true, old.lease);
+
+        // Erasing inside a still-open community does not grant implicit access to a fresh private lease.
+        await peer.closePartition(old.lease);
+        await peer.erasePartition(old.lease);
+        await expect(oldStore.partition(lease.partition)).rejects.toThrow();
+        await peer.closeCommunity(root.generation);
+        await expect(peer.reopenCommunity(root.generation)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+        await peer.drop(root.generation);
+        const nextRoot = await peer.reopenCommunity(root.generation);
+        expect(nextRoot).not.toBe(root.generation);
+        expect(await peer.partitionState(lease.partition, nextRoot)).toBeUndefined();
+        expect((await peer.partitions({ limit: 5 }, nextRoot)).rows).toEqual([]);
+
+        fresh = new ConcordEnvelopeStore(peer);
+        const next = await fresh.partition(lease.partition);
+        const nextControl = await fresh.partition("control");
+        expect(next.lease.generation).not.toBe(old.lease.generation);
+        expect(nextControl.lease.generation).not.toBe(other.lease.generation);
+        expect((await next.page({}, { limit: 5 })).rows).toEqual([]);
+        expect(await next.checkpoint("retired")).toBeUndefined();
+        await expect(oldStore.partition(lease.partition)).rejects.toThrow();
+        await expect(db.put([wrap], old.lease)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+        await expect(db.setCheckpoint("retired", false, old.lease)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+      } finally {
+        oldStore.dispose();
+        fresh?.dispose();
+        await Promise.all([oldStore.drain(), fresh?.drain()]);
+        await peer.close();
       }
     });
   });
