@@ -1,0 +1,352 @@
+import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
+import type { Observable } from "rxjs";
+import type { PlaneInfo } from "../../../helpers/keys.ts";
+import type { DecodedEvent } from "../../../types.ts";
+
+/** Verified, public provenance. A root identity is a public fingerprint, never the root secret. */
+export interface EnvelopeSource {
+  rootId: string;
+  rootEpoch: number;
+  controlAddress: string;
+  branch?: string;
+  readAddress?: string;
+  readEpoch?: number;
+  beforeMs?: number;
+}
+
+/** A relay returning a wrap and accepting a publication are different facts. */
+export interface EnvelopeRelay {
+  url: string;
+  type: "returned" | "published";
+}
+
+/** Public descriptor only; no conversation keys, including nested writer read keys. */
+export type EnvelopePlane = Pick<PlaneInfo, "type" | "channelId" | "epoch" | "writerEpoch" | "readAddress">;
+/** Mutable visibility cache, not permission to display. */
+export type EnvelopeDisposition = "pending" | "history" | "held" | "hidden";
+/** Persisted admission history and revisioned judgment. */
+export interface EnvelopeProjection {
+  disposition: EnvelopeDisposition;
+  judgmentRevision: number;
+  admittedHistory?: boolean;
+  silent?: boolean;
+  sourceAdmissions?: readonly {
+    sourceKey: string;
+    disposition: EnvelopeDisposition;
+    admittedHistory?: boolean;
+    silent?: boolean;
+    admissionPolicy?: string;
+  }[];
+}
+
+/** A verified durable wrap and its evidence. Callers authenticate before passing it to storage. */
+export interface Envelope {
+  partition: string;
+  wrapId: string;
+  wrapKind: 1059;
+  wrapAddress: string;
+  wrapCreatedAt: number;
+  wrap: NostrEvent;
+  seal: NostrEvent;
+  sealKind: number;
+  rumor: Rumor;
+  rumorId: string;
+  author: string;
+  ms: number;
+  expiresAt?: number;
+  receivedAt: number;
+  size: number;
+  plane: EnvelopePlane;
+  readSource?: DecodedEvent["readSource"];
+  sources: readonly EnvelopeSource[];
+  relays: readonly EnvelopeRelay[];
+}
+
+/** Evidence with the separate mutable projection attached. */
+export interface StoredEnvelope extends Envelope {
+  projection: EnvelopeProjection;
+  sourceRevision: number;
+}
+
+/** An opaque generation token for a partition in one account/community database. */
+export interface PartitionLease {
+  partition: string;
+  generation: string;
+}
+
+/** Durable lifecycle record; erased generations cannot be reopened in place. */
+export interface PartitionState extends PartitionLease {
+  state: "open" | "closing" | "erased";
+  revision: number;
+}
+
+/** Durable fence for account-level community removal and rejoin. */
+export interface CommunityStorageState {
+  generation: string;
+  state: PartitionState["state"];
+  /** This generation has not opened any content partition. */
+  vacant: boolean;
+}
+
+/** Identity of the account/community owning all partitions. */
+export interface EnvelopeDatabaseIdentity {
+  accountPubkey: string;
+  communityId: string;
+}
+
+/** Bounded reads are partition-local and optionally narrowed by verified provenance. */
+export interface EnvelopeScope {
+  partition: string;
+  generation?: string;
+  communityGeneration?: string;
+  planeType?: EnvelopePlane["type"];
+  channelId?: string;
+  epoch?: number;
+  source?: EnvelopeSource;
+  disposition?: EnvelopeDisposition;
+  /** Include/exclude envelopes with a held source, even when another source keeps the same wrap in history. */
+  hasHeldSource?: boolean;
+  /** `protocol` uses CORD millisecond ordering instead of NIP-01 seconds. */
+  order?: "nip01" | "protocol";
+}
+
+/** Select envelope rows (not distinct rumors); all supplied clauses intersect. */
+export interface EnvelopeQuery {
+  wrapIds?: readonly string[];
+  rumorId?: string;
+  wrapAddress?: string;
+  author?: string;
+  minMs?: number;
+  maxMs?: number;
+  expiresBy?: number;
+  beforeRevision?: number;
+  /** Restrict to insertions after this partition revision; selects insertion order instead of wrap time. */
+  addedAfterRevision?: number;
+  /** Include insertions through this partition revision. */
+  addedThroughRevision?: number;
+}
+
+/** Bounded keyset page. A cursor binds query, scope, ordering, and observed database revision. */
+export interface Page {
+  limit: number;
+  cursor?: string;
+  /** Maximum serialized scan payload per transaction. A single larger candidate fails explicitly. */
+  maxBytes?: number;
+  /** Continue the original insertion boundary despite writes; `changed` means replay/reconciliation is still owed. */
+  consistency?: "strict" | "reconcile";
+}
+
+/** A partial scan may return zero rows and still have a continuation. */
+export interface PageResult<T> {
+  rows: T[];
+  cursor?: string;
+  revision: number;
+  changed?: boolean;
+  /** Original snapshot boundary for this envelope page sequence. */
+  boundaryRevision?: number;
+  /** Last insertion revision currently committed in this partition. */
+  insertionRevision?: number;
+}
+
+/** Long tags (e.g. `#channel`) use the same matching rules as single-letter tags. */
+export type EnvelopeFilters = Filter | readonly Filter[];
+/** Group selectors for raw `latest`, not authority folds. */
+export type EnvelopeGroup = "author" | `#${string}`;
+/** Latest raw rumor for one group. */
+export interface LatestRumor {
+  group: string;
+  rumor: Rumor;
+}
+
+/** Bounded accounting by channel (and optionally author). */
+export interface HeldTotals {
+  channelId: string;
+  author?: string;
+  count: number;
+  bytes: number;
+}
+
+/** Durable state for a bounded take-back scan and its checkpoint. */
+export interface TakeBackScan {
+  type: "scan";
+  id: string;
+  revision: number;
+  earliestMs: number;
+  channelId: string;
+  cursor?: string;
+  complete?: boolean;
+  authorityBaseline?: unknown;
+}
+
+/** Durable obligation for one original wrap/source and trigger. */
+export interface TakeBackObligation {
+  type: "wrap";
+  id: string;
+  revision: number;
+  triggerId: string;
+  wrapId: string;
+  source: EnvelopeSource;
+  wrapAddress: string;
+  writerEpoch?: number;
+  admittedHistory: boolean;
+  requestedRelays?: readonly string[];
+  relayProgress?: Readonly<Record<string, "returned" | "eose" | "incomplete">>;
+  outcome?: "held" | "history" | "let-go";
+  reason?: "capacity" | "own-post" | "missing-key" | "everywhere-absent";
+}
+
+/** Persisted record changed together with admission and scan progress. */
+export type TakeBackRecord = TakeBackScan | TakeBackObligation;
+/** Expected revision `null` requires absence; updates never implicitly overwrite a newer trigger. */
+export interface TakeBackUpdate {
+  id: string;
+  expectedRevision: number | null;
+  /** Compare the whole previous record when updating progress within one trigger revision. */
+  expectedRecord?: TakeBackRecord;
+  record?: TakeBackRecord;
+}
+
+/** Atomic retention update. Held admission can evict across partitions with explicit matching leases. */
+export interface RetentionTransition {
+  /** Optional CAS for decisions depending on the complete relation set, rather than one exact wrap. */
+  expectedPartitionRevision?: number;
+  put?: readonly Envelope[];
+  mark?: readonly {
+    wrapId: string;
+    projection: EnvelopeProjection;
+    expectedRevision: number;
+    expectedSourceRevision?: number;
+  }[];
+  remove?: readonly string[];
+  takeBack?: readonly TakeBackUpdate[];
+  evictionLeases?: readonly PartitionLease[];
+  /** If the target would be evicted, preserve history and apply only the explicit capacity obligation, if supplied. */
+  preserveHistoryOnOverflow?: boolean;
+  /** Atomically commit this terminal obligation update instead when the target cannot be held. */
+  capacityTakeBack?: readonly TakeBackUpdate[];
+  /** Test whether the supplied existing wraps could be held, without holding them or evicting any rows. */
+  probeHold?: readonly string[];
+  /** The judgment clock (Unix milliseconds); defaults to the current clock. */
+  nowMs?: number;
+}
+
+/** A committed retention operation, or a non-mutating capacity result. */
+export type TransitionResult =
+  | { status: "applied"; evicted: readonly { partition: string; wrapId: string }[] }
+  | { status: "capacity" };
+
+/** Database invalidation; an omitted partition invalidates every scope. */
+export interface EnvelopeChange {
+  partition?: string;
+  type: "inserted" | "updated" | "removed" | "reset";
+  wrapIds?: readonly string[];
+  /** False for relay-only and visibility-cache changes; absent means consumers must conservatively invalidate. */
+  evidenceChanged?: boolean;
+  /** Bounded exact provenance hint, when all affected sources fit. */
+  sourceKeys?: readonly string[];
+  wrapAddress?: string;
+}
+
+/** Retry or restart the bounded scan rather than silently skipping concurrent changes. */
+export class StaleEnvelopeCursorError extends Error {
+  /** Create a stale-cursor failure. */
+  constructor() {
+    super("Envelope scope changed during pagination; restart from a new boundary");
+    this.name = "StaleEnvelopeCursorError";
+  }
+}
+
+/** The generation does not own the requested partition anymore. */
+export class StalePartitionLeaseError extends Error {
+  /** Create a stale-generation failure. */
+  constructor() {
+    super("Envelope partition is closed or its generation changed");
+    this.name = "StalePartitionLeaseError";
+  }
+}
+
+/** A revision, source association or caller-provided lease guard changed before commit. */
+export class EnvelopeConflictError extends Error {
+  /** Create a non-mutating conditional conflict. */
+  constructor(message: string) {
+    super(message);
+    this.name = "EnvelopeConflictError";
+  }
+}
+
+/** Driver cannot establish whether an accepted mutation committed; its connection requires recovery. */
+export class EnvelopeOperationUnknownError extends Error {
+  /** Preserve the underlying driver failure as an optional cause. */
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "EnvelopeOperationUnknownError";
+  }
+}
+
+/** A page cannot advance within its byte budget without skipping a candidate. */
+export class EnvelopePageBudgetError extends Error {
+  /** Create a byte-budget failure that preserves the previous cursor. */
+  constructor() {
+    super("Envelope page candidate exceeds its scan byte budget");
+    this.name = "EnvelopePageBudgetError";
+  }
+}
+
+/** Shared transactional contract for an account/community database. */
+export interface ConcordEnvelopeDatabase {
+  readonly volatile?: boolean;
+  readonly identity?: EnvelopeDatabaseIdentity;
+  readonly changes$: Observable<EnvelopeChange>;
+  communityState(): Promise<CommunityStorageState>;
+  closeCommunity(expectedGeneration: string): Promise<void>;
+  reopenCommunity(expectedGeneration: string): Promise<string>;
+  /** Open an unseen partition or get the current open generation. Reopening erased data is explicit. */
+  openPartition(partition: string, reopen?: boolean, expectedCommunityGeneration?: string): Promise<PartitionLease>;
+  partitionState(partition: string, expectedCommunityGeneration?: string): Promise<PartitionState | undefined>;
+  closePartition(lease: PartitionLease): Promise<void>;
+  /** Remove only this closed generation's content, preserving its fence and checkpoint lifecycle. */
+  erasePartition(lease: PartitionLease): Promise<void>;
+  partitions(page: Page, expectedCommunityGeneration?: string): Promise<PageResult<PartitionState>>;
+  put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void>;
+  has(wrapIds: readonly string[], scope: EnvelopeScope): Promise<ReadonlySet<string>>;
+  rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page): Promise<PageResult<Rumor>>;
+  envelopes(query: EnvelopeQuery, scope: EnvelopeScope, page: Page): Promise<PageResult<StoredEnvelope>>;
+  latest(
+    filters: EnvelopeFilters,
+    scope: EnvelopeScope,
+    group: EnvelopeGroup,
+    page: Page,
+  ): Promise<PageResult<LatestRumor>>;
+  count(filters: EnvelopeFilters, scope: EnvelopeScope): Promise<number>;
+  held(scope: EnvelopeScope, page: Page, byAuthor?: boolean): Promise<PageResult<HeldTotals>>;
+  mark(
+    wrapIds: readonly string[],
+    projection: EnvelopeProjection,
+    lease: PartitionLease,
+    expectedRevision: number,
+  ): Promise<boolean>;
+  transition(
+    change: RetentionTransition,
+    lease: PartitionLease,
+    stillCurrent?: () => boolean,
+  ): Promise<TransitionResult>;
+  remove(wrapIds: readonly string[], lease: PartitionLease): Promise<number>;
+  takeBack(
+    scope: EnvelopeScope,
+    page: Page,
+    query?: { id?: string; prefix?: string },
+  ): Promise<PageResult<TakeBackRecord>>;
+  checkpoint<T>(name: string, scope: EnvelopeScope): Promise<T | undefined>;
+  setCheckpoint(name: string, value: unknown, lease: PartitionLease): Promise<void>;
+  /** Fence and erase database content, not the physical schema or lifecycle fence. */
+  drop(expectedGeneration?: string): Promise<void>;
+  /** Release this connection without erasing content. Only the owner calls this. */
+  close(): Promise<void>;
+}
+
+/** Isolate all content, lifecycle metadata and invalidations by both identity components. */
+export type ConcordEnvelopeDatabaseFactory = (
+  accountPubkey: string,
+  communityId: string,
+) => ConcordEnvelopeDatabase;

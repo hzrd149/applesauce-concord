@@ -1,0 +1,680 @@
+import type { Rumor } from "applesauce-core/helpers/event";
+import { expect } from "@std/expect";
+import { describe, it } from "@std/testing/bdd";
+import { FakeTime } from "@std/testing/time";
+import { filter, firstValueFrom, take } from "rxjs";
+import {
+  type CommunityStorageState,
+  type Envelope,
+  type EnvelopeFilters,
+  EnvelopeOperationUnknownError,
+  type EnvelopeScope,
+  type Page,
+  type PageResult,
+  type PartitionLease,
+  StalePartitionLeaseError,
+} from "../database.ts";
+import { createMemoryEnvelopeDatabaseFactory, MemoryEnvelopeDatabase } from "../memory/database.ts";
+import { valueBytes } from "../query.ts";
+import { ConcordEnvelopeStore, type EnvelopeHydration } from "../store.ts";
+import { fixture } from "./conformance.ts";
+
+function gate(): { promise: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { promise, open };
+}
+
+const budget = { limit: 2, maxRows: 2, maxBytes: 16_384 };
+
+describe("ConcordEnvelopeStore", () => {
+  it("emits pending evidence while hydration waits, then removes it on known failure", async () => {
+    const readArrived = gate();
+    const resumeRead = gate();
+    const writeArrived = gate();
+    const resumeWrite = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page): Promise<PageResult<Rumor>> {
+        readArrived.open();
+        await resumeRead.promise;
+        return super.rumors(filters, scope, page);
+      }
+      override async put(): Promise<void> {
+        writeArrived.open();
+        await resumeWrite.promise;
+        throw new Error("rollback");
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("channels");
+    const rows: string[][] = [];
+    const status: EnvelopeHydration[] = [];
+    const sub = partition.window$({}, budget).subscribe((value) => rows.push(value.map(({ id }) => id)));
+    const coverage = partition.hydration$({}, budget).subscribe((value) => status.push(value));
+    try {
+      expect(rows).toEqual([[]]);
+      expect(status.at(-1)?.status).toEqual("provisional");
+      await readArrived.promise;
+      const candidate = fixture("channels", 1);
+      const result = partition.add(candidate);
+      expect(rows.at(-1)).toEqual([candidate.rumorId]);
+      await writeArrived.promise;
+      resumeWrite.open();
+      expect((await result).status).toEqual("rejected");
+      expect(rows.at(-1)).toEqual([]);
+      resumeRead.open();
+      await store.drain();
+      expect(status.at(-1)).toMatchObject({ status: "incomplete", reason: "write" });
+    } finally {
+      sub.unsubscribe();
+      coverage.unsubscribe();
+      store.dispose();
+      resumeRead.open();
+      resumeWrite.open();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("quarantines timed-out writes and leaves reserved authority capacity available", async () => {
+    const started = gate();
+    const finish = gate();
+    const calls: string[] = [];
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        calls.push(lease.partition);
+        if (lease.partition === "channels") {
+          started.open();
+          await finish.promise;
+        }
+        return super.put(envelopes, lease);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db, { concurrency: 2, maxOperations: 2 });
+    try {
+      const channels = await store.partition("channels");
+      const authority = await store.partition("control");
+      const write = channels.add(fixture("channels", 1), { timeoutMs: 20 });
+      await started.promise;
+      const timeout = await write;
+      expect(timeout.status).toBe("unknown");
+      expect((await channels.add(fixture("channels", 2))).status).toBe("rejected");
+      expect(await store.drain(Date.now())).toEqual({ status: "incomplete", outstanding: [timeout.operationId] });
+      expect((await authority.add(fixture("control", 3), { priority: "authority" })).status).toBe("durable");
+      expect(calls).toEqual(["channels", "control"]);
+      finish.open();
+      expect(await store.drain()).toEqual({ status: "settled" });
+      expect(await channels.count({})).toEqual(1);
+    } finally {
+      store.dispose();
+      finish.open();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("keeps a terminal adapter-unknown result fenced until the adapter and store are replaced", async () => {
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        if (lease.partition === "channels") throw new EnvelopeOperationUnknownError("commit status lost");
+        return super.put(envelopes, lease);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db, { concurrency: 2, maxOperations: 2 });
+    try {
+      const partition = await store.partition("channels");
+      const control = await store.partition("control");
+      const unknown = await partition.add(fixture("channels", 1));
+      expect(unknown.status).toBe("unknown");
+      expect((await partition.add(fixture("channels", 2))).status).toBe("rejected");
+      expect((await control.add(fixture("control", 3), { priority: "authority" })).status).toBe("durable");
+      expect(await store.drain(Date.now())).toEqual({ status: "incomplete", outstanding: [unknown.operationId] });
+      store.dispose();
+      expect(await store.drain(Date.now())).toEqual({ status: "incomplete", outstanding: [unknown.operationId] });
+    } finally {
+      store.dispose();
+      await db.close();
+    }
+  });
+
+  it("releases the view slot on last unsubscribe without canceling an accepted write", async () => {
+    const slowRead = gate();
+    const release = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page): Promise<PageResult<Rumor>> {
+        if (scope.partition === "first") {
+          slowRead.open();
+          await release.promise;
+        }
+        return super.rumors(filters, scope, page);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db, { maxViews: 1 });
+    const first = await store.partition("first");
+    const second = await store.partition("second");
+    const sub = first.window$({}, budget).subscribe();
+    try {
+      await slowRead.promise;
+      const denied = await firstValueFrom(second.hydration$({}, budget));
+      expect(denied).toMatchObject({ status: "incomplete", reason: "budget" });
+      const write = first.add(fixture("first", 1));
+      sub.unsubscribe();
+      const complete = await firstValueFrom(
+        second.hydration$({}, budget).pipe(filter(({ status }) => status === "ready")),
+      );
+      expect(complete.status).toBe("ready");
+      expect((await write).status).toBe("durable");
+      expect(await first.count({})).toBe(1);
+      expect((await store.drain(Date.now())).status).toBe("incomplete");
+    } finally {
+      sub.unsubscribe();
+      release.open();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("rechecks the retention proof when a queued transition reaches storage", async () => {
+    const held = gate();
+    const release = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        held.open();
+        await release.promise;
+        return super.put(envelopes, lease);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("channels");
+    try {
+      const first = partition.add(fixture("channels", 1));
+      await held.promise;
+      let current = true;
+      const transition = expect(partition.transition({ put: [fixture("channels", 2)] }, {
+        stillCurrent: () => current,
+      })).rejects.toThrow("Retention proof changed");
+      current = false;
+      release.open();
+      expect((await first).status).toBe("durable");
+      await transition;
+      expect(await partition.count({})).toBe(1);
+    } finally {
+      release.open();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("cancels queued and in-flight reads on disposal without losing ownership of accepted mutations", async () => {
+    const writeStarted = gate();
+    const readStarted = gate();
+    const releaseWrite = gate();
+    const heldRead = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        writeStarted.open();
+        await releaseWrite.promise;
+        return super.put(envelopes, lease);
+      }
+      override async rumors(): Promise<PageResult<Rumor>> {
+        readStarted.open();
+        // The adapter provides no cancellation. Until it settles it still occupies a slot.
+        await heldRead.promise;
+        return { rows: [], revision: 0 };
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db, { concurrency: 2, reservedAuthorityConcurrency: 0 });
+    const partition = await store.partition("channels");
+    try {
+      const first = partition.add(fixture("channels", 1));
+      await writeStarted.promise;
+      const second = partition.add(fixture("channels", 2));
+      let completed = false;
+      const sub = partition.window$({}, budget).subscribe({ complete: () => completed = true });
+      await readStarted.promise;
+      const queuedRead = partition.page({}, { limit: 1 });
+      const rejected = expect(queuedRead).rejects.toThrow("disposed");
+      store.dispose();
+      await rejected;
+      expect(completed).toBe(true);
+      expect(sub.closed).toBe(true);
+      expect((await store.drain(Date.now())).status).toBe("incomplete");
+      releaseWrite.open();
+      expect((await first).status).toBe("durable");
+      expect((await second).status).toBe("durable");
+      expect((await store.drain(Date.now())).status).toBe("incomplete");
+      expect(await db.count({}, partition.lease)).toBe(2);
+      heldRead.open();
+      expect(await store.drain()).toEqual({ status: "settled" });
+    } finally {
+      store.dispose();
+      releaseWrite.open();
+      heldRead.open();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("binds at construction and cannot acquire or read a replacement generation", async () => {
+    const factory = createMemoryEnvelopeDatabaseFactory();
+    const db = factory("account", "community");
+    const peer = factory("account", "community");
+    let bindings = 0;
+    const getState = db.communityState.bind(db);
+    db.communityState = (): Promise<CommunityStorageState> => {
+      bindings++;
+      return getState();
+    };
+    const stale = new ConcordEnvelopeStore(db);
+    expect(bindings).toBe(1);
+    const old = await peer.communityState();
+    await peer.drop(old.generation);
+    const fresh = await peer.reopenCommunity(old.generation);
+    const replacement = await peer.openPartition("channels", true, fresh);
+    try {
+      await expect(stale.partition("channels", true)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+      await expect(stale.page({}, { partition: "channels" }, { limit: 1 })).rejects.toBeInstanceOf(
+        StalePartitionLeaseError,
+      );
+      expect((await stale.add(fixture("channels", 1))).status).toBe("rejected");
+      expect(await peer.count({}, replacement)).toBe(0);
+      expect(bindings).toBe(1);
+    } finally {
+      stale.dispose();
+      await stale.drain();
+      await Promise.all([db.close(), peer.close()]);
+    }
+  });
+
+  it("cannot resurrect a partition when an unknown write finishes after drop", async () => {
+    const entered = gate();
+    const release = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        entered.open();
+        await release.promise;
+        return super.put(envelopes, lease);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const abort = new AbortController();
+    const partition = await store.partition("channels");
+    const rows: string[][] = [];
+    const window = partition.window$({}, budget).subscribe((value) => rows.push(value.map(({ id }) => id)));
+    try {
+      const state = await db.communityState();
+      const candidate = fixture("channels", 1);
+      const result = partition.add(candidate, { signal: abort.signal });
+      await entered.promise;
+      abort.abort();
+      expect((await result).status).toBe("unknown");
+      expect(rows.at(-1)).toEqual([candidate.rumorId]);
+      await db.drop(state.generation);
+      expect(rows.at(-1)).toEqual([]);
+      const generation = await db.reopenCommunity(state.generation);
+      const fresh = await db.openPartition("channels", true, generation);
+      release.open();
+      expect(await store.drain()).toEqual({ status: "settled" });
+      expect(await db.count({}, fresh)).toBe(0);
+      expect(rows.at(-1)).toEqual([]);
+    } finally {
+      window.unsubscribe();
+      store.dispose();
+      release.open();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("returns actual mutation counts, refills removals, and caps rows and UTF-8 bytes", async () => {
+    const db = new MemoryEnvelopeDatabase();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("channels");
+    const a = fixture("channels", 1, { created: 101 });
+    const b = fixture("channels", 2, { created: 102 });
+    const c = fixture("channels", 3, { created: 103 });
+    c.rumor.content = "😀".repeat(256);
+    try {
+      await db.put([a, b, c], partition.lease);
+      const bounded = { ...budget, maxBytes: valueBytes([c.rumor]) };
+      const latest = await firstValueFrom(partition.window$({}, bounded).pipe(filter((rows) => rows.length > 0)));
+      expect(latest.map(({ id }) => id)).toEqual([c.rumorId]);
+      expect(valueBytes(latest)).toBeLessThanOrEqual(bounded.maxBytes);
+      const observed: string[][] = [];
+      const window = partition.window$({}, budget).subscribe((rows) => observed.push(rows.map(({ id }) => id)));
+      try {
+        await firstValueFrom(partition.hydration$({}, budget).pipe(filter(({ status }) => status === "ready")));
+        expect(observed.at(-1)).toEqual([c.rumorId, b.rumorId]);
+        expect(await partition.remove([c.wrapId, "absent"])).toBe(1);
+        expect(await partition.remove([c.wrapId])).toBe(0);
+        await firstValueFrom(partition.hydration$({}, budget).pipe(filter(({ status }) => status === "ready")));
+        expect(observed.at(-1)).toEqual([b.rumorId, a.rumorId]);
+      } finally {
+        window.unsubscribe();
+      }
+    } finally {
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("coalesces equivalent rewraps while preserving distinct source proof and detecting truncation", async () => {
+    const db = new MemoryEnvelopeDatabase();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("control");
+    const first = fixture("control", 1);
+    const later = { ...fixture("control", 2, { rumor: 1, wrapAt: 6 }), seal: first.seal };
+    const other = fixture("control", 3, {
+      rumor: 1,
+      source: { rootId: "branch", rootEpoch: 1, controlAddress: "else" },
+    });
+    try {
+      await db.put([first, later, other], partition.lease);
+      const seen: string[][] = [];
+      const scope = { maxRows: 2, maxBytes: 8192 };
+      const result = partition.residentEvidence$({}, scope).subscribe((rows) =>
+        seen.push(rows.map(({ wrapId }) => wrapId))
+      );
+      try {
+        await firstValueFrom(partition.evidenceHydration$({}, scope).pipe(filter(({ status }) => status === "ready")));
+        expect(seen.at(-1)).toEqual([later.wrapId, other.wrapId]);
+        const tiny = await firstValueFrom(
+          partition.evidenceHydration$({}, { ...scope, maxRows: 1 }).pipe(
+            filter(({ status }) => status === "incomplete"),
+          ),
+        );
+        expect(tiny).toMatchObject({ status: "incomplete", reason: "budget" });
+      } finally {
+        result.unsubscribe();
+      }
+    } finally {
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("restarts a cursor invalidated by a concurrent insertion and never calls a changed scan complete", async () => {
+    const continuation = gate();
+    const release = gate();
+    let heads = 0;
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page): Promise<PageResult<Rumor>> {
+        if (!page.cursor) heads++;
+        if (page.cursor) {
+          continuation.open();
+          await release.promise;
+        }
+        return super.rumors(filters, scope, { ...page, limit: 1 });
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("channels");
+    const seen: string[][] = [];
+    const first = fixture("channels", 1, { created: 101 });
+    const later = fixture("channels", 2, { created: 102 });
+    await db.put([first], partition.lease);
+    const resident = partition.resident$({}, { maxRows: 4, maxBytes: 8192 }).subscribe((rows) =>
+      seen.push(rows.map(({ id }) => id))
+    );
+    try {
+      await continuation.promise;
+      await db.put([later], partition.lease);
+      const ready = firstValueFrom(
+        partition.hydration$({}, { maxRows: 4, maxBytes: 8192 }).pipe(
+          filter(({ status }) => status === "ready"),
+          take(1),
+        ),
+      );
+      release.open();
+      await ready;
+      expect(heads).toBeGreaterThanOrEqual(2);
+      expect(seen.at(-1)).toEqual([later.rumorId, first.rumorId]);
+    } finally {
+      release.open();
+      resident.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("advances over empty sparse pages with an actual adapter byte cap and yields to authority", async () => {
+    const started = gate();
+    const release = gate();
+    let calls = 0;
+    let empty = 0;
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page): Promise<PageResult<Rumor>> {
+        calls++;
+        expect(page.maxBytes).toBe(600);
+        expect(page.limit).toBe(2);
+        if (calls === 1) {
+          started.open();
+          await release.promise;
+        }
+        const result = await super.rumors(filters, scope, page);
+        if (!result.rows.length && result.cursor) empty++;
+        expect(result.rows.length).toBeLessThanOrEqual(page.limit);
+        expect(valueBytes(result.rows)).toBeLessThanOrEqual(page.maxBytes!);
+        return result;
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db, { maxScanBytes: 600, concurrency: 2 });
+    const partition = await store.partition("channels");
+    const control = await store.partition("control");
+    try {
+      const rows = Array.from(
+        { length: 5 },
+        (_, i) => fixture("channels", i + 1, { created: 105 - i, channel: i === 4 ? "visible" : "skipped" }),
+      );
+      await db.put(rows, partition.lease);
+      const visible = firstValueFrom(
+        partition.window$({ "#channel": ["visible", "unindexed"] }, budget).pipe(filter((rows) => rows.length > 0)),
+      );
+      const hydration = firstValueFrom(
+        partition.hydration$({ "#channel": ["visible", "unindexed"] }, budget).pipe(
+          filter(({ status }) => status !== "provisional"),
+        ),
+      );
+      await started.promise;
+      expect((await control.add(fixture("control", 1), { priority: "authority" })).status).toBe("durable");
+      release.open();
+      expect(await hydration).toMatchObject({ status: "ready" });
+      expect((await visible).map(({ id }) => id)).toEqual([rows[4].rumorId]);
+      expect(calls).toBeGreaterThan(1);
+      expect(empty).toBeGreaterThan(0);
+    } finally {
+      release.open();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("advances the provisional head under insert churn without claiming stale readiness", async () => {
+    let next = 2;
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page): Promise<PageResult<Rumor>> {
+        const result = await super.rumors(filters, scope, page);
+        if (!page.cursor && next < 8) {
+          const n = next++;
+          await super.put([fixture("channels", n, { created: 100 + n })], lease);
+        }
+        return result;
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("channels");
+    const lease = partition.lease;
+    const first = fixture("channels", 1, { created: 101 });
+    const latest = fixture("channels", 7, { created: 107 });
+    const seen: string[] = [];
+    const scope = { ...budget, limit: 1 };
+    await db.put([first], lease);
+    const sub = partition.window$({}, scope).subscribe(([head]) => {
+      if (head) seen.push(head.id);
+    });
+    try {
+      const hydrated = await firstValueFrom(
+        partition.hydration$({}, scope).pipe(filter(({ status }) => status === "ready")),
+      );
+      expect(hydrated.status).toBe("ready");
+      expect(seen[0]).toBe(first.rumorId);
+      expect(seen.at(-1)).toBe(latest.rumorId);
+      expect(seen.length).toBeGreaterThan(2);
+    } finally {
+      sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("does not duplicate an acknowledged evidence emission or leak observer mutations into storage", async () => {
+    const db = new MemoryEnvelopeDatabase();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("control");
+    const candidate = fixture("control", 1);
+    const seen: string[] = [];
+    let complete = false;
+    const sub = partition.residentEvidence$({}, budget).subscribe({
+      next: ([row]) => {
+        if (!row) return;
+        seen.push(row.rumor.content);
+        // The asynchronous write must keep its private verified payload.
+        row.rumor.content = "subscriber drove this update";
+      },
+      complete: () => complete = true,
+    });
+    try {
+      const changes = partition.changes$.subscribe(() => {
+        if (complete) seen.push("late");
+      });
+      expect((await partition.add(candidate)).status).toBe("durable");
+      await firstValueFrom(partition.evidenceHydration$({}, budget).pipe(filter(({ status }) => status === "ready")));
+      expect(seen).toEqual([""]);
+      expect((await partition.envelopesOf(candidate.rumorId, { limit: 1 })).rows[0].rumor.content).toBe("");
+      store.dispose();
+      expect(complete && changes.closed).toBe(true);
+      await db.put([fixture("control", 2)], partition.lease);
+      expect(seen).toEqual([""]);
+    } finally {
+      sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("clears bootstrap, accepted write and drain timers with their original clocks", async () => {
+    const bootstrap = gate();
+    const arrived = gate();
+    const release = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async communityState(): Promise<CommunityStorageState> {
+        await bootstrap.promise;
+        return super.communityState();
+      }
+      override async put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        arrived.open();
+        await release.promise;
+        return super.put(envelopes, lease);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db); // Installs a real bootstrap timer.
+    try {
+      let partition;
+      {
+        using _time = new FakeTime();
+        bootstrap.open();
+        partition = await store.partition("control");
+      }
+      const write = partition.add(fixture("control", 1)); // Real work timer.
+      await arrived.promise;
+      const drain = store.drain(Date.now() + 5_000); // Real drain timer.
+      {
+        using _time = new FakeTime();
+        store.dispose();
+        release.open();
+        expect((await write).status).toBe("durable");
+        expect(await drain).toEqual({ status: "settled" });
+      }
+    } finally {
+      bootstrap.open();
+      release.open();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+
+    const other = new Adapter();
+    const otherStore = new ConcordEnvelopeStore(other);
+    try {
+      const partition = await otherStore.partition("control");
+      let write;
+      let drain;
+      {
+        using _time = new FakeTime();
+        write = partition.add(fixture("control", 2));
+        drain = otherStore.drain();
+        otherStore.dispose();
+        // Leave this turn before the adapter settles either timer.
+      }
+      expect((await write).status).toBe("durable");
+      expect(await drain).toEqual({ status: "settled" });
+    } finally {
+      otherStore.dispose();
+      await otherStore.drain();
+      await other.close();
+    }
+  });
+
+  it("pairs provisional evidence with its hydration at every emission", async () => {
+    const writeGate = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        await writeGate.promise;
+        return super.put(envelopes, lease);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("control");
+    const states: [string, number][] = [];
+    const view = partition.residentEvidenceView$({}, budget);
+    const sub = view.subscribe(({ rows, hydration }) => states.push([hydration.status, rows.length]));
+    try {
+      await firstValueFrom(view.pipe(filter(({ hydration }) => hydration.status === "ready")));
+      expect(states.at(-1)).toEqual(["ready", 0]);
+      const write = partition.add(fixture("control", 1));
+      expect(states.at(-1)).toEqual(["provisional", 1]);
+      writeGate.open();
+      expect((await write).status).toBe("durable");
+      await firstValueFrom(view.pipe(filter(({ hydration }) => hydration.status === "ready")));
+      expect(states.at(-1)).toEqual(["ready", 1]);
+    } finally {
+      writeGate.open();
+      sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+});

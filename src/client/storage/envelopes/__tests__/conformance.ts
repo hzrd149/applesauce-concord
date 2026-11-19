@@ -1,0 +1,429 @@
+import { expect } from "@std/expect";
+import { describe, it } from "@std/testing/bdd";
+import type {
+  ConcordEnvelopeDatabase,
+  ConcordEnvelopeDatabaseFactory,
+  Envelope,
+  EnvelopeSource,
+  Page,
+  PageResult,
+  PartitionLease,
+} from "../database.ts";
+import {
+  EnvelopeConflictError,
+  EnvelopePageBudgetError,
+  StaleEnvelopeCursorError,
+  StalePartitionLeaseError,
+} from "../database.ts";
+import { decodedFromEnvelope, sourceKey } from "../evidence.ts";
+
+/** Common trusted-input fixture. Signature verification is performed by ingress, not these adapters. */
+export function fixture(
+  partition: string,
+  n: number,
+  options: {
+    wrapAt?: number;
+    created?: number;
+    ms?: number;
+    rumor?: number;
+    source?: EnvelopeSource;
+    author?: string;
+    size?: number;
+    channel?: string;
+  } = {},
+): Envelope {
+  const author = options.author ?? "author";
+  const rumorId = `r${String(options.rumor ?? n).padStart(4, "0")}`;
+  const wrapId = `w${String(n).padStart(4, "0")}`;
+  const wrapCreatedAt = options.wrapAt ?? 5;
+  const channelId = options.channel ?? "chat";
+  const event = { pubkey: author, created_at: wrapCreatedAt, tags: [], content: "", sig: "test" };
+  return {
+    partition,
+    wrapId,
+    wrapKind: 1059,
+    wrapAddress: "address",
+    wrapCreatedAt,
+    wrap: { ...event, id: wrapId, pubkey: "address", kind: 1059 },
+    seal: { ...event, id: `s${n}`, kind: 13 },
+    sealKind: 13,
+    rumor: {
+      id: rumorId,
+      pubkey: author,
+      kind: 9,
+      tags: [["channel", channelId], ["other", "first"], ["other", "second"]],
+      content: "",
+      created_at: options.created ?? 10,
+    },
+    rumorId,
+    author,
+    ms: options.ms ?? 10_001,
+    receivedAt: 11_000,
+    size: options.size ?? 500,
+    plane: { type: "channel", channelId, epoch: 2 },
+    sources: [options.source ?? { rootId: "root", rootEpoch: 1, controlAddress: "control" }],
+    relays: [{ url: "wss://one.example", type: "returned" }],
+  };
+}
+
+async function pages<T>(query: (page: Page) => Promise<PageResult<T>>, limit = 2): Promise<T[]> {
+  const result: T[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await query({ limit, cursor });
+    expect(page.rows.length).toBeLessThanOrEqual(limit);
+    result.push(...page.rows);
+    cursor = page.cursor;
+  } while (cursor);
+  return result;
+}
+
+/** Run shared adapter behavioral tests with an isolated factory per case. */
+export function envelopeDatabaseConformance(name: string, create: () => ConcordEnvelopeDatabaseFactory): void {
+  describe(`${name} envelope database conformance`, () => {
+    function scoped(
+      label: string,
+      run: (db: ConcordEnvelopeDatabase, lease: PartitionLease, open: ConcordEnvelopeDatabaseFactory) => Promise<void>,
+    ): void {
+      it(label, async () => {
+        const open = create();
+        const db = open("account", "community");
+        try {
+          await run(db, await db.openPartition("channel:one"), open);
+        } finally {
+          await db.close();
+        }
+      });
+    }
+
+    scoped(
+      "atomically merges observations, preserves immutable evidence, and keeps rumor relations partition-local",
+      async (db, lease) => {
+        const a = fixture(lease.partition, 1, {
+          source: {
+            rootId: "root",
+            rootEpoch: 1,
+            controlAddress: "control",
+            readAddress: "read",
+            readEpoch: 7,
+          },
+        });
+        const b = fixture(lease.partition, 2, { rumor: 1 });
+        const alt = { ...a.sources[0], controlAddress: "other-control", readAddress: undefined, readEpoch: undefined };
+        const narrower = { ...a.sources[0], beforeMs: 1234 };
+        await db.put([a, b], lease);
+        await db.mark([a.wrapId], { disposition: "history", judgmentRevision: 1 }, lease, 0);
+        await db.put([{
+          ...a,
+          receivedAt: 99_000,
+          sources: [narrower, alt],
+          relays: [
+            ...a.relays,
+            { url: "wss://one.example", type: "published" },
+          ],
+        }], lease);
+        await db.put([a], lease);
+        const rows = await pages((page) => db.envelopes({ rumorId: a.rumorId }, lease, page), 1);
+        expect(rows.map((row) => row.wrapId)).toEqual([a.wrapId, b.wrapId]);
+        expect(rows[0].receivedAt).toBe(a.receivedAt);
+        expect(rows[0].projection.disposition).toBe("history");
+        expect(rows[0].relays.map((relay) => relay.type)).toEqual(["returned", "published"]);
+        expect(rows[0].sources).toEqual([narrower, alt]);
+        expect(rows[0].sourceRevision).toBe(1);
+        expect(decodedFromEnvelope(rows[0], a.sources[0]).readSource?.beforeMs).toBe(1234);
+        expect(decodedFromEnvelope(rows[0], alt).readSource).toBeUndefined();
+        expect(await db.count({}, { ...lease, source: alt, disposition: "history" })).toBe(1);
+        expect(await db.count({}, { ...lease, source: { ...alt, rootId: "wrong" } })).toBe(0);
+        await expect(db.transition({
+          mark: [{
+            wrapId: a.wrapId,
+            expectedRevision: 1,
+            expectedSourceRevision: 0,
+            projection: { disposition: "hidden", judgmentRevision: 2 },
+          }],
+        }, lease)).rejects.toBeInstanceOf(EnvelopeConflictError);
+        const other = await db.openPartition("channels");
+        await db.put([{ ...a, partition: other.partition }], other);
+        await db.remove([a.wrapId], lease);
+        expect(await db.count({}, lease)).toBe(1);
+        await db.remove([b.wrapId], lease);
+        expect(await db.count({}, lease)).toBe(0);
+        expect(await db.count({}, other)).toBe(1);
+      },
+    );
+
+    scoped("rejects ephemeral wraps before writing anything from the batch", async (db, lease) => {
+      const durable = fixture(lease.partition, 1);
+      const ephemeral = fixture(lease.partition, 2);
+      await expect(db.put([durable, { ...ephemeral, wrap: { ...ephemeral.wrap, kind: 21059 } }], lease)).rejects
+        .toBeInstanceOf(TypeError);
+      expect(await db.count({}, lease)).toBe(0);
+    });
+
+    scoped("finds held-source repairs even when another source keeps the wrap visible", async (db, lease) => {
+      const envelope = fixture(lease.partition, 1);
+      const second = { ...envelope.sources[0], rootId: "second" };
+      await db.put([{ ...envelope, sources: [...envelope.sources, second] }], lease);
+      await db.mark(
+        [envelope.wrapId],
+        {
+          judgmentRevision: 1,
+          disposition: "history",
+          sourceAdmissions: [
+            { sourceKey: sourceKey(envelope.sources[0]), disposition: "history", admissionPolicy: "accepted" },
+            { sourceKey: sourceKey(second), disposition: "held" },
+          ],
+        },
+        lease,
+        0,
+      );
+      const scope = { ...lease, hasHeldSource: true, channelId: "chat" };
+      expect((await db.envelopes({}, scope, { limit: 2 })).rows.map(({ wrapId }) => wrapId)).toEqual([envelope.wrapId]);
+      expect(await db.count({}, scope)).toBe(1);
+      expect(await db.count({}, { ...scope, hasHeldSource: false })).toBe(0);
+      expect((await db.held(lease, { limit: 2 })).rows).toEqual([]);
+    });
+
+    scoped(
+      "uses stable NIP-01 and protocol order, intersects long tags, and pages grouped results",
+      async (db, lease) => {
+        await db.put([
+          fixture(lease.partition, 1, { ms: 10_001, author: "alice" }),
+          fixture(lease.partition, 2, { ms: 10_002, author: "alice" }),
+          fixture(lease.partition, 3, { ms: 10_002, author: "bob" }),
+          fixture(lease.partition, 4, { created: 12, ms: 12_000, channel: "elsewhere" }),
+        ], lease);
+        const long = { "#channel": ["chat"], "&other": ["first", "second"], until: 10 };
+        const chronological = await pages((page) => db.rumors(long, { ...lease, order: "protocol" }, page), 1);
+        expect(chronological.map((row) => row.id)).toEqual(["r0002", "r0003", "r0001"]);
+        expect((await pages((page) => db.rumors(long, lease, page), 1)).map((row) => row.id))
+          .toEqual(["r0001", "r0002", "r0003"]);
+        expect((await pages((page) => db.rumors([{ ...long, limit: 1 }, { authors: ["bob"] }], lease, page), 1))
+          .map((row) => row.id)).toEqual(["r0001", "r0003"]);
+        expect(await db.count({ ...long, limit: 2 }, lease)).toBe(2);
+        const grouped = await pages((page) => db.latest(long, lease, "author", page), 1);
+        expect(grouped.map(({ group, rumor }) => [group, rumor.id])).toEqual([["alice", "r0001"], ["bob", "r0003"]]);
+        const tags = await pages((page) => db.latest({}, lease, "#channel", page), 1);
+        expect(tags.map(({ group }) => group)).toEqual(["chat", "elsewhere"]);
+      },
+    );
+
+    scoped("exposes keyset reconciliation without accepting stale strict cursors", async (db, lease) => {
+      const one = fixture(lease.partition, 1, { wrapAt: 10 });
+      const two = fixture(lease.partition, 2, { wrapAt: 9 });
+      const late = fixture(lease.partition, 3, { wrapAt: 11 });
+      await db.put([one, two], lease);
+      const first = await db.envelopes({}, lease, { limit: 1 });
+      await db.mark([one.wrapId], { disposition: "history", judgmentRevision: 1 }, lease, 0);
+      await db.put([late], lease);
+      await expect(db.envelopes({}, lease, { limit: 2, cursor: first.cursor })).rejects
+        .toBeInstanceOf(StaleEnvelopeCursorError);
+      const advanced = await db.envelopes({}, lease, { limit: 2, cursor: first.cursor, consistency: "reconcile" });
+      expect(advanced.rows.map((row) => row.wrapId)).toEqual([two.wrapId]);
+      expect(advanced.changed).toBe(true);
+      expect(advanced.boundaryRevision).toBe(first.boundaryRevision);
+      expect(advanced.insertionRevision).toBeGreaterThan(first.boundaryRevision!);
+      const delta = await pages((page) =>
+        db.envelopes(
+          {
+            addedAfterRevision: first.boundaryRevision,
+            addedThroughRevision: advanced.insertionRevision,
+          },
+          { ...lease, channelId: "chat" },
+          page,
+        ), 1);
+      expect(delta.map((row) => row.wrapId)).toEqual([late.wrapId]);
+      expect((await pages((page) => db.envelopes({}, lease, page))).map((row) => row.wrapId))
+        .toEqual([late.wrapId, one.wrapId, two.wrapId]);
+      await expect(
+        db.envelopes({ author: "author" }, lease, { limit: 1, cursor: first.cursor, consistency: "reconcile" }),
+      )
+        .rejects.toBeInstanceOf(TypeError);
+    });
+
+    scoped(
+      "rolls back conflicted evidence and records a terminal capacity decision without removing history",
+      async (db, lease) => {
+        const historical = fixture(lease.partition, 1, { size: 4_194_305 });
+        await db.put([historical], lease);
+        expect(await db.mark([historical.wrapId], { disposition: "history", judgmentRevision: 1 }, lease, 0)).toBe(
+          true,
+        );
+        const record = {
+          type: "wrap" as const,
+          id: "takeback",
+          revision: 3,
+          triggerId: "trigger",
+          wrapId: historical.wrapId,
+          source: historical.sources[0],
+          wrapAddress: historical.wrapAddress,
+          admittedHistory: true,
+        };
+        await db.transition({ takeBack: [{ id: record.id, expectedRevision: null, record }] }, lease);
+        await expect(db.transition({
+          put: [fixture(lease.partition, 2)],
+          mark: [{
+            wrapId: historical.wrapId,
+            expectedRevision: 0,
+            projection: { disposition: "held", judgmentRevision: 2 },
+          }],
+        }, lease)).rejects.toBeInstanceOf(EnvelopeConflictError);
+        expect(await db.count({}, lease)).toBe(1);
+        expect(
+          await db.transition({
+            mark: [{
+              wrapId: historical.wrapId,
+              expectedRevision: 1,
+              projection: { disposition: "held", judgmentRevision: 2 },
+            }],
+            preserveHistoryOnOverflow: true,
+            capacityTakeBack: [{
+              id: record.id,
+              expectedRevision: 3,
+              record: { ...record, outcome: "history", reason: "capacity" },
+            }],
+          }, lease),
+        ).toEqual({ status: "capacity" });
+        expect((await db.envelopes({}, lease, { limit: 1 })).rows[0].projection.disposition).toBe("history");
+        expect((await db.takeBack(lease, { limit: 1 }, { id: record.id })).rows[0])
+          .toMatchObject({ outcome: "history", reason: "capacity" });
+        expect((await db.held(lease, { limit: 1 })).rows).toEqual([]);
+        const probe = fixture(lease.partition, 3);
+        await db.put([probe], lease);
+        expect(
+          await db.transition({
+            probeHold: [probe.wrapId],
+            remove: [probe.wrapId],
+            nowMs: 10_000,
+          }, lease),
+        ).toMatchObject({ status: "applied", evicted: [] });
+        expect(await db.has([probe.wrapId], lease)).toEqual(new Set());
+        expect((await db.held(lease, { limit: 1 })).rows).toEqual([]);
+      },
+    );
+
+    scoped("bounds bytes for sparse pages and never skips the unconsumed candidate", async (db, lease) => {
+      const values = Array.from({ length: 3 }, (_, i) => fixture(lease.partition, i, { ms: i, wrapAt: 10 - i })).map((
+        input,
+      ) => ({ ...input, wrap: { ...input.wrap, content: "x".repeat(10_000) } }));
+      await db.put(values, lease);
+      await expect(db.envelopes({}, lease, { limit: 3, maxBytes: 1 })).rejects
+        .toBeInstanceOf(EnvelopePageBudgetError);
+      const first = await db.envelopes({ minMs: 2 }, lease, { limit: 3, maxBytes: 22_000 });
+      expect(first.rows).toEqual([]);
+      expect(first.cursor).toBeDefined();
+      const next = await db.envelopes({ minMs: 2 }, lease, { limit: 3, maxBytes: 50_000, cursor: first.cursor });
+      expect(next.rows.map((value) => value.wrapId)).toEqual([values[2].wrapId]);
+    });
+
+    scoped("enforces channel, author and community held limits and evicts the farthest time", async (db, lease) => {
+      const holds = Array.from({ length: 51 }, (_, i) => fixture(lease.partition, i, { ms: i === 0 ? 0 : 10_000 + i }));
+      const held = { disposition: "held" as const, judgmentRevision: 1 };
+      const mark = holds.map(({ wrapId }) => ({ wrapId, expectedRevision: 0, projection: held }));
+      expect(await db.transition({ put: holds, mark, nowMs: 10_000 }, lease)).toEqual({
+        status: "applied",
+        evicted: [{ partition: lease.partition, wrapId: holds[0].wrapId }],
+      });
+      expect((await db.held(lease, { limit: 4 }, true)).rows[0]).toMatchObject({ count: 50, bytes: 25_000 });
+      const leases: PartitionLease[] = [];
+      for (let i = 0; i < 4; i++) {
+        const l = await db.openPartition(`held:${i}`);
+        leases.push(l);
+        const value = fixture(l.partition, 1, { ms: i, channel: `other:${i}`, size: 4_194_304 });
+        const result = await db.transition({
+          put: [value],
+          mark: [{ wrapId: value.wrapId, expectedRevision: 0, projection: held }],
+          nowMs: 10_000,
+          evictionLeases: leases,
+        }, l);
+        expect(result).toEqual({
+          status: "applied",
+          evicted: i === 3 ? [{ partition: leases[0].partition, wrapId: value.wrapId }] : [],
+        });
+      }
+      await db.closePartition(leases[1]);
+      const extra = await db.openPartition("extra");
+      const value = fixture(extra.partition, 100, { channel: "unrelated", size: 4_194_304 });
+      expect(
+        await db.transition({
+          put: [value],
+          mark: [{ wrapId: value.wrapId, expectedRevision: 0, projection: held }],
+          nowMs: 10_000,
+        }, extra),
+      ).toMatchObject({ status: "applied", evicted: [] });
+    });
+
+    scoped(
+      "fences stale handles, exact scoped erase, and late opens across database connections",
+      async (db, lease, open) => {
+        const same = open("account", "community"), isolated = open("another", "community");
+        try {
+          const old = await db.communityState();
+          const value = fixture(lease.partition, 1);
+          const publicLease = await db.openPartition("channels");
+          await db.put([value], lease);
+          await db.put([{ ...value, partition: publicLease.partition }], publicLease);
+          expect(await isolated.count({}, { partition: lease.partition })).toBe(0);
+          await db.setCheckpoint("writer", { ok: true }, lease);
+          await same.closePartition(lease);
+          await expect(db.openPartition(lease.partition, true)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+          await same.erasePartition(lease);
+          await same.erasePartition(lease);
+          const newer = await same.openPartition(lease.partition, true);
+          expect(await same.checkpoint("writer", newer)).toBeUndefined();
+          await expect(db.put([value], lease)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+          await expect(db.setCheckpoint("writer", true, lease)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+          await expect(db.mark([value.wrapId], { disposition: "hidden", judgmentRevision: 1 }, lease, 0)).rejects
+            .toBeInstanceOf(StalePartitionLeaseError);
+          expect(await db.count({}, publicLease)).toBe(1);
+          await same.closeCommunity(old.generation);
+          await same.drop(old.generation);
+          const next = await same.reopenCommunity(old.generation);
+          expect(next).not.toBe(old.generation);
+          await expect(db.openPartition("late", false, old.generation)).rejects.toBeInstanceOf(
+            StalePartitionLeaseError,
+          );
+          await expect(db.rumors({}, { partition: "late", communityGeneration: old.generation }, { limit: 1 })).rejects
+            .toBeInstanceOf(StalePartitionLeaseError);
+          await expect(db.drop(old.generation)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+          expect(await same.openPartition("late", false, next)).toMatchObject({ partition: "late" });
+        } finally {
+          await same.close();
+          await isolated.close();
+        }
+      },
+    );
+
+    scoped("leaves interrupted bounded erasure fenced and allows idempotent recovery on another connection", async (
+      db,
+      lease,
+      open,
+    ) => {
+      const eraser = open("account", "community");
+      const values = Array.from({ length: 140 }, (_, i) => fixture(lease.partition, i));
+      await db.put(values, lease);
+      await db.closePartition(lease);
+      try {
+        // Attach a rejection handler at once: closing the connection settles its admitted batch,
+        // but no subsequent batch can be queued on that adapter.
+        const result = eraser.erasePartition(lease).then(() => "settled", () => "interrupted");
+        await eraser.close();
+        expect(await result).toBe("interrupted");
+        expect(await db.partitionState(lease.partition)).toMatchObject({
+          state: "closing",
+          generation: lease.generation,
+        });
+        await expect(db.openPartition(lease.partition, true)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+        const unrelated = await db.openPartition("unrelated");
+        await db.put([fixture(unrelated.partition, 0)], unrelated);
+        await db.erasePartition(lease);
+        await db.erasePartition(lease);
+        const next = await db.openPartition(lease.partition, true);
+        expect(await db.count({}, next)).toBe(0);
+        expect(await db.count({}, unrelated)).toBe(1);
+      } finally {
+        await eraser.close();
+      }
+    });
+  });
+}
