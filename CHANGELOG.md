@@ -37,6 +37,8 @@
 
 ### Fixed
 
+- Open channel `messages$` and chat timeline models no longer recompute every second; they re-check only when a held
+  message or Edit expires, and edits and deletions are matched per message without rescanning the whole history.
 - Joining a new community settles root authentication on the first genesis anchor instead of waiting for every relay,
   and client `start()` runs the legacy Community List import and Invite List reads beside the fragment read rather than
   one after another.

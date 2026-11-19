@@ -1370,10 +1370,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.ban-drops-chat-events",
     verdict: "killed",
     mutation: "ban-timeline-keeps-banned",
-    digest: "009bfb5071d2ec51153c744fb32743a512db0785a5b37dc9742a73e1d0a2b31f",
+    digest: "d71c8d2c4da5cb2b7706bdde3b1bc040e7d9e0119364cfa4427b3f1bd2a749ce",
     failing:
       "the ban-aware channel timeline (CORD-04 §4) > drops a banned author's message, reaction, edit and comment, and keeps everyone else's",
-    sweptAt: "0adb90c57503376efce6baf030f02db2e315fd7c",
+    sweptAt: "639a08782075044ae5b7cb07c2435acc95b42ea6",
   },
   {
     row: "REL-01.ban-head-replaces-list",

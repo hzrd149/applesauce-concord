@@ -8,9 +8,9 @@ import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 import { RumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
-import { BehaviorSubject } from "rxjs";
+import { BehaviorSubject, of } from "rxjs";
 
-import { ConcordChatTimelineModel, moderatorDeleted } from "../timeline.ts";
+import { chatTimeline, ConcordChatTimelineModel, moderatorDeleted } from "../timeline.ts";
 
 const BANNED = "bb".repeat(32);
 const MEMBER = "aa".repeat(32);
@@ -73,5 +73,32 @@ describe("moderator deletes (Armada parity)", () => {
     ]).toEqual([message.id]);
     // Without a citation the delete is not a moderator delete at all.
     expect(moderatorDeleted([message, deletion(MOD, message.id, false)], () => true).size).toBe(0);
+  });
+});
+
+describe("chat timeline expiry clock (CORD-08 §3)", () => {
+  it("re-evaluates only at the next expiry boundary, not on a fixed tick", () => {
+    using time = new FakeTime(1_000_000);
+    const lasting = rumor(MEMBER, 9);
+    // Expires 30 s after the minute of idle time below.
+    const expiring = { ...rumor(MEMBER, 9), tags: [["expiration", String(Math.floor(Date.now() / 1000) + 90)]] };
+    expiring.id = getEventHash(expiring);
+    const inputs = new BehaviorSubject<Rumor[]>([lasting]);
+    const values: Rumor[][] = [];
+    const sub = chatTimeline(inputs, of(new Set<string>()), of(() => false), of(() => false))
+      .subscribe((value) => values.push(value));
+    try {
+      time.tick(60_000);
+      expect(values).toHaveLength(1); // nothing can expire, so no clock work
+      inputs.next([lasting, expiring]);
+      expect(values.at(-1)).toHaveLength(2);
+      time.tick(20_000);
+      expect(values).toHaveLength(2);
+      time.tick(11_000);
+      expect(values).toHaveLength(3);
+      expect(values.at(-1)).toEqual([lasting]);
+    } finally {
+      sub.unsubscribe();
+    }
   });
 });
