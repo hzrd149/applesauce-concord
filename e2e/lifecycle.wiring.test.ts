@@ -34,10 +34,11 @@ import {
 } from "../src/helpers/community-list-wire.ts";
 import { fakeRelayPool, Gate, gatedSigner, gatedStorage, ManualClock } from "../src/client/__tests__/test-utils.ts";
 import type { ISigner } from "applesauce-signers";
-import type { InviteBundle, JoinMaterial } from "../src/types.ts";
+import { type InviteBundle, type JoinMaterial, PERM } from "../src/types.ts";
+import { signedPlaneFixture } from "./envelope-fixtures.ts";
 import { communityListMirrorKey } from "../src/client/storage/key-value/keys.ts";
 
-import { settle } from "../src/client/__tests__/settle.ts";
+import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 
 const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
 
@@ -92,7 +93,6 @@ class ListDraftGate extends Gate<SignArgs, SignResult> {
 interface CommunityInternals {
   duties: DutyScope;
   sealCommunity(): void;
-  rewireState(): void;
 }
 
 describe("owned duty lifecycle (FND-01, FND-05)", () => {
@@ -164,40 +164,56 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
   it("a folded state change reevaluates duty eligibility", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
+    const member = await new PrivateKeySigner(generateSecretKey()).getPublicKey();
+    const { material, controlRumors } = await createLegacyCommunity({
+      ownerPubkey: pubkey,
+      name: "Demotable",
+      relays: ["wss://fake"],
+    });
+    const events = await Promise.all(
+      controlRumors.map(async (rumor) =>
+        (await signedPlaneFixture(material, signer, { plane: "control" }, rumor)).wrap
+      ),
+    );
     const store = new EventStore();
     const community = new ConcordCommunity({
-      material: await legacyMaterial(pubkey, "Demotable"),
+      material,
       signer,
       pubkey,
-      pool: fakeRelayPool().pool,
+      pool: fakeRelayPool({ events }).pool,
       eventStore: store,
     });
     const internals = community as unknown as CommunityInternals;
     const reevaluate = spy(internals.duties, "reevaluate");
     try {
-      let authorised = true;
+      await community.start();
+      const role = await community.admin.createRole("Editor", 1, PERM.MANAGE_METADATA);
+      await community.admin.grantRoles(member, [role]);
+      const eligible = () => (community.standingOf(member).permissions & PERM.MANAGE_METADATA) !== 0n;
+      await waitFor(eligible);
       let ran = false;
       internals.duties.request({
         key: "authority-bound",
         stage: "test",
         delayMs: 60_000,
-        eligible: () => authorised,
+        eligible,
         run: () => {
           ran = true;
         },
       });
       expect(internals.duties.pending).toBe(1);
 
-      authorised = false; // demotion
-      internals.rewireState();
-      await settle();
+      const before = reevaluate.calls.length;
+      await community.admin.grantRoles(member, []);
+      await waitFor(() => !eligible() && internals.duties.pending === 0);
 
-      expect(reevaluate.calls.length).toBeGreaterThan(0);
+      expect(reevaluate.calls.length).toBeGreaterThan(before);
       expect(internals.duties.pending).toBe(0);
       expect(ran).toBe(false);
     } finally {
       reevaluate.restore();
       community.dispose();
+      await community.drain();
       store.dispose();
     }
   });

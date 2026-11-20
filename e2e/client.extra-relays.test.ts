@@ -195,10 +195,10 @@ describe("ConcordClient extra-relays lifecycle canary (D-05)", () => {
     const { publishes, requests, subscriptions, signer1, pubkey1, community1, invite, community2 } = harness;
 
     try {
-      await community1.editMetadata({ name: "Renamed" });
+      await community1.admin.editMetadata({ name: "Renamed" });
       await settle();
 
-      await community1.refound({ keep: [pubkey1] });
+      await community1.admin.refound({ keep: [pubkey1] });
       await settle();
 
       // Non-vacuity (TEST-01/T-12.3-28): every collection below must be

@@ -28,6 +28,7 @@ import { createCommunity } from "../src/helpers/community.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import type { JoinMaterial } from "../src/types.ts";
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
+import { channelRumors, liveFixture, signedPlaneFixture } from "./envelope-fixtures.ts";
 
 const OLD = "wss://old.test/";
 const NEW = "wss://new.test/";
@@ -116,9 +117,12 @@ async function fixture(liveDelivery = true) {
     await community.start();
     return community;
   };
+  const deliver = liveFixture(net.pool);
   const owner = await open(genesis.material);
   for (const rumor of genesis.controlRumors) {
-    await owner.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
+    const { wrap } = await signedPlaneFixture(genesis.material, signer, { plane: "control" }, rumor);
+    net.database(OLD).add(wrap);
+    deliver(wrap);
   }
   await settle();
   return {
@@ -146,7 +150,7 @@ describe("metadata relay migration", () => {
       await settle();
       expect(f.owner.material.relays).toEqual([third]);
       expect(await firstValueFrom(f.owner.relays$)).toEqual(expect.arrayContaining([OLD, NEW, third]));
-      await f.owner.refound({ keep: [f.owner.material.owner] });
+      await f.owner.admin.refound({ keep: [f.owner.material.owner] });
       await settle();
       expect(f.owner.material.relays).toEqual([third]);
       expect(f.owner.material.root_epoch).toBe(1);
@@ -211,7 +215,7 @@ describe("metadata relay migration", () => {
   it("retargets members and private streams, preserves overlap, and bootstraps a fresh reader on only new relays", async () => {
     const f = await fixture();
     try {
-      const privateId = await f.owner.createChannel("private", { private: true });
+      const privateId = await f.owner.admin.createChannel("private", { private: true });
       await settle();
       const { control_root: _staff, ...readOnly } = f.owner.material;
       const member = await f.open(readOnly, new PrivateKeySigner(generateSecretKey()));
@@ -239,17 +243,17 @@ describe("metadata relay migration", () => {
       expect(await firstValueFrom(fresh.channels$)).toHaveLength(2);
       expect(await firstValueFrom(fresh.relays$)).toEqual([NEW]);
 
-      await f.owner.sendMessage(f.genesis.generalChannelId, "after migration");
-      await f.owner.sendMessage(privateId, "private after migration");
+      await f.owner.getChannel(f.genesis.generalChannelId)!.sendMessage({ text: "after migration" });
+      await f.owner.getChannel(privateId)!.sendMessage({ text: "private after migration" });
       await settle();
       for (const community of [member, fresh]) {
         await waitFor(async () => {
-          const messages = await community.channelStore(privateId).getByFilters([{ kinds: [9] }]);
+          const messages = await channelRumors(community, privateId, [{ kinds: [9] }]);
           return messages.some((event) => event.content === "private after migration");
         });
-        const messages = await community.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);
+        const messages = await channelRumors(community, f.genesis.generalChannelId, [{ kinds: [9] }]);
         expect(messages.some((event) => event.content === "after migration")).toBe(true);
-        const privateMessages = await community.channelStore(privateId).getByFilters([{ kinds: [9] }]);
+        const privateMessages = await channelRumors(community, privateId, [{ kinds: [9] }]);
         expect(privateMessages.some((event) => event.content === "private after migration")).toBe(true);
       }
     } finally {

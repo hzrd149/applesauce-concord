@@ -110,6 +110,14 @@ export interface OpenChannelChat {
   readonly source: ChannelChatSource;
 }
 
+/** The authenticated public Chat coordinate needed to judge stored evidence without an opening key. */
+export interface ChannelChatEvidence {
+  readonly event: DecodedEvent;
+  readonly source: Omit<ChannelChatSource, "read"> & {
+    readonly read: Pick<ChannelChatReadKey, "address" | "epoch" | "beforeMs">;
+  };
+}
+
 /** Finish binding an already authenticated receive-path decode, including when its wrap was not cached. */
 export function bindOpenedChannelChat(event: DecodedEvent, source: ChannelChatSource): OpenChannelChat | undefined {
   const { rumor, ms } = event;
@@ -148,6 +156,8 @@ export interface WriterDepartureSpan {
   readonly to?: number;
   /** An authorized Kick permanently closes the writer's vouch for every affected writer epoch. */
   readonly kickedAt?: number;
+  /** Additional verified Kicks in the same away span can fall in different writer windows. */
+  readonly kicks?: readonly number[];
 }
 
 /** An honest writer never uses a retained capability after an authorized Kick in its epoch, even after a Join. */
@@ -224,12 +234,17 @@ export function foldWriterDepartures(
     let away: WriterDepartureSpan | undefined;
     for (const { ms, verb } of motions) {
       if (verb === "snapshot" || verb === "join") {
-        if (away && away.from < ms) spans.push({ ...away, to: ms });
+        if (away && (away.from < ms || away.kickedAt !== undefined)) spans.push({ ...away, to: ms });
         away = undefined;
       } else if (!away) {
         away = { from: ms, ...(verb === "kick" ? { kickedAt: ms } : {}) };
-      } else if (verb === "kick" && away.kickedAt === undefined) {
-        away = { ...away, kickedAt: ms };
+      } else if (verb === "kick") {
+        const first = away.kickedAt;
+        away = first === undefined
+          ? { ...away, kickedAt: ms }
+          : ms === first || away.kicks?.includes(ms)
+          ? away
+          : { ...away, kicks: [...away.kicks ?? [first], ms] };
       }
     }
     if (away) spans.push(away);
@@ -269,21 +284,26 @@ function effectiveEnd(window: WriterWindow, judgment: ChannelChatJudgment): numb
   return window.to ?? Infinity;
 }
 
-function departureCuts(
+/** A Leave closes vouch while away; each authorized Kick closes the specific writer window permanently. */
+export function departureCuts(
   window: WriterWindow,
   ms: number,
   end: number,
   departures: readonly WriterDepartureSpan[],
 ): boolean {
-  for (const { from, to = Infinity, kickedAt } of departures) {
-    if (from >= end || to <= window.from || ms < Math.max(window.from, from)) continue;
-    if ((kickedAt !== undefined && kickedAt >= from && kickedAt < end && kickedAt < to) || ms < to) return true;
+  for (const { from, to = Infinity, kickedAt, kicks } of departures) {
+    if (from >= end || ms < Math.max(window.from, from)) continue;
+    if (
+      (kicks ?? (kickedAt === undefined ? [] : [kickedAt])).some((at) =>
+        at >= Math.max(window.from, from) && at < end && at <= to
+      ) || (to > window.from && ms < to)
+    ) return true;
   }
   return false;
 }
 
 /** Judge a bound post by its actual route, window, certificate and current Roster/Guestbook (CORD-03 §1). */
-export function judgeChannelChat(chat: OpenChannelChat, judgment: ChannelChatJudgment): ChannelChatVerdict {
+export function judgeChannelChat(chat: ChannelChatEvidence, judgment: ChannelChatJudgment): ChannelChatVerdict {
   const { event, source } = chat;
   const { ms, author, rumor: { kind, tags } } = event;
   if (

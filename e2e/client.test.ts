@@ -9,7 +9,7 @@ import { assertSpyCalls, spy, stub } from "@std/testing/mock";
 import { BehaviorSubject, delay, EMPTY, filter, firstValueFrom, from, NEVER, Observable, Subject } from "rxjs";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
-import { EventStore, RumorStore } from "applesauce-core";
+import { EventStore } from "applesauce-core";
 import { unixNow } from "applesauce-core/helpers/time";
 import "applesauce-common/casts";
 import type { PublishResponse, RelayPool } from "applesauce-relay";
@@ -24,6 +24,7 @@ import { HeldCommunityMismatchError } from "../src/client/invites/root-authentic
 import { ConcordCommunity } from "../src/client/community.ts";
 
 import { ConcordCommunityAdmin } from "../src/client/administration/admin.ts";
+import { unusedAdminEffects } from "../src/client/administration/__tests__/admin-fixtures.ts";
 import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invites/invite-manager.ts";
 import type { ConcordCommunityList } from "../src/casts/index.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
@@ -309,7 +310,6 @@ describe("ConcordClient community list (DI, no network)", () => {
     const owner = await signer.getPublicKey();
     const link = "22".repeat(32);
     const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
-    const store = new RumorStore();
     let state: CommunityState = foldControl([], genesis.material);
     const keys = deriveConcordKeys(state.material, []);
     const history: DecodedEvent[] = [];
@@ -318,13 +318,11 @@ describe("ConcordClient community list (DI, no network)", () => {
       const decoded = decodeWrap(wrap, keys.control.convKey);
       expect(decoded).not.toBeNull();
       history.push(decoded!);
-      store.add(decoded!.rumor);
       state = foldControl(history, state.material, state.controlVerification);
       return decoded!.rumor.id;
     });
     const options = {
-      community: {} as ConstructorParameters<typeof ConcordCommunityAdmin>[0]["community"],
-      store,
+      ...unusedAdminEffects(),
       state: () => state,
       pubkey: owner,
       publish,
@@ -345,7 +343,6 @@ describe("ConcordClient community list (DI, no network)", () => {
     await configured.unregisterInviteLink(link);
     assertSpyCalls(publishRequired, 1);
     assertSpyCalls(publish, publishesBefore);
-    store.dispose();
   });
 
   it("autoUnlock:false — exposes a locked cast, no signer prompt, bootstraps only on app .unlock()", async () => {
@@ -843,8 +840,8 @@ describe("ConcordClient community list (DI, no network)", () => {
       await client.start();
       const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
       await settle();
-      const secret = await community.createChannel("secret", { private: true });
-      const other = await community.createChannel("other", { private: true });
+      const secret = await community.admin.createChannel("secret", { private: true });
+      const other = await community.admin.createChannel("other", { private: true });
       await settle();
       published.length = 0;
 
@@ -2302,7 +2299,7 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
   // validation boundary (12.3-12) — driven with a FULLY VALID bundle (the
   // validator cannot short-circuit this one) and a client-level store factory
   // that throws, so `addCommunity` -> `new ConcordCommunity(...)` ->
-  // `storeFor("control")` throws INSIDE `recordJoin`, after the entry-size
+  // the account's envelope factory throws INSIDE `recordJoin`, after the entry-size
   // guard but before `this.list` is touched.
   it("a construction failure for FULLY VALID material leaves this.list unchanged, asserted through both a subsequent save and the local mirror", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
@@ -2316,7 +2313,7 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
       eventStore: store,
       storage,
       relays: ["wss://fake"],
-      databaseFactory: () => {
+      envelopeDatabaseFactory: () => {
         throw new Error("store factory boom");
       },
     });

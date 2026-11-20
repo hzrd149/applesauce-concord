@@ -2,23 +2,38 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
 import { EventMemory, EventStore } from "applesauce-core";
-import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { ChatMessageFactory } from "applesauce-common/factories";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { BehaviorSubject, concat, defer, filter, finalize, firstValueFrom, from, map, NEVER, Subject } from "rxjs";
+import {
+  BehaviorSubject,
+  concat,
+  defer,
+  distinctUntilChanged,
+  filter,
+  finalize,
+  firstValueFrom,
+  from,
+  map,
+  NEVER,
+  type Observable,
+  of,
+  Subject,
+  switchMap,
+} from "rxjs";
 
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
-import { asyncMemoryDatabase } from "../src/client/__tests__/test-utils.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { controlSignerGroupKey, grantLocator } from "../src/helpers/crypto.ts";
 import { foldControl } from "../src/helpers/control.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../src/helpers/rekey.ts";
 import { giftWrap } from "../src/operations/gift-wrap.ts";
 import {
   buildChannelRekey,
@@ -31,8 +46,12 @@ import { bindToChannel } from "../src/operations/channel.ts";
 import { DissolutionFactory, EditionFactory } from "../src/factories/control.ts";
 import { rewrapSeal } from "../src/operations/gift-wrap.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
+import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource } from "../src/client/sync/history-evidence.ts";
+import { envelopeFromDecoded } from "../src/client/storage/envelopes/evidence.ts";
+import { controlPairScope } from "../src/client/sync/historical.ts";
 import { privateChannelWriteProofsKey } from "../src/client/storage/key-value/keys.ts";
 import { type DecodedEvent, type JoinMaterial, PERM, VSK } from "../src/types.ts";
+import { beforeEnvelopeWrite, channelRumors, testEnvelopes } from "./envelope-fixtures.ts";
 
 const RELAY = "wss://current-first.test/";
 const CURRENT = "epoch 3: accepted reinvitation";
@@ -76,6 +95,7 @@ async function sparseEpochFixture(withPredecessor = false, archiveOnlyChannel = 
   const tipKeys = deriveConcordKeys({ ...current, control_root: bytesToHex(staffRoot) }, channels);
   const database = new EventMemory();
   const tipHeads: DecodedEvent[] = [];
+  let archiveEditionId: string | undefined;
   for (const [keys, content] of [[oldKeys, HISTORY], [tipKeys, CURRENT]] as const) {
     const rumors = [...genesis.controlRumors];
     if (keys === oldKeys && archiveOnlyChannel) {
@@ -89,9 +109,10 @@ async function sparseEpochFixture(withPredecessor = false, archiveOnlyChannel = 
       );
     }
     for (const rumor of rumors) {
-      const { wrap } = await wrapForTarget(keys, { plane: "control" }, owner, rumor, { plaintext: true });
+      const { wrap, rumorId } = await wrapForTarget(keys, { plane: "control" }, owner, rumor, { plaintext: true });
       database.add(wrap);
       if (keys === tipKeys) tipHeads.push(decodeWrap(wrap, keys.control.convKey)!);
+      if (keys === oldKeys && archiveOnlyChannel && rumor === rumors.at(-1)) archiveEditionId = rumorId;
     }
     const channelId = keys === oldKeys ? archiveChannelId : genesis.generalChannelId;
     const message = await bindToChannel(channelId, keys.material.root_epoch)(
@@ -122,6 +143,7 @@ async function sparseEpochFixture(withPredecessor = false, archiveOnlyChannel = 
     unavailableAuthors,
     channelId: genesis.generalChannelId,
     archiveChannelId,
+    archiveEditionId,
   };
 }
 
@@ -136,6 +158,7 @@ it("staged archive-only Control reveals epoch-1 chat without projecting its chan
   );
   const net = gatedTransport(f);
   const store = new EventStore();
+  const envelopes = testEnvelopes();
   const community = new ConcordCommunity({
     material: f.current,
     signer: f.reader,
@@ -144,6 +167,7 @@ it("staged archive-only Control reveals epoch-1 chat without projecting its chan
     eventStore: store,
     storage: memoryStorage(),
     relays: [RELAY],
+    envelopeDatabaseFactory: envelopes.factory,
   });
   const oldAuthor = f.oldKeys.channels.get(f.archiveChannelId)!.pk;
   const snapshots: number[] = [];
@@ -169,15 +193,18 @@ it("staged archive-only Control reveals epoch-1 chat without projecting its chan
       routeFailed: 0,
     });
     expect(
-      (await community.rumorStore.getByFilters([{}]))
-        .filter((event) => event.tags.some((tag) => tag[0] === "channel" && tag[1] === f.archiveChannelId))
-        .map((event) => event.content),
+      (await envelopes.rows(community, "channels", {}, { channelId: f.archiveChannelId }))
+        .map(({ rumor }) => rumor.content),
     ).toEqual([HISTORY]);
     expect(community.getChannel(f.archiveChannelId)).toBeUndefined();
+    expect(f.archiveEditionId).toBeDefined();
+    const archive = await envelopes.rows(community, "control", { rumorId: f.archiveEditionId });
+    expect(archive.some(({ wrapAddress }) => wrapAddress === f.oldKeys.control.pk)).toBe(true);
+    const tipScope = controlPairScope(f.current);
+    expect(archive.some(({ sources }) => sources.some(({ rootId }) => rootId === tipScope))).toBe(false);
     expect(
-      (await community.controlStore.getByFilters([{}])).some((event) =>
-        event.tags.some((tag) => tag[0] === "eid" && tag[1] === f.archiveChannelId)
-      ),
+      [...(community.state$.value.controlVerification?.heads.values() ?? [])]
+        .some(({ eid }) => eid === f.archiveChannelId),
     ).toBe(false);
     expect([...new Set(snapshots)]).toEqual([3]);
     expect(community.material.held_roots?.map((root) => root.epoch)).toEqual([1]);
@@ -197,17 +224,27 @@ it("a channel write finishing after dissolution is not confirmed by finite cover
   const f = await sparseEpochFixture();
   const net = gatedTransport(f);
   const store = new EventStore();
-  const db = asyncMemoryDatabase();
   const release = signal<void>();
   let entered = false;
-  const originalAdd = db.add.bind(db);
-  db.add = async (rumor) => {
-    if (rumor.content === CURRENT) {
-      entered = true;
-      await release.promise;
-    }
-    return originalAdd(rumor);
-  };
+  const envelopes = testEnvelopes((db) => {
+    const hold = async (rows: readonly { rumor: { content: string } }[]) => {
+      if (rows.some(({ rumor }) => rumor.content === CURRENT)) {
+        entered = true;
+        await release.promise;
+      }
+    };
+    const put = db.put.bind(db);
+    db.put = async (rows, lease) => {
+      await put(rows, lease);
+      await hold(rows);
+    };
+    const transition = db.transition.bind(db);
+    db.transition = async (change, lease, current) => {
+      const result = await transition(change, lease, current);
+      await hold(change.put ?? []);
+      return result;
+    };
+  });
   const community = new ConcordCommunity({
     material: f.current,
     signer: f.reader,
@@ -216,7 +253,7 @@ it("a channel write finishing after dissolution is not confirmed by finite cover
     eventStore: store,
     storage: memoryStorage(),
     relays: [RELAY],
-    databaseFactory: (_, plane) => plane === "channels" ? db : undefined,
+    envelopeDatabaseFactory: envelopes.factory,
     historySync: "off",
   });
   const author = f.tipKeys.channels.get(f.channelId)!.pk;
@@ -239,7 +276,7 @@ it("a channel write finishing after dissolution is not confirmed by finite cover
       retained: 1,
       ingestion: { confirmedRetained: 0, routeRejected: 0, unclassified: 1 },
     });
-    expect((await db.getByFilters({ kinds: [9] })).some((rumor) => rumor.content === CURRENT)).toBe(true);
+    expect((await envelopes.rows(community, "channels")).some(({ rumor }) => rumor.content === CURRENT)).toBe(true);
     await started;
   } finally {
     release.resolve();
@@ -350,8 +387,15 @@ async function expectCurrentFirst(withPredecessor: boolean, historySync: "backgr
     stateEpochs.push(state.material.root_epoch, community.material.root_epoch);
   });
   const historyRetained = signal<"history-retained">();
-  const messagesSub = community.channelStore(f.channelId).timeline([{ kinds: [9] }]).subscribe((messages) => {
-    if (messages.some((message) => message.content === HISTORY)) historyRetained.resolve("history-retained");
+  let messages: Rumor[] = [];
+  const messagesSub = community.channelViews$.pipe(
+    map(() => community.getChannel(f.channelId)),
+    filter((handle) => handle !== undefined),
+    distinctUntilChanged(),
+    switchMap((handle) => handle.timeline$([{ kinds: [9] }])),
+  ).subscribe((rows) => {
+    messages = rows;
+    if (rows.some((message) => message.content === HISTORY)) historyRetained.resolve("history-retained");
   });
   let startup: Promise<void> | undefined;
   try {
@@ -359,21 +403,17 @@ async function expectCurrentFirst(withPredecessor: boolean, historySync: "backgr
     expect(f.current.held_roots?.map((root) => root.epoch)).toEqual([1]);
     expect(f.current.prev_root).toBe(withPredecessor ? "40".repeat(32) : undefined);
     expect(f.current.control_root).toBeUndefined();
-    expect(await community.channelStore(f.channelId).getByFilters([{}])).toEqual([]);
+    expect(messages).toEqual([]);
     startup = community.start();
 
     // History may start in parallel before current persistence finishes; leave
     // its gate closed until the independent current write has actually landed.
-    await waitFor(async () => {
-      const messages = await community.channelStore(f.channelId).getByFilters([{ kinds: [9] }]);
-      return community.phase$.value === "error" || messages.some((message) => message.content === CURRENT);
-    });
+    await waitFor(() => community.phase$.value === "error" || messages.some((message) => message.content === CURRENT));
     expect(
       await net.firstRequested,
       "the accepted epoch-3 anchor must be read before an optional historical epoch",
     ).toBe("current");
     expect(net.historyReleased()).toBe(false);
-    const messages = await community.channelStore(f.channelId).getByFilters([{ kinds: [9] }]);
     expect(messages.map((message) => message.content)).toContain(CURRENT);
     expect(messages.map((message) => message.content)).not.toContain(HISTORY);
     expect(community.material.root_epoch).toBe(3);
@@ -415,7 +455,6 @@ async function expectCurrentFirst(withPredecessor: boolean, historySync: "backgr
           historyCoverage.then(async (coverage) => {
             await settle();
             // Timeline emissions may be coalesced; completed coverage has drained admitted writes.
-            const messages = await community.channelStore(f.channelId).getByFilters([{ kinds: [9] }]);
             if (messages.some((message) => message.content === HISTORY)) return "history-retained";
             return `history-not-retained: state=${coverage?.state}, retained=${coverage?.retained}`;
           }),
@@ -423,8 +462,7 @@ async function expectCurrentFirst(withPredecessor: boolean, historySync: "backgr
         "default background mode must retain held epoch-1 chat after its gate opens",
       ).toBe("history-retained");
       expect((await historyCoverage)?.state).toBe("complete");
-      const restored = await community.channelStore(f.channelId).getByFilters([{ kinds: [9] }]);
-      expect(restored.map((message) => message.content)).toEqual(expect.arrayContaining([CURRENT, HISTORY]));
+      expect(messages.map((message) => message.content)).toEqual(expect.arrayContaining([CURRENT, HISTORY]));
       expect(community.material.root_epoch).toBe(3);
       expect(epochs.every((epoch) => epoch === 3)).toBe(true);
       expect(stateEpochs.every((epoch) => epoch === 3)).toBe(true);
@@ -450,6 +488,70 @@ async function expectCurrentFirst(withPredecessor: boolean, historySync: "backgr
     }
   }
 }
+
+it("exposes a healthy relay's Chat in the channel message window before slow and silent peers finish", async () => {
+  const f = await sparseEpochFixture();
+  const slowUrl = "wss://slow-chat.test/";
+  const silentUrl = "wss://silent-chat.test/";
+  const chatAuthor = f.tipKeys.channels.get(f.channelId)!.pk;
+  const slow = new Subject<NostrEvent>();
+  const live = new Subject<NostrEvent>();
+  const pending = new Set<string>();
+  const store = new EventStore();
+  const pool = {
+    status$: new BehaviorSubject({}),
+    subscription: () => live,
+    publish: async () => [],
+    relay: (url: string) => ({
+      url,
+      getSupported: async () => null,
+      request: (filters: Filter[]) =>
+        defer(() => {
+          if (url === RELAY || !filters.some((query) => query.authors?.includes(chatAuthor))) {
+            return from(f.database.getByFilters(filters));
+          }
+          pending.add(url);
+          const events: Observable<NostrEvent> = url === slowUrl ? slow : NEVER;
+          return events.pipe(finalize(() => pending.delete(url)));
+        }),
+    }),
+  } as unknown as RelayPool;
+  const community = new ConcordCommunity({
+    material: { ...f.current, relays: [RELAY, slowUrl, silentUrl] },
+    signer: f.reader,
+    pubkey: await f.reader.getPublicKey(),
+    pool,
+    eventStore: store,
+    storage: memoryStorage(),
+    historySync: "off",
+  });
+  let startup: Promise<void> | undefined;
+  let visible = false;
+  const subscription = community.channelViews$.pipe(
+    map(() => community.getChannel(f.channelId)),
+    distinctUntilChanged(),
+    switchMap((handle) => handle?.messages$ ?? of([])),
+  ).subscribe((messages) => {
+    visible ||= messages.some((message) => message.content === CURRENT);
+  });
+  try {
+    startup = community.start();
+    void startup.catch(() => {});
+    await waitFor(() => visible && pending.has(slowUrl) && pending.has(silentUrl));
+    expect(community.syncCoverage$.value.get(chatAuthor)?.state).not.toBe("complete");
+    slow.complete();
+    await waitFor(() => !pending.has(slowUrl));
+    expect(pending.has(silentUrl)).toBe(true);
+  } finally {
+    community.dispose();
+    subscription.unsubscribe();
+    slow.complete();
+    live.complete();
+    await Promise.allSettled([startup, community.drain()]);
+    store.dispose();
+    expect(pending.size).toBe(0);
+  }
+});
 
 for (const withPredecessor of [false, true]) {
   for (const historySync of ["background", "off"] as const) {
@@ -540,7 +642,7 @@ it("current-first live: verified owner rotation reaches epoch 4 while epoch-1 hi
     expect(net.calls.flatMap((call) => call.authors).some((author) => f.unavailableAuthors.includes(author))).toBe(
       false,
     );
-    const messages = await community.channelStore(f.channelId).getByFilters([{ kinds: [9] }]);
+    const messages = await channelRumors(community, f.channelId, [{ kinds: [9] }]);
     expect(messages.map((message) => message.content)).not.toContain(HISTORY);
   } finally {
     community.dispose();
@@ -572,6 +674,7 @@ for (
     "older-stamp-lower",
     "mixed-generations",
     "late-sibling",
+    "owner-beside-unresolved-delegate",
     "admitted-sibling-during-save",
     "dispose-during-save",
     "dissolve-during-save",
@@ -598,8 +701,11 @@ for (
     const live = new Subject<NostrEvent>();
     const losing = new Subject<NostrEvent>();
     let losingRekeyAuthor: string | undefined;
+    let winningRekeyAuthor: string | undefined;
     let losingOpened = false;
     let losingWrite = false;
+    let losingWriteFinished = false;
+    const published: Array<{ wire: NostrEvent; relays: string[] }> = [];
     let rekeys: NostrEvent[] = [];
     let completeGeneration: NostrEvent | undefined;
     const enteredSave = signal<void>();
@@ -612,15 +718,29 @@ for (
     let saves = 0;
     let nextPagePending = false;
     const storage = memoryStorage();
-    const chats = asyncMemoryDatabase();
-    const controls = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
     const releaseRoute = signal<void>();
     const releaseLosing = signal<void>();
     let routeBlocked = false;
+    const envelopes = testEnvelopes((db) =>
+      beforeEnvelopeWrite(db, async (_, contents) => {
+        if (mode === "late-sibling" && contents.includes('{"name":"losing-only Control"}')) {
+          losingWrite = true;
+          await releaseLosing.promise;
+          losingWriteFinished = true;
+        }
+        if (contents.includes('{"name":"unsettled control"}')) {
+          routeBlocked = true;
+          await releaseRoute.promise;
+        }
+      })
+    );
     const pool = {
       status$: new BehaviorSubject({}),
       subscription: () => live,
-      publish: async () => [],
+      publish: async (relays: string[], wire: NostrEvent) => {
+        published.push({ wire, relays });
+        return relays.map((from) => ({ from, ok: true }));
+      },
       relay: (url: string) => ({
         url,
         async getSupported() {
@@ -644,6 +764,9 @@ for (
               losingOpened = true;
               return losing;
             }
+            if (winningRekeyAuthor && authors.includes(winningRekeyAuthor)) {
+              return from(f.database.getByFilters(filters));
+            }
             if (!authors.includes(rekeyAuthor)) {
               // Leave the successor's core usable but not fully covered too.
               return NEVER;
@@ -655,27 +778,12 @@ for (
     } as unknown as RelayPool;
     const community = new ConcordCommunity({
       material,
-      signer: f.reader,
-      pubkey: reader,
+      signer: mode === "late-sibling" ? f.owner : f.reader,
+      pubkey: mode === "late-sibling" ? owner : reader,
       pool,
       eventStore: store,
       storage,
-      databaseFactory: (_, plane) => {
-        if (plane === "channels") return chats;
-        if (mode !== "late-sibling" || (plane !== "control" && !plane.startsWith("control@"))) return;
-        if (controls.has(plane)) return controls.get(plane);
-        const db = asyncMemoryDatabase();
-        const add = db.add.bind(db);
-        db.add = async (event) => {
-          if (event.content === '{"name":"losing-only Control"}') {
-            losingWrite = true;
-            await releaseLosing.promise;
-          }
-          return add(event);
-        };
-        controls.set(plane, db);
-        return db;
-      },
+      envelopeDatabaseFactory: envelopes.factory,
       historySync: "off",
       onMaterialChange: async (next) => {
         durable = next;
@@ -689,14 +797,6 @@ for (
         }
       },
     });
-    const route = community["route"].bind(community);
-    community["route"] = async (...args) => {
-      if (args[1].rumor.content === '{"name":"unsettled control"}') {
-        routeBlocked = true;
-        await releaseRoute.promise;
-      }
-      return await route(...args);
-    };
     const exposed: string[] = [];
     const epochs = community.epoch$.subscribe(() => exposed.push(community.material.community_root));
     let start: Promise<void> | undefined;
@@ -751,13 +851,39 @@ for (
             losingRekeyAuthor = high.next.nextBaseRekey.key.pk;
           }
           rekeys = rotation.rekeyWraps;
+          if (mode === "owner-beside-unresolved-delegate") {
+            const delivered = decodeWrap(rekeys[0], rotation.rekeyKey.convKey)!;
+            const parsed = parseRekeyResult(delivered);
+            if (parsed.kind !== "parsed") throw new Error("invalid owner proof fixture");
+            const { blobs, newEpoch } = parsed.value;
+            const opening = blobs.find(({ locator }) =>
+              locator === rekeyLocator(owner, reader, ROOT_SCOPE_HEX, newEpoch)
+            )!;
+            const plaintext = await f.reader.nip44.decrypt(owner, opening.wrapped);
+            const rival = [{
+              locator: rekeyLocator(reader, reader, ROOT_SCOPE_HEX, newEpoch),
+              wrapped: await f.reader.nip44.encrypt(reader, plaintext),
+            }];
+            const ownerProof = delivered.rumor;
+            f.database.add(
+              await giftWrap(rotation.rekeyKey.sk, rotation.rekeyKey.convKey, f.reader)({
+                kind: ownerProof.kind,
+                created_at: ownerProof.created_at,
+                content: JSON.stringify(rival),
+                tags: [
+                  ...ownerProof.tags,
+                  ["vac", grantLocator(hexToBytes(material.community_id), reader), "1", "ab".repeat(32)],
+                ],
+              }),
+            );
+          }
           if (mode === "mixed-generations") {
             const draft = decodeWrap(rekeys[0], rotation.rekeyKey.convKey)!.rumor;
-            const make = (index: number, ms: number) =>
+            const make = (index: number, ms: number, opens = false) =>
               giftWrap(rotation.rekeyKey.sk, rotation.rekeyKey.convKey, f.owner)({
                 kind: draft.kind,
                 created_at: Math.floor(ms / 1000),
-                content: index === 1 ? draft.content : "[]",
+                content: opens ? draft.content : "[]",
                 tags: [
                   ...draft.tags.filter((tag) => tag[0] !== "ms" && tag[0] !== "chunk"),
                   ["ms", String(ms % 1000)],
@@ -765,7 +891,7 @@ for (
                 ],
               });
             rekeys = [await make(1, cutoff * 1000), await make(2, cutoff * 1000 + 500)];
-            completeGeneration = await make(2, cutoff * 1000);
+            completeGeneration = await make(2, cutoff * 1000, true);
           }
           for (
             const wrap of [
@@ -792,6 +918,7 @@ for (
           );
           await time.tickAsync(2_000);
           low = await rotate(f.tipKeys, f.tipHeads, 0x50);
+          if (mode === "late-sibling") winningRekeyAuthor = low.next.nextBaseRekey.key.pk;
           for (const wrap of low.compactionWraps) f.database.add(wrap);
         }
       }
@@ -822,25 +949,17 @@ for (
         );
         live.next(msg.wrap);
         await settle();
-        expect(await community.channelStore(privateID).getEvent(msg.rumorId)).toBeDefined();
+        expect(await community.getChannel(privateID)!.findRumor(msg.rumorId)).toBeDefined();
         expect(community.material.channels).toEqual(material.channels);
         expect(community.canDo(PERM.MANAGE_CHANNELS)).toBe(false);
       } else if (mode === "read" || mode === "read-while-paging" || mode === "live-control") {
         if (mode === "read-while-paging") expect(nextPagePending).toBe(true);
         await settle();
-        expect((await community.rumorStore.getByFilters([{}])).some((r) => r.content === CURRENT)).toBe(true);
+        expect((await channelRumors(community, f.channelId)).some((r) => r.content === CURRENT)).toBe(true);
         expect([...community.syncCoverage$.value.values()].some((value) => value.state === "syncing")).toBe(true);
         if (mode === "live-control") {
-          await expect(community.publishToPlane(
-            { plane: "control" },
-            await EditionFactory.create({
-              vsk: VSK.METADATA,
-              eid: material.community_id,
-              version: 1,
-              content: "{}",
-            }),
-            { plaintext: true },
-          )).rejects.toThrow("authority is still synchronizing");
+          await expect(community.admin.editMetadata({ name: "not authorized yet" }))
+            .rejects.toThrow("authority is still synchronizing");
         }
         pending.next(tombstone);
         await settle();
@@ -940,33 +1059,76 @@ for (
         await time.tickAsync(0);
         await settle();
         expect(community.material.community_root).toBe(low!.next.material.community_root);
+        // The winner's terminal and Control reads can settle independently of
+        // the admitted old Control write. Do not grant authority to a
+        // merely painted projection or let that write unblock the assertion.
+        let authoritative = false;
+        const ready = community.authoritative$.subscribe((value) => authoritative = value);
+        try {
+          for (let tick = 0; !authoritative && tick < 10; tick++) {
+            await time.tickAsync(10);
+            await settle();
+          }
+          expect(losingWriteFinished).toBe(false);
+          expect(authoritative).toBe(true);
+          expect(community.state$.value.metadata?.name).toBe(f.current.name);
+          const corrected = await envelopes.rows(community, CORRECTION_CONTROL_PARTITION, {
+            wrapAddress: low!.next.control.pk,
+          });
+          expect(corrected.some(({ relays }) => relays.some(({ url }) => url === silent))).toBe(true);
+          const visible = community.getChannel(f.channelId)!;
+          expect(await visible.findRumor(messages[0].rumorId)).toBeDefined();
+          expect(await visible.findRumor(messages[1].rumorId)).toBeUndefined();
+          const text = "acknowledged on winning branch before losing write returned";
+          await visible.sendMessage({ text });
+          const winner = deriveConcordKeys(community.material, community.state$.value.channels);
+          const address = winner.channels.get(f.channelId)!.pk;
+          const sent = published.find(({ wire }) =>
+            wire.pubkey === address &&
+            decodeWrap(wire, winner.channels.get(f.channelId)!.convKey)?.rumor.content === text
+          );
+          expect(sent?.relays.length).toBeGreaterThan(0);
+          expect(
+            await visible.findRumor(
+              decodeWrap(sent!.wire, winner.channels.get(f.channelId)!.convKey)!.rumor.id,
+            ),
+          ).toBeDefined();
+          expect(losingWriteFinished).toBe(false);
+        } finally {
+          ready.unsubscribe();
+        }
         releaseLosing.resolve();
         await settle();
-        expect(await community.controlStore.getEvent(losingMetadata.rumorId)).toBeUndefined();
+        expect(
+          [...(community.state$.value.controlVerification?.heads.values() ?? [])]
+            .some(({ edition }) => edition.rumor.id === losingMetadata.rumorId),
+        ).toBe(false);
         expect(community.state$.value.metadata?.name).toBe(f.current.name);
         expect(openCore).toBe(1);
         expect(durable.held_roots?.find((root) => root.key === material.community_root)?.retired_at).toBe(cutoff);
-        expect(!!await community.rumorStore.getEvent(messages[0].rumorId)).toBe(true);
-        expect(!!await community.rumorStore.getEvent(messages[1].rumorId)).toBe(false);
-        expect(!!await community.rumorStore.getEvent(messages[2].rumorId)).toBe(true);
+        const visible = community.getChannel(f.channelId)!;
+        expect(await visible.findRumor(messages[0].rumorId)).toBeDefined();
+        expect(await visible.findRumor(messages[1].rumorId)).toBeUndefined();
+        expect(await visible.findRumor(messages[2].rumorId)).toBeDefined();
         community.dispose();
         await community.drain();
         restored = new ConcordCommunity({
           material: durable,
-          signer: f.reader,
-          pubkey: reader,
+          signer: f.owner,
+          pubkey: owner,
           pool,
           eventStore: store,
           storage,
-          databaseFactory: (_, plane) => plane === "channels" ? chats : undefined,
+          envelopeDatabaseFactory: envelopes.factory,
           historySync: "off",
         });
         const restarting = restored.start();
         await time.tickAsync(1);
         await restarting;
-        expect(!!await restored.rumorStore.getEvent(messages[0].rumorId)).toBe(true);
-        expect(!!await restored.rumorStore.getEvent(messages[1].rumorId)).toBe(false);
-        expect(!!await restored.rumorStore.getEvent(messages[2].rumorId)).toBe(true);
+        const visibleAfterRestart = restored.getChannel(f.channelId)!;
+        expect(await visibleAfterRestart.findRumor(messages[0].rumorId)).toBeDefined();
+        expect(await visibleAfterRestart.findRumor(messages[1].rumorId)).toBeUndefined();
+        expect(await visibleAfterRestart.findRumor(messages[2].rumorId)).toBeDefined();
       } else {
         if (mode === "late-owner-proof") {
           expect(community.epoch$.value).toBe(3);
@@ -1015,6 +1177,100 @@ for (
     }
   });
 }
+
+it("history off recovers a lower late delegated sibling after a cold restore", async () => {
+  const f = await sparseEpochFixture();
+  const delegate = new PrivateKeySigner(generateSecretKey());
+  const actor = await delegate.getPublicKey();
+  const reader = await f.reader.getPublicKey();
+  const owner = await f.owner.getPublicKey();
+  const old = f.oldKeys;
+  const role = bytesToHex(generateSecretKey());
+  const eid = grantLocator(hexToBytes(old.material.community_id), actor);
+  const records = await Promise.all([
+    EditionFactory.create({
+      vsk: VSK.ROLE,
+      eid: role,
+      version: 1,
+      content: JSON.stringify({ name: "Refounder", position: 1, permissions: String(PERM.BAN) }),
+    }),
+    EditionFactory.create({
+      vsk: VSK.GRANT,
+      eid,
+      version: 1,
+      content: JSON.stringify({ member: actor, role_ids: [role] }),
+    }),
+  ]);
+  for (const rumor of records) {
+    f.database.add((await wrapForTarget(old, { plane: "control" }, f.owner, rumor)).wrap);
+  }
+  const heads = f.database.getByFilters({ authors: [old.control.pk] })
+    .map((wrap) => decodeReceivedWrap(wrap, old.planes.get(old.control.pk)!)!);
+  const state = foldControl(heads, old.material);
+  const grant = state.controlVerification!.heads.get(eid)!;
+  const high = await buildRefounding(old, f.owner, {
+    channels: state.channels,
+    heads,
+    state,
+    self: owner,
+    recipients: [reader, actor, owner],
+    newRoot: new Uint8Array(32).fill(0x71),
+    newControlRoot: new Uint8Array(32).fill(0x72),
+  });
+  const low = await buildRefounding(old, delegate, {
+    channels: state.channels,
+    heads,
+    state,
+    self: actor,
+    recipients: [reader, actor, owner],
+    vac: [eid, String(grant.version), grant.hash],
+    newRoot: new Uint8Array(32).fill(0x51),
+    newControlRoot: new Uint8Array(32).fill(0x52),
+  });
+  for (const wrap of [...high.rekeyWraps, ...high.compactionWraps, ...low.compactionWraps]) f.database.add(wrap);
+  const net = gatedTransport(f);
+  const store = new EventStore();
+  const { control_root: _privateKey, ...held } = high.next.material;
+  const community = new ConcordCommunity({
+    material: held,
+    signer: f.reader,
+    pubkey: reader,
+    pool: net.pool,
+    eventStore: store,
+    storage: memoryStorage(),
+    relays: [RELAY],
+    historySync: "off",
+  });
+  try {
+    await community.start();
+    const predecessor = old.nextBaseRekey.key.pk;
+    expect(net.calls.some(({ method, authors }) => method === "subscription" && authors.includes(predecessor))).toBe(
+      true,
+    );
+    expect(net.calls.some(({ method, authors }) => method === "request" && authors.join(",") === predecessor)).toBe(
+      true,
+    );
+    expect(community.material.community_root).toBe(held.community_root);
+    expect(net.calls.some(({ authors }) => authors.includes(old.control.pk))).toBe(false);
+    // The successor was cold-restored and the losing rekey reaches a relay
+    // after startup but before the requested predecessor page is released.
+    for (const wrap of low.rekeyWraps) f.database.add(wrap);
+    net.releaseHistory();
+    await waitFor(() => community.material.community_root === low.next.material.community_root, 8_000);
+    expect(net.calls.some(({ authors }) => authors.includes(old.control.pk))).toBe(true);
+    expect(
+      net.calls.some(({ authors }) =>
+        authors.includes(old.guestbook.pk) || authors.includes(old.channels.get(f.channelId)!.pk)
+      ),
+    ).toBe(false);
+    expect(community.material.root_epoch).toBe(held.root_epoch);
+  } finally {
+    community.dispose();
+    net.dispose();
+    await community.drain();
+    store.dispose();
+  }
+});
 
 for (const mode of ["background", "off", "truncated", "partial", "retry", "tombstone", "handoff"] as const) {
   const historySync = mode === "background" ? "background" : "off";
@@ -1081,7 +1337,18 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
         newControlRoot: new Uint8Array(32).fill(0x71),
       });
     const high = await rotate(0x70);
-    const low = await rotate(0x60);
+    // For the offline cutoff case the old message must already have occurred
+    // at receipt, but still be later than the ultimately accepted rotation.
+    const low = mode === "off"
+      ? await (async () => {
+        const clock = new FakeTime(Date.now() - 30_000);
+        try {
+          return await rotate(0x60);
+        } finally {
+          clock.restore();
+        }
+      })()
+      : await rotate(0x60);
     const { control_root: _secret, ...highRead } = high.next.material;
     const current = mode !== "off" ? highRead : {
       ...highRead,
@@ -1144,9 +1411,10 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
     const net = gatedTransport(f);
     const store = new EventStore();
     const storage = memoryStorage();
-    const databases = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
+    const envelopes = testEnvelopes();
     const saveStarted = signal<void>();
     const allowSave = signal<void>();
+    let handoffTombstone: NostrEvent | undefined;
     let persisted = current;
     const options: ConcordCommunityOptions = {
       material: current,
@@ -1158,11 +1426,7 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
       relays: [RELAY],
       historySync,
       ...(verification ? { controlVerification: verification } : {}),
-      databaseFactory: (_community: string, plane: string) => {
-        let db = databases.get(plane);
-        if (!db) databases.set(plane, db = asyncMemoryDatabase());
-        return db;
-      },
+      envelopeDatabaseFactory: envelopes.factory,
       onMaterialChange: async (material: JoinMaterial) => {
         persisted = material;
         if (
@@ -1170,6 +1434,12 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
         ) {
           saveStarted.resolve();
           await allowSave.promise;
+          if (mode === "handoff" && handoffTombstone) {
+            const tombstone = handoffTombstone;
+            // The storage callback is about to acknowledge the save; the
+            // ledger has not run its final synchronous proof check yet.
+            queueMicrotask(() => store.add(tombstone));
+          }
         }
       },
     };
@@ -1188,25 +1458,26 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
       }
     };
     const stateSub = community.state$.subscribe(() => inspect("state"));
-    const removalSub = community.rumorStore.remove$.subscribe(() => inspect("remove"));
+    const readDb = envelopes.factory(self, current.community_id);
+    const removalSub = readDb.changes$.pipe(filter(({ type }) => type === "removed"))
+      .subscribe(() => inspect("remove"));
     try {
       await community.start();
       await settle();
       expect(community.standingOf(self).roleIds).toEqual([role]);
-      const highStore = community.controlStore;
+      const controlConversation = community.view$.pipe(map(({ baseKeys }) => bytesToHex(baseKeys.control.convKey)));
+      const highConversation = await firstValueFrom(controlConversation);
       if (historySync === "off") {
-        expect(net.historicalCalls()).toEqual([]);
+        const optional = [f.oldKeys.control.pk, f.oldKeys.guestbook.pk, f.oldKeys.channels.get(f.channelId)!.pk];
+        expect(net.calls.filter((call) => call.authors.some((author) => optional.includes(author)))).toEqual([]);
         if (mode === "off") {
           const target = { plane: "channel" as const, channelId: f.channelId };
           const oldRumor = await bindToChannel(f.channelId, old.root_epoch)(
             await ChatMessageFactory.create("old input"),
           );
-          const oldInput = await wrapForTarget(f.oldKeys, target, f.owner, {
-            ...oldRumor,
-            created_at: Math.floor(Date.now() / 1000) + 30,
-          });
+          const oldInput = await wrapForTarget(f.oldKeys, target, f.owner, oldRumor);
           net.deliver(oldInput.wrap);
-          await waitFor(async () => !!await community.rumorStore.getEvent(oldInput.rumorId));
+          await waitFor(async () => !!await community.getChannel(f.channelId)!.findRumor(oldInput.rumorId));
         }
         // Authenticated local input not requested by the live subscription.
         for (const wrap of low.rekeyWraps) net.deliver(wrap);
@@ -1223,20 +1494,7 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
           await DissolutionFactory.create(current.community_id),
         );
         if (mode === "tombstone") store.add(tombstone.wrap);
-        else {
-          const original = store.getByFilters.bind(store);
-          store.getByFilters = (filters) => {
-            const events = original(filters);
-            const [query] = Array.isArray(filters) ? filters : [filters];
-            if (query?.authors?.[0] === low.next.dissolved.pk) {
-              // Return the previous cache snapshot, then inject evidence in the
-              // microtask between the async guard and the owner continuation.
-              store.getByFilters = original;
-              queueMicrotask(() => store.add(tombstone.wrap));
-            }
-            return events;
-          };
-        }
+        else handoffTombstone = tombstone.wrap;
         allowSave.resolve();
         await waitFor(() => community.state$.value.dissolved);
         expect(persisted.community_root).toBe(current.community_root);
@@ -1267,21 +1525,22 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
       ).toBe(true);
       expect(community.standingOf(self).roleIds).toEqual([]);
       expect(community.state$.value.channels.map((channel) => channel.channel_id)).toContain(f.channelId);
-      expect(community.controlStore).not.toBe(highStore);
-      expect((await community.controlStore.getByFilters([{}])).some((event) => event.id === revoke.rumorId)).toBe(true);
-      if (historySync === "off") expect(net.historicalCalls()).toEqual([]);
+      expect(await firstValueFrom(controlConversation)).not.toBe(highConversation);
+      expect(community.state$.value.controlVerification?.heads.get(grant.eid)?.edition.rumor.id).toBe(revoke.rumorId);
+      if (historySync === "off") {
+        const optional = [f.oldKeys.control.pk, f.oldKeys.guestbook.pk, f.oldKeys.channels.get(f.channelId)!.pk];
+        expect(net.calls.some((call) => call.authors.some((author) => optional.includes(author)))).toBe(false);
+      }
       if (mode === "off") {
         expect(cutoffReads.map((reading) => reading.source)).toContain("remove");
         expect(
-          cutoffReads.every((reading) =>
-            reading.material === low.next.material.community_root && reading.roles.length === 0
+          cutoffReads.filter((reading) =>
+            reading.material !== low.next.material.community_root || reading.roles.length !== 0
           ),
-        ).toBe(true);
+        ).toEqual([]);
         expect(community.material.channels.some((channel) => channel.id === privateId)).toBe(true);
-        await expect(community.publishToPlane(
-          { plane: "channel", channelId: privateId },
-          await bindToChannel(privateId, 1)(await ChatMessageFactory.create("do not publish")),
-        )).rejects.toThrow("private channel write awaits a key verified on the accepted branch");
+        await expect(community.getChannel(privateId)!.sendMessage({ text: "do not publish" }))
+          .rejects.toThrow("private channel write awaits a key verified on the accepted branch");
         const inherited = community.material.channels.find((entry) => entry.id === privateId)!;
         const winningRekey = await buildChannelRekey(community.material, inherited, f.owner, {
           self: owner,
@@ -1289,10 +1548,7 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
         });
         for (const wrap of winningRekey.rekeyWraps) net.deliver(wrap);
         await waitFor(() => community.material.channels.find((entry) => entry.id === privateId)?.epoch === 2);
-        await community.publishToPlane(
-          { plane: "channel", channelId: privateId },
-          await bindToChannel(privateId, 2)(await ChatMessageFactory.create("winning private write")),
-        );
+        await community.getChannel(privateId)!.sendMessage({ text: "winning private write" });
         const proof = JSON.parse(
           (await storage.getItem(privateChannelWriteProofsKey(self, current.community_id)))!,
         ) as string[];
@@ -1321,10 +1577,7 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
         expect(cold.standingOf(self).roleIds).toEqual([]);
         expect(cold.material.community_root).toBe(low.next.material.community_root);
         if (mode === "off") {
-          await cold.publishToPlane(
-            { plane: "channel", channelId: privateId },
-            await bindToChannel(privateId, 2)(await ChatMessageFactory.create("restart winning private write")),
-          );
+          await cold.getChannel(privateId)!.sendMessage({ text: "restart winning private write" });
         }
       } finally {
         cold?.dispose();
@@ -1377,7 +1630,20 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
       for (const proof of ["valid", "losing", "legacy"] as const) {
         const local = new EventStore();
         const wire = proof === "valid" ? winGrant.wrap : proof === "losing" ? input.wrap : undefined;
-        if (wire) local.add(wire);
+        if (wire) {
+          const keys = proof === "valid" ? low.next : high.next;
+          const plane = keys.planes.get(wire.pubkey)!;
+          const decoded = decodeReceivedWrap(wire, plane)!;
+          const db = envelopes.factory(self, current.community_id);
+          try {
+            const partition = CORRECTION_CONTROL_PARTITION;
+            const lease = await db.openPartition(partition);
+            const source = historyEnvelopeSource(keys, wire.pubkey, plane);
+            await db.put([envelopeFromDecoded(partition, wire, decoded, plane, [source])], lease);
+          } finally {
+            await db.close();
+          }
+        }
         const remote = new EventMemory();
         const message = await wrapForTarget(
           low.next,
@@ -1408,7 +1674,7 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
           await restored.start();
           await settle();
           expect(restored.phase$.value).toBe("live");
-          expect(await restored.rumorStore.getEvent(message.rumorId)).toBeDefined();
+          expect(await restored.getChannel(f.channelId)!.findRumor(message.rumorId)).toBeDefined();
           expect(restored.canDo(PERM.BAN)).toBe(proof === "valid");
           expect(
             restored.state$.value.controlVerification?.pending.some((entry) =>
@@ -1430,6 +1696,7 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
       allowSave.resolve();
       stateSub.unsubscribe();
       removalSub.unsubscribe();
+      await readDb.close();
       if (!disposed) community.dispose();
       net.releaseHistory();
       net.dispose();
@@ -1449,7 +1716,7 @@ it("history off enforces a new retired cutoff for a hidden channel even when the
   const time = new FakeTime(cutoff * 1000 + 100);
   const net = gatedTransport(f);
   const store = new EventStore();
-  const db = asyncMemoryDatabase();
+  const envelopes = testEnvelopes();
   const current: JoinMaterial = {
     ...f.current,
     held_roots: f.current.held_roots!.map((root) => ({ ...root, retired_at: cutoff - 100 })),
@@ -1463,7 +1730,7 @@ it("history off enforces a new retired cutoff for a hidden channel even when the
     storage: memoryStorage(),
     relays: [RELAY],
     historySync: "off",
-    databaseFactory: (_community, partition) => partition === "channels" ? db : undefined,
+    envelopeDatabaseFactory: envelopes.factory,
   });
   try {
     const target = { plane: "channel" as const, channelId: f.channelId };
@@ -1477,8 +1744,8 @@ it("history off enforces a new retired cutoff for a hidden channel even when the
     net.deliver(exact.wrap);
     net.deliver(after.wrap);
     await settle();
-    expect(await db.getEvent(exact.rumorId)).toBeDefined();
-    expect(await db.getEvent(after.rumorId)).toBeDefined();
+    expect(await envelopes.rows(community, "channels", { rumorId: exact.rumorId })).toHaveLength(1);
+    expect(await envelopes.rows(community, "channels", { rumorId: after.rumorId })).toHaveLength(1);
 
     const channelHead = [...community.state$.value.controlVerification!.heads.values()].find((head) =>
       head.vsk === VSK.CHANNEL && head.eid === f.channelId
@@ -1512,10 +1779,10 @@ it("history off enforces a new retired cutoff for a hidden channel even when the
     await settle();
     expect(community.material.root_epoch).toBe(4);
     expect(community.material.held_roots?.map((root) => root.retired_at).sort()).toEqual([cutoff - 100, cutoff]);
-    expect(await community.rumorStore.getEvent(after.rumorId)).toBeUndefined();
+    expect(await channelRumors(community, f.channelId, [{ ids: [after.rumorId] }])).toEqual([]);
     await settle();
-    expect(await db.getEvent(after.rumorId)).toBeUndefined();
-    expect(await db.getEvent(exact.rumorId)).toBeDefined();
+    expect(await envelopes.rows(community, "channels", { rumorId: after.rumorId })).toHaveLength(0);
+    expect(await envelopes.rows(community, "channels", { rumorId: exact.rumorId })).toHaveLength(1);
     expect(net.historicalCalls()).toEqual([]);
   } finally {
     community.dispose();
@@ -1540,18 +1807,14 @@ it("a private key minted on a corrected branch remains writeable after a cold re
     }],
   };
   const storage = memoryStorage();
-  const databases = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
+  const envelopes = testEnvelopes();
   const options = {
     signer: f.owner,
     pubkey: self,
     storage,
     relays: [RELAY],
     historySync: "off" as const,
-    databaseFactory: (_community: string, partition: string) => {
-      let database = databases.get(partition);
-      if (!database) databases.set(partition, database = asyncMemoryDatabase());
-      return database;
-    },
+    envelopeDatabaseFactory: envelopes.factory,
     onMaterialChange: (updated: JoinMaterial) => {
       material = updated;
     },
@@ -1564,16 +1827,13 @@ it("a private key minted on a corrected branch remains writeable after a cold re
     try {
       await community.start();
       await settle();
-      if (mode === "mint") id = await community.createChannel("new private", { private: true });
+      if (mode === "mint") id = await community.admin.createChannel("new private", { private: true });
       expect(community.getChannel(id!)).toBeDefined();
       const held = community.material.channels.find((entry) => entry.id === id)!;
       const index = (await storage.getItem(privateChannelWriteProofsKey(self, community.communityId)))!;
       expect(JSON.parse(index)).toHaveLength(1);
       expect(index).not.toContain(held.key);
-      await community.publishToPlane(
-        { plane: "channel", channelId: id! },
-        await bindToChannel(id!, held.epoch)(await ChatMessageFactory.create(`verified write: ${mode}`)),
-      );
+      await community.getChannel(id!)!.sendMessage({ text: `verified write: ${mode}` });
     } finally {
       community.dispose();
       await community.drain();

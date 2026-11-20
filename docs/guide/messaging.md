@@ -49,7 +49,7 @@ What a handle offers:
 - `lastMessage$`: the newest visible message you hold locally (useful for channel-list previews).
 - `timeline$(filters?)`: raw inputs for this channel (edits, reactions, deletes, custom kinds) with bans already
   filtered out.
-- `pins$` and `setPins(entries)`: see [Pins](./pins).
+- `pins$`, `getPins`, `observePins`, `pinList` and `setPins`: see [Pins](./pins).
 - `sending$`: true while a `sendMessage` call on this handle is in progress.
 - Actions: `sendMessage`, `sendEvent`, `replyToThread`, `react`, `editMessage`, `deleteMessage` and `delete`.
 - Private-channel actions: `grantAccess(member)`, `rotate({ keep, exclude })` and `leave()`. These reject on a public
@@ -65,13 +65,13 @@ for reaction updates.
 
 - **Public:** the key is derived from the community root, so every member can read it.
 - **Private:** the channel has its own key. You get it from the invite you joined with, from a member who calls
-  `grantChannelAccess` (see [Invites](./invites)), or by creating the channel yourself.
+  `channel.grantAccess(member)` (see [Invites](./invites)), or by creating the channel yourself.
 
 The community syncs every private channel it holds a key for. If a key rotation leaves you out, the key is dropped and
 `accessible` turns false. To leave a private channel yourself:
 
 ```
-await community.leaveChannel(channelId)   // or channel.leave()
+await channel.leave()
 ```
 
 Leaving drops your copy of the key and stops that channel's sync; other members are not affected. Messages you already
@@ -96,9 +96,9 @@ The kinds you will see:
 - Anything else sent with `sendEvent` arrives unchanged.
 
 See [Kinds](../reference/kinds) for the full list. Sort messages with `rumorMs(rumor)` rather than `created_at`, so
-messages sent in the same second keep their order. Raw managed stores such as `community.channelStore(channelId)` are
-for trusted diagnostics, not rendering or writing. Don't call `add` or update rows directly: that bypasses verified
-intake. Use the channel's send methods and observe its timeline instead.
+messages sent in the same second keep their order. Use `channel.timelineWindow$()` for a bounded window with room for
+older pages, or `channel.findRumor(id)` to resolve an individual message. Send through the channel rather than inserting
+rows into its database.
 
 ### Edits
 
@@ -142,11 +142,12 @@ Rebuild reaction groups on each emission so bans take effect without new traffic
 
 ### Typing indicators
 
-Received typing indicators accumulate in the channel store, so filter to a recent window and skip your own pubkey:
+Typing indicators arrive on the channel's live-only `ephemeral$` stream. Keep a short window in your app and skip your
+own pubkey:
 
 ```
-typing$ = community.channelTimeline(channelId, [{ kinds: [TYPING_KIND] }])
-  .map(rumors => authors where rumorMs(r) > now - 5s and r.pubkey != community.pubkey)
+signals$ = community.getChannel(channelId).ephemeral$
+  .filter(rumor => rumor.kind == TYPING_KIND and rumor.pubkey != community.pubkey)
 ```
 
 Combine it with an `interval` so entries expire without new traffic. To send one, see `sendEvent` below.
@@ -155,14 +156,14 @@ Combine it with an `interval` so entries expire without new traffic. To send one
 
 ```
 try:
-  await community.sendMessage(channelId, "look :party_parrot:", { id: parent.id, author: parent.pubkey },
+  await community.messaging.sendMessage(channelId, "look :party_parrot:", { id: parent.id, author: parent.pubkey },
     files, [partyParrot], { onUploadProgress: ({ done, total, phase }) => showProgress(...) })
 catch MissingChannelKeyError as err:
   disableComposer(err.channelId)   // a private channel you hold no key for
 ```
 
-The send methods on the community (each takes `channelId` first; the channel handle has the same methods without it, and
-its `sendMessage` takes one object `{ text, replyTo, files, emojis, subject, onUploadProgress }`):
+The send methods on `community.messaging` (each takes `channelId` first; the channel handle has the same methods without
+it, and its `sendMessage` takes one object `{ text, replyTo, files, emojis, subject, onUploadProgress }`):
 
 - `sendMessage(channelId, text, replyTo?, files?, emojis?, options?)`: a kind 9 message. `replyTo` makes it an inline
   reply, `files` are attachments, `emojis` are custom emoji, and `options.subject` makes it a titled forum post.
@@ -191,7 +192,7 @@ kept, which suits typing indicators (throttle them to one every few seconds):
 
 ```
 template = { kind: TYPING_KIND, content: "", tags: [], created_at: now() }
-await community.sendEvent(channelId, template, { ephemeral: true })
+await community.messaging.sendEvent(channelId, template, { ephemeral: true })
 ```
 
 ## Attachments
@@ -262,7 +263,8 @@ needs `MANAGE_METADATA` and posts a timer notice in each channel whose key you h
 - New chat messages carry an expiration, and relays are asked to drop them after it.
 - Expired messages disappear from `messages$` and `channelTimeline` as time passes, even without new traffic.
 - Deletes and timer notices never expire; changing the timer does not affect messages already sent.
-- `await community.purgeExpiredMessages()` removes expired messages from local stores and returns how many it removed.
+- Timelines hide expired messages independently of storage cleanup. `await community.purgeExpiredMessages()` removes
+  expired wraps from local storage and returns the number of wraps removed, not the number of distinct messages.
 - To purge automatically, call `community.schedulePurge({ intervalMs })` or `client.schedulePurge()`; both are off by
   default and return a function that stops the schedule.
 

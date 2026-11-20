@@ -4,7 +4,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { Rumor } from "applesauce-core/helpers/event";
-import { combineLatest, distinctUntilChanged, firstValueFrom, map, startWith } from "rxjs";
+import { distinctUntilChanged, map, merge, of, switchMap } from "rxjs";
 import type { Observable } from "rxjs";
 
 import { isAuthorDeleted } from "../../helpers/author-deletion.ts";
@@ -12,6 +12,7 @@ import { channelGroupKey, pinsLocator } from "../../helpers/crypto.ts";
 import { channelEpochOf, type ConcordKeys, type PlaneInfo, planeKeyFor } from "../../helpers/keys.ts";
 import { projectPins } from "../../helpers/pin-projection.ts";
 import {
+  createPinProof,
   encodePinList,
   type PinEntry,
   type PinListRead,
@@ -22,18 +23,23 @@ import {
 import {
   canEditionEverVerify,
   collapsePinEntries,
-  type EditionChainBase,
   isEditionRejectedByStanding,
   type PinUpkeepStage,
   pinWriteReadiness,
+  rejectedChainBase,
   withoutEdit,
 } from "../../helpers/pin-upkeep.ts";
+import { rumorMs } from "../../helpers/stream.ts";
 import { observePins, type PinDisplayOptions } from "./observe.ts";
-import { type CommunityState, type ConcordSyncPhase, type DecodedEvent, type JoinMaterial, VSK } from "../../types.ts";
-import type { EditionGuard } from "../administration/admin.ts";
+import { type CommunityState, type ConcordSyncPhase, type DecodedEvent, PERM, VSK } from "../../types.ts";
+import type { ControlAdministration, EditionGuard } from "../administration/admin.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
+import { sameActionCoordinate } from "../runtime/action-authority.ts";
 import { PinMaintainer } from "./pin-maintainer.ts";
+import type { ChannelEffects, ChannelEvidenceQueries } from "../channels/envelope-timeline.ts";
+import type { Authority, ConcordCommunityView } from "../state/authority.ts";
+import { controlRecords } from "../state/authority-evidence.ts";
 
 /**
  * Bounded memo of {@link verifyPinEntry}, keyed by channel and the exact entry bytes (CORD-04 §7 caching). It keeps its
@@ -140,55 +146,16 @@ export function hasRetainedEdition(history: Iterable<DecodedEvent>, eid: string,
   return false;
 }
 
-/** What {@link CommunityPins} needs from its community; closures keep it free of engine state. */
-export interface CommunityPinsHost {
-  /** The community id (hex). */
-  communityId(): string;
-  /** Current folded community state. */
-  state(): CommunityState;
-  /** Folded state changes. */
-  state$: Observable<CommunityState>;
-  /** Emits when channel key material changes outside the folded state. */
-  materialChanged$: Observable<void>;
-  /** Current join material, including held channel keys. */
-  material(): JoinMaterial;
-  /** Current community bans. */
-  banlist$: Observable<Set<string>>;
-  /** Raw, channel-scoped inputs spanning retained public and private history. */
-  channelInputs(channelId: string): Observable<Rumor[]>;
-  /** Whether the local user may pin messages now. */
-  canPin(): boolean;
-  /** Epoch and conversation key sealing a private channel's Pin List. */
-  privateChannelKey(channelId: string): { epoch: number; convKey: Uint8Array };
-  /** The community sync phase. */
-  phase(): ConcordSyncPhase;
-  /**
-   * Whether a retained kind-3308 edition names the entity coordinate, verified or not, unless it can never verify or
-   * current standing rejects it.
-   */
-  retainedEdition(eid: string): boolean;
-  /** The retained edition current standing rejects that a first write to the coordinate chains over (D-34). */
-  rejectedEditionBase(eid: string): EditionChainBase | undefined;
-  /** The community's duty scope, the only owner of background timers and retries (Phase 1 D-09). */
-  duties(): DutyScope;
-  /** Typed background diagnostics sink. */
-  diagnostics: DiagnosticsSink;
-  /** The local user's pubkey. */
-  self: string;
-  /** Sync phase changes. */
-  phase$: Observable<ConcordSyncPhase>;
-  /** Whether the local user may publish a Pin List now: not disposed or sealed, can sign Control, holds PIN_MESSAGES. */
-  canWrite(): boolean;
-  /** Whether to run automatic Pin List upkeep. */
-  upkeep: boolean;
-  /** Publish a Control edition, optionally guarded against a head that moves while signing. */
-  publishEdition(
-    vsk: number,
-    eid: string,
-    content: string,
-    required?: boolean | string,
-    guard?: EditionGuard,
-  ): Promise<void>;
+/** Pins owns its projections and publication; these are the lower-layer dependencies. */
+interface CommunityPinsOptions {
+  readonly authority: Pick<Authority, "current" | "view$" | "controlRows" | "controlEvidenceReady">;
+  readonly channels: ChannelEvidenceQueries;
+  readonly editions: Pick<ControlAdministration, "publishEdition" | "canDo" | "pubkey">;
+  readonly phase: { current(): ConcordSyncPhase; readonly changes$: Observable<ConcordSyncPhase> };
+  readonly privateWrites: { assertPrivateWrite(channelId: string): void };
+  readonly duties: DutyScope;
+  readonly diagnostics: DiagnosticsSink;
+  readonly upkeep: boolean;
 }
 
 /** Pin reads and the explicit replacement write for one community. */
@@ -197,26 +164,25 @@ export class CommunityPins {
   private readonly locators = new Map<string, string>();
   private readonly maintainer?: PinMaintainer;
 
-  constructor(private readonly host: CommunityPinsHost) {
+  constructor(private readonly host: CommunityPinsOptions) {
     if (!host.upkeep) return;
     this.maintainer = new PinMaintainer({
-      duties: () => host.duties(),
+      duties: () => host.duties,
       diagnostics: host.diagnostics,
-      self: host.self,
-      state: () => host.state(),
-      state$: host.state$,
-      phase: () => host.phase(),
-      phase$: host.phase$,
-      materialChanged$: host.materialChanged$,
-      canWrite: () => host.canWrite(),
+      self: host.editions.pubkey,
+      state: () => host.authority.current.state,
+      phase: () => host.phase.current(),
+      updates$: merge(host.authority.view$, host.phase.changes$),
+      canWrite: () =>
+        host.authority.controlEvidenceReady && !!host.authority.current.baseKeys.control.signing && this.canPin(),
       pinList: (id) => this.pinList(id),
       headHash: (id) => this.headHash(id),
       headContent: (id) => this.headContent(id),
-      channelInputs: (id) => host.channelInputs(id),
+      channelInputs: (id) => this.pinEffects$(id, this.pinList(id)),
       verify: (entry, id) => this.verify(entry, id),
       privateChannelKey: (id) => {
         try {
-          return host.privateChannelKey(id);
+          return this.privateKey(id);
         } catch {
           // No held key for this channel: the planner then refuses a sealed rewrite instead of guessing an epoch.
           return undefined;
@@ -224,28 +190,35 @@ export class CommunityPins {
       },
       channelKeyEpochs: (id) => this.keyEpochs(id),
       publishPinList: (id, content, expectedHead, stage: PinUpkeepStage, check) =>
-        host.publishEdition(VSK.PINS, this.locator(id), content, stage, { expectedHead, check }),
+        this.publish(id, content, stage, { expectedHead, check }),
     });
   }
 
   private locator(channelId: string): string {
     let eid = this.locators.get(channelId);
     if (eid === undefined) {
-      this.locators.set(channelId, eid = pinsLocator(hexToBytes(this.host.communityId()), channelId));
+      this.locators.set(
+        channelId,
+        eid = pinsLocator(hexToBytes(this.host.authority.current.material.community_id), channelId),
+      );
     }
     return eid;
   }
 
   /** The epochs of every key held for a channel, current first, as a fingerprint of which sealed lists can open. */
-  private keyEpochs(channelId: string): string {
-    const channel = this.host.material().channels.find((key) => key.id === channelId);
-    return channel ? [channel, ...(channel.held ?? [])].map((key) => key.epoch).join(",") : "";
+  private keyEpochs(channelId: string, view = this.host.authority.current): string {
+    const channel = view.material.channels.find((key) => key.id === channelId);
+    return channel
+      ? [channel, ...(channel.held ?? [])].map(({ epoch, key }) =>
+        `${epoch}:${channelGroupKey(hexToBytes(key), hexToBytes(channelId), epoch).pk}`
+      ).join(",")
+      : "";
   }
 
   /** The selected verified, unsuspended Pin List head of a channel, when there is one. */
   private head(channelId: string) {
     const eid = this.locator(channelId);
-    const verified = this.host.state().controlVerification;
+    const verified = this.host.authority.current.state.controlVerification;
     const head = verified?.heads.get(eid);
     return !head || verified?.suspended.has(eid) || head.vsk !== VSK.PINS ? undefined : head;
   }
@@ -267,12 +240,16 @@ export class CommunityPins {
 
   /** Open a verified Pin List; an absent head or unavailable private epoch is not an empty list. */
   pinList(channelId: string): PinListRead {
-    const eid = pinsLocator(hexToBytes(this.host.communityId()), channelId);
-    const verified = this.host.state().controlVerification;
+    return this.readList(channelId, this.host.authority.current);
+  }
+
+  private readList(channelId: string, view: ConcordCommunityView): PinListRead {
+    const eid = this.locator(channelId);
+    const verified = view.state.controlVerification;
     const head = verified?.heads.get(eid);
     if (!head || verified?.suspended.has(eid) || head.vsk !== VSK.PINS) return { available: false };
     return readPinList(head.edition.rumor.content, (epoch) => {
-      const channel = this.host.material().channels.find((key) => key.id === channelId);
+      const channel = view.material.channels.find((key) => key.id === channelId);
       const held = channel && [channel, ...(channel.held ?? [])].find((key) => String(key.epoch) === epoch);
       return held && channelGroupKey(hexToBytes(held.key), hexToBytes(channelId), held.epoch).convKey;
     });
@@ -280,37 +257,117 @@ export class CommunityPins {
 
   /** The pins a reader should see now: edited text, self-deleted, banned-author and expired pins hidden by default. */
   async pins(channelId: string, options: PinDisplayOptions = {}): Promise<VerifiedPin[]> {
-    const state = this.host.state();
-    return projectPins(this.pinList(channelId), channelId, {
-      rumors: await firstValueFrom(this.host.channelInputs(channelId)),
-      now: Date.now() / 1000,
-      showExpired: options.showExpired,
-      showBanned: options.showBanned,
-      isBanned: (pubkey) => state.banlist.has(pubkey),
-      verify: (entry, id) => this.cache.verify(entry, id),
-    });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const view = this.host.authority.current;
+      const list = this.readList(channelId, view);
+      const targets = this.pinTargets(channelId, list);
+      const evidence = !targets.ids.length
+        ? { rumors: [], complete: true }
+        : await this.host.channels.forChannel(channelId).effects(targets.ids, targets.edits);
+      if (view !== this.host.authority.current) continue;
+      if (!evidence.complete) throw new Error("Pin evidence lookup is incomplete");
+      return projectPins(list, channelId, {
+        rumors: evidence.rumors,
+        now: Date.now() / 1000,
+        showExpired: options.showExpired,
+        showBanned: options.showBanned,
+        isBanned: (pubkey) => view.state.banlist.has(pubkey),
+        verify: (entry, id) => this.cache.verify(entry, id),
+      });
+    }
+    throw new PinListNotReadyError(channelId, "changed");
   }
 
   /** Reactive {@link pins}: re-emits on a new Edit, self-deletion, Pin List head or key change, and at expiry. */
   pins$(channelId: string, options: PinDisplayOptions = {}): Observable<VerifiedPin[]> {
-    const eid = pinsLocator(hexToBytes(this.host.communityId()), channelId);
-    const list$ = combineLatest([this.host.state$, this.host.materialChanged$.pipe(startWith(undefined))]).pipe(
-      map(([state]) => {
-        const epochs = this.keyEpochs(channelId);
+    const eid = this.locator(channelId);
+    const view$ = this.host.authority.view$;
+    const list$ = view$.pipe(
+      map((view) => {
+        const { state } = view;
+        const epochs = this.keyEpochs(channelId, view);
         const head = state.controlVerification?.heads.get(eid);
         const status = state.controlVerification?.suspended.has(eid) ? "suspended" : (head?.hash ?? "none");
-        return `${status}|${epochs}`;
+        return { key: `${status}|${epochs}`, view };
       }),
-      distinctUntilChanged(),
-      map(() => this.pinList(channelId)),
+      distinctUntilChanged((a, b) => a.key === b.key),
+      map(({ view }) => this.readList(channelId, view)),
     );
-    // Invoked directly, not through store.model(): that cache hashes its arguments (observables and functions here)
-    // and keeps an unsubscribed model warm on a timer that would outlive the caller.
-    return observePins(channelId, this.host.channelInputs(channelId), list$, {
-      bans: this.host.banlist$,
-      showExpired: options.showExpired,
-      showBanned: options.showBanned,
-      verify: (entry, id) => this.cache.verify(entry, id),
+    return list$.pipe(switchMap((list) =>
+      this.pinEffects$(channelId, list).pipe(
+        // An incomplete effect read cannot prove that a pin remains undeleted.
+        switchMap((effects) =>
+          effects.complete
+            ? observePins(channelId, of(effects.rumors), of(list), {
+              bans: view$.pipe(map(({ state }) => state.banlist), distinctUntilChanged()),
+              showExpired: options.showExpired,
+              showBanned: options.showBanned,
+              verify: (entry, id) => this.cache.verify(entry, id),
+            })
+            : of<VerifiedPin[]>([])
+        ),
+      )
+    ));
+  }
+
+  private pinTargets(channelId: string, list: PinListRead): { ids: string[]; edits: string[] } {
+    const ids = new Set<string>(), edits = new Set<string>();
+    if (list.available) {
+      for (const entry of list.entries) {
+        const pin = this.verify(entry, channelId);
+        if (!pin) continue;
+        ids.add(pin.rumor.id);
+        if (pin.edit) edits.add(pin.edit.id);
+      }
+    }
+    return { ids: [...ids], edits: [...edits] };
+  }
+
+  private pinEffects$(channelId: string, list: PinListRead): Observable<ChannelEffects> {
+    const { ids, edits } = this.pinTargets(channelId, list);
+    return ids.length
+      ? this.host.channels.forChannel(channelId).effects$(ids, edits)
+      : of({ rumors: [], complete: true });
+  }
+
+  private canPin(): boolean {
+    return this.host.editions.canDo(PERM.PIN_MESSAGES);
+  }
+
+  private privateKey(channelId: string): { epoch: number; convKey: Uint8Array } {
+    const key = this.host.authority.current.material.channels.find(({ id }) => id === channelId);
+    if (!key) throw new Error("missing private Channel key");
+    return {
+      epoch: key.epoch,
+      convKey: channelGroupKey(hexToBytes(key.key), hexToBytes(channelId), key.epoch).convKey,
+    };
+  }
+
+  private publish(
+    channelId: string,
+    content: string,
+    required?: boolean | string,
+    guard?: EditionGuard,
+  ): Promise<void> {
+    const initial = this.host.authority.current;
+    const privateChannel = (view: ConcordCommunityView) =>
+      view.state.channels.find(({ channel_id }) => channel_id === channelId)?.private === true;
+    const writeKey = (view: ConcordCommunityView) =>
+      privateChannel(view) ? view.material.channels.find(({ id }) => id === channelId) : undefined;
+    const key = writeKey(initial);
+    return this.host.editions.publishEdition(VSK.PINS, this.locator(channelId), content, required, {
+      ...guard,
+      check: () => {
+        const current = this.host.authority.current;
+        const currentKey = writeKey(current);
+        if (
+          !sameActionCoordinate(initial.material, current.material) ||
+          privateChannel(initial) !== privateChannel(current) ||
+          key?.epoch !== currentKey?.epoch || key?.key !== currentKey?.key
+        ) throw new PinListNotReadyError(channelId, "changed");
+        if (privateChannel(current)) this.host.privateWrites.assertPrivateWrite(channelId);
+        guard?.check?.();
+      },
     });
   }
 
@@ -323,12 +380,26 @@ export class CommunityPins {
    * `pins(channelId, { showBanned: true })`: a default read omits banned authors' pins, and this call would drop them.
    */
   async setPins(channelId: string, entries: PinEntry[]): Promise<void> {
-    if (this.host.phase() !== "live") throw new PinListNotReadyError(channelId, "not-synced");
-    if (!this.host.canPin()) throw new Error("PIN_MESSAGES required");
-    const channel = this.host.state().channels.find((value) => value.channel_id === channelId);
+    if (this.host.phase.current() !== "live") throw new PinListNotReadyError(channelId, "not-synced");
+    if (!this.canPin()) throw new Error("PIN_MESSAGES required");
+    const initial = this.host.authority.current;
+    const channel = initial.state.channels.find((value) => value.channel_id === channelId);
     if (!channel) throw new Error("Unknown channel");
     if (entries.some((entry) => !verifyPinEntry(entry, channelId))) throw new Error("Invalid pin proof");
-    const rumors = await firstValueFrom(this.host.channelInputs(channelId));
+    const { ids, edits } = this.pinTargets(channelId, { available: true, entries });
+    const evidence = ids.length
+      ? await this.host.channels.forChannel(channelId).effects(ids, edits)
+      : { rumors: [], complete: true };
+    if (!evidence.complete) throw new Error("Pin evidence lookup is incomplete");
+    const view = this.host.authority.current;
+    const latestChannel = view.state.channels.find((value) => value.channel_id === channelId);
+    if (
+      !sameActionCoordinate(initial.material, view.material) ||
+      !latestChannel || latestChannel.private !== channel.private || !this.canPin()
+    ) {
+      throw new PinListNotReadyError(channelId, "changed");
+    }
+    const { rumors } = evidence;
     // D-31: a kept copy whose bundled Edit its author deleted is published without that bundle, never republished.
     const collapsed = collapsePinEntries(entries, channelId, {
       rumors,
@@ -337,32 +408,33 @@ export class CommunityPins {
       .map(({ entry, pin }) =>
         pin.edit !== undefined && isAuthorDeleted(pin.edit, rumors) ? withoutEdit(entry) : entry
       );
-    const eid = pinsLocator(hexToBytes(this.host.communityId()), channelId);
-    const state = this.host.state();
+    const eid = this.locator(channelId);
+    const { state, material } = view;
+    const history = () => controlRecords(this.host.authority.controlRows, material);
     const readiness = pinWriteReadiness({
-      phase: this.host.phase(),
+      phase: this.host.phase.current(),
       eid,
       verification: state.controlVerification,
       displayHeads: state.heads,
-      retained: (id) => this.host.retainedEdition(id),
+      retained: (id) => !this.host.authority.controlEvidenceReady || hasRetainedEdition(history(), id, state),
       listAvailable: this.pinList(channelId).available,
     });
     if (!readiness.ready) throw new PinListNotReadyError(channelId, readiness.reason);
     let privateKey: { epoch: number; convKey: Uint8Array } | undefined;
     if (channel.private) {
       try {
-        privateKey = this.host.privateChannelKey(channelId);
+        privateKey = this.privateKey(channelId);
       } catch {
         // CORD-04 §7: a private list is sealed under the channel's current key; without it nothing can be written.
         throw new PinListNotReadyError(channelId, "unreadable");
       }
     }
     const before = this.pinnedIds(channelId);
-    await this.host.publishEdition(VSK.PINS, eid, encodePinList(collapsed, privateKey), false, {
+    await this.publish(channelId, encodePinList(collapsed, privateKey), false, {
       expectedHead: readiness.head?.hash ?? null,
       headChanged: () => new PinListNotReadyError(channelId, "changed"),
       // CORD-04 §1: a first head over an edition current standing rejects climbs past it rather than tying at version 1.
-      chainOver: readiness.head ? undefined : this.host.rejectedEditionBase(eid),
+      chainOver: readiness.head ? undefined : rejectedChainBase(history(), eid, state),
     });
     // The messages this call newly pinned are this client's own pins: their deletion is upkept at once (D-08). Earlier
     // own pins stay on record while the published list still carries them.
@@ -386,13 +458,9 @@ export class CommunityPins {
    * nothing beyond this seed (D-05).
    */
   async seedChannel(channelId: string, isPrivate: boolean): Promise<void> {
-    if (!this.host.canPin()) return;
-    const privateKey = isPrivate ? this.host.privateChannelKey(channelId) : undefined;
-    await this.host.publishEdition(
-      VSK.PINS,
-      pinsLocator(hexToBytes(this.host.communityId()), channelId),
-      encodePinList([], privateKey),
-    );
+    if (!this.canPin()) return;
+    const privateKey = isPrivate ? this.privateKey(channelId) : undefined;
+    await this.publish(channelId, encodePinList([], privateKey));
   }
 
   /**
@@ -407,8 +475,12 @@ export class CommunityPins {
     const targets = rumor.tags.filter((tag) => tag[0] === "e");
     if (!targets.length || rumor.tags.some((tag) => tag[0] === "a")) return false;
     // A deletion can target many messages; index this snapshot once for the whole request.
+    const ids = [...new Set(targets.map(([, id]) => id))];
+    if (ids.length > 64 || ids.some((id) => !/^[a-f0-9]{64}$/.test(id))) return false;
     const retained = new Map(
-      (await firstValueFrom(this.host.channelInputs(info.channelId))).map((event) => [event.id, event]),
+      (await this.host.channels.forChannel(info.channelId).retainedTargets(ids, info)).map((
+        event,
+      ) => [event.id, event]),
     );
     let pinned: Set<string> | undefined;
     for (const tag of targets) {
@@ -416,24 +488,37 @@ export class CommunityPins {
       if (target) {
         if (
           target.pubkey !== rumor.pubkey || target.kind === 5 ||
-          !target.tags.some((t) => t[0] === "channel" && t[1] === info.channelId)
+          !target.tags.some((t) => t[0] === "channel" && t[1] === info.channelId) ||
+          !target.tags.some((t) => t[0] === "epoch" && t[1] === String(info.epoch))
         ) return false;
         continue;
       }
-      pinned ??= this.pinnedBy(info.channelId, rumor.pubkey);
+      pinned ??= this.pinnedBy(info, rumor.pubkey);
       if (!pinned.has(tag[1])) return false;
     }
     return true;
   }
 
   /** The recomputed ids of the verified pinned entries of a channel whose proven author is `author`. */
-  private pinnedBy(channelId: string, author: string): Set<string> {
+  private pinnedBy(info: PlaneInfo, author: string): Set<string> {
+    const channelId = info.channelId!;
     const list = this.pinList(channelId);
     const ids = new Set<string>();
     if (!list.available) return ids;
     for (const entry of list.entries) {
       const verified = this.cache.verify(entry, channelId);
-      if (verified?.rumor.pubkey === author) ids.add(verified.rumor.id);
+      for (const [target, proof] of [[verified?.rumor, entry], [verified?.edit, entry.edit]] as const) {
+        if (
+          !target || !proof || target.pubkey !== author ||
+          !target.tags.some((t) => t[0] === "epoch" && t[1] === String(info.epoch)) ||
+          rumorMs(target) >= (info.beforeMs ?? Infinity)
+        ) continue;
+        try {
+          if (createPinProof(proof.seal, info.convKey).keys === proof.keys) ids.add(target.id);
+        } catch {
+          // The disclosure may prove authorship, but not on this exact origin.
+        }
+      }
     }
     return ids;
   }

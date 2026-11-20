@@ -5,37 +5,34 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { EventStore } from "applesauce-core";
-import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
-import type { ConcordKeys } from "../src/helpers/keys.ts";
+import { type ConcordKeys, deriveBaseKeys, deriveChannelPlanes } from "../src/helpers/keys.ts";
+import { foldControl } from "../src/helpers/control.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
-import { CommunityExpiration, type CommunityExpirationHost } from "../src/client/channels/expiration-purge.ts";
+import { CommunityExpiration, type CommunityExpirationOptions } from "../src/client/channels/expiration-purge.ts";
 import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
-import type { ConcordDatabaseFactory, ConcordRumorStore } from "../src/client/storage/databases/factory.ts";
+import type {
+  ConcordEnvelopeDatabase,
+  ConcordEnvelopeDatabaseFactory,
+} from "../src/client/storage/envelopes/database.ts";
+import { fixture } from "../src/client/storage/envelopes/__tests__/conformance.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { ConcordClientDisposedError } from "../src/client/community-list/sync.ts";
-import {
-  type AsyncMemoryDatabase,
-  asyncMemoryDatabase,
-  deferred,
-  type FakeRelayPool,
-  fakeRelayPool,
-  ManualClock,
-} from "../src/client/__tests__/test-utils.ts";
-import { harness, settle as settleLong, until, vault } from "../src/client/community-list/__tests__/client-fixtures.ts";
+import { deferred, type FakeRelayPool, fakeRelayPool, ManualClock } from "../src/client/__tests__/test-utils.ts";
+import { harness, settle as settleLong, vault } from "../src/client/community-list/__tests__/client-fixtures.ts";
 
-import { settle } from "../src/client/__tests__/settle.ts";
+import { pollUntil, settle } from "../src/client/__tests__/settle.ts";
 const SLOT = "expiration-purge";
 const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 
 /** Persistent channel stores whose reads a test can hold, fail or count, as a slow or failing disk would. */
 interface HookedStores {
-  factory: ConcordDatabaseFactory;
-  database(channelId: string): AsyncMemoryDatabase;
+  factory: ConcordEnvelopeDatabaseFactory;
   /** Reads of each channel store so far. */
   reads: Map<string, number>;
   /** Runs before every channel store read; a returned rejection fails that read, a pending promise holds it. */
@@ -43,26 +40,20 @@ interface HookedStores {
 }
 
 function hookedStores(): HookedStores {
-  const databases = new Map<string, AsyncMemoryDatabase>();
+  const open = createMemoryEnvelopeDatabaseFactory();
   const state: HookedStores = {
     reads: new Map(),
-    database(channelId) {
-      let db = databases.get(channelId);
-      if (!db) databases.set(channelId, db = asyncMemoryDatabase());
-      return db;
-    },
-    factory: (_communityId, planeKey) => {
-      if (planeKey !== "channels" && !planeKey.startsWith("channel:")) return undefined;
-      const channelId = planeKey === "channels" ? "channels" : planeKey.slice("channel:".length);
-      const db = state.database(channelId);
-      return {
-        ...db,
-        getTimeline: async (filters: Parameters<AsyncMemoryDatabase["getTimeline"]>[0]) => {
-          state.reads.set(channelId, (state.reads.get(channelId) ?? 0) + 1);
-          await state.hook?.(channelId);
-          return db.getTimeline(filters);
-        },
+    factory: (account, community) => {
+      const db = open(account, community);
+      const envelopes = db.envelopes.bind(db);
+      db.envelopes = async (query, scope, page) => {
+        if (query.order === "expiry") {
+          state.reads.set(scope.partition, (state.reads.get(scope.partition) ?? 0) + 1);
+          await state.hook?.(scope.partition);
+        }
+        return envelopes(query, scope, page);
       };
+      return db;
     },
   };
   return state;
@@ -105,16 +96,15 @@ async function ownerCommunity(options: Partial<ConcordCommunityOptions> = {}): P
 interface Internals {
   duties: DutyScope;
   diagnostics: { reportDuty(report: DutyReport): void };
-  expiry: { purge(): Promise<number> };
+  expiry: { purge(alive?: () => boolean): Promise<number> };
 }
 
 /** Swap the community's private duty scope for one on a fresh ManualClock set to the real time. */
 function useDutyClock(community: ConcordCommunity): { clock: ManualClock; duties: DutyScope } {
   const internals = community as unknown as Internals;
   const clock = new ManualClock({ now: Date.now() });
-  internals.duties.dispose();
-  const duties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
-  internals.duties = duties;
+  const duties = internals.duties;
+  Reflect.set(duties, "clock", clock);
   return { clock, duties };
 }
 
@@ -123,24 +113,21 @@ function watchPurge(community: ConcordCommunity, fail?: (call: number) => Error 
   const expiry = (community as unknown as Internals).expiry;
   const original = expiry.purge.bind(expiry);
   const state = { calls: 0 };
-  expiry.purge = () => {
+  expiry.purge = (alive) => {
     state.calls++;
     const error = fail?.(state.calls);
-    return error ? Promise.reject(error) : original();
+    return error ? Promise.reject(error) : original(alive);
   };
   return state;
 }
 
-/** An expired kind-9 row an earlier session persisted. */
-function expiredRow(pubkey: string, channelId: string, text: string): Rumor {
-  const rumor = {
-    kind: 9,
-    pubkey,
-    content: text,
-    created_at: nowSeconds() - 600,
-    tags: [["expiration", String(nowSeconds() - 60)], ["h", channelId]],
-  };
-  return { ...rumor, id: getEventHash(rumor) } as Rumor;
+/** Trusted fixture for a persisted row an earlier engine admitted before it expired. */
+async function persistExpired(db: ConcordEnvelopeDatabase, channelId: string): Promise<string> {
+  const lease = await db.openPartition("channels");
+  const expired = fixture("channels", 1, { channel: channelId });
+  const expiresAt = nowSeconds() - 60;
+  await db.put([{ ...expired, expiresAt, rumor: { ...expired.rumor, tags: [["expiration", `${expiresAt}`]] } }], lease);
+  return expired.wrapId;
 }
 
 /** Fire what is due on the manual clock, then let the released sweep finish. */
@@ -199,21 +186,19 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
 
   it("schedulePurge sweeps at once, then once per interval", async () => {
     const stores = hookedStores();
-    const { community, store, pubkey, generalId } = await ownerCommunity({ databaseFactory: stores.factory });
+    const { community, store, pubkey, generalId } = await ownerCommunity({ envelopeDatabaseFactory: stores.factory });
+    const database = stores.factory(pubkey, community.communityId);
     try {
-      community.channelStore(generalId);
-      await settle();
       const { clock, duties } = useDutyClock(community);
       const purge = watchPurge(community);
-      const expired = expiredRow(pubkey, generalId, "gone soon");
-      stores.database("channels").mem.add(expired);
+      const expired = await persistExpired(database, generalId);
 
       const stop = community.schedulePurge({ intervalMs: 60_000 });
       // Nothing runs until the duty clock fires the zero-delay first tick.
       expect(purge.calls).toBe(0);
       await advance(clock, duties, 0);
       expect(purge.calls).toBe(1);
-      expect(stores.database("channels").mem.hasEvent(expired.id)).toBe(false);
+      expect(await database.has([expired], { partition: "channels" })).toEqual(new Set());
 
       await advance(clock, duties, 59_999);
       expect(purge.calls).toBe(1);
@@ -224,19 +209,19 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       stop();
       expect(duties.pending).toBe(0);
     } finally {
+      await database.close();
       await finish(community, store);
     }
   });
 
   it("a schedule armed before the engine is live sweeps again once sync reaches live", async () => {
     const stores = hookedStores();
-    const first = await ownerCommunity({ databaseFactory: stores.factory });
-    // Serve only the non-channel wraps, so nothing but a purge opens the channel store of the rebuilt engine.
+    const first = await ownerCommunity({ envelopeDatabaseFactory: stores.factory });
+    // Serve only non-channel wraps; the historical row is read from the existing envelope partition.
     const planes = (first.community as unknown as { keys: ConcordKeys }).keys.planes;
     first.net.setEvents(first.net.published.filter((wrap) => planes.get(wrap.pubkey)?.type !== "channel"));
     first.community.dispose();
-    const expired = expiredRow(first.pubkey, first.generalId, "left over");
-    stores.database("channels").mem.add(expired);
+    const database = stores.factory(first.pubkey, first.community.communityId);
     const store = new EventStore();
     const community = new ConcordCommunity({
       storage: memoryStorage(),
@@ -246,29 +231,31 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       pool: first.net.pool,
       eventStore: store,
       relays: ["wss://fake"],
-      databaseFactory: stores.factory,
+      envelopeDatabaseFactory: stores.factory,
       pinUpkeep: false,
     });
     try {
+      await database.openPartition("channels");
       const { clock, duties } = useDutyClock(community);
       const purge = watchPurge(community);
       community.schedulePurge({ intervalMs: 60_000 });
       await advance(clock, duties, 0);
       expect(purge.calls).toBe(1);
-      // The first sweep ran before sync folded any channel, so the row is still on disk.
-      expect(stores.database("channels").mem.hasEvent(expired.id)).toBe(true);
+      // A row became due after the first sweep (for example, inserted by a peer connection).
+      const expired = await persistExpired(database, first.generalId);
 
       await community.start();
       await settle();
       // Non-vacuity: without a sweep on reaching live the row stays until the next interval.
       await advance(clock, duties, 0);
       expect(purge.calls).toBe(2);
-      expect(stores.database("channels").mem.hasEvent(expired.id)).toBe(false);
+      expect(await database.has([expired], { partition: "channels" })).toEqual(new Set());
       await advance(clock, duties, 59_999);
       expect(purge.calls).toBe(2);
       await advance(clock, duties, 1);
       expect(purge.calls).toBe(3);
     } finally {
+      await database.close();
       await finish(community, store);
       first.store.dispose();
     }
@@ -276,10 +263,10 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
 
   it("a scheduled sweep never overlaps another sweep", async () => {
     const stores = hookedStores();
-    const { community, store, generalId } = await ownerCommunity({ databaseFactory: stores.factory });
+    const { community, store, pubkey } = await ownerCommunity({ envelopeDatabaseFactory: stores.factory });
+    const database = stores.factory(pubkey, community.communityId);
     try {
-      community.channelStore(generalId);
-      await settle();
+      await database.openPartition("channels");
       const { clock, duties } = useDutyClock(community);
       const purge = watchPurge(community);
       const held = deferred<void>();
@@ -311,6 +298,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       expect(stores.reads.get("channels")).toBeGreaterThan(readsAfter);
       stop();
     } finally {
+      await database.close();
       await finish(community, store);
     }
   });
@@ -328,24 +316,31 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       const duties = new DutyScope({ clock });
       const held = deferred<void>();
       let reads = 0;
-      const blocked = {
-        getTimeline: async () => {
-          reads++;
-          await held.promise;
-          return [];
+      const { material } = await createLegacyCommunity({ name: "Expiry", ownerPubkey: "01".repeat(32), relays: [] });
+      const host: CommunityExpirationOptions = {
+        authority: {
+          current: {
+            revision: 0,
+            material,
+            state: foldControl([], material),
+            baseKeys: deriveBaseKeys(material),
+            planes: deriveChannelPlanes(material, []),
+          },
         },
-        remove: async () => {},
-      } as unknown as ConcordRumorStore;
-      const host = {
-        disposed: () => duties.disposed,
-        channels: () => [{ channel_id: "a" }],
-        channelStores: (ids: readonly string[]) => ids.map(() => ({ store: blocked })),
-        keys: () => ({ planes: new Map(), material: { channels: [] } }),
-        eventStore: { getTimeline: async () => [] },
-        duties: () => duties,
+        store: {
+          partitionState: (partition) => Promise.resolve({ partition, generation: "test", state: "open", revision: 0 }),
+          envelopes: async () => {
+            reads++;
+            await held.promise;
+            return { rows: [], revision: 1 };
+          },
+          remove: async () => 0,
+        },
+        duties,
         diagnostics: { report: () => {} },
-        forgetExpired: () => {},
-      } as unknown as CommunityExpirationHost;
+        editions: { editMetadata: async () => {}, canDo: () => false },
+        messaging: { sendEvent: async () => "" },
+      };
       const expiry = new CommunityExpiration(host);
       const stop = expiry.schedule({ intervalMs: 60_000 });
       clock.tick(0);
@@ -405,7 +400,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       await advance(a.clock, a.duties, 0);
       expect(purge.calls).toBe(1);
 
-      await owner.community.dissolve();
+      await owner.community.admin.dissolve();
       await settle();
       expect(a.duties.slotPending(SLOT)).toBe(false);
       await advance(a.clock, a.duties, 600_000);
@@ -438,16 +433,16 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
 
   it("a failed scheduled sweep is reported as expiration-purge and the next tick retries", async () => {
     const stores = hookedStores();
-    const { community, store, generalId } = await ownerCommunity({ databaseFactory: stores.factory });
+    const { community, store, pubkey } = await ownerCommunity({ envelopeDatabaseFactory: stores.factory });
+    const database = stores.factory(pubkey, community.communityId);
     const seen: ConcordDiagnostic[] = [];
     const subscription = community.diagnostics$.subscribe((d) => seen.push(d));
     try {
-      community.channelStore(generalId);
-      await settle();
+      await database.openPartition("channels");
       const { clock, duties } = useDutyClock(community);
       const purge = watchPurge(community, (call) => (call === 2 ? new Error("purge blew up") : undefined));
 
-      // A store whose read rejects: reported with its channel id, never thrown from the timer.
+      // A partition whose read rejects: reported with its partition id, never thrown from the timer.
       let failOnce = true;
       stores.hook = () => {
         if (!failOnce) return;
@@ -456,7 +451,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       };
       const stop = community.schedulePurge({ intervalMs: 60_000 });
       await advance(clock, duties, 0);
-      const storeFailure = seen.find((d) => d.stage === "expiration-purge" && d.key === generalId);
+      const storeFailure = seen.find((d) => d.stage === "expiration-purge" && d.key === "channels");
       expect(storeFailure).toBeDefined();
       expect((storeFailure!.error as Error).message).toBe("disk read failed");
 
@@ -472,6 +467,7 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       stop();
     } finally {
       subscription.unsubscribe();
+      await database.close();
       await finish(community, store);
     }
   });
@@ -480,6 +476,9 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
 describe("client.schedulePurge (EXP-03, D-09, D-20)", () => {
   const slotOf = (community: ConcordCommunity | undefined): boolean =>
     community !== undefined && (community as unknown as Internals).duties.slotPending(SLOT);
+  const until = async (ready: () => boolean) => {
+    expect(await pollUntil(ready, 2_000)).toBe(true);
+  };
 
   it("client.schedulePurge reaches current and later-joined communities and survives stop and start", async () => {
     const { signer, material, events, storage } = await vault();

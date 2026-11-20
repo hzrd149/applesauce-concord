@@ -24,9 +24,10 @@ Each layer builds on the ones above it; lower layers never import higher ones.
 When to use which:
 
 - **Building an app:** use `ConcordClient` from the root or `/client`. It covers joining, messaging, admin, invites and
-  key rotation.
-- **Persisting a standalone private channel:** use `Databases.createChannelInputStorage()` from the root or `/client`;
-  see [standalone private-channel storage](../guide/storage#standalone-private-channels).
+  key rotation. Use `community.getChannel(id)` for channel actions such as [pins](../guide/pins) or leaving a private
+  channel, and `community.admin` for community-wide administration.
+- **Persisting a standalone private channel:** pass a scoped partition from an `Envelopes.ConcordEnvelopeStore`; see
+  [standalone private-channel storage](../guide/storage#standalone-private-channels).
 - **Bots, tests or protocol tooling:** use `/factories` and `/operations` to build rumors and `/helpers` to derive keys
   and decode. You then own sync order, authority checks and persistence yourself.
 

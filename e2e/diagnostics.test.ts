@@ -8,8 +8,10 @@ import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import "applesauce-common/casts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { concat, filter, firstValueFrom, of, timeout } from "rxjs";
 
 import { ConcordClient } from "../src/client/client.ts";
+import type { ConcordCommunity } from "../src/client/community.ts";
 import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invites/invite-manager.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
@@ -109,6 +111,8 @@ function serializeDeep(value: unknown, seen: Set<unknown> = new Set()): string {
 async function running(options: { online?: boolean } = {}) {
   const signer = new PrivateKeySigner(generateSecretKey());
   const fake: FakeRelayPool = fakeRelayPool({ online: options.online });
+  const relay = fake.pool.relay("wss://fake");
+  relay.subscription = (filters) => concat(relay.request(filters), of("EOSE" as const));
   const store = new EventStore();
   const client = new ConcordClient({
     signer,
@@ -136,6 +140,10 @@ async function running(options: { online?: boolean } = {}) {
 }
 
 const controlRumor = { kind: 3308, content: "{}", tags: [] as string[][] };
+
+function authorityReady(community: ConcordCommunity) {
+  return firstValueFrom(community.authoritative$.pipe(filter(Boolean), timeout(3000)));
+}
 
 describe("background diagnostics through client and community (FND-04, D-07, D-08)", () => {
   it("client diagnostics$ reports a failed community list save with its stage", async () => {
@@ -206,13 +214,14 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
     const { client, fake, diagnostics, teardown } = await running();
     try {
       const community = await client.createNewCommunity("Unacked", "", ["wss://fake"]);
+      await authorityReady(community);
       fake.setPublishOutcome((event) =>
         event.kind === INVITE_BUNDLE_KIND || event.kind === INVITE_LIST_KIND
           ? [{ ok: false, from: "wss://fake", message: "blocked" }]
           : undefined
       );
       const before = diagnostics.length;
-      const link = await community.createInvite({ base: "https://x.io" });
+      const link = await community.admin.createInvite({ base: "https://x.io" });
       await settle();
       const seen = diagnostics.slice(before);
       const bundle = seen.filter((d) => d.stage === "invite-bundle-publish");
@@ -283,12 +292,12 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
     const { client, fake, teardown } = await running();
     try {
       const community = await client.createNewCommunity("Rekey", "", ["wss://fake"]);
-      const channelId = await community.createChannel("secret", { private: true });
+      const channelId = await community.admin.createChannel("secret", { private: true });
       await settle();
       const seen: ConcordDiagnostic[] = [];
       community.diagnostics$.subscribe((d) => seen.push(d));
       fake.setPublishOutcome(failWith(1059, outcome));
-      await community.rotateChannel(channelId, { keep: [] });
+      await community.admin.rotateChannel(channelId, { keep: [] });
       await settle();
       const failures = expectStageFailures(seen, "channel-rekey-publish", outcome);
       for (const failure of failures) expect(failure.key).toBe(channelId);
@@ -302,12 +311,12 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
     const { client, fake, teardown } = await running();
     try {
       const community = await client.createNewCommunity("Grant", "", ["wss://fake"]);
-      const channelId = await community.createChannel("granted", { private: true });
+      const channelId = await community.admin.createChannel("granted", { private: true });
       await settle();
       const seen: ConcordDiagnostic[] = [];
       community.diagnostics$.subscribe((d) => seen.push(d));
       fake.setPublishOutcome(failWith(1059, outcome));
-      await community.grantChannelAccess(channelId, getPublicKey(generateSecretKey()));
+      await community.admin.grantChannelAccess(channelId, getPublicKey(generateSecretKey()));
       await settle();
       expect(expectStageFailures(seen, "channel-grant-publish", outcome)).toHaveLength(1);
     } finally {
@@ -320,8 +329,9 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
     const { client, fake, teardown } = await running();
     try {
       const community = await client.createNewCommunity("Refresh", "", ["wss://fake"]);
-      const link = await community.createInvite({ base: "https://x.io" });
-      await settle();
+      await authorityReady(community);
+      const link = await community.admin.createInvite({ base: "https://x.io" });
+      await authorityReady(community);
       const seen: ConcordDiagnostic[] = [];
       community.diagnostics$.subscribe((d) => seen.push(d));
       fake.setPublishOutcome(failWith(INVITE_BUNDLE_KIND, outcome));
@@ -389,6 +399,7 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
     const { client, teardown } = await running();
     try {
       const community = await client.createNewCommunity("Tokens", "", ["wss://fake"]);
+      await authorityReady(community);
       const seen: ConcordDiagnostic[] = [];
       community.diagnostics$.subscribe((d) => seen.push(d));
       const token = bytesToHex(generateSecretKey());

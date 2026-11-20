@@ -29,6 +29,7 @@ import {
 import { bindToChannel } from "../src/operations/channel.ts";
 import { giftWrap, rewrapSeal } from "../src/operations/gift-wrap.ts";
 import { type JoinMaterial, PERM, VSK } from "../src/types.ts";
+import { channelRumors } from "./envelope-fixtures.ts";
 
 const HEALTHY = "wss://deep-healthy.test/";
 const OTHER = "wss://deep-other.test/";
@@ -461,7 +462,7 @@ for (
       try {
         await engine.start();
         await waitFor(time, "current chat", async () =>
-          (await engine.rumorStore.getByFilters([{ kinds: [9] }]))
+          (await channelRumors(engine, f.channelId, [{ kinds: [9] }]))
             .some((message) => message.content === "accepted before history"));
         if (mode === "independent") {
           await settle();
@@ -536,10 +537,16 @@ for (
         ).toBe(true);
         expect(engine.material.held_roots?.some((root) => root.key === f.current.community_root)).toBe(true);
         await waitFor(time, "replacement chat", async () =>
-          (await engine.rumorStore.getByFilters([{ kinds: [9] }]))
+          (await channelRumors(engine, f.channelId, [{ kinds: [9] }]))
             .some((message) => message.content === "corrected without downgrade"));
         if (mode === "local") {
-          expect(net.calls.some((authors) => authors.includes(deepAuthor) || authors.includes(continued))).toBe(false);
+          // The deep proof itself used only local signed input. Accepting its
+          // final tip can start normal adjacent authority recovery on the
+          // now-accepted predecessor, but never revisit the older divergence.
+          expect(net.calls.some((authors) => authors.includes(deepAuthor))).toBe(false);
+          const adjacentReads = net.calls.filter((authors) => authors.includes(continued));
+          expect(adjacentReads.length).toBeGreaterThan(0);
+          expect(adjacentReads.every((authors) => authors.length === 1)).toBe(true);
         } else if (mode === "private") {
           const key = f.privateChannel!;
           const owner = await f.owner.getPublicKey();

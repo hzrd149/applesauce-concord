@@ -7,18 +7,19 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { ChatMessageFactory } from "applesauce-common/factories";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { filter, Subject } from "rxjs";
+import { filter, firstValueFrom, Subject, timeout } from "rxjs";
 import { ConcordClient } from "../client.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../community.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { readMirrorDocument, writeMirrorDocument } from "../community-list/mirror.ts";
 import { memoryStorage } from "../storage/key-value/memory.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
 import { createMemoryMediaStoreFactory } from "../storage/media/memory.ts";
 import type { ConcordMediaStoreFactory } from "../storage/media/store.ts";
 import {
   communityListMirrorKey,
-  dissolutionStorageKey,
   pendingRefoundingStorageKey,
+  privateChannelWriteProofsKey,
 } from "../storage/key-value/keys.ts";
 import { createLegacyCommunity, historicalBaseRotation } from "../../helpers/__tests__/test-utils.ts";
 import { controlSignerGroupKey } from "../../helpers/crypto.ts";
@@ -28,10 +29,19 @@ import { COMMUNITY_LIST_FRAGMENT_KIND, encodeCommunityListFragment } from "../..
 import { deriveConcordKeys, wrapForTarget } from "../../helpers/keys.ts";
 import { bindToChannel } from "../../operations/channel.ts";
 import type { JoinMaterial } from "../../types.ts";
-import { asyncMemoryDatabase, fakeRelayPool, Gate, type GateCall } from "./test-utils.ts";
+import { fakeRelayPool, Gate, type GateCall } from "./test-utils.ts";
+import { seedChatHistory, signedChatEnvelope } from "./envelope-fixtures.ts";
 import { settle, waitFor } from "./settle.ts";
 
 const RELAY = "wss://fake";
+const reconciledMessage = "available after epoch-3 reconciliation";
+
+function readReconciledMessage(community: ConcordCommunity, channelId: string) {
+  return firstValueFrom(community.getChannel(channelId)!.messages$.pipe(
+    filter((rows) => rows.some(({ content }) => content === reconciledMessage)),
+    timeout(3000),
+  ));
+}
 
 /** Bound a gate's first arrival so a missing production call fails rather than hangs. */
 async function firstCall<A extends unknown[], R>(gate: Gate<A, R>): Promise<GateCall<A>> {
@@ -70,7 +80,7 @@ async function fixture(autoUnlock = true) {
   }
   const channels = [{ channel_id: genesis.generalChannelId, name: "general", private: false }];
   const message = await bindToChannel(genesis.generalChannelId, 3)(
-    await ChatMessageFactory.create("available after epoch-3 reconciliation"),
+    await ChatMessageFactory.create(reconciledMessage),
   );
   events.push(
     (await wrapForTarget(
@@ -121,8 +131,9 @@ async function fixture(autoUnlock = true) {
       ),
     );
   const store = new EventStore();
-  const databases = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
+  const memoryDatabase = createMemoryEnvelopeDatabaseFactory();
   const drops: string[] = [];
+  let beforeDrop = (_cid: string): Promise<void> => Promise.resolve();
   const mediaDrops: string[] = [];
   const memoryMedia = createMemoryMediaStoreFactory();
   const mediaFactory: ConcordMediaStoreFactory = Object.assign(
@@ -134,22 +145,25 @@ async function fixture(autoUnlock = true) {
       },
     },
   );
-  const databaseFactory = Object.assign((cid: string, plane: string) => {
-    if (plane !== "channels" && !plane.startsWith("channel:")) return undefined;
-    const key = `${cid}/${plane}`;
-    let database = databases.get(key);
-    if (!database) databases.set(key, database = asyncMemoryDatabase());
-    return database;
-  }, {
-    drop: async (cid: string, plane?: string) => {
-      drops.push(plane ? `${cid}/${plane}` : cid);
-      for (const [key, database] of databases) {
-        if (plane ? key === `${cid}/${plane}` : key.startsWith(`${cid}/`)) {
-          await database.removeByFilters([{}]);
-        }
-      }
-    },
-  });
+  const envelopeDatabaseFactory = (account: string, cid: string) => {
+    const db = memoryDatabase(account, cid);
+    const drop = db.drop.bind(db);
+    db.drop = async (generation) => {
+      await beforeDrop(cid);
+      await drop(generation);
+      drops.push(cid);
+    };
+    return db;
+  };
+  const durableContents = async () => {
+    const db = memoryDatabase(pubkey, current.community_id);
+    try {
+      return (await db.rumors({ kinds: [9] }, { partition: "channels" }, { limit: 50 })).rows
+        .map((event) => event.content);
+    } finally {
+      await db.close();
+    }
+  };
   const client = new ConcordClient({
     signer: reader,
     pool: net.pool,
@@ -158,7 +172,7 @@ async function fixture(autoUnlock = true) {
     relays: [RELAY],
     watchDirectInvites: false,
     autoUnlock,
-    databaseFactory,
+    envelopeDatabaseFactory,
     mediaFactory,
   });
   return {
@@ -171,7 +185,7 @@ async function fixture(autoUnlock = true) {
     live,
     exclusion,
     genesis,
-    databases,
+    durableContents,
     drops,
     mediaDrops,
     mediaFactory,
@@ -180,7 +194,8 @@ async function fixture(autoUnlock = true) {
     reader,
     oldKeys,
     events,
-    databaseFactory,
+    envelopeDatabaseFactory,
+    beforeDrop: (next: typeof beforeDrop) => void (beforeDrop = next),
   };
 }
 
@@ -200,10 +215,8 @@ it("Community List reconciliation replaces an older engine with the held epoch-3
     expect(membership?.seed.root_epoch).toBe(1);
     expect(membership?.current.held_roots).toBeUndefined();
     await waitFor(() => restored.phase$.value === "live");
-    await waitFor(async () => {
-      const messages = await restored.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);
-      return messages.some((event) => event.content === "available after epoch-3 reconciliation");
-    });
+    await waitFor(async () => (await f.durableContents()).includes(reconciledMessage));
+    await readReconciledMessage(restored, f.genesis.generalChannelId);
   } finally {
     sub.unsubscribe();
     f.client.dispose();
@@ -230,7 +243,7 @@ it("a historical exclusion after private-list reconciliation cannot tombstone th
     expect(f.mediaDrops).toEqual([]);
     expect(await f.mediaFactory(f.current.community_id, { kind: "community" }).get("reinvited"))
       .toEqual(new Uint8Array([3]));
-    expect(f.removedKeys).not.toContain(dissolutionStorageKey(f.current.community_id));
+    expect(f.removedKeys).not.toContain(privateChannelWriteProofsKey(f.pubkey, f.current.community_id));
     expect(f.removedKeys).not.toContain(pendingRefoundingStorageKey(f.pubkey, f.current.community_id));
   } finally {
     f.client.dispose();
@@ -323,14 +336,12 @@ it("an old removal queued during the newer private snapshot's mirror write canno
     expect(restored.material.root_epoch).toBe(3);
     expect((await readMirrorDocument(f.storage, f.pubkey))?.tombstones).toEqual([]);
     await waitFor(() => restored.phase$.value === "live");
-    const messages = await restored.channelStore(f.genesis.generalChannelId).getByFilters([{ kinds: [9] }]);
-    expect(messages.map((event) => event.content)).toContain("available after epoch-3 reconciliation");
+    await waitFor(async () => (await f.durableContents()).includes(reconciledMessage));
+    await readReconciledMessage(restored, f.genesis.generalChannelId);
     await settle();
     expect(f.drops).toEqual([]);
-    const durable = f.databases.get(`${f.current.community_id}/channels`)!;
-    expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
-      .toContain("available after epoch-3 reconciliation");
-    expect(f.removedKeys).not.toContain(dissolutionStorageKey(f.current.community_id));
+    expect(await f.durableContents()).toContain(reconciledMessage);
+    expect(f.removedKeys).not.toContain(privateChannelWriteProofsKey(f.pubkey, f.current.community_id));
     expect(f.removedKeys).not.toContain(pendingRefoundingStorageKey(f.pubkey, f.current.community_id));
   } finally {
     pending?.release();
@@ -465,15 +476,20 @@ it("a rejected removal mirror write detaches the disposed engine and preserves d
     await f.client.start();
     const old = f.client.getCommunity(f.current.community_id)!;
     await waitFor(() => old.phase$.value === "live");
-    const durable = f.databaseFactory(f.current.community_id, "channels")!;
-    await durable.add({
-      id: "ab".repeat(32),
-      kind: 9,
-      pubkey: f.pubkey,
-      created_at: 1,
-      content: "retained through failed removal",
-      tags: [],
-    });
+    const durable = f.envelopeDatabaseFactory(f.pubkey, f.current.community_id);
+    try {
+      await seedChatHistory(
+        durable,
+        await signedChatEnvelope(
+          old.material,
+          f.genesis.generalChannelId,
+          f.owner,
+          { kind: 9, created_at: 1, content: "retained through failed removal", tags: [] },
+        ),
+      );
+    } finally {
+      await durable.close();
+    }
     const write = f.storage.setItem.bind(f.storage);
     const failure = new Error("removal mirror unavailable");
     let attempts = 0;
@@ -490,8 +506,7 @@ it("a rejected removal mirror write detaches the disposed engine and preserves d
     expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
     expect((await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch).toBe(1);
     expect((await readMirrorDocument(f.storage, f.pubkey))?.tombstones).toEqual([]);
-    expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
-      .toEqual(["retained through failed removal"]);
+    expect(await f.durableContents()).toEqual(["retained through failed removal"]);
     expect(f.drops).toEqual([]);
     expect(f.removedKeys).toEqual([]);
     expect(diagnostics.find((diagnostic) => diagnostic.stage === "mirror-write")?.error).toBe(failure);
@@ -515,48 +530,47 @@ it("a rejected removal mirror write detaches the disposed engine and preserves d
 
 it("accepted cleanup blocks only its community's rejoin, including when the host reenters unrelated membership work", async () => {
   const f = await fixture(false);
-  const gate = new Gate<[cid: string, plane?: string], void>();
-  let pending: GateCall<[cid: string, plane?: string]> | undefined;
+  const gate = new Gate<[cid: string], void>();
+  let pending: GateCall<[cid: string]> | undefined;
   let joining: ReturnType<ConcordClient["joinByBundle"]> | undefined;
   try {
     await f.client.start();
     await waitFor(() => f.client.getCommunity(f.current.community_id)?.phase$.value === "live");
-    const drop = gate.wrap(f.databaseFactory.drop);
+    const drop = gate.wrap((_cid: string) => Promise.resolve());
     let other: ConcordCommunity | undefined;
-    f.databaseFactory.drop = async (cid, plane) => {
+    f.beforeDrop(async (cid) => {
       // Waiting for unrelated client work from the host must not deadlock the
       // global document lane that accepted this removal.
       other = await f.client.createNewCommunity("Created inside host drop", "", [RELAY]);
-      await drop(cid, plane);
-    };
+      await drop(cid);
+    });
     for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
     pending = await firstCall(gate);
     expect(other).toBeDefined();
     expect(f.client.getCommunity(other!.communityId)).toBe(other);
     const removedAt = (await readMirrorDocument(f.storage, f.pubkey))!.tombstones[0].removed_at;
     await waitFor(() => Date.now() > removedAt);
-    let joined = false;
+    let joiningSettled = false;
     joining = f.client.joinByBundle(buildInviteBundle(f.current));
-    void joining.then(() => joined = true, () => undefined);
+    void joining.then(() => joiningSettled = true, () => joiningSettled = true);
     await settle();
-    expect(joined).toBe(false);
+    expect(joiningSettled).toBe(false);
     expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
     expect(f.drops).toEqual([]);
     pending.release();
     pending = undefined;
-    await waitFor(() => joined);
+    await waitFor(() => joiningSettled);
     const restored = await joining;
     expect(restored.material.root_epoch).toBe(3);
     await waitFor(() => restored.phase$.value === "live");
-    const durable = f.databases.get(`${f.current.community_id}/channels`)!;
-    expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
-      .toContain("available after epoch-3 reconciliation");
+    await waitFor(async () => (await f.durableContents()).includes(reconciledMessage));
+    await readReconciledMessage(restored, f.genesis.generalChannelId);
+    expect(await f.durableContents()).toContain(reconciledMessage);
     expect(f.drops).toEqual([f.current.community_id]);
     expect(f.mediaDrops).toEqual([f.current.community_id]);
     await f.mediaFactory(f.current.community_id, { kind: "community" }).put("rejoined", new Uint8Array([3]));
     await settle();
-    expect((await durable.getByFilters([{ kinds: [9] }])).map((event) => event.content))
-      .toContain("available after epoch-3 reconciliation");
+    expect(await f.durableContents()).toContain(reconciledMessage);
     expect(await f.mediaFactory(f.current.community_id, { kind: "community" }).get("rejoined"))
       .toEqual(new Uint8Array([3]));
   } finally {
@@ -584,7 +598,7 @@ it("standalone removal keeps default cleanup and accepts legacy callbacks with i
       pool: f.net.pool,
       eventStore: f.store,
       storage: f.storage,
-      databaseFactory: f.databaseFactory,
+      envelopeDatabaseFactory: f.envelopeDatabaseFactory,
       relays: [RELAY],
       onRemoved: callback,
     });
@@ -620,7 +634,7 @@ it("standalone removal reports synchronous throws and rejected legacy callbacks 
       pool: f.net.pool,
       eventStore: f.store,
       storage: f.storage,
-      databaseFactory: f.databaseFactory,
+      envelopeDatabaseFactory: f.envelopeDatabaseFactory,
       relays: [RELAY],
       onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
       onRemoved: () => {

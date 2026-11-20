@@ -6,7 +6,7 @@ import { isDissolution } from "../../helpers/control.ts";
 import { controlKeyFor, epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
 import { classifyRotationAuthority, type ConcordKeys, deriveConcordKeys, readRekey } from "../../helpers/keys.ts";
 import { refoundAuthority, vacVerifier } from "../../helpers/permissions.ts";
-import { parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
+import { groupRotations, parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
 import { type CommunityState, type DecodedEvent, type JoinMaterial, PERM } from "../../types.ts";
 import { archiveMaterial } from "./historical.ts";
 import { decodeReceivedWrap } from "./receive.ts";
@@ -308,6 +308,23 @@ export async function stageDeepCorrection<T>(options: DeepCorrectionOptions<T>):
       const predecessor = deriveConcordKeys({ ...current.material, held_roots: [] }, observed.state.channels);
       const verified = [];
       for (const [, generation] of [...generations].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+        // A deep correction replaces independently verified accepted history,
+        // unlike a single positive step from the current predecessor. This
+        // isolated proof still requires a complete authorized generation.
+        const parsedGeneration = generation.flatMap((event) => {
+          const parsed = parseRekeyResult(event);
+          return parsed.kind === "parsed" ? [parsed.value] : [];
+        });
+        const sets = groupRotations(parsedGeneration);
+        if (sets.length !== 1 || !sets[0].complete) {
+          if (
+            parsedGeneration.some((chunk) => {
+              const verdict = citationVerdict(chunk.rotator, chunk.vac);
+              return verdict && (verdict.kind === "eligible" || verdict.kind === "parked");
+            })
+          ) return { kind: "parked", reason: "rekey" };
+          continue;
+        }
         const indexes = new Map<number, string>();
         const recipientBlobs = new Set<string>();
         let conflictingIndex = false;

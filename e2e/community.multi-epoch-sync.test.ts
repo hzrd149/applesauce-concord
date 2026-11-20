@@ -24,14 +24,18 @@ import {
   type Observable,
   Subject,
   tap,
+  timeout,
 } from "rxjs";
 
 import { ConcordCommunity } from "../src/client/community.ts";
+import { settle } from "../src/client/__tests__/settle.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
+import type { ConcordEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 import { createLegacyCommunity, historicalBaseRotation } from "../src/helpers/__tests__/test-utils.ts";
 import { controlSignerGroupKey } from "../src/helpers/crypto.ts";
 import { foldControl } from "../src/helpers/control.ts";
-import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { decodeWrap, GIFT_WRAP_KIND } from "../src/helpers/gift-wrap.ts";
 import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
 import { bindToChannel } from "../src/operations/channel.ts";
 import type { JoinMaterial } from "../src/types.ts";
@@ -73,6 +77,7 @@ async function fixture(withHistoricalRotation = false, withFollowingRotation = f
   const publisher = deriveConcordKeys({ ...current, control_root: bytesToHex(controlRoot) }, []);
   const database = new EventMemory();
   const historicalWraps: NostrEvent[] = [];
+  let followingAuthor: string | undefined;
   for (const keys of [oldKeys, publisher]) {
     for (const rumor of genesis.controlRumors) {
       database.add((await wrapForTarget(keys, { plane: "control" }, owner, rumor, { plaintext: true })).wrap);
@@ -118,12 +123,13 @@ async function fixture(withHistoricalRotation = false, withFollowingRotation = f
         newRoot: hexToBytes(current.community_root),
         newControlRoot: controlRoot,
       });
+      followingAuthor = rotation.next.nextBaseRekey.key.pk;
       for (const wrap of [...following.rekeyWraps, ...following.compactionWraps, ...following.snapshotWraps]) {
         database.add(wrap);
       }
     }
   }
-  return { current, reader, database, oldKeys, historicalWraps, generalId: genesis.generalChannelId };
+  return { current, reader, database, oldKeys, historicalWraps, followingAuthor, generalId: genesis.generalChannelId };
 }
 
 type Failure =
@@ -224,6 +230,8 @@ async function open(
   f: Awaited<ReturnType<typeof fixture>>,
   net: ReturnType<typeof transport>,
   eventStore?: EventStore,
+  onMaterialChange?: (material: JoinMaterial) => void,
+  envelopeDatabaseFactory?: ConcordEnvelopeDatabaseFactory,
 ) {
   const store = eventStore ?? new EventStore();
   const community = new ConcordCommunity({
@@ -234,12 +242,27 @@ async function open(
     eventStore: store,
     storage: memoryStorage(),
     relays: f.current.relays,
+    onMaterialChange,
+    envelopeDatabaseFactory,
   });
+  const contents = new BehaviorSubject<string[]>([]);
+  const messages = community.channelTimeline(f.generalId, [{ kinds: [9] }]).subscribe((rumors) => {
+    contents.next(rumors.map(({ content }) => content));
+  });
+  const historicalAuthor = deriveConcordKeys(f.oldKeys.material, [{
+    channel_id: f.generalId,
+    name: "general",
+    private: false,
+  }]).channels.get(f.generalId)!.pk;
   return {
     community,
     store,
+    contents,
+    historicalAuthor,
     dispose: () => {
       community.dispose();
+      messages.unsubscribe();
+      contents.complete();
       if (!eventStore) store.dispose();
     },
   };
@@ -258,13 +281,21 @@ function dataSettled(community: ConcordCommunity) {
   });
 }
 
+function historySettled(opened: Awaited<ReturnType<typeof open>>) {
+  const coverage = opened.community.syncCoverage$.value.get(opened.historicalAuthor);
+  return coverage !== undefined && coverage.state !== "syncing";
+}
+
 /** Current live readiness and finite current/history data coverage are independent. */
-async function expectTip(community: ConcordCommunity, generalId: string) {
-  await firstValueFrom(community.syncCoverage$.pipe(filter(() => dataSettled(community))));
+async function expectTip(opened: Awaited<ReturnType<typeof open>>) {
+  const { community, contents } = opened;
+  await firstValueFrom(
+    community.syncCoverage$.pipe(filter(() => dataSettled(community) && historySettled(opened)), timeout(10_000)),
+  );
+  await settle();
   expect(community.phase$.value).toBe("live");
   expect(community.material.root_epoch).toBe(3);
-  const messages = await community.channelStore(generalId).getByFilters([{ kinds: [9] }]);
-  expect(messages.map((event) => event.content)).toEqual(expect.arrayContaining(["historical message", TIP_MESSAGE]));
+  expect(contents.value).toEqual(expect.arrayContaining(["historical message", TIP_MESSAGE]));
 }
 
 it("multi-epoch startup: split read-only epoch 3 and the held legacy archive reconcile independently", async () => {
@@ -273,7 +304,7 @@ it("multi-epoch startup: split read-only epoch 3 and the held legacy archive rec
   const opened = await open(f, net);
   try {
     await opened.community.start();
-    await expectTip(opened.community, f.generalId);
+    await expectTip(opened);
     const historicalChannel = deriveConcordKeys(f.oldKeys.material, [{
       channel_id: f.generalId,
       name: "general",
@@ -295,7 +326,7 @@ it("multi-epoch startup: an old 1-to-2 rotation must not displace the independen
   const opened = await open(f, net);
   try {
     await opened.community.start();
-    await expectTip(opened.community, f.generalId);
+    await expectTip(opened);
   } finally {
     opened.dispose();
   }
@@ -306,41 +337,40 @@ it("multi-epoch startup: selection and transition revalidation decrypt each base
   const net = transport(f.database);
   const decrypt = spy(f.reader.nip44, "decrypt");
   const seed = { ...f, current: f.oldKeys.material };
-  const opened = await open(seed, net);
-  const revalidate = opened.community["startupTransitionsCurrent"].bind(opened.community);
-  const revalidated = new Set<number>();
-  opened.community["startupTransitionsCurrent"] = (transitions, fastOwner) => {
-    for (const transition of transitions) revalidated.add(transition.material.root_epoch);
-    return revalidate(transitions, fastOwner);
-  };
+  const savedEpochs = new Set<number>();
+  const opened = await open(seed, net, undefined, (material) => {
+    savedEpochs.add(material.root_epoch);
+  });
   let restarted: Awaited<ReturnType<typeof open>> | undefined;
   try {
     await opened.community.start();
     await firstValueFrom(opened.community.epoch$.pipe(filter((epoch) => epoch === 3)));
-    await expectTip(opened.community, f.generalId);
+    await expectTip(opened);
     expect(opened.community.material.control_pk).toBe(f.current.control_pk);
     expect(opened.community.material.control_root).toBeUndefined();
     expect(net.active()).toBe(0);
-    expect(revalidated).toEqual(new Set([2, 3]));
+    expect(savedEpochs).toEqual(new Set([2, 3]));
     expect(decrypt.calls).toHaveLength(2);
     expect(new Set(decrypt.calls.map(({ args }) => args[1])).size).toBe(2);
 
-    await opened.community["incomingStartup"];
-    const select = opened.community["selectRootRekey"].bind(opened.community);
-    let predecessorRead = false;
-    opened.community["selectRootRekey"] = (...args) => {
-      if (args[3]?.root_epoch === 3) predecessorRead = true;
-      return select(...args);
-    };
-    await opened.community["readRootRotation"]();
-    expect(predecessorRead).toBe(true);
+    // Duplicate predecessor delivery arrives through the public live transport
+    // after the tip is installed, not by calling the rotation fold directly.
+    const predecessor = f.database.getByFilters([{ authors: [f.followingAuthor!] }, {
+      authors: [
+        f.oldKeys.nextBaseRekey.key.pk,
+      ],
+    }]);
+    expect(predecessor.length).toBeGreaterThanOrEqual(2);
+    for (const wrap of predecessor) net.live.next(wrap);
+    await opened.community.drain();
+    expect(opened.community.material.root_epoch).toBe(3);
     expect(decrypt.calls).toHaveLength(2);
 
     opened.dispose();
     restarted = await open(seed, net);
     await restarted.community.start();
     await firstValueFrom(restarted.community.epoch$.pipe(filter((epoch) => epoch === 3)));
-    await expectTip(restarted.community, f.generalId);
+    await expectTip(restarted);
     // A new standalone engine does not reuse the retired engine's plaintext.
     expect(decrypt.calls).toHaveLength(4);
   } finally {
@@ -350,23 +380,25 @@ it("multi-epoch startup: selection and transition revalidation decrypt each base
   }
 });
 
-it("multi-epoch restart: a warm wrap cache rebuilds both epochs without additional negentropy transfers", async () => {
+it("multi-epoch restart: the scoped envelope store rebuilds both epochs without relay replay or SDK Chat storage", async () => {
   const f = await fixture(true);
   const net = transport(f.database);
   const store = new EventStore();
-  const first = await open(f, net, store);
+  const database = createMemoryEnvelopeDatabaseFactory();
+  const first = await open(f, net, store, undefined, database);
   let restarted: Awaited<ReturnType<typeof open>> | undefined;
   try {
     await first.community.start();
-    await expectTip(first.community, f.generalId);
+    await expectTip(first);
     first.dispose();
-    const transferred = net.transferred();
-    expect(transferred).toBeGreaterThan(0);
-    restarted = await open(f, net, store);
+    await first.community.drain();
+    expect(store.getByFilters({ kinds: [GIFT_WRAP_KIND], authors: [first.historicalAuthor] })).toHaveLength(0);
+    const emptyNetwork = transport(new EventMemory());
+    restarted = await open(f, emptyNetwork, store, undefined, database);
     await restarted.community.start();
-    await expectTip(restarted.community, f.generalId);
-    expect(net.transferred()).toBe(transferred);
-    expect(net.active()).toBe(0);
+    await expectTip(restarted);
+    expect(emptyNetwork.transferred()).toBe(0);
+    expect(emptyNetwork.active()).toBe(0);
   } finally {
     first.dispose();
     restarted?.dispose();
@@ -385,8 +417,8 @@ it("multi-epoch startup: concurrent communities sharing a pool and wrap cache al
   const communities = await Promise.all(fixtures.map((f) => open(f, net, store)));
   try {
     await Promise.all(communities.map(({ community }) => community.start()));
-    for (const [index, { community }] of communities.entries()) {
-      await expectTip(community, fixtures[index].generalId);
+    for (const entry of communities) {
+      await expectTip(entry);
     }
     expect(net.active()).toBe(0);
   } finally {
@@ -405,11 +437,11 @@ it("multi-epoch live reread: a late old rotation cannot roll epoch 3 back to epo
     const start = opened.community.start();
     await time.tickAsync(1000);
     await start;
-    await expectTip(opened.community, f.generalId);
+    await expectTip(opened);
     for (const wrap of f.historicalWraps) net.live.next(wrap);
     // Drain the existing rotation coordinator's debounce and asynchronous reads.
     await time.tickAsync(5000);
-    await expectTip(opened.community, f.generalId);
+    await expectTip(opened);
   } finally {
     opened.dispose();
     time.restore();
@@ -427,10 +459,13 @@ for (const failure of ["silent-negentropy", "silent-request", "failed-negentropy
       const start = opened.community.start().then(() => settled = true);
       let currentRetainedDuringPendingData = false;
       // Current core remains bounded; current and archive data then reconcile independently.
-      for (let second = 0; second < 250 && !(settled && dataSettled(opened.community)); second++) {
+      for (
+        let second = 0;
+        second < 250 && !(settled && dataSettled(opened.community) && historySettled(opened));
+        second++
+      ) {
         await time.tickAsync(1000);
-        const messages = await opened.community.channelStore(f.generalId).getByFilters([{ kinds: [9] }]);
-        if (messages.some((message) => message.content === TIP_MESSAGE) && !dataSettled(opened.community)) {
+        if (opened.contents.value.includes(TIP_MESSAGE) && !dataSettled(opened.community)) {
           currentRetainedDuringPendingData = true;
           expect(opened.community.material.root_epoch).toBe(3);
         }
@@ -438,8 +473,9 @@ for (const failure of ["silent-negentropy", "silent-request", "failed-negentropy
       expect(settled, "current startup must settle within bounded relay attempts").toBe(true);
       expect(opened.community.phase$.value).toBe("live");
       expect(dataSettled(opened.community), "finite data attempts must eventually report coverage").toBe(true);
+      expect(historySettled(opened), "historical data settles independently of startup").toBe(true);
       await start;
-      await expectTip(opened.community, f.generalId);
+      await expectTip(opened);
       if (failure !== "failed-negentropy") {
         expect(currentRetainedDuringPendingData, "healthy current data must not wait for stalled-peer completion")
           .toBe(true);
@@ -493,15 +529,15 @@ for (const failure of ["silent-negentropy", "silent-request"] as const) {
         ).toBe(true);
       }
       expect(net.active()).toBe(2);
-      expect((await opened.community.controlStore.getByFilters([{}])).length).toBeGreaterThan(0);
+      expect(opened.community.state$.value.metadata?.name).toBe(f.current.name);
+      expect(opened.community.state$.value.controlVerification?.heads.size).toBeGreaterThan(0);
       expect(settled).toBe(true);
       expect(opened.community.phase$.value).toBe("live");
       expect(opened.community.material.root_epoch).toBe(3);
-      const messages = await opened.community.channelStore(f.generalId).getByFilters([{ kinds: [9] }]);
-      expect(messages.map((message) => message.content)).toContain(TIP_MESSAGE);
-      expect(messages.map((message) => message.content)).not.toContain("historical message");
+      expect(opened.contents.value).toContain(TIP_MESSAGE);
+      expect(opened.contents.value).not.toContain("historical message");
       expect(net.liveOpened()).toBeGreaterThan(0);
-      expect(dataSettled(opened.community)).toBe(false);
+      expect(historySettled(opened)).toBe(false);
 
       opened.dispose();
       expect(net.active(), "dispose must unsubscribe the stalled transport immediately").toBe(0);
@@ -535,8 +571,7 @@ for (const failure of ["failed-request", "silent-negentropy"] as const) {
       for (let second = 0; second < 65 && !settled; second++) await time.tickAsync(1000);
       expect(settled, "all failed relays must settle the full startup").toBe(true);
       await start;
-      const messages = await opened.community.channelStore(f.generalId).getByFilters([{ kinds: [9] }]);
-      expect(messages.map((event) => event.content)).not.toContain(TIP_MESSAGE);
+      expect(opened.contents.value).not.toContain(TIP_MESSAGE);
       const tipChannel = deriveConcordKeys(f.current, [{
         channel_id: f.generalId,
         name: "general",
@@ -575,15 +610,28 @@ for (const failure of ["silent-supported", "silent-limitations"] as const) {
     try {
       let settled = false;
       const start = opened.community.start().then(() => settled = true);
-      for (let second = 0; second < 130 && !(settled && dataSettled(opened.community)); second++) {
+      for (
+        let second = 0;
+        second < 130 && !(settled && dataSettled(opened.community) && historySettled(opened));
+        second++
+      ) {
         await time.tickAsync(1000);
       }
       expect(settled, "NIP-11 discovery must be bounded across every historical and tip batch").toBe(true);
       expect(dataSettled(opened.community), "discovery stalls must settle separate finite data coverage").toBe(true);
+      expect(historySettled(opened), "historical data settles independently of startup").toBe(true);
       await start;
-      await expectTip(opened.community, f.generalId);
+      await expectTip(opened);
       const discovery = failure === "silent-supported" ? "supported" : "limitations";
-      expect(net.calls.filter((call) => call.relay === SLOW && call.method === discovery).length).toBeGreaterThan(0);
+      if (discovery === "supported") {
+        expect(
+          net.calls.some((call) =>
+            call.relay === SLOW && call.method === "request" && call.authors.includes(f.current.control_pk!)
+          ),
+        ).toBe(true);
+      } else {
+        expect(net.calls.some((call) => call.relay === SLOW && call.method === discovery)).toBe(true);
+      }
       expect(net.active()).toBe(0);
       expect(net.liveOpened()).toBeGreaterThan(0);
     } finally {

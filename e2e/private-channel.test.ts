@@ -4,15 +4,16 @@
 // adopted epoch's messages — proving a private channel rotates on its own
 // lifecycle, independent of the community root.
 
-import { describe, it } from "@std/testing/bdd";
+import { afterEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, type Spy, spy } from "@std/testing/mock";
 import { BehaviorSubject, EMPTY, firstValueFrom, from, NEVER, Observable, Subject, type Subscription } from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { normalizeURL } from "applesauce-core/helpers";
-import { kinds, type NostrEvent } from "applesauce-core/helpers/event";
+import { kinds, type NostrEvent, type Rumor } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
 import { PrivateKeySigner } from "applesauce-signers";
-import { EventStore, RumorStore } from "applesauce-core";
+import { EventStore } from "applesauce-core";
 
 import { ChatMessageFactory } from "applesauce-common/factories";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
@@ -32,7 +33,9 @@ import { giftWrap, sealRumor, toRumor, wrapSeal } from "../src/operations/gift-w
 import { bindToChannel, includeMediaEncryption } from "../src/operations/channel.ts";
 import { parseImeta } from "../src/helpers/imeta.ts";
 import type { ChannelKey, DecodedEvent } from "../src/types.ts";
-import { ConcordPrivateChannel } from "../src/client/channels/private-channel.ts";
+import { ConcordPrivateChannel, type ConcordPrivateChannelOptions } from "../src/client/channels/private-channel.ts";
+import { MemoryEnvelopeDatabase } from "../src/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "../src/client/storage/envelopes/store.ts";
 import { SyncStreamError } from "../src/client/sync/sync-stream.ts";
 import {
   missingFixtureTags,
@@ -41,6 +44,46 @@ import {
 } from "../src/__tests__/cord-wire-fixtures.ts";
 
 import { settle } from "../src/client/__tests__/settle.ts";
+
+type TestChannelOptions = Omit<
+  Extract<ConcordPrivateChannelOptions, { channelKey: ChannelKey }>,
+  "partition" | "commitRemoval"
+>;
+
+const storageOwners = new Map<
+  ConcordPrivateChannel,
+  { store: ConcordEnvelopeStore; database: MemoryEnvelopeDatabase }
+>();
+
+async function scopedPrivateChannel(options: TestChannelOptions): Promise<ConcordPrivateChannel> {
+  const database = new MemoryEnvelopeDatabase(options.pubkey, options.material().community_id);
+  const store = new ConcordEnvelopeStore(database);
+  try {
+    const partition = await store.partition(`channel:${options.channelKey.id}`);
+    const channel = new ConcordPrivateChannel({ ...options, partition, commitRemoval: () => Promise.resolve(false) });
+    storageOwners.set(channel, { store, database });
+    return channel;
+  } catch (error) {
+    store.dispose();
+    await database.close();
+    throw error;
+  }
+}
+
+afterEach(async () => {
+  for (const [channel, { store, database }] of storageOwners) {
+    channel.dispose();
+    await channel.drain();
+    store.dispose();
+    await database.close();
+    storageOwners.delete(channel);
+  }
+});
+
+async function retained(channel: ConcordPrivateChannel, filters: Filter[]): Promise<Rumor[]> {
+  await channel.drain();
+  return (await channel.partition!.page(filters, { limit: 128 }, { planeType: "channel" })).rows;
+}
 
 /** A captured filter — the shape `servingPool`'s `subscription`/`request` receive. */
 type CapturedFilter = { kinds?: number[]; authors?: string[]; since?: number; until?: number };
@@ -100,18 +143,19 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     let release!: () => void;
     const persisted = new Promise<void>((resolve) => (release = resolve));
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => genesis.material,
       signer,
       pubkey,
       pool: servingPool([]),
       eventStore,
-      store: new RumorStore(),
       relays: ["wss://fake"],
       isAuthorized: () => true,
       onKeyChange: () => persisted,
     });
+    await sub.start();
+    await sub.drain();
     // Isolate the persistence barrier with a still-valid authority decision;
     // production adoption revalidates this decision before and after persistence.
     (sub as unknown as { readRotation: () => Promise<ChannelRekeyOutcome> }).readRotation = async () => ({
@@ -147,18 +191,19 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     const next = rollForwardChannel(channel, bytesToHex(generateSecretKey()), 2);
     const cause = new Error("persistence failed");
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => genesis.material,
       signer,
       pubkey,
       pool: servingPool([]),
       eventStore,
-      store: new RumorStore(),
       relays: ["wss://fake"],
       isAuthorized: () => true,
       onKeyChange: async () => Promise.reject(cause),
     });
+    await sub.start();
+    await sub.drain();
     (sub as unknown as { readRotation: () => Promise<ChannelRekeyOutcome> }).readRotation = async () => ({
       kind: "adopt",
       rotator: pubkey,
@@ -188,14 +233,13 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     const rumor = await bindToChannel(channel.id, channel.epoch)(await ChatMessageFactory.create("catch up"));
     const event = await giftWrap(keys.current.sk, keys.current.convKey, signer)(rumor);
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => genesis.material,
       signer,
       pubkey,
       pool: servingPool([event]),
       eventStore,
-      store: new RumorStore(),
       relays: ["wss://fake"],
       isAuthorized: () => true,
     });
@@ -257,17 +301,15 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     const k2 = deriveChannelKeys(material, plan.next);
     wraps.push(await giftWrap(k2.current.sk, k2.current.convKey, me)(await makeRumor(after, 2)));
 
-    const store = new RumorStore();
     let persisted: ChannelKey | undefined;
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool: servingPool(wraps),
       eventStore,
-      store,
       relays: ["wss://fake"],
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: (ck) => {
@@ -279,7 +321,7 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
 
     expect(sub.epoch$.value).toBe(2);
     expect(persisted?.held?.[0]).toMatchObject({ epoch: 1, key: channel.key });
-    const messages = store.getTimeline([{ kinds: [kinds.ChatMessage] }]);
+    const messages = await retained(sub, [{ kinds: [kinds.ChatMessage] }]);
     const parsed = new Map(messages.flatMap((message) => [...parseImeta(message.tags)]));
     const decrypt = async (fixture: typeof before) => {
       const encryption = parsed.get(fixture.url)!.encryption!;
@@ -345,17 +387,15 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     wraps.push(await giftWrap(k2.current.sk, k2.current.convKey, me)(rumor2));
 
     const pool = servingPool(wraps);
-    const store = new RumorStore();
     let persisted: ChannelKey | undefined;
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: ["wss://fake"],
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: (ck) => {
@@ -368,7 +408,7 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     await settle();
 
     // All three messages decoded — epoch-1 history + the adopted epoch-2 message.
-    const msgs = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
+    const msgs = (await retained(sub, [{ kinds: [kinds.ChatMessage] }])).map((m) => m.content);
     expect(msgs.sort()).toEqual(["one", "three", "two"]);
     // The channel rolled forward to its own epoch 2 and persisted the new key.
     expect(sub.epoch$.value).toBe(2);
@@ -427,16 +467,14 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     ];
 
     const pool = servingPool(wraps);
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: ["wss://fake"],
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: () => {},
@@ -447,10 +485,10 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
 
     // The chat control landed — distinguishes a fixture-wiring mistake from a
     // genuine drop of the presence rumor.
-    const chatMsgs = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
+    const chatMsgs = (await retained(sub, [{ kinds: [kinds.ChatMessage] }])).map((m) => m.content);
     expect(chatMsgs).toEqual(["control message"]);
 
-    const presence = store.getTimeline([{ kinds: [23313] }]);
+    const presence = await retained(sub, [{ kinds: [23313] }]);
     expect(presence).toHaveLength(1);
     expect(presence[0]!.content).toBe(VOICE_PRESENCE_JOINED_EXAMPLE.content);
 
@@ -489,16 +527,14 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       return wrapSeal(k1.current.sk, k1.current.convKey, { expiration: 1 })(seal);
     };
 
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool: servingPool([await forged("through sync")]),
       eventStore,
-      store,
       relays: ["wss://fake"],
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: () => {},
@@ -511,7 +547,7 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     await settle();
 
     // Non-vacuity: without the shared wrap-storing step the upstream store refuses both wraps for their past outer tag.
-    const contents = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
+    const contents = (await retained(sub, [{ kinds: [kinds.ChatMessage] }])).map((m) => m.content);
     expect(contents).toContain("through sync");
     expect(contents).toContain("through live receive");
 
@@ -551,16 +587,14 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       await offered("has no epoch tag", swap("epoch", undefined)),
     ];
 
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool: servingPool(wraps),
       eventStore,
-      store,
       relays: ["wss://fake"],
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: () => {},
@@ -575,7 +609,7 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     await sub.drain();
     await settle();
 
-    const contents = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
+    const contents = (await retained(sub, [{ kinds: [kinds.ChatMessage] }])).map((m) => m.content);
     expect(contents).toEqual(["bound to this channel and epoch"]);
 
     sub.dispose();
@@ -603,17 +637,15 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       return giftWrap(k1.current.sk, k1.current.convKey, me)(await toRumor(me)(template));
     };
 
-    const store = new RumorStore();
     const eventStore = new EventStore();
     let calls = 0;
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool: servingPool([await wrapped("through sync")]),
       eventStore,
-      store,
       relays: ["wss://fake"],
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: () => {},
@@ -630,7 +662,7 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       await sub.drain();
       await settle();
 
-      const contents = store.getTimeline([{ kinds: [kinds.ChatMessage] }]).map((m) => m.content);
+      const contents = (await retained(sub, [{ kinds: [kinds.ChatMessage] }])).map((m) => m.content);
       expect(contents).toContain("through sync");
       expect(contents).toContain("through live receive");
       expect(calls).toBeGreaterThanOrEqual(2);
@@ -659,16 +691,14 @@ describe("ConcordPrivateChannel — live subscription requests both retained + e
 
     const subCapture: CapturedFilter[] = [];
     const pool = servingPool([], subCapture);
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: ["wss://fake"],
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: () => {},
@@ -750,16 +780,14 @@ describe("ConcordPrivateChannel extras (transport-only relay merge) — reactivi
 
     const { pool, subscriptionTargets } = extrasPrivateChannelPool();
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE]);
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: CHANNEL_RELAYS,
       extraRelays: extras$,
       isAuthorized: (r) => r === ownerPub,
@@ -802,16 +830,14 @@ describe("ConcordPrivateChannel extras (transport-only relay merge) — reactivi
 
     const { pool, subscriptionTargets } = extrasPrivateChannelPool();
     const extras$ = new BehaviorSubject<string[]>([EXTRA_ONE, EXTRA_TWO]);
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: CHANNEL_RELAYS,
       extraRelays: extras$,
       isAuthorized: (r) => r === ownerPub,
@@ -845,16 +871,14 @@ describe("ConcordPrivateChannel extras (transport-only relay merge) — reactivi
     const channel = makeChannelKey();
 
     const { pool, subscriptionTargets } = extrasPrivateChannelPool();
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: CHANNEL_RELAYS,
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: () => {},
@@ -970,16 +994,14 @@ describe("ConcordPrivateChannel live-subscription transport narrowing — retarg
 
     const { pool, relayFor, subscriptions } = authDriverPool();
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: AUTH_CHANNEL_RELAYS,
       extraRelays: extras$,
       isAuthorized: (r) => r === ownerPub,
@@ -1033,16 +1055,14 @@ describe("ConcordPrivateChannel live-subscription transport narrowing — retarg
 
     const { pool, subscriptions } = authDriverPool();
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: AUTH_CHANNEL_RELAYS,
       extraRelays: extras$,
       isAuthorized: (r) => r === ownerPub,
@@ -1076,16 +1096,14 @@ describe("ConcordPrivateChannel live-subscription transport narrowing — retarg
 
     const { pool, liveSubs } = authDriverPool();
     const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: AUTH_CHANNEL_RELAYS,
       extraRelays: extras$,
       isAuthorized: (r) => r === ownerPub,
@@ -1149,21 +1167,19 @@ describe("ConcordPrivateChannel constructor — self-cleaning extras on throw (W
     const { source: throwingExtras, count: throwingCount } = countingExtrasSource([]);
 
     const throwingEventStore = new EventStore();
-    expect(
-      () =>
-        new ConcordPrivateChannel({
-          channelKey: throwingChannel,
-          material: () => genesis.material,
-          signer: me,
-          pubkey: myPub,
-          pool,
-          eventStore: throwingEventStore,
-          store: new RumorStore(),
-          relays: ["wss://fake"],
-          extraRelays: throwingExtras,
-          isAuthorized: (r) => r === ownerPub,
-        }),
-    ).toThrow();
+    await expect(
+      scopedPrivateChannel({
+        channelKey: throwingChannel,
+        material: () => genesis.material,
+        signer: me,
+        pubkey: myPub,
+        pool,
+        eventStore: throwingEventStore,
+        relays: ["wss://fake"],
+        extraRelays: throwingExtras,
+        isAuthorized: (r) => r === ownerPub,
+      }),
+    ).rejects.toThrow();
     // Non-vacuity: pre-fix, `this.extras = new ExtraRelays(options.extraRelays)`
     // subscribes to `throwingExtras` BEFORE the throwing `deriveChannelKeys`
     // call — nothing ever called `.dispose()` on the discarded half-built
@@ -1181,14 +1197,13 @@ describe("ConcordPrivateChannel constructor — self-cleaning extras on throw (W
     };
     const { source: okExtras, count: okCount } = countingExtrasSource([]);
     const eventStore = new EventStore();
-    const channel = new ConcordPrivateChannel({
+    const channel = await scopedPrivateChannel({
       channelKey: okChannel,
       material: () => genesis.material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store: new RumorStore(),
       relays: ["wss://fake"],
       extraRelays: okExtras,
       isAuthorized: (r) => r === ownerPub,
@@ -1215,14 +1230,13 @@ describe("ConcordPrivateChannel constructor — self-cleaning extras on throw (W
     const { source: extras, count } = countingExtrasSource([]);
 
     const eventStore = new EventStore();
-    const channel = new ConcordPrivateChannel({
+    const channel = await scopedPrivateChannel({
       channelKey: okChannel,
       material: () => genesis.material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store: new RumorStore(),
       relays: ["wss://fake"],
       extraRelays: extras,
       isAuthorized: (r) => r === ownerPub,
@@ -1316,16 +1330,14 @@ describe("ConcordPrivateChannel fatal-only UI error boundary (RESID-01)", () => 
     };
 
     const { pool, subscriptionCalls, authResponses } = authOraclePool();
-    const store = new RumorStore();
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: channel,
       material: () => material,
       signer: me,
       pubkey: myPub,
       pool,
       eventStore,
-      store,
       relays: [AUTH_URL],
       isAuthorized: (r) => r === ownerPub,
       onKeyChange: () => {},
@@ -1369,7 +1381,7 @@ describe("ConcordPrivateChannel fatal-only UI error boundary (RESID-01)", () => 
     const myPub = await me.getPublicKey();
     const g = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: [AUTH_URL] });
     const eventStore = new EventStore();
-    const sub = new ConcordPrivateChannel({
+    const sub = await scopedPrivateChannel({
       channelKey: {
         id: bytesToHex(generateSecretKey()),
         key: bytesToHex(generateSecretKey()),
@@ -1381,7 +1393,6 @@ describe("ConcordPrivateChannel fatal-only UI error boundary (RESID-01)", () => 
       pubkey: myPub,
       pool: servingPool([]),
       eventStore,
-      store: new RumorStore(),
       relays: [AUTH_URL],
       isAuthorized: (r) => r === ownerPub,
     });
@@ -1390,6 +1401,7 @@ describe("ConcordPrivateChannel fatal-only UI error boundary (RESID-01)", () => 
     };
 
     await sub.start();
+    await sub.drain();
 
     expect(sub.error$.value).toBe("fatal channel sync failure");
     expect(sub.phase$.value).toBe("error");

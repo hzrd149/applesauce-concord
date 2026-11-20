@@ -15,7 +15,10 @@
   readiness.
 - Community and private-channel `drain()` let apps await admitted writes after disposal before deleting external
   database partitions.
-- `Databases.createChannelInputStorage()` creates a paired store and retention owner for standalone private channels.
+- `community.view$` emits material and derived state together, while `usable$` and `authoritative$` distinguish current
+  reads from settled authority.
+- `Envelopes` provides account-scoped memory, IndexedDB and SQLite factories for storing verified community evidence.
+- `ConcordChannel.ephemeral$` receives verified typing and voice signals without retaining them in history.
 
 ### Breaking Changes
 
@@ -25,18 +28,36 @@
   and publish Roles v2 Control edits through `community.admin` rather than `publishToPlane`.
 - Community and private-channel `start()` and `"live"` signal usable current reads, not complete relay coverage; use
   coverage and permission observations separately.
-- Standalone `ConcordPrivateChannel` now rejects a bare `AsyncRumorStore`; use the store and retention owner from
-  `Databases.createChannelInputStorage()`.
+- Replace `databaseFactory` and raw plane stores with `envelopeDatabaseFactory` and the channel timeline APIs.
+- Use `community.admin` and `community.messaging` or channel handles instead of flat administration and messaging
+  aliases.
+- Move community pin queries, pin updates and private-channel leave calls to `channel.getPins()`,
+  `channel.observePins()`, `channel.pinList()`, `channel.setPins()` and `channel.leave()`.
 - After a community fork correction, inherited private keys remain readable but writes require a locally created or
   verified current-branch rekey capability, whose authorization is preserved in account storage.
+- `community.receiveChannelKeys()` now resolves asynchronously, after the new keys are durable.
+- `community.state$` is read-only; update community data through the administration, messaging and channel APIs.
+- Standalone `ConcordPrivateChannel` takes a scoped envelope partition and a durable removal callback instead of a raw
+  rumor store.
 
 ### Changed
 
 - Community synchronization starts from accepted current keys and resolves required older control evidence without
   waiting for guestbook or message backfill, keeping current reads independent of gaps in older held keys.
+- The Community List syncs oldest and current key snapshots; intermediate keys stay local and other devices can recover
+  available history from the oldest snapshot without delaying current reads.
+- Making a private channel public keeps its existing holders' private-era message history without retaining private
+  posting keys.
 
 ### Fixed
 
+- Owner-authorized root rotations can advance from one decryptable delivery chunk while removal still requires a
+  complete proof, and unresolved delegated rotations remain recoverable with message history disabled.
+- Required-ack publication throws `PublishedLocalEchoError` when a relay accepted the event but local retention did not
+  settle, so apps can distinguish it from relay refusal.
+- Community membership observations retain accepted historical activity until a complete successor snapshot omits it,
+  without counting readable messages from a losing branch.
+- Cold community startup rebuilds long retained Control histories faster while continuing to process live updates.
 - Open channel `messages$` and chat timeline models no longer recompute every second; they re-check only when a held
   message or Edit expires, and edits and deletions are matched per message without rescanning the whole history.
 - Joining a new community settles root authentication on the first genesis anchor instead of waiting for every relay,

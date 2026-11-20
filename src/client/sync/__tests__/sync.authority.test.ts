@@ -97,6 +97,97 @@ async function fixture() {
 }
 
 describe("syncAuthorityEpoch — accepted current authority without chat replay", () => {
+  it("uses a signed exact Control dependency from a healthy relay without waiting on a flood or silent peer", async () => {
+    const f = await fixture();
+    const scheduler = new SyncScheduler();
+    const silent = new Subject<NostrEvent>();
+    const info = f.keys.planes.get(f.keys.control.pk)!;
+    const genesis = f.events.map((wire) => decodeReceivedWrap(wire, info)!)
+      .find((event) => event.rumor.tags.some(([name, kind]) => name === "vsk" && kind === String(VSK.METADATA)))!;
+    const wrap = async (version: number, name: string, prevHash: string) => {
+      const input = {
+        vsk: VSK.METADATA,
+        eid: f.material.community_id,
+        version,
+        prevHash,
+        content: JSON.stringify({ name }),
+      };
+      const result = await wrapForTarget(f.keys, { plane: "control" }, f.owner, await EditionFactory.create(input));
+      return { ...result, hash: computeEditionHash(input) };
+    };
+    const firstHash = computeEditionHash({
+      vsk: VSK.METADATA,
+      eid: f.material.community_id,
+      version: 1,
+      content: genesis.rumor.content,
+    });
+    const second = await wrap(2, "missing link", firstHash);
+    const third = await wrap(3, "restored head", second.hash);
+    const unrelated = await wrap(2, "different hash", firstHash);
+    const relays = ["wss://flood/", "wss://silent/", "wss://healthy/"];
+    let flood = 0;
+    let silentOpened = false;
+    const routed: string[] = [];
+    const pool = {
+      relay: (url: string) => ({
+        url,
+        request: (filters: { authors?: string[]; until?: number }[]) => {
+          const [query] = filters;
+          if (query.authors?.length !== 1) {
+            return from(url === relays[2] ? [...f.events, third.wrap] : []);
+          }
+          if (url === relays[1]) {
+            silentOpened = true;
+            return silent;
+          }
+          if (url === relays[2]) return from([second.wrap]);
+          return new Observable<NostrEvent>((subscriber) => {
+            while (!subscriber.closed && flood < 5000) {
+              flood++;
+              subscriber.next(unrelated.wrap);
+            }
+          });
+        },
+      }),
+    } as unknown as SyncContext["pool"];
+    const work = syncAuthorityEpoch(
+      {
+        ...f.ctx,
+        pool,
+        relays,
+        route: (_info, event) => {
+          routed.push(event.rumor.id);
+        },
+      },
+      f.material,
+      undefined,
+      { transportScheduler: scheduler },
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("healthy exact Control proof was held by another relay")), 3000);
+        }),
+      ]);
+      expect(result.controlHistory?.map(({ rumor }) => rumor.id)).toContain(second.rumorId);
+      expect(result.controlVerification?.heads.get(f.material.community_id)?.edition.rumor.id).toBe(third.rumorId);
+      expect(routed).not.toContain(unrelated.rumorId);
+      expect(f.store.hasEvent(unrelated.wrap.id)).toBe(false);
+      expect(flood).toBeGreaterThan(0);
+      expect(flood).toBeLessThan(5000);
+      expect(silentOpened).toBe(true);
+      expect(silent.observed).toBe(false);
+    } finally {
+      clearTimeout(timer);
+      silent.complete();
+      await scheduler.dispose();
+      await work.catch(() => {});
+      f.store.dispose();
+    }
+  });
+
   for (const outcome of ["settles", "dissolves"] as const) {
     it(`holds current data admission behind a slow core relay that ${outcome}`, async () => {
       const f = await fixture();

@@ -1,0 +1,704 @@
+import type { Debugger, EventStore } from "applesauce-core";
+import { generateSecretKey } from "applesauce-core/helpers/keys";
+import type { RelayPool } from "applesauce-relay";
+import type { ISigner } from "applesauce-signers";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import { BehaviorSubject, combineLatest, map, type Observable, of, shareReplay, switchMap } from "rxjs";
+import { canonicalJson } from "../../helpers/community-list.ts";
+import { buildChannelRekey, deriveChannelKeys } from "../../helpers/keys.ts";
+import {
+  channelRotationAuthority,
+  channelRotationVac,
+  communityChannelPermissions,
+  refoundAuthority,
+} from "../../helpers/permissions.ts";
+import {
+  type ChannelKey,
+  type CommunityState,
+  type ConcordPrivateChannelStatus,
+  type JoinMaterial,
+  PERM,
+} from "../../types.ts";
+import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
+import type { StreamSigners } from "../runtime/auth.ts";
+import type { Publisher } from "../runtime/publisher.ts";
+import { requirePublishAck } from "../invites/revocation.ts";
+import type { MaterialCapabilityChange, MaterialLedger } from "../runtime/material-ledger.ts";
+import { type AccountCleanupCoordinator, privateCapabilityCleanupFingerprint } from "../storage/cleanup-coordinator.ts";
+import type { ConcordEnvelopePartition, ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
+import type { StoredEnvelope } from "../storage/envelopes/database.ts";
+import { privateChannelWriteProofsKey } from "../storage/key-value/keys.ts";
+import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
+import { acceptedPredecessor } from "../sync/capabilities.ts";
+import { archiveMaterial, controlBranchScope, controlPairScope, explicitAncestors } from "../sync/historical.ts";
+import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
+import type { ChannelEphemerals } from "./ephemerals.ts";
+import {
+  ConcordPrivateChannel,
+  type ConcordPrivateChannelOptions,
+  type PrivateChannelKeyCommit,
+  type PrivateChannelRemoval,
+  type PrivateChannelWriterChat,
+} from "./private-channel.ts";
+import { moderationAuthority } from "./messaging.ts";
+import type { PlaneInfo } from "../../helpers/keys.ts";
+import type { DecodedEvent } from "../../types.ts";
+
+/** A private capability commit couples the child effect to the owning ledger's synchronous install. */
+export interface PrivateChannelMaterialStage {
+  install(material: JoinMaterial): void;
+}
+
+/** Read-only view of accepted Control; readiness is separate from the first readable projection. */
+export interface PrivateChannelAuthorityView {
+  readonly state$: Observable<CommunityState>;
+  readonly changes$: Observable<unknown>;
+  readonly current: CommunityState;
+  readonly present: boolean;
+  readonly rotationReady: boolean;
+  readonly live: boolean;
+  readonly removalReady: boolean;
+  ready(): Promise<void>;
+  assertActive(): void;
+}
+
+interface PrivateChannelHostOptions {
+  pubkey: string;
+  signer: ISigner;
+  pool: RelayPool;
+  eventStore: EventStore;
+  log: Debugger;
+  historySync: "off" | "background";
+  protocolRelays(): string[];
+  transportRelays: Observable<string[]>;
+  bans: Observable<Set<string>>;
+  rotationDiagnostics: ConcordPrivateChannelOptions["rotationDiagnostics"];
+  ledger: MaterialLedger<PrivateChannelMaterialStage>;
+  authority: PrivateChannelAuthorityView;
+  store: Pick<ConcordEnvelopeStore, "partition" | "partitionState">;
+  cleanup: Pick<AccountCleanupCoordinator, "blocked" | "waitForCleanup" | "removalHooks">;
+  storage: NormalizedConcordStorage;
+  diagnostics: Pick<DiagnosticsSink, "report">;
+  signals: ChannelEphemerals;
+  writers: { forPrivateChannel(id: string): PrivateChannelWriterChat };
+  /** Update shared derived state around the coupled child effect, without another material mutation. */
+  installMaterial(material: JoinMaterial, install: () => void): void;
+  storageEffects: {
+    opened(id: string, partition: ConcordEnvelopePartition): void;
+    fence(id: string): void;
+    removed(id: string): void;
+    /** An already admitted partition acquisition outside the private engine path. Never wait for cleanup itself. */
+    pendingOpen?(id: string): Promise<ConcordEnvelopePartition> | undefined;
+  };
+  admissionEffects: {
+    pinInput(info: PlaneInfo, decoded: DecodedEvent): void;
+    activity(row: StoredEnvelope): void;
+  };
+}
+
+interface CapabilityChange {
+  validate?(held: JoinMaterial): boolean;
+  capability?: MaterialCapabilityChange;
+  persistEvidence?(): Promise<void>;
+  install?(): void;
+}
+
+interface PrivateChannelGenesis {
+  assertAuthorityEffect(): void;
+  vacFor(actor: string): Promise<[string, string, string] | undefined>;
+  transport(): string[];
+  signers: Pick<StreamSigners, "register">;
+  publisher: Pick<Publisher, "sendUnchanged">;
+}
+
+/** Owns scoped private engines and serializes their distinct read, write, conversion and removal capabilities. */
+export class PrivateChannelHost {
+  #engines = new Map<string, ConcordPrivateChannel>();
+  #opens = new Map<string, Promise<void>>();
+  #acquiring = new Map<string, Promise<ConcordEnvelopePartition>>();
+  #closing = new Set<Promise<void>>();
+  #work = new Set<Promise<unknown>>();
+  #removing = new Map<string, Promise<boolean>>();
+  #fenced = new Set<string>();
+  #converting = new Set<string>();
+  #proofs = new Set<string>();
+  #authorityMaterial?: { held: JoinMaterial; authority: JoinMaterial };
+  #changes = new BehaviorSubject<void>(undefined);
+  #closed = false;
+
+  readonly changes$: Observable<void> = this.#changes.asObservable();
+  readonly status$: Observable<ReadonlyMap<string, ConcordPrivateChannelStatus>> = this.changes$.pipe(
+    switchMap(() => {
+      const entries = [...this.#engines];
+      return entries.length
+        ? combineLatest(entries.map(([id, engine]) => engine.status$.pipe(map((status) => [id, status] as const))))
+          .pipe(map((statuses) => new Map(statuses)))
+        : of(new Map<string, ConcordPrivateChannelStatus>());
+    }),
+    shareReplay({ bufferSize: 1, refCount: true }),
+  );
+
+  constructor(private readonly options: PrivateChannelHostOptions) {}
+
+  #material(): JoinMaterial {
+    return this.options.ledger.current.material;
+  }
+
+  #active(): boolean {
+    return !this.#closed && this.options.authority.present;
+  }
+
+  get(id: string): ConcordPrivateChannel | undefined {
+    return this.#engines.get(id);
+  }
+
+  fenced(id: string): boolean {
+    return this.#fenced.has(id);
+  }
+
+  #blocked(id: string): boolean {
+    return this.fenced(id) || this.options.cleanup.blocked(this.#material().community_id, id);
+  }
+
+  #capability(id: string, channel: CommunityState["channels"][number]): ChannelKey | "historical" | undefined {
+    if (channel.deleted || this.#blocked(id)) return;
+    const material = this.#material();
+    if (channel.private) return material.channels.find((key) => key.id === id);
+    return material.private_history?.some((read) => read.channel_id === id) ? "historical" : undefined;
+  }
+
+  /** Read-only startup may open capable channels but cannot retire or erase on a provisional Control view. */
+  reconcile(channels: CommunityState["channels"] = this.options.authority.current.channels, readOnly = false): void {
+    if (!this.#active()) return;
+    const { authority } = this.options;
+    const material = this.#material();
+    if (!readOnly && authority.removalReady) {
+      const { controlVerification } = authority.current;
+      const ids = new Set([
+        ...material.channels.map(({ id }) => id),
+        ...material.private_history?.map(({ channel_id }) => channel_id) ?? [],
+      ]);
+      for (const id of ids) {
+        const removal = controlVerification?.removals.get(id);
+        if (!removal || this.#blocked(id)) continue;
+        void this.#remove(
+          id,
+          "revocation",
+          undefined,
+          () =>
+            authority.rotationReady && sameMaterialCoordinate(this.#material(), material) &&
+            authority.current.controlVerification?.removals.get(id)?.hash === removal.hash,
+        ).catch((error) => this.options.diagnostics.report({ stage: "storage-cleanup", key: id, error }));
+      }
+    }
+    const retained = new Set<string>();
+    for (const channel of channels) {
+      const id = channel.channel_id;
+      const capability = this.#capability(id, channel);
+      if (!capability && !(this.#converting.has(id) && !channel.deleted && !this.#blocked(id))) continue;
+      retained.add(id);
+      if (capability !== undefined && !this.#engines.has(id)) this.#open(id, capability);
+    }
+    if (!readOnly) {
+      for (const id of this.#engines.keys()) if (!retained.has(id) && !this.#removing.has(id)) this.retire(id);
+    }
+  }
+
+  /** Replan only after the account journal confirms the affected scope is unblocked. */
+  resumeAfterCleanup(): void {
+    if (!this.#active()) return;
+    const { community_id } = this.#material();
+    for (const id of this.#fenced) {
+      if (!this.#removing.has(id) && !this.options.cleanup.blocked(community_id, id)) {
+        this.#fenced.delete(id);
+        // A failed or superseded removal may have already shut down the child.
+        this.retire(id);
+      }
+    }
+    this.reconcile();
+  }
+
+  #open(id: string, capability: ChannelKey | "historical"): void {
+    if (this.#opens.has(id) || this.#opens.size >= 64) return;
+    const name = `channel:${id}`;
+    const communityId = this.#material().community_id;
+    const currentCapability = () => {
+      const channel = this.options.authority.current.channels.find((row) => row.channel_id === id);
+      return this.#active() && channel ? this.#capability(id, channel) : undefined;
+    };
+    const work = (async () => {
+      await this.options.cleanup.waitForCleanup(communityId, id);
+      if (currentCapability() !== capability) return;
+      const acquiring = this.options.store.partition(name, true);
+      this.#acquiring.set(id, acquiring);
+      const partition = await acquiring.finally(() => this.#acquiring.delete(id));
+      if (currentCapability() !== capability) return;
+      this.options.storageEffects.opened(id, partition);
+      this.#spawn(id, partition, capability);
+    })();
+    this.#opens.set(id, work);
+    void work.catch((error) => this.options.diagnostics.report({ stage: "storage-cleanup", key: id, error }))
+      .finally(() => {
+        this.#opens.delete(id);
+        // A rekey or conversion may have arrived while the old open was parked.
+        const planned = currentCapability();
+        if (planned && planned !== capability && !this.#engines.has(id)) this.#open(id, planned);
+      });
+  }
+
+  #spawn(id: string, partition: ConcordEnvelopePartition, capability: ChannelKey | "historical"): void {
+    const {
+      authority,
+      bans,
+      eventStore,
+      historySync,
+      log,
+      pool,
+      pubkey,
+      signer,
+      rotationDiagnostics,
+      transportRelays,
+    } = this.options;
+    const protocolRelays = this.options.protocolRelays;
+    const engine: ConcordPrivateChannel = new ConcordPrivateChannel({
+      ...(capability === "historical" ? { channelId: id, historical: true } : { channelKey: capability }),
+      partition,
+      historySync,
+      signer,
+      pubkey,
+      pool,
+      eventStore,
+      bans,
+      logger: log.extend("channel").extend(id.slice(0, 8)),
+      rotationDiagnostics,
+      transportRelays,
+      get relays() {
+        return protocolRelays();
+      },
+      material: () => this.#material(),
+      authorityMaterial: () => this.authorityMaterial(),
+      authorityChanges: authority.changes$,
+      canManageMetadata: authority.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),
+      canModerate: authority.state$.pipe(map((state) => moderationAuthority(state, id))),
+      // CORD-04: even a permitted rotator must strictly outrank the member they remove.
+      get isAuthorized() {
+        return authority.rotationReady ? channelRotationAuthority(authority.current) : () => false;
+      },
+      get canRemoveSelf() {
+        return authority.rotationReady ? channelRotationAuthority(authority.current, pubkey) : () => false;
+      },
+      get verifyVac() {
+        return channelRotationVac(authority.current);
+      },
+      cleanupBlocked: () => this.#blocked(id),
+      commitRemoval: (evidence) =>
+        this.#engines.get(id) === engine && evidence.generation === partition.lease.generation
+          ? this.#remove(id, "revocation", evidence)
+          : Promise.resolve(false),
+      commitKeyChange: (key, guards) =>
+        this.commitKeyChange(key, {
+          proof: guards.proof,
+          validate: () => this.#engines.get(id) === engine && !this.#blocked(id) && guards.validate(),
+          install: () => guards.install(),
+        }),
+      writerChat: this.options.writers.forPrivateChannel(id),
+      onChannelInput: (info, decoded) => this.options.admissionEffects.pinInput(info, decoded),
+      onDurableChannelEnvelope: (row) => this.options.admissionEffects.activity(row),
+    });
+    this.#engines.set(id, engine);
+    engine.ephemeral$.subscribe(({ decoded }) => {
+      this.options.signals.offer(
+        id,
+        decoded.rumor,
+        () => this.#active() && this.#engines.get(id) === engine && !this.#blocked(id),
+      );
+    });
+    this.#changes.next();
+    this.#reportWork(id, engine.start());
+  }
+
+  #reportWork(id: string, work: Promise<unknown>): void {
+    this.#work.add(work);
+    const finish = () => this.#work.delete(work);
+    void work.then(finish, (error) => {
+      finish();
+      this.options.diagnostics.report({ stage: "storage-cleanup", key: id, error });
+    });
+  }
+
+  retire(id: string): void {
+    const engine = this.#engines.get(id);
+    if (!engine) return;
+    this.#engines.delete(id);
+    engine.dispose();
+    const work = engine.drain();
+    this.#closing.add(work);
+    void work.finally(() => this.#closing.delete(work)).catch(() => {});
+    this.#changes.next();
+  }
+
+  refreshForCommunityEpoch(): void {
+    for (const [id, engine] of this.#engines) this.#reportWork(id, engine.refreshForCommunityEpoch());
+  }
+
+  /** Terminal authority stops admission, but accepted cleanup remains owned by the account journal. */
+  seal(): void {
+    this.#closed = true;
+    for (const id of this.#engines.keys()) this.retire(id);
+  }
+
+  dispose(): void {
+    this.seal();
+    this.#changes.complete();
+  }
+
+  async drain(): Promise<void> {
+    while (this.#opens.size || this.#closing.size || this.#work.size || this.#removing.size) {
+      await Promise.allSettled([...this.#opens.values(), ...this.#closing, ...this.#work, ...this.#removing.values()]);
+    }
+  }
+
+  /** CORD-06 §3: private Rekey authority only includes the accepted branch's proven ancestors. */
+  authorityMaterial(): JoinMaterial {
+    const held = this.#material();
+    if (this.#authorityMaterial?.held !== held) {
+      const ancestors = explicitAncestors(held);
+      if (!ancestors.length && held.prev_root === undefined && !controlBranchScope(held)) {
+        const predecessor = acceptedPredecessor(held);
+        if (predecessor) ancestors.push(predecessor);
+      }
+      const coordinates = new Set(ancestors.map(controlPairScope));
+      const held_roots = (held.held_roots ?? []).filter((root) => {
+        if (root.candidate_id !== undefined) return false;
+        try {
+          return coordinates.has(controlPairScope(archiveMaterial(held, root)));
+        } catch {
+          return false;
+        }
+      });
+      this.#authorityMaterial = { held, authority: { ...held, held_roots } };
+    }
+    return this.#authorityMaterial.authority;
+  }
+
+  async #propose(
+    initial: JoinMaterial,
+    reconcile: (held: JoinMaterial) => JoinMaterial | undefined,
+    change: CapabilityChange = {},
+  ): Promise<boolean> {
+    const result = await this.options.ledger.propose({
+      initial,
+      validate: ({ material }) => this.#active() && (change.validate?.(material) ?? true),
+      reconcile: ({ material: held }) => {
+        const material = reconcile(held);
+        if (!material) return;
+        return {
+          material,
+          staged: { install: (actual) => this.options.installMaterial(actual, change.install ?? (() => {})) },
+        };
+      },
+      capability: change.capability,
+      persistEvidence: change.persistEvidence,
+    });
+    if (result.kind === "installed") return true;
+    if ("error" in result && result.error !== undefined) throw result.error;
+    if (["failed", "unknown", "blocked", "overflow"].includes(result.kind)) {
+      throw new Error(`material persistence ${result.kind}`);
+    }
+    return false;
+  }
+
+  /** CORD-05 §6: merge a Direct Invite or channel grant without replacing held current keys on redelivery. */
+  async receive(keys: readonly ChannelKey[]): Promise<boolean> {
+    if (!this.#active()) return false;
+    await this.options.authority.ready();
+    const allowed = (key: ChannelKey) => {
+      const state = this.options.authority.current;
+      if (state.controlVerification?.removals.has(key.id) || this.#blocked(key.id)) return false;
+      const expected = state.channels.find((row) => row.channel_id === key.id);
+      return !expected || (expected.private && !expected.deleted &&
+        (expected.sealedEpoch === undefined || Number(expected.sealedEpoch) === key.epoch));
+    };
+    let selected: ChannelKey[] = [];
+    return await this.#propose(this.#material(), (held): JoinMaterial | undefined => {
+      const channels = new Map(held.channels.map((channel) => [channel.id, channel]));
+      selected = [];
+      for (const key of keys) {
+        if (!channels.has(key.id) && allowed(key)) {
+          channels.set(key.id, key);
+          selected.push(key);
+        }
+      }
+      return selected.length ? { ...held, channels: [...channels.values()] } : undefined;
+    }, {
+      validate: () => selected.every(allowed),
+      install: () => {
+        if (this.options.authority.live) queueMicrotask(() => this.reconcile());
+      },
+    });
+  }
+
+  /** Publish Roles v2 channel genesis, then persist the first write capability under the same authority. */
+  async mint(id: string, name: string, action: PrivateChannelGenesis): Promise<void> {
+    const { authority, pubkey, signer } = this.options;
+    await authority.ready();
+    authority.assertActive();
+    const initial = this.#material();
+    const rolesV2 = Boolean(authority.current.everyone);
+    const assertCurrent = () => {
+      authority.assertActive();
+      if (rolesV2) action.assertAuthorityEffect();
+      const state = authority.current;
+      if (
+        !this.#active() || this.#blocked(id) ||
+        !sameMaterialCoordinate(this.#material(), initial) || Boolean(state.everyone) !== rolesV2 ||
+        (rolesV2 && !refoundAuthority(state, PERM.MANAGE_CHANNELS)(pubkey))
+      ) throw new Error("private Channel authority changed during creation");
+    };
+    const key: ChannelKey = { id, name, epoch: 1, key: bytesToHex(generateSecretKey()) };
+    if (rolesV2) {
+      const plan = await buildChannelRekey(initial, { id, name, epoch: 0, key: initial.community_root }, signer, {
+        self: pubkey,
+        recipients: [pubkey, initial.owner],
+        newKey: hexToBytes(key.key),
+        vac: await action.vacFor(pubkey),
+        assertCurrent,
+      });
+      action.signers.register([plan.rekeyKey]);
+      for (const wrap of plan.rekeyWraps) {
+        assertCurrent();
+        requirePublishAck(
+          "private channel genesis",
+          await action.publisher.sendUnchanged(action.transport(), wrap, assertCurrent),
+        );
+      }
+    }
+    const proof = this.prepareWriteEvidence(initial, key);
+    if (
+      !await this.#propose(
+        initial,
+        (held) =>
+          held.channels.some((channel) => channel.id === id)
+            ? undefined
+            : { ...held, channels: [...held.channels, key] },
+        {
+          validate: () => {
+            assertCurrent();
+            return true;
+          },
+          persistEvidence: proof?.persistEvidence,
+          install: proof?.install,
+        },
+      )
+    ) throw new Error("private channel mint superseded");
+  }
+
+  /** CORD-03 §2: conversion retires posting authority without erasing permitted private-era history. */
+  retainPrivateEra(id: string, state: CommunityState = this.options.authority.current): void {
+    const { authority } = this.options;
+    const head = state.controlVerification?.heads.get(id);
+    const initial = this.#material();
+    const original = initial.channels.find((key) => key.id === id);
+    if (!this.#active() || !head || !original || this.#converting.has(id) || !authority.live) return;
+    this.#converting.add(id);
+    const work = this.#propose(initial, (held) => held, {
+      capability: { kind: "convert-private-to-public", channelId: id, beforeMs: head.edition.rumor.created_at * 1000 },
+      validate: (held) =>
+        authority.live && authority.current.controlVerification?.heads.get(id)?.hash === head.hash &&
+        authority.current.channels.some((entry) => entry.channel_id === id && !entry.deleted && !entry.private) &&
+        canonicalJson(held.channels.find((entry) => entry.id === id)) === canonicalJson(original),
+      install: () => this.#engines.get(id)?.setHistorical(),
+    }).catch((error) => this.options.diagnostics.report({ stage: "material-persist", key: id, error }))
+      .finally(() => this.#converting.delete(id));
+    this.#reportWork(id, work);
+  }
+
+  async persistChannelKey(key: ChannelKey, check?: () => void): Promise<void> {
+    if (
+      !await this.commitKeyChange(key, {
+        validate: () => {
+          check?.();
+          return true;
+        },
+        install: () => {},
+      })
+    ) {
+      throw new Error("channel material transition superseded");
+    }
+  }
+
+  /** Commit a verified key transition only while its authority and original capability still hold. */
+  async commitKeyChange(key: ChannelKey, guards: PrivateChannelKeyCommit): Promise<boolean> {
+    await this.options.authority.ready();
+    this.options.authority.assertActive();
+    if (!this.#active()) return false;
+    const initial = this.#material();
+    const original = initial.channels.find((channel) => channel.id === key.id);
+    if (!original || this.#blocked(key.id)) return false;
+    const rekeyAuthor = deriveChannelKeys(initial, original).nextRekey[0]?.key.pk;
+    const proof = rekeyAuthor && guards.proof?.rekeyAuthor === rekeyAuthor
+      ? this.prepareWriteEvidence(initial, key)
+      : undefined;
+    return await this.#propose(initial, (held) => ({
+      ...held,
+      channels: held.channels.map((channel) => channel.id === key.id ? key : channel),
+    }), {
+      validate: (held) =>
+        !this.#blocked(key.id) &&
+        canonicalJson(held.channels.find((channel) => channel.id === key.id)) === canonicalJson(original) &&
+        guards.validate(),
+      persistEvidence: proof?.persistEvidence,
+      install: () => {
+        proof?.install();
+        guards.install();
+      },
+    });
+  }
+
+  /** A verified delivery may adopt only on the exact branch and while the local recipient can still read it. */
+  async adoptDeliveredKey(key: ChannelKey, branch: JoinMaterial): Promise<void> {
+    const proof = this.prepareWriteEvidence(branch, key);
+    await this.#propose(branch, (held) => {
+      const expected = held.channels.find((entry) => entry.id === key.id);
+      if (expected && expected.epoch >= key.epoch) return;
+      return { ...held, channels: [...held.channels.filter((entry) => entry.id !== key.id), key] };
+    }, {
+      validate: (held) =>
+        held === branch && !this.#blocked(key.id) &&
+        ((communityChannelPermissions(this.options.authority.current, key.id, this.options.pubkey) ?? 0n) &
+            PERM.VIEW_CHANNEL) !== 0n,
+      persistEvidence: proof?.persistEvidence,
+      install: () => {
+        proof?.install();
+        const engine = this.#engines.get(key.id);
+        if (engine && engine.epoch$.value !== key.epoch) this.retire(key.id);
+      },
+    });
+  }
+
+  async leave(id: string): Promise<void> {
+    if (!await this.#remove(id, "leave")) throw new Error("private channel removal superseded");
+    await this.options.cleanup.waitForCleanup(this.#material().community_id, id);
+  }
+
+  #remove(
+    id: string,
+    reason: "leave" | "revocation",
+    evidence?: PrivateChannelRemoval,
+    validateRemoval?: () => boolean,
+  ): Promise<boolean> {
+    const existing = this.#removing.get(id);
+    if (existing) return existing;
+    if (!this.#active()) return Promise.resolve(false);
+    const initial = this.#material();
+    const { community_id: communityId } = initial;
+    const before = privateCapabilityCleanupFingerprint(initial, id);
+    this.#fenced.add(id);
+    const engine = this.#engines.get(id);
+    if (!evidence) engine?.fenceAccess();
+    this.options.storageEffects.fence(id);
+    const work = Promise.resolve().then(async () => {
+      if (!evidence) {
+        // A pre-fence open may still create the generation we must erase. Do not
+        // await #opens: it can itself be waiting on this cleanup decision.
+        await Promise.allSettled([
+          this.#acquiring.get(id),
+          this.options.storageEffects.pendingOpen?.(id),
+        ]);
+      }
+      const generation = evidence?.generation ?? (await this.options.store.partitionState(`channel:${id}`))?.generation;
+      const cleanup = this.options.cleanup.removalHooks({ communityId, channelId: id, reason, generation });
+      const installed = await this.#propose(initial, (held) => held, {
+        capability: {
+          kind: "remove-private-channel",
+          channelId: id,
+          reason: reason === "leave" ? "leave" : "revoked",
+          cleanup,
+        },
+        validate: (held) =>
+          privateCapabilityCleanupFingerprint(held, id) === before &&
+          (evidence?.validate() ?? true) && (validateRemoval?.() ?? true),
+        install: () => {
+          evidence?.install();
+          this.options.storageEffects.removed(id);
+          this.retire(id);
+        },
+      });
+      // Never await child drain or erasure from the child revocation callback.
+      if (installed || !this.options.cleanup.blocked(communityId, id)) {
+        this.#fenced.delete(id);
+        if (!installed && !evidence) this.retire(id);
+      }
+      return installed;
+    });
+    const tracked = work.finally(() => this.#removing.delete(id));
+    this.#removing.set(id, tracked);
+    return tracked;
+  }
+
+  /** CORD-06 §3: an inherited sibling-only key is readable, not a winning write capability. */
+  assertPrivateWrite(id: string): void {
+    const material = this.#material();
+    if (this.#blocked(id)) throw new Error("private channel storage cleanup pending");
+    const scope = controlBranchScope(material);
+    if (!scope || material.prev_root === undefined) return;
+    const key = material.channels.find((channel) => channel.id === id);
+    if (!key || this.#proofs.has(writeProof(scope, key))) return;
+    throw new Error("private channel write awaits a key verified on the accepted branch");
+  }
+
+  async restoreWriteProofs(): Promise<void> {
+    const material = this.#material();
+    if (!controlBranchScope(material)) return;
+    try {
+      const raw = await this.options.storage.getItem(
+        privateChannelWriteProofsKey(this.options.pubkey, material.community_id),
+      );
+      if (!raw || !this.#active()) return;
+      const value: unknown = JSON.parse(raw);
+      if (!Array.isArray(value) || !value.every((proof) => typeof proof === "string" && /^[0-9a-f]{64}$/.test(proof))) {
+        throw new Error("invalid private channel write proof index");
+      }
+      for (const proof of value) this.#proofs.add(proof);
+    } catch (error) {
+      if (this.#active()) this.options.diagnostics.report({ stage: "material-persist", error });
+    }
+  }
+
+  prepareWriteEvidence(
+    material: JoinMaterial,
+    key: ChannelKey,
+  ): { persistEvidence(): Promise<void>; install(): void } | undefined {
+    const scope = controlBranchScope(material);
+    if (!scope) return;
+    const proof = writeProof(scope, key);
+    return {
+      persistEvidence: () => this.#saveProof(proof),
+      install: () => {
+        this.#proofs.add(proof);
+      },
+    };
+  }
+
+  async #saveProof(proof: string): Promise<void> {
+    const { cleanup, storage, pubkey } = this.options;
+    const { community_id } = this.#material();
+    if (cleanup.blocked(community_id)) throw new Error("community storage cleanup pending");
+    if (this.#proofs.has(proof)) return;
+    const key = privateChannelWriteProofsKey(pubkey, community_id);
+    const write = Promise.resolve(storage.setItem(key, JSON.stringify([...this.#proofs, proof].sort())));
+    this.#work.add(write);
+    try {
+      await write;
+    } finally {
+      this.#work.delete(write);
+    }
+  }
+}
+
+function writeProof(scope: string, channel: ChannelKey): string {
+  return bytesToHex(
+    sha256(utf8ToBytes(canonicalJson(["concord/private-write/v1", scope, channel.id, channel.epoch, channel.key]))),
+  );
+}

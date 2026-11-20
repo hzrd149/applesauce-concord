@@ -3,9 +3,10 @@ import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { EventStore, logger } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
-import { EMPTY, Observable, Subject } from "rxjs";
+import { EMPTY, from, Observable, Subject } from "rxjs";
 import { createCommunity } from "../../../helpers/community.ts";
 import { decoded } from "../../../helpers/__tests__/test-utils.ts";
 import { foldControl } from "../../../helpers/control.ts";
@@ -23,7 +24,7 @@ function gate() {
   return { promise, resolve };
 }
 
-function fixture(request: () => Observable<NostrEvent> = () => EMPTY) {
+function fixture(request: (filters: Filter[]) => Observable<NostrEvent> = () => EMPTY) {
   const eventStore = new EventStore();
   const ctx: SyncContext = {
     pool: {
@@ -83,8 +84,24 @@ async function retainedFixture() {
     content: "retained",
   });
   const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId }, ctx.signer, rumor);
-  ctx.eventStore.add(wrap);
-  return { ctx, planes: keys.planes, author: wrap.pubkey };
+  ctx.pool = fixturePool([wrap]);
+  return { ctx, planes: keys.planes, author: wrap.pubkey, wrap };
+}
+
+function fixturePool(wraps: NostrEvent[]): RelayPool {
+  return {
+    relay: () => ({
+      url: "wss://fake",
+      request: (filters: Filter[]) =>
+        from(
+          wraps.filter((wire) =>
+            filters.some((query) =>
+              query.authors?.includes(wire.pubkey) && (query.until === undefined || wire.created_at <= query.until)
+            )
+          ),
+        ),
+    }),
+  } as unknown as RelayPool;
 }
 
 it("finishes authors in supplied newest-first order and reports individual coverage", async () => {
@@ -184,22 +201,26 @@ it("context cancellation closes admission but drain waits for the already-admitt
   }
 });
 
-it("rechecks descriptor freshness before routing locally replayed wraps", async () => {
+it("rechecks descriptor freshness between authenticated admission and the durable route", async () => {
   const { ctx, author, planes } = await retainedFixture();
   let fresh = true;
   let writes = 0;
   ctx.route = () => {
     writes++;
   };
-  const original = ctx.eventStore.getByFilters.bind(ctx.eventStore);
-  using _read = stub(ctx.eventStore, "getByFilters", (...args) => {
-    const events = original(...args);
-    fresh = false;
-    return events;
-  });
   const scheduler = new SyncScheduler();
   const failures: unknown[] = [];
-  const sync = new DataSync(scheduler, () => ctx, (_author, _batch, error) => failures.push(error), () => fresh);
+  const sync = new DataSync(
+    scheduler,
+    () => ({
+      ...ctx,
+      onRouteAdmission: () => {
+        fresh = false;
+      },
+    }),
+    (_author, _batch, error) => failures.push(error),
+    () => fresh,
+  );
   try {
     await expect(sync.enqueue([author], planes, "current")).rejects.toThrow("incomplete");
     expect(writes).toBe(0);
@@ -289,6 +310,7 @@ it("checks freshness after scheduler admission and reports skipped descriptors",
 
 it("releases and reacquires scheduler slots on overflow, preserving incomplete coverage", async () => {
   const { ctx, authors, planes } = fixture();
+  for (const [author, info] of planes) planes.set(author, { ...info, type: "guestbook" });
   const scheduler = new SyncScheduler({ concurrency: 2, currentReserve: 0, historyReserve: 0 });
   const order: string[] = [];
   const overflow = new SyncStreamError([new SyncIngressOverflow("full")], batch());
@@ -326,6 +348,7 @@ it("releases and reacquires scheduler slots on overflow, preserving incomplete c
 
 it("bounds overflow retries and attempts later authors without silently completing failures", async () => {
   const { ctx, authors, planes } = fixture();
+  for (const [author, info] of planes) planes.set(author, { ...info, type: "guestbook" });
   const scheduler = new SyncScheduler();
   const overflow = new SyncStreamError([new SyncIngressOverflow("full")], batch());
   const failedAuthor = authors[0];
@@ -388,11 +411,12 @@ it("rebases blocked epoch-3 current work while epoch-4 and epoch-5 reach the sch
   const entered = gate();
   const release = gate();
   let writes = 0;
-  ctx.route = async () => {
+  ctx.route = async (_info, _event, report) => {
     if (++writes === 1) {
       entered.resolve();
       await release.promise;
     }
+    report?.("retained");
   };
   const fourth = "04".repeat(32);
   const fifth = "05".repeat(32);
@@ -433,17 +457,18 @@ it("rebases blocked epoch-3 current work while epoch-4 and epoch-5 reach the sch
 it("a blocked first channel does not prevent the second channel from retaining its data", async () => {
   const first = await retainedFixture();
   const second = await retainedFixture();
-  for (const event of second.ctx.eventStore.getByFilters({})) first.ctx.eventStore.add(event);
+  first.ctx.pool = fixturePool([first.wrap, second.wrap]);
   const scheduler = new SyncScheduler();
   const entered = gate();
   const release = gate();
   const secondRetained = gate();
   const firstChannel = first.planes.get(first.author)!.channelId;
-  first.ctx.route = async (info) => {
+  first.ctx.route = async (info, _event, report) => {
     if (info.channelId === firstChannel) {
       entered.resolve();
       await release.promise;
     }
+    report?.("retained");
   };
   const planes = new Map([...first.planes, ...second.planes]);
   const sync = new DataSync(scheduler, () => first.ctx, (author, batch) => {

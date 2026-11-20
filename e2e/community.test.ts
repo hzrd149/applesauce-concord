@@ -7,16 +7,31 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, type Spy, spy, stub } from "@std/testing/mock";
-import { BehaviorSubject, EMPTY, firstValueFrom, NEVER, Observable, Subject, type Subscription } from "rxjs";
+import {
+  BehaviorSubject,
+  concat,
+  EMPTY,
+  filter,
+  firstValueFrom,
+  from,
+  isObservable,
+  map,
+  NEVER,
+  Observable,
+  of,
+  Subject,
+  type Subscription,
+  timeout,
+} from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { normalizeURL } from "applesauce-core/helpers";
 import { PrivateKeySigner } from "applesauce-signers";
-import { EventStore } from "applesauce-core";
+import { EventMemory, EventStore } from "applesauce-core";
 import { ChatMessageFactory } from "applesauce-common/factories";
-import type { Filter } from "applesauce-core/helpers/filter";
 import type { PublishResponse, Relay, RelayPool, RelayStatus } from "applesauce-relay";
 
 import { getEventHash, kinds, type NostrEvent, type Rumor } from "applesauce-core/helpers/event";
+import { type Filter, matchFilter } from "applesauce-core/helpers/filter";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
 import type { ConcordCommunityStatus } from "../src/types.ts";
@@ -24,7 +39,7 @@ import type { ConcordCommunityStatus } from "../src/types.ts";
 import { JoinLeaveFactory, SnapshotFactory } from "../src/factories/guestbook.ts";
 import { EditionFactory } from "../src/factories/control.ts";
 import { channelGroupKey, channelRekeyGroupKey, controlGroupKey, grantLocator } from "../src/helpers/crypto.ts";
-import { type ConcordKeys, deriveConcordKeys, rollForward } from "../src/helpers/keys.ts";
+import { buildRefounding, deriveConcordKeys } from "../src/helpers/keys.ts";
 import { computeEditionHash } from "../src/helpers/editions.ts";
 import { unlockDirectInvite } from "../src/helpers/direct-invite.ts";
 import { hasPerm } from "../src/helpers/permissions.ts";
@@ -35,7 +50,15 @@ import { bindToChannel } from "../src/operations/channel.ts";
 import { includeMediaEncryption } from "../src/operations/channel.ts";
 import { parseImeta } from "../src/helpers/imeta.ts";
 import { PERM, type RumorTemplate, VSK } from "../src/types.ts";
-import { ConcordCommunity, MissingChannelKeyError } from "../src/client/community.ts";
+import {
+  ConcordCommunity as Community,
+  type ConcordCommunityOptions,
+  MissingChannelKeyError,
+} from "../src/client/community.ts";
+import type { ISigner } from "applesauce-signers";
+import type { EnvelopeQuery } from "../src/client/storage/envelopes/database.ts";
+import { envelopeFromDecoded, sourceKey } from "../src/client/storage/envelopes/evidence.ts";
+import type { WrapTarget } from "../src/helpers/keys.ts";
 import { createUserAuthHandler } from "../src/client/runtime/auth.ts";
 import type { ConcordUploader } from "../src/client/storage/media/uploader.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
@@ -58,6 +81,43 @@ import { decodeWrap } from "../src/helpers/gift-wrap.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
+import { deferred } from "../src/client/__tests__/test-utils.ts";
+import { channelRumors, liveFixture, signedPlaneFixture, testEnvelopes } from "./envelope-fixtures.ts";
+import type { ConcordChannelMessage } from "../src/client/channels/messages.ts";
+import { readEnvelopeSource } from "../src/client/sync/history-evidence.ts";
+import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
+
+/** Only the transport and storage are fixtures. The community validates and folds real signed inbound wraps. */
+class ConcordCommunity extends Community {
+  readonly #signer: ISigner;
+  readonly #deliver: (event: NostrEvent) => void;
+  readonly #envelopes: ReturnType<typeof testEnvelopes>;
+
+  constructor(options: ConcordCommunityOptions) {
+    const envelopes = testEnvelopes();
+    const deliver = liveFixture(options.pool);
+    super({ envelopeDatabaseFactory: envelopes.factory, ...options });
+    this.#envelopes = envelopes;
+    this.#signer = options.signer;
+    this.#deliver = deliver;
+  }
+
+  /** Sign with the real author and deliver through the fake relay, not an internal publishing method. */
+  async offer(target: WrapTarget, draft: RumorTemplate, author: ISigner = this.#signer): Promise<string> {
+    const { wrap, rumorId } = await signedPlaneFixture(this.material, author, target, draft);
+    this.#deliver(wrap);
+    await settle();
+    return rumorId;
+  }
+
+  deliver(wire: NostrEvent): void {
+    this.#deliver(wire);
+  }
+
+  evidence(partition: string, query?: EnvelopeQuery) {
+    return this.#envelopes.rows(this, partition, query);
+  }
+}
 
 // Every relay in the request acks ok:true — the default "everyone is listening"
 // shape, satisfying refound()'s per-wrap majority gate (D-11) for any relay count.
@@ -83,6 +143,44 @@ function fakePool(): RelayPool {
     request: () => EMPTY,
     publish: okAll,
   } as unknown as RelayPool;
+}
+
+/** Connected test relay with a finite signed read and an explicit EOSE. */
+function readablePool(events: readonly NostrEvent[]): RelayPool {
+  const pool = fakePool();
+  const relay = pool.relay("wss://fake");
+  relay.request = (filters) => {
+    if (typeof filters === "function" || isObservable(filters)) throw new Error("expected concrete test relay filters");
+    return from(events.filter((event) => [filters].flat().some((query) => matchFilter(query, event))));
+  };
+  relay.subscription = (filters) => concat(relay.request(filters), of("EOSE" as const));
+  return pool;
+}
+
+function waitAuthority(community: ConcordCommunity, stage = "authority") {
+  return firstValueFrom(community.authoritative$.pipe(filter(Boolean), timeout(3000))).catch((cause) => {
+    throw new Error(`Timed out waiting for ${stage}`, { cause });
+  });
+}
+
+/** Model a completed Refounding whose optional base publication failed, not a lost local echo. */
+async function refoundWithoutSnapshot(
+  community: ConcordCommunity,
+  pool: RelayPool,
+  request: Parameters<ConcordCommunity["admin"]["refound"]>[0],
+) {
+  const prior = community.material.root_epoch;
+  const original = pool.publish;
+  pool.publish = (relays, event, options) =>
+    community.material.root_epoch !== prior && event.pubkey === deriveConcordKeys(community.material, []).guestbook.pk
+      ? Promise.resolve([])
+      : original.call(pool, relays, event, options);
+  try {
+    const result = await community.admin.refound(request);
+    expect(result.warnings).toMatchObject([{ kind: "guestbook-snapshot-publication" }]);
+  } finally {
+    pool.publish = original;
+  }
 }
 
 /** The `authenticate` recorder the auth-pool fixtures below install on their relays. */
@@ -131,6 +229,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     let release!: () => void;
     const persisted = new Promise<void>((resolve) => (release = resolve));
+    let attemptedRoot: string | undefined;
     const store = new EventStore();
     const community = new ConcordCommunity({
       storage: memoryStorage(),
@@ -140,28 +239,23 @@ describe("ConcordCommunity (DI, no network)", () => {
       pool: fakePool(),
       eventStore: store,
       relays: ["wss://fake"],
-      onMaterialChange: () => persisted,
+      onMaterialChange: (material) => {
+        attemptedRoot = material.community_root;
+        return persisted;
+      },
     });
+    await community.start();
+    for (const draft of genesis.controlRumors) await community.offer({ plane: "control" }, draft);
     const initialRoot = community.material.community_root;
-    const next = rollForward(
-      deriveConcordKeys(genesis.material, []),
-      generateSecretKey(),
-      genesis.material.root_epoch + 1,
-      pubkey,
-      [],
-    );
-
-    const adoption = (community as unknown as { adoptRefounding(next: ConcordKeys): Promise<void> }).adoptRefounding(
-      next,
-    );
-    await Promise.resolve();
+    const adoption = community.admin.refound({ keep: [pubkey] });
+    await waitFor(() => attemptedRoot !== undefined);
     expect(community.material.community_root).toBe(initialRoot);
     expect(community.epoch$.value).toBe(genesis.material.root_epoch);
 
     release();
     await adoption;
-    expect(community.material.community_root).toBe(next.material.community_root);
-    expect(community.epoch$.value).toBe(next.material.root_epoch);
+    expect(community.material.community_root).toBe(attemptedRoot);
+    expect(community.epoch$.value).toBe(genesis.material.root_epoch + 1);
     expect(community.material.held_roots).toContainEqual(
       expect.objectContaining({ epoch: genesis.material.root_epoch, key: initialRoot }),
     );
@@ -174,6 +268,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const pubkey = await signer.getPublicKey();
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const cause = new Error("persistence failed");
+    let attempted = false;
     const store = new EventStore();
     const community = new ConcordCommunity({
       storage: memoryStorage(),
@@ -183,19 +278,15 @@ describe("ConcordCommunity (DI, no network)", () => {
       pool: fakePool(),
       eventStore: store,
       relays: ["wss://fake"],
-      onMaterialChange: async () => Promise.reject(cause),
+      onMaterialChange: () => {
+        attempted = true;
+        return Promise.reject(cause);
+      },
     });
-    const next = rollForward(
-      deriveConcordKeys(genesis.material, []),
-      generateSecretKey(),
-      genesis.material.root_epoch + 1,
-      pubkey,
-      [],
-    );
-
-    await expect(
-      (community as unknown as { adoptRefounding(next: ConcordKeys): Promise<void> }).adoptRefounding(next),
-    ).rejects.toBe(cause);
+    await community.start();
+    for (const draft of genesis.controlRumors) await community.offer({ plane: "control" }, draft);
+    await expect(community.admin.refound({ keep: [pubkey] })).rejects.toThrow(/persist|material|adoption/i);
+    expect(attempted).toBe(true);
     expect(community.material).toEqual(genesis.material);
     expect(community.epoch$.value).toBe(genesis.material.root_epoch);
     community.dispose();
@@ -218,7 +309,6 @@ describe("ConcordCommunity (DI, no network)", () => {
       epoch: 1,
       name: "second",
     };
-    genesis.material.channels = [first, second];
     // D-38: each material write parks on a barrier emitted through `barrier$`.
     // `asked` counts every write that reached persistence, so the test can prove
     // exactly one is outstanding while the first is blocked.
@@ -237,16 +327,13 @@ describe("ConcordCommunity (DI, no network)", () => {
       onMaterialChange: () => new Promise<void>((resolve) => barrier$.next(resolve)),
     });
     try {
-      const prepare = (key: typeof first) =>
-        (community as unknown as { prepareChannelKeyChange(key: typeof first): Promise<() => void> })
-          .prepareChannelKeyChange(key);
       const firstNext = { ...first, key: bytesToHex(generateSecretKey()), epoch: 2 };
       const secondNext = { ...second, key: bytesToHex(generateSecretKey()), epoch: 2 };
 
       // Subscribed before either write starts, so a synchronous emission cannot be missed.
       const firstBarrier = firstValueFrom(barrier$);
-      const firstPending = prepare(firstNext);
-      const secondPending = prepare(secondNext);
+      const firstPending = community.receiveChannelKeys([firstNext]);
+      const secondPending = community.receiveChannelKeys([secondNext]);
       const releaseFirst = await firstBarrier;
       // One macrotask turn: an unserialized second write would have asked by now.
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -254,13 +341,11 @@ describe("ConcordCommunity (DI, no network)", () => {
 
       const secondBarrier = firstValueFrom(barrier$);
       releaseFirst();
-      const firstCommit = await firstPending;
-      firstCommit();
+      expect(await firstPending).toBe(true);
       const releaseSecond = await secondBarrier;
       expect(asked).toBe(2);
       releaseSecond();
-      const secondCommit = await secondPending;
-      secondCommit();
+      expect(await secondPending).toBe(true);
 
       expect(community.material.channels).toEqual(expect.arrayContaining([firstNext, secondNext]));
     } finally {
@@ -324,14 +409,14 @@ describe("ConcordCommunity (DI, no network)", () => {
     const oldRoot = community.material.community_root;
     const oldEpoch = community.material.root_epoch;
     await publish(before, oldEpoch);
-    await community.refound({ keep: [pubkey] });
+    await community.admin.refound({ keep: [pubkey] });
     const after = await encrypt("https://media.test/after", "after refounding");
     const newRoot = community.material.community_root;
     const newEpoch = community.material.root_epoch;
     await publish(after, newEpoch);
     await settle();
 
-    const messages = await community.channelStore(channelId).getTimeline([{ kinds: [kinds.ChatMessage] }]);
+    const messages = await channelRumors(community, channelId, [{ kinds: [kinds.ChatMessage] }]);
     const parsed = new Map(messages.flatMap((message) => [...parseImeta(message.tags)]));
     const decrypt = async (fixture: typeof before) => {
       const encryption = parsed.get(fixture.url)!.encryption!;
@@ -403,15 +488,12 @@ describe("ConcordCommunity (DI, no network)", () => {
     expect(general).toBeDefined();
     expect(community.state$.value.members.has(pubkey)).toBe(true); // owner is a member
 
-    // Consumers read the channel store directly with the standard timeline API.
-    let messages: Rumor[] = [];
-    const sub = community
-      .channelStore(general!.channel_id)
-      .timeline([{ kinds: [kinds.ChatMessage] }])
-      .subscribe((m) => (messages = m));
-    await community.sendMessage(general!.channel_id, "hello world");
-    await waitFor(() => messages.some((m) => m.content === "hello world" && m.pubkey === pubkey));
-    expect(messages.some((m) => m.content === "hello world" && m.pubkey === pubkey)).toBe(true);
+    const channel = community.getChannel(general!.channel_id)!;
+    let messages: readonly ConcordChannelMessage[] = [];
+    const sub = channel.messages$.subscribe((m) => (messages = m));
+    await channel.sendMessage({ text: "hello world" });
+    await waitFor(() => messages.some((m) => m.content === "hello world" && m.rumor.pubkey === pubkey));
+    expect(messages.some((m) => m.content === "hello world" && m.rumor.pubkey === pubkey)).toBe(true);
 
     sub.unsubscribe();
     community.dispose();
@@ -448,22 +530,21 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     // Create a private channel — mints its key + publishes the CHANNEL edition;
     // once it folds, the community spawns a ConcordPrivateChannel sub-engine.
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     await settle();
     expect(community.state$.value.channels.find((c) => c.channel_id === channelId)?.private).toBe(true);
 
     // A message to the private channel lands in its (sub-engine-owned) store.
     let messages: Rumor[] = [];
     const sub = community
-      .channelStore(channelId)
-      .timeline([{ kinds: [kinds.ChatMessage] }])
+      .channelTimeline(channelId, [{ kinds: [kinds.ChatMessage] }])
       .subscribe((m) => (messages = m));
-    await community.sendMessage(channelId, "secret hello");
+    await community.getChannel(channelId)!.sendMessage({ text: "secret hello" });
     await waitFor(() => messages.some((m) => m.content === "secret hello"));
     expect(messages.some((m) => m.content === "secret hello")).toBe(true);
 
     // Rotate the channel key (its own epoch 1 → 2, independent of the community root).
-    await community.rotateChannel(channelId, { keep: [pubkey] });
+    await community.admin.rotateChannel(channelId, { keep: [pubkey] });
     await settle();
     await settle();
     const rotated = community.material.channels.find((c) => c.id === channelId);
@@ -479,7 +560,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     expect(expectedEpoch2.pk).not.toBe(expectedEpoch1.pk);
 
     published.length = 0;
-    await community.sendMessage(channelId, "post-rotation hello");
+    await community.getChannel(channelId)!.sendMessage({ text: "post-rotation hello" });
     await settle();
     const wrap = published.find((e) => e.kind === kinds.GiftWrap);
     expect(wrap).toBeDefined();
@@ -523,7 +604,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // Cap number sourced from CORD_METADATA_CAPS (CORD-02 §6), never from
     // `helpers/caps.ts`'s own NAME_MAX_BYTES (D-21/TEST-01).
     const overCapName = multiByteStringOverBytes(CORD_METADATA_CAPS.nameBytes);
-    await expect(community.createChannel(overCapName, { private: true })).rejects.toThrow(
+    await expect(community.admin.createChannel(overCapName, { private: true })).rejects.toThrow(
       new RegExp(`${utf8Bytes(overCapName)}\\D+${CORD_METADATA_CAPS.nameBytes}`),
     );
     await settle();
@@ -562,7 +643,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     await settle();
 
     // Mint a private channel — the owner auto-holds its key (mintChannelKey).
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     await settle();
 
     // Capture the minted key, then drop it locally (leaveChannel ONLY mutates
@@ -570,7 +651,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // state$ re-emission), leaving the channel's metadata still folded (visible)
     // but keyless: the exact "visible but inaccessible" state CHAN-06 targets.
     const key = community.material.channels.find((c) => c.id === channelId)!;
-    await community.leaveChannel(channelId);
+    await community.getChannel(channelId)!.leave();
     expect(community.material.channels.some((c) => c.id === channelId)).toBe(false);
     expect(community.state$.value.channels.some((c) => c.channel_id === channelId)).toBe(true);
 
@@ -590,7 +671,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // action. If channels$ only reacted to state$ (the pre-fix behavior), this
     // emission would never arrive and the assertion below would see the stale
     // accessible:false value — proving the grant alone is the sole trigger.
-    expect(community.receiveChannelKeys([key])).toBe(true);
+    expect(await community.receiveChannelKeys([key])).toBe(true);
 
     // channels$ reacted to the grant alone, driven by materialChanged$.
     expect(views.at(-1)).toBe(true);
@@ -627,15 +708,15 @@ describe("ConcordCommunity (DI, no network)", () => {
     // Mint a private channel, then drop the key locally so the channel is folded
     // (visible in state$.value.channels) but keyless — the exact "known but
     // keyless private" state the guard exists to distinguish from a truly-unknown id.
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     await settle();
-    await community.leaveChannel(channelId);
+    await community.getChannel(channelId)!.leave();
     expect(community.material.channels.some((c) => c.id === channelId)).toBe(false);
     expect(community.state$.value.channels.some((c) => c.channel_id === channelId)).toBe(true);
 
     let error: unknown;
     try {
-      await community.sendMessage(channelId, "should not send");
+      await community.messaging.sendMessage(channelId, "should not send");
     } catch (err) {
       error = err;
     }
@@ -675,9 +756,9 @@ describe("ConcordCommunity (DI, no network)", () => {
     // Mint a private channel, then drop the key locally so the channel is folded
     // (visible in state$.value.channels) but keyless — the exact "known but
     // keyless private" state the guard exists to distinguish from a truly-unknown id.
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     await settle();
-    await community.leaveChannel(channelId);
+    await community.getChannel(channelId)!.leave();
     expect(community.material.channels.some((c) => c.id === channelId)).toBe(false);
     expect(community.state$.value.channels.some((c) => c.channel_id === channelId)).toBe(true);
 
@@ -694,15 +775,23 @@ describe("ConcordCommunity (DI, no network)", () => {
       pubkey,
       kind: 1111,
       content: "",
-      tags: [["e", "1".repeat(64)]],
+      tags: [
+        ["E", "1".repeat(64)],
+        ["K", "9"],
+        ["P", pubkey],
+        ["e", "1".repeat(64)],
+        ["k", "9"],
+        ["p", pubkey],
+        ["channel", channelId],
+      ],
       created_at: Math.floor(Date.now() / 1000),
     };
     const invocations: Array<[string, () => Promise<void>]> = [
-      ["react", () => community.react(channelId, target, "+")],
-      ["editMessage", () => community.editMessage(channelId, target.id, "x")],
-      ["deleteMessage", () => community.deleteMessage(channelId, target)],
-      ["sendThread", () => community.sendThread(channelId, "t", "b")],
-      ["replyToThread", () => community.replyToThread(channelId, target, "b")],
+      ["react", () => community.getChannel(channelId)!.react(target, "+")],
+      ["editMessage", () => community.getChannel(channelId)!.editMessage(target, "x")],
+      ["deleteMessage", () => community.getChannel(channelId)!.deleteMessage(target)],
+      ["sendThread", () => community.messaging.sendThread(channelId, "t", "b")],
+      ["replyToThread", () => community.getChannel(channelId)!.replyToThread(target, "b")],
     ];
 
     for (const [name, invoke] of invocations) {
@@ -724,11 +813,10 @@ describe("ConcordCommunity (DI, no network)", () => {
     store.dispose();
   });
 
-  it("waits for channel-key saves and reports background save failures on diagnostics$", async () => {
+  it("waits for channel-key saves and surfaces foreground persistence failures to the caller", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
-    const cause = new Error("material persistence failed");
     let rejectPersistence = false;
     const store = new EventStore();
     const community = new ConcordCommunity({
@@ -739,7 +827,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       pool: fakePool(),
       eventStore: store,
       relays: ["wss://fake"],
-      onMaterialChange: () => (rejectPersistence ? Promise.reject(cause) : undefined),
+      onMaterialChange: () => (rejectPersistence ? "not-applied" : undefined),
     });
     const diagnostics: { stage: string; key?: string; error: unknown }[] = [];
     const sub = community.diagnostics$.subscribe((d) => diagnostics.push(d));
@@ -751,20 +839,25 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     // Minting a private channel's key waits for the save: a failed save rejects before the edition is published.
     rejectPersistence = true;
-    await expect(community.createChannel("secret", { private: true })).rejects.toBe(cause);
+    await expect(community.admin.createChannel("secret", { private: true })).rejects.toThrow(
+      "material persistence failed",
+    );
+    expect(community.state$.value.channels.some(({ name }) => name === "secret")).toBe(false);
 
     rejectPersistence = false;
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     const key = community.material.channels.find((c) => c.id === channelId)!;
 
     // leaveChannel resolves only once the key change is saved, and rejects when the save fails.
     rejectPersistence = true;
-    await expect(community.leaveChannel(channelId)).rejects.toBe(cause);
+    await expect(community.getChannel(channelId)!.leave()).rejects.toThrow("material persistence failed");
 
-    // receiveChannelKeys cannot wait: its failed save is a diagnostic, not an unhandled rejection.
-    expect(community.receiveChannelKeys([key])).toBe(true);
-    await settle();
-    expect(diagnostics.filter((d) => d.stage === "material-persist").map((d) => d.error)).toEqual([cause]);
+    const received = { ...key, id: bytesToHex(generateSecretKey()), name: "received" };
+    // The receive API now awaits durability and rejects the caller directly.
+    await expect(community.receiveChannelKeys([received])).rejects.toThrow("material persistence failed");
+    expect(community.material.channels).toContainEqual(key);
+    expect(community.material.channels).not.toContainEqual(received);
+    expect(diagnostics.filter((d) => d.stage === "material-persist")).toEqual([]);
 
     sub.unsubscribe();
     community.dispose();
@@ -795,21 +888,20 @@ describe("ConcordCommunity (DI, no network)", () => {
     await settle();
 
     // Same channel as case 4: mint, capture the key, drop it locally.
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     await settle();
     const key = community.material.channels.find((c) => c.id === channelId)!;
-    await community.leaveChannel(channelId);
+    await community.getChannel(channelId)!.leave();
     expect(community.material.channels.some((c) => c.id === channelId)).toBe(false);
 
     // Grant it back — the direct-invite / channel-grant delivery path.
-    expect(community.receiveChannelKeys([key])).toBe(true);
+    expect(await community.receiveChannelKeys([key])).toBe(true);
 
     let messages: Rumor[] = [];
     const sub = community
-      .channelStore(channelId)
-      .timeline([{ kinds: [kinds.ChatMessage] }])
+      .channelTimeline(channelId, [{ kinds: [kinds.ChatMessage] }])
       .subscribe((m) => (messages = m));
-    await expect(community.sendMessage(channelId, "granted hello")).resolves.toBeUndefined();
+    await expect(community.getChannel(channelId)!.sendMessage({ text: "granted hello" })).resolves.toBeUndefined();
     await waitFor(() => messages.some((m) => m.content === "granted hello"));
     expect(messages.some((m) => m.content === "granted hello")).toBe(true);
 
@@ -823,11 +915,11 @@ describe("ConcordCommunity (DI, no network)", () => {
     const pubkey = await signer.getPublicKey();
     const member = new PrivateKeySigner(generateSecretKey());
     const memberPub = await member.getPublicKey();
-    const pool = fakePool();
     const published: NostrEvent[] = [];
-    (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
+    const pool = readablePool(published);
+    pool.publish = (relays: string[], event: NostrEvent) => {
       published.push(event);
-      return [];
+      return okAll(relays);
     };
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
@@ -849,20 +941,20 @@ describe("ConcordCommunity (DI, no network)", () => {
     await settle();
 
     // Two private channels — the grant must carry ONLY the named one, never the other.
-    const secret = await community.createChannel("secret", { private: true });
-    const other = await community.createChannel("other", { private: true });
+    const secret = await community.admin.createChannel("secret", { private: true });
+    const other = await community.admin.createChannel("other", { private: true });
     await settle();
 
     // A channel-scoped membership role folds with its channel_id intact (CORD-04 §2).
-    const roleId = await community.createRole("#secret", 1, 0n, { kind: "channel", channel_id: secret });
+    const roleId = await community.admin.createRole("#secret", 1, 0n, { kind: "channel", channel_id: secret });
     await settle();
     const role = community.state$.value.roles.find((r) => r.role_id === roleId);
     expect(role?.scope).toEqual({ kind: "channel", channel_id: secret });
 
     // Deliver-on-grant: a Direct Invite (kind 1059, indexed k:3313, p=member).
-    published.length = 0;
-    await community.grantChannelAccess(secret, memberPub);
-    const wrap = published.find(
+    const beforeGrant = published.length;
+    await community.admin.grantChannelAccess(secret, memberPub);
+    const wrap = published.slice(beforeGrant).find(
       (e) =>
         e.kind === kinds.GiftWrap &&
         e.tags.some((t) => t[0] === "p" && t[1] === memberPub) &&
@@ -878,31 +970,58 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     // The member (who holds none of the community's channel keys yet) merges it.
     const memberStore = new EventStore();
+    const openingChannel = deferred();
+    const resumeOpen = deferred();
+    const part = `channel:${secret}`;
+    const memberEnvelopes = testEnvelopes((db) => {
+      const open = db.openPartition.bind(db);
+      db.openPartition = async (name, options) => {
+        if (name === part) {
+          openingChannel.resolve();
+          await resumeOpen.promise;
+        }
+        return await open(name, options);
+      };
+    });
     const memberEngine = new ConcordCommunity({
       storage: memoryStorage(),
       material: { ...bundle!, channels: [] },
       signer: member,
       pubkey: memberPub,
       pool,
+      envelopeDatabaseFactory: memberEnvelopes.factory,
       eventStore: memberStore,
       relays: ["wss://fake"],
     });
-    await memberEngine.start();
-    expect(memberEngine.receiveChannelKeys(bundle!.channels)).toBe(true);
-    expect(memberEngine.material.channels.map((c) => c.id)).toContain(secret);
-    // Idempotent: a redelivered grant merges nothing new.
-    expect(memberEngine.receiveChannelKeys(bundle!.channels)).toBe(false);
+    const memberDisk = memberEnvelopes.factory(memberPub, memberEngine.communityId);
+    try {
+      await memberEngine.start();
+      expect(await memberEngine.receiveChannelKeys(bundle!.channels)).toBe(true);
+      await firstValueFrom(from(openingChannel.promise).pipe(timeout(3000)));
+      expect(memberEngine.material.channels.map((c) => c.id)).toContain(secret);
+      // Idempotent: a redelivered grant merges nothing new.
+      expect(await memberEngine.receiveChannelKeys(bundle!.channels)).toBe(false);
+      expect(await memberDisk.partitionState(part)).toBeUndefined();
 
-    // Leaving drops the key locally with no rotation.
-    await memberEngine.leaveChannel(secret);
-    expect(memberEngine.material.channels.some((c) => c.id === secret)).toBe(false);
-
-    // grantChannelAccess needs MANAGE_CHANNELS — an unprivileged member cannot grant.
-    expect(community.canDo(PERM.MANAGE_CHANNELS)).toBe(true); // owner can
-    community.dispose();
-    store.dispose();
-    memberEngine.dispose();
-    memberStore.dispose();
+      // Leave immediately, while the first physical open of the generation is parked.
+      const leaving = memberEngine.getChannel(secret)!.leave();
+      try {
+        expect(await Promise.race([leaving.then(() => "left"), settle().then(() => "waiting")])).toBe("waiting");
+      } finally {
+        resumeOpen.resolve();
+        await leaving;
+      }
+      expect(memberEngine.material.channels.some((c) => c.id === secret)).toBe(false);
+      expect(await memberDisk.partitionState(part)).toMatchObject({ state: "erased" });
+      expect(community.canDo(PERM.MANAGE_CHANNELS)).toBe(true);
+    } finally {
+      resumeOpen.resolve();
+      community.dispose();
+      store.dispose();
+      memberEngine.dispose();
+      memberStore.dispose();
+      await memberDisk.close();
+    }
   });
 
   it("grants a hand-picked subset of private channels in one Direct Invite (CORD-05 §6)", async () => {
@@ -935,13 +1054,13 @@ describe("ConcordCommunity (DI, no network)", () => {
     await settle();
 
     // Three private channels; grant exactly two of them.
-    const a = await community.createChannel("a", { private: true });
-    const b = await community.createChannel("b", { private: true });
-    const c = await community.createChannel("c", { private: true });
+    const a = await community.admin.createChannel("a", { private: true });
+    const b = await community.admin.createChannel("b", { private: true });
+    const c = await community.admin.createChannel("c", { private: true });
     await settle();
 
     published.length = 0;
-    await community.grantChannelAccess([a, b], memberPub);
+    await community.admin.grantChannelAccess([a, b], memberPub);
     const wrap = published.find(
       (e) =>
         e.kind === kinds.GiftWrap &&
@@ -967,14 +1086,14 @@ describe("ConcordCommunity (DI, no network)", () => {
       relays: ["wss://fake"],
     });
     await memberEngine.start();
-    expect(memberEngine.receiveChannelKeys(bundle!.channels)).toBe(true);
+    expect(await memberEngine.receiveChannelKeys(bundle!.channels)).toBe(true);
     const held = memberEngine.material.channels.map((ch) => ch.id);
     expect(held).toContain(a);
     expect(held).toContain(b);
     expect(held).not.toContain(c);
 
     // Granting a channel we don't hold throws before anything is published.
-    await expect(community.grantChannelAccess([a, "ff".repeat(32)], memberPub)).rejects.toThrow();
+    await expect(community.admin.grantChannelAccess([a, "ff".repeat(32)], memberPub)).rejects.toThrow();
 
     community.dispose();
     store.dispose();
@@ -985,13 +1104,19 @@ describe("ConcordCommunity (DI, no network)", () => {
   it("refreshes live invite bundles behind their URL after a Refounding (CORD-05 §2)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
-    const pool = fakePool();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const rekey = deriveConcordKeys(genesis.material, []).nextBaseRekey.key.pk;
     const published: NostrEvent[] = [];
+    const returned: NostrEvent[] = [];
+    const pool = readablePool(returned);
+    const deliver = liveFixture(pool);
     (pool as unknown as { publish: unknown }).publish = async (relays: string[], event: NostrEvent) => {
       published.push(event);
+      // Hold the publisher's own root roll out of relay reads: this case covers
+      // local adoption, not a competing receive/repair path.
+      if (event.pubkey !== rekey) returned.push(event);
       return okAll(relays);
     };
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     let refoundedCid: string | undefined;
     const store = new EventStore();
@@ -1014,11 +1139,11 @@ describe("ConcordCommunity (DI, no network)", () => {
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    const secret = await community.createChannel("secret", { private: true });
-    const other = await community.createChannel("other", { private: true });
-    await settle();
+    const secret = await community.admin.createChannel("secret", { private: true });
+    const other = await community.admin.createChannel("other", { private: true });
+    await waitAuthority(community, "initial invite authority");
 
-    const link = await community.createInvite({ base: "https://x.io", label: "Reddit", channels: [secret] });
+    const link = await community.admin.createInvite({ base: "https://x.io", label: "Reddit", channels: [secret] });
     const priorRoot = community.material.community_root;
     // The freshly minted bundle carries the current (pre-Refounding) root.
     const minted = published.find((e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === link.signerPubkey)!;
@@ -1029,15 +1154,31 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     // Refound: the root rolls, and the community signals onRefounded (the client's
     // cue to drive the refresh, which needs the link secret it holds).
-    await community.refound({ keep: [pubkey] });
+    await community.admin.refound({ keep: [pubkey] });
     expect(refoundedCid).toBe(community.communityId);
     const newRoot = community.material.community_root;
     expect(newRoot).not.toBe(priorRoot);
+    // Deliver the accepted compaction on the successor relay subscription. Reading the
+    // refounder's published bytes requires no old verification seed or mock Control.
+    const successorControl = deriveConcordKeys(community.material, []).control.pk;
+    for (const wrap of published.filter(({ pubkey }) => pubkey === successorControl)) deliver(wrap);
 
-    // The refresh re-posts the bundle at the SAME coordinate, now carrying the new root.
-    published.length = 0;
-    await community.refreshInviteBundles([link]);
-    const refreshed = published.find((e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === link.signerPubkey);
+    // Like the client's onRefounded callback, request the refresh without waiting
+    // for the new Control projection to settle in the caller.
+    const beforeRefresh = published.length;
+    await firstValueFrom(
+      from(community.refreshInviteBundles([link])).pipe(
+        timeout({
+          first: 10_000,
+          with: () => {
+            throw new Error("Timed out refreshing the successor invite");
+          },
+        }),
+      ),
+    );
+    const refreshed = published.slice(beforeRefresh).find(
+      (e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === link.signerPubkey,
+    );
     expect(refreshed).toBeDefined();
     expect(refreshed!.tags.find((t) => t[0] === "d")?.[1]).toBe("");
     const bundle = getInviteBundle(refreshed!, hexToBytes(link.token));
@@ -1054,8 +1195,8 @@ describe("ConcordCommunity (DI, no network)", () => {
   it("refreshInviteBundles skips a link that can't rebuild and still refreshes the rest (INVITE-03/D-11)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
-    const pool = fakePool();
     const published: NostrEvent[] = [];
+    const pool = readablePool(published);
     (pool as unknown as { publish: unknown }).publish = async (relays: string[], event: NostrEvent) => {
       published.push(event);
       return okAll(relays);
@@ -1079,18 +1220,20 @@ describe("ConcordCommunity (DI, no network)", () => {
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    const secret = await community.createChannel("secret", { private: true });
-    await settle();
+    const secret = await community.admin.createChannel("secret", { private: true });
+    await waitAuthority(community);
 
     // Link A grants the private channel; link B grants nothing (always rebuildable).
-    const linkA = await community.createInvite({ base: "https://x.io", label: "A", channels: [secret] });
-    const linkB = await community.createInvite({ base: "https://x.io", label: "B" });
+    const linkA = await community.admin.createInvite({ base: "https://x.io", label: "A", channels: [secret] });
+    await waitAuthority(community);
+    const linkB = await community.admin.createInvite({ base: "https://x.io", label: "B" });
     await settle();
 
     // Voluntarily leave the channel: link A now references a channel we no longer
     // hold a key for, so its rebuild's `buildInviteBundle` throws "not a private
     // channel we hold a key for" (helpers/invite-bundle.ts:178).
-    await community.leaveChannel(secret);
+    await community.getChannel(secret)!.leave();
+    await waitAuthority(community);
 
     published.length = 0;
     // Non-vacuity: under the OLD unguarded loop, link A's throw aborts the whole
@@ -1131,12 +1274,12 @@ describe("ConcordCommunity (DI, no network)", () => {
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    const roleId = await community.createRole("Mod", 5, PERM.KICK);
-    await community.grantRoles(member, [roleId]);
+    const roleId = await community.admin.createRole("Mod", 5, PERM.KICK);
+    await community.admin.grantRoles(member, [roleId]);
     await settle();
     expect(community.standingOf(member).permissions & PERM.KICK).toBe(PERM.KICK);
 
-    await community.deleteRole(roleId);
+    await community.admin.deleteRole(roleId);
     await settle();
 
     const role = community.state$.value.roles.find((r) => r.role_id === roleId);
@@ -1175,9 +1318,9 @@ describe("ConcordCommunity (DI, no network)", () => {
     }
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     await settle();
-    await community.sendMessage(channelId, "secret hello");
+    await community.getChannel(channelId)!.sendMessage({ text: "secret hello" });
     await settle();
 
     const priorRoot = hexToBytes(community.material.community_root);
@@ -1187,7 +1330,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // Refound WITHOUT naming the private channel: no rekey blob should be published
     // to its address — a kept member who was never in it must not receive its key.
     published.length = 0;
-    await community.refound({ keep: [pubkey] });
+    await community.admin.refound({ keep: [pubkey] });
     await settle();
     expect(published.some((e) => e.pubkey === channelRekeyAddr)).toBe(false);
 
@@ -1202,7 +1345,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const channel2 = community.material.channels.find((c) => c.id === channelId)!;
     const channelRekeyAddr2 = channelRekeyGroupKey(priorRoot2, hexToBytes(channelId), channel2.epoch + 1).pk;
     published.length = 0;
-    await community.refound({ keep: [pubkey], channelRekeys: [{ channelId, keep: [pubkey] }] });
+    await community.admin.refound({ keep: [pubkey], channelRekeys: [{ channelId, keep: [pubkey] }] });
     await settle();
     expect(published.some((e) => e.pubkey === channelRekeyAddr2)).toBe(true);
 
@@ -1256,7 +1399,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // refound() must reject BEFORE any compaction/snapshot publish or adoption.
     responses = okResponses(threshold - 1);
     calls.length = 0;
-    await expect(community.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
+    await expect(community.admin.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
     // Only root rolls can publish before durable root confirmation (CORD-06 §3).
     expect(calls.length).toBe(1);
     expect(community.material.root_epoch).toBe(priorEpoch);
@@ -1267,7 +1410,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // the threshold — refound() completes, compaction/snapshot publish, adoption.
     responses = okResponses(threshold);
     calls.length = 0;
-    await community.refound({ keep: [pubkey] });
+    await community.admin.refound({ keep: [pubkey] });
     expect(calls.length).toBeGreaterThan(1); // gated wrap + compaction/snapshot wraps
     expect(community.material.root_epoch).toBe(priorEpoch + 1);
     expect(community.material.community_root).not.toBe(priorRoot);
@@ -1282,6 +1425,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const pubkey = await signer.getPublicKey();
     const relays = ["wss://a", "wss://b", "wss://c"];
     const storage = memoryStorage();
+    const { factory: envelopeDatabaseFactory } = testEnvelopes();
     const pool = fakePool();
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
     const firstPublished: NostrEvent[] = [];
@@ -1304,6 +1448,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       pubkey,
       pool,
       storage,
+      envelopeDatabaseFactory,
       eventStore: firstStore,
       relays,
     });
@@ -1316,15 +1461,13 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     firstPublished.length = 0;
     publishIndex = 0;
-    await expect(first.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
+    await expect(first.admin.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
     expect(firstPublished.length).toBeGreaterThanOrEqual(2);
     expect(first.material.root_epoch).toBe(genesis.material.root_epoch);
     const pendingStore = new PendingRefoundingStore(storage, signer, pubkey, genesis.material.community_id);
     const prepared = await pendingStore.load();
     expect(prepared?.stage).toBe("root-confirmed");
     expect(prepared?.plan.snapshotWraps.some((event) => firstPublished.some(({ id }) => id === event.id))).toBe(false);
-    const sourceVerification = first.state$.value.controlVerification;
-    const sourceWraps = firstStore.getByFilters([{}]).map((event) => structuredClone(event));
     first.dispose();
     firstStore.dispose();
 
@@ -1334,20 +1477,20 @@ describe("ConcordCommunity (DI, no network)", () => {
       return okAll(targets);
     };
     const secondStore = new EventStore();
-    for (const event of sourceWraps) secondStore.add(event);
     const second = new ConcordCommunity({
       material: genesis.material,
       signer,
       pubkey,
       pool,
       storage,
+      envelopeDatabaseFactory,
       eventStore: secondStore,
       relays,
-      controlVerification: sourceVerification,
     });
     const signSpy = spy(signer, "signEvent");
     try {
-      const result = await second.refound({ keep: [], exclude: [], channelRekeys: [] });
+      await second.start();
+      const result = await second.admin.refound({ keep: [], exclude: [], channelRekeys: [] });
 
       assertSpyCalls(signSpy, 0);
       // Proven root acknowledgements survive reconstruction; resume only the
@@ -1369,6 +1512,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const pubkey = await signer.getPublicKey();
     const relays = ["wss://a", "wss://b", "wss://c"];
     const storage = memoryStorage();
+    const { factory: envelopeDatabaseFactory } = testEnvelopes();
     const pool = fakePool();
     const published: NostrEvent[] = [];
     (pool as unknown as { publish: unknown }).publish = async (targets: string[], event: NostrEvent) => {
@@ -1385,6 +1529,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       pubkey,
       pool,
       storage,
+      envelopeDatabaseFactory,
       eventStore: firstStore,
       relays,
       onMaterialChange: () => (rejectPersistence ? Promise.reject(cause) : undefined),
@@ -1398,30 +1543,28 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     published.length = 0;
     rejectPersistence = true;
-    await expect(first.refound({ keep: [pubkey] })).rejects.toBe(cause);
+    await expect(first.admin.refound({ keep: [pubkey] })).rejects.toBe(cause);
     const pendingStore = new PendingRefoundingStore(storage, signer, pubkey, genesis.material.community_id);
     const retained = await pendingStore.load();
     expect(retained?.stage).toBe("mandatory-confirmed");
     expect(first.material.root_epoch).toBe(genesis.material.root_epoch);
     expect(retained?.plan.snapshotWraps.some((event) => published.some(({ id }) => id === event.id))).toBe(false);
-    const sourceVerification = first.state$.value.controlVerification;
-    const sourceWraps = firstStore.getByFilters([{}]).map((event) => structuredClone(event));
     first.dispose();
     firstStore.dispose();
 
     const secondStore = new EventStore();
-    for (const event of sourceWraps) secondStore.add(event);
     const second = new ConcordCommunity({
       material: genesis.material,
       signer,
       pubkey,
       pool,
       storage,
+      envelopeDatabaseFactory,
       eventStore: secondStore,
       relays,
-      controlVerification: sourceVerification,
     });
-    const resumed = await second.refound({ keep: [] });
+    await second.start();
+    const resumed = await second.admin.refound({ keep: [] });
     expect(resumed.rotationId).toBe(retained?.rotationId);
     expect(second.material.root_epoch).toBe(genesis.material.root_epoch + 1);
     expect(await pendingStore.load()).toBeNull();
@@ -1470,7 +1613,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     published.length = 0;
     observeAdoption = true;
-    const result = await community.refound({ keep: [pubkey] });
+    const result = await community.admin.refound({ keep: [pubkey] });
     const pendingStore = new PendingRefoundingStore(storage, signer, pubkey, genesis.material.community_id);
     expect(result.warnings).toEqual([
       expect.objectContaining({ kind: "guestbook-snapshot-publication", rotationId: result.rotationId }),
@@ -1525,7 +1668,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // (`guestbook@1`) starts empty — the CORD-02 §5 epoch-0 snapshot lives on
     // `guestbook@0` and is never read by the new epoch's fold, so neither member
     // is seeded yet by it.
-    await community.refound({ keep: [pubkey, memberM] });
+    await refoundWithoutSnapshot(community, pool, { keep: [pubkey, memberM] });
     await settle();
     expect(community.material.refounder).toBe(pubkey);
     expect(community.state$.value.members.has(memberM)).toBe(false);
@@ -1538,7 +1681,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       await SnapshotFactory.create([pubkey, memberM], bytesToHex(generateSecretKey()), 1, 1),
       pubkey,
     );
-    community.guestbookStore.add(newSnapshot);
+    await community.offer({ plane: "guestbook" }, newSnapshot);
     await settle();
 
     // The NEW epoch's snapshot seeds memberM...
@@ -1554,7 +1697,24 @@ describe("ConcordCommunity (DI, no network)", () => {
   it("drops a member excluded by a Refounding even with a prior-epoch Join or observed authorship (ROTATE-04)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
-    const pool = fakePool();
+    const relay = "wss://fake/";
+    const wires = new EventMemory();
+    const pool = {
+      status$: new BehaviorSubject({ [relay]: { connected: true } }),
+      relay: (url: string) => ({
+        url,
+        getSupported: async () => [77],
+        getLimitations: async () => null,
+        sync: (_store: EventStore, query: Filter) =>
+          from(wires.getByFilters([query])).pipe(map((event) => ({ type: "received" as const, from: url, event }))),
+        request: (filters: Filter[]) => from(wires.getByFilters(filters)),
+      }),
+      subscription: () => NEVER,
+      publish: async (relays: string[], event: NostrEvent) => {
+        wires.add(event);
+        return await okAll(relays);
+      },
+    } as unknown as RelayPool;
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
@@ -1575,26 +1735,37 @@ describe("ConcordCommunity (DI, no network)", () => {
     await settle();
 
     // A member with an epoch-0 self-signed Join.
-    const memberJoin = await new PrivateKeySigner(generateSecretKey()).getPublicKey();
-    community.guestbookStore.add(rumorFromTemplate(await JoinLeaveFactory.create("join"), memberJoin, 1_000));
+    const joinSigner = new PrivateKeySigner(generateSecretKey());
+    const memberJoin = await joinSigner.getPublicKey();
+    await community.offer(
+      { plane: "guestbook" },
+      rumorFromTemplate(await JoinLeaveFactory.create("join"), memberJoin, 1_000),
+      joinSigner,
+    );
     await settle();
     expect(community.state$.value.members.has(memberJoin)).toBe(true);
 
-    // A member with ONLY epoch-0 OBSERVED authorship — a guestbook-plane rumor of
-    // no Join/Leave/Kick/Snapshot kind, admitted via `foldMembers`'s `!c`
-    // forward-observation branch (guestbook.ts:109-111).
-    const memberObserved = await new PrivateKeySigner(generateSecretKey()).getPublicKey();
-    community.guestbookStore.add(rumorFromTemplate({ kind: 1, content: "hi", tags: [] }, memberObserved, 1_500));
+    // CORD-02 §5 / CORD-03 §1: a real pre-Refounding Chat post is activity without a Join.
+    const observedSigner = new PrivateKeySigner(generateSecretKey());
+    const memberObserved = await observedSigner.getPublicKey();
+    const channelId = genesis.generalChannelId;
+    await community.offer(
+      { plane: "channel", channelId },
+      await bindToChannel(channelId, community.material.root_epoch)(await ChatMessageFactory.create("before")),
+      observedSigner,
+    );
     await settle();
     expect(community.state$.value.members.has(memberObserved)).toBe(true);
 
     // Refound keeping only the owner — neither member is kept.
-    await community.refound({ keep: [pubkey] });
-    await settle();
+    await community.admin.refound({ keep: [pubkey] });
+    const currentGuestbook = deriveConcordKeys(community.material, []).guestbook.pk;
+    await waitFor(() => community.syncCoverage$.value.get(currentGuestbook)?.state === "complete");
+    await waitFor(() =>
+      !community.state$.value.members.has(memberJoin) && !community.state$.value.members.has(memberObserved)
+    );
 
-    // Both members' ONLY activity lives on `guestbook@0`; the new epoch's fold
-    // reads only `guestbook@1`, so neither the prior-epoch Join nor the
-    // prior-epoch observed authorship resurrects them.
+    // Neither a prior Guestbook Join nor retained pre-Refounding Chat resurrects someone left out.
     expect(community.state$.value.members.has(memberJoin)).toBe(false);
     expect(community.state$.value.members.has(memberObserved)).toBe(false);
 
@@ -1609,12 +1780,11 @@ describe("ConcordCommunity (DI, no network)", () => {
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
     const store = new EventStore();
-    const drops: Array<[string, string | undefined]> = [];
+    const backend = testEnvelopes();
+    const storage = memoryStorage();
     const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      databaseFactory: Object.assign(() => undefined, {
-        drop: (cid: string, planeKey?: string) => Promise.resolve(void drops.push([cid, planeKey])),
-      }),
+      storage,
+      envelopeDatabaseFactory: backend.factory,
       material: genesis.material,
       signer,
       pubkey,
@@ -1631,35 +1801,35 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     // Refound #1: epoch 0 → 1. `held_roots` retains epoch 0, so its guestbook
     // store stays addressable — nothing is trimmed yet.
-    await community.refound({ keep: [pubkey] });
+    await community.admin.refound({ keep: [pubkey] });
     await settle();
-    const stores = (community as unknown as { stores: Map<string, { dispose: () => void }> }).stores;
-    const epoch0Store = stores.get("guestbook@0");
-    expect(epoch0Store).toBeDefined();
-    const disposeSpy = spy(epoch0Store!, "dispose");
+    expect(await backend.rows(community, "guestbook@0")).not.toHaveLength(0);
+    const trimmed = { ...community.material, held_roots: [] };
+    community.dispose();
+    await community.drain();
+    // Reopen with a legitimately sparse persisted inventory, not a mutation of the active engine.
+    const restarted = new ConcordCommunity({
+      storage,
+      envelopeDatabaseFactory: backend.factory,
+      material: trimmed,
+      signer,
+      pubkey,
+      pool,
+      eventStore: store,
+      relays: ["wss://fake"],
+    });
+    const db = backend.factory(pubkey, community.communityId);
     try {
-      // No compaction step exists yet to age epoch 0 out of `held_roots` (that's a
-      // later phase's concern) — simulate its precondition directly so the D-03
-      // trim's own contract ("an epoch no longer in held_roots gets its store
-      // disposed") is exercised independent of whatever eventually ages it out.
-      const keys =
-        (community as unknown as { keys: { material: { held_roots: Array<{ epoch: number; key: string }> } } })
-          .keys;
-      keys.material.held_roots = [];
-
-      // Refound #2: epoch 1 → 2. Epoch 0 is now neither current nor held — trimmed.
-      await community.refound({ keep: [pubkey] });
+      await restarted.start();
+      await restarted.admin.refound({ keep: [pubkey] });
       await settle();
-
-      expect(disposeSpy.calls.length).toBeGreaterThan(0);
-      expect(stores.has("guestbook@0")).toBe(false);
-      expect(drops).toEqual([[community.communityId, "guestbook@0"]]);
-      // Epoch 1's store is retained: `rollForward` always prepends the epoch it
-      // rolls FROM, so epoch 1 is in the fresh `held_roots`.
-      expect(stores.has("guestbook@1")).toBe(true);
+      expect(await backend.rows(restarted, "guestbook@0")).toHaveLength(0);
+      expect((await db.partitionState("guestbook@0"))?.state).not.toBe("open");
+      expect((await db.partitionState("guestbook@1"))?.state).toBe("open");
     } finally {
-      disposeSpy.restore();
-      community.dispose();
+      restarted.dispose();
+      await restarted.drain();
+      await db.close();
       store.dispose();
     }
   });
@@ -1688,7 +1858,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       relays: ["wss://fake"],
     });
     await community.start();
-    for (const t of genesis.controlRumors) community.controlStore.add(rumorFromTemplate(t, owner));
+    for (const t of genesis.controlRumors) await community.offer({ plane: "control" }, t, ownerSigner);
     await settle();
 
     // Grant the member BAN at position 5 — outranks a roleless member, but never
@@ -1708,7 +1878,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       version: 1,
       content: JSON.stringify(role),
     });
-    community.controlStore.add(rumorFromTemplate(roleEd, owner, 2_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(roleEd, owner, 2_000), ownerSigner);
 
     const grantEid = grantLocator(hexToBytes(genesis.material.community_id), member);
     const grantEd = await EditionFactory.create({
@@ -1717,14 +1887,14 @@ describe("ConcordCommunity (DI, no network)", () => {
       version: 1,
       content: JSON.stringify({ member, role_ids: [roleId] }),
     });
-    community.controlStore.add(rumorFromTemplate(grantEd, owner, 3_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(grantEd, owner, 3_000), ownerSigner);
     await settle();
     expect(community.canDo(PERM.BAN)).toBe(true);
 
     // The member (position 5) does not outrank the owner (position 0) — rejected,
     // and nothing is published (atomic abort, D-06).
     published.length = 0;
-    await expect(community.refound({ keep: [], exclude: [owner] })).rejects.toThrow(/outrank/);
+    await expect(community.admin.refound({ keep: [], exclude: [owner] })).rejects.toThrow(/outrank/);
     expect(published).toEqual([]);
 
     community.dispose();
@@ -1754,20 +1924,25 @@ describe("ConcordCommunity (DI, no network)", () => {
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    const memberX = await new PrivateKeySigner(generateSecretKey()).getPublicKey();
-    community.guestbookStore.add(rumorFromTemplate(await JoinLeaveFactory.create("join"), memberX, 1_000));
+    const memberSigner = new PrivateKeySigner(generateSecretKey());
+    const memberX = await memberSigner.getPublicKey();
+    await community.offer(
+      { plane: "guestbook" },
+      rumorFromTemplate(await JoinLeaveFactory.create("join"), memberX, 1_000),
+      memberSigner,
+    );
     await settle();
     expect(community.state$.value.members.has(memberX)).toBe(true);
 
     // Exclude memberX.
-    await community.refound({ keep: [pubkey], exclude: [memberX] });
+    await community.admin.refound({ keep: [pubkey], exclude: [memberX] });
     await settle();
     expect(community.state$.value.members.has(memberX)).toBe(false);
 
     // Feed the folded member Set straight back in as the next keep list — the
     // exact footgun D-04 guards against (resolved structurally by D-01/D-02: once
     // the fold drops a removed member, `state.members` no longer contains them).
-    await community.refound({ keep: [...community.state$.value.members] });
+    await community.admin.refound({ keep: [...community.state$.value.members] });
     await settle();
     expect(community.state$.value.members.has(memberX)).toBe(false);
 
@@ -1775,7 +1950,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     store.dispose();
   });
 
-  it("Open Question 1 (DEFERRED to Phase 7): an excluded member's OLD public-channel message still counts as observed post-Refounding", async () => {
+  it("retains observed public Chat membership until the successor Guestbook proves omission", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
@@ -1799,30 +1974,107 @@ describe("ConcordCommunity (DI, no network)", () => {
     await settle();
 
     const general = community.state$.value.channels.find((c) => c.name === "general")!;
-    const memberX = await new PrivateKeySigner(generateSecretKey()).getPublicKey();
-    // memberX's only activity is an OLD (pre-Refounding) message in a PUBLIC
-    // channel. Public-channel stores are deliberately NOT epoch-keyed this phase
-    // (`planeStoreKey`'s `"channel"` branch is untouched — channel keying is Phase
-    // 7 territory), so this message stays visible to `observed` across the
-    // Refounding.
-    community
-      .channelStore(general.channel_id)
-      .add(rumorFromTemplate({ kind: 9, content: "hi", tags: [] }, memberX, 1_000));
+    const memberSigner = new PrivateKeySigner(generateSecretKey());
+    const memberX = await memberSigner.getPublicKey();
+    // memberX has only pre-Refounding authorship in a public channel.
+    await community.offer(
+      { plane: "channel", channelId: general.channel_id },
+      rumorFromTemplate(
+        await bindToChannel(general.channel_id, community.material.root_epoch)(await ChatMessageFactory.create("hi")),
+        memberX,
+        1_000,
+      ),
+      memberSigner,
+    );
     await settle();
     expect(community.state$.value.members.has(memberX)).toBe(true);
 
-    await community.refound({ keep: [pubkey] }); // memberX not kept
+    await refoundWithoutSnapshot(community, pool, { keep: [pubkey] }); // memberX not kept
     await settle();
 
-    // KNOWN RESIDUAL (Open Question 1, DEFERRED to Phase 7 channel-keying): the
-    // public-channel store is un-epoch-scoped, so memberX's old message still
-    // registers as observed and they remain a "member" post-Refounding. This
-    // pins the CURRENT behavior as a regression fixture — it is not asserted as
-    // correct, and Phase 7's channel epoch-keying is expected to close it.
+    // This relay never returns a snapshot, so a finite read alone cannot prove omission.
+    await waitFor(() => community.state$.value.members.has(memberX), 5_000);
     expect(community.state$.value.members.has(memberX)).toBe(true);
 
     community.dispose();
     store.dispose();
+  });
+
+  it("keeps a losing public source readable without treating its author as present", async () => {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await owner.getPublicKey();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const losing = { ...genesis.material, community_root: bytesToHex(generateSecretKey()) };
+    const material = {
+      ...genesis.material,
+      held_roots: [{ epoch: losing.root_epoch, key: losing.community_root }],
+    };
+    const channelId = genesis.generalChannelId;
+    const writer = new PrivateKeySigner(generateSecretKey());
+    const archivedAuthor = new PrivateKeySigner(generateSecretKey());
+    const files = testEnvelopes();
+    const disk = files.factory(pubkey, material.community_id);
+    try {
+      const lease = await disk.openPartition("channels");
+      for (
+        const [opened, author, text] of [
+          [material, writer, "accepted lineage"],
+          [losing, archivedAuthor, "read-only losing lineage"],
+        ] as const
+      ) {
+        const { wrap } = await signedPlaneFixture(
+          opened,
+          author,
+          { plane: "channel", channelId },
+          await bindToChannel(channelId, opened.root_epoch)(await ChatMessageFactory.create(text)),
+        );
+        const key = deriveConcordKeys(opened, [{ channel_id: channelId, name: "general", private: false }])
+          .channels.get(channelId)!;
+        const info = { type: "channel", channelId, epoch: opened.root_epoch, convKey: key.convKey } as const;
+        const decoded = decodeReceivedWrap(wrap, info)!;
+        const source = readEnvelopeSource("channel", opened.root_epoch, key.pk, opened.root_epoch);
+        await disk.put([envelopeFromDecoded("channels", wrap, decoded, info, [source])], lease);
+        await disk.mark(
+          [wrap.id],
+          {
+            disposition: "history",
+            judgmentRevision: 1,
+            sourceAdmissions: [{ sourceKey: sourceKey(source), disposition: "history" }],
+          },
+          lease,
+          0,
+        );
+      }
+    } finally {
+      await disk.close();
+    }
+    const wires: NostrEvent[] = [];
+    for (const rumor of genesis.controlRumors) {
+      wires.push((await signedPlaneFixture(material, owner, { plane: "control" }, rumor)).wrap);
+    }
+    const store = new EventStore();
+    const community = new ConcordCommunity({
+      material,
+      pubkey,
+      signer: owner,
+      pool: readablePool(wires),
+      eventStore: store,
+      envelopeDatabaseFactory: files.factory,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+    });
+    try {
+      await community.start();
+      const accepted = await writer.getPublicKey();
+      const archived = await archivedAuthor.getPublicKey();
+      await waitFor(() => community.state$.value.members.has(accepted), 5_000);
+      expect((await channelRumors(community, channelId, [{ kinds: [9] }])).map(({ content }) => content).sort())
+        .toEqual(["accepted lineage", "read-only losing lineage"]);
+      expect(community.state$.value.members.has(archived)).toBe(false);
+    } finally {
+      community.dispose();
+      store.dispose();
+    }
   });
 
   it("pins the observed-authors consumer set to {current-epoch guestbook, channel:*}", async () => {
@@ -1848,47 +2100,40 @@ describe("ConcordCommunity (DI, no network)", () => {
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    // Touch the channel store so a `channel:` key exists in the private map.
     const general = community.state$.value.channels.find((c) => c.name === "general")!;
-    community.channelStore(general.channel_id);
-
-    const stores = (community as unknown as { stores: Map<string, { add: (r: Rumor) => unknown }> }).stores;
-
-    // Derive the expected partition independently from the documented contract
-    // (client/community.ts rewireState comment), not by reading its expression:
-    // a store is an observed input iff its plane key starts with `channel:` or
-    // equals the CURRENT-epoch guestbook key. The guestbook clause is
-    // current-epoch-scoped on purpose (ROTATE-04 / D-01/D-02) — a stale-epoch
-    // guestbook store is NOT an observed input.
-    const currentGuestbookKey = `guestbook@${community.epoch$.value}`;
-    const isObservedPlane = (key: string) =>
-      key === "channels" || key.startsWith("channel:") || key === currentGuestbookKey;
-
-    const liveKeys = [...stores.keys()];
-    // Guard the sample space: a degenerate map (all-observed or all-unobserved)
-    // would pass silently below, mirroring the anti-vacuity checks in
-    // index.cord-citations.test.ts.
-    expect(liveKeys.some(isObservedPlane)).toBe(true);
-    expect(liveKeys.some((key) => !isObservedPlane(key))).toBe(true);
-
-    // Mint one fresh pubkey per live store key and add one durable (kind 9)
-    // rumor authored by it into that store — non-observed keys first, observed
-    // keys last, so the final `state$` emission provably postdates every add.
-    const authorFor = new Map<string, string>();
-    for (const key of liveKeys) authorFor.set(key, await new PrivateKeySigner(generateSecretKey()).getPublicKey());
-
-    const nonObserved = liveKeys.filter((key) => !isObservedPlane(key));
-    const observed = liveKeys.filter(isObservedPlane);
-    for (const key of [...nonObserved, ...observed]) {
-      stores.get(key)!.add(rumorFromTemplate({ kind: 9, content: "hi", tags: [] }, authorFor.get(key)!, 5_000));
-    }
-    await settle();
-
-    // One loop covers both directions: a widening makes the control/dissolved
-    // author appear, a narrowing makes the channel/guestbook author disappear.
-    for (const key of liveKeys) {
-      expect(community.state$.value.members.has(authorFor.get(key)!)).toBe(isObservedPlane(key));
-    }
+    const controlAuthor = new PrivateKeySigner(generateSecretKey());
+    const guest = new PrivateKeySigner(generateSecretKey());
+    const poster = new PrivateKeySigner(generateSecretKey());
+    const controlRumor = await community.offer(
+      { plane: "control" },
+      await EditionFactory.create({
+        vsk: VSK.METADATA,
+        eid: community.communityId,
+        version: 2,
+        content: '{"name":"not membership evidence"}',
+      }),
+      controlAuthor,
+    );
+    expect(await community.evidence("control", { rumorId: controlRumor })).toHaveLength(1);
+    await community.offer({ plane: "guestbook" }, await JoinLeaveFactory.create("join"), guest);
+    const unrelated = new PrivateKeySigner(generateSecretKey());
+    const ignored = await community.offer(
+      { plane: "guestbook" },
+      { kind: 1, content: "not a Guestbook motion", tags: [] },
+      unrelated,
+    );
+    expect(await community.evidence(`guestbook@${community.epoch$.value}`, { rumorId: ignored })).toHaveLength(1);
+    await community.offer(
+      { plane: "channel", channelId: general.channel_id },
+      await bindToChannel(general.channel_id, community.material.root_epoch)(
+        await ChatMessageFactory.create("observed poster"),
+      ),
+      poster,
+    );
+    expect(community.state$.value.members.has(await controlAuthor.getPublicKey())).toBe(false);
+    expect(community.state$.value.members.has(await unrelated.getPublicKey())).toBe(false);
+    expect(community.state$.value.members.has(await guest.getPublicKey())).toBe(true);
+    expect(community.state$.value.members.has(await poster.getPublicKey())).toBe(true);
 
     community.dispose();
     store.dispose();
@@ -1946,6 +2191,15 @@ describe("wire conformance", () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
+    const live = new Set<Filter[]>();
+    pool.subscription = (_relays, filters) =>
+      new Observable(() => {
+        if (typeof filters === "function" || isObservable(filters)) return;
+        const queries = [filters].flat();
+        live.add(queries);
+        return () => live.delete(queries);
+      });
+    const liveFor = (author: string) => [...live].some((queries) => queries.some((q) => q.authors?.includes(author)));
     // Capture published wraps so wire assertions inspect the signed transport,
     // independently of the client-retained channel inputs.
     const published: NostrEvent[] = [];
@@ -1977,14 +2231,14 @@ describe("wire conformance", () => {
 
     const channelId = community.state$.value.channels.find((c) => c.name === "general")!.channel_id;
     const rootEpoch = community.material.root_epoch;
-    return { community, store, channelId, pubkey, rootEpoch, published };
+    return { community, store, channelId, pubkey, rootEpoch, published, liveFor };
   }
 
   // The newest rumor of `kind` in `channelId`'s store. `getTimeline` returns a
   // descending (newest-first) list, so index 0 is the just-published rumor —
   // correct as long as at most one rumor of that kind exists at that point.
   async function newestOfKind(community: ConcordCommunity, channelId: string, kind: number): Promise<Rumor> {
-    const [newest] = await community.channelStore(channelId).getTimeline([{ kinds: [kind] }]);
+    const [newest] = await channelRumors(community, channelId, [{ kinds: [kind] }]);
     if (!newest) throw new Error(`no rumor of kind ${kind} found in channel ${channelId}`);
     return newest;
   }
@@ -1997,7 +2251,7 @@ describe("wire conformance", () => {
     kind: number,
     content: string,
   ): Promise<Rumor> {
-    const timeline = await community.channelStore(channelId).getTimeline([{ kinds: [kind] }]);
+    const timeline = await channelRumors(community, channelId, [{ kinds: [kind] }]);
     const match = timeline.find((r) => r.content === content);
     if (!match) throw new Error(`no rumor of kind ${kind} with content ${JSON.stringify(content)}`);
     return match;
@@ -2008,11 +2262,11 @@ describe("wire conformance", () => {
   it("WIRE-03: a reaction to a threaded reply names the reply's real kind (1111), not a hardcoded 9 (non-vacuous)", async () => {
     const { community, store, channelId } = await setupWireConformance();
 
-    await community.sendMessage(channelId, "hello world");
+    await community.getChannel(channelId)!.sendMessage({ text: "hello world" });
     await settle();
     const message = await newestOfKind(community, channelId, kinds.ChatMessage);
 
-    await community.replyToThread(channelId, message, "replying in the thread");
+    await community.getChannel(channelId)!.replyToThread(message, "replying in the thread");
     await settle();
     const reply = await newestOfKind(community, channelId, kinds.Comment);
 
@@ -2021,7 +2275,7 @@ describe("wire conformance", () => {
     // message's 9. A kind-9-target-only test cannot distinguish this from the
     // pre-fix hardcoded-9 behavior; see the Case B fixture-shape test below
     // for the divergence.
-    await community.react(channelId, reply, "🔥");
+    await community.getChannel(channelId)!.react(reply, "🔥");
     await settle();
     const reaction = await newestOfKind(community, channelId, kinds.Reaction);
 
@@ -2041,12 +2295,12 @@ describe("wire conformance", () => {
     // "epoch" tag value verbatim — no substitution needed for that entry.
     expect(rootEpoch).toBe(0);
 
-    await community.sendMessage(channelId, "hello world");
+    await community.getChannel(channelId)!.sendMessage({ text: "hello world" });
     await settle();
     const message = await newestOfKind(community, channelId, kinds.ChatMessage);
 
     // Content is fixture-sourced on both sides of the comparison.
-    await community.react(channelId, message, REACTION_KIND7_EXAMPLE.content);
+    await community.getChannel(channelId)!.react(message, REACTION_KIND7_EXAMPLE.content);
     await settle();
     const reaction = await newestOfKind(community, channelId, kinds.Reaction);
 
@@ -2074,11 +2328,11 @@ describe("wire conformance", () => {
   it("WIRE-04: a depth-1 reply to a kind-9 message matches examples.md §2.2 verbatim", async () => {
     const { community, store, channelId } = await setupWireConformance();
 
-    await community.sendMessage(channelId, "hello world");
+    await community.getChannel(channelId)!.sendMessage({ text: "hello world" });
     await settle();
     const message = await newestOfKind(community, channelId, kinds.ChatMessage);
 
-    await community.replyToThread(channelId, message, THREADED_REPLY_KIND1111_EXAMPLE.content);
+    await community.getChannel(channelId)!.replyToThread(message, THREADED_REPLY_KIND1111_EXAMPLE.content);
     await settle();
     const reply1 = await newestOfKind(community, channelId, kinds.Comment);
 
@@ -2106,15 +2360,15 @@ describe("wire conformance", () => {
   it("WIRE-04: a depth-2 reply inherits the ROOT from the message, not from its immediate parent (D-03, non-vacuous)", async () => {
     const { community, store, channelId } = await setupWireConformance();
 
-    await community.sendMessage(channelId, "hello world");
+    await community.getChannel(channelId)!.sendMessage({ text: "hello world" });
     await settle();
     const message = await newestOfKind(community, channelId, kinds.ChatMessage);
 
-    await community.replyToThread(channelId, message, "first reply");
+    await community.getChannel(channelId)!.replyToThread(message, "first reply");
     await settle();
     const reply1 = await rumorWithContent(community, channelId, kinds.Comment, "first reply");
 
-    await community.replyToThread(channelId, reply1, "second reply");
+    await community.getChannel(channelId)!.replyToThread(reply1, "second reply");
     await settle();
     const reply2 = await rumorWithContent(community, channelId, kinds.Comment, "second reply");
 
@@ -2179,7 +2433,7 @@ describe("wire conformance", () => {
   it("WIRE-05: delete of a genuine sig-less Rumor matches examples.md §2.4, with a real 64-hex e tag", async () => {
     const { community, store, channelId, published } = await setupWireConformance();
 
-    await community.sendMessage(channelId, "hello world");
+    await community.getChannel(channelId)!.sendMessage({ text: "hello world" });
     await settle();
     const message = await newestOfKind(community, channelId, kinds.ChatMessage);
 
@@ -2194,7 +2448,7 @@ describe("wire conformance", () => {
     expect("sig" in message).toBe(false);
 
     published.length = 0;
-    await community.deleteMessage(channelId, message);
+    await community.getChannel(channelId)!.deleteMessage(message);
     await settle();
     const deleteRumor = decodedChannelDelete(community, channelId, published);
 
@@ -2221,11 +2475,11 @@ describe("wire conformance", () => {
   it("WIRE-05: delete of a kind-1111 reply names the reply's real kind, not the message's (CORD_TARGET_KIND_RULE)", async () => {
     const { community, store, channelId, published } = await setupWireConformance();
 
-    await community.sendMessage(channelId, "hello world");
+    await community.getChannel(channelId)!.sendMessage({ text: "hello world" });
     await settle();
     const message = await newestOfKind(community, channelId, kinds.ChatMessage);
 
-    await community.replyToThread(channelId, message, "a reply to delete");
+    await community.getChannel(channelId)!.replyToThread(message, "a reply to delete");
     await settle();
     const reply = await newestOfKind(community, channelId, kinds.Comment);
     expect("sig" in reply).toBe(false);
@@ -2233,7 +2487,7 @@ describe("wire conformance", () => {
     // CORD_TARGET_KIND_RULE (cord-wire-fixtures.ts): the k tag a delete
     // carries names the target's real kind — 1111 for a reply, not 9.
     published.length = 0;
-    await community.deleteMessage(channelId, reply);
+    await community.getChannel(channelId)!.deleteMessage(reply);
     await settle();
     const deleteRumor = decodedChannelDelete(community, channelId, published);
 
@@ -2259,31 +2513,27 @@ describe("wire conformance", () => {
       .filter((t) => !["channel", "epoch", "ms"].includes(t[0]!))
       .map((t) => [...t]);
 
-    await community.sendEvent(
-      channelId,
+    await community.getChannel(channelId)!.sendEvent(
       {
         kind: VOICE_PRESENCE_JOINED_EXAMPLE.kind,
         content: VOICE_PRESENCE_JOINED_EXAMPLE.content,
         tags: joinedTags,
         created_at: 0,
       },
-      {},
     );
     // CORD-07 §4's joined and left forms carry different tag counts (left has
     // no identity/broker entries) — exercised alongside joined.
-    await community.sendEvent(
-      channelId,
+    await community.getChannel(channelId)!.sendEvent(
       {
         kind: VOICE_PRESENCE_LEFT_EXAMPLE.kind,
         content: VOICE_PRESENCE_LEFT_EXAMPLE.content,
         tags: leftTags,
         created_at: 0,
       },
-      {},
     );
     await settle();
 
-    const presence = await community.channelStore(channelId).getTimeline([{ kinds: [23313] }]);
+    const presence = await channelRumors(community, channelId, [{ kinds: [23313] }]);
     expect(presence).toHaveLength(2);
     expect(presence.map((r) => r.content).sort()).toEqual(["joined", "left"]);
 
@@ -2311,20 +2561,18 @@ describe("wire conformance", () => {
     const joinedTags = VOICE_PRESENCE_JOINED_EXAMPLE.tags
       .filter((t) => !["channel", "epoch", "ms"].includes(t[0]!))
       .map((t) => [...t]);
-    await community.sendEvent(
-      channelId,
+    await community.getChannel(channelId)!.sendEvent(
       {
         kind: VOICE_PRESENCE_JOINED_EXAMPLE.kind,
         content: VOICE_PRESENCE_JOINED_EXAMPLE.content,
         tags: joinedTags,
         created_at: 0,
       },
-      {},
     );
     await settle();
 
     // A second, genuinely distinct channel on the same community.
-    const otherChannelId = await community.createChannel("voice-other");
+    const otherChannelId = await community.admin.createChannel("voice-other");
     await settle();
 
     // Bound to the OTHER channel, then published (via the raw publishToPlane
@@ -2341,11 +2589,11 @@ describe("wire conformance", () => {
       tags: [],
       created_at: 0,
     });
-    await community.publishToPlane({ plane: "channel", channelId }, mismatchedRumor, {});
+    await community.offer({ plane: "channel", channelId }, mismatchedRumor);
     await settle();
 
     // Only the legitimate rumor survived; the mismatched one was dropped.
-    const presence = await community.channelStore(channelId).getTimeline([{ kinds: [23313] }]);
+    const presence = await channelRumors(community, channelId, [{ kinds: [23313] }]);
     expect(presence).toHaveLength(1);
     expect(presence[0]!.content).toBe(VOICE_PRESENCE_JOINED_EXAMPLE.content);
     expect(tagValues(presence[0]!.tags, "channel")).toEqual([channelId]);
@@ -2360,7 +2608,7 @@ describe("wire conformance", () => {
     // A fresh public channel — `createChannel`'s options do not expose
     // arbitrary/`custom` fields, so a v2 edition carrying them is published
     // directly onto the control plane, chained to the v1 head.
-    const channelId = await community.createChannel("temp");
+    const channelId = await community.admin.createChannel("temp");
     await settle();
 
     const v1Content = JSON.stringify({ name: "temp", private: false });
@@ -2389,7 +2637,7 @@ describe("wire conformance", () => {
     expect(folded?.future_flag).toBe("unknown-to-this-client");
 
     published.length = 0;
-    await community.deleteChannel(channelId);
+    await community.admin.deleteChannel(channelId);
     await settle();
 
     // Decode the published deletion edition's RAW content — not read back
@@ -2428,28 +2676,19 @@ describe("wire conformance", () => {
   });
 
   it("CR-01: a public channel whose edition carries a non-boolean deleted is still registered as a live stream key, not silently dropped from sync", async () => {
-    // Three of `client/community.ts`'s `deleted` consumers share the same
-    // loose-truthiness predicate (`!c.deleted`): `publicChannelKeys()` (:757),
-    // `reconcileLive`'s `publicIds` (:807), and `reconcilePrivateChannels`
-    // (:830, exercised by the next test). The fourth, `channels$` (:414-424),
-    // applies NO `deleted` filter at all — that divergence is CR-01's impact.
-    // Only `publicChannelKeys()`/`currentAuthors()` are driven directly here;
-    // `reconcileLive`'s predicate is the identical expression over the same
-    // folded value. The guarantee that makes all three gates correct lives in
-    // the fold (12-10's rule tables — `deleted` is boolean-or-absent on every
-    // folded `ChannelMetadata`), deliberately NOT duplicated into the gates
-    // themselves by tightening them to `=== true` (see 12-11-SUMMARY.md).
-    const { community, store, rootEpoch } = await setupWireConformance();
+    const { community, store, rootEpoch, liveFor } = await setupWireConformance();
 
     // Created through the real API so each channel mints real key material —
     // a missing pubkey later cannot be blamed on absent key material.
     const hostileName = "hostile-cr01";
     const deadName = "dead-cr01";
     const liveName = "live-cr01";
-    const hostileId = await community.createChannel(hostileName);
-    const deadId = await community.createChannel(deadName);
-    const liveId = await community.createChannel(liveName);
-    await settle();
+    const hostileId = await community.admin.createChannel(hostileName);
+    const deadId = await community.admin.createChannel(deadName);
+    const liveId = await community.admin.createChannel(liveName);
+    const address = (id: string) =>
+      channelGroupKey(hexToBytes(community.material.community_root), hexToBytes(id), rootEpoch).pk;
+    await waitFor(() => [hostileId, deadId, liveId].every((id) => liveFor(address(id))));
 
     async function publishV2(channelId: string, name: string, deleted: unknown): Promise<void> {
       const v1Content = JSON.stringify({ name, private: false });
@@ -2488,60 +2727,28 @@ describe("wire conformance", () => {
     expect(views.some((c) => c.channel_id === liveId)).toBe(true);
     expect(views.some((c) => c.channel_id === deadId)).toBe(false);
 
-    // 3. The gate the contract names. Expected pubkeys are read off the
-    // derived channel-key map (`this.keys.channels`) — a DIFFERENT code path
-    // than `publicChannelKeys()` itself, so this cannot compare the
-    // implementation to itself.
-    const keysAccess = community as unknown as { keys: { channels: Map<string, { pk: string }> } };
-    const gateAccess = community as unknown as {
-      publicChannelKeys: () => { pk: string }[];
-      currentAuthors: () => string[];
-    };
-    const expectedHostilePk = keysAccess.keys.channels.get(hostileId)!.pk;
-    const expectedLivePk = keysAccess.keys.channels.get(liveId)!.pk;
-    const registeredPks = gateAccess.publicChannelKeys().map((k) => k.pk);
-    expect(registeredPks).toContain(expectedHostilePk);
-    expect(registeredPks).toContain(expectedLivePk);
-
-    // 4. The subscription actually covers it — `currentAuthors()` is exactly
-    // what `openLive()` dials and registers with `signers` for NIP-42.
-    const authors = gateAccess.currentAuthors();
-    expect(authors).toContain(expectedHostilePk);
-
-    // 5. The genuine-deletion control. This is what stops the test from
-    // passing on a build that achieved reachability by ignoring `deleted`
-    // altogether, which would resurrect a deleted channel and violate
-    // CHAN-07. DEAD never gets a derived key at all (excluded before
-    // `deriveConcordKeys` even sees it), so its would-be pubkey is computed
-    // independently via `channelGroupKey` over the public derivation
-    // (community_root/epoch) rather than read off any map.
-    expect(keysAccess.keys.channels.has(deadId)).toBe(false);
-    const expectedDeadPk = channelGroupKey(
-      hexToBytes(community.material.community_root),
-      hexToBytes(deadId),
-      rootEpoch,
-    ).pk;
-    expect(authors).not.toContain(expectedDeadPk);
+    await waitFor(() => !liveFor(address(deadId)) && liveFor(address(hostileId)) && liveFor(address(liveId)));
 
     community.dispose();
     store.dispose();
   });
 
   it("CR-01: a private channel whose edition carries a non-boolean deleted keeps its sub-engine, while a genuine deletion disposes it", async () => {
-    const { community, store } = await setupWireConformance();
+    const { community, store, liveFor } = await setupWireConformance();
 
     const hostileName = "hostile-private-cr01";
     const deadName = "dead-private-cr01";
-    const hostileId = await community.createChannel(hostileName, { private: true });
-    const deadId = await community.createChannel(deadName, { private: true });
+    const hostileId = await community.admin.createChannel(hostileName, { private: true });
+    const deadId = await community.admin.createChannel(deadName, { private: true });
     await settle();
 
-    // Setup precondition: both private channels must already have a live
-    // sub-engine before either v2 edition is published — otherwise the rest
-    // of this test proves nothing.
-    const engineAccess = community as unknown as { privateChannels: Map<string, unknown> };
-    expect(engineAccess.privateChannels.has(hostileId)).toBe(true);
-    expect(engineAccess.privateChannels.has(deadId)).toBe(true);
+    const address = (id: string) => {
+      const held = community.material.channels.find((key) => key.id === id)!;
+      return channelGroupKey(hexToBytes(held.key), hexToBytes(id), held.epoch).pk;
+    };
+    const hostileAddress = address(hostileId);
+    const deadAddress = address(deadId);
+    await waitFor(() => liveFor(hostileAddress) && liveFor(deadAddress));
 
     async function publishV2(channelId: string, name: string, deleted: unknown): Promise<void> {
       const v1Content = JSON.stringify({ name, private: true });
@@ -2570,14 +2777,14 @@ describe("wire conformance", () => {
     // `reconcilePrivateChannels` (:830) would `continue` past the channel,
     // its id would drop out of the live set, and the existing engine would be
     // disposed — the private-channel half of "silently dead".
-    expect(engineAccess.privateChannels.has(hostileId)).toBe(true);
+    expect(liveFor(hostileAddress)).toBe(true);
 
     // DEAD: a genuine terminal deletion — the discriminating control, proving
     // the fix did not achieve engine retention by disabling deletion handling.
     await publishV2(deadId, deadName, true);
     await settle();
 
-    expect(engineAccess.privateChannels.has(deadId)).toBe(false);
+    await waitFor(() => !liveFor(deadAddress) && liveFor(hostileAddress));
     expect(community.state$.value.channels.some((c) => c.channel_id === deadId)).toBe(false);
 
     community.dispose();
@@ -2628,13 +2835,13 @@ describe("ConcordCommunity permissions + granular reads", () => {
       relays: ["wss://fake"],
     });
     await community.start();
-    for (const t of genesis.controlRumors) community.controlStore.add(rumorFromTemplate(t, owner));
+    for (const t of genesis.controlRumors) await community.offer({ plane: "control" }, t, ownerSigner);
     await settle();
-    return { community, store, owner, member, genesis };
+    return { community, store, owner, ownerSigner, member, genesis };
   }
 
   it("can$ re-emits when a grant changes the answer", async () => {
-    const { community, store, owner, member, genesis } = await memberCommunity();
+    const { community, store, owner, ownerSigner, member, genesis } = await memberCommunity();
 
     const seen: boolean[] = [];
     const sub = community.can$(PERM.MANAGE_CHANNELS).subscribe((v) => seen.push(v));
@@ -2656,7 +2863,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       version: 1,
       content: JSON.stringify(role),
     });
-    community.controlStore.add(rumorFromTemplate(roleEd, owner, 2_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(roleEd, owner, 2_000), ownerSigner);
 
     const grantEid = grantLocator(hexToBytes(genesis.material.community_id), member);
     const grantEd = await EditionFactory.create({
@@ -2665,7 +2872,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       version: 1,
       content: JSON.stringify({ member, role_ids: [roleId] }),
     });
-    community.controlStore.add(rumorFromTemplate(grantEd, owner, 3_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(grantEd, owner, 3_000), ownerSigner);
     await settle();
 
     // The point of the reactive form: a `canDo` read in a render path would have
@@ -2724,12 +2931,12 @@ describe("ConcordCommunity permissions + granular reads", () => {
     await community.admin.kick(target);
     await settle();
     // The Kick lands on the guestbook — the plane `admin.ban` never touches.
-    const kicks = await Promise.resolve(community.guestbookStore.getTimeline([{ kinds: [3309] }]));
+    const kicks = (await community.evidence(`guestbook@${community.epoch$.value}`))
+      .map(({ rumor }) => rumor).filter(({ kind }) => kind === 3309);
     expect(kicks.some((r) => r.tags.some((t) => t[0] === "p" && t[1] === target))).toBe(true);
 
-    // The flat alias and the namespaced call are the same method.
-    expect(community.ban).toBeInstanceOf(Function);
-    await community.unban(target);
+    expect(community.admin.ban).toBeInstanceOf(Function);
+    await community.admin.unban(target);
     await settle();
     expect(community.state$.value.banlist.has(target)).toBe(false);
 
@@ -2781,7 +2988,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       prevHash,
       content: JSON.stringify({ name: overCapName, relays: ["wss://fake"] }),
     });
-    community.controlStore.add(rumorFromTemplate(legacyEdition, owner, 2_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(legacyEdition, owner, 2_000), signer);
     await settle();
     // Read-side caps drop the over-cap edition, as Armada does, so both clients keep the last valid name.
     expect(community.state$.value.metadata?.name).toBe("Test");
@@ -2828,7 +3035,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       version: 1,
       content: JSON.stringify({ name: overCapName, private: false }),
     });
-    community.controlStore.add(rumorFromTemplate(channelEdition, owner, 2_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(channelEdition, owner, 2_000), signer);
     await settle();
 
     const folded = community.state$.value.channels.find((c) => c.channel_id === channelId);
@@ -2862,7 +3069,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       relays: ["wss://fake"],
     });
     await community.start();
-    for (const t of genesis.controlRumors) community.controlStore.add(rumorFromTemplate(t, owner));
+    for (const t of genesis.controlRumors) await community.offer({ plane: "control" }, t, ownerSigner);
     await settle();
 
     // Grant the member KICK at position 5 — outranks a roleless member, but never
@@ -2882,7 +3089,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       version: 1,
       content: JSON.stringify(role),
     });
-    community.controlStore.add(rumorFromTemplate(roleEd, owner, 2_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(roleEd, owner, 2_000), ownerSigner);
 
     const grantEid = grantLocator(hexToBytes(genesis.material.community_id), member);
     const grantEd = await EditionFactory.create({
@@ -2891,7 +3098,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       version: 1,
       content: JSON.stringify({ member, role_ids: [roleId] }),
     });
-    community.controlStore.add(rumorFromTemplate(grantEd, owner, 3_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(grantEd, owner, 3_000), ownerSigner);
     await settle();
     expect(community.canDo(PERM.KICK)).toBe(true);
 
@@ -2907,14 +3114,15 @@ describe("ConcordCommunity permissions + granular reads", () => {
     // The member (position 5) does not outrank the owner (position 0) — rejected
     // locally, before any publish (D-09, mirrors AUTH-02's refound() rejection).
     published.length = 0;
-    await expect(community.kick(owner)).rejects.toThrow(/outrank|KICK/);
+    await expect(community.admin.kick(owner)).rejects.toThrow(/outrank|KICK/);
     expect(published).toEqual([]);
 
     // A roleless third party the mod DOES outrank — kick() proceeds and publishes.
     const target = "ee".repeat(32);
-    await community.kick(target);
+    await community.admin.kick(target);
     await settle();
-    const kicks = await Promise.resolve(community.guestbookStore.getTimeline([{ kinds: [3309] }]));
+    const kicks = (await community.evidence(`guestbook@${community.epoch$.value}`))
+      .map(({ rumor }) => rumor).filter(({ kind }) => kind === 3309);
     expect(kicks.some((r) => r.tags.some((t) => t[0] === "p" && t[1] === target))).toBe(true);
     expect(kicks.find((r) => r.pubkey === member)?.tags.find((t) => t[0] === "vac")).toEqual([
       "vac",
@@ -2952,7 +3160,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       relays: ["wss://fake"],
     });
     await community.start();
-    for (const t of genesis.controlRumors) community.controlStore.add(rumorFromTemplate(t, owner));
+    for (const t of genesis.controlRumors) await community.offer({ plane: "control" }, t, ownerSigner);
     await settle();
 
     // Grant the member BAN at position 5 — outranks a roleless member, but never
@@ -2972,7 +3180,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       version: 1,
       content: JSON.stringify(role),
     });
-    community.controlStore.add(rumorFromTemplate(roleEd, owner, 2_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(roleEd, owner, 2_000), ownerSigner);
 
     const grantEid = grantLocator(hexToBytes(genesis.material.community_id), member);
     const grantEd = await EditionFactory.create({
@@ -2981,7 +3189,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       version: 1,
       content: JSON.stringify({ member, role_ids: [roleId] }),
     });
-    community.controlStore.add(rumorFromTemplate(grantEd, owner, 3_000));
+    await community.offer({ plane: "control" }, rumorFromTemplate(grantEd, owner, 3_000), ownerSigner);
     await settle();
     expect(community.canDo(PERM.BAN)).toBe(true);
 
@@ -2996,13 +3204,13 @@ describe("ConcordCommunity permissions + granular reads", () => {
     // The member (position 5) does not outrank the owner (position 0) — rejected
     // locally, before any publish, and the banlist stays untouched.
     published.length = 0;
-    await expect(community.ban(owner)).rejects.toThrow(/outrank|BAN/);
+    await expect(community.admin.ban(owner)).rejects.toThrow(/outrank|BAN/);
     expect(published).toEqual([]);
     expect(community.state$.value.banlist.has(owner)).toBe(false);
 
     // A roleless third party the mod DOES outrank — ban() proceeds and publishes.
     const target = "ef".repeat(32);
-    await community.ban(target);
+    await community.admin.ban(target);
     await settle();
     expect(community.state$.value.banlist.has(target)).toBe(true);
 
@@ -3012,11 +3220,11 @@ describe("ConcordCommunity permissions + granular reads", () => {
 
   for (
     const [name, permissions, action] of [
-      ["ban() without MANAGE_ROLES", PERM.BAN, (c: ConcordCommunity) => c.ban("ef".repeat(32))],
+      ["ban() without MANAGE_ROLES", PERM.BAN, (c: ConcordCommunity) => c.admin.ban("ef".repeat(32))],
       [
         "createInvite() without CREATE_INVITE",
         PERM.BAN,
-        (c: ConcordCommunity) => c.createInvite({ base: "https://x.io" }),
+        (c: ConcordCommunity) => c.admin.createInvite({ base: "https://x.io" }),
       ],
     ] as const
   ) {
@@ -3044,7 +3252,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
         relays: ["wss://fake"],
       });
       await community.start();
-      for (const t of genesis.controlRumors) community.controlStore.add(rumorFromTemplate(t, owner));
+      for (const t of genesis.controlRumors) await community.offer({ plane: "control" }, t, ownerSigner);
       const roleId = "05".repeat(32);
       const role = {
         role_id: roleId,
@@ -3054,15 +3262,18 @@ describe("ConcordCommunity permissions + granular reads", () => {
         scope: { kind: "server" },
         color: 0,
       };
-      community.controlStore.add(
+      await community.offer(
+        { plane: "control" },
         rumorFromTemplate(
           await EditionFactory.create({ vsk: VSK.ROLE, eid: roleId, version: 1, content: JSON.stringify(role) }),
           owner,
           2_000,
         ),
+        ownerSigner,
       );
       const grantEid = grantLocator(hexToBytes(genesis.material.community_id), member);
-      community.controlStore.add(
+      await community.offer(
+        { plane: "control" },
         rumorFromTemplate(
           await EditionFactory.create({
             vsk: VSK.GRANT,
@@ -3073,6 +3284,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
           owner,
           3_000,
         ),
+        ownerSigner,
       );
       await settle();
       expect(community.canDo(permissions)).toBe(true);
@@ -3111,7 +3323,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     });
     await community.start();
 
-    await expect(community.sendMessage("ab".repeat(32), "hi", undefined, [new Blob(["x"])])).rejects.toThrow(
+    await expect(community.messaging.sendMessage("ab".repeat(32), "hi", undefined, [new Blob(["x"])])).rejects.toThrow(
       "unknown channel",
     );
     expect(uploads).toBe(0);
@@ -3141,7 +3353,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
       relays: ["wss://fake"],
     });
     await community.start();
-    for (const t of genesis.controlRumors) community.controlStore.add(rumorFromTemplate(t, owner));
+    for (const t of genesis.controlRumors) await community.offer({ plane: "control" }, t, signer);
     await settle();
 
     // The owner holds BAN outright, but can never outrank themselves.
@@ -3164,7 +3376,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     // A chat message re-runs the members/presence fold, so `state$` emits — but the
     // control slices keep their references, so a roles-driven UI must not re-render.
     const general = community.state$.value.channels.find((c) => c.name === "general")!;
-    await community.sendMessage(general.channel_id, "hello");
+    await community.getChannel(general.channel_id)!.sendMessage({ text: "hello" });
     await settle();
 
     expect(memberEmissions).toBe(2); // the sender joins the observed member set
@@ -3187,9 +3399,16 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const progress: string[] = [];
     const general = community.state$.value.channels.find((c) => c.name === "general")!;
 
-    await community.sendMessage(general.channel_id, "files", undefined, [new Blob(["a"]), new Blob(["b"])], undefined, {
-      onUploadProgress: (p) => progress.push(`${p.phase}:${p.done}/${p.total}`),
-    });
+    await community.messaging.sendMessage(
+      general.channel_id,
+      "files",
+      undefined,
+      [new Blob(["a"]), new Blob(["b"])],
+      undefined,
+      {
+        onUploadProgress: (p) => progress.push(`${p.phase}:${p.done}/${p.total}`),
+      },
+    );
 
     expect(progress).toEqual([
       "encrypting:0/2",
@@ -3487,7 +3706,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
       { ok: true, from: REFOUND_EXTRA },
     ];
 
-    await expect(community.refound({ keep: [pubkey] })).resolves.toMatchObject({ warnings: [] });
+    await expect(community.admin.refound({ keep: [pubkey] })).resolves.toMatchObject({ warnings: [] });
 
     community.dispose();
     store.dispose();
@@ -3530,7 +3749,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
       { ok: true, from: REFOUND_EXTRA },
     ];
 
-    await expect(community.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
+    await expect(community.admin.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
     expect(community.material.root_epoch).toBe(priorEpoch);
 
     community.dispose();
@@ -3563,7 +3782,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     await settle();
 
     publishTargets.length = 0;
-    await community.refound({ keep: [pubkey] });
+    await community.admin.refound({ keep: [pubkey] });
 
     expect(publishTargets.length).toBeGreaterThan(0);
     for (const target of publishTargets) {
@@ -3617,7 +3836,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     // set has 1 relay (threshold ⌈2/2⌉=1, reachable by this single ack).
     responses = [{ ok: true, from: DUP_RELAY }];
 
-    await expect(community.refound({ keep: [pubkey] })).resolves.toMatchObject({ warnings: [] });
+    await expect(community.admin.refound({ keep: [pubkey] })).resolves.toMatchObject({ warnings: [] });
 
     community.dispose();
     store.dispose();
@@ -3656,7 +3875,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
       { ok: true, from: REFOUND_PROTOCOL_B },
     ];
 
-    await expect(community.refound({ keep: [pubkey] })).resolves.toMatchObject({ warnings: [] });
+    await expect(community.admin.refound({ keep: [pubkey] })).resolves.toMatchObject({ warnings: [] });
 
     community.dispose();
     store.dispose();
@@ -3693,7 +3912,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     // "Invalid URL" parse error surfacing from the relay-list normalization.
     responses = [];
 
-    await expect(community.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
+    await expect(community.admin.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
 
     community.dispose();
     store.dispose();
@@ -3730,7 +3949,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     // surfacing from the ack-attribution normalization.
     responses = REFOUND_PROTOCOL_RELAYS.map(() => ({ ok: true, from: "" }));
 
-    await expect(community.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
+    await expect(community.admin.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
 
     community.dispose();
     store.dispose();
@@ -3764,7 +3983,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     // `from` entirely absent (relay-supplied response missing the field).
     responses = REFOUND_PROTOCOL_RELAYS.map(() => ({ ok: true }) as unknown as PublishResponse);
 
-    await expect(community.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
+    await expect(community.admin.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
 
     community.dispose();
     store.dispose();
@@ -3832,13 +4051,11 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
       relay: relayFor,
       subscription: (relayUrls: string[], filters: unknown, options: Record<string, unknown>) => {
         subscriptions.push({ relays: relayUrls, filters, options });
-        return {
-          subscribe: (observerOrNext: unknown) => {
-            const sub = NEVER.subscribe(observerOrNext as never);
-            liveSubs.push(sub);
-            return sub;
-          },
-        } as unknown as Observable<NostrEvent>;
+        return new Observable<NostrEvent>((subscriber) => {
+          const sub = NEVER.subscribe({ complete: () => subscriber.complete() });
+          liveSubs.push(sub);
+          return sub;
+        });
       },
       request: () => EMPTY,
       publish: okAll,
@@ -3966,13 +4183,13 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    const sub = liveSubs[liveSubs.length - 1];
-    expect(sub.closed).toBe(false);
+    const active = liveSubs.filter((sub) => !sub.closed);
+    expect(active.length).toBeGreaterThan(0);
 
     community.dispose();
     store.dispose();
 
-    expect(sub.closed).toBe(true);
+    expect(active.every((sub) => sub.closed)).toBe(true);
     // No auth machinery outlives it (D-01): there is no driver map, reference
     // count, or `challenge$` subscription left for `dispose()` to have missed.
   });
@@ -4555,7 +4772,7 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     await settle();
 
     // A private-channel send (CR-01): the community itself publishes it (D-06 —
@@ -4564,24 +4781,24 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     // this call appends to the recorder is the pool's own observation, not a
     // readback of `community`'s `StreamSigners`.
     const beforeSendCount = recorded.length;
-    await community.sendMessage(channelId, "hi");
+    await community.getChannel(channelId)!.sendMessage({ text: "hi" });
     await settle();
     expect(recorded.length).toBe(beforeSendCount + 1);
     const privateChannelSend = recorded[beforeSendCount]!;
     const privateChannelPubkey = privateChannelSend.event.pubkey;
 
     // An invite mint, refresh (against the still-live invite, WR-06), then revoke.
-    const invite = await community.createInvite({ base: "https://example.com/join" });
+    const invite = await community.admin.createInvite({ base: "https://example.com/join" });
     await settle();
     await community.refreshInviteBundles([invite]);
     await settle();
-    await community.revokeInvite(invite);
+    await community.admin.revokeInvite(invite);
     await settle();
     // The one NIP-59 Direct-Invite grant (D-16/D-17 exception).
-    await community.grantChannelAccess(channelId, memberPubkey);
+    await community.admin.grantChannelAccess(channelId, memberPubkey);
     await settle();
     // A channel rotation.
-    await community.rotateChannel(channelId, { keep: [pubkey] });
+    await community.admin.rotateChannel(channelId, { keep: [pubkey] });
     await settle();
     // refound() LAST (WR-06): rolls the epoch and adopts new key state, so
     // anything after it would be operating on a different epoch than the rest
@@ -4590,7 +4807,7 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     // publish (via channelRekeys), the compaction publish, and the snapshot
     // publish. A single PUB_AUTH_URL relay gives majorityThreshold = ceil((1+1)/2)
     // = 1, which the fixture's okAll ack clears.
-    await community.refound({ keep: [pubkey], channelRekeys: [{ channelId, keep: [pubkey] }] });
+    await community.admin.refound({ keep: [pubkey], channelRekeys: [{ channelId, keep: [pubkey] }] });
     await settle();
 
     // Anti-vacuity: a scenario that silently published nothing cannot pass.
@@ -4688,7 +4905,7 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
     await settle();
 
-    const channelId = await community.createChannel("secret", { private: true });
+    const channelId = await community.admin.createChannel("secret", { private: true });
     await settle();
 
     // Mutate the engine's key state to a DIFFERENT community root the moment
@@ -4713,7 +4930,7 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
 
     const beforeCount = recorded.length;
     try {
-      await community.rotateChannel(channelId, { keep: [pubkey] });
+      await community.admin.rotateChannel(channelId, { keep: [pubkey] });
       await settle();
     } finally {
       encryptStub.restore();
@@ -4739,6 +4956,7 @@ describe("terminal dissolution", () => {
     const pubkey = await signer.getPublicKey();
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const storage = memoryStorage();
+    const envelopes = testEnvelopes();
     const pool = fakePool();
     const published = spy(pool, "publish");
     let subscriptions = 0;
@@ -4754,6 +4972,7 @@ describe("terminal dissolution", () => {
     const community = new ConcordCommunity({
       material: genesis.material,
       storage,
+      envelopeDatabaseFactory: envelopes.factory,
       signer,
       pubkey,
       pool,
@@ -4769,32 +4988,35 @@ describe("terminal dissolution", () => {
       await community.start();
       await settle();
       const channel = community.state$.value.channels[0].channel_id;
-      const id = await community.sendEvent(channel, { kind: 9, content: "past message", tags: [], created_at: 0 });
-      const message = await community.channelStore(channel).getEvent(id);
+      const handle = community.getChannel(channel)!;
+      const id = await handle.sendEvent({ kind: 9, content: "past message", tags: [], created_at: 0 });
+      const message = await community.getChannel(channel)!.findRumor(id);
       expect(message).toBeDefined();
-      await community.dissolve();
+      await community.admin.dissolve();
       expect(community.state$.value.dissolved).toBe(true);
       expect(stopped).toBe(subscriptions);
       const before = published.calls.length;
-      await expect(community.rotateChannel(channel, { keep: [] })).rejects.toThrow("dissolved");
-      await expect(community.sendMessage(channel, "after death")).rejects.toThrow("dissolved");
+      await expect(community.admin.rotateChannel(channel, { keep: [] })).rejects.toThrow("dissolved");
+      await expect(community.messaging.sendMessage(channel, "after death")).rejects.toThrow("dissolved");
       await expect(community.admin.editMetadata({ name: "after death" })).rejects.toThrow("dissolved");
       await expect(
-        community.sendEvent(channel, { kind: 5, content: "", tags: [["e", "ab".repeat(32)]], created_at: 0 }),
+        handle.sendEvent({ kind: 5, content: "", tags: [["e", "ab".repeat(32)]], created_at: 0 }),
       ).rejects.toThrow("dissolved");
       expect(published.calls.length).toBe(before);
-      await community.deleteMessage(channel, message!);
+      await handle.deleteMessage(message!);
       expect(published.calls.length).toBe(before + 1);
-      // Removing the cached rumor cannot unseal the engine.
-      const stores =
-        (community as unknown as { stores: Map<string, { removeByFilters(filters: Filter[]): unknown }> }).stores;
-      stores.get("dissolved")!.removeByFilters([{}]);
+      // The relay cache is disposable; the verified envelope must survive it.
+      const proof = await envelopes.rows(community, "dissolved");
+      expect(proof).toHaveLength(1);
+      store.remove(proof[0].wrapId);
+      expect(store.getEvent(proof[0].wrapId)).toBeUndefined();
       await settle();
       expect(community.state$.value.dissolved).toBe(true);
-      await expect(community.sendMessage(channel, "refold race")).rejects.toThrow("dissolved");
+      await expect(community.messaging.sendMessage(channel, "refold race")).rejects.toThrow("dissolved");
       restarted = new ConcordCommunity({
         material: genesis.material,
         storage,
+        envelopeDatabaseFactory: envelopes.factory,
         signer,
         pubkey,
         pool,
@@ -4845,6 +5067,7 @@ describe("terminal dissolution", () => {
         await DissolutionFactory.create(genesis.material.community_id),
         { plaintext: true },
       );
+      await community.start();
       let release!: () => void;
       let entered!: () => void;
       const waiting = new Promise<void>((resolve) => entered = resolve);
@@ -4858,10 +5081,11 @@ describe("terminal dissolution", () => {
       const published = spy(pool, "publish");
       try {
         const pending = rotate
-          ? community.rotateChannel("ab".repeat(32), { keep: [pubkey] })
+          ? community.admin.rotateChannel("ab".repeat(32), { keep: [pubkey] })
           : community.publishToPlane({ plane: "guestbook" }, { kind: 1, tags: [], content: "racing" });
         await waiting;
-        await (community as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(tombstone.wrap);
+        community.deliver(tombstone.wrap);
+        await waitFor(() => community.state$.value.dissolved);
         release();
         await expect(pending).rejects.toThrow("dissolved");
         expect(published.calls.length).toBe(0);
@@ -4902,7 +5126,6 @@ it("dissolution cancels an epoch commit while persistence is awaiting", async ()
     },
   });
   const keys = deriveConcordKeys(genesis.material, []);
-  const next = rollForward(keys, generateSecretKey(), 1, pubkey, []);
   const { wrapForTarget } = await import("../src/helpers/keys.ts");
   const { DissolutionFactory } = await import("../src/factories/control.ts");
   const { wrap } = await wrapForTarget(
@@ -4913,16 +5136,25 @@ it("dissolution cancels an epoch commit while persistence is awaiting", async ()
     { plaintext: true },
   );
   try {
-    const pending = (community as unknown as { adoptRefounding(keys: ConcordKeys): Promise<boolean> }).adoptRefounding(
-      next,
-    );
+    await community.start();
+    for (const draft of genesis.controlRumors) await community.offer({ plane: "control" }, draft);
+    const state = community.state$.value;
+    const plan = await buildRefounding(keys, signer, {
+      state,
+      self: pubkey,
+      recipients: [pubkey],
+      heads: [...state.controlVerification?.heads.values() ?? []].map(({ edition }) => edition),
+      channels: state.channels,
+    });
+    for (const rekey of plan.rekeyWraps) community.deliver(rekey);
     await waiting;
-    await (community as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(wrap);
+    community.deliver(wrap);
+    await waitFor(() => community.state$.value.dissolved);
     release();
-    expect(await pending).toBe(false);
+    await community.drain();
     expect(community.material.community_root).toBe(genesis.material.community_root);
     expect(community.epoch$.value).toBe(0);
-    expect(writes).toEqual([next.material.community_root, genesis.material.community_root]);
+    expect(writes).toEqual([plan.next.material.community_root, genesis.material.community_root]);
     expect(community.state$.value.dissolved).toBe(true);
   } finally {
     release();
@@ -4963,11 +5195,13 @@ it("live receive and low-level publishing enforce plane policy and byte caps", a
     content: nip44.encrypt("x".repeat(65536), keys.guestbook.convKey),
   }, keys.guestbook.sk);
   try {
+    await community.start();
     for (const event of [wrong, oversized]) {
-      await (community as unknown as { onWrap(e: NostrEvent): Promise<void> }).onWrap(event);
+      community.deliver(event);
+      await settle();
       expect(store.hasEvent(event.id)).toBe(false);
     }
-    expect(community.guestbookStore.getTimeline([{}])).toEqual([]);
+    expect(await community.evidence(`guestbook@${community.epoch$.value}`)).toEqual([]);
     await expect(
       community.publishToPlane({ plane: "guestbook" }, { kind: 1, tags: [], content: "wrong" }, { plaintext: true }),
     ).rejects.toThrow("invalid seal type");

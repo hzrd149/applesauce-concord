@@ -3,6 +3,7 @@ import type { SyncScheduler } from "./scheduler.ts";
 import {
   streamAuthorBatch,
   type StreamBatch,
+  type StreamRouteOutcome,
   type StreamSyncContext,
   SyncIngressOverflow,
   SyncStreamError,
@@ -241,14 +242,20 @@ export class DataSync {
               if (jobSignal.aborted) stop();
               return () => jobSignal.removeEventListener("abort", stop);
             },
-            route: (plane, decoded, report) => {
+            route: async (plane, decoded, report, wire) => {
               this.check(author, info);
               controller.signal.throwIfAborted();
               if (base.alive?.() === false) throw cancelled();
-              return base.route(plane, decoded, report);
+              let outcome: StreamRouteOutcome = "unclassified";
+              await base.route(plane, decoded, (reported) => outcome = reported, wire);
+              // A physical write can finish after the community has sealed or
+              // disposed. Do not acknowledge it as active retained coverage.
+              report?.(base.alive?.() === false ? "unclassified" : outcome);
             },
           };
-          const batch = await streamAuthorBatch(ctx, [author], new Map([[author, info]]));
+          const batch = await streamAuthorBatch(ctx, [author], new Map([[author, info]]), {
+            requireAcknowledgment: true,
+          });
           if (!ctx.alive!() || !this.isCurrent(author, info)) {
             batch.complete = false;
             batch.cancelled = true;

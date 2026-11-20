@@ -4,7 +4,7 @@
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { BehaviorSubject, Subject } from "rxjs";
+import { BehaviorSubject, map, merge, Subject } from "rxjs";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { Debugger } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
@@ -133,17 +133,15 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
     diagnostics: sink,
     self: SELF,
     state: () => state$.value,
-    state$,
     phase: () => live.phase,
-    phase$,
-    materialChanged$,
+    updates$: merge(state$, phase$, materialChanged$),
     canWrite: () => live.canWrite,
     pinList: () =>
       live.head === undefined || !live.readable ? { available: false } : { available: true, entries: live.entries },
     // A real Control Plane keeps serving a deleted channel's head and list, so the fake serves them regardless.
     headHash: () => live.head,
     headContent: () => options.headContent ?? JSON.stringify({ entries: live.entries }),
-    channelInputs: () => inputs$,
+    channelInputs: () => inputs$.pipe(map((rumors) => ({ rumors, complete: true }))),
     verify: (entry, channelId) => verifyPinEntry(entry, channelId),
     privateChannelKey: () => options.sealKey,
     channelKeyEpochs: () => live.keyEpochs,
@@ -492,8 +490,7 @@ describe("PinMaintainer upkeep", () => {
     }
   });
 
-  // Non-vacuity: remove the live-channel conjunct from eligible and let plan() treat a missing channel as a public one.
-  // The armed duty then fires on the still-served head and publishes, so the no-publication assertion fails.
+  // Keeping the stale watch and bypassing the live-channel checks must leave the duty armed on the still-served head.
   it("a channel deleted while armed is not maintained", async () => {
     const doomed = await pinned("doomed");
     const keep = await pinned("keep");

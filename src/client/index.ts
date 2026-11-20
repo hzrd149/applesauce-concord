@@ -22,15 +22,17 @@
 export { StreamSigners, type StreamSignersOptions } from "./runtime/auth.ts";
 /** Key/value storage for membership material and recovery records, with memory and `localStorage` stores. */
 export * as KeyValue from "./storage/key-value/index.ts";
-/** Per-plane rumor databases, with the browser IndexedDB factory. */
-export * as Databases from "./storage/databases/index.ts";
+/** Account- and community-scoped envelope databases and scoped readers. */
+export * as Envelopes from "./storage/envelopes/index.ts";
 /** Composer draft persistence, with memory, key/value, IndexedDB and SQLite stores. */
 export * as Drafts from "./storage/drafts/index.ts";
 /** Media upload for attachments and community images. */
 export * as Media from "./storage/media/index.ts";
 // Export types referenced by public options explicitly for `deno doc`;
 // namespace exports alone do not make them public. No runtime exports are added.
-export type { ConcordDatabaseFactory, ConcordRumorStore } from "./storage/databases/factory.ts";
+export type { ConcordEnvelopeDatabase, ConcordEnvelopeDatabaseFactory } from "./storage/envelopes/database.ts";
+export type { ConcordEnvelopePartition } from "./storage/envelopes/store.ts";
+export type { ConcordCommunityView } from "./state/authority.ts";
 export type { ConcordStorage } from "./storage/key-value/storage.ts";
 export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "./storage/media/uploader.ts";
 export type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "./storage/media/store.ts";
@@ -64,10 +66,26 @@ export {
 } from "./sync/channel-sync.ts";
 export type { ConcordDirectInvites, ConcordGiftWrapReceiverOptions } from "./invites/direct-invites.ts";
 export * from "./invites/invite-manager.ts";
-export * from "./channels/private-channel.ts";
+export {
+  type ChannelKeyChangeProof,
+  ConcordPrivateChannel,
+  type ConcordPrivateChannelOptions,
+  type PrivateChannelDrain,
+  type PrivateChannelKeyCommit,
+  type PrivateChannelRemoval,
+  type PrivateChannelWriterChat,
+} from "./channels/private-channel.ts";
 export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
+export type { ChannelWindow, ChannelWindowOptions } from "./channels/envelope-timeline.ts";
 export { ConcordChannelDraft, type ConcordDraftSender } from "./channels/drafts.ts";
-export * from "./administration/admin.ts";
+export {
+  ConcordCommunityAdmin,
+  ConcordCommunityAdminInvites,
+  type ConcordCommunityAdminOptions,
+  type CreateChannelOptions,
+  type EditionGuard,
+  type EditionHead,
+} from "./administration/admin.ts";
 export * from "./community.ts";
 export * from "./administration/refounding.ts";
 // Only rotation types are public; rotation and revocation runtime helpers stay internal.
@@ -75,6 +93,7 @@ export type { RotationDiagnostic, RotationDiagnosticReason } from "./administrat
 /** Thrown when no relay accepts a required stage; `RequiredPublishError` is the base class for required-acknowledgment
  *  publication failures and `InviteRevocationPublishError` is its invite-revocation subclass; catch with `instanceof`. */
 export { InviteRevocationPublishError, RequiredPublishError } from "./invites/revocation.ts";
+export { PublishedLocalEchoError } from "./runtime/publisher.ts";
 /** Thrown when a join cannot authenticate the delivered root, or a bundle would move a held Community's base (CORD-05 §1). */
 export {
   bundleMatchesHeld,

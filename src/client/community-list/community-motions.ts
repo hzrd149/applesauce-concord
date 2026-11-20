@@ -9,7 +9,8 @@
 
 import { JOIN_LEAVE_KIND, JOIN_VERB } from "../../helpers/guestbook.ts";
 import { rumorMs } from "../../helpers/stream.ts";
-import type { ConcordRumorStore } from "../storage/databases/factory.ts";
+import type { Rumor } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
 
 /** Per-community Join/Leave chains, each bound to the client lifecycle it was called in. */
 export class CommunityMotions {
@@ -60,11 +61,11 @@ export class CommunityMotions {
  * has none, and otherwise (nothing held, or a Leave) `fallback`, this call's acceptance (CORD-05 §1 echo).
  */
 export async function heldJoinAttribution(
-  guestbook: ConcordRumorStore,
+  readGuestbook: (filters: Filter[]) => Promise<Rumor[]>,
   pubkey: string,
   fallback?: { creator: string; label?: string },
 ): Promise<{ creator: string; label?: string } | undefined> {
-  const own = await guestbook.getTimeline([{ kinds: [JOIN_LEAVE_KIND], authors: [pubkey] }]);
+  const own = await readGuestbook([{ kinds: [JOIN_LEAVE_KIND], authors: [pubkey] }]);
   const newest = own.reduce<(typeof own)[number] | undefined>((best, rumor) => {
     if (!best) return rumor;
     const order = rumorMs(rumor) - rumorMs(best);

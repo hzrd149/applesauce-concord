@@ -1114,8 +1114,8 @@ export function currentBaseRekeys(material: JoinMaterial, events: Iterable<Decod
 
 /**
  * Fold the rekey blobs at the next-epoch base-rekey address (CORD-06 §2/§3): a
- * complete, AUTHORIZED, continuity-checked root rotation carrying our blob means
- * adopt the complete root/control pair (races converge on the lowest read root); a complete
+ * verified, AUTHORIZED, continuity-checked owner opening may deliver a root/control pair
+ * before other chunks arrive (races converge on the lowest read root); a complete
  * rotation with NO blob for us means we've been removed. Authority is the roster
  * (`isAuthorized`), never key possession. Pure over `(keys, signer)`; the caller
  * decides what to do with the outcome. Requires a NIP-44 signer. Optional
@@ -1207,6 +1207,7 @@ export async function readRekey(
       retained,
       canRemoveSelf,
       verifyVac,
+      positiveWithoutComplete: (rotator) => rotator === keys.material.owner,
       validRecipients: roster?.everyone
         ? (set) => {
           if (set.rotator === roster.material.owner) return true;
@@ -1330,6 +1331,8 @@ interface ScopedHeld {
   heldKey: Uint8Array;
   /** Present only for base-form validation (CORD-06 §1; CORD-02 §5). */
   communityId?: Uint8Array;
+  /** CORD-06 §2: an authorized owner delivery may advance on its opening chunk alone. */
+  positiveWithoutComplete?: (rotator: string) => boolean;
   /**
    * Whether `rotator` is authorized to remove US specifically (CORD-04: holds the
    * bit AND strictly outranks us). Gates ONLY the `removed` outcome, never
@@ -1386,7 +1389,7 @@ function rekeyPublicationSecond(ms: number): number | undefined {
 }
 
 /**
- * Resolve authorized, complete, continuous next-epoch rotations (CORD-06 §2/§3).
+ * Resolve authorized, continuous next-epoch rotations (CORD-06 §2/§3).
  * The lowest decryptable key wins only when no opaque competitor prevents ranking.
  * A decrypt failure is keep-evidence: defer, never infer removal. With no
  * decryptable candidates, genuine no-blob exclusion requires `canRemoveSelf`.
@@ -1411,8 +1414,23 @@ async function readRekeyScoped(
     diagnostics.push({ candidateId: event.wrapId, status: "rejected", reason: "malformed" });
     return [];
   });
-  const rotations = [];
-  for (const set of groupRotations(parsed)) {
+  // Positive owner openings are evaluated by signed generation. Rows can
+  // share a chunk index: retain the full set of their recipient blobs.
+  const signedGenerations = new Map<number, typeof parsed>();
+  const ordinary = parsed.filter((chunk) => {
+    if (!held.positiveWithoutComplete?.(chunk.rotator)) return true;
+    let generation = signedGenerations.get(chunk.ms);
+    if (!generation) signedGenerations.set(chunk.ms, generation = []);
+    generation.push(chunk);
+    return false;
+  });
+  const rotations: { set: RekeyRotationSet; signed?: typeof parsed }[] = [];
+  for (
+    const { set, signed } of [
+      ...groupRotations(ordinary).map((set) => ({ set, signed: undefined })),
+      ...[...signedGenerations.values()].flatMap((signed) => groupRotations(signed).map((set) => ({ set, signed }))),
+    ]
+  ) {
     if (!isAuthorized(set.rotator)) {
       diagnostics.push({ candidateId: set.candidateId, status: "rejected", reason: "unauthorized" });
       continue;
@@ -1421,7 +1439,7 @@ async function readRekeyScoped(
       diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "inconsistent" });
       continue;
     }
-    if (!set.complete) {
+    if (!set.complete && !held.positiveWithoutComplete?.(set.rotator)) {
       diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "incomplete" });
       continue;
     }
@@ -1456,7 +1474,7 @@ async function readRekeyScoped(
       });
       continue;
     }
-    rotations.push(set);
+    rotations.push({ set, signed });
   }
   const withDiagnostics = <T extends object>(outcome: T): T & { diagnostics?: RekeyCandidateDiagnostic[] } => {
     const unique = [
@@ -1475,10 +1493,29 @@ async function readRekeyScoped(
   const noBlobRotators: string[] = []; // genuinely excluded from these sets — removal candidates
   let decryptThrew = false; // a blob at OUR locator decrypted-threw: positive keep-evidence, defer removal (D-06)
 
-  for (const set of rotations) {
-    if (!set.complete) continue;
-    const blob = findBlob(set, rekeyLocator(set.rotator, self, held.scopeIdHex, set.newEpoch));
-    if (!blob) {
+  for (const { set, signed } of rotations) {
+    const locator = rekeyLocator(set.rotator, self, held.scopeIdHex, set.newEpoch);
+    const sightings = signed &&
+      new Set(
+        signed.flatMap((chunk) =>
+          chunk.rotator === set.rotator && chunk.prevCommit === set.prevCommit
+            ? chunk.blobs.filter((blob) => blob.locator === locator).map((blob) => blob.wrapped)
+            : []
+        ),
+      );
+    if (sightings && sightings.size > 1) {
+      decryptThrew = true;
+      diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "inconsistent" });
+      continue;
+    }
+    const cipher = sightings ? sightings.values().next().value : findBlob(set, locator)?.wrapped;
+    if (!cipher) {
+      // CORD-06 §2: a single opening can advance an authorized holder, but
+      // no absence verdict exists before the full chunk set is present.
+      if (!set.complete) {
+        diagnostics.push({ candidateId: set.candidateId, status: "parked", reason: "incomplete" });
+        continue;
+      }
       // No blob for us anywhere in this complete authorized+continuity set: a
       // competing fork we cannot rank, and — if it turns out to be the only
       // kind of set in play — the classic removal case.
@@ -1487,7 +1524,7 @@ async function readRekeyScoped(
     }
     let plain: string;
     try {
-      plain = await signer.nip44!.decrypt(set.rotator, blob.wrapped);
+      plain = await signer.nip44!.decrypt(set.rotator, cipher);
     } catch {
       // A signer rejection is opaque keep-evidence, never absence (CORD-06 §2).
       decryptThrew = true;

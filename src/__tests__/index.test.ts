@@ -11,10 +11,21 @@ import * as factories from "../factories/index.ts";
 import * as casts from "../casts/index.ts";
 import * as client from "../client/index.ts";
 import type { ConcordMemberships, ConcordPlaneSyncCoverage, ConcordPurgeScheduleOptions } from "../client/index.ts";
-import type { ConcordDatabaseFactory as RootDatabaseFactory } from "../index.ts";
-import type { ConcordDatabaseFactory } from "../client/index.ts";
+import type { ConcordEnvelopeDatabaseFactory as RootEnvelopeDatabaseFactory } from "../index.ts";
+import type { ConcordEnvelopeDatabaseFactory } from "../client/index.ts";
 
 describe("concord exports", () => {
+  it("exposes pin and private leave operations only on channel handles", () => {
+    const community = client.ConcordCommunity.prototype;
+    for (const name of ["pinList", "pins", "pins$", "setPins", "leaveChannel"]) {
+      expect(name in community).toBe(false);
+    }
+    const channel = client.ConcordChannel.prototype;
+    for (const method of [channel.pinList, channel.getPins, channel.observePins, channel.setPins, channel.leave]) {
+      expect(typeof method).toBe("function");
+    }
+    expect(typeof community.channelTimeline).toBe("function");
+  });
   it("exposes finite plane coverage without exporting internal synchronization engines", () => {
     const coverage: ConcordPlaneSyncCoverage = {
       author: "stream",
@@ -37,21 +48,41 @@ describe("concord exports", () => {
       "createMemoryMediaStoreFactory",
     ]);
   });
-  it("exports the database factory type through root and client barrels", () => {
-    const factory: ConcordDatabaseFactory = () => undefined;
-    const rootFactory: RootDatabaseFactory = factory;
-    expect(rootFactory("community", "control")).toBeUndefined();
+  it("exports the envelope database factory type through root and client barrels", async () => {
+    const factory: ConcordEnvelopeDatabaseFactory = client.Envelopes.createMemoryEnvelopeDatabaseFactory();
+    const rootFactory: RootEnvelopeDatabaseFactory = factory;
+    const database = rootFactory("account", "community");
+    try {
+      expect((await database.communityState()).state).toBe("open");
+    } finally {
+      await database.close();
+    }
   });
-  it("exposes standalone channel input storage through the Databases namespace only", () => {
-    expect(Object.keys(client.Databases).sort()).toEqual([
-      "createChannelInputStorage",
-      "createIndexedDBDatabaseFactory",
+  it("exposes scoped envelope persistence through the Envelopes namespace only", () => {
+    expect(Object.keys(client.Envelopes).sort()).toEqual([
+      "ConcordEnvelopePartition",
+      "ConcordEnvelopeStore",
+      "EnvelopeConflictError",
+      "EnvelopeOperationError",
+      "EnvelopeOperationUnknownError",
+      "EnvelopePageBudgetError",
+      "IndexedDBEnvelopeDatabase",
+      "MemoryEnvelopeDatabase",
+      "SqliteEnvelopeDatabase",
+      "StaleEnvelopeCursorError",
+      "StalePartitionLeaseError",
+      "createIndexedDBEnvelopeDatabaseFactory",
+      "createMemoryEnvelopeDatabaseFactory",
+      "createSqliteEnvelopeDatabaseFactory",
     ]);
-    expect(root.Databases.createChannelInputStorage).toBe(client.Databases.createChannelInputStorage);
-    expect("createChannelInputStorage" in root).toBe(false);
-    expect("createChannelInputStorage" in client).toBe(false);
+    expect(root.Envelopes.createMemoryEnvelopeDatabaseFactory).toBe(
+      client.Envelopes.createMemoryEnvelopeDatabaseFactory,
+    );
+    expect("Databases" in root).toBe(false);
+    expect("Databases" in client).toBe(false);
+    expect("createMemoryEnvelopeDatabaseFactory" in client).toBe(false);
   });
-  it("root barrel exports exactly its 55 pinned symbols", () => {
+  it("root barrel exports exactly its pinned symbols", () => {
     expect(Object.keys(root).sort()).toEqual([
       "ADMIN_PERMS",
       "BanMembersError",
@@ -75,8 +106,8 @@ describe("concord exports", () => {
       "ConcordCommunityListSync",
       "ConcordInviteManager",
       "ConcordPrivateChannel",
-      "Databases",
       "Drafts",
+      "Envelopes",
       "Factories",
       "HeldCommunityMismatchError",
       "Helpers",
@@ -88,6 +119,7 @@ describe("concord exports", () => {
       "Operations",
       "PERM",
       "PinListNotReadyError",
+      "PublishedLocalEchoError",
       "RefoundingPublicationError",
       "RequiredPublishError",
       "StreamSigners",
@@ -467,7 +499,7 @@ describe("concord exports", () => {
 
   // Rotation and revocation internals stay unexported (only the revocation error class is public). Receive validation and
   // publication evidence are deliberate public consumer contracts.
-  it("client barrel exports exactly its 47 pinned symbols", () => {
+  it("client barrel exports exactly its pinned symbols", () => {
     expect(Object.keys(client).sort()).toEqual([
       "BanMembersError",
       "BanlistHeadChangedError",
@@ -489,8 +521,8 @@ describe("concord exports", () => {
       "ConcordCommunityListSync",
       "ConcordInviteManager",
       "ConcordPrivateChannel",
-      "Databases",
       "Drafts",
+      "Envelopes",
       "HeldCommunityMismatchError",
       "InviteRevocationPublishError",
       "KeyValue",
@@ -498,6 +530,7 @@ describe("concord exports", () => {
       "MessageAlreadyExpiredError",
       "MissingChannelKeyError",
       "PinListNotReadyError",
+      "PublishedLocalEchoError",
       "RefoundingPublicationError",
       "RequiredPublishError",
       "StreamSigners",
@@ -546,8 +579,8 @@ describe("concord exports", () => {
         "BanlistHeadChangedError",
       ] as const
     ) {
-      expect(typeof client[name]).toBe("function");
-      expect(typeof root[name]).toBe("function");
+      expect(typeof Reflect.get(client, name)).toBe("function");
+      expect(typeof Reflect.get(root, name)).toBe("function");
     }
     expect(Object.keys(client)).not.toContain("BanlistWriter");
     expect(Object.keys(root)).not.toContain("BanlistWriter");

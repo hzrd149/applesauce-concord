@@ -31,10 +31,11 @@ The constructor does no network or storage I/O. Only `signer` is required.
 
 - `signer`: the user's signer. It needs NIP-44 to save the Community List and follow Refoundings.
 - `pool` (default: a client-owned `RelayPool`): every subscription and publish goes through it.
-- `eventStore` (default: a new `EventStore` wired to the pool): the shared store for gift wraps and the user's lists.
-- `storage` (default `KeyValue.defaultStorage()`): key/value store for memberships, recovery and cached message sources.
-  Use durable storage with a durable message database. See [Storage](./storage).
-- `databaseFactory` (default: in memory): per-plane databases for decrypted messages. See [Storage](./storage).
+- `eventStore` (default: a new `EventStore` wired to the pool): the shared SDK store for the user's lists and relay
+  coordination, not a Chat cache.
+- `storage` (default `KeyValue.defaultStorage()`): key/value store for memberships and recovery.
+- `envelopeDatabaseFactory` (default: in memory): verified signed evidence and Chat history scoped to an account and
+  community. Use durable key/value storage with a durable envelope database. See [Storage](./storage).
 - `uploader` (default: none): encrypts and uploads files. Needed for attachments and community images.
 - `draftStore` (default: in memory): keeps composer drafts and their attachments across reloads. See
   [Drafts](./messaging#drafts).
@@ -88,7 +89,7 @@ Good to know:
   engines, so fetch them again with `getCommunity`.
 - `dispose()`: stops for good and releases everything. Create a new client afterwards.
 - `using`: clients, communities and private channels support `Symbol.dispose`, so a `using` declaration disposes them.
-- `community.drain()` and private-channel `drain()`: after `dispose()`, await admitted writes before deleting
+- `community.drain(deadline)` and private-channel `drain()`: after `dispose()`, await admitted writes before deleting
   app-managed database partitions.
 - `schedulePurge()`: opt-in periodic removal of expired messages on every community. See [Messaging](./messaging).
 
@@ -153,12 +154,18 @@ A leave on another device removes the community here; a join that has not been p
 written by other Concord clients are kept. `memberships$` is the read surface. The older `communityList$` cast exists
 only to import a legacy list.
 
+Relay copies synchronize the oldest and current key snapshots. Intermediate keys stay on the device that learned them;
+another device can recover available history from the oldest snapshot without delaying its current reads.
+
 ## The community engine
 
 Each joined community runs as a `ConcordCommunity`. The client creates and starts it; you get it from
 `createNewCommunity`, the join methods and `getCommunity`.
 
 ### Read community state
+
+- `view$`: material, folded state and channel routes from one revision.
+- `usable$` and `authoritative$`: current data can be usable before durable authority is settled.
 
 - `metadata$`: name, description, relays, icon, banner.
 - `channels$`: stable channel objects for the live channels. See [Messaging](./messaging).
@@ -173,7 +180,7 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `state$`: the whole folded state. Prefer the streams above, which emit only when their part changes.
 - `material`: the current key material. It changes on each Refounding, so read it fresh.
 - `communityId`: a stable id that survives Refoundings.
-- `controlStore`, `guestbookStore`, `channelStore(id)`: raw rumor stores, for inspection rather than rendering.
+- `getChannel(id)`: a stable handle for a listed channel, with bounded message windows and live-only signals.
 
 ### Status
 
@@ -187,16 +194,27 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 
 The client does not retry an engine in `"error"`. Show `error$` and offer a retry that calls `community.start()`.
 
+For Control or Dissolution sends without a required relay acknowledgment, a local echo failure can occur after dispatch.
+`PublishedLocalEchoError` specifically means a relay accepted the event but the local echo failed.
+
 ### Act
 
 Each action is covered on its own page:
 
-- **Messaging:** `sendMessage`, `replyToThread`, `react`, `editMessage`, `deleteMessage`. See [Messaging](./messaging).
-- **Pins:** `setPins`. See [Pins](./pins).
+- **Messaging:** use a channel handle to send, reply, react, edit, and delete messages, or `community.messaging` to act
+  by channel ID. See [Messaging](./messaging).
+- **Pins:** use the channel handle to read, observe, or replace a Pin List. See [Pins](./pins).
+- **Leaving a private channel:** use `channel.leave()` to drop this device's access without leaving the community.
 - **Administration:** `community.admin` holds every action that needs authority: metadata, channels, roles, kick, ban,
   rekeys, Refounding and dissolution. See [Administration](./admin).
-- **Invites:** `createInvite`, `revokeInvite`, `grantChannelAccess`. See [Invites](./invites).
+- **Invites:** use `community.admin` to create or revoke links and `channel.grantAccess(member)` to deliver a private
+  channel key. See [Invites](./invites).
 - **Keys:** `receiveChannelKeys(keys)` merges private-channel keys delivered out of band.
+
+If you used the older flat API, get the handle once with `community.getChannel(channelId)` and call
+`channel.getPins(options)`, `channel.observePins(options)`, `channel.pinList()`, `channel.setPins(entries)` or
+`channel.leave()` in place of the corresponding community methods. `community.channelTimeline(channelId, filters)` is
+still supported for custom message projections.
 
 ### Check authority
 

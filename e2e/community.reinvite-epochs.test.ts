@@ -3,25 +3,26 @@ import { it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
 import { EventMemory, EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import type { Filter } from "applesauce-core/helpers/filter";
+import { type Filter, matchFilter } from "applesauce-core/helpers/filter";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
-import { ChatMessageFactory } from "applesauce-common/factories";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
-import { BehaviorSubject, defer, filter, finalize, from, map, Subject } from "rxjs";
+import { BehaviorSubject, defer, filter, finalize, from, map, Subject, tap } from "rxjs";
 
 import { ConcordClient } from "../src/client/client.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
 import { readMirrorDocument } from "../src/client/community-list/mirror.ts";
 import { settle } from "../src/client/__tests__/settle.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { JOIN_LEAVE_KIND } from "../src/helpers/guestbook.ts";
 import { buildInviteBundle } from "../src/helpers/invite-bundle.ts";
 import { deriveConcordKeys } from "../src/helpers/keys.ts";
 import { parseRekey, rekeyLocator, ROOT_SCOPE_HEX } from "../src/helpers/rekey.ts";
-import { bindToChannel } from "../src/operations/channel.ts";
 import type { InviteBundle } from "../src/types.ts";
+import { channelRumors, signedPlaneFixture } from "./envelope-fixtures.ts";
 
 const RELAY = "wss://reinvite.test/";
 const HISTORY = "epoch 1: before exclusion";
@@ -34,9 +35,28 @@ function transport() {
   const published: NostrEvent[] = [];
   const live = new Subject<NostrEvent>();
   const authors: string[] = [];
+  const blockedChatAuthors = new Set<string>();
+  const returnedChatAuthors = new Set<string>();
+  const trackedChatAuthors = new Set<string>();
+  const readerLiveWraps = new Set<string>();
   let active = 0;
-  let transferred = 0;
-  const read = (filters: Filter[]) => defer(() => from(database.getByFilters(filters)));
+  const read = (reader: boolean, filters: Filter[], known?: (id: string) => boolean) =>
+    defer(() => {
+      if (reader) authors.push(...filters.flatMap((f) => f.authors ?? []));
+      active++;
+      return from(database.getByFilters(filters)).pipe(
+        filter((event) =>
+          !known?.(event.id) && (!reader || event.kind !== 1059 || !blockedChatAuthors.has(event.pubkey))
+        ),
+        map((event) => {
+          if (reader && event.kind === 1059 && trackedChatAuthors.has(event.pubkey)) {
+            returnedChatAuthors.add(event.pubkey);
+          }
+          return event;
+        }),
+        finalize(() => active--),
+      );
+    });
   const poolFor = (reader: boolean) =>
     ({
       status$: new BehaviorSubject({ [RELAY]: { connected: true } }),
@@ -45,33 +65,20 @@ function transport() {
         getSupported: async () => [77],
         getLimitations: async () => null,
         sync: (store: EventStore, f: Filter) =>
-          defer(() => {
-            if (reader) authors.push(...f.authors ?? []);
-            active++;
-            return from(database.getByFilters([f]).filter((event) => !store.hasEvent(event.id))).pipe(
-              map((event) => {
-                // Client startup also syncs Community List fragments; count only the plane-wrap cache here.
-                if (reader && event.kind === 1059) transferred++;
-                return { type: "received" as const, from: url, event };
-              }),
-              finalize(() => active--),
-            );
-          }),
-        request: (filters: Filter[]) => read(filters),
+          read(reader, [f], (id) => store.hasEvent(id)).pipe(
+            map((event) => ({ type: "received" as const, from: url, event })),
+          ),
+        request: (filters: Filter[]) => read(reader, filters),
       }),
-      request: (_relays: string[], filters: Filter | Filter[]) => read(Array.isArray(filters) ? filters : [filters]),
+      request: (_relays: string[], filters: Filter | Filter[]) =>
+        read(reader, Array.isArray(filters) ? filters : [filters]),
       subscription: (_relays: string[], filters: Filter | Filter[]) => {
         const fs = Array.isArray(filters) ? filters : [filters];
         return live.pipe(
-          filter((event) =>
-            fs.some((f) =>
-              (!f.authors || f.authors.includes(event.pubkey)) && (!f.kinds || f.kinds.includes(event.kind)) &&
-              Object.entries(f).every(([key, values]) =>
-                !key.startsWith("#") ||
-                event.tags.some((tag) => tag[0] === key.slice(1) && (values as string[]).includes(tag[1]))
-              )
-            )
-          ),
+          filter((event) => fs.some((f) => matchFilter(f, event))),
+          tap(({ id }) => {
+            if (reader) readerLiveWraps.add(id);
+          }),
         );
       },
       publish: async (relays: string[], event: NostrEvent) => {
@@ -89,16 +96,15 @@ function transport() {
     live,
     authors,
     active: () => active,
-    transferred: () => transferred,
+    blockedChatAuthors,
+    trackedChatAuthors,
+    returnedChatAuthors,
+    readerLiveWraps,
   };
 }
 
 async function say(community: ConcordCommunity, channelId: string, content: string) {
-  await community.publishToPlane(
-    { plane: "channel", channelId },
-    await bindToChannel(channelId, community.material.root_epoch)(await ChatMessageFactory.create(content)),
-    {},
-  );
+  await community.getChannel(channelId)!.sendMessage({ text: content });
 }
 
 /** Drive debounce work without wall-clock sleeps; settle also drains native promise/event-loop work. */
@@ -131,6 +137,7 @@ async function lifecycle(time: FakeTime) {
   const ownerStore = new EventStore();
   const memberStore = new EventStore();
   const storage = memoryStorage();
+  const memberEnvelopes = createMemoryEnvelopeDatabaseFactory();
   const owner = new ConcordCommunity({
     material: { ...genesis.material, root_epoch: 1 },
     signer: ownerSigner,
@@ -143,6 +150,7 @@ async function lifecycle(time: FakeTime) {
   const client = new ConcordClient({
     signer: memberSigner,
     eventStore: memberStore,
+    envelopeDatabaseFactory: memberEnvelopes,
     storage,
     pool: net.pool,
     relays: [RELAY],
@@ -155,33 +163,35 @@ async function lifecycle(time: FakeTime) {
     ownerStore.dispose();
   };
   try {
-    await complete(time, "owner epoch-1 startup", owner.start());
     for (const rumor of genesis.controlRumors) {
-      await complete(
-        time,
-        "publish epoch-1 genesis control",
-        owner.publishToPlane({ plane: "control" }, rumor, { plaintext: true }),
-      );
+      const { wrap } = await signedPlaneFixture(owner.material, ownerSigner, { plane: "control" }, rumor);
+      net.database.add(wrap);
     }
     for (const rumor of genesis.guestbookRumors) {
-      await complete(
-        time,
-        "publish epoch-1 genesis guestbook",
-        owner.publishToPlane({ plane: "guestbook" }, rumor, {}),
-      );
+      const { wrap } = await signedPlaneFixture(owner.material, ownerSigner, { plane: "guestbook" }, rumor);
+      net.database.add(wrap);
     }
+    await complete(time, "owner epoch-1 startup", owner.start());
     await settle();
     await complete(time, "publish epoch-1 history", say(owner, genesis.generalChannelId, HISTORY));
     await complete(time, "member client startup", client.start());
     const beforeJoin = net.published.length;
     const old = await complete(time, "public epoch-1 join", client.joinByBundle(buildInviteBundle(owner.material)));
-    for (const wrap of net.published.slice(beforeJoin)) net.live.next(wrap);
+    const firstGuestbook = deriveConcordKeys(owner.material, []).guestbook;
+    const join = net.published.slice(beforeJoin).find((event) => {
+      if (event.pubkey !== firstGuestbook.pk) return false;
+      const decoded = decodeWrap(event, firstGuestbook.convKey);
+      return decoded?.rumor.pubkey === memberPubkey && decoded.rumor.kind === JOIN_LEAVE_KIND &&
+        decoded.rumor.content === "join";
+    });
+    expect(join, "joining client published a signed Guestbook Join on the owner's epoch-1 plane").toBeDefined();
+    net.live.next(join!);
     await drain(time);
     expect(old.phase$.value).toBe("live");
     expect(old.material.root_epoch).toBe(1);
     expect(owner.state$.value.members.has(memberPubkey)).toBe(true);
     expect(old.state$.value.members.has(memberPubkey)).toBe(true);
-    expect((await old.channelStore(genesis.generalChannelId).getByFilters([{ kinds: [9] }])).map((e) => e.content))
+    expect((await channelRumors(old, genesis.generalChannelId, [{ kinds: [9] }])).map((e) => e.content))
       .toContain(HISTORY);
     // This is the member's independent archive, captured before intentional removal cleanup.
     const saved = structuredClone(old.material);
@@ -189,12 +199,12 @@ async function lifecycle(time: FakeTime) {
     old.disposed$.subscribe(() => oldDisposed = true);
 
     const beforeBan = net.published.length;
-    await complete(time, "owner bans member", owner.banMembers([memberPubkey]));
+    await complete(time, "owner bans member", owner.admin.banMembers([memberPubkey]));
     expect(owner.state$.value.banlist.has(memberPubkey)).toBe(true);
     await complete(
       time,
       "owner refounds epoch 2 excluding member",
-      owner.refound({
+      owner.admin.refound({
         keep: [ownerPubkey],
         exclude: [memberPubkey],
       }),
@@ -218,6 +228,13 @@ async function lifecycle(time: FakeTime) {
     expect(oldDisposed).toBe(true);
     expect(old.phase$.value).toBe("removed");
     expect(old.material.root_epoch).toBe(1);
+    expect(removalWraps.every(({ id }) => net.readerLiveWraps.has(id))).toBe(true);
+    const removedStorage = memberEnvelopes(memberPubkey, owner.communityId);
+    try {
+      expect((await removedStorage.communityState()).state).toBe("erased");
+    } finally {
+      await removedStorage.close();
+    }
     await complete(time, "publish excluded epoch-2 message", say(owner, genesis.generalChannelId, EXCLUDED));
     const excludedWrap = net.published.at(-1)!;
     const epoch1Chat = deriveConcordKeys(saved, owner.state$.value.channels).channels.get(genesis.generalChannelId)!;
@@ -227,9 +244,9 @@ async function lifecycle(time: FakeTime) {
     )!;
     expect(decodeWrap(excludedWrap, epoch2Chat.convKey)?.rumor.content).toBe(EXCLUDED);
 
-    await complete(time, "owner unbans member", owner.unban(memberPubkey));
+    await complete(time, "owner unbans member", owner.admin.unban(memberPubkey));
     expect(owner.state$.value.banlist.has(memberPubkey)).toBe(false);
-    await complete(time, "owner refounds epoch 3", owner.refound({ keep: [ownerPubkey] }));
+    await complete(time, "owner refounds epoch 3", owner.admin.refound({ keep: [ownerPubkey] }));
     expect(owner.material.root_epoch).toBe(3);
     await complete(time, "publish epoch-3 history", say(owner, genesis.generalChannelId, REJOINED));
     const invite = buildInviteBundle(owner.material);
@@ -240,7 +257,7 @@ async function lifecycle(time: FakeTime) {
       owner,
       client,
       memberSigner,
-      memberStore,
+      memberEnvelopes,
       storage,
       saved,
       excludedMaterial,
@@ -269,7 +286,7 @@ async function expectTip(f: Awaited<ReturnType<typeof lifecycle>>, community: Co
   expect(roots.some((root) => root.key === f.excludedMaterial.community_root)).toBe(false);
   const tipChat = deriveConcordKeys(community.material, community.state$.value.channels).channels.get(f.channelId)!;
   expect(decodeWrap(f.excludedWrap, tipChat.convKey)).toBeNull();
-  const contents = (await community.channelStore(f.channelId).getByFilters([{ kinds: [9] }])).map((e) => e.content);
+  const contents = (await channelRumors(community, f.channelId, [{ kinds: [9] }])).map((e) => e.content);
   expect(contents).toContain(REJOINED);
   expect(contents).not.toContain(EXCLUDED);
   if (history) expect(contents).toContain(HISTORY);
@@ -287,9 +304,13 @@ it("reinvite: actual exclusion disposes epoch 1; ordinary public rejoin is epoch
     expect(community).not.toBe(f.old);
     await expectTip(f, community, false);
     // Replaying the real historical no-blob removal cannot remove this fresh epoch-3 engine.
+    f.net.readerLiveWraps.clear();
     for (const wrap of f.removalWraps) f.net.live.next(wrap);
+    f.net.live.next(f.excludedWrap);
     await drain(time);
     await expectTip(f, community, false);
+    expect(f.net.readerLiveWraps.has(f.excludedWrap.id)).toBe(false);
+    expect(f.removalWraps.some(({ id }) => f!.net.readerLiveWraps.has(id))).toBe(false);
     const beforeLive = f.net.published.length;
     await complete(
       time,
@@ -298,7 +319,8 @@ it("reinvite: actual exclusion disposes epoch 1; ordinary public rejoin is epoch
     );
     for (const wrap of f.net.published.slice(beforeLive)) f.net.live.next(wrap);
     await drain(time);
-    expect((await community.channelStore(f.channelId).getByFilters([{ kinds: [9] }])).map((e) => e.content))
+    expect(f.net.readerLiveWraps.has(f.net.published[beforeLive].id)).toBe(true);
+    expect((await channelRumors(community, f.channelId, [{ kinds: [9] }])).map((e) => e.content))
       .toContain("live epoch 3 ordinary rejoin");
   } finally {
     f?.dispose();
@@ -311,6 +333,7 @@ it("reinvite: explicit saved epoch-1 archive plus public epoch-3 bundle survives
   const time = new FakeTime();
   let f: Awaited<ReturnType<typeof lifecycle>> | undefined;
   let restarted: ConcordClient | undefined;
+  let warmStore: EventStore | undefined;
   let coldStore: EventStore | undefined;
   try {
     f = await lifecycle(time);
@@ -334,12 +357,21 @@ it("reinvite: explicit saved epoch-1 archive plus public epoch-3 bundle survives
     expect(f.net.authors).not.toContain(unavailable.guestbook.pk);
     expect(f.net.authors).not.toContain(unavailable.channels.get(f.channelId)!.pk);
 
-    // Warm replay must rebuild plaintext even when negentropy transfers no previously cached wraps.
+    // Warm replay must rebuild plaintext from durable envelopes, with no shared SDK cache or Chat backfill.
+    const { channelId } = f;
+    const chatAuthors = [f.saved, community.material].map((material) =>
+      deriveConcordKeys(material, community.state$.value.channels).channels.get(channelId)!.pk
+    );
+    for (const author of chatAuthors) {
+      f.net.trackedChatAuthors.add(author);
+      f.net.blockedChatAuthors.add(author);
+    }
     f.client.dispose();
-    const transferred = f.net.transferred();
+    warmStore = new EventStore();
     restarted = new ConcordClient({
       signer: f.memberSigner,
-      eventStore: f.memberStore,
+      eventStore: warmStore,
+      envelopeDatabaseFactory: f.memberEnvelopes,
       storage: f.storage,
       pool: f.net.pool,
       relays: [RELAY],
@@ -350,14 +382,16 @@ it("reinvite: explicit saved epoch-1 archive plus public epoch-3 bundle survives
     f.client = restarted;
     const warm = restarted.getCommunity(f.owner.communityId)!;
     await expectTip(f, warm, true);
-    expect(f.net.transferred()).toBe(transferred);
+    expect([...f.net.returnedChatAuthors]).toEqual([]);
     restarted.dispose();
 
-    // Fresh wrap cache + the same public-client durable mirror: no hand-seeded engine or private mutation.
+    // Fresh envelope and SDK caches + the same public-client mirror: fetch real signed Chat from both held roots.
+    f.net.blockedChatAuthors.clear();
     coldStore = new EventStore();
     restarted = new ConcordClient({
       signer: f.memberSigner,
       eventStore: coldStore,
+      envelopeDatabaseFactory: createMemoryEnvelopeDatabaseFactory(),
       storage: f.storage,
       pool: f.net.pool,
       relays: [RELAY],
@@ -368,15 +402,18 @@ it("reinvite: explicit saved epoch-1 archive plus public epoch-3 bundle survives
     f.client = restarted;
     const cold = restarted.getCommunity(f.owner.communityId)!;
     await expectTip(f, cold, true);
-    expect(f.net.transferred()).toBeGreaterThan(transferred);
+    expect([...f.net.returnedChatAuthors].sort()).toEqual([...chatAuthors].sort());
     const beforeRemovalReplay = await readMirrorDocument(f.storage, await f.memberSigner.getPublicKey());
     expect(beforeRemovalReplay).toBeDefined();
     const beforeEntry = beforeRemovalReplay!.entries.find((entry) => entry.community_id === f!.owner.communityId);
     expect(beforeEntry).toBeDefined();
     expect(beforeEntry!.current.root_epoch).toBe(3);
+    f.net.readerLiveWraps.clear();
     for (const wrap of f.removalWraps) f.net.live.next(wrap);
+    f.net.live.next(f.excludedWrap);
     await drain(time);
     await expectTip(f, cold, true);
+    expect(f.net.readerLiveWraps.has(f.excludedWrap.id)).toBe(false);
     const afterRemovalReplay = await readMirrorDocument(f.storage, await f.memberSigner.getPublicKey());
     expect(afterRemovalReplay).toBeDefined();
     const afterEntry = afterRemovalReplay!.entries.find((entry) => entry.community_id === f!.owner.communityId);
@@ -392,11 +429,13 @@ it("reinvite: explicit saved epoch-1 archive plus public epoch-3 bundle survives
     for (const wrap of f.net.published.slice(beforeLive)) f.net.live.next(wrap);
     await drain(time);
     await expectTip(f, cold, true);
-    expect((await cold.channelStore(f.channelId).getByFilters([{ kinds: [9] }])).map((e) => e.content))
+    expect(f.net.readerLiveWraps.has(f.net.published[beforeLive].id)).toBe(true);
+    expect((await channelRumors(cold, f.channelId, [{ kinds: [9] }])).map((e) => e.content))
       .toContain("live epoch 3 restored history");
   } finally {
     restarted?.dispose();
     f?.dispose();
+    warmStore?.dispose();
     coldStore?.dispose();
     await settle();
     time.restore();

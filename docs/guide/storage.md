@@ -7,7 +7,7 @@ each one holds, what to protect, and how to write your own.
 const client = new ConcordClient({
   signer,
   storage, // key/value store: membership mirror and recovery records
-  databaseFactory, // per-plane databases for decrypted messages
+  envelopeDatabaseFactory, // account- and community-scoped history
   uploader, // encrypts and uploads attachments and community images
 });
 ```
@@ -16,7 +16,7 @@ All three are optional:
 
 - `storage` defaults to `KeyValue.defaultStorage()`: `localStorage` when it exists, otherwise memory. In a browser that
   means **plaintext `localStorage`**, so pass your own (see [Encrypt at rest](#encrypt-at-rest)).
-- `databaseFactory` defaults to in-memory stores, so history is synced again from relays after every reload.
+- `envelopeDatabaseFactory` defaults to memory, so history is fetched again after a reload.
 - `uploader` defaults to none, so sending files and setting community images throw.
 
 `ConcordCommunity` accepts the same three options; the client passes its own to every community it runs.
@@ -25,7 +25,7 @@ Each kind of storage has its own namespace, exported from `@applesauce/concord` 
 holding its interface and the prebuilt stores:
 
 - `KeyValue`: `ConcordStorage`, `memoryStorage()`, `defaultStorage()` and `normalizeStorage()`.
-- `Databases`: `ConcordDatabaseFactory`, `createIndexedDBDatabaseFactory()` and `createChannelInputStorage()`.
+- `Envelopes`: the envelope database interface, memory, IndexedDB and SQLite factories, and scoped storage handles.
 - `Drafts`: `ConcordDraftStore` and the memory, key/value, IndexedDB and SQLite draft stores (see
   [Drafts](./messaging#drafts)).
 - `Media`: `ConcordUploader`.
@@ -102,7 +102,8 @@ Good to know:
 - Writes must be durable once the promise resolves, and values must round-trip unchanged. The client saves new keys
   before it starts using them.
 - A failing store means no offline start rather than a crash, but a key change that cannot be saved is not adopted.
-- On logout, remove that user's `concord:` keys. With the IndexedDB factory, also call `databaseFactory.deleteAll()`.
+- Disposing the client keeps durable data. Use `client.leave()` to erase a membership through the cleanup coordinator;
+  if your app also clears storage at logout, do so only for that account after its active engines have stopped.
 
 ### What is sensitive
 
@@ -146,124 +147,75 @@ const storage = encryptedStorage(KeyValue.defaultStorage(), atRestKey);
 
 ## Message databases
 
-Each community keeps one rumor store per plane: the control plane, the guestbook, public channels together, and each
-private channel on its own. `databaseFactory(communityId, planeKey)` is called the first time a plane is needed. Return
-a database to persist that plane, or `undefined` to keep it in memory.
-
-Keep the full `planeKey` when naming a database: after the first community rotation each Control pair has its own cache.
-On upgrade, Concord can re-fetch Control for a rotated community rather than reuse unscoped cache rows.
-
-When you set a persistent `databaseFactory` on `ConcordClient` or `ConcordCommunity`, pair it with account-scoped
-key/value `storage` that lasts as long as the database. Concord uses it to remember the verified stream behind each
-cached message and apply its retirement cutoff after restart. The default in-memory fallback cannot preserve that
-information across restarts; a failed write, including a browser storage quota error, fails intake of that message.
-
-### Browser IndexedDB
-
-The built-in factory persists every plane in IndexedDB, with a separate database per account, community and plane:
+Each envelope database belongs to one account and community. It stores authenticated wraps and signed evidence alongside
+decrypted messages and their indexes. The built-in persistent adapters do not encrypt stored data; protect it like other
+private app data. Use community and channel APIs for message reads so visibility and expiry rules are applied.
 
 ```ts
-import { ConcordClient, Databases } from "@applesauce/concord/client";
+import { ConcordClient, Envelopes } from "@applesauce/concord/client";
 
-const databaseFactory = Databases.createIndexedDBDatabaseFactory(await signer.getPublicKey());
-const client = new ConcordClient({ signer, storage: durableAccountStorage, databaseFactory });
-await client.start();
-
-// at account teardown: release the client first, then the connections
-client.dispose();
-await databaseFactory.close(); // or `deleteAll()` at logout to also erase this account's databases
-```
-
-Pass `{ prefix: "my-app:concord" }` to keep apps on the same origin apart. `close()` keeps the data; the factory also
-supports `await using`. The data is plaintext on the device. The factory implements `drop()`, so leaving a community
-erases its databases (see [When history is deleted](#when-history-is-deleted)).
-
-### A custom factory
-
-Return any applesauce-core `IAsyncEventDatabase` for the planes you want to keep:
-
-```ts
-const databaseFactory = (communityId, planeKey) => {
-  // keep chat; the small protocol planes re-sync quickly
-  if (planeKey === "channels" || planeKey.startsWith("channel:")) {
-    return openRumorDatabase(`concord/${accountPubkey}/${communityId}/${planeKey}`);
-  }
-  return undefined;
-};
-```
-
-Good to know:
-
-- The factory must return synchronously. Open connections first, or return an adapter that waits for them internally.
-- Keep every adapter isolated by account, community and plane.
-- Your app owns the connections. Disposing a community releases its stores but never closes or erases a database.
-- Stored rumors are decrypted messages, including the keys of attached files. Treat the database as sensitive.
-- Only decrypted and verified rumors reach a database, never raw relay data.
-- Set size limits or general cache eviction in your database; Concord enforces message expiry and known stream
-  retirement cutoffs.
-
-### Standalone private channels
-
-If you construct `ConcordPrivateChannel` directly, don't pass a bare `AsyncRumorStore`. Create the store and its
-retention owner together using the channel key you've already accepted, so the factory can apply its known cutoffs
-before you read the store. Persist updated keys in `onKeyChange` and restore them with the same account, community,
-channel, database and key/value storage on restart. Use one handle per channel for that account and community, and omit
-`database` for an in-memory store.
-
-```ts
-import { ConcordPrivateChannel, Databases } from "@applesauce/concord/client";
-
-const input = Databases.createChannelInputStorage({ pubkey, communityId, channelKey, storage, database });
-const channel = new ConcordPrivateChannel({
-  ...channelOptions,
-  channelKey,
-  store: input.store,
-  retention: input.retention,
-  onKeyChange: saveChannelKey,
+const client = new ConcordClient({
+  signer,
+  storage: durableAccountStorage,
+  envelopeDatabaseFactory: Envelopes.createIndexedDBEnvelopeDatabaseFactory(),
 });
-await channel.start();
-
-// Teardown: stop the engine before releasing or deleting its store.
-channel.dispose();
-await channel.drain();
-await input.dispose(); // keeps saved data
-// To erase it instead: await input.drop(deleteChannelDatabase);
 ```
 
-The handle drains its own writes but does not close your database connection.
-
-### When history is deleted
-
-Give the factory an optional `drop(communityId, planeKey?)` method to let Concord erase history it no longer needs. A
-plain function without `drop` keeps everything.
+Pair a persistent envelope database with durable account-scoped `storage` so keys and cleanup records survive with it.
+On the web, pass a stable `{ prefix: "my-app:concord" }` to give the IndexedDB databases an app namespace. Prefixes do
+not isolate mutually untrusted same-origin code.
 
 ```ts
-const databaseFactory = Object.assign(
-  (communityId: string, planeKey: string) => openRumorDatabase(name(communityId, planeKey)),
-  {
-    // no planeKey: erase every plane of the community
-    drop: (communityId: string, planeKey?: string) => deleteRumorDatabases(communityId, planeKey),
-  },
+const envelopeDatabaseFactory = Envelopes.createSqliteEnvelopeDatabaseFactory(
+  (account, community) => openDedicatedConnection(account, community),
 );
 ```
 
-Concord calls `drop` after it has disposed the affected stores:
+With SQLite, supply a dedicated connection and close it after the adapter has closed. With memory, reuse one
+`createMemoryEnvelopeDatabaseFactory()` instance to share data across opens in the same process. A custom factory
+returns a `ConcordEnvelopeDatabase` for each account and community and must enforce partition generations in its
+transactions.
 
-- **Leaving a community** with `client.leave()` or `community.leave()` drops every plane of that community and removes
-  its saved Dissolution and pending Refounding keys. The leave still resolves if cleanup fails.
-- **Being removed by a Refounding** does the same, in the background.
-- **A guestbook epoch** whose root is no longer held is dropped as `guestbook@<epoch>`.
-- **Leaving a private channel**, losing access, deleting it, or making it public erases its private rumor and media
-  partitions; an ordinary rekey that preserves access keeps cached history.
-- **A dissolved community** keeps everything; its history stays readable.
+### Standalone private channels
 
-A later request for a dropped plane must return an empty database, so rejoining starts fresh. Failures are reported on
-`diagnostics$` with stage `storage-cleanup`. Call `client.retryStorageCleanup()` (or the standalone community
-equivalent) to retry failed deletions, even after disposal; affected partitions stay closed until cleanup succeeds.
-Custom rumor factories must implement `drop` for durable history erasure.
+Give a standalone `ConcordPrivateChannel` a scoped handle from your own store. The handle limits the engine to one
+partition of one account and community, and stops working when that generation closes. Persist key changes before
+installing them; only install a removal once your durable cleanup intent and material update have been accepted.
 
-Reopening a community waits for its removal cleanup to finish; a custom `drop` must settle without awaiting a rejoin of
-that same community.
+For standalone channels, `bans` controls visibility and which new messages are kept. If you supply it, use `settledBans`
+to confirm when pending history can become visible and when already held messages from banned authors can be erased.
+Emit `undefined` while the policy is unsettled and an empty set when it is settled with no bans.
+
+```ts
+import { ConcordPrivateChannel, Envelopes } from "@applesauce/concord/client";
+
+const database = envelopeDatabaseFactory(pubkey, communityId);
+const store = new Envelopes.ConcordEnvelopeStore(database);
+const channel = new ConcordPrivateChannel({
+  ...channelOptions,
+  channelKey,
+  partition: await store.partition(`channel:${channelKey.id}`),
+});
+await channel.start();
+
+channel.dispose();
+await channel.drain();
+// When all users of the store are done:
+store.dispose();
+await store.drain();
+await database.close();
+```
+
+### When history is deleted
+
+- Leaving a community or being removed by a Refounding erases its managed history, media and recovery records.
+- Leaving or losing access to a private channel erases its private history and media, not the channel's public-era
+  history. Making the channel public keeps private-era history readable to existing holders, not new members.
+- Dissolution preserves held history. A deletion in Control is not itself proof that the reader lost private access.
+
+Cleanup is recorded before erasure and resumes on account startup even if the community is no longer open.
+`client.retryStorageCleanup()` retries failed work. Rejoining waits for cleanup to finish and gets a fresh generation;
+an old channel handle cannot write into it.
 
 ### Expired messages
 
@@ -273,8 +225,7 @@ purges.
 
 What your app must sweep itself:
 
-- caches outside `databaseFactory` that copy decrypted messages, such as search indexes, notification previews and
-  exports;
+- app caches that copy decrypted messages, such as search indexes, notification previews and exports;
 - the stores of deleted channels;
 - the stores of communities the user left, was removed from or was refounded out of, and of a dissolved community once
   its purge schedule has ended;
@@ -363,8 +314,8 @@ Private partitions are erased with private history on access loss; public-channe
 Public-to-private changes do not erase other channels' shared public history. Rekeys and community refoundings retain
 authorized history. Disposal cancels reads but does not delete durable caches or close injected factories. The app owns
 injected factories: await `close()` to release connections, or `deleteAll()` for account-wide logout erasure, alongside
-rumor/draft/list caches. Coordinate disposal across live browser tabs before deleting; separate databases do not isolate
-mutually untrusted same-origin code.
+envelope/draft/list caches. Coordinate disposal across live browser tabs before deleting; separate databases do not
+isolate mutually untrusted same-origin code.
 
 ## Putting it together
 
@@ -372,7 +323,7 @@ mutually untrusted same-origin code.
 const client = new ConcordClient({
   signer,
   storage: encryptedStorage(KeyValue.defaultStorage(), atRestKey),
-  databaseFactory: Databases.createIndexedDBDatabaseFactory(pubkey),
+  envelopeDatabaseFactory: Envelopes.createIndexedDBEnvelopeDatabaseFactory(),
   uploader: blossomUploader,
   relays: ["wss://relay.example.com"],
 });

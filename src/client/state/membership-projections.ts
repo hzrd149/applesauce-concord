@@ -1,18 +1,65 @@
 import { BehaviorSubject, type Observable } from "rxjs";
+import { hexToBytes } from "@noble/hashes/utils.js";
 import { CONTROL_KIND } from "../../helpers/control.ts";
+import { channelGroupKey, controlKeyFor } from "../../helpers/crypto.ts";
 import { isRumorExpired } from "../../helpers/expiration.ts";
 import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_CHUNK, SNAPSHOT_KIND } from "../../helpers/guestbook.ts";
 import { vacVerifier } from "../../helpers/permissions.ts";
 import { parseMs, rumorMs } from "../../helpers/stream.ts";
-import { type CommunityState, type DecodedEvent, PERM } from "../../types.ts";
+import { type CommunityState, type DecodedEvent, type JoinMaterial, PERM } from "../../types.ts";
 import type { WriterDepartureSpan } from "../channels/writer-chat.ts";
-import { type Envelope, type EnvelopeSource, StaleEnvelopeCursorError } from "../storage/envelopes/database.ts";
+import {
+  type Envelope,
+  type EnvelopeSource,
+  StaleEnvelopeCursorError,
+  type StoredEnvelope,
+} from "../storage/envelopes/database.ts";
 import { decodedFromEnvelope, sourceKey } from "../storage/envelopes/evidence.ts";
 import { valueBytes } from "../storage/envelopes/query.ts";
 import type { ConcordEnvelopePartition, PartitionEnvelopeScope } from "../storage/envelopes/store.ts";
+import { controlPairScope } from "../sync/historical.ts";
+import { readEnvelopeSource } from "../sync/history-evidence.ts";
 
 const HOUR = 3_600_000;
 const HEX = /^[\da-f]{64}$/i;
+
+/** CORD-02 §5: retained Chat may be read across sibling roots, but only accepted-lineage activity proves presence. */
+export function membershipActivityEligibility(
+  lineage: readonly JoinMaterial[],
+  visible: (row: StoredEnvelope, source: EnvelopeSource) => boolean,
+): NonNullable<MembershipAuthority["activityEligible"]> {
+  const roots = new Map(lineage.map((entry) => [entry.root_epoch, hexToBytes(entry.community_root)]));
+  const pairs = new Map(lineage.map((entry) => [entry.root_epoch, [controlPairScope(entry), controlKeyFor(entry).pk]]));
+  const publicReads = new Map<string, string>();
+  return (row) => {
+    const id = row.plane.channelId;
+    if (!("projection" in row) || !id || !HEX.test(id)) return false;
+    return row.sources.some((source) => {
+      const epoch = source.rootEpoch;
+      const address = source.readAddress;
+      if (!address) return false;
+      if (row.partition === "channels" && source.controlAddress === undefined) {
+        const root = roots.get(epoch);
+        if (
+          !root || source.readEpoch !== epoch || source.rootId !== readEnvelopeSource("channel", epoch, address).rootId
+        ) {
+          return false;
+        }
+        const coordinate = `${epoch}:${id}`;
+        let key = publicReads.get(coordinate);
+        if (key === undefined) {
+          key = channelGroupKey(root, hexToBytes(id), epoch).pk;
+          if (publicReads.size < 512) publicReads.set(coordinate, key);
+        }
+        if (address !== key) return false;
+      } else {
+        const pair = pairs.get(epoch);
+        if (!pair || source.rootId !== pair[0] || source.controlAddress !== pair[1]) return false;
+      }
+      return visible(row as StoredEnvelope, source);
+    });
+  };
+}
 
 /** CORD-02 §5: one authenticated Guestbook coordinate and the Refounder who minted it. */
 export interface AcceptedGuestbook {

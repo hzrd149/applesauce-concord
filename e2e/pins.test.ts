@@ -13,7 +13,17 @@ import { unixNow } from "applesauce-core/helpers/time";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { FakeTime } from "@std/testing/time";
 import { stub } from "@std/testing/mock";
-import { filter, firstValueFrom, type Subscription } from "rxjs";
+import {
+  distinctUntilChanged,
+  filter,
+  firstValueFrom,
+  from,
+  map,
+  type Observable,
+  type Subscription,
+  switchMap,
+  timeout,
+} from "rxjs";
 
 import { banlistLocator, channelGroupKey, grantLocator, pinsLocator } from "../src/helpers/crypto.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
@@ -35,22 +45,48 @@ import { EditionFactory } from "../src/factories/control.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { PERM, VSK } from "../src/types.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
-import {
-  CommunityPins,
-  type CommunityPinsHost,
-  PinListNotReadyError,
-  PinVerificationCache,
-} from "../src/client/pins/pins.ts";
+import { CommunityPins, PinListNotReadyError, PinVerificationCache } from "../src/client/pins/pins.ts";
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import { DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { ConcordClient } from "../src/client/client.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
-import { type FakeRelayPool, fakeRelayPool, Gate, ManualClock } from "../src/client/__tests__/test-utils.ts";
+import { deferred, type FakeRelayPool, fakeRelayPool, Gate, ManualClock } from "../src/client/__tests__/test-utils.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 
-import { settle } from "../src/client/__tests__/settle.ts";
+import { pollUntil, settle, waitFor } from "../src/client/__tests__/settle.ts";
 
 /** An owner's community on a fake pool, started with its genesis published and settled. */
+const fixtures = new WeakMap<ConcordCommunity, ReturnType<typeof createMemoryEnvelopeDatabaseFactory>>();
+
+async function durableChatRows(community: ConcordCommunity, channelId: string, rumorId: string) {
+  const factory = fixtures.get(community);
+  if (!factory) throw new Error("test community has no injected envelope database");
+  const db = factory(community.pubkey, community.communityId);
+  try {
+    const { rows, cursor } = await db.envelopes({ rumorId }, { partition: "channels", channelId }, { limit: 8 });
+    expect(cursor).toBeUndefined();
+    return rows;
+  } finally {
+    await db.close();
+  }
+}
+
+async function evictLocal(community: ConcordCommunity, channelId: string, rumorId: string): Promise<void> {
+  const factory = fixtures.get(community);
+  if (!factory) throw new Error("test community has no injected envelope database");
+  const db = factory(community.pubkey, community.communityId);
+  try {
+    const lease = await db.openPartition("channels");
+    const { rows, cursor } = await db.envelopes({ rumorId }, { ...lease, channelId }, { limit: 8 });
+    expect(cursor).toBeUndefined();
+    expect(rows.length).toBeGreaterThan(0);
+    await db.remove(rows.map(({ wrapId }) => wrapId), lease);
+  } finally {
+    await db.close();
+  }
+}
+
 export async function ownerCommunity(
   wrapSigner: (signer: PrivateKeySigner) => ISigner = (s) => s,
   options: Partial<ConcordCommunityOptions> = {},
@@ -67,6 +103,7 @@ export async function ownerCommunity(
   const net = fakeRelayPool();
   const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
   const store = new EventStore();
+  const envelopeDatabaseFactory = createMemoryEnvelopeDatabaseFactory();
   const community = new ConcordCommunity({
     storage: memoryStorage(),
     material: genesis.material,
@@ -75,8 +112,10 @@ export async function ownerCommunity(
     pool: net.pool,
     eventStore: store,
     relays: ["wss://fake"],
+    envelopeDatabaseFactory,
     ...options,
   });
+  fixtures.set(community, envelopeDatabaseFactory);
   await community.start();
   for (const rumor of genesis.controlRumors) {
     await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
@@ -110,18 +149,48 @@ export function proofFor(
 
 /** The newest retained rumor of a kind in a channel store. */
 export async function newestOfKind(community: ConcordCommunity, channelId: string, kind: number): Promise<Rumor> {
-  const timeline = await community.channelStore(channelId).getTimeline([{ kinds: [kind] }]);
-  const newest = timeline[0];
-  if (!newest) throw new Error(`no kind ${kind} rumor in the channel`);
-  return newest;
+  return await visibleRumor(community, channelId, kind);
 }
 
 /** The retained Edit rumor with the given content; Edits sent within one second have no reliable send order. */
 async function editByContent(community: ConcordCommunity, channelId: string, content: string): Promise<Rumor> {
-  const timeline = await community.channelStore(channelId).getTimeline([{ kinds: [3302] }]);
-  const found = timeline.find((rumor) => rumor.content === content);
-  if (!found) throw new Error(`no Edit with content ${content}`);
-  return found;
+  return await visibleRumor(community, channelId, 3302, (rumor) => rumor.content === content);
+}
+
+async function visibleRumor(
+  community: ConcordCommunity,
+  channelId: string,
+  kind: number,
+  selected: (rumor: Rumor) => boolean = () => true,
+): Promise<Rumor> {
+  return await firstValueFrom(
+    channelTimeline$(community, channelId, kind).pipe(
+      map((rumors) => rumors.find(selected)),
+      filter((rumor) => rumor !== undefined),
+      timeout(3_000),
+    ),
+  );
+}
+
+function channelTimeline$(community: ConcordCommunity, channelId: string, kind: number): Observable<Rumor[]> {
+  return community.channelViews$.pipe(
+    map(() => community.getChannel(channelId)),
+    filter((handle) => handle !== undefined),
+    distinctUntilChanged(),
+    switchMap((handle) => handle.timeline$([{ kinds: [kind] }])),
+  );
+}
+
+/** Await a settled bounded query, even for an expected empty result. */
+async function channelRows(community: ConcordCommunity, id: string, kinds: number[]): Promise<Rumor[]> {
+  const channel = community.getChannel(id);
+  if (!channel) return [];
+  return (await firstValueFrom(
+    channel.timelineWindow$([{ kinds }]).pipe(
+      filter((page) => !page.provisional),
+      timeout(3_000),
+    ),
+  )).rows;
 }
 
 /** The Pin List edition rumors for a channel this community has published so far, oldest first. */
@@ -147,17 +216,30 @@ export function pinEditions(community: ConcordCommunity, net: FakeRelayPool, cha
 
 /** Send a message and return its rumor id. */
 function say(community: ConcordCommunity, channelId: string, text: string): Promise<string> {
-  return community.sendEvent(channelId, ChatMessageFactory.create(text));
+  return community.messaging.sendEvent(channelId, ChatMessageFactory.create(text));
 }
 
 /** Latest emission of a pins$ subscription, kept in step as the test acts. */
-function watch(
+async function watch(
   community: ConcordCommunity,
   channelId: string,
   options?: { showExpired?: boolean; showBanned?: boolean },
 ) {
   const seen: VerifiedPin[][] = [];
-  const sub: Subscription = community.pins$(channelId, options).subscribe((pins) => seen.push(pins));
+  const channel = community.getChannel(channelId)!;
+  const expected = await channel.getPins(options);
+  const hasRead = deferred();
+  const sub: Subscription = (options ? channel.observePins(options) : channel.pins$).subscribe((pins) => {
+    seen.push(pins);
+    if (
+      pins.length === expected.length &&
+      pins.every((pin, index) => pin.rumor.id === expected[index].rumor.id && pin.text === expected[index].text)
+    ) hasRead.resolve();
+  });
+  await firstValueFrom(from(hasRead.promise).pipe(timeout(3_000))).catch((error: unknown) => {
+    sub.unsubscribe();
+    throw error;
+  });
   return { seen, sub };
 }
 
@@ -178,10 +260,10 @@ async function twiceEdited(
   channelId: string,
 ): Promise<{ id: string; newer: Rumor; older: Rumor; withNewer: PinEntry; withOlder: PinEntry }> {
   const id = await say(community, channelId, "original text");
-  await community.editMessage(channelId, id, "edit one");
-  await community.editMessage(channelId, id, "edit two");
+  await community.messaging.editMessage(channelId, id, "edit one");
+  await community.messaging.editMessage(channelId, id, "edit two");
   await settle();
-  const original = (await community.channelStore(channelId).getTimeline([{ kinds: [9] }])).find((r) => r.id === id)!;
+  const original = (await community.getChannel(channelId)!.findRumor(id))!;
   const drafted = [
     await editByContent(community, channelId, "edit one"),
     await editByContent(community, channelId, "edit two"),
@@ -201,13 +283,13 @@ describe("ConcordCommunity pins$", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "first draft");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await settle();
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.[0].text).toBe("first draft");
       expect(watching.seen.at(-1)?.[0].edited).toBe(false);
-      await community.editMessage(generalId, id, "second draft");
+      await community.messaging.editMessage(generalId, id, "second draft");
       await settle();
       const pin = watching.seen.at(-1)![0];
       expect(pin.text).toBe("second draft");
@@ -225,24 +307,27 @@ describe("ConcordCommunity pins$", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "regrettable");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await settle();
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)).toHaveLength(1);
       const editions = pinEditions(community, net, generalId);
       expect(editions).toBeGreaterThan(1);
       // Count the editions published at the moment the projection first hides the pin.
       let editionsWhenHidden: number | undefined;
-      const hiding = community.pins$(generalId).subscribe((pins) => {
-        if (pins.length === 0) editionsWhenHidden ??= pinEditions(community, net, generalId);
+      let sawPin = false;
+      const hiding = community.getChannel(generalId)!.observePins().subscribe((pins) => {
+        if (sawPin && pins.length === 0) editionsWhenHidden ??= pinEditions(community, net, generalId);
+        sawPin ||= pins.length > 0;
       });
+      await waitFor(() => sawPin);
       const original = await newestOfKind(community, generalId, 9);
-      await community.deleteMessage(generalId, original);
+      await community.messaging.deleteMessage(generalId, original);
       await settle();
       hiding.unsubscribe();
       expect(watching.seen.at(-1)).toEqual([]);
-      expect(await community.pins(generalId)).toEqual([]);
+      expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
       expect(editionsWhenHidden).toBe(editions);
     } finally {
       await finish(community, store, sub);
@@ -256,9 +341,9 @@ describe("ConcordCommunity pins$", () => {
       await community.setMessageExpiration(3600);
       await settle();
       const id = await say(community, generalId, "disappearing");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await settle();
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       const pin = watching.seen.at(-1)![0];
       expect(pin.text).toBe("disappearing");
@@ -277,14 +362,14 @@ describe("ConcordCommunity pins$", () => {
     const { community, net, store, generalId } = await ownerCommunity();
     try {
       const id = await say(community, generalId, "pristine");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await settle();
-      const [first] = await community.pins(generalId);
+      const [first] = await community.getChannel(generalId)!.getPins();
       expect(first.text).toBe("pristine");
       first.rumor.content = "annotated by the app";
       first.rumor.tags.push(["t", "app"]);
       first.entry.wrap = "app hint";
-      const [second] = await community.pins(generalId);
+      const [second] = await community.getChannel(generalId)!.getPins();
       expect(second.rumor.content).toBe("pristine");
       expect(second.text).toBe("pristine");
       expect(second.rumor.tags.some((tag) => tag[0] === "t")).toBe(false);
@@ -300,16 +385,16 @@ describe("ConcordCommunity pins$", () => {
     try {
       const id = await say(community, generalId, "plain");
       const other = await say(community, generalId, "other");
-      await community.setPins(generalId, [
+      await community.getChannel(generalId)!.setPins([
         proofFor(community, net, generalId, id),
         proofFor(community, net, generalId, other),
       ]);
-      await community.editMessage(generalId, id, "plain, edited");
+      await community.messaging.editMessage(generalId, id, "plain, edited");
       await settle();
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       const first = watching.seen.at(-1)!;
-      const now = await community.pins(generalId);
+      const now = await community.getChannel(generalId)!.getPins();
       const view = (pins: VerifiedPin[]) =>
         pins.map((p) => [p.rumor.id, p.edit?.id, p.text, p.edited, p.behind, p.expiresAt]);
       expect(view(now)).toEqual(view(first));
@@ -325,30 +410,30 @@ describe("ConcordCommunity pins$", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "original");
-      await community.editMessage(generalId, id, "bundled edit");
+      await community.messaging.editMessage(generalId, id, "bundled edit");
       await settle();
       const bundled = await newestOfKind(community, generalId, 3302);
-      await community.setPins(generalId, [{
+      await community.getChannel(generalId)!.setPins([{
         ...proofFor(community, net, generalId, id),
         edit: proofFor(community, net, generalId, getEventHash(bundled)),
       }]);
       await settle();
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)![0].text).toBe("bundled edit");
       expect(watching.seen.at(-1)![0].behind).toBe(false);
-      await community.deleteMessage(generalId, bundled);
+      await community.messaging.deleteMessage(generalId, bundled);
       await settle();
       const afterDelete = watching.seen.at(-1)![0];
       expect(afterDelete.text).toBe("original");
       expect(afterDelete.edited).toBe(false);
       expect(afterDelete.behind).toBe(true);
       // A later local Edit is shown until its author deletes it too.
-      await community.editMessage(generalId, id, "second edit");
+      await community.messaging.editMessage(generalId, id, "second edit");
       await settle();
       expect(watching.seen.at(-1)![0].text).toBe("second edit");
       const second = await editByContent(community, generalId, "second edit");
-      await community.deleteMessage(generalId, second);
+      await community.messaging.deleteMessage(generalId, second);
       await settle();
       expect(watching.seen.at(-1)![0].text).toBe("original");
       expect(watching.seen.at(-1)![0].edited).toBe(false);
@@ -372,7 +457,7 @@ describe("ConcordCommunity pins$", () => {
         encodePinList([withNewer, other, withOlder]),
       );
       await settle();
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       const pins = watching.seen.at(-1)!;
       expect(pins).toHaveLength(2);
@@ -544,7 +629,7 @@ async function writeOverRemovedCurator(removal: "ban" | "demotion"): Promise<voi
     await settle();
     expect(community.state$.value.controlVerification!.heads.has(eid)).toBe(false);
     const messageId = await say(community, id, "rewritten by the owner");
-    await community.setPins(id, [proofFor(community, net, id, messageId)]);
+    await community.getChannel(id)!.setPins([proofFor(community, net, id, messageId)]);
     await settle();
     const editions = pinEditionRumors(community, net, id);
     expect(editions).toHaveLength(1);
@@ -553,7 +638,7 @@ async function writeOverRemovedCurator(removal: "ban" | "demotion"): Promise<voi
     expect(editions[0].tags.find((t) => t[0] === "ep")?.[1]).toBe(curatorHash);
     const head = community.state$.value.controlVerification!.heads.get(eid)!;
     expect(head.edition.author).toBe(community.material.owner);
-    const watching = watch(community, id);
+    const watching = await watch(community, id);
     sub = watching.sub;
     expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["rewritten by the owner"]);
     if (removal === "demotion") {
@@ -575,24 +660,24 @@ async function republishRetracted(isPrivate: boolean): Promise<void> {
   // Non-vacuity: encode the kept copy as given and the head still carries the retracted Edit's seal and keys.
   const { community, net, store, generalId } = await ownerCommunity((s) => s, { pinUpkeep: false });
   try {
-    const id = isPrivate ? await community.createChannel("members", { private: true }) : generalId;
+    const id = isPrivate ? await community.admin.createChannel("members", { private: true }) : generalId;
     await settle();
     const messageId = await say(community, id, "original words");
-    await community.editMessage(id, messageId, "retracted words");
+    await community.messaging.editMessage(id, messageId, "retracted words");
     await settle();
     const bundled = await newestOfKind(community, id, 3302);
     const base = proofFor(community, net, id, messageId);
     const editProof = proofFor(community, net, id, getEventHash(bundled));
-    await community.setPins(id, [{ ...base, edit: editProof }]);
+    await community.getChannel(id)!.setPins([{ ...base, edit: editProof }]);
     await settle();
-    await community.deleteMessage(id, bundled);
+    await community.messaging.deleteMessage(id, bundled);
     await settle();
-    const pins = await community.pins(id);
+    const pins = await community.getChannel(id)!.getPins();
     expect(pins[0].behind).toBe(true);
     expect(pins[0].entry.edit).toBeDefined();
-    await community.setPins(id, pins.map((pin) => pin.entry));
+    await community.getChannel(id)!.setPins(pins.map((pin) => pin.entry));
     await settle();
-    const list = community.pinList(id);
+    const list = community.getChannel(id)!.pinList();
     if (!list.available) throw new Error("the republished Pin List is not readable");
     expect(list.entries).toHaveLength(1);
     expect(list.entries[0].edit).toBeUndefined();
@@ -601,13 +686,13 @@ async function republishRetracted(isPrivate: boolean): Promise<void> {
     const head = pinEditionRumors(community, net, id).at(-1)!;
     expect(head.content).not.toContain(editProof.seal.id);
     if (isPrivate) expect(JSON.parse(head.content).sealed).toBeDefined();
-    expect((await community.pins(id))[0].text).toBe("original words");
+    expect((await community.getChannel(id)!.getPins())[0].text).toBe("original words");
   } finally {
     await finish(community, store);
   }
 }
 
-describe("ConcordCommunity setPins bootstrap", () => {
+describe("ConcordChannel setPins bootstrap", () => {
   it("setPins drops a bundled Edit its author deleted instead of republishing it (D-31)", async () => {
     await republishRetracted(false);
   });
@@ -617,26 +702,17 @@ describe("ConcordCommunity setPins bootstrap", () => {
   });
 
   it("setPins rejects with PinListNotReadyError not-synced before the community sync is live", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const net = fakeRelayPool();
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey,
-      pool: net.pool,
-      eventStore: store,
-      relays: ["wss://fake"],
-    });
+    const { community, net, store, generalId } = await ownerCommunity();
     try {
-      const error = await rejection(community.setPins(genesis.generalChannelId, []));
+      const channel = community.getChannel(generalId)!;
+      // A channel already known from verified Control can be listed before a sync attempt reaches live.
+      community.phase$.next("syncing");
+      const before = net.published.length;
+      const error = await rejection(channel.setPins([]));
       expect(error).toBeInstanceOf(PinListNotReadyError);
       expect((error as PinListNotReadyError).reason).toBe("not-synced");
-      expect((error as PinListNotReadyError).channelId).toBe(genesis.generalChannelId);
-      expect(net.published).toHaveLength(0);
+      expect((error as PinListNotReadyError).channelId).toBe(generalId);
+      expect(net.published).toHaveLength(before);
     } finally {
       await finish(community, store);
     }
@@ -649,13 +725,13 @@ describe("ConcordCommunity setPins bootstrap", () => {
       const id = await addFreshChannel(community);
       expect(pinEditions(community, net, id)).toBe(0);
       const messageId = await say(community, id, "first pin ever");
-      await community.setPins(id, [proofFor(community, net, id, messageId)]);
+      await community.getChannel(id)!.setPins([proofFor(community, net, id, messageId)]);
       await settle();
       const editions = pinEditionRumors(community, net, id);
       expect(editions).toHaveLength(1);
       expect(editions[0].tags.find((t) => t[0] === "ev")?.[1]).toBe("1");
       expect(editions[0].tags.some((t) => t[0] === "ep")).toBe(false);
-      const watching = watch(community, id);
+      const watching = await watch(community, id);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["first pin ever"]);
     } finally {
@@ -675,7 +751,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
       await injectForeignPinEdition(community, eid, [["vac", eid, "1", "cd".repeat(32)]]);
       expect(community.state$.value.controlVerification!.heads.has(eid)).toBe(false);
       const messageId = await say(community, id, "first pin despite forgeries");
-      await community.setPins(id, [proofFor(community, net, id, messageId)]);
+      await community.getChannel(id)!.setPins([proofFor(community, net, id, messageId)]);
       await settle();
       const editions = pinEditionRumors(community, net, id);
       expect(editions).toHaveLength(1);
@@ -700,7 +776,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
       ]]);
       expect(community.phase$.value).toBe("live");
       const before = pinEditions(community, net, id);
-      const error = await rejection(community.setPins(id, []));
+      const error = await rejection(community.getChannel(id)!.setPins([]));
       expect(error).toBeInstanceOf(PinListNotReadyError);
       expect((error as PinListNotReadyError).reason).toBe("unverified-edition");
       expect((error as PinListNotReadyError).message).toContain("unverified");
@@ -725,7 +801,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
       const { newer, older, withNewer, withOlder } = await twiceEdited(community, net, generalId);
       const otherId = await say(community, generalId, "other");
       const other = proofFor(community, net, generalId, otherId);
-      await community.setPins(generalId, [withOlder, other, withNewer]);
+      await community.getChannel(generalId)!.setPins([withOlder, other, withNewer]);
       await settle();
       const headEntries = (): PinEntry[] =>
         (JSON.parse(pinEditionRumors(community, net, generalId).at(-1)!.content) as { entries: PinEntry[] }).entries;
@@ -735,9 +811,9 @@ describe("ConcordCommunity setPins bootstrap", () => {
       expect(first[0].seal).toEqual(withNewer.seal);
       expect(first[1].seal.id).toBe(other.seal.id);
       // An Edit its author deleted never counts as newest, so the surviving bundle is kept.
-      await community.deleteMessage(generalId, newer);
+      await community.messaging.deleteMessage(generalId, newer);
       await settle();
-      await community.setPins(generalId, [withNewer, withOlder]);
+      await community.getChannel(generalId)!.setPins([withNewer, withOlder]);
       await settle();
       const second = headEntries();
       expect(second).toHaveLength(1);
@@ -752,7 +828,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
     let engine: ConcordCommunity | undefined;
     const storeB = new EventStore();
     try {
-      const id = await a.community.createChannel("secret", { private: true });
+      const id = await a.community.admin.createChannel("secret", { private: true });
       await settle();
       expect(pinEditions(a.community, a.net, id)).toBe(1);
       const netB = fakeRelayPool({ events: [...a.net.published] });
@@ -769,7 +845,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
       await engine.start();
       await settle();
       expect(engine.state$.value.channels.some((channel) => channel.channel_id === id)).toBe(true);
-      const error = await rejection(engine.setPins(id, []));
+      const error = await rejection(engine.getChannel(id)!.setPins([]));
       expect(error).toBeInstanceOf(PinListNotReadyError);
       expect((error as PinListNotReadyError).reason).toBe("unreadable");
       expect(netB.published).toHaveLength(0);
@@ -788,7 +864,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
       expect(community.state$.value.channels.find((channel) => channel.channel_id === id)?.private).toBe(true);
       expect(community.material.channels.some((key) => key.id === id)).toBe(false);
       const before = net.published.length;
-      const error = await rejection(community.setPins(id, []));
+      const error = await rejection(community.getChannel(id)!.setPins([]));
       expect(error).toBeInstanceOf(PinListNotReadyError);
       expect((error as PinListNotReadyError).reason).toBe("unreadable");
       expect(net.published).toHaveLength(before);
@@ -816,7 +892,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
       )!;
       parking = true;
       const parked = gate.next();
-      const call = rejection(community.setPins(generalId, [proof]));
+      const call = rejection(community.getChannel(generalId)!.setPins([proof]));
       const sealing = await parked;
       parking = false;
       // A competing writer lands the next version while setPins' seal signature is outstanding.
@@ -851,15 +927,15 @@ describe("ConcordCommunity setPins bootstrap", () => {
     const { community, net, store } = await ownerCommunity();
     let sub: Subscription | undefined;
     try {
-      const id = await community.createChannel("members", { private: true });
+      const id = await community.admin.createChannel("members", { private: true });
       await settle();
       const messageId = await say(community, id, "members only");
-      await community.setPins(id, [proofFor(community, net, id, messageId)]);
+      await community.getChannel(id)!.setPins([proofFor(community, net, id, messageId)]);
       await settle();
       const editions = pinEditionRumors(community, net, id);
       expect(editions.map((rumor) => rumor.tags.find((t) => t[0] === "ev")?.[1])).toEqual(["1", "2"]);
       expect(editions[1].content).not.toContain("members only");
-      const watching = watch(community, id);
+      const watching = await watch(community, id);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["members only"]);
     } finally {
@@ -870,15 +946,27 @@ describe("ConcordCommunity setPins bootstrap", () => {
   it("seedChannel publishes an empty Pin List only for a PIN_MESSAGES holder", async () => {
     const published: Array<{ vsk: number; eid: string; content: string }> = [];
     const stub = (allowed: boolean): CommunityPins =>
-      new CommunityPins({
-        communityId: () => "cd".repeat(32),
-        canPin: () => allowed,
-        privateChannelKey: () => ({ epoch: 0, convKey: new Uint8Array(32).fill(7) }),
-        publishEdition: (vsk: number, eid: string, content: string) => {
-          published.push({ vsk, eid, content });
-          return Promise.resolve();
-        },
-      } as unknown as CommunityPinsHost);
+      new CommunityPins(
+        {
+          upkeep: false,
+          authority: {
+            current: {
+              material: {
+                community_id: "cd".repeat(32),
+                channels: [{ id: "ef".repeat(32), epoch: 0, key: "07".repeat(32) }],
+              },
+              state: { channels: [] },
+            },
+          },
+          editions: {
+            canDo: (perm: bigint) => perm === PERM.PIN_MESSAGES && allowed,
+            publishEdition: (vsk: number, eid: string, content: string) => {
+              published.push({ vsk, eid, content });
+              return Promise.resolve();
+            },
+          },
+        } as unknown as ConstructorParameters<typeof CommunityPins>[0],
+      );
     await stub(false).seedChannel("ab".repeat(32), false);
     expect(published).toHaveLength(0);
     await stub(true).seedChannel("ab".repeat(32), false);
@@ -892,7 +980,7 @@ describe("ConcordCommunity setPins bootstrap", () => {
     const { community, net, store } = await ownerCommunity();
     try {
       expect(community.canDo(PERM.PIN_MESSAGES)).toBe(true);
-      const id = await community.createChannel("plain");
+      const id = await community.admin.createChannel("plain");
       await settle();
       expect(pinEditions(community, net, id)).toBe(1);
     } finally {
@@ -937,13 +1025,13 @@ describe("ConcordCommunity setPins own-pin record", () => {
     try {
       const a = await foreignPin(generalId, "a");
       const b = await foreignPin(generalId, "b");
-      await community.setPins(generalId, [a]);
+      await community.getChannel(generalId)!.setPins([a]);
       await dutiesSettled(community);
       expect(recorded()).toBe(1);
-      await community.setPins(generalId, [a, b]);
+      await community.getChannel(generalId)!.setPins([a, b]);
       await dutiesSettled(community);
       expect(recorded()).toBe(2);
-      await community.setPins(generalId, [b]);
+      await community.getChannel(generalId)!.setPins([b]);
       await dutiesSettled(community);
       expect(recorded()).toBe(1);
     } finally {
@@ -959,18 +1047,18 @@ describe("ConcordCommunity pin omission upkeep", () => {
     try {
       const keep = await say(community, generalId, "keeper");
       const doomed = await say(community, generalId, "doomed");
-      await community.setPins(generalId, [
+      await community.getChannel(generalId)!.setPins([
         proofFor(community, net, generalId, keep),
         proofFor(community, net, generalId, doomed),
       ]);
       await dutiesSettled(community);
       const before = pinEditionRumors(community, net, generalId);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text).sort()).toEqual(["doomed", "keeper"]);
-      const original = (await community.channelStore(generalId).getTimeline([{ kinds: [9] }]))
+      const original = (await channelRows(community, generalId, [9]))
         .find((rumor) => rumor.id === doomed)!;
-      await community.deleteMessage(generalId, original);
+      await community.messaging.deleteMessage(generalId, original);
       await dutiesSettled(community);
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["keeper"]);
       const after = pinEditionRumors(community, net, generalId);
@@ -996,15 +1084,15 @@ describe("ConcordCommunity pin omission upkeep", () => {
     try {
       const pinned = await say(community, generalId, "pinned");
       const other = await say(community, generalId, "unpinned");
-      await community.setPins(generalId, [proofFor(community, net, generalId, pinned)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, pinned)]);
       await dutiesSettled(community);
       const editions = pinEditions(community, net, generalId);
-      const original = (await community.channelStore(generalId).getTimeline([{ kinds: [9] }]))
+      const original = (await channelRows(community, generalId, [9]))
         .find((rumor) => rumor.id === other)!;
-      await community.deleteMessage(generalId, original);
+      await community.messaging.deleteMessage(generalId, original);
       await dutiesSettled(community);
       expect(pinEditions(community, net, generalId)).toBe(editions);
-      expect((await community.pins(generalId)).map((pin) => pin.text)).toEqual(["pinned"]);
+      expect((await community.getChannel(generalId)!.getPins()).map((pin) => pin.text)).toEqual(["pinned"]);
     } finally {
       await finish(community, store);
     }
@@ -1017,12 +1105,12 @@ describe("ConcordCommunity pin edit refresh", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "first draft");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await dutiesSettled(community);
       const before = pinEditionRumors(community, net, generalId);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
-      await community.editMessage(generalId, id, "second draft");
+      await community.messaging.editMessage(generalId, id, "second draft");
       await dutiesSettled(community);
       const after = pinEditionRumors(community, net, generalId);
       expect(after).toHaveLength(before.length + 1);
@@ -1056,19 +1144,19 @@ describe("ConcordCommunity pin upkeep and deleted Edits", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "original text");
-      await community.editMessage(generalId, id, "retracted text");
+      await community.messaging.editMessage(generalId, id, "retracted text");
       await dutiesSettled(community);
       const retracted = await editByContent(community, generalId, "retracted text");
-      await community.deleteMessage(generalId, retracted);
+      await community.messaging.deleteMessage(generalId, retracted);
       await dutiesSettled(community);
       const before = pinEditions(community, net, generalId);
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await dutiesSettled(community);
       expect(pinEditions(community, net, generalId)).toBe(before + 1);
       const entries = headEntries(community, net, generalId);
       expect(entries).toHaveLength(1);
       expect("edit" in entries[0]).toBe(false);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)![0].text).toBe("original text");
       expect(watching.seen.at(-1)![0].edited).toBe(false);
@@ -1083,11 +1171,11 @@ describe("ConcordCommunity pin upkeep and deleted Edits", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "original text");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await dutiesSettled(community);
-      await community.editMessage(generalId, id, "first edit");
+      await community.messaging.editMessage(generalId, id, "first edit");
       await dutiesSettled(community);
-      await community.editMessage(generalId, id, "second edit");
+      await community.messaging.editMessage(generalId, id, "second edit");
       await dutiesSettled(community);
       const drafted = [
         await editByContent(community, generalId, "first edit"),
@@ -1095,17 +1183,22 @@ describe("ConcordCommunity pin upkeep and deleted Edits", () => {
       ];
       // The sub-second order of Edits sent within one second is not the order they were sent in, so rank them by the
       // library's own chooser instead of by send order.
-      const original = (await community.channelStore(generalId).getTimeline([{ kinds: [9] }])).find((r) =>
-        r.id === id
-      )!;
+      const original = (await channelRows(community, generalId, [9])).find((r) => r.id === id)!;
       const newest = newestValidEdit(original, drafted, { channelId: generalId })!;
       const newer = drafted.find((rumor) => getEventHash(rumor) === newest.id)!;
       const older = drafted.find((rumor) => rumor !== newer)!;
+      // The message query has both Edits, but the bounded Pin List refresh can still be queued.
+      await waitFor(
+        () => verifyPinEntry(headEntries(community, net, generalId)[0], generalId)?.edit?.id === newest.id,
+        10_000,
+      );
+      await dutiesSettled(community);
       expect(verifyPinEntry(headEntries(community, net, generalId)[0], generalId)?.edit?.id).toBe(getEventHash(newer));
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       const before = pinEditions(community, net, generalId);
-      await community.deleteMessage(generalId, newer);
+      await community.messaging.deleteMessage(generalId, newer);
+      await waitFor(() => pinEditions(community, net, generalId) > before, 10_000);
       await dutiesSettled(community);
       expect(pinEditions(community, net, generalId)).toBe(before + 1);
       const entries = headEntries(community, net, generalId);
@@ -1130,16 +1223,17 @@ describe("ConcordCommunity pin upkeep and deleted Edits", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "original text");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await dutiesSettled(community);
-      await community.editMessage(generalId, id, "only edit");
-      await dutiesSettled(community);
+      await community.messaging.editMessage(generalId, id, "only edit");
       const only = await editByContent(community, generalId, "only edit");
+      await waitFor(() => verifyPinEntry(headEntries(community, net, generalId)[0], generalId)?.edit?.id === only.id);
       expect(verifyPinEntry(headEntries(community, net, generalId)[0], generalId)?.edit?.id).toBe(getEventHash(only));
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       const before = pinEditions(community, net, generalId);
-      await community.deleteMessage(generalId, only);
+      await community.messaging.deleteMessage(generalId, only);
+      await waitFor(() => pinEditions(community, net, generalId) > before);
       await dutiesSettled(community);
       expect(pinEditions(community, net, generalId)).toBe(before + 1);
       const entries = headEntries(community, net, generalId);
@@ -1167,8 +1261,8 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
     const storeB = new EventStore();
     try {
       const id = await say(a.community, a.generalId, "first draft");
-      await a.community.setPins(a.generalId, [proofFor(a.community, a.net, a.generalId, id)]);
-      await a.community.editMessage(a.generalId, id, "second draft");
+      await a.community.getChannel(a.generalId)!.setPins([proofFor(a.community, a.net, a.generalId, id)]);
+      await a.community.messaging.editMessage(a.generalId, id, "second draft");
       await settle();
       const published = [...a.net.published];
       const editions = pinEditions(a.community, a.net, a.generalId);
@@ -1185,7 +1279,7 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
       });
       await engine.start();
       await firstValueFrom(
-        engine.channelStore(a.generalId).timeline([{ kinds: [3302] }], { batchWindow: false }).pipe(
+        channelTimeline$(engine, a.generalId, 3302).pipe(
           filter((edits) => edits.length > 0),
         ),
       );
@@ -1209,11 +1303,11 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
     let engine: ConcordCommunity | undefined;
     const storeB = new EventStore();
     try {
-      const id = await a.community.createChannel("members", { private: true });
+      const id = await a.community.admin.createChannel("members", { private: true });
       await settle();
       const messageId = await say(a.community, id, "members only");
-      await a.community.setPins(id, [proofFor(a.community, a.net, id, messageId)]);
-      await a.community.editMessage(id, messageId, "members only, corrected");
+      await a.community.getChannel(id)!.setPins([proofFor(a.community, a.net, id, messageId)]);
+      await a.community.messaging.editMessage(id, messageId, "members only, corrected");
       await settle();
       const published = [...a.net.published];
       a.community.dispose();
@@ -1229,15 +1323,16 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
       });
       await engine.start();
       await firstValueFrom(
-        engine.channelStore(id).timeline([{ kinds: [3302] }], { batchWindow: false }).pipe(
+        channelTimeline$(engine, id, 3302).pipe(
           filter((edits) => edits.length > 0),
         ),
       );
+      await waitFor(() => pinEditionRumors(engine!, netB, id).length > 0);
       await dutiesSettled(engine);
       const refreshed = pinEditionRumors(engine, netB, id);
       expect(refreshed).toHaveLength(1);
       expect(typeof (JSON.parse(refreshed[0].content) as { sealed?: unknown }).sealed).toBe("string");
-      const list = (engine as unknown as { pinning: CommunityPins }).pinning.pinList(id);
+      const list = engine.getChannel(id)!.pinList();
       if (!list.available) throw new Error("the refreshed Pin List cannot be opened");
       const edit = await newestOfKind(engine, id, 3302);
       expect(verifyPinEntry(list.entries[0], id)?.edit?.id).toBe(getEventHash(edit));
@@ -1252,15 +1347,17 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
     const { community, net, store } = await ownerCommunity();
     let sub: Subscription | undefined;
     try {
-      const id = await community.createChannel("members", { private: true });
+      const id = await community.admin.createChannel("members", { private: true });
       await settle();
       const messageId = await say(community, id, "members only");
-      await community.setPins(id, [proofFor(community, net, id, messageId)]);
+      await community.getChannel(id)!.setPins([proofFor(community, net, id, messageId)]);
       await dutiesSettled(community);
       const before = pinEditionRumors(community, net, id);
-      const watching = watch(community, id);
+      const watching = await watch(community, id);
       sub = watching.sub;
-      await community.editMessage(id, messageId, "members only, corrected");
+      await community.messaging.editMessage(id, messageId, "members only, corrected");
+      const edit = await newestOfKind(community, id, 3302);
+      await waitFor(() => pinEditionRumors(community, net, id).length > before.length);
       await dutiesSettled(community);
       const after = pinEditionRumors(community, net, id);
       expect(after).toHaveLength(before.length + 1);
@@ -1268,10 +1365,8 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
       const head = after.at(-1)!;
       expect(typeof (JSON.parse(head.content) as { sealed?: unknown }).sealed).toBe("string");
       expect(head.content).not.toContain("corrected");
-      const pinning = (community as unknown as { pinning: CommunityPins }).pinning;
-      const list = pinning.pinList(id);
+      const list = community.getChannel(id)!.pinList();
       if (!list.available) throw new Error("the refreshed Pin List cannot be opened");
-      const edit = await newestOfKind(community, id, 3302);
       expect(verifyPinEntry(list.entries[0], id)?.edit?.id).toBe(getEventHash(edit));
       const pin = watching.seen.at(-1)![0];
       expect(pin.text).toBe("members only, corrected");
@@ -1288,10 +1383,10 @@ async function pinnedPrivate(
   net: FakeRelayPool,
   text: string,
 ): Promise<{ id: string; messageId: string }> {
-  const id = await community.createChannel("members", { private: true });
+  const id = await community.admin.createChannel("members", { private: true });
   await settle();
   const messageId = await say(community, id, text);
-  await community.setPins(id, [proofFor(community, net, id, messageId)]);
+  await community.getChannel(id)!.setPins([proofFor(community, net, id, messageId)]);
   await dutiesSettled(community);
   return { id, messageId };
 }
@@ -1303,7 +1398,8 @@ describe("ConcordCommunity private channel rekey refresh", () => {
       const { id } = await pinnedPrivate(community, net, "members only");
       const before = pinEditionRumors(community, net, id);
       const pinning = (community as unknown as { pinning: CommunityPins }).pinning;
-      const listBefore = pinning.pinList(id);
+      const channel = community.getChannel(id)!;
+      const listBefore = channel.pinList();
       if (!listBefore.available) throw new Error("the Pin List cannot be opened before the rekey");
       expect(JSON.parse(before.at(-1)!.content).epoch).toBe("1");
       // The rotation mark is made after the rekey wraps are out and before the key commit (epoch still 1).
@@ -1313,7 +1409,7 @@ describe("ConcordCommunity private channel rekey refresh", () => {
         marks.push({ channelId, epoch: community.material.channels.find((key) => key.id === channelId)?.epoch });
         noteRotation(channelId);
       };
-      await community.rotateChannel(id, { keep: [pubkey] });
+      await community.admin.rotateChannel(id, { keep: [pubkey] });
       expect(marks).toEqual([{ channelId: id, epoch: 1 }]);
       await dutiesSettled(community);
       await dutiesSettled(community);
@@ -1324,7 +1420,7 @@ describe("ConcordCommunity private channel rekey refresh", () => {
       const body = JSON.parse(head.content) as { epoch: string; sealed: string };
       expect(body.epoch).toBe("2");
       expect(head.content).not.toContain("members only");
-      const listAfter = pinning.pinList(id);
+      const listAfter = channel.pinList();
       if (!listAfter.available) throw new Error("the resealed Pin List cannot be opened");
       expect(listAfter.entries).toEqual(listBefore.entries);
       expect(listAfter.entries.map((entry) => entry.seal.content)).toEqual(
@@ -1346,7 +1442,7 @@ describe("ConcordCommunity private channel rekey refresh", () => {
     let sub: Subscription | undefined;
     try {
       const { id } = await pinnedPrivate(a.community, a.net, "members only");
-      await a.community.rotateChannel(id, { keep: [a.pubkey] });
+      await a.community.admin.rotateChannel(id, { keep: [a.pubkey] });
       await dutiesSettled(a.community);
       await dutiesSettled(a.community);
       const material = a.community.material;
@@ -1367,8 +1463,8 @@ describe("ConcordCommunity private channel rekey refresh", () => {
       await reader.start();
       await dutiesSettled(reader);
       expect((reader.material.channels.find((key) => key.id === id)?.held ?? []).length).toBe(0);
-      expect((await reader.pins(id)).map((pin) => pin.text)).toEqual(["members only"]);
-      const watching = watch(reader, id);
+      expect((await reader.getChannel(id)!.getPins()).map((pin) => pin.text)).toEqual(["members only"]);
+      const watching = await watch(reader, id);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["members only"]);
       // Reading is not writing: the reader republishes nothing for a list already at its key.
@@ -1425,8 +1521,7 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
     let sub: Subscription | undefined;
     try {
       const { id, messageId } = await pinnedPrivate(community, net, "secret era");
-      const original = (await firstValueFrom(community.channelTimeline(id, [{ kinds: [9] }])))
-        .find((rumor) => rumor.id === messageId)!;
+      const original = await visibleRumor(community, id, 9, (rumor) => rumor.id === messageId);
       expect(JSON.parse(pinHead(community, id).edition.rumor.content).sealed).toBeDefined();
       // A conversion edition flips the channel to public while the Pin List head stays sealed.
       const channelHead = community.state$.value.controlVerification!.heads.get(id)!;
@@ -1442,13 +1537,13 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
       await dutiesSettled(community);
       expect(community.state$.value.channels.find((channel) => channel.channel_id === id)?.private).toBe(false);
       const before = pinEditions(community, net, id);
-      const watching = watch(community, id);
+      const watching = await watch(community, id);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["secret era"]);
       // The owner deletes the pinned message: a sealed list on a public channel must not be re-formed as public.
-      // The private rumor partition is gone, but an app-held target remains usable for deletion.
-      expect(await firstValueFrom(community.channelTimeline(id, [{ kinds: [9] }]))).toEqual([]);
-      await community.deleteMessage(id, original);
+      // A privacy conversion is not revocation; historically held private messages remain readable.
+      expect((await channelRows(community, id, [9])).map((rumor) => rumor.id)).toContain(messageId);
+      await community.messaging.deleteMessage(id, original);
       await dutiesSettled(community);
       await dutiesSettled(community);
       expect(pinEditions(community, net, id)).toBe(before);
@@ -1460,7 +1555,7 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
       expect(skipped[0].key).toBe(id);
       // The local projection still hides the deleted pin.
       expect(watching.seen.at(-1)).toEqual([]);
-      expect(await community.pins(id)).toEqual([]);
+      expect(await community.getChannel(id)!.getPins()).toEqual([]);
     } finally {
       await finish(community, store, sub);
     }
@@ -1475,7 +1570,7 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
     let sub: Subscription | undefined;
     try {
       const { id } = await pinnedPrivate(a.community, a.net, "old era");
-      await a.community.rotateChannel(id, { keep: [a.pubkey] });
+      await a.community.admin.rotateChannel(id, { keep: [a.pubkey] });
       await dutiesSettled(a.community);
       expect(JSON.parse(pinHead(a.community, id).edition.rumor.content).epoch).toBe("1");
       const material = a.community.material;
@@ -1486,13 +1581,12 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
         ...material,
         channels: material.channels.map((key) => key.id === id ? bare : key),
       });
-      const pinning = (holder.engine as unknown as { pinning: CommunityPins }).pinning;
-      expect(pinning.pinList(id).available).toBe(false);
-      const watching = watch(holder.engine, id);
+      expect(holder.engine.getChannel(id)!.pinList().available).toBe(false);
+      const watching = await watch(holder.engine, id);
       sub = watching.sub;
       expect(watching.seen.at(-1)).toEqual([]);
       await dutiesSettled(holder.engine);
-      expect(await holder.engine.pins(id)).toEqual([]);
+      expect(await holder.engine.getChannel(id)!.getPins()).toEqual([]);
       // It also refuses a replacement, and publishes no Pin List edition of its own.
       expect(holder.net.published).toHaveLength(0);
     } finally {
@@ -1521,7 +1615,7 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
         });
       // Before the rekey the old key opens the list: the premise of the assertion below.
       expect(openWithOldKey(pinHead(a.community, id).edition.rumor.content).available).toBe(true);
-      await a.community.rotateChannel(id, { keep: [a.pubkey] });
+      await a.community.admin.rotateChannel(id, { keep: [a.pubkey] });
       await dutiesSettled(a.community);
       await dutiesSettled(a.community);
       const head = pinHead(a.community, id).edition.rumor.content;
@@ -1533,9 +1627,8 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
         { net: a.net, signer: stranger, pubkey: await stranger.getPublicKey() },
         { ...a.community.material, channels: a.community.material.channels.map((key) => key.id === id ? oldKey : key) },
       );
-      const pinning = (reader.engine as unknown as { pinning: CommunityPins }).pinning;
-      expect(pinning.pinList(id).available).toBe(false);
-      expect(await reader.engine.pins(id)).toEqual([]);
+      expect(reader.engine.getChannel(id)!.pinList().available).toBe(false);
+      expect(await reader.engine.getChannel(id)!.getPins()).toEqual([]);
       expect(reader.net.published).toHaveLength(0);
     } finally {
       reader?.engine.dispose();
@@ -1569,7 +1662,7 @@ describe("ConcordCommunity pin regressions across heads and Refoundings", () => 
     const { community, net, store, generalId } = await ownerCommunity();
     try {
       const keep = await say(community, generalId, "keeper");
-      await community.setPins(generalId, [proofFor(community, net, generalId, keep)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, keep)]);
       await dutiesSettled(community);
       const head = pinHead(community, generalId);
       const sibling = await EditionFactory.create({
@@ -1603,16 +1696,17 @@ describe("ConcordCommunity pin regressions across heads and Refoundings", () => 
     try {
       const keep = await say(community, generalId, "keeper");
       const doomed = await say(community, generalId, "doomed");
-      await community.setPins(generalId, [
+      await community.getChannel(generalId)!.setPins([
         proofFor(community, net, generalId, keep),
         proofFor(community, net, generalId, doomed),
       ]);
       await dutiesSettled(community);
       const before = pinEditionRumors(community, net, generalId);
       const predecessor = before.at(-1)!;
-      const original = (await community.channelStore(generalId).getTimeline([{ kinds: [9] }]))
+      const original = (await channelRows(community, generalId, [9]))
         .find((rumor) => rumor.id === doomed)!;
-      await community.deleteMessage(generalId, original);
+      await community.messaging.deleteMessage(generalId, original);
+      await waitFor(() => pinHead(community, generalId).version === before.length + 1);
       await dutiesSettled(community);
       const ownHead = pinHead(community, generalId);
       const omission = pinEditionRumors(community, net, generalId).at(-1)!;
@@ -1646,7 +1740,8 @@ describe("ConcordCommunity pin regressions across heads and Refoundings", () => 
         nonce++;
       }
       expect(winnerId < target).toBe(true);
-      await dutiesSettled(community);
+      expect(await pollUntil(() => pinHead(community, generalId).version === Number(ownHead.version) + 1))
+        .toBe(true);
       await dutiesSettled(community);
       const winner = pinEditionRumors(community, net, generalId).find((rumor) => getEventHash(rumor) === winnerId);
       if (!winner) throw new Error("the sibling edition was not published");
@@ -1665,11 +1760,11 @@ describe("ConcordCommunity pin regressions across heads and Refoundings", () => 
       );
       const entries = (JSON.parse(headRumor.content) as { entries: PinEntry[] }).entries;
       expect(entries.map((entry) => verifyPinEntry(entry, generalId)?.rumor.id)).toEqual([keep]);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["keeper"]);
       // The own omission was displaced by a sibling, not an ancestor of the head: a re-apply was due.
-      const retained = (await community.controlStore.getTimeline([{ kinds: [3308] }])).map((rumor) => ({ rumor }));
+      const retained = pinEditionRumors(community, net, generalId).map((rumor) => ({ rumor }));
       expect(classifyEditionLineage(ownHead, head, retained)).toEqual({ kind: "lost-sibling", depth: 1 });
     } finally {
       await finish(community, store, sub);
@@ -1684,16 +1779,18 @@ describe("ConcordCommunity pin regressions across heads and Refoundings", () => 
     let sub: Subscription | undefined;
     try {
       const messageId = await say(a.community, a.generalId, "survives refounding");
-      await a.community.setPins(a.generalId, [proofFor(a.community, a.net, a.generalId, messageId)]);
+      await a.community.getChannel(a.generalId)!.setPins([proofFor(a.community, a.net, a.generalId, messageId)]);
       await dutiesSettled(a.community);
-      await a.community.refound({ keep: [a.pubkey] });
+      await a.community.admin.refound({ keep: [a.pubkey] });
       await dutiesSettled(a.community);
       expect(a.community.material.held_roots?.length).toBeGreaterThan(0);
       reader = await engineOver(a, { ...a.community.material, held_roots: [] });
       // The reader has no old-epoch Chat keys: its channel store never holds the pinned original.
-      expect(await reader.engine.channelStore(a.generalId).getEvent(messageId)).toBeUndefined();
-      expect((await reader.engine.pins(a.generalId)).map((pin) => pin.text)).toEqual(["survives refounding"]);
-      const watching = watch(reader.engine, a.generalId);
+      expect(await reader.engine.getChannel(a.generalId)!.findRumor(messageId)).toBeUndefined();
+      expect((await reader.engine.getChannel(a.generalId)!.getPins()).map((pin) => pin.text)).toEqual([
+        "survives refounding",
+      ]);
+      const watching = await watch(reader.engine, a.generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["survives refounding"]);
     } finally {
@@ -1719,22 +1816,22 @@ describe("pinUpkeep opt-out (D-07)", () => {
       expect(hasPinMaintainer(community)).toBe(false);
       const keep = await say(community, generalId, "keeper");
       const doomed = await say(community, generalId, "doomed");
-      await community.setPins(generalId, [
+      await community.getChannel(generalId)!.setPins([
         proofFor(community, net, generalId, keep),
         proofFor(community, net, generalId, doomed),
       ]);
       await dutiesSettled(community);
       const editions = pinEditions(community, net, generalId);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
-      const original = (await community.channelStore(generalId).getTimeline([{ kinds: [9] }]))
+      const original = (await channelRows(community, generalId, [9]))
         .find((rumor) => rumor.id === doomed)!;
-      await community.deleteMessage(generalId, original);
+      await community.messaging.deleteMessage(generalId, original);
       await dutiesSettled(community);
       await new Promise((resolve) => setTimeout(resolve, 100));
       // The pin is still hidden locally, but nothing was published on its behalf.
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["keeper"]);
-      expect((await community.pins(generalId)).map((pin) => pin.text)).toEqual(["keeper"]);
+      expect((await community.getChannel(generalId)!.getPins()).map((pin) => pin.text)).toEqual(["keeper"]);
       expect(pinEditions(community, net, generalId)).toBe(editions);
       expect((community as unknown as { duties: DutyScope }).duties.pending).toBe(0);
     } finally {
@@ -1791,21 +1888,21 @@ describe("ConcordCommunity pins after dissolution", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "scrub me");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await dutiesSettled(community);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["scrub me"]);
       const original = await newestOfKind(community, generalId, 9);
-      await community.dissolve();
+      await community.admin.dissolve();
       await settle();
       expect(community.state$.value.dissolved).toBe(true);
       const editions = pinEditions(community, net, generalId);
       const control = controlWraps(community, net);
-      await community.deleteMessage(generalId, original);
+      await community.messaging.deleteMessage(generalId, original);
       await dutiesSettled(community);
       expect(watching.seen.at(-1)).toEqual([]);
-      expect(await community.pins(generalId)).toEqual([]);
+      expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
       expect(pinEditions(community, net, generalId)).toBe(editions);
       expect(controlWraps(community, net)).toBe(control);
     } finally {
@@ -1821,19 +1918,19 @@ describe("ConcordCommunity pins after dissolution", () => {
     let sub: Subscription | undefined;
     try {
       const id = await say(community, generalId, "gone from the store");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await dutiesSettled(community);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)).toHaveLength(1);
       const original = await newestOfKind(community, generalId, 9);
-      await community.dissolve();
+      await community.admin.dissolve();
       await settle();
-      await community.channelStore(generalId).remove(original);
-      expect(await community.channelStore(generalId).getEvent(original.id)).toBeUndefined();
+      await evictLocal(community, generalId, original.id);
+      expect(await community.getChannel(generalId)!.findRumor(original.id)).toBeUndefined();
       const editions = pinEditions(community, net, generalId);
       const control = controlWraps(community, net);
-      await community.deleteMessage(generalId, original);
+      await community.messaging.deleteMessage(generalId, original);
       await dutiesSettled(community);
       expect(watching.seen.at(-1)).toEqual([]);
       expect(pinEditions(community, net, generalId)).toBe(editions);
@@ -1858,15 +1955,17 @@ describe("ConcordCommunity pins after dissolution", () => {
       };
       const rumor: Rumor = { ...base, id: getEventHash(base) };
       const key = new Uint8Array(32).fill(5);
-      await community.setPins(generalId, [createPinProof(await sealRumor(key, foreign)(rumor), key) as PinEntry]);
+      await community.getChannel(generalId)!.setPins([
+        createPinProof(await sealRumor(key, foreign)(rumor), key) as PinEntry,
+      ]);
       await dutiesSettled(community);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["someone else's words"]);
-      await community.dissolve();
+      await community.admin.dissolve();
       await settle();
       const published = net.published.length;
-      const error = await rejection(community.deleteMessage(generalId, rumor));
+      const error = await rejection(community.messaging.deleteMessage(generalId, rumor));
       expect((error as Error)?.message).toContain("community dissolved");
       await dutiesSettled(community);
       expect(net.published).toHaveLength(published);
@@ -1896,25 +1995,25 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
       await community.setMessageExpiration(3600);
       await settle();
       const id = await say(community, generalId, "disappearing pin");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await dutiesSettled(community);
       const editions = pinEditions(community, net, generalId);
       const published = net.published.length;
       const original = await newestOfKind(community, generalId, 9);
       expect(original.id).toBe(id);
-      expect((await community.pins(generalId)).map((pin) => pin.text)).toEqual(["disappearing pin"]);
+      expect((await community.getChannel(generalId)!.getPins()).map((pin) => pin.text)).toEqual(["disappearing pin"]);
       const expiry = rumorExpiration(original)!;
       expect(expiry).toBeGreaterThan(Date.now() / 1000);
 
       await pastExpiry(expiry, async () => {
         // Display-side hiding is already in force before any purge (D-11).
-        expect(await community.pins(generalId)).toEqual([]);
+        expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
         expect(await community.purgeExpiredMessages()).toBeGreaterThanOrEqual(1);
-        const kept = await community.channelStore(generalId).getTimeline([{ kinds: [9] }]);
+        const kept = await channelRows(community, generalId, [9]);
         expect(kept.some((rumor) => rumor.id === id)).toBe(false);
         // The Pin List entry carries the proof, so the pin stays hidden and still shows with showExpired.
-        expect(await community.pins(generalId)).toEqual([]);
-        const shown = await community.pins(generalId, { showExpired: true });
+        expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
+        const shown = await community.getChannel(generalId)!.getPins({ showExpired: true });
         expect(shown.map((pin) => pin.text)).toEqual(["disappearing pin"]);
         expect(shown[0].expiresAt).toBe(expiry);
       });
@@ -1936,29 +2035,33 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
     const { community, net, store, generalId } = await ownerCommunity((s) => s, { pinUpkeep: false });
     try {
       const id = await say(community, generalId, "original text");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await settle();
       await community.setMessageExpiration(60);
       await settle();
-      await community.editMessage(generalId, id, "short lived edit");
+      await community.messaging.editMessage(generalId, id, "short lived edit");
       await settle();
       const editions = pinEditions(community, net, generalId);
       const published = net.published.length;
       const edit = await newestOfKind(community, generalId, 3302);
       const expiry = rumorExpiration(edit)!;
       expect(expiry).toBeGreaterThan(Date.now() / 1000);
-      expect((await community.pins(generalId)).map((pin) => pin.text)).toEqual(["short lived edit"]);
-      expect((await community.pins(generalId))[0].entry.edit).toBeUndefined();
+      const retained = await durableChatRows(community, generalId, edit.id);
+      expect(retained).toHaveLength(1);
+      expect(retained[0].seal.kind).toBe(20013);
+      expect((await community.getChannel(generalId)!.getPins()).map((pin) => pin.text)).toEqual(["short lived edit"]);
+      expect((await community.getChannel(generalId)!.getPins())[0].entry.edit).toBeUndefined();
 
       await pastExpiry(expiry, async () => {
         // Before the purge the expired newest Edit hides the pin (D-11).
-        expect(await community.pins(generalId)).toEqual([]);
+        expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
         expect(await community.purgeExpiredMessages()).toBeGreaterThanOrEqual(1);
         // Purge wins: the expired Edit text is gone from the store and never kept on disk.
-        const edits = await community.channelStore(generalId).getTimeline([{ kinds: [3302] }]);
+        expect(await durableChatRows(community, generalId, edit.id)).toEqual([]);
+        const edits = await channelRows(community, generalId, [3302]);
         expect(edits.some((rumor) => rumor.content === "short lived edit")).toBe(false);
         // The original never expired, and the entry bundles only it, so the pin shows the older text again.
-        const shown = await community.pins(generalId);
+        const shown = await community.getChannel(generalId)!.getPins();
         expect(shown.map((pin) => pin.text)).toEqual(["original text"]);
         expect(shown[0].edited).toBe(false);
       });
@@ -1977,16 +2080,19 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
     const { community, net, store, generalId } = await ownerCommunity();
     try {
       const id = await say(community, generalId, "original text");
-      await community.setPins(generalId, [proofFor(community, net, generalId, id)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
       await dutiesSettled(community);
       await community.setMessageExpiration(60);
       await settle();
-      await community.editMessage(generalId, id, "short lived edit");
-      await dutiesSettled(community);
+      await community.messaging.editMessage(generalId, id, "short lived edit");
+      const edit = await newestOfKind(community, generalId, 3302);
+      await waitFor(() => {
+        const list = community.getChannel(generalId)!.pinList();
+        return list.available && verifyPinEntry(list.entries[0], generalId)?.edit?.id === edit.id;
+      });
       // Upkeep refreshed the entry's bundle to the Edit before time moves.
       const head = pinEditionRumors(community, net, generalId).at(-1)!;
       const entries = (JSON.parse(head.content) as { entries: PinEntry[] }).entries;
-      const edit = await newestOfKind(community, generalId, 3302);
       expect(verifyPinEntry(entries[0], generalId)?.edit?.id).toBe(getEventHash(edit));
       const editions = pinEditions(community, net, generalId);
       const published = net.published.length;
@@ -1996,14 +2102,14 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
       expect(seals.size(generalId)).toBe(1);
 
       await pastExpiry(expiry, async () => {
-        expect(await community.pins(generalId)).toEqual([]);
+        expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
         expect(await community.purgeExpiredMessages()).toBeGreaterThanOrEqual(1);
-        const edits = await community.channelStore(generalId).getTimeline([{ kinds: [3302] }]);
+        const edits = await channelRows(community, generalId, [3302]);
         expect(edits.some((rumor) => rumor.content === "short lived edit")).toBe(false);
         // Non-vacuity: a purge that left the in-memory index alone keeps the expired Edit's seal, still decryptable.
         expect(seals.size(generalId)).toBe(0);
-        expect(await community.pins(generalId)).toEqual([]);
-        const shown = await community.pins(generalId, { showExpired: true });
+        expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
+        const shown = await community.getChannel(generalId)!.getPins({ showExpired: true });
         expect(shown.map((pin) => pin.text)).toEqual(["short lived edit"]);
         expect(shown[0].expiresAt).toBe(expiry);
       });
@@ -2017,9 +2123,7 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
     }
   });
 
-  // Non-vacuity: the default stores' own expiry timers remove the Edit row and its wrap before any purge runs, so a
-  // purge that forgot only the seals of rows it found itself keeps the expired Edit's seal in memory.
-  it("a purge drops an Edit's seal after the stores' own expiry timers removed its row and wrap (CORD-08 §3)", async () => {
+  it("purge drops an expired Edit's cached seal even after the durable envelope was removed (CORD-08 §3)", async () => {
     const { community, store, generalId } = await ownerCommunity();
     let time: FakeTime | undefined;
     try {
@@ -2028,7 +2132,7 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
       await settle();
       // The fake clock is armed before the Edit is stored, so the stores arm their expiry timers on it.
       time = new FakeTime(Date.now());
-      const editing = community.editMessage(generalId, id, "short lived edit");
+      const editing = community.messaging.editMessage(generalId, id, "short lived edit");
       await time.tickAsync(200);
       await editing;
       await time.tickAsync(200);
@@ -2037,9 +2141,10 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
         .pinning.maintainer.seals;
       expect(seals.size(generalId)).toBe(1);
 
-      await time.tickAsync(rumorExpiration(edit)! * 1000 + 1_000 - Date.now());
-      // The channel store removed the Edit row on its own timer, before any purge.
-      expect(await community.channelStore(generalId).getTimeline([{ kinds: [3302] }])).toEqual([]);
+      expect(await durableChatRows(community, generalId, edit.id)).toHaveLength(1);
+      await evictLocal(community, generalId, edit.id);
+      expect(await durableChatRows(community, generalId, edit.id)).toEqual([]);
+      await time.tickAsync(rumorExpiration(edit)! * 1000 - Date.now());
       expect(seals.size(generalId)).toBe(1);
       await community.purgeExpiredMessages();
       expect(seals.size(generalId)).toBe(0);
@@ -2054,23 +2159,33 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
     const id = await say(community, generalId, "original text");
     await community.setMessageExpiration(60);
     await settle();
-    await community.editMessage(generalId, id, "short lived edit");
+    await community.messaging.editMessage(generalId, id, "short lived edit");
     await settle();
     const edit = await newestOfKind(community, generalId, 3302);
     const planes = (community as unknown as { keys: ConcordKeys }).keys.planes;
     let decoded: ReturnType<typeof decodeReceivedWrap> = null;
     let info: PlaneInfo | undefined;
+    let originalWire: NostrEvent | undefined;
     for (const wrap of net.published) {
       info = planes.get(wrap.pubkey);
       decoded = info?.type === "channel" ? decodeReceivedWrap(wrap, info) : null;
-      if (decoded && getEventHash(decoded.rumor) === getEventHash(edit)) break;
+      if (decoded && getEventHash(decoded.rumor) === getEventHash(edit)) {
+        originalWire = wrap;
+        break;
+      }
     }
-    if (!decoded || !info) throw new Error("no published wrap carries the Edit");
+    if (!decoded || !info || !originalWire) throw new Error("no published wrap carries the Edit");
     const internals = community as unknown as {
       pinning: { maintainer: { seals: { size(id: string): number; clear(): void } } };
-      route(info: PlaneInfo, decoded: NonNullable<ReturnType<typeof decodeReceivedWrap>>): Promise<void>;
+      route(
+        info: PlaneInfo,
+        decoded: NonNullable<ReturnType<typeof decodeReceivedWrap>>,
+        report: undefined,
+        incoming: boolean,
+        wire: NostrEvent,
+      ): Promise<void>;
     };
-    const route = () => internals.route(info!, decoded!);
+    const route = () => internals.route(info!, decoded!, undefined, true, originalWire!);
     return { edit, route, seals: internals.pinning.maintainer.seals };
   }
 
@@ -2086,7 +2201,7 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
         expect(seals.size(generalId)).toBe(0);
         // The same Edit, decoded while live, reaches route only after its expiry passed.
         await route();
-        const edits = await community.channelStore(generalId).getTimeline([{ kinds: [3302] }]);
+        const edits = await channelRows(community, generalId, [3302]);
         expect(edits.some((rumor) => rumor.content === "short lived edit")).toBe(false);
         expect(seals.size(generalId)).toBe(0);
       });
@@ -2095,22 +2210,19 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
     }
   });
 
-  // Non-vacuity: the store rounds its clock, so in the last half-second before expiry it refuses an Edit the library
-  // still judges live; a seal index pruned only through rows a purge finds keeps that seal with no row to find.
-  it("the seal of an Edit the store refuses in its last half-second is dropped by the next purge (CORD-08 §3, D-21)", async () => {
+  it("keeps an Edit through its last half-second and purges its proof at exact expiry (CORD-08 §3)", async () => {
     const { community, net, store, generalId } = await ownerCommunity();
     try {
       const { edit, route, seals } = await decodedShortLivedEdit(community, net, generalId);
       const expiry = rumorExpiration(edit)!;
-      await community.channelStore(generalId).remove(edit);
+      await evictLocal(community, generalId, edit.id);
       seals.clear();
 
       let time = new FakeTime(expiry * 1000 - 400);
       try {
         await route();
-        // The library judged the Edit live and noted its seal; the store, rounding to the second, refused the row.
         expect(seals.size(generalId)).toBe(1);
-        expect(await community.channelStore(generalId).getTimeline([{ kinds: [3302] }])).toEqual([]);
+        expect((await channelRows(community, generalId, [3302])).map(({ id }) => id)).toContain(edit.id);
       } finally {
         time.restore();
       }
@@ -2118,6 +2230,7 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
       try {
         await community.purgeExpiredMessages();
         expect(seals.size(generalId)).toBe(0);
+        expect(await channelRows(community, generalId, [3302])).toEqual([]);
       } finally {
         time.restore();
       }
@@ -2160,7 +2273,7 @@ async function bannedCurator(
   const first = await say(community, channelId, "first");
   const second = await say(community, channelId, "second");
   const entries = [proofFor(community, net, channelId, first), proofFor(community, net, channelId, second)];
-  await community.setPins(channelId, [entries[0]]);
+  await community.getChannel(channelId)!.setPins([entries[0]]);
   await settle();
   const base = pinHead(community, channelId);
   const baseEditions = pinEditions(community, net, channelId);
@@ -2186,7 +2299,7 @@ async function bannedCurator(
   await deliverWraps(community, [wrap]);
   expect(pinHead(community, channelId).edition.author).toBe(curator);
 
-  await community.ban(curator);
+  await community.admin.ban(curator);
   await settle();
   return { curator, baseHash: base.hash, baseVersion: Number(base.version), baseEditions };
 }
@@ -2205,7 +2318,7 @@ describe("banned pinners (DEC-04, D-16)", () => {
       const head = pinHead(community, generalId);
       expect(head.hash).toBe(baseHash);
       expect(head.edition.author).toBe(community.material.owner);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["first"]);
 
@@ -2230,7 +2343,7 @@ describe("banned pinners (DEC-04, D-16)", () => {
     try {
       const { baseHash, baseVersion, baseEditions } = await bannedCurator(community, net, generalId);
       const third = await say(community, generalId, "third");
-      await community.setPins(generalId, [proofFor(community, net, generalId, third)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, third)]);
       await dutiesSettled(community);
 
       const editions = pinEditionRumors(community, net, generalId);
@@ -2241,7 +2354,7 @@ describe("banned pinners (DEC-04, D-16)", () => {
       const head = pinHead(community, generalId);
       expect(head.edition.author).toBe(community.material.owner);
       expect(head.hash).not.toBe(baseHash);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["third"]);
     } finally {
@@ -2260,36 +2373,43 @@ describe("banned pinners (DEC-04, D-16)", () => {
     });
     let sub: Subscription | undefined;
     try {
-      const doomed = await say(author.engine, generalId, "doomed");
+      const doomed = await say(author.engine, generalId, "doomed").catch((cause: unknown) => {
+        throw new Error("Author could not publish the original pin candidate", { cause });
+      });
       const keep = await say(community, generalId, "keeper");
       await deliverWraps(community, author.net.published);
-      await community.setPins(generalId, [
+      await community.getChannel(generalId)!.setPins([
         proofFor(author.engine, author.net, generalId, doomed),
         proofFor(community, net, generalId, keep),
       ]);
       await dutiesSettled(community);
       const before = pinEditions(community, net, generalId);
       // D-19: a banned author's pin is hidden by default, so this reader opts in to see the pin the ban left on the list.
-      const watching = watch(community, generalId, { showBanned: true });
+      const watching = await watch(community, generalId, { showBanned: true });
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text).sort()).toEqual(["doomed", "keeper"]);
 
-      await community.ban(member);
+      await community.admin.ban(member);
       await dutiesSettled(community);
       expect(community.state$.value.banlist.has(member)).toBe(true);
       expect(watching.seen.at(-1)?.map((pin) => pin.text).sort()).toEqual(["doomed", "keeper"]);
-      expect((await community.pins(generalId)).map((pin) => pin.text)).toEqual(["keeper"]);
+      expect((await community.getChannel(generalId)!.getPins()).map((pin) => pin.text)).toEqual(["keeper"]);
 
       const from = author.net.published.length;
-      const original = (await author.engine.channelStore(generalId).getTimeline([{ kinds: [9] }]))
+      const original = (await channelRows(author.engine, generalId, [9]))
         .find((rumor) => rumor.id === doomed)!;
-      await author.engine.deleteMessage(generalId, original);
+      await author.engine.messaging.deleteMessage(generalId, original).catch((cause: unknown) => {
+        throw new Error("Author could not send their self-scrub", { cause });
+      });
       await settle();
       await deliverWraps(community, author.net.published.slice(from));
+      // Allow the asynchronous projection/upkeep to publish; the exact edition count below is the verdict.
+      await waitFor(() => pinEditions(community, net, generalId) > before).catch(() => {});
       await dutiesSettled(community);
 
-      expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["keeper"]);
       expect(pinEditions(community, net, generalId)).toBe(before + 1);
+      expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["keeper"]);
+      expect((await channelRows(community, generalId, [5])).some(({ pubkey }) => pubkey === member)).toBe(false);
       (community as unknown as { duties: DutyScope }).duties.reevaluate();
       await dutiesSettled(community);
       expect(pinEditions(community, net, generalId)).toBe(before + 1);
@@ -2316,34 +2436,37 @@ describe("banned pinners (DEC-04, D-16)", () => {
       const doomed = await say(author.engine, generalId, "banned author");
       const keep = await say(community, generalId, "keeper");
       await deliverWraps(community, author.net.published);
-      await community.setPins(generalId, [
+      await community.getChannel(generalId)!.setPins([
         proofFor(author.engine, author.net, generalId, doomed),
         proofFor(community, net, generalId, keep),
       ]);
       await dutiesSettled(community);
       const before = pinEditions(community, net, generalId);
       const texts = (pins: VerifiedPin[] | undefined) => pins?.map((pin) => pin.text).sort();
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
-      const optingIn = watch(community, generalId, { showBanned: true });
+      const optingIn = await watch(community, generalId, { showBanned: true });
       optIn = optingIn.sub;
       expect(texts(watching.seen.at(-1))).toEqual(["banned author", "keeper"]);
 
-      await community.ban(member);
+      await community.admin.ban(member);
       await dutiesSettled(community);
       expect(community.state$.value.banlist.has(member)).toBe(true);
-      expect(texts(await community.pins(generalId))).toEqual(["keeper"]);
-      expect(texts(await community.pins(generalId, { showBanned: false }))).toEqual(["keeper"]);
-      expect(texts(await community.pins(generalId, { showBanned: true }))).toEqual(["banned author", "keeper"]);
+      expect(texts(await community.getChannel(generalId)!.getPins())).toEqual(["keeper"]);
+      expect(texts(await community.getChannel(generalId)!.getPins({ showBanned: false }))).toEqual(["keeper"]);
+      expect(texts(await community.getChannel(generalId)!.getPins({ showBanned: true }))).toEqual([
+        "banned author",
+        "keeper",
+      ]);
       expect(texts(watching.seen.at(-1))).toEqual(["keeper"]);
       expect(texts(optingIn.seen.at(-1))).toEqual(["banned author", "keeper"]);
       // Reader-side only: the Pin List is not rewritten by the suppression.
       expect(pinEditions(community, net, generalId)).toBe(before);
 
-      await community.unban(member);
+      await community.admin.unban(member);
       await dutiesSettled(community);
       expect(community.state$.value.banlist.has(member)).toBe(false);
-      expect(texts(await community.pins(generalId))).toEqual(["banned author", "keeper"]);
+      expect(texts(await community.getChannel(generalId)!.getPins())).toEqual(["banned author", "keeper"]);
       expect(texts(watching.seen.at(-1))).toEqual(["banned author", "keeper"]);
       expect(pinEditions(community, net, generalId)).toBe(before);
     } finally {
@@ -2364,10 +2487,10 @@ describe("ConcordCommunity Pin List limits and form (CORD-04 §7)", () => {
     try {
       const id = await say(community, generalId, "kept pin");
       const entry = proofFor(community, net, generalId, id);
-      await community.setPins(generalId, [entry]);
+      await community.getChannel(generalId)!.setPins([entry]);
       await settle();
       const first = pinHead(community, generalId);
-      const watching = watch(community, generalId);
+      const watching = await watch(community, generalId);
       sub = watching.sub;
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["kept pin"]);
 
@@ -2393,14 +2516,14 @@ describe("ConcordCommunity Pin List limits and form (CORD-04 §7)", () => {
         expect(head.prevHash).toBe(previous.hash);
         expect(head.edition.rumor.content).toBe(content);
         // Every reader treats its content as an empty list, so the entry disappears without a refusal.
-        expect(community.pinList(generalId)).toEqual({ available: true, entries: [] });
-        expect(await community.pins(generalId)).toEqual([]);
+        expect(community.getChannel(generalId)!.pinList()).toEqual({ available: true, entries: [] });
+        expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
         expect(watching.seen.at(-1)).toEqual([]);
         previous = head;
       }
 
       // A writer chains over the violating head at the next version, and the list is readable again.
-      await community.setPins(generalId, [entry]);
+      await community.getChannel(generalId)!.setPins([entry]);
       await dutiesSettled(community);
       const head = pinHead(community, generalId);
       expect(head.version).toBe(Number(first.version) + 3);
@@ -2416,17 +2539,17 @@ describe("ConcordCommunity Pin List limits and form (CORD-04 §7)", () => {
     const { community, net, store, generalId } = await ownerCommunity((s) => s, { pinUpkeep: false });
     try {
       const publicId = await say(community, generalId, "public words");
-      await community.setPins(generalId, [proofFor(community, net, generalId, publicId)]);
+      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, publicId)]);
       await settle();
       const publicBody = JSON.parse(pinEditionRumors(community, net, generalId).at(-1)!.content);
       expect(Array.isArray(publicBody.entries)).toBe(true);
       expect(publicBody.entries).toHaveLength(1);
       expect(publicBody.sealed).toBeUndefined();
 
-      const privateChannel = await community.createChannel("members", { private: true });
+      const privateChannel = await community.admin.createChannel("members", { private: true });
       await settle();
       const privateId = await say(community, privateChannel, "members only words");
-      await community.setPins(privateChannel, [proofFor(community, net, privateChannel, privateId)]);
+      await community.getChannel(privateChannel)!.setPins([proofFor(community, net, privateChannel, privateId)]);
       await settle();
       const privateBody = JSON.parse(pinEditionRumors(community, net, privateChannel).at(-1)!.content);
       expect(typeof privateBody.sealed).toBe("string");

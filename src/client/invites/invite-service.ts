@@ -4,7 +4,18 @@ import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import type { PublishOptions, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { filter, lastValueFrom, merge, NEVER, type Observable, takeUntil, timer } from "rxjs";
+import {
+  combineLatest,
+  filter,
+  firstValueFrom,
+  lastValueFrom,
+  map,
+  merge,
+  NEVER,
+  type Observable,
+  takeUntil,
+  timer,
+} from "rxjs";
 import { DirectInviteFactory } from "../../factories/direct-invite.ts";
 import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
@@ -35,8 +46,12 @@ interface InviteServiceOptions<S> {
   actor: string;
   signer: ISigner;
   signers: Pick<StreamSigners, "addSecretKey">;
-  ledger: Pick<MaterialLedger<S>, "current">;
+  ledger: Pick<MaterialLedger<S>, "current" | "committed$">;
   authority: ActionAuthority;
+  /** Successor authority may be temporarily unhydrated after the material commit requests a refresh. */
+  refreshReady$: Observable<boolean>;
+  /** Emits after the coherent authority view has been installed, including on a scope change. */
+  refreshView$: Observable<unknown>;
   registry: {
     canDo(permission: bigint): boolean;
     registerInviteLink(linkPubkey: string): Promise<void>;
@@ -141,9 +156,25 @@ export class InviteService<S = never> {
   /** CORD-05 §2: refresh viable links independently, using only current shareable capabilities. */
   async refreshInviteBundles(links: ConcordInviteLink[]): Promise<void> {
     const { actor, authority, ledger, publisher, signers, diagnostics, store } = this.#o;
-    await authority.ready();
-    authority.assertActive();
+    if (!links.some(({ revoked }) => !revoked)) return;
+    const scope = ledger.current.material;
+    const ready = await firstValueFrom(
+      combineLatest([this.#o.refreshReady$, this.#o.refreshView$]).pipe(
+        filter(([value]) =>
+          value && sameActionCoordinate(scope, ledger.current.material) &&
+          sameActionCoordinate(scope, authority.current().material)
+        ),
+        map(() => true),
+        takeUntil(merge(
+          ledger.committed$.pipe(filter(({ material }) => !sameActionCoordinate(scope, material))),
+          this.#o.disposed$ ?? NEVER,
+        )),
+      ),
+      { defaultValue: false },
+    );
+    if (!ready) return;
     for (const link of links) {
+      if (!sameActionCoordinate(scope, ledger.current.material)) return;
       if (link.revoked) continue;
       try {
         const initial = ledger.current.material;

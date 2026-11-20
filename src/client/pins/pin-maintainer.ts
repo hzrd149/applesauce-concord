@@ -4,7 +4,7 @@
 // DutyScope; this module creates no timer of its own and stores no duty. Duties are derived from verified state each
 // time the head, the channel inputs or the authority change, keyed by channel, selected head hash and cutoff revision,
 // so a new head or a cutoff revision supersedes old work. Internal: not exported from any barrel.
-import { combineLatest, distinctUntilChanged, map, type Observable, startWith, type Subscription } from "rxjs";
+import { distinctUntilChanged, map, type Observable, type Subscription } from "rxjs";
 import type { Rumor } from "applesauce-core/helpers/event";
 
 import type { PlaneInfo } from "../../helpers/keys.ts";
@@ -13,6 +13,7 @@ import {
   encodePinList,
   type PinEntry,
   type PinListRead,
+  type PinProof,
   type VerifiedPin,
 } from "../../helpers/pins.ts";
 import { type PinUpkeepPlan, type PinUpkeepStage, planPinUpkeep } from "../../helpers/pin-upkeep.ts";
@@ -20,6 +21,7 @@ import type { CommunityState, ConcordSyncPhase, DecodedEvent } from "../../types
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyOptions, type DutyScope } from "../runtime/lifecycle.ts";
 import { PinEditSeals } from "./pin-edit-seals.ts";
+import type { ChannelEffects } from "../channels/envelope-timeline.ts";
 
 /**
  * The default window a witness (a holder who did not pin the message) waits before acting, in milliseconds, so the
@@ -55,7 +57,7 @@ export interface ConcordPinUpkeepOptions {
 /** The epoch and conversation key a private channel's Pin List is sealed with. */
 type SealKey = { epoch: number; convKey: Uint8Array };
 
-/** What {@link PinMaintainer} needs from its community; closures keep it free of engine state. */
+/** Pin-domain inputs and the duty scope used by the upkeep worker. */
 export interface PinMaintainerHost {
   /** The community's duty scope: the only owner of timers and retries. */
   duties(): DutyScope;
@@ -65,14 +67,10 @@ export interface PinMaintainerHost {
   self: string;
   /** Current folded community state. */
   state(): CommunityState;
-  /** Folded state changes. */
-  state$: Observable<CommunityState>;
   /** The community sync phase. */
   phase(): ConcordSyncPhase;
-  /** Sync phase changes. */
-  phase$: Observable<ConcordSyncPhase>;
-  /** Emits when channel key material changes outside the folded state. */
-  materialChanged$: Observable<void>;
+  /** Coherent channel authority/key changes or changes to mutation readiness. Emits an initial value. */
+  updates$: Observable<unknown>;
   /** Whether the local user may publish a Pin List now: not disposed or sealed, can sign Control, holds PIN_MESSAGES. */
   canWrite(): boolean;
   /** The opened selected Pin List of a channel. */
@@ -82,7 +80,7 @@ export interface PinMaintainerHost {
   /** The exact content of that head. */
   headContent(channelId: string): string | undefined;
   /** A channel's admitted inputs; emits after a cutoff advances, even if surviving rumor ids are unchanged. */
-  channelInputs(channelId: string): Observable<Rumor[]>;
+  channelInputs(channelId: string): Observable<ChannelEffects>;
   /** Verify a Pin List entry for a channel (memoized by the host). */
   verify(entry: PinEntry, channelId: string): VerifiedPin | undefined;
   /** The held current key a private channel's Pin List is sealed with, or undefined when none is held. */
@@ -108,7 +106,10 @@ export interface PinMaintainerOptions {
 }
 
 interface Watch {
+  head: string;
+  epochs: string;
   rumors: Rumor[];
+  editProofs?: ReadonlyMap<string, PinProof>;
   /** Reconciliation of a retired source fences duties planned from earlier channel inputs. */
   cutoffRevision: number;
   waitingForInputs: boolean;
@@ -141,11 +142,7 @@ export class PinMaintainer {
     this.witnessDelayMs = options.witnessDelayMs ?? PIN_UPKEEP_WITNESS_DELAY_MS;
     this.rateLimit = options.rateLimit ?? PIN_UPKEEP_RATE_LIMIT;
     // Re-derive the watched set only when something it depends on changed, not on every chat-driven state emission.
-    this.subscription = combineLatest([
-      this.host.state$,
-      this.host.phase$,
-      this.host.materialChanged$.pipe(startWith(undefined)),
-    ]).pipe(
+    this.subscription = this.host.updates$.pipe(
       map(() => this.signature()),
       distinctUntilChanged(),
     ).subscribe(() => this.reconcile());
@@ -308,17 +305,28 @@ export class PinMaintainer {
       for (const channelId of this.seals.channelIds()) if (!present.has(channelId)) this.seals.dropChannel(channelId);
     }
     for (const [channelId, watch] of [...this.watched]) {
-      if (wanted.has(channelId)) continue;
+      if (
+        wanted.has(channelId) && watch.head === this.host.headHash(channelId) &&
+        watch.epochs === this.host.channelKeyEpochs(channelId)
+      ) continue;
       watch.sub?.unsubscribe();
       this.watched.delete(channelId);
     }
     for (const channelId of wanted) {
       if (this.watched.has(channelId)) continue;
-      const watch: Watch = { rumors: [], cutoffRevision: this.cutoffRevision, waitingForInputs: true };
+      const watch: Watch = {
+        head: this.host.headHash(channelId)!,
+        epochs: this.host.channelKeyEpochs(channelId),
+        rumors: [],
+        cutoffRevision: this.cutoffRevision,
+        waitingForInputs: true,
+      };
       this.watched.set(channelId, watch);
-      watch.sub = this.host.channelInputs(channelId).subscribe((rumors) => {
-        watch.rumors = rumors;
-        watch.waitingForInputs = false;
+      watch.sub = this.host.channelInputs(channelId).subscribe(({ rumors, complete, editProofs }) => {
+        watch.rumors = complete ? rumors : [];
+        watch.editProofs = complete ? editProofs : undefined;
+        watch.waitingForInputs = !complete;
+        if (!complete) this.host.duties().reevaluate();
         this.evaluate(channelId);
       });
     }
@@ -339,7 +347,10 @@ export class PinMaintainer {
         channelPrivate: channel.private,
         sealKeyEpoch: key?.epoch,
         rumors: this.watched.get(channelId)?.rumors ?? [],
-        editProof: (pin, edit) => this.seals.proof(channelId, pin, edit, now),
+        editProof: (pin, edit) => {
+          const proofs = this.watched.get(channelId)?.editProofs;
+          return proofs ? proofs.get(edit.id) : this.seals.proof(channelId, pin, edit, now);
+        },
         now,
         isBanned: (pubkey) => this.host.state().banlist.has(pubkey),
         verify: (entry, id) => this.host.verify(entry, id),
@@ -385,7 +396,9 @@ export class PinMaintainer {
       stage: plan.stage,
       delayMs,
       lifetimeMs: delayMs + PIN_UPKEEP_GRACE_MS,
-      eligible: () => currentHead() && this.watched.get(channelId)?.cutoffRevision === cutoffRevision,
+      eligible: () =>
+        currentHead() && this.watched.get(channelId) === watch && !watch.waitingForInputs &&
+        watch.cutoffRevision === cutoffRevision,
       run: async (context) => {
         // Nothing to publish at fire time (an Edit expired or lost its seal, a key went missing) is a cancellation,
         // not a success: settling would make every later request for this head answer quiet and drop new due work.

@@ -10,6 +10,7 @@
     "jsr:@std/internal@^1.0.14": "1.0.14",
     "jsr:@std/path@^1.1.5": "1.1.6",
     "jsr:@std/path@^1.1.6": "1.1.6",
+    "jsr:@std/testing@*": "1.0.21",
     "jsr:@std/testing@^1.0.21": "1.0.21",
     "npm:@noble/ciphers@^2.4.0": "2.4.0",
     "npm:@noble/curves@^2.4.0": "2.4.0",

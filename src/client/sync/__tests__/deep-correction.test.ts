@@ -250,7 +250,7 @@ it("deep correction parks conflicting recipient blobs in distinct signed chunks 
     undefined,
     vacVerifier(state, PERM.BAN),
   );
-  expect(ordinary.kind).toBe("adopt"); // The baseline fold sees a complete authorized generation.
+  expect(ordinary.kind).toBe("none"); // A contradictory recipient ciphertext also parks the ordinary owner fold.
   const selection = f.options.readRekeys;
   for (const wraps of [chunks, [...chunks].reverse()]) {
     f.options.readRekeys = (input) =>

@@ -57,8 +57,9 @@ A community is split into several of these streams, called planes:
   own random key that only invited members hold.
 - **Dissolved**: an address derived from the community ID alone, where the owner can publish a final tombstone.
 
-`ConcordCommunity` keeps a rumor store per plane (`controlStore`, `guestbookStore`, `channelStore(id)`) and derives
-observables from them (`metadata$`, `channels$`, `roles$`, `members$`). See [The client](./client).
+`ConcordCommunity` stores authenticated envelopes in an account-scoped database, with separate partitions for public and
+private chat. It exposes derived observables such as `metadata$`, `channels$`, `roles$` and `members$`, not writable
+stores. See [The client](./client).
 
 ## Epochs, rekeys and Refoundings
 
@@ -68,10 +69,11 @@ An epoch is a counter on a key. It goes up only when someone is removed:
 - A **Refounding** replaces the community root, which moves control, guestbook and every public channel to new
   addresses. It needs `BAN`. The current control state is copied into the new epoch.
 
-New keys are delivered as encrypted per-member blobs. A member is removed only when a complete, authorized rotation
-contains no blob for them. The client starts from accepted current keys and can backfill history under earlier keys it
-still holds. When a stream has a verified retirement time, messages dated at or before that second stay readable; later
-messages on the retired stream are not accepted. See [Administration](./admin) for how to rotate keys.
+New keys are delivered as encrypted per-member blobs. One verified owner delivery can unlock the new root without
+waiting for other delivery chunks. A member is removed only when a complete, authorized rotation contains no blob for
+them. The client starts from accepted current keys and can backfill history under earlier keys it still holds. When a
+stream has a verified retirement time, messages dated at or before that second stay readable; later messages on the
+retired stream are not accepted. See [Administration](./admin) for how to rotate keys.
 
 ## Editions and folds
 

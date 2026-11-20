@@ -1,10 +1,11 @@
 // Admin actions use the community's folded state. Control editions are built
-// here; actions requiring keys or cross-plane I/O delegate to the community.
+// here; actions requiring keys or cross-plane I/O use narrow service ports.
 
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 
-import { EditionFactory } from "../../factories/control.ts";
+import { DissolutionFactory, EditionFactory } from "../../factories/control.ts";
+import { KickFactory } from "../../factories/guestbook.ts";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { assertByteCap, DESCRIPTION_MAX_BYTES, NAME_MAX_BYTES } from "../../helpers/caps.ts";
 import {
@@ -69,12 +70,10 @@ import {
 } from "../../types.ts";
 // Type-only: erased at runtime, so this doesn't create an import cycle with the
 // community module that constructs us.
-import type { ConcordCommunity } from "../community.ts";
 import type { BanMembersOptions, BanMembersResult } from "./banlist.ts";
 import { INVITE_REGISTRY_UNREGISTER_STAGE } from "../invites/revocation.ts";
 import type { RefoundingResult } from "./refounding.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "../invites/invite-manager.ts";
-import type { ConcordRumorStore } from "../storage/databases/factory.ts";
 import type { ConcordUploader } from "../storage/media/uploader.ts";
 
 /** Options for {@link ConcordCommunityAdmin.createChannel}. */
@@ -117,13 +116,14 @@ export interface EditionHead {
   content: string;
 }
 
-/** Options for a {@link ConcordCommunityAdmin}, wired by {@link ConcordCommunity}. */
-export interface ConcordCommunityAdminOptions {
-  /** The owning community. Backs the cross-plane composites, whose implementations
-   *  need its key state, private-channel sub-engines, and relay handles. */
-  community: ConcordCommunity;
-  /** The retained Control Plane rumor store; selected heads come from the folded state. */
-  store: ConcordRumorStore;
+/** Control administration accepts authority and publication ports, never the aggregate feature API. */
+export interface ControlAdministrationOptions {
+  /** Publish a Guestbook action on the accepted route. */
+  publishGuestbook: (rumor: Awaited<ReturnType<typeof KickFactory.create>>) => Promise<void>;
+  /** Publish the owner-signed terminal marker. */
+  publishDissolution: (rumor: Awaited<ReturnType<typeof DissolutionFactory.create>>) => Promise<void>;
+  /** Fail closed before permission lookup while the current authority route is unsettled. */
+  assertActive?: () => void;
   /** The community's folded state, read as a snapshot at write time: roles/grants
    *  gate authority, and each edit patches the entity's current value. Never
    *  subscribed — the reactive surface lives on the community. */
@@ -148,30 +148,24 @@ export interface ConcordCommunityAdminOptions {
    *  key that never reaches `material` is lost on reload. A returned promise is
    *  awaited, so a failed save rejects `createChannel` before anything is published. */
   mintChannelKey: (channelId: string, name: string) => void | Promise<void>;
+  /** Seed the new channel's initial pin state after its edition is published. */
+  seedChannelPins?: (channelId: string, isPrivate: boolean) => Promise<void>;
   /** Reconcile access transitions after a Roles v2 policy write. */
   reconcileAccess?: (before: CommunityState) => Promise<void>;
 }
 
 /**
- * The community-management API, reached as `community.admin`. Grouped by intent rather
- * than by protocol plane, so a caller looking to remove someone finds `kick` and `ban`
- * together without learning that one writes the guestbook and the other the control
- * plane. Owns no fold and no subscription: reads come from the community's folded
- * snapshot through `state`.
+ * Owns Control edition preparation, authority rechecks and guarded publication.
+ * Does not delegate to feature services such as Banlist, Invites or Refounding.
  */
-export class ConcordCommunityAdmin {
+export class ControlAdministration {
   /** The acting user's hex pubkey — the authority every write here is checked against. */
   readonly pubkey: string;
-  /** Invite-link management, also reachable as `community.admin.invites`. */
-  readonly invites: ConcordCommunityAdminInvites;
+  private readonly opts: ControlAdministrationOptions;
 
-  private readonly opts: ConcordCommunityAdminOptions;
-
-  /** Wired by {@link ConcordCommunity}; not constructed directly by apps. */
-  constructor(options: ConcordCommunityAdminOptions) {
+  constructor(options: ControlAdministrationOptions) {
     this.opts = options;
     this.pubkey = options.pubkey;
-    this.invites = new ConcordCommunityAdminInvites(this);
   }
 
   /** The community's current material, read fresh each time — a Refounding replaces it,
@@ -233,6 +227,7 @@ export class ConcordCommunityAdmin {
   // predicate and rank math, never reconstruct authority from raw rumors.
   /** Check current permissions, strict target rank and the selected entity before writing. */
   private assertWrite(vsk: number, eid: string, content: string): void {
+    this.opts.assertActive?.();
     if (this.opts.state().dissolved) throw new Error("community dissolved");
     const head = this.selectedHead(eid);
     if (head && head.vsk !== vsk && !(head.vsk === VSK.ROLE && vsk === VSK.ROLE_V2)) {
@@ -663,6 +658,7 @@ export class ConcordCommunityAdmin {
     if (!isPrivate && options.category && this.opts.state().everyone) {
       await this.setChannelSync(channelId, options.category);
     }
+    await this.opts.seedChannelPins?.(channelId, isPrivate);
     return channelId;
   }
 
@@ -745,11 +741,6 @@ export class ConcordCommunityAdmin {
         guard,
       );
     }
-  }
-
-  /** Convert a Roles v2 channel between public and private without changing its identity. */
-  setChannelPrivacy(channelId: string, makePrivate: boolean): Promise<void> {
-    return this.opts.community.setChannelPrivacy(channelId, makePrivate);
   }
 
   /**
@@ -1206,83 +1197,23 @@ export class ConcordCommunityAdmin {
     await this.publishEdition(VSK.INVITE_REGISTRY, eid, JSON.stringify(next), INVITE_REGISTRY_UNREGISTER_STAGE);
   }
 
-  //
-  // Implemented on the community (they need its keys, sub-engines, and relays) and
-  // surfaced here so `admin` is the whole management API rather than the subset that
-  // happens to be one plane wide.
-
-  /**
-   * Ban several members in one Banlist edition (CORD-04 §§4, 6): validated first, then one edition, the role strips
-   * and, with `refound: true`, one shared Refounding. Needs `BAN`, `MANAGE_ROLES` and strict rank over every target;
-   * waits for a relay acknowledgment; serialized and rate-limited per community. A ban alone does not remove read
-   * access, a Refounding does.
-   */
-  banMembers(members: string[], options?: BanMembersOptions): Promise<BanMembersResult> {
-    return this.opts.community.banMembers(members, options);
-  }
-
-  /** Ban one member: {@link banMembers} without a Refounding. Rejects with an outrank or `BAN` error otherwise. */
-  ban(member: string): Promise<void> {
-    return this.opts.community.ban(member);
-  }
-
-  /**
-   * Lift a ban. Needs `BAN` and strict rank over the member (the owner can unban anyone), else rejects with
-   * `BanlistWriteBlockedError`. Waits for a relay acknowledgment; roles stripped by a ban are not restored.
-   */
-  unban(member: string): Promise<void> {
-    return this.opts.community.unban(member);
-  }
-
   /** Strip a member's roles and publish the Kick. */
-  kick(member: string): Promise<void> {
-    return this.opts.community.kick(member);
-  }
-
-  /** Mint a public invite link and register it (CORD-05 §5). */
-  createInvite(options: CreateInviteOptions): Promise<ConcordInviteLink> {
-    return this.opts.community.createInvite(options);
-  }
-
-  /** Retire a public invite link (bundle tombstone + registry removal). */
-  revokeInvite(invite: ConcordInviteLink): Promise<ConcordInviteLink> {
-    return this.opts.community.revokeInvite(invite);
-  }
-
-  /** Hand a member the current key for one or more private channels we hold (CORD-05 §6). */
-  grantChannelAccess(channels: string | string[], member: string): Promise<void> {
-    return this.opts.community.grantChannelAccess(channels, member);
-  }
-
-  /** Rotate a private channel's key to sever the excluded members (CORD-06). */
-  rotateChannel(channelId: string, opts: { keep: string[]; exclude?: string[] }): Promise<void> {
-    return this.opts.community.rotateChannel(channelId, opts);
-  }
-
-  /** Rotate the community root — the enforcement step behind a ban (CORD-06). */
-  refound(opts: {
-    keep: string[];
-    exclude?: string[];
-    channelRekeys?: Array<{ channelId: string; keep: string[] }>;
-  }): Promise<RefoundingResult> {
-    return this.opts.community.refound(opts);
-  }
-
-  /**
-   * Remove the stored Refounding only when `refound()` refuses to finish it (CORD-06 §3); resolves whether one was
-   * removed. See `ConcordCommunity.discardPendingRefounding`.
-   */
-  discardPendingRefounding(): Promise<boolean> {
-    return this.opts.community.discardPendingRefounding();
+  async kick(member: string): Promise<void> {
+    // CORD-04 §4: permission alone is not enough; the actor must outrank the target.
+    if (!refoundAuthority(this.opts.state(), PERM.KICK, member)(this.pubkey)) {
+      throw new Error(`cannot kick ${member} — you do not outrank them or lack KICK`);
+    }
+    await this.grantRoles(member, []);
+    await this.opts.publishGuestbook(await KickFactory.create(member, await this.vacFor(this.pubkey)));
   }
 
   /** Shut the community down. Owner only, and irreversible. */
-  dissolve(): Promise<void> {
-    return this.opts.community.dissolve();
+  async dissolve(): Promise<void> {
+    if (this.pubkey !== this.material.owner) throw new Error("only the owner can dissolve");
+    await this.opts.publishDissolution(await DissolutionFactory.create(this.material.community_id));
   }
 
-  /** Resolve a member's effective rank and permissions from the owner-rooted role and
-   *  grant chain — the authority every write in this class is gated on. */
+  /** Resolve a member's effective rank and permissions from the owner-rooted role and grant chain. */
   standingOf(member: string): Standing {
     const state = this.opts.state();
     if (member === state.material.owner) return resolveStanding(member, state.material.owner, new Map(), state.grants);
@@ -1311,8 +1242,7 @@ export class ConcordCommunityAdmin {
     return this.hasPerm(this.pubkey, perm, targetPosition);
   }
 
-  /** Whether `member` holds `perm` — the roster authority check, e.g. for accepting
-   *  a channel Rekey from a rotator. */
+  /** Whether `member` holds `perm`, optionally against the supplied rank or position. */
   hasPerm(member: string, perm: bigint, targetPosition: number | string = 0xffffffff): boolean {
     const standing = this.standingOf(member);
     if (!standing.isOwner) {
@@ -1331,6 +1261,103 @@ export class ConcordCommunityAdmin {
       isOwner: false,
       roleIds: [],
     }, perm);
+  }
+}
+
+type FeatureAdministration = Pick<
+  ConcordCommunityAdmin,
+  | "setChannelPrivacy"
+  | "rotateChannel"
+  | "banMembers"
+  | "ban"
+  | "unban"
+  | "createInvite"
+  | "revokeInvite"
+  | "grantChannelAccess"
+  | "refound"
+  | "discardPendingRefounding"
+>;
+
+/** Options wired by {@link ConcordCommunity}. */
+export interface ConcordCommunityAdminOptions extends ControlAdministrationOptions {
+  actions: FeatureAdministration;
+}
+
+/** The aggregate community-management API, reached as `community.admin`. */
+export class ConcordCommunityAdmin extends ControlAdministration {
+  /** Invite-link management, also reachable as `community.admin.invites`. */
+  readonly invites: ConcordCommunityAdminInvites;
+  private readonly actions: FeatureAdministration;
+
+  constructor({ actions, ...control }: ConcordCommunityAdminOptions) {
+    super(control);
+    this.actions = actions;
+    this.invites = new ConcordCommunityAdminInvites(this);
+  }
+
+  /** Convert a Roles v2 channel between public and private without changing its identity. */
+  setChannelPrivacy(channelId: string, makePrivate: boolean): Promise<void> {
+    return this.actions.setChannelPrivacy(channelId, makePrivate);
+  }
+
+  /**
+   * Ban several members in one Banlist edition (CORD-04 §§4, 6): validated first, then one edition, the role strips
+   * and, with `refound: true`, one shared Refounding. Needs `BAN`, `MANAGE_ROLES` and strict rank over every target;
+   * waits for a relay acknowledgment; serialized and rate-limited per community. A ban alone does not remove read
+   * access, a Refounding does.
+   */
+  banMembers(members: string[], options?: BanMembersOptions): Promise<BanMembersResult> {
+    return this.actions.banMembers(members, options);
+  }
+
+  /** Ban one member: {@link banMembers} without a Refounding. Rejects with an outrank or `BAN` error otherwise. */
+  ban(member: string): Promise<void> {
+    return this.actions.ban(member);
+  }
+
+  /**
+   * Lift a ban. Needs `BAN` and strict rank over the member (the owner can unban anyone), else rejects with
+   * `BanlistWriteBlockedError`. Waits for a relay acknowledgment; roles stripped by a ban are not restored.
+   */
+  unban(member: string): Promise<void> {
+    return this.actions.unban(member);
+  }
+
+  /** Mint a public invite link and register it (CORD-05 §5). */
+  createInvite(options: CreateInviteOptions): Promise<ConcordInviteLink> {
+    return this.actions.createInvite(options);
+  }
+
+  /** Retire a public invite link (bundle tombstone + registry removal). */
+  revokeInvite(invite: ConcordInviteLink): Promise<ConcordInviteLink> {
+    return this.actions.revokeInvite(invite);
+  }
+
+  /** Hand a member the current key for one or more private channels we hold (CORD-05 §6). */
+  grantChannelAccess(channels: string | string[], member: string): Promise<void> {
+    return this.actions.grantChannelAccess(channels, member);
+  }
+
+  /** Rotate a private channel's key to sever the excluded members (CORD-06). */
+  rotateChannel(channelId: string, opts: { keep: string[]; exclude?: string[] }): Promise<void> {
+    return this.actions.rotateChannel(channelId, opts);
+  }
+
+  /** Rotate the community root — the enforcement step behind a ban (CORD-06). */
+  refound(opts: {
+    keep: string[];
+    exclude?: string[];
+    channelRekeys?: Array<{ channelId: string; keep: string[] }>;
+  }): Promise<RefoundingResult> {
+    return this.actions.refound(opts);
+  }
+
+  /**
+   * Remove the stored Refounding only when `refound()` refuses to finish it (CORD-06 §3); resolves whether one was
+   * removed.
+   */
+  discardPendingRefounding(): Promise<boolean> {
+    return this.actions.discardPendingRefounding();
   }
 }
 

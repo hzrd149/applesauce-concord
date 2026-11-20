@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { EventStore } from "applesauce-core";
+import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
 import { PrivateKeySigner } from "applesauce-signers";
 import { createCommunity } from "../../../helpers/community.ts";
 import { decoded } from "../../../helpers/__tests__/test-utils.ts";
@@ -44,12 +45,13 @@ async function fixture(count = 2) {
   return { store, wraps, control, planes, make };
 }
 
-it("replays more than 64 ephemeral arrivals from the same canonical store without dropping overflow", async () => {
+it("bounds ephemeral Chat admission, reports the unrecoverable gap, and never spools SDK wires", async () => {
   const { store, wraps, planes } = await fixture(70);
   const entered = gate();
   const release = gate();
   const saved: string[] = [];
   const errors: unknown[] = [];
+  const gaps: boolean[] = [];
   const live = new LiveReceive(
     store,
     (author) => planes.get(author),
@@ -62,18 +64,20 @@ it("replays more than 64 ephemeral arrivals from the same canonical store withou
     },
     () => true,
     (error) => errors.push(error),
+    undefined,
+    (_author, recoverable) => gaps.push(recoverable),
   );
   try {
     for (const wrap of wraps) live.ingest(wrap);
     await entered.promise;
-    expect(wraps.every((wrap) => wrap.kind === 21059 && store.hasEvent(wrap.id))).toBe(true);
+    expect(wraps.every((wrap) => wrap.kind === 21059 && !store.hasEvent(wrap.id))).toBe(true);
     expect(saved).toHaveLength(0);
     release.resolve();
     await live.drain();
-    expect(new Set(saved).size).toBe(70);
-    expect(saved).toHaveLength(70);
-    expect(errors).toEqual([]);
-    // Canonical duplicate arrivals do not reroute successfully retained wraps.
+    expect(saved).toHaveLength(64);
+    expect(gaps).toEqual(Array(6).fill(false));
+    expect(errors).toHaveLength(6);
+    // Retried arrivals can fill the gap; exact retained sightings do not reroute.
     for (const wrap of wraps) live.ingest(wrap);
     await live.drain();
     expect(saved).toHaveLength(70);
@@ -114,8 +118,79 @@ it("authority is not starved by a data lane blocked on retention", async () => {
     expect(dataWrites).toBe(1);
     release.resolve();
     await live.drain();
-    expect(dataWrites).toBe(65);
-    expect(errors).toEqual([]);
+    expect(dataWrites).toBe(64);
+    expect(errors).toHaveLength(1);
+  } finally {
+    release.resolve();
+    live.cancel();
+    await live.drain();
+    store.dispose();
+  }
+});
+
+it("routes new Chat relay provenance but deduplicates exact sightings without the SDK cache", async () => {
+  const { store, wraps, planes } = await fixture(1);
+  const observations: string[][] = [];
+  const live = new LiveReceive(
+    store,
+    (author) => planes.get(author),
+    async (_plane, decoded, wire) => {
+      expect(decoded.wrapId).toBe(wraps[0].id);
+      observations.push([...getSeenRelays(wire) ?? []]);
+    },
+    () => true,
+    () => {},
+  );
+  try {
+    const first = structuredClone(wraps[0]);
+    const second = structuredClone(wraps[0]);
+    addSeenRelay(first, "wss://one.test/");
+    addSeenRelay(second, "wss://two.test/");
+    live.ingest(first);
+    live.ingest(first);
+    live.ingest(second);
+    await live.drain();
+    expect(observations).toEqual([["wss://one.test/"], ["wss://two.test/"]]);
+    expect(store.hasEvent(wraps[0].id)).toBe(false);
+  } finally {
+    live.cancel();
+    await live.drain();
+    store.dispose();
+  }
+});
+
+it("retains a new relay observation that arrives while the same Control wrap is being written", async () => {
+  const { store, control, planes } = await fixture(1);
+  const entered = gate();
+  const release = gate();
+  const observed: string[][] = [];
+  const live = new LiveReceive(
+    store,
+    (author) => planes.get(author),
+    async (_plane, event, wire) => {
+      expect(event.wrapId).toBe(control.id);
+      observed.push([...getSeenRelays(wire) ?? []].sort());
+      if (observed.length === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+    },
+    () => true,
+    (cause) => {
+      throw cause;
+    },
+  );
+  try {
+    const a = structuredClone(control);
+    const b = structuredClone(control);
+    addSeenRelay(a, "wss://one.test/");
+    addSeenRelay(b, "wss://two.test/");
+    live.ingest(a);
+    await entered.promise;
+    live.ingest(b);
+    release.resolve();
+    await live.drain();
+    expect(observed).toEqual([["wss://one.test/"], ["wss://one.test/", "wss://two.test/"]]);
   } finally {
     release.resolve();
     live.cancel();
@@ -200,11 +275,12 @@ it("re-resolves cutoffs and dropped keys before starting queued writes", async (
   }
 });
 
-it("reports unspoolable past-outer-tag wraps explicitly under pressure", async () => {
+it("reports a recoverable Chat gap under pressure without caching past-outer-tag wires", async () => {
   const { store, wraps, planes, make } = await fixture(64);
   const fallback = await make("unstored", { expiration: 1 });
   const release = gate();
   const errors: unknown[] = [];
+  const gaps: boolean[] = [];
   const saved: string[] = [];
   const live = new LiveReceive(
     store,
@@ -215,6 +291,8 @@ it("reports unspoolable past-outer-tag wraps explicitly under pressure", async (
     },
     () => true,
     (error) => errors.push(error),
+    undefined,
+    (_author, recoverable) => gaps.push(recoverable),
   );
   try {
     for (const wrap of wraps) live.ingest(wrap);
@@ -222,7 +300,8 @@ it("reports unspoolable past-outer-tag wraps explicitly under pressure", async (
     expect(store.hasEvent(fallback.id)).toBe(false);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toBeInstanceOf(LiveReceiveError);
-    expect((errors[0] as Error).message).toContain("could not be spooled");
+    expect((errors[0] as Error).message).toContain("admission limit");
+    expect(gaps).toEqual([true]);
     release.resolve();
     await live.drain();
     expect(saved).not.toContain("unstored");
@@ -237,7 +316,7 @@ it("reports unspoolable past-outer-tag wraps explicitly under pressure", async (
   }
 });
 
-it("authenticates signed wire and current plane before canonical insertion", async () => {
+it("authenticates Chat before routing without canonical insertion", async () => {
   const { store, wraps, planes } = await fixture(1);
   const original = store.add.bind(store);
   using add = stub(store, "add", (...args) => original(...args));
@@ -257,7 +336,7 @@ it("authenticates signed wire and current plane before canonical insertion", asy
     expect(add.calls).toHaveLength(0);
     live.ingest(wraps[0]);
     await live.drain();
-    expect(add.calls).toHaveLength(1);
+    expect(add.calls).toHaveLength(0);
     expect(writes).toBe(1);
   } finally {
     live.cancel();
@@ -290,7 +369,7 @@ it("does not strand an arrival between worker exhaustion and worker cleanup", as
   }
 });
 
-it("reports failed retention without suppressing a later canonical retry", async () => {
+it("reports failed retention without suppressing a later verified delivery", async () => {
   const { store, wraps, planes } = await fixture(1);
   const errors: unknown[] = [];
   const failure = new Error("storage unavailable");
@@ -308,7 +387,7 @@ it("reports failed retention without suppressing a later canonical retry", async
     live.ingest(wraps[0]);
     await live.drain();
     expect(errors).toEqual([failure]);
-    expect(store.hasEvent(wraps[0].id)).toBe(true);
+    expect(store.hasEvent(wraps[0].id)).toBe(false);
     live.ingest(wraps[0]);
     await live.drain();
     expect(attempts).toBe(2);

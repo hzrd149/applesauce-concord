@@ -365,6 +365,46 @@ it("checks eligibility before latest, and keeps observed display separate from p
   projections.dispose();
 });
 
+it("observes accepted retained activity until a complete successor base proves omission", () => {
+  const projections = new MembershipProjections(authority({
+    activityEligible: (row) =>
+      row.sources.some(({ rootId }) =>
+        rootId === CURRENT.source.rootId || (rootId === GENESIS.source.rootId && row.ms < 3000)
+      ),
+  }));
+  try {
+    const sibling = envelope(decodedFromEnvelope(chat(4, 9, 2400, MOD)), 4, SIBLING, true);
+    projections.replaceActivity("channel:one", [
+      chat(1, 9, 2500),
+      chat(2, 9, 3000, MOD),
+      chat(8, 9, 2400, OTHER),
+      sibling,
+    ], true);
+    const base = { id: "base", ms: 3000, parts: 2 };
+    projections.replaceGuestbook("guestbook@0", [motion(3, "leave", 2700, GENESIS)], true);
+    projections.replaceGuestbook("guestbook@1", [
+      chunk(5, 1, 2, [], CURRENT, base.id, base.ms),
+    ], true);
+    projections.setCoverage({ guestbook: CURRENT, caughtUp: true, base });
+    expect(projections.current.observed).toEqual(new Map([[MEMBER, 2500], [OTHER, 2400]]));
+    expect(projections.current.members).toEqual(new Set([OTHER]));
+    expect(projections.current.snapshotAbsenceProven).toBe(false);
+    expect(projections.current.departures.get(MEMBER)).toEqual([{ from: 2700 }]);
+
+    projections.addGuestbook(chunk(6, 2, 2, [], CURRENT, base.id, base.ms));
+    expect(projections.current.snapshotAbsenceProven).toBe(true);
+    expect(projections.current.observed.size).toBe(0);
+    expect(projections.current.members.size).toBe(0);
+    expect(projections.current.departures.get(MEMBER)).toEqual([{ from: 2700 }]);
+
+    projections.addActivity(envelope(decodedFromEnvelope(chat(7, 9, 3200)), 7, CURRENT, true));
+    expect(projections.current.members.has(MEMBER)).toBe(true);
+    expect(projections.current.postingMembers.has(MEMBER)).toBe(false);
+  } finally {
+    projections.dispose();
+  }
+});
+
 it("requires observed-author partitions and invalidates transport proof when a source cutoff moves", () => {
   const projections = new MembershipProjections(
     authority({

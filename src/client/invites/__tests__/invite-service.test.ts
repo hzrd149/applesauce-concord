@@ -1,11 +1,12 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers/signers/private-key-signer";
-import { EMPTY, Observable, Subject } from "rxjs";
+import { BehaviorSubject, EMPTY, Observable, Subject } from "rxjs";
 import { createCommunity } from "../../../helpers/community.ts";
+import { controlSignerGroupKey } from "../../../helpers/crypto.ts";
 import { foldControl } from "../../../helpers/control.ts";
 import { unlockDirectInvite } from "../../../helpers/direct-invite.ts";
 import { getInviteBundle, isInviteBundleRevoked, parseInviteLink } from "../../../helpers/invite-bundle.ts";
@@ -20,6 +21,18 @@ const archived = { id: "ab".repeat(32), name: "archived", key: "cd".repeat(32), 
 const active = { id: "ef".repeat(32), name: "active", key: "bc".repeat(32), epoch: 4 };
 const protocolRelay = "wss://relay.damus.io/";
 const extraRelay = "wss://nos.lol/";
+
+function successor(held: JoinMaterial): JoinMaterial {
+  const controlRoot = new Uint8Array(32).fill(46);
+  const rootEpoch = held.root_epoch + 1;
+  return {
+    ...held,
+    root_epoch: rootEpoch,
+    community_root: "45".repeat(32),
+    control_root: bytesToHex(controlRoot),
+    control_pk: controlSignerGroupKey(controlRoot, hexToBytes(held.community_id), rootEpoch).pk,
+  };
+}
 
 async function fixture() {
   const signer = new PrivateKeySigner(generateSecretKey());
@@ -36,6 +49,8 @@ async function fixture() {
   let beforeSend = () => {};
   let requests: Observable<NostrEvent> = EMPTY;
   const disposed$ = new Subject<void>();
+  const refreshReady$ = new BehaviorSubject(true);
+  const projected$ = new BehaviorSubject<JoinMaterial | undefined>(undefined);
   let disposed = false;
   const assertActive = () => {
     if (disposed) throw new Error("community disposed");
@@ -49,8 +64,10 @@ async function fixture() {
       ready: () => Promise.resolve(),
       assertActive,
       assertEffect: assertActive,
-      current: () => foldControl([], ledger.current.material),
+      current: () => foldControl([], projected$.value ?? ledger.current.material),
     },
+    refreshReady$,
+    refreshView$: projected$,
     registry: {
       canDo: () => canDo,
       registerInviteLink: () => {
@@ -100,6 +117,8 @@ async function fixture() {
     order,
     diagnostics,
     update,
+    setRefreshReady: (ready: boolean) => refreshReady$.next(ready),
+    project: (material: JoinMaterial) => projected$.next(material),
     deny: () => canDo = false,
     refuse: () => acknowledge = false,
     setBeforeSend: (hook: () => void) => beforeSend = hook,
@@ -108,6 +127,8 @@ async function fixture() {
       disposed = true;
       disposed$.next();
       disposed$.complete();
+      refreshReady$.complete();
+      projected$.complete();
       ledger.dispose();
     },
   };
@@ -132,6 +153,47 @@ it("mint and refresh publish only active selected keys, never a locally converte
     expect(Object.hasOwn(bundle, "private_history")).toBe(false);
     expect(JSON.stringify(bundle)).not.toContain(f.initial.private_history![0].conv_key);
     expect(bundle.expires_at).toBe(9_999_999_999_000);
+  }
+});
+
+it("refresh waits for hydrated successor authority and publishes only that coordinate", async () => {
+  const f = await fixture();
+  try {
+    const link = await f.invites.createInvite({ base: "https://example.com" });
+    f.setRefreshReady(false);
+    f.project(f.initial);
+    expect((await f.update(successor)).kind).toBe("installed");
+    const refreshing = f.invites.refreshInviteBundles([link]);
+    await Promise.resolve();
+    expect(f.sent).toHaveLength(1);
+    f.setRefreshReady(true);
+    await Promise.resolve();
+    expect(f.sent).toHaveLength(1);
+    f.project(f.ledger.current.material);
+    await refreshing;
+    expect(f.sent).toHaveLength(2);
+    const bundle = getInviteBundle(f.sent[1].wire, hexToBytes(link.token));
+    expect(bundle).toMatchObject({ root_epoch: 1, community_root: "45".repeat(32) });
+  } finally {
+    f.dispose();
+  }
+});
+
+it("superseding the captured coordinate or disposing cancels an unhydrated refresh", async () => {
+  for (const dispose of [false, true]) {
+    const f = await fixture();
+    try {
+      const link = await f.invites.createInvite({ base: "https://example.com" });
+      f.setRefreshReady(false);
+      const refreshing = f.invites.refreshInviteBundles([link]);
+      if (dispose) f.dispose();
+      else expect((await f.update(successor)).kind).toBe("installed");
+      await refreshing;
+      if (!dispose) f.setRefreshReady(true);
+      expect(f.sent).toHaveLength(1);
+    } finally {
+      if (!dispose) f.dispose();
+    }
   }
 });
 

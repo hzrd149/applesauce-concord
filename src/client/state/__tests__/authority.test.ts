@@ -1,0 +1,280 @@
+import { expect } from "@std/expect";
+import { describe, it } from "@std/testing/bdd";
+import { FakeTime } from "@std/testing/time";
+import { PrivateKeySigner } from "applesauce-signers";
+import { BehaviorSubject, Observable } from "rxjs";
+import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
+import { decodeWrap } from "../../../helpers/gift-wrap.ts";
+import { deriveBaseKeys, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
+import type { CommunityState, JoinMaterial } from "../../../types.ts";
+import type { MaterialSnapshot } from "../../runtime/material-ledger.ts";
+import type { Envelope } from "../../storage/envelopes/database.ts";
+import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
+import type { ConcordEnvelopeStore, EnvelopeEvidenceView } from "../../storage/envelopes/store.ts";
+import {
+  CORRECTION_CONTROL_PARTITION,
+  historyEnvelopeSource,
+  readEnvelopeSource,
+} from "../../sync/history-evidence.ts";
+import { Authority, type ConcordCommunityView } from "../authority.ts";
+import { controlRecords } from "../authority-evidence.ts";
+import {
+  authorizesMembershipKick,
+  type MembershipAuthority,
+  MembershipProjections,
+} from "../membership-projections.ts";
+
+function authorityFixture(state: CommunityState): MembershipAuthority {
+  const material = state.material;
+  const address = deriveBaseKeys(material).guestbook.pk;
+  const book = {
+    address,
+    source: readEnvelopeSource("guestbook", material.root_epoch, address, material.root_epoch),
+    refounder: material.refounder,
+  };
+  return {
+    owner: material.owner,
+    nowMs: Date.now(),
+    currentGuestbook: book,
+    acceptedGuestbooks: [book],
+    isBanned: (member) => state.banlist.has(member),
+    bannedAt: state.bannedAt,
+    authorizesKick: authorizesMembershipKick(state),
+    activityEligible: () => true,
+  };
+}
+
+async function setup() {
+  const signer = new PrivateKeySigner();
+  const owner = await signer.getPublicKey();
+  const { material, controlRumors } = await createLegacyCommunity({ ownerPubkey: owner, name: "Current", relays: [] });
+  const snapshot = (
+    material: JoinMaterial,
+    revision: number,
+    staged?: CommunityState,
+  ): MaterialSnapshot<CommunityState> => ({ material, revision, baseKeys: deriveBaseKeys(material), staged });
+  const committed$ = new BehaviorSubject(snapshot(material, 0));
+  const authority = new Authority(committed$.value);
+  const membership = new MembershipProjections(authorityFixture(authority.current.state));
+  const operational$ = new BehaviorSubject(false);
+  const active = new Map<string, number>();
+  const opened: string[] = [];
+  const scope = new Map<string, BehaviorSubject<EnvelopeEvidenceView>>();
+  const subject = (name: string) => {
+    let rows = scope.get(name);
+    if (!rows) {
+      rows = new BehaviorSubject<EnvelopeEvidenceView>({ rows: [], hydration: { status: "provisional" } });
+      scope.set(name, rows);
+    }
+    return rows;
+  };
+  const store: Pick<ConcordEnvelopeStore, "residentEvidenceView$"> = {
+    residentEvidenceView$: (_filters, { partition }, budget) => {
+      expect(budget).toEqual({ maxRows: 8, maxBytes: 16_384 });
+      return new Observable((subscriber) => {
+        opened.push(partition!);
+        active.set(partition!, 1 + (active.get(partition!) ?? 0));
+        const binding = subject(partition!).subscribe(subscriber);
+        return () => {
+          binding.unsubscribe();
+          active.set(partition!, active.get(partition!)! - 1);
+        };
+      });
+    },
+  };
+  const envelopes = await Promise.all(controlRumors.map(async (draft) => {
+    const keys = deriveConcordKeys(material, []);
+    const { wrap } = await wrapForTarget(keys, { plane: "control" }, signer, draft, { plaintext: true });
+    const plane = keys.planes.get(wrap.pubkey)!;
+    return envelopeFromDecoded("control", wrap, decodeWrap(wrap, keys.control.convKey)!, plane, [
+      historyEnvelopeSource(keys, wrap.pubkey, plane),
+    ]);
+  }));
+  return {
+    material,
+    authority,
+    membership,
+    operational$,
+    committed$,
+    envelopes,
+    active,
+    opened,
+    snapshot,
+    ready(partition: string, rows: Envelope[] = []) {
+      subject(partition).next({ rows, hydration: { status: "ready", revision: 1 } });
+    },
+    emit(partition: string, view: EnvelopeEvidenceView) {
+      subject(partition).next(view);
+    },
+    provisional(partition: string, rows: Envelope[] = []) {
+      subject(partition).next({ rows, hydration: { status: "provisional" } });
+    },
+    start() {
+      authority.start({
+        committed$,
+        envelopes: store,
+        evidenceBudget: { maxRows: 8, maxBytes: 16_384 },
+        membership,
+        membershipAuthority: authorityFixture,
+        settledVerification: () => undefined,
+        stagedState: ({ staged }) => staged,
+        operational$,
+      });
+    },
+    dispose() {
+      authority.dispose();
+      membership.dispose();
+    },
+  };
+}
+
+describe("Authority", () => {
+  it("switches only the changed Guestbook scope and never mixes material, routes or hydration", async () => {
+    const f = await setup();
+    const views: ConcordCommunityView[] = [];
+    const readiness: boolean[] = [];
+    f.authority.view$.subscribe((view) => {
+      expect(view.state.material).toBe(view.material);
+      expect(view.baseKeys.material).toBe(view.material);
+      expect(f.authority.state$.value).toBe(view.state);
+      views.push(view);
+    });
+    f.authority.authority$.subscribe((value) => readiness.push(value));
+    try {
+      expect(views).toHaveLength(1);
+      f.start();
+      f.operational$.next(true);
+      f.ready("control", f.envelopes);
+      // An unready correction partition cannot latch complete authority, even with useful ordinary Control.
+      expect(f.authority.current.state.metadata?.name).toBe("Current");
+      expect(f.authority.controlEvidenceReady).toBe(false);
+      expect(readiness).toEqual([false]);
+      f.ready(CORRECTION_CONTROL_PARTITION);
+      f.ready("guestbook@0");
+      expect(readiness).toEqual([false, true]);
+
+      const material = { ...f.material, relays: ["wss://new"] };
+      f.committed$.next(f.snapshot(material, 1));
+      expect(f.authority.current.state.metadata?.name).toBe("Current");
+      expect(f.authority.current.material).toBe(material);
+      expect(f.opened).toEqual(["control", CORRECTION_CONTROL_PARTITION, "guestbook@0"]);
+      expect(readiness).toEqual([false, true]);
+
+      const next = { ...material, root_epoch: 1, community_root: "33".repeat(32) };
+      f.committed$.next(f.snapshot(next, 2, { ...f.authority.current.state, metadata: undefined }));
+      expect(f.authority.current.material).toBe(next);
+      expect(f.authority.current.state.metadata).toBeUndefined();
+      expect(f.active.get("guestbook@0")).toBe(0);
+      expect(f.active.get("guestbook@1")).toBe(1);
+      expect(readiness).toEqual([false, true, false]);
+
+      const prior = f.authority.current;
+      f.provisional("guestbook@0");
+      expect(f.authority.current).toBe(prior);
+      f.ready("guestbook@1");
+      expect(readiness).toEqual([false, true, false, true]);
+      f.authority.seal();
+      expect(f.authority.current.state.dissolved).toBe(true);
+      expect(readiness).toEqual([false, true, false, true, false]);
+      expect([...f.active.values()]).toEqual([0, 0, 0, 0]);
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it("unions duplicate Control bytes across partitions before selecting their exact source; retracts provisional state", async () => {
+    const f = await setup();
+    try {
+      f.start();
+      f.operational$.next(true);
+      f.ready("guestbook@0");
+      const exact = f.envelopes[0].sources[0];
+      const ordinary = f.envelopes.map((row) => ({
+        ...row,
+        sources: [{ ...exact, rootId: "sibling", branch: "sibling" }],
+      }));
+      f.ready("control", ordinary);
+      expect(f.authority.current.state.metadata).toBeUndefined();
+      f.provisional(CORRECTION_CONTROL_PARTITION, f.envelopes);
+      expect(f.authority.current.state.metadata?.name).toBe("Current");
+      expect(f.authority.controlEvidenceReady).toBe(false);
+      expect(f.authority.controlRows).toEqual([]);
+      f.ready(CORRECTION_CONTROL_PARTITION);
+      expect(f.authority.current.state.metadata).toBeUndefined();
+      expect(controlRecords(f.authority.controlRows, f.material)).toEqual([]);
+      f.ready(CORRECTION_CONTROL_PARTITION, f.envelopes);
+      expect(f.authority.controlRows).toHaveLength(f.envelopes.length);
+      expect(f.authority.controlRows.every((row) => row.sources.length === 2)).toBe(true);
+      expect(controlRecords(f.authority.controlRows, f.material)).toHaveLength(f.envelopes.length);
+      expect(f.authority.current.state.metadata?.name).toBe("Current");
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it("folds cold prefixes geometrically, flushes a stalled read and applies live evidence immediately", async () => {
+    const f = await setup();
+    using time = new FakeTime();
+    try {
+      let folds = 0;
+      f.authority.verification$.subscribe(() => folds++);
+      f.start();
+      f.operational$.next(true);
+      f.ready("guestbook@0");
+      f.ready(CORRECTION_CONTROL_PARTITION);
+      const coldRows = Array.from({ length: 10 }, (_, index) => ({
+        ...f.envelopes[index % f.envelopes.length],
+        wrapId: `cold-${index}`,
+      }));
+      const cold = (length: number) =>
+        f.emit("control", {
+          rows: coldRows.slice(0, length),
+          rowsRevision: length,
+          hydration: { status: "provisional" },
+          coldPage: true,
+        });
+      const baseline = folds;
+      cold(2);
+      expect(folds).toBe(baseline + 1);
+      for (let n = 3; n <= 9; ++n) cold(n);
+      expect(folds).toBe(baseline + 3); // lengths 2, 4 and 8 only
+      expect(f.authority.hydrated).toBe(false);
+      time.tick(100);
+      expect(folds).toBe(baseline + 4);
+      const live = [...coldRows, ...f.envelopes];
+      f.emit("control", { rows: live, rowsRevision: 11, hydration: { status: "provisional" } });
+      expect(f.authority.current.state.channels.length).toBeGreaterThan(0);
+      expect(f.authority.current.state.metadata?.name).toBe("Current");
+      expect(folds).toBe(baseline + 5);
+      f.emit("control", { rows: [...live], rowsRevision: 11, hydration: { status: "ready", revision: 1 } });
+      expect(f.authority.hydrated).toBe(true);
+      expect(folds).toBe(baseline + 5);
+    } finally {
+      f.dispose();
+    }
+  });
+
+  it("installs a staged winner while the losing Control write is still provisional without granting effect readiness", async () => {
+    const f = await setup();
+    try {
+      f.start();
+      f.operational$.next(true);
+      f.ready("guestbook@0");
+      f.ready(CORRECTION_CONTROL_PARTITION);
+      f.provisional("control", f.envelopes);
+      expect(f.authority.current.state.metadata?.name).toBe("Current");
+      const winner = { ...f.material, community_root: "23".repeat(32) };
+      f.committed$.next(f.snapshot(winner, 1, {
+        ...f.authority.current.state,
+        metadata: { ...f.authority.current.state.metadata!, name: "Verified winner" },
+      }));
+      expect(f.authority.current.material).toBe(winner);
+      expect(f.authority.current.state.metadata?.name).toBe("Verified winner");
+      expect(f.authority.current.state.material).toBe(winner);
+      expect(f.authority.hydrated).toBe(false);
+      expect(f.authority.controlEvidenceReady).toBe(false);
+    } finally {
+      f.dispose();
+    }
+  });
+});

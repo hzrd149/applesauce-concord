@@ -15,9 +15,15 @@ import { deriveChannelKeys, readChannelRekey } from "../../helpers/keys.ts";
 import { decodeReceivedWrap } from "./receive.ts";
 import { shouldAdoptRotation } from "../administration/rotation.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../types.ts";
-import { syncAuthors, type SyncContext } from "./sync.ts";
+import { syncAuthors } from "./sync.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
-import { streamAuthorBatch, type StreamBatch, SyncIngressOverflow, SyncStreamError } from "./sync-stream.ts";
+import {
+  streamAuthorBatch,
+  type StreamBatch,
+  type StreamSyncContext,
+  SyncIngressOverflow,
+  SyncStreamError,
+} from "./sync-stream.ts";
 
 /**
  * Incremental, bounded reconciliation with recoverable overflow. Each failed run
@@ -88,7 +94,7 @@ export async function syncChannelHistory(ctx: ChannelSyncContext, channel: Chann
 /** The sync context for a private channel: the community walk's context plus the
  *  community `material` (the root(s) the channel-rekey address keys on) and the
  *  channel-rekey authority predicate (`MANAGE_CHANNELS` + outranks the target). */
-export interface ChannelSyncContext extends SyncContext {
+export interface ChannelSyncContext extends StreamSyncContext {
   /** The community material this walk derives channel-rekey addresses from. A snapshot
    *  taken when the context is built, so a Refounding mid-walk cannot retarget it
    *  underneath the walk. */
@@ -122,6 +128,7 @@ async function syncMessagePlanes(ctx: ChannelSyncContext, channel: ChannelKey): 
   const fetched = await syncAuthors(
     ctx,
     streamKeys.map((k) => k.pk),
+    keys.planes,
   );
   let decodedCount = 0;
   let dropped = 0;
@@ -137,7 +144,7 @@ async function syncMessagePlanes(ctx: ChannelSyncContext, channel: ChannelKey): 
     const decoded = decodeReceivedWrap(ev, info);
     if (decoded) {
       decodedCount++;
-      await ctx.route(info, decoded);
+      await ctx.route(info, decoded, undefined, ev);
     } else {
       dropped++;
       ctx.decodeLogger("dropped wrap=%s plane=%s epoch=%d", ev.id.slice(0, 8), info.type, channel.epoch);

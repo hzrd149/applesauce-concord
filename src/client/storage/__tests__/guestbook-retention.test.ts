@@ -99,6 +99,22 @@ it("rechecks newly accepted history before fencing a Guestbook", async () => {
   }
 });
 
+it("rolls back the actual closure if retirement permission changes inside the transaction", async () => {
+  const { connect } = await fixture();
+  const db = connect();
+  try {
+    const old = await db.openPartition("guestbook@0");
+    await db.setCheckpoint("proof", "held", old);
+    let checks = 0;
+    await expect(db.closePartition(old, () => ++checks === 1)).rejects.toThrow();
+    expect(checks).toBe(2);
+    expect(await db.partitionState(old.partition)).toMatchObject({ state: "open", generation: old.generation });
+    expect(await db.checkpoint("proof", old)).toBe("held");
+  } finally {
+    await db.close();
+  }
+});
+
 it("finishes persisted closing debt after reopening and cannot erase a replacement generation", async () => {
   const { connect, material } = await fixture();
   const first = connect();

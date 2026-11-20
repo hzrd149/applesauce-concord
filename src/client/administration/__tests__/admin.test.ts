@@ -1,13 +1,13 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, spy, stub } from "@std/testing/mock";
-import { RumorStore } from "applesauce-core";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 
 import { ConcordCommunityAdmin } from "../admin.ts";
 import { foldControl } from "../../../helpers/control.ts";
 import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
 import type { RumorTemplate } from "../../../types.ts";
+import { unusedAdminEffects } from "./admin-fixtures.ts";
 
 /** An admin over a fresh community whose current invite registry content is `registry`. */
 async function adminWithRegistry(registry: string | undefined) {
@@ -17,8 +17,7 @@ async function adminWithRegistry(registry: string | undefined) {
   const publish = spy(async (_rumor: RumorTemplate): Promise<string> => "id");
   const publishRequired = spy(async (_rumor: RumorTemplate): Promise<string> => "id");
   const admin = new ConcordCommunityAdmin({
-    community: {} as ConstructorParameters<typeof ConcordCommunityAdmin>[0]["community"],
-    store: new RumorStore(),
+    ...unusedAdminEffects(),
     state: () => state,
     pubkey: owner,
     publish,

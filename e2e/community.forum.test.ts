@@ -1,8 +1,7 @@
 // CORD-03 §3 forum posts end to end on a community over a fake relay pool: a titled post is a kind 9 with one
 // `subject` tag (D-01), the 256-byte cap rejects before anything is uploaded or signed (D-03), inbound titles display
-// truncated without dropping the message (D-04), `sendThread` is a deprecated alias that emits a titled kind 9
-// (D-02), and kind 11 history already retained stays readable with reply roots intact (D-08). D-18 covers the
-// options-object overload of `sendMessage` and D-22 the blank-title rule.
+// truncated without dropping the message (D-04), and kind 11 history already retained stays readable with reply
+// roots intact (D-08). D-18 covers composing with options and a reply parent and D-22 the blank-title rule.
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
@@ -11,14 +10,14 @@ import { ChatMessageFactory, ForumThreadFactory } from "applesauce-common/factor
 import { getEventHash, kinds, type NostrEvent, type Rumor } from "applesauce-core/helpers/event";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
-import { firstValueFrom } from "rxjs";
+import { filter, firstValueFrom } from "rxjs";
 
 import { MULTIBYTE_ASTRAL_CHAR, tagValues, utf8Bytes } from "../src/__tests__/cord-wire-fixtures.ts";
 import { newestValidEdit } from "../src/helpers/edit.ts";
 import { displaySubject, getSubject } from "../src/helpers/forum.ts";
 import { EditFactory } from "../src/factories/edit.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
-import { type ConcordKeys, type PlaneInfo, wrapForTarget } from "../src/helpers/keys.ts";
+import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { bindToChannel } from "../src/operations/channel.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
@@ -30,6 +29,7 @@ import { type FakeRelayPool, fakeRelayPool } from "../src/client/__tests__/test-
 
 // The control fold + sync are debounced/async; let them run before asserting.
 import { settle } from "../src/client/__tests__/settle.ts";
+import { channelRumors, liveFixture, signedPlaneFixture } from "./envelope-fixtures.ts";
 
 interface Fixture {
   community: ConcordCommunity;
@@ -37,6 +37,7 @@ interface Fixture {
   net: FakeRelayPool;
   channelId: string;
   uploads: number;
+  deliver: (event: NostrEvent) => void;
 }
 
 /** An owner community over a fake pool with its genesis published, plus a counting uploader. */
@@ -63,11 +64,16 @@ async function setup(): Promise<Fixture> {
     relays: ["wss://fake"],
     uploader,
   });
-  await community.start();
+  fixture.deliver = liveFixture(net.pool);
+  const seed: NostrEvent[] = [];
   for (const rumor of genesis.controlRumors) {
-    await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
+    seed.push((await signedPlaneFixture(genesis.material, signer, { plane: "control" }, rumor)).wrap);
   }
-  for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
+  for (const rumor of genesis.guestbookRumors) {
+    seed.push((await signedPlaneFixture(genesis.material, signer, { plane: "guestbook" }, rumor)).wrap);
+  }
+  net.setEvents(seed);
+  await community.start();
   await settle();
   fixture.community = community;
   fixture.channelId = community.state$.value.channels.find((c) => c.name === "general")!.channel_id;
@@ -87,7 +93,7 @@ async function withFixture(body: (fixture: Fixture) => Promise<void>): Promise<v
 
 /** The channel rumors this community published so far, decoded from the wraps on the fake pool. */
 function publishedChannelRumors(fixture: Fixture): Rumor[] {
-  const keys = (fixture.community as unknown as { keys: { planes: Map<string, PlaneInfo> } }).keys;
+  const keys = deriveConcordKeys(fixture.community.material, fixture.community.state$.value.channels);
   const out: Rumor[] = [];
   for (const wrap of fixture.net.published) {
     const info = keys.planes.get(wrap.pubkey);
@@ -100,7 +106,7 @@ function publishedChannelRumors(fixture: Fixture): Rumor[] {
 
 /** A retained channel rumor of `kind` with `content`, read through the ban-aware timeline. */
 async function rumorWithContent(fixture: Fixture, kind: number, content: string): Promise<Rumor> {
-  const timeline = await firstValueFrom(fixture.community.channelTimeline(fixture.channelId, [{ kinds: [kind] }]));
+  const timeline = await channelRumors(fixture.community, fixture.channelId, [{ kinds: [kind] }]);
   const found = timeline.find((rumor) => rumor.content === content);
   // An assertion, not a thrown Error, so a retained-message regression fails as a test assertion.
   expect(found, `no kind ${kind} rumor with content ${JSON.stringify(content)}`).toBeDefined();
@@ -128,41 +134,36 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
       expect(tagValues(post.tags, "epoch")).toEqual([String(f.community.material.root_epoch)]);
       expect(post.tags.filter((t) => t[0] === "ms")).toHaveLength(1);
       expect(post.kind).not.toBe(11);
-      expect((await firstValueFrom(channel.lastMessage$))?.rumor.id).toBe(post.id);
+      expect((await firstValueFrom(channel.lastMessage$.pipe(filter((last) => last !== undefined))))?.rumor.id)
+        .toBe(post.id);
     });
   });
 
-  it("sendMessage takes an options object as its third argument and keeps the positional reply parent (D-18)", async () => {
+  it("sendMessage keeps subject options and the reply parent (D-18)", async () => {
     await withFixture(async (f) => {
-      await f.community.sendMessage(f.channelId, "root message");
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "root message" });
       await settle();
       const root = await rumorWithContent(f, kinds.ChatMessage, "root message");
 
-      // Positional form with the options object as the sixth argument.
-      await f.community.sendMessage(
-        f.channelId,
-        "reply post",
-        { id: root.id, author: root.pubkey },
-        undefined,
-        undefined,
-        {
-          subject: "Re: root",
-        },
-      );
+      await f.community.getChannel(f.channelId)!.sendMessage({
+        text: "reply post",
+        replyTo: { id: root.id, author: root.pubkey },
+        subject: "Re: root",
+      });
       await settle();
       const reply = await rumorWithContent(f, kinds.ChatMessage, "reply post");
       expect(tagValues(reply.tags, "q")).toContain(root.id);
       expect(tagValues(reply.tags, "subject")).toEqual(["Re: root"]);
 
-      // Options object as the third argument carries no reply parent.
-      await f.community.sendMessage(f.channelId, "options post", { subject: "Options" });
+      // A post with no reply target does not invent one.
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "options post", subject: "Options" });
       await settle();
       const titled = await rumorWithContent(f, kinds.ChatMessage, "options post");
       expect(tagValues(titled.tags, "subject")).toEqual(["Options"]);
       expect(tagValues(titled.tags, "q")).toEqual([]);
 
       // An options object may carry only the upload-progress reporter; no subject tag appears.
-      await f.community.sendMessage(f.channelId, "plain", { onUploadProgress: () => {} });
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "plain", onUploadProgress: () => {} });
       await settle();
       const plain = await rumorWithContent(f, kinds.ChatMessage, "plain");
       expect(tagValues(plain.tags, "subject")).toEqual([]);
@@ -174,7 +175,9 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
   it("ambiguous sendMessage third arguments reject with TypeError before any upload or publish", async () => {
     await withFixture(async (f) => {
       const before = f.net.published.length;
-      const send = f.community.sendMessage.bind(f.community) as (...args: unknown[]) => Promise<void>;
+      const send = f.community.messaging.sendMessage.bind(f.community.messaging) as (
+        ...args: unknown[]
+      ) => Promise<void>;
       const id = "a".repeat(64);
       const author = "b".repeat(64);
       const files = [new Blob(["file"])];
@@ -208,16 +211,21 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
       const before = f.net.published.length;
       const overCap = "a".repeat(257);
       await expect(
-        f.community.sendMessage(f.channelId, "body", undefined, [new Blob(["file"])], undefined, { subject: overCap }),
+        f.community.getChannel(f.channelId)!.sendMessage({
+          text: "body",
+          files: [new Blob(["file"])],
+          subject: overCap,
+        }),
       ).rejects.toBeInstanceOf(RangeError);
-      await expect(f.community.sendThread(f.channelId, overCap, "body")).rejects.toBeInstanceOf(RangeError);
+      await expect(f.community.getChannel(f.channelId)!.sendMessage({ text: "body", subject: overCap }))
+        .rejects.toBeInstanceOf(RangeError);
       expect(f.uploads).toBe(0);
       expect(f.net.published.length).toBe(before);
 
       // Exactly 256 bytes of astral characters is accepted, counting bytes and not code units.
       const exact = MULTIBYTE_ASTRAL_CHAR.repeat(64);
       expect(utf8Bytes(exact)).toBe(256);
-      await f.community.sendMessage(f.channelId, "exact", { subject: exact });
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "exact", subject: exact });
       await settle();
       const post = await rumorWithContent(f, kinds.ChatMessage, "exact");
       expect(tagValues(post.tags, "subject")).toEqual([exact]);
@@ -227,8 +235,8 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
 
   it("an empty or whitespace-only subject publishes no subject tag (D-22)", async () => {
     await withFixture(async (f) => {
-      await f.community.sendMessage(f.channelId, "empty subject", { subject: "" });
-      await f.community.sendMessage(f.channelId, "blank subject", { subject: "   \t " });
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "empty subject", subject: "" });
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "blank subject", subject: "   \t " });
       await settle();
       for (const content of ["empty subject", "blank subject"]) {
         const rumor = await rumorWithContent(f, kinds.ChatMessage, content);
@@ -236,16 +244,16 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
       }
 
       // A non-blank title is published verbatim, never trimmed.
-      await f.community.sendMessage(f.channelId, "padded", { subject: "  Padded  " });
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "padded", subject: "  Padded  " });
       await settle();
       const padded = await rumorWithContent(f, kinds.ChatMessage, "padded");
       expect(tagValues(padded.tags, "subject")).toEqual(["  Padded  "]);
     });
   });
 
-  it("sendThread publishes a titled kind 9 and never a kind 11 (DEC-03, D-02)", async () => {
+  it("a new forum thread publishes a titled kind 9 and never a kind 11 (DEC-03, D-02)", async () => {
     await withFixture(async (f) => {
-      await f.community.sendThread(f.channelId, "Thread title", "thread body");
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "thread body", subject: "Thread title" });
       await settle();
 
       const post = await rumorWithContent(f, kinds.ChatMessage, "thread body");
@@ -254,14 +262,14 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
 
       const all = publishedChannelRumors(f);
       expect(all.some((rumor) => rumor.kind === 11)).toBe(false);
-      const retained = await firstValueFrom(f.community.channelTimeline(f.channelId, [{ kinds: [11] }]));
+      const retained = await channelRumors(f.community, f.channelId, [{ kinds: [11] }]);
       expect(retained).toEqual([]);
     });
   });
 
-  it("sendThread with an empty title publishes an untitled kind 9 (D-22)", async () => {
+  it("posting with an empty title publishes an untitled kind 9 (D-22)", async () => {
     await withFixture(async (f) => {
-      await f.community.sendThread(f.channelId, "", "untitled body");
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "untitled body", subject: "" });
       await settle();
       const post = await rumorWithContent(f, kinds.ChatMessage, "untitled body");
       expect(post.kind).toBe(9);
@@ -275,13 +283,13 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
       const overlong = MULTIBYTE_ASTRAL_CHAR.repeat(75); // 300 bytes
       expect(utf8Bytes(overlong)).toBe(300);
 
-      const keys = (f.community as unknown as { keys: ConcordKeys }).keys;
+      const keys = deriveConcordKeys(f.community.material, f.community.state$.value.channels);
       const epoch = f.community.material.root_epoch;
       const draft = await ChatMessageFactory.create("foreign post");
       draft.tags.push(["subject", overlong]);
       const rumor = await bindToChannel(f.channelId, epoch)(draft);
       const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId: f.channelId }, foreign, rumor, {});
-      await (f.community as unknown as { onWrap(event: NostrEvent): Promise<void> }).onWrap(wrap);
+      f.deliver(wrap);
       await settle();
 
       // The message is kept; only the display is shortened.
@@ -296,11 +304,11 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
 
   it("a reply to a titled post roots at the kind 9 post (CORD-03 §3)", async () => {
     await withFixture(async (f) => {
-      await f.community.sendMessage(f.channelId, "titled root", { subject: "Topic" });
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "titled root", subject: "Topic" });
       await settle();
       const post = await rumorWithContent(f, kinds.ChatMessage, "titled root");
 
-      await f.community.replyToThread(f.channelId, post, "answer");
+      await f.community.getChannel(f.channelId)!.replyToThread(post, "answer");
       await settle();
       const reply = await rumorWithContent(f, kinds.Comment, "answer");
       expect(tagValues(reply.tags, "K")).toEqual(["9"]);
@@ -313,16 +321,26 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
 describe("legacy kind 11 history (FORUM-05, D-08)", () => {
   it("a retained kind 11 thread root stays readable in channelTimeline", async () => {
     await withFixture(async (f) => {
-      await f.community.sendEvent(f.channelId, ForumThreadFactory.create("Legacy title", "legacy body"));
+      const other = new PrivateKeySigner(generateSecretKey());
+      const target = { plane: "channel", channelId: f.channelId } as const;
+      const bind = bindToChannel(f.channelId, f.community.material.root_epoch);
+      const { wrap, rumorId } = await signedPlaneFixture(
+        f.community.material,
+        other,
+        target,
+        await bind(await ForumThreadFactory.create("Legacy title", "legacy body")),
+      );
+      f.deliver(wrap);
       await settle();
-      const legacy = await rumorWithContent(f, 11, "legacy body");
-      const originalId = legacy.id;
-
-      await f.community.sendThread(f.channelId, "New title", "new body");
+      const titled = await ChatMessageFactory.create("new body");
+      titled.tags.push(["subject", "New title"]);
+      const newer = await signedPlaneFixture(f.community.material, other, target, await bind(titled));
+      f.deliver(newer.wrap);
       await settle();
+      expect((await rumorWithContent(f, kinds.ChatMessage, "new body")).id).toBe(newer.rumorId);
 
-      const timeline = await firstValueFrom(f.community.channelTimeline(f.channelId, [{ kinds: [11] }]));
-      expect(timeline.map((rumor) => rumor.id)).toEqual([originalId]);
+      const timeline = await channelRumors(f.community, f.channelId, [{ kinds: [11] }]);
+      expect(timeline.map((rumor) => rumor.id)).toEqual([rumorId]);
       expect(tagValues(timeline[0].tags, "title")).toEqual(["Legacy title"]);
       expect(getSubject(timeline[0])).toBe("Legacy title");
     });
@@ -330,17 +348,17 @@ describe("legacy kind 11 history (FORUM-05, D-08)", () => {
 
   it("replies to a kind 11 root carry K=11 and a depth-2 reply inherits that root", async () => {
     await withFixture(async (f) => {
-      await f.community.sendEvent(f.channelId, ForumThreadFactory.create("Legacy title", "legacy root"));
+      await f.community.getChannel(f.channelId)!.sendEvent(ForumThreadFactory.create("Legacy title", "legacy root"));
       await settle();
       const root = await rumorWithContent(f, 11, "legacy root");
 
-      await f.community.replyToThread(f.channelId, root, "first reply");
+      await f.community.getChannel(f.channelId)!.replyToThread(root, "first reply");
       await settle();
       const reply1 = await rumorWithContent(f, kinds.Comment, "first reply");
       expect(tagValues(reply1.tags, "K")).toEqual(["11"]);
       expect(tagValues(reply1.tags, "E")).toEqual([root.id]);
 
-      await f.community.replyToThread(f.channelId, reply1, "second reply");
+      await f.community.getChannel(f.channelId)!.replyToThread(reply1, "second reply");
       await settle();
       const reply2 = await rumorWithContent(f, kinds.Comment, "second reply");
       const tagArray = (rumor: Rumor, name: string) => rumor.tags.find((t) => t[0] === name);
@@ -354,7 +372,7 @@ describe("legacy kind 11 history (FORUM-05, D-08)", () => {
 
 /** Every Channel edition content this community published for `channelId`, decoded from the control wraps. */
 function publishedChannelEditions(fixture: Fixture, channelId: string): Record<string, unknown>[] {
-  const keys = (fixture.community as unknown as { keys: { planes: Map<string, PlaneInfo> } }).keys;
+  const keys = deriveConcordKeys(fixture.community.material, fixture.community.state$.value.channels);
   const out: Record<string, unknown>[] = [];
   for (const wrap of fixture.net.published) {
     const info = keys.planes.get(wrap.pubkey);
@@ -379,7 +397,7 @@ function collectChannels(fixture: Fixture): { seen: ChannelView[][]; stop(): voi
 describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
   it("createChannel with view forum writes view forum and channels$ presents it (D-23)", async () => {
     await withFixture(async (f) => {
-      const id = await f.community.createChannel("forum room", { view: "forum" });
+      const id = await f.community.admin.createChannel("forum room", { view: "forum" });
       await settle();
       const editions = publishedChannelEditions(f, id);
       expect(editions).toHaveLength(1);
@@ -391,8 +409,8 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
 
   it("createChannel without a view writes no view field and channels$ presents chat", async () => {
     await withFixture(async (f) => {
-      const plain = await f.community.createChannel("plain room");
-      const explicit = await f.community.createChannel("explicit chat", { view: "chat" });
+      const plain = await f.community.admin.createChannel("plain room");
+      const explicit = await f.community.admin.createChannel("explicit chat", { view: "chat" });
       await settle();
       for (const id of [plain, explicit]) {
         const editions = publishedChannelEditions(f, id);
@@ -409,10 +427,11 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
     await withFixture(async (f) => {
       const keysBefore = Object.keys(f.community.material.channels ?? {}).length;
       const before = f.net.published.length;
-      await expect(f.community.createChannel("x", { view: "kanban" as never, private: true })).rejects.toBeInstanceOf(
-        TypeError,
-      );
-      await expect(f.community.createChannel("y", { view: 7 as never })).rejects.toBeInstanceOf(TypeError);
+      await expect(f.community.admin.createChannel("x", { view: "kanban" as never, private: true })).rejects
+        .toBeInstanceOf(
+          TypeError,
+        );
+      await expect(f.community.admin.createChannel("y", { view: 7 as never })).rejects.toBeInstanceOf(TypeError);
       expect(Object.keys(f.community.material.channels ?? {}).length).toBe(keysBefore);
       expect(f.net.published.length).toBe(before);
     });
@@ -422,7 +441,7 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
     await withFixture(async (f) => {
       const cases: [string, unknown][] = [["kanban room", "kanban"], ["numeric room", 7]];
       for (const [name, view] of cases) {
-        const id = await f.community.createChannel(name);
+        const id = await f.community.admin.createChannel(name);
         await settle();
         await f.community.admin.publishEdition(VSK.CHANNEL, id, JSON.stringify({ name, private: false, view }));
         await settle();
@@ -432,7 +451,7 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
         const shown = (await firstValueFrom(f.community.channelViews$)).find((c) => c.channel_id === id);
         expect(shown?.view).toBe("chat");
 
-        await f.community.deleteChannel(id);
+        await f.community.admin.deleteChannel(id);
         await settle();
         const editions = publishedChannelEditions(f, id);
         const tombstone = editions.at(-1)!;
@@ -444,7 +463,7 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
 
   it("channels$ re-emits when a channel is renamed (D-06)", async () => {
     await withFixture(async (f) => {
-      const id = await f.community.createChannel("before");
+      const id = await f.community.admin.createChannel("before");
       await settle();
       const { seen, stop } = collectChannels(f);
       try {
@@ -461,7 +480,7 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
 
   it("channels$ re-emits when a channel's view changes (D-06)", async () => {
     await withFixture(async (f) => {
-      const id = await f.community.createChannel("flip");
+      const id = await f.community.admin.createChannel("flip");
       await settle();
       const { seen, stop } = collectChannels(f);
       try {
@@ -483,12 +502,12 @@ describe("channel view mode (FORUM-03, D-05, D-06, D-23)", () => {
 
   it("channels$ stays quiet when an unrelated control edition folds", async () => {
     await withFixture(async (f) => {
-      await f.community.createChannel("steady");
+      await f.community.admin.createChannel("steady");
       await settle();
       const { seen, stop } = collectChannels(f);
       try {
         const count = seen.length;
-        await f.community.editMetadata({ name: "Renamed community" });
+        await f.community.admin.editMetadata({ name: "Renamed community" });
         await settle();
         expect(f.community.state$.value.metadata?.name).toBe("Renamed community");
         expect(seen.length).toBe(count);
@@ -509,15 +528,15 @@ function publishedEdits(fixture: Fixture): { rumor: Rumor; k: string[] }[] {
 describe("edit target kinds (FORUM-04, D-07)", () => {
   it("editMessage with a rumor target carries k=9 for a message and k=1111 for a reply", async () => {
     await withFixture(async (f) => {
-      await f.community.sendMessage(f.channelId, "a message");
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "a message" });
       await settle();
       const message = await rumorWithContent(f, kinds.ChatMessage, "a message");
-      await f.community.replyToThread(f.channelId, message, "a reply");
+      await f.community.getChannel(f.channelId)!.replyToThread(message, "a reply");
       await settle();
       const reply = await rumorWithContent(f, kinds.Comment, "a reply");
 
-      await f.community.editMessage(f.channelId, message, "edited message");
-      await f.community.editMessage(f.channelId, reply, "edited reply");
+      await f.community.getChannel(f.channelId)!.editMessage(message, "edited message");
+      await f.community.getChannel(f.channelId)!.editMessage(reply, "edited reply");
       await settle();
 
       const edits = publishedEdits(f);
@@ -529,13 +548,13 @@ describe("edit target kinds (FORUM-04, D-07)", () => {
 
   it("editMessage with a bare id looks the kind up in the channel store and omits k when the target is unknown", async () => {
     await withFixture(async (f) => {
-      await f.community.sendMessage(f.channelId, "retained");
+      await f.community.getChannel(f.channelId)!.sendMessage({ text: "retained" });
       await settle();
       const retained = await rumorWithContent(f, kinds.ChatMessage, "retained");
 
-      await f.community.editMessage(f.channelId, retained.id, "by id");
+      await f.community.getChannel(f.channelId)!.editMessage(retained.id, "by id");
       const unknownId = "ab".repeat(32);
-      await f.community.editMessage(f.channelId, unknownId, "unknown target");
+      await f.community.messaging.editMessage(f.channelId, unknownId, "unknown target");
       await settle();
 
       const edits = publishedEdits(f);
@@ -548,12 +567,12 @@ describe("edit target kinds (FORUM-04, D-07)", () => {
 
   it("editMessage of a legacy kind 11 root carries k=11 (D-07)", async () => {
     await withFixture(async (f) => {
-      await f.community.sendEvent(f.channelId, ForumThreadFactory.create("Legacy title", "legacy root"));
+      await f.community.getChannel(f.channelId)!.sendEvent(ForumThreadFactory.create("Legacy title", "legacy root"));
       await settle();
       const root = await rumorWithContent(f, 11, "legacy root");
 
-      await f.community.editMessage(f.channelId, root, "edited by rumor");
-      await f.community.editMessage(f.channelId, root.id, "edited by id");
+      await f.community.getChannel(f.channelId)!.editMessage(root, "edited by rumor");
+      await f.community.getChannel(f.channelId)!.editMessage(root.id, "edited by id");
       await settle();
 
       const edits = publishedEdits(f);
@@ -570,18 +589,19 @@ describe("edit target kinds (FORUM-04, D-07)", () => {
       for (const legacyRoot of [false, true]) {
         for (const k of [undefined, "1111", "11", "9", "not-a-number"]) {
           const body = `original ${n++}`;
-          if (legacyRoot) await f.community.sendEvent(f.channelId, ForumThreadFactory.create("Legacy title", body));
-          else await f.community.sendMessage(f.channelId, body);
+          if (legacyRoot) {
+            await f.community.getChannel(f.channelId)!.sendEvent(ForumThreadFactory.create("Legacy title", body));
+          } else await f.community.getChannel(f.channelId)!.sendMessage({ text: body });
           await settle();
           const original = await rumorWithContent(f, legacyRoot ? 11 : kinds.ChatMessage, body);
 
           const content = `edited ${body} k=${k}`;
           const template = await EditFactory.create(original.id, content);
           if (k !== undefined) template.tags.push(["k", k]);
-          await f.community.sendEvent(f.channelId, template);
+          await f.community.getChannel(f.channelId)!.sendEvent(template);
           await settle();
 
-          const edits = await f.community.channelStore(f.channelId).getTimeline([{ kinds: [3302] }]);
+          const edits = await channelRumors(f.community, f.channelId, [{ kinds: [3302] }]);
           const chosen = newestValidEdit(original, edits, { channelId: f.channelId });
           expect(chosen?.content).toBe(content);
         }
@@ -594,14 +614,14 @@ describe("channel and epoch binding (CORD-03 §3)", () => {
   it("a received rumor whose channel or epoch tag does not strict-equal its plane is dropped (CORD-03 §3)", async () => {
     await withFixture(async (f) => {
       const foreign = new PrivateKeySigner(generateSecretKey());
-      const keys = (f.community as unknown as { keys: ConcordKeys }).keys;
+      const keys = deriveConcordKeys(f.community.material, f.community.state$.value.channels);
       const epoch = f.community.material.root_epoch;
       const otherChannel = "ab".repeat(32);
       const offer = async (content: string, tags: (tags: string[][]) => string[][]): Promise<void> => {
         const bound = await bindToChannel(f.channelId, epoch)(await ChatMessageFactory.create(content));
         const rumor = { ...bound, tags: tags(bound.tags) };
         const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId: f.channelId }, foreign, rumor, {});
-        await (f.community as unknown as { onWrap(event: NostrEvent): Promise<void> }).onWrap(wrap);
+        f.deliver(wrap);
       };
       const swap = (name: string, value: string | undefined) => (tags: string[][]): string[][] =>
         tags.filter((tag) => tag[0] !== name).concat(value === undefined ? [] : [[name, value]]);
@@ -615,7 +635,7 @@ describe("channel and epoch binding (CORD-03 §3)", () => {
       await offer("has no epoch tag", swap("epoch", undefined));
       await settle();
 
-      const kept = await f.community.channelStore(f.channelId).getTimeline([{ kinds: [kinds.ChatMessage] }]);
+      const kept = await channelRumors(f.community, f.channelId, [{ kinds: [kinds.ChatMessage] }]);
       expect(kept.map((rumor) => rumor.content)).toEqual(["bound to this channel and epoch"]);
     });
   });

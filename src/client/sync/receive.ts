@@ -14,12 +14,13 @@ import {
 } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { DecodedEvent } from "../../types.ts";
+import { proofWireSize, signedWire } from "./wire-bounds.ts";
 
 /** CORD-01 author binding: verify current wire bytes independently of SDK/store caches. */
 export function verifyReceiveEnvelope(event: NostrEvent): boolean {
   try {
     if (event.kind !== GIFT_WRAP_KIND && event.kind !== EPHEMERAL_GIFT_WRAP_KIND) return false;
-    return verifyWrappedEvent(structuredClone(event));
+    return proofWireSize(event) !== undefined && verifyWrappedEvent(structuredClone(signedWire(event)));
   } catch {
     return false;
   }
@@ -28,8 +29,9 @@ export function verifyReceiveEnvelope(event: NostrEvent): boolean {
 /** Authenticate envelopes and enforce plane seal policy and dissolution binding (CORD-02 §5/§9). */
 export function decodeReceivedWrap(event: NostrEvent, info: PlaneInfo): DecodedEvent | null {
   try {
-    // structuredClone strips symbol caches; decoding must also use the verified bytes.
-    const wire = structuredClone(event);
+    if (proofWireSize(event) === undefined) return null;
+    // Signed fields only; decoding must use the verified bytes, not SDK symbol caches.
+    const wire = structuredClone(signedWire(event));
     if (!verifyWrappedEvent(wire)) return null;
     if (info.type === "channel" && info.writerEpoch !== undefined && info.writerReads?.length) {
       for (const read of info.writerReads) {
@@ -86,10 +88,11 @@ export function decodeReceivedWrap(event: NostrEvent, info: PlaneInfo): DecodedE
  * pass their plane map, so a rekey wrap is refused here as it is on live receive.
  */
 export function addWrap(eventStore: Pick<EventStore, "add">, wire: NostrEvent, info?: PlaneInfo): NostrEvent | null {
-  const stored = eventStore.add(structuredClone(wire));
+  if (proofWireSize(wire) === undefined) return null;
+  const stored = eventStore.add(structuredClone(signedWire(wire)));
   if (stored || (info !== undefined && info.type !== "channel")) return stored;
   // Mirror the store's own refusal rule (`expiration <= now`) on a fresh clone so no symbol cache lands on the wire.
-  const outer = getExpirationTimestamp(structuredClone(wire));
+  const outer = getExpirationTimestamp(signedWire(wire));
   // The store refuses a past outer tag before verifying, so authenticate the bytes it never checked (CORD-01).
   return outer && outer <= unixNow() && verifyReceiveEnvelope(wire) ? wire : null;
 }
@@ -100,7 +103,8 @@ export function createReceiveDecoder(capacity = 256): (event: NostrEvent, info: 
   const cache = new Map<string, DecodedEvent | null>();
   return (event, info) => {
     try {
-      const wire = structuredClone(event);
+      if (proofWireSize(event) === undefined) return null;
+      const wire = signedWire(event);
       // Include all signed fields and the plane capability, never just an event ID.
       const key = JSON.stringify([
         wire.id,

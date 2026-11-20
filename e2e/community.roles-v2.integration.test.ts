@@ -9,12 +9,26 @@ import { getEventHash, type NostrEvent } from "applesauce-core/helpers/event";
 import { type Filter, matchFilter } from "applesauce-core/helpers/filter";
 import type { RelayPool, RelayStatus } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
-import { BehaviorSubject, defer, EMPTY, filter, firstValueFrom, from, Subject, switchMap, take } from "rxjs";
+import {
+  BehaviorSubject,
+  concat,
+  defer,
+  EMPTY,
+  filter,
+  firstValueFrom,
+  from,
+  of,
+  Subject,
+  switchMap,
+  take,
+  timeout,
+} from "rxjs";
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
-import { JoinLeaveFactory } from "../src/factories/guestbook.ts";
+import { JoinLeaveFactory, KickFactory } from "../src/factories/guestbook.ts";
 import { channelAccessGroupKey, channelGroupKey, communityId, controlSignerGroupKey } from "../src/helpers/crypto.ts";
 import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
 import type { DecodedEvent, JoinMaterial, RumorTemplate } from "../src/types.ts";
@@ -51,6 +65,13 @@ function fakeNetwork() {
     isAuthenticated: () => false,
     getSupported: async () => null,
     request,
+    subscription: (filters: Filter | Filter[]) =>
+      defer(() => {
+        const clauses = [filters].flat();
+        const interrupted = clauses.some(({ ids }) => ids?.some((id) => missing.has(id)));
+        const result = request(clauses);
+        return interrupted ? result : concat(result, of("EOSE" as const));
+      }),
     sync: () => EMPTY,
   };
   const serve = (event: NostrEvent) => {
@@ -154,14 +175,19 @@ function minted(db: EventMemory, material: JoinMaterial, channelId: string) {
 
 async function restrictGeneral(owner: ConcordCommunity, general: string, poster: string) {
   await owner.admin.activateRolesV2();
+  await firstValueFrom(owner.authoritative$.pipe(filter(Boolean), timeout(4_000)));
   await owner.admin.setChannelOverwrite(general, { kind: "member", id: poster }, SEND, 0n);
+  await firstValueFrom(owner.authoritative$.pipe(filter(Boolean), timeout(4_000)));
   const defaults = owner.state$.value.everyone?.permissions;
   if (defaults === undefined) throw new Error("Roles v2 was not activated");
   await owner.admin.setEveryonePermissions(BigInt(defaults) & ~SEND);
 }
 
 async function shows(community: ConcordCommunity, channelId: string, text: string) {
-  return (await firstValueFrom(community.getChannel(channelId)!.messages$)).some(({ content }) => content === text);
+  const channel = community.getChannel(channelId);
+  if (!channel) return false;
+  return (await firstValueFrom(channel.messageWindow$().pipe(filter((window) => !window.provisional))))
+    .rows.some(({ content }) => content === text);
 }
 
 function memberMaterial(material: JoinMaterial): JoinMaterial {
@@ -170,7 +196,11 @@ function memberMaterial(material: JoinMaterial): JoinMaterial {
 }
 
 function device() {
-  return { storage: memoryStorage(), save: undefined as JoinMaterial | undefined };
+  return {
+    storage: memoryStorage(),
+    envelopes: createMemoryEnvelopeDatabaseFactory(),
+    save: undefined as JoinMaterial | undefined,
+  };
 }
 
 async function fixture() {
@@ -217,6 +247,7 @@ async function fixture() {
       pool: net.pool,
       eventStore: store,
       storage: disk.storage,
+      envelopeDatabaseFactory: disk.envelopes,
       onMaterialChange: (next) => {
         disk.save = structuredClone(next);
       },
@@ -234,6 +265,7 @@ async function fixture() {
     };
     closers.push(close);
     await community.start();
+    await firstValueFrom(community.authoritative$.pipe(filter(Boolean), timeout(4_000)));
     return { community, close, disk };
   };
   const close = async () => {
@@ -269,7 +301,7 @@ describe("Roles v2 community workflows", () => {
       const { community: owner } = await f.open(f.owner, f.initial);
       const { community: outsider } = await f.open(f.observer, memberMaterial(f.initial));
       await owner.admin.activateRolesV2();
-      await owner.sendMessage(f.general, "Public before conversion");
+      await owner.getChannel(f.general)!.sendMessage({ text: "Public before conversion" });
       const publicAddress = channelGroupKey(hexToBytes(f.initial.community_root), hexToBytes(f.general), 0).pk;
       await owner.admin.setChannelPrivacy(f.general, true);
       await waitFor(() =>
@@ -282,7 +314,7 @@ describe("Roles v2 community workflows", () => {
       expect(held.epoch).toBe(1);
       expect(await shows(owner, f.general, "Public before conversion")).toBe(true);
       const from = f.net.published.length;
-      await owner.sendMessage(f.general, "Private after conversion");
+      await owner.getChannel(f.general)!.sendMessage({ text: "Private after conversion" });
       const addresses = f.net.published.slice(from).map(({ pubkey }) => pubkey);
       expect(addresses).not.toContain(publicAddress);
       expect(addresses).toContain(channelGroupKey(hexToBytes(held.key), hexToBytes(f.general), held.epoch).pk);
@@ -352,7 +384,7 @@ describe("Roles v2 community workflows", () => {
         );
       const old = relevant(readControl(f.net.db, f.initial));
       expect(old.map(kind).sort()).toEqual(["0", "16", "17", "17"]);
-      await owner.refound({ keep: [f.ownerPk, f.memberPk, f.observerPk] });
+      await owner.admin.refound({ keep: [f.ownerPk, f.memberPk, f.observerPk] });
       expect(owner.material.root_epoch).toBe(1);
       const compacted = relevant(readControl(f.net.db, owner.material));
       expect(compacted.map(({ seal }) => seal?.id).sort()).toEqual(old.map(({ seal }) => seal?.id).sort());
@@ -399,22 +431,21 @@ describe("Roles v2 community workflows", () => {
       expect(await firstValueFrom(outsider.getChannel(channelId)!.accessible$)).toBe(false);
       expect(outsider.material.channels).toEqual([]);
 
-      await member.sendMessage(channelId, "Before access is revoked");
-      const sawBefore = async () =>
-        (await owner.getChannel(channelId)!.rumorStore.getByFilters([{ kinds: [9] }]))
-          .some(({ content }) => content === "Before access is revoked");
+      await member.getChannel(channelId)!.sendMessage({ text: "Before access is revoked" });
+      const sawBefore = async () => await shows(owner, channelId, "Before access is revoked");
       await waitFor(sawBefore);
 
       await owner.admin.setChannelOverwrite(channelId, { kind: "member", id: f.memberPk }, 0n, VIEW);
       await waitFor(() => owner.material.channels.find(({ id }) => id === channelId)?.epoch === held.epoch + 1);
       await waitFor(async () => !await firstValueFrom(locked.accessible$));
       expect(member.channelPermissions(channelId)! & VIEW).toBe(0n);
-      await expect(member.sendMessage(channelId, "Cannot send after revocation")).rejects.toThrow();
+      await expect(member.getChannel(channelId)!.sendMessage({ text: "Cannot send after revocation" })).rejects
+        .toThrow();
       const current = owner.material.channels.find(({ id }) => id === channelId)!;
       const readAddress = channelGroupKey(hexToBytes(current.key), hexToBytes(channelId), current.epoch).pk;
       const oldAddress = channelGroupKey(hexToBytes(held.key), hexToBytes(channelId), held.epoch).pk;
       const before = f.net.published.length;
-      await owner.sendMessage(channelId, "Only the rotated key reads this");
+      await owner.getChannel(channelId)!.sendMessage({ text: "Only the rotated key reads this" });
       expect(f.net.published.slice(before).map(({ pubkey }) => pubkey)).toContain(readAddress);
       expect(f.net.published.slice(before).map(({ pubkey }) => pubkey)).not.toContain(oldAddress);
 
@@ -443,7 +474,9 @@ describe("Roles v2 community workflows", () => {
           channelAccessGroupKey(hexToBytes(current.community_root), hexToBytes(f.general), 1).pk;
       };
       f.net.accepts.add(refused);
-      await expect(owner.refound({ keep: [f.ownerPk, f.memberPk, f.observerPk] })).rejects.toThrow(/delivery|publish/i);
+      await expect(owner.admin.refound({ keep: [f.ownerPk, f.memberPk, f.observerPk] })).rejects.toThrow(
+        /delivery|publish/i,
+      );
       expect(disk.save?.root_epoch).toBe(1);
       const next = disk.save!;
       const nextMint = minted(f.net.db, next, f.general).find(({ entry }) => entry.root === 1);
@@ -458,7 +491,7 @@ describe("Roles v2 community workflows", () => {
       f.net.accepts.delete(refused);
 
       const { community: resumed } = await f.open(f.owner, next, disk);
-      await resumed.refound({ keep: [] }); // Resume the durable operation, not a new root (CORD-06 §3).
+      await resumed.admin.refound({ keep: [] }); // Resume the durable operation, not a new root (CORD-06 §3).
       expect(resumed.material.root_epoch).toBe(1);
       const ledger = minted(f.net.db, resumed.material, f.general);
       expect(ledger.some(({ event }) => event.seal?.id === first.event.seal?.id)).toBe(true);
@@ -470,9 +503,12 @@ describe("Roles v2 community workflows", () => {
       const material = memberMaterial(resumed.material);
       const { community: poster } = await f.open(f.member, material);
       const { community: reader } = await f.open(f.observer, material);
-      await expect(reader.sendMessage(f.general, "No new writer capability for a read-only member")).rejects.toThrow();
+      await expect(
+        reader.getChannel(f.general)!.sendMessage({ text: "No new writer capability for a read-only member" }),
+      ).rejects
+        .toThrow();
       const before = f.net.published.length;
-      await poster.sendMessage(f.general, "Certified after restart");
+      await poster.getChannel(f.general)!.sendMessage({ text: "Certified after restart" });
       const entry = nextMint!.entry;
       const post = f.net.published.slice(before).find(({ pubkey }) => pubkey === entry.writer);
       expect(post).toBeDefined();
@@ -506,7 +542,7 @@ describe("Roles v2 community workflows", () => {
     }
   });
 
-  it("reopens the actual writer wrap when a late Guestbook departure takes back a displayed post", async () => {
+  it("reopens the actual writer wrap for a late Kick even though the later Join keeps the member displayed", async () => {
     const f = await fixture();
     try {
       const { community: owner } = await f.open(f.owner, f.initial);
@@ -514,30 +550,40 @@ describe("Roles v2 community workflows", () => {
       const writer = minted(f.net.db, f.initial, f.general).find(({ entry }) => entry.root === 0)!;
       expect(writer?.entry.epoch).toBe(1);
       const { community: poster } = await f.open(f.member, memberMaterial(f.initial));
-      const { community: reader } = await f.open(f.observer, memberMaterial(f.initial));
+      const { community: reader, disk } = await f.open(f.observer, memberMaterial(f.initial));
 
-      // Author an earlier Leave, but deliver it after the post is already visible to the observer.
-      const leave = await wrapForTarget(
+      // Author an earlier Kick, but deliver it after the post and a subsequent Join already stand.
+      const kick = await wrapForTarget(
         f.initialKeys,
         { plane: "guestbook" },
-        f.member,
-        await JoinLeaveFactory.create("leave", { ms: Date.now() }),
+        f.owner,
+        await KickFactory.create(f.memberPk, undefined, Date.now()),
       );
       const before = f.net.published.length;
-      await poster.sendMessage(f.general, "Writer post after the departure time");
+      await poster.getChannel(f.general)!.sendMessage({ text: "Writer post after the departure time" });
       const post = f.net.published.slice(before).find(({ pubkey }) => pubkey === writer.entry.writer);
       expect(post).toBeDefined();
       await waitFor(() => shows(reader, f.general, "Writer post after the departure time"));
+      const join = await wrapForTarget(
+        f.initialKeys,
+        { plane: "guestbook" },
+        f.member,
+        await JoinLeaveFactory.create("join"),
+      );
+      f.net.serve(join.wrap);
+      const storage = disk.envelopes(f.observerPk, f.cid);
+      try {
+        await waitFor(async () => (await storage.has([join.wrap.id], { partition: "guestbook@0" })).has(join.wrap.id));
+      } finally {
+        await storage.close();
+      }
       await settle();
       f.net.requested.length = 0;
       const release = f.net.hold(post!.id);
       try {
-        f.net.serve(leave.wrap);
-        await waitFor(async () =>
-          (await reader.guestbookStore.getByFilters([{ authors: [f.memberPk] }]))
-            .some(({ content }) => content === "leave")
-        );
+        f.net.serve(kick.wrap);
         await waitFor(() => f.net.requested.some(({ ids }) => ids?.includes(post!.id)));
+        expect(reader.state$.value.members.has(f.memberPk)).toBe(true);
         expect(await shows(reader, f.general, "Writer post after the departure time")).toBe(true);
       } finally {
         release();
@@ -563,7 +609,7 @@ describe("Roles v2 community workflows", () => {
         await JoinLeaveFactory.create("leave", { ms: Date.now() }),
       );
       const before = f.net.published.length;
-      await poster.sendMessage(f.general, "Remains visible until exact proof");
+      await poster.getChannel(f.general)!.sendMessage({ text: "Remains visible until exact proof" });
       const post = f.net.published.slice(before).find(({ pubkey }) => pubkey === writer.entry.writer)!;
       await waitFor(() => shows(reader, f.general, "Remains visible until exact proof"));
       f.net.requested.length = 0;

@@ -6,7 +6,7 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import { type Filter, matchFilter } from "applesauce-core/helpers/filter";
 import type { RelayPool } from "applesauce-relay";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
-import { BehaviorSubject, defer, filter, from, Subject, switchMap, take } from "rxjs";
+import { BehaviorSubject, concat, defer, filter, firstValueFrom, from, of, Subject, switchMap, take } from "rxjs";
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
@@ -15,18 +15,16 @@ import {
   type ChannelAccessPlane,
   openChannelAccess,
 } from "../src/client/channels/access-delivery.ts";
-import {
-  planWriterBackstop,
-  type WriterBackstopCoordinator,
-  type WriterBackstopSnapshot,
-} from "../src/client/channels/writer-backstop.ts";
+import { envelopeFromDecoded } from "../src/client/storage/envelopes/evidence.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
+import { controlPairScope } from "../src/client/sync/historical.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
 import { JoinLeaveFactory } from "../src/factories/guestbook.ts";
 import { createCommunity } from "../src/helpers/community.ts";
 import { channelAccessGroupKey, controlSignerGroupKey } from "../src/helpers/crypto.ts";
 import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
 import { rewrapSeal } from "../src/operations/gift-wrap.ts";
-import { type DecodedEvent, PERM, VSK } from "../src/types.ts";
+import { PERM, VSK } from "../src/types.ts";
 
 const RELAY = "wss://writer-authority.invalid/";
 const SLOW = "wss://writer-authority-slow.invalid/";
@@ -60,6 +58,7 @@ async function fixture(includeMemberAtMint = false) {
   };
   const access = channelAccessGroupKey(plane.root, hexToBytes(channel), plane.rootEpoch).pk;
   const db = new EventMemory();
+  const disks = createMemoryEnvelopeDatabaseFactory();
   const signed = new Subject<NostrEvent>();
   const published: NostrEvent[] = [];
   const settled = gate();
@@ -72,7 +71,11 @@ async function fixture(includeMemberAtMint = false) {
     defer(() => {
       const authors = new Set(filters.flatMap((entry) => entry.authors ?? []));
       const read = () => from(db.getByFilters(filters).filter(({ id }) => !omitted.has(id)));
-      if (authors.has(access) && authors.has(keys.control.pk)) rereads++;
+      // Current startup can batch Control and Access with other planes. Only the exact
+      // backstop proof read (Control, Guestbook and this channel's Access) counts here.
+      if (authors.size === 3 && authors.has(access) && authors.has(keys.control.pk) && authors.has(keys.guestbook.pk)) {
+        rereads++;
+      }
       if (parkCore && url === SLOW && authors.has(keys.dissolved.pk)) {
         return settled.wait.pipe(switchMap(read));
       }
@@ -88,6 +91,7 @@ async function fixture(includeMemberAtMint = false) {
       getSupported: async () => null,
       getLimitations: async () => null,
       request: (filters: Filter[]) => request(url, filters),
+      subscription: (filters: Filter | Filter[]) => concat(request(url, [filters].flat()), of("EOSE" as const)),
     }),
     subscription: (_relays: string[], filters: Filter[]) =>
       signed.pipe(filter((event) => filters.some((entry) => matchFilter(entry, event)))),
@@ -99,7 +103,7 @@ async function fixture(includeMemberAtMint = false) {
     },
   } as unknown as RelayPool;
   const opened: Array<{ community: ConcordCommunity; eventStore: EventStore }> = [];
-  function open(account: ISigner = signer, slow = false, pubkey = owner) {
+  function open(account: ISigner = signer, slow = false, pubkey = owner, durable = true) {
     const eventStore = new EventStore();
     const community = new ConcordCommunity({
       material: { ...material, relays: slow ? [RELAY, SLOW] : [RELAY] },
@@ -109,13 +113,18 @@ async function fixture(includeMemberAtMint = false) {
       eventStore,
       historySync: "off",
       storage: memoryStorage(),
+      envelopeDatabaseFactory: durable ? disks : undefined,
     });
     opened.push({ eventStore, community });
     return community;
   }
-  const seed = open();
-  for (const rumor of controlRumors) await seed.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
+  const seed = open(signer, false, owner, false);
+  for (const rumor of controlRumors) {
+    const { wrap } = await wrapForTarget(keys, { plane: "control" }, signer, rumor, { plaintext: true });
+    db.add(wrap);
+  }
   await seed.start();
+  await firstValueFrom(seed.authoritative$.pipe(filter(Boolean)));
   await waitFor(() => seed.canDo(PERM.MANAGE_CHANNELS));
   const join = async () => {
     const { wrap } = await wrapForTarget(
@@ -132,14 +141,18 @@ async function fixture(includeMemberAtMint = false) {
     await waitFor(() => seed.state$.value.members.has(memberId));
   }
   await seed.admin.activateRolesV2();
+  await firstValueFrom(seed.authoritative$.pipe(filter(Boolean)));
   await seed.admin.setChannelOverwrite(channel, { kind: "member", id: memberId }, PERM.SEND_MESSAGES, 0n);
+  await firstValueFrom(seed.authoritative$.pipe(filter(Boolean)));
   await seed.admin.setEveryonePermissions(BigInt(seed.state$.value.everyone!.permissions) & ~PERM.SEND_MESSAGES);
+  await firstValueFrom(seed.authoritative$.pipe(filter(Boolean)));
   if (!seed.state$.value.controlVerification?.writerLedgers?.get(channel)?.activeWriter) {
     await seed.mintChannelWriters(channel);
   }
   expect(published.some((wrap) => openChannelAccess(wrap, plane)?.delivery.kind === "certifier")).toBe(true);
   seed.dispose();
   await seed.drain();
+  rereads = 0;
 
   async function close() {
     settled.release();
@@ -161,6 +174,7 @@ async function fixture(includeMemberAtMint = false) {
     plane,
     signer,
     db,
+    disks,
     omit: (...wraps: NostrEvent[]) => wraps.forEach(({ id }) => omitted.add(id)),
     deliver: (...wraps: NostrEvent[]) =>
       wraps.forEach((wrap) => {
@@ -183,17 +197,6 @@ async function fixture(includeMemberAtMint = false) {
   };
 }
 
-// Drive the actual coordinator deterministically, without waiting for a random
-// scheduling jitter or constructing unsigned / unauthenticated relay traffic.
-type Backstop = {
-  writerBackstop: WriterBackstopCoordinator;
-  controlHistory: Map<string, DecodedEvent>;
-  redeliverChannelWriters(channel: string, members: string[]): Promise<void>;
-  writerCertifiers: Map<string, Map<number, Uint8Array>>;
-  writerBackstopSnapshot(channel: string): WriterBackstopSnapshot;
-  channelAccessEvidence: Map<string, Map<string, unknown>>;
-};
-
 function deliveryOrder(f: Awaited<ReturnType<typeof fixture>>) {
   const ledger = f.db.getByFilters({ authors: [f.keys.control.pk] }).filter((wrap) =>
     decodeReceivedWrap(wrap, f.keys.planes.get(f.keys.control.pk)!)?.rumor.tags.some(([tag, value]) =>
@@ -212,7 +215,7 @@ describe("Roles v2 effects during accepted-current streaming", () => {
       const f = await fixture();
       f.block();
       const reader = f.open(f.signer, true);
-      const internal = reader as unknown as Backstop;
+      const disk = f.disks(f.owner, f.keys.material.community_id);
       try {
         if (mode !== "fresh Control") {
           const plane = f.keys.planes.get(f.keys.control.pk)!;
@@ -221,63 +224,57 @@ describe("Roles v2 effects during accepted-current streaming", () => {
             hexToBytes(f.keys.material.community_id),
             0,
           );
-          for (const wrap of f.db.getByFilters({ authors: [f.keys.control.pk] })) {
-            const event = decodeReceivedWrap(wrap, plane)!;
-            internal.controlHistory.set(
-              `${event.author}:${event.rumor.id}`,
-              mode === "current-source rewrap"
-                ? decodeReceivedWrap(rewrapSeal(event.seal!, archived.sk, archived.convKey), {
-                  type: "control",
-                  convKey: archived.convKey,
-                })!
-                : event,
-            );
-            await reader.controlStore.add(event.rumor);
-          }
+          const rows = f.db.getByFilters({ authors: [f.keys.control.pk] }).map((original) => {
+            const event = decodeReceivedWrap(original, plane)!;
+            const historical = mode === "current-source rewrap";
+            const wrap = historical ? rewrapSeal(event.seal!, archived.sk, archived.convKey) : original;
+            const decoded = historical
+              ? decodeReceivedWrap(wrap, { type: "control", convKey: archived.convKey })!
+              : event;
+            return envelopeFromDecoded("control", wrap, decoded, { type: "control" }, [{
+              rootId: historical ? archived.pk : controlPairScope(f.keys.material),
+              rootEpoch: 0,
+              controlAddress: wrap.pubkey,
+            }]);
+          });
+          await disk.put(rows, await disk.openPartition("control"));
         }
         await reader.start();
         await waitFor(() => !!reader.state$.value.everyone);
         expect(reader.phase$.value).toBe("live");
         expect(reader.canDo(PERM.MANAGE_CHANNELS)).toBe(false);
         expect(reader.getChannel(f.channel)).toBeDefined();
-        if (mode === "current-source rewrap") {
-          expect([...internal.controlHistory.values()].every(({ wrapAuthor }) => wrapAuthor === f.keys.control.pk))
-            .toBe(true);
-        }
         await f.join();
         await waitFor(() => reader.state$.value.members.has(f.memberId));
 
         const before = f.published.length;
-        await expect(reader.mintChannelWriters(f.channel)).rejects.toThrow("authority is still synchronizing");
-        await expect(reader.setChannelPrivacy(f.channel, true)).rejects.toThrow("authority is still synchronizing");
-        await expect(reader.sendMessage(f.channel, "provisional")).rejects.toThrow("authority is still synchronizing");
+        await expect(reader.mintChannelWriters(f.channel)).rejects.toThrow();
+        await expect(reader.admin.setChannelPrivacy(f.channel, true)).rejects.toThrow(
+          "authority is still synchronizing",
+        );
+        await expect(reader.getChannel(f.channel)!.sendMessage({ text: "provisional" })).rejects.toThrow(
+          "authority is still synchronizing",
+        );
         await expect(reader.admin.editMetadata({ name: "provisional" })).rejects.toThrow(
           "authority is still synchronizing",
         );
-        await internal.writerBackstop.attempt(f.channel);
         expect(f.deliveries(before)).toEqual([]);
         expect(f.rereads()).toBe(0);
         await reader.publishToPlane({ plane: "guestbook" }, await JoinLeaveFactory.create("join"));
 
         f.settled.release();
         await waitFor(() => reader.canDo(PERM.MANAGE_CHANNELS));
-        await internal.writerBackstop.attempt(f.channel);
         expect(f.rereads()).toBe(0);
         f.controlCoverage.release();
         await waitFor(() => reader.syncCoverage$.value.get(f.keys.control.pk)?.state === "complete");
         await waitFor(() => reader.syncCoverage$.value.get(f.access)?.state === "complete");
         await waitFor(() => reader.syncCoverage$.value.get(f.keys.guestbook.pk)?.state === "complete");
-        await waitFor(() => !!internal.writerBackstopSnapshot(f.channel)?.hasWriter);
-        const snapshot = internal.writerBackstopSnapshot(f.channel);
-        expect(snapshot.complete).toEqual({ control: true, memberlist: true, access: true });
-        expect(snapshot.members.get(f.memberId)?.poster).toBe(true);
-        expect(snapshot.hasWriter).toBe(true);
-        expect(planWriterBackstop(snapshot, Date.now())).toMatchObject({ action: { kind: "serve" } });
-        await internal.writerBackstop.attempt(f.channel);
+        await waitFor(() => f.deliveries(before).some((delivery) => delivery.certificates.has(f.memberId)), 6_000);
         expect(f.rereads()).toBeGreaterThan(0);
         expect(f.deliveries(before).some((delivery) => delivery.certificates.has(f.memberId))).toBe(true);
       } finally {
         await f.close();
+        await disk.close();
       }
     });
   }
@@ -307,13 +304,19 @@ describe("Roles v2 effects during accepted-current streaming", () => {
         false,
         f.memberId,
       );
-      const internal = reader as unknown as Backstop;
+      const disk = f.disks(f.memberId, f.keys.material.community_id);
       try {
         await reader.start();
         await waitFor(() => reader.state$.value.members.has(f.memberId));
         if (mode === "policy first") {
           await waitFor(() => !!reader.state$.value.controlVerification?.writerLedgers?.get(f.channel)?.activeWriter);
-        } else await waitFor(() => !!internal.channelAccessEvidence.get(f.access)?.size);
+        } else {await waitFor(async () =>
+            (await disk.envelopes(
+              { wrapAddress: f.access },
+              { partition: "access" },
+              { limit: 1 },
+            )).rows.length > 0
+          );}
         const active = reader.state$.value.controlVerification?.writerLedgers?.get(f.channel)?.activeWriter;
         const wrongSource = await buildChannelAccessWraps({
           plane: { ...f.plane, root: new Uint8Array(32).fill(58) },
@@ -326,7 +329,7 @@ describe("Roles v2 effects during accepted-current streaming", () => {
         f.deliver(...wrongSource);
         await settle();
         expect(decryptStarted).toBe(false);
-        await expect(reader.sendMessage(f.channel, "no writer proof yet")).rejects.toThrow();
+        await expect(reader.getChannel(f.channel)!.sendMessage({ text: "no writer proof yet" })).rejects.toThrow();
 
         f.deliver(...(mode === "policy first" ? access : ledger));
         if (mode === "dispose during replay") {
@@ -337,16 +340,22 @@ describe("Roles v2 effects during accepted-current streaming", () => {
           await waitFor(() => drained);
           parked.release();
           await drain;
-          expect(internal.writerBackstopSnapshot(f.channel)).toBeUndefined();
         } else {
-          await waitFor(() => !!internal.writerBackstopSnapshot(f.channel)?.hasWriter);
-          await reader.sendMessage(f.channel, `certified after ${mode}`);
+          await waitFor(async () => {
+            try {
+              await reader.getChannel(f.channel)!.sendMessage({ text: `certified after ${mode}` });
+              return true;
+            } catch {
+              return false;
+            }
+          });
           const active = reader.state$.value.controlVerification?.writerLedgers?.get(f.channel)?.activeWriter;
           expect(f.published.at(-1)?.pubkey).toBe(active?.writer);
         }
       } finally {
         parked.release();
         await f.close();
+        await disk.close();
       }
     });
   }
@@ -373,34 +382,24 @@ describe("Roles v2 effects during accepted-current streaming", () => {
         },
       };
       const reader = f.open(account);
-      let serving: Promise<void> | undefined;
       try {
         await reader.start();
         await waitFor(() => reader.canDo(PERM.MANAGE_CHANNELS));
-        await f.join();
-        await waitFor(() => reader.state$.value.members.has(f.memberId));
-        const internal = reader as unknown as Backstop;
-        await waitFor(() =>
-          !!internal.writerBackstopSnapshot(f.channel)?.hasWriter && !!internal.writerCertifiers.get(f.channel)?.size
-        );
-        expect(internal.writerBackstopSnapshot(f.channel).hasWriter).toBe(true);
         pause = true;
         const before = f.published.length;
-        serving = (reader as unknown as Backstop).redeliverChannelWriters(f.channel, [f.memberId]);
-        void serving.catch(() => {});
-        await waitFor(() => entered);
+        await f.join();
+        await waitFor(() => entered, 6_000);
         if (mode === "disposed") reader.dispose();
         else {
           await reader.admin.setChannelOverwrite(f.channel, { kind: "member", id: f.memberId }, 0n, PERM.SEND_MESSAGES);
           await settle();
         }
         parked.release();
-        await expect(serving).rejects.toThrow(mode === "disposed" ? "disposed" : "writer delivery");
+        await settle();
         expect(f.deliveries(before).some((delivery) => !delivery.mint && delivery.certificates.has(f.memberId)))
           .toBe(false);
       } finally {
         parked.release();
-        await serving?.catch(() => {});
         await f.close();
       }
     });

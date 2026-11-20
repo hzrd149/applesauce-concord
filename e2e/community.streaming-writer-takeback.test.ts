@@ -6,13 +6,28 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import { type Filter, matchFilter } from "applesauce-core/helpers/filter";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
-import { BehaviorSubject, defer, filter, firstValueFrom, from, type Observable, Subject, switchMap, take } from "rxjs";
+import {
+  BehaviorSubject,
+  concat,
+  defer,
+  filter,
+  firstValueFrom,
+  from,
+  merge,
+  type Observable,
+  of,
+  Subject,
+  switchMap,
+  take,
+  takeUntil,
+  timeout,
+} from "rxjs";
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
-import { asyncMemoryDatabase, deferred } from "../src/client/__tests__/test-utils.ts";
+import { deferred } from "../src/client/__tests__/test-utils.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
 import { openChannelChat } from "../src/client/channels/writer-chat.ts";
-import type { WriterChatProvenance } from "../src/client/channels/writer-chat-provenance.ts";
-import { writerChatFenceKey } from "../src/client/storage/key-value/keys.ts";
+import type { ConcordEnvelopeDatabase, TakeBackScan } from "../src/client/storage/envelopes/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
 import { EditionFactory } from "../src/factories/control.ts";
@@ -24,6 +39,7 @@ import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../src/helper
 import { buildWritersAppend, signWriterCertificate } from "../src/helpers/writers.ts";
 import { giftWrap } from "../src/operations/gift-wrap.ts";
 import { type JoinMaterial, PERM, VSK } from "../src/types.ts";
+import { channelRumors } from "./envelope-fixtures.ts";
 
 const FAST = "wss://writer-fence-fast.invalid/";
 const SLOW = "wss://writer-fence-slow.invalid/";
@@ -47,6 +63,7 @@ async function fixture() {
   const root = deriveConcordKeys(initial, []);
   const db = new EventMemory();
   const live = new Subject<NostrEvent>();
+  const parkedTip = new Subject<NostrEvent>();
   const status$ = new BehaviorSubject({});
   const release = new BehaviorSubject(false);
   const omitted = new Set<string>();
@@ -67,7 +84,11 @@ async function fixture() {
         if (stageBlocked) return staged.pipe(filter(Boolean), take(1), switchMap(read));
       }
       if (url === SLOW && filters.some((entry) => entry.authors?.some((author) => parked.has(author)))) {
-        return release.pipe(filter(Boolean), take(1), switchMap(read));
+        const released$ = release.pipe(filter(Boolean), take(1));
+        return merge(
+          parkedTip.pipe(filter((wire) => filters.some((query) => matchFilter(query, wire))), takeUntil(released$)),
+          released$.pipe(switchMap(read)),
+        );
       }
       if (filters.some((entry) => entry.ids?.length)) {
         const override = exact?.(filters);
@@ -86,6 +107,7 @@ async function fixture() {
       getSupported: async () => null,
       getLimitations: async () => null,
       request: (filters: Filter[]) => request(url, filters),
+      subscription: (filters: Filter | Filter[]) => concat(request(url, [filters].flat()), of("EOSE" as const)),
     }),
     request: (_urls: string[], filters: Filter | Filter[]) =>
       request(FAST, Array.isArray(filters) ? filters : [filters]),
@@ -129,8 +151,9 @@ async function fixture() {
         content: JSON.stringify({ name: "held private", private: true }),
       }),
     ]
-  ) await seed.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
+  ) deliver((await wrapForTarget(root, { plane: "control" }, author, rumor, { plaintext: true })).wrap);
   await seed.start();
+  await firstValueFrom(seed.authoritative$.pipe(filter(Boolean)));
   await waitFor(() => seed.canDo(PERM.MANAGE_CHANNELS));
   deliver(
     (await wrapForTarget(
@@ -142,6 +165,7 @@ async function fixture() {
   );
   await waitFor(() => seed.state$.value.members.has(self));
   await seed.admin.activateRolesV2();
+  await firstValueFrom(seed.authoritative$.pipe(filter(Boolean)));
   await seed.admin.setChannelOverwrite(
     privateId,
     { kind: "member", id: self },
@@ -215,6 +239,10 @@ async function fixture() {
     open,
     close,
     deliver,
+    deliverToParkedTip: (wrap: NostrEvent) => {
+      db.add(wrap);
+      parkedTip.next(wrap);
+    },
     confirmed,
     omitted,
     unavailable,
@@ -239,6 +267,7 @@ async function fixture() {
       for (const community of engines.keys()) await close(community);
       status$.complete();
       live.complete();
+      parkedTip.complete();
       release.complete();
       staged.complete();
     },
@@ -246,8 +275,7 @@ async function fixture() {
 }
 
 async function hasChat(community: ConcordCommunity, channel: string): Promise<boolean> {
-  const held = community.getChannel(channel);
-  return !!held && (await firstValueFrom(held.messages$)).some(({ content }) => content === TEXT);
+  return (await channelRumors(community, channel, [{ kinds: [9] }])).some(({ content }) => content === TEXT);
 }
 
 for (const mode of ["lower sibling", "quiet settlement", "settled loser floor", "settlement during staging"] as const) {
@@ -257,34 +285,56 @@ for (const mode of ["lower sibling", "quiet settlement", "settled loser floor", 
     const lateCategory = "ab".repeat(32);
     const lateSeen = deferred<void>();
     const releaseLate = deferred<void>();
-    const disks = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
-    const databaseFactory: ConcordCommunityOptions["databaseFactory"] = (_community, part) => {
-      let db = disks.get(part);
-      if (!db) {
-        db = asyncMemoryDatabase();
-        disks.set(part, db);
-        if (mode === "lower sibling" && part.startsWith("control@")) {
-          const add = db.add.bind(db);
-          db.add = async (rumor) => {
-            if (rumor.tags.some(([tag, id]) => tag === "eid" && id === lateCategory)) {
-              lateSeen.resolve();
-              await releaseLate.promise;
-            }
-            return await add(rumor);
-          };
+    const lateStored = deferred<void>();
+    const disks = createMemoryEnvelopeDatabaseFactory();
+    const databaseFactory = (account: string, community: string): ConcordEnvelopeDatabase => {
+      const db = disks(account, community);
+      const put = db.put.bind(db);
+      db.put = async (rows, lease) => {
+        if (
+          mode === "lower sibling" &&
+          rows.some(({ rumor }) => rumor.tags.some(([tag, id]) => tag === "eid" && id === lateCategory))
+        ) {
+          lateSeen.resolve();
+          await releaseLate.promise;
+          const result = await put(rows, lease);
+          lateStored.resolve();
+          return result;
         }
-      }
+        return await put(rows, lease);
+      };
       return db;
     };
     const ids = [f.publicId, f.privateId];
-    const fences = ids.map((channel) => writerChatFenceKey(f.self, f.initial.community_id, channel));
+    const scans = async () => {
+      const db = disks(f.self, f.initial.community_id);
+      try {
+        return await Promise.all(ids.map(async (id) =>
+          ((await db.takeBack(
+            { partition: id === f.publicId ? "channels" : `channel:${id}` },
+            { limit: 1 },
+            { id: `chat:scan:${id}` },
+          )).rows[0] as TakeBackScan | undefined)?.revision ?? 0
+        ));
+      } finally {
+        await db.close();
+      }
+    };
     const start = (material: JoinMaterial, controlVerification?: ConcordCommunityOptions["controlVerification"]) =>
-      f.open({ material, signer: f.reader, pubkey: f.self, storage, databaseFactory, controlVerification });
+      f.open({
+        material,
+        signer: f.reader,
+        pubkey: f.self,
+        storage,
+        envelopeDatabaseFactory: databaseFactory,
+        controlVerification,
+      });
     try {
       const predecessor = start(f.initial);
       await predecessor.start();
       for (const id of ids) await waitFor(() => hasChat(predecessor, id));
       const common = predecessor.state$.value.controlVerification!;
+      const priorScans = await scans();
       await f.close(predecessor);
       for (const wire of f.confirmed) f.omitted.add(wire.id);
       f.block();
@@ -295,7 +345,7 @@ for (const mode of ["lower sibling", "quiet settlement", "settled loser floor", 
       await waitFor(() => provisional.material.community_root === f.high.next.material.community_root);
       await waitFor(() => ids.every((id) => provisional.state$.value.controlVerification?.writerLedgers?.has(id)));
       await settle();
-      expect(await Promise.all(fences.map((key) => storage.getItem(key)))).toEqual([null, null]);
+      expect(await scans()).toEqual(priorScans);
       for (const id of ids) expect(await hasChat(provisional, id)).toBe(true);
       if (mode === "lower sibling") {
         const losing = provisional.material;
@@ -314,14 +364,14 @@ for (const mode of ["lower sibling", "quiet settlement", "settled loser floor", 
         );
         // Let the signed high Control row reach its database independently of
         // the serialized live ingress lane, so predecessor proof can still arrive.
-        const lateWrite = provisional["onWrap"](late.wrap);
-        await lateSeen.promise;
+        f.deliverToParkedTip(late.wrap);
+        await firstValueFrom(from(lateSeen.promise).pipe(timeout({ first: 6_000 })));
         for (const wrap of f.low.rekeyWraps) f.deliver(wrap);
-        await waitFor(() => provisional.material.community_root === f.low.next.material.community_root);
+        await waitFor(() => provisional.material.community_root === f.low.next.material.community_root, 10_000);
         releaseLate.resolve();
-        await lateWrite;
+        await firstValueFrom(from(lateStored.promise).pipe(timeout({ first: 6_000 })));
         await settle();
-        expect(await provisional.controlStore.getEvent(late.rumorId)).toBeUndefined();
+        expect(provisional.state$.value.controlVerification?.heads.has(lateCategory)).not.toBe(true);
         expect(provisional.state$.value.controlVerification?.writerLedgers?.size ?? 0).toBe(0);
         for (const [eid, head] of common.heads) {
           expect(provisional.state$.value.controlVerification?.heads.get(eid)?.hash).toBe(head.hash);
@@ -335,7 +385,7 @@ for (const mode of ["lower sibling", "quiet settlement", "settled loser floor", 
         const highRestart = start(losing);
         const highStarting = highRestart.start();
         await waitFor(() => ids.every((id) => highRestart.state$.value.controlVerification?.writerLedgers?.has(id)));
-        expect(await highRestart.controlStore.getEvent(late.rumorId)).toBeDefined();
+        await waitFor(() => highRestart.state$.value.controlVerification?.heads.has(lateCategory) === true);
         await f.close(highRestart);
         await highStarting;
         const fromPredecessor = start({ ...initialRead, relays: [FAST, SLOW] }, common);
@@ -343,32 +393,28 @@ for (const mode of ["lower sibling", "quiet settlement", "settled loser floor", 
         await waitFor(() => fromPredecessor.material.community_root === f.low.next.material.community_root);
         await waitFor(() => fromPredecessor.state$.value.controlVerification?.heads.has(f.publicId) ?? false);
         expect(fromPredecessor.state$.value.controlVerification?.writerLedgers?.size ?? 0).toBe(0);
-        expect(await fromPredecessor.controlStore.getEvent(late.rumorId)).toBeUndefined();
+        expect(fromPredecessor.state$.value.controlVerification?.heads.has(lateCategory)).not.toBe(true);
         for (const id of ids) await waitFor(() => hasChat(fromPredecessor, id));
-        expect(await Promise.all(fences.map((key) => storage.getItem(key)))).toEqual([null, null]);
+        expect(await scans()).toEqual(priorScans);
       } else {
-        const internal = provisional as unknown as {
-          incomingAuthorityPending: boolean;
-          siblingStage?: { attempts: number; pending?: Promise<void> };
-        };
         if (mode === "settlement during staging") {
           f.blockStage();
           for (const wrap of f.low.rekeyWraps) f.deliver(wrap);
           await waitFor(() => f.stageRequests() > 0);
         }
         f.settleTip();
-        await waitFor(() => !internal.incomingAuthorityPending);
+        await firstValueFrom(provisional.authoritative$.pipe(filter(Boolean), timeout({ first: 6_000 })));
         if (mode === "settlement during staging") f.releaseStage();
-        if (mode === "settled loser floor") { for (const wrap of f.low.rekeyWraps) f.deliver(wrap); }
+        if (mode === "settled loser floor") {
+          for (const wrap of f.low.rekeyWraps) f.deliver(wrap);
+          await waitFor(() => f.stageRequests() > 0, 10_000);
+        }
+        // A competing stage may exhaust its bounded retries before take-back resumes.
+        await waitFor(async () => (await scans()).every((revision, index) => revision > priorScans[index]), 10_000);
         if (mode !== "quiet settlement") {
-          await waitFor(() => (internal.siblingStage?.attempts ?? 0) >= 3 && !internal.siblingStage?.pending, 10_000);
           expect(provisional.material.community_root).toBe(f.high.next.material.community_root);
           expect(provisional.state$.value.controlVerification?.writerLedgers?.size).toBe(2);
         }
-        await waitFor(async () =>
-          (await Promise.all(fences.map((key) => storage.getItem(key))))
-            .every((value) => value === String(f.at))
-        );
       }
     } finally {
       releaseLate.resolve();
@@ -379,7 +425,13 @@ for (const mode of ["lower sibling", "quiet settlement", "settled loser floor", 
 
 it("public take-back never mixes exact-origin verdicts across a same-version Writers correction", async () => {
   const f = await fixture();
-  const reader = f.open({ material: f.initial, signer: f.reader, pubkey: f.self });
+  const disks = createMemoryEnvelopeDatabaseFactory();
+  const reader = f.open({
+    material: f.initial,
+    signer: f.reader,
+    pubkey: f.self,
+    envelopeDatabaseFactory: disks,
+  });
   const held = new Subject<NostrEvent>();
   const actor = new PrivateKeySigner(new Uint8Array(32).fill(69));
   const certificateKey = new Uint8Array(32).fill(70);
@@ -421,11 +473,6 @@ it("public take-back never mixes exact-origin verdicts across a same-version Wri
   const firstChat = openChannelChat(first.chat, { ...origin, writer: { writer: first.group.pk, epoch: 1 } })!;
   const secondChat = openChannelChat(second.chat, { ...origin, writer: { writer: second.group.pk, epoch: 1 } })!;
   expect(firstChat.event.rumor.id).toBe(secondChat.event.rumor.id);
-  const internal = reader as unknown as {
-    publicWriterJournal(channel: string): WriterChatProvenance;
-    publicWriterReviewVersion: Map<string, string>;
-    reviewPublicWriterSources(channel: string): void;
-  };
   try {
     f.deliver(second.control.wrap);
     await reader.start();
@@ -433,16 +480,10 @@ it("public take-back never mixes exact-origin verdicts across a same-version Wri
       reader.state$.value.controlVerification?.writerLedgers?.get(id)?.activeWriter?.writer ===
         second.group.pk
     );
+    await firstValueFrom(reader.authoritative$.pipe(filter(Boolean), timeout({ first: 6_000 })));
     await settle();
-    // Stand in for the first route having been authenticated by a previous
-    // policy: keep genuine signed input, without tapping into its receive gate.
-    await internal.publicWriterJournal(id).record(firstChat);
-    f.deliver(first.chat);
     f.deliver(second.chat);
-    await waitFor(async () =>
-      (await firstValueFrom(reader.getChannel(id)!.messages$))
-        .some(({ rumor }) => rumor.id === secondChat.event.rumor.id)
-    );
+    await waitFor(async () => (await channelRumors(reader, id, [{ ids: [secondChat.event.rumor.id] }])).length === 1);
     await settle();
 
     let firstReads = 0;
@@ -457,25 +498,41 @@ it("public take-back never mixes exact-origin verdicts across a same-version Wri
       return undefined;
     });
     const visibility: boolean[] = [];
-    const sub = reader.getChannel(id)!.messages$.subscribe((messages) =>
-      visibility.push(messages.some(({ rumor }) => rumor.id === secondChat.event.rumor.id))
+    const sub = reader.channelTimeline(id, [{ ids: [secondChat.event.rumor.id] }]).subscribe((rows) =>
+      visibility.push(rows.length > 0)
     );
+    const inspect = disks(f.self, f.initial.community_id);
     try {
-      internal.publicWriterReviewVersion.delete(id);
-      internal.reviewPublicWriterSources(id);
-      await waitFor(() => firstReads === 1 && secondReads === 1);
+      await waitFor(() => visibility.includes(true));
+      const observedThrough = visibility.length;
       f.deliver(first.control.wrap);
       await waitFor(() =>
         reader.state$.value.controlVerification?.writerLedgers?.get(id)?.activeWriter?.writer === first.group.pk
       );
+      await waitFor(() => secondReads > 0);
+      f.deliver(first.chat);
+      await waitFor(async () =>
+        (await inspect.envelopes({ wrapIds: [first.chat.id] }, { partition: "channels" }, { limit: 1 }))
+          .rows[0]?.projection.disposition === "history"
+      );
       held.next(second.chat);
-      await waitFor(() => firstReads >= 2 && secondReads >= 2);
+      await waitFor(async () =>
+        (await inspect.takeBack(
+          { partition: "channels" },
+          { limit: 10 },
+          { prefix: `chat:wrap:${id}:` },
+        )).rows.some((record) =>
+          record.type === "wrap" && record.wrapId === second.chat.id && record.outcome === "let-go"
+        )
+      );
       await settle();
-      expect(visibility).not.toContain(false);
-      expect((await firstValueFrom(reader.getChannel(id)!.messages$))
-        .some(({ rumor }) => rumor.id === firstChat.event.rumor.id))
-        .toBe(true);
+      expect(firstReads).toBe(0);
+      expect(visibility.slice(observedThrough)).not.toContain(false);
+      expect((await channelRumors(reader, id, [{ ids: [firstChat.event.rumor.id] }])).map(({ id }) => id)).toEqual([
+        firstChat.event.rumor.id,
+      ]);
     } finally {
+      await inspect.close();
       sub.unsubscribe();
     }
   } finally {

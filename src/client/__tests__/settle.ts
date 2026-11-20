@@ -13,11 +13,17 @@ export function settle(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-/** Wait for an explicit condition, yielding to timers between checks; fail rather than hang. */
-export async function waitFor(ready: () => boolean | Promise<boolean>, timeoutMs = 3_000): Promise<void> {
+/** Poll an explicit condition, returning false at the deadline so callers can assert on the outcome. */
+export async function pollUntil(ready: () => boolean | Promise<boolean>, timeoutMs = 3_000): Promise<boolean> {
   const deadline = performance.now() + timeoutMs;
   while (!await ready()) {
-    if (performance.now() >= deadline) throw new Error(`Test condition did not become ready within ${timeoutMs} ms`);
+    if (performance.now() >= deadline) return false;
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
+  return true;
+}
+
+/** Wait for an explicit condition, yielding to timers between checks; fail rather than hang. */
+export async function waitFor(ready: () => boolean | Promise<boolean>, timeoutMs = 3_000): Promise<void> {
+  if (!await pollUntil(ready, timeoutMs)) throw new Error(`Test condition did not become ready within ${timeoutMs} ms`);
 }

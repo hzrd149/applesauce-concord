@@ -1,164 +1,318 @@
-import { it } from "@std/testing/bdd";
+import "fake-indexeddb/auto";
 import { expect } from "@std/expect";
-import { AsyncRumorStore, RumorStore } from "applesauce-core";
+import { it } from "@std/testing/bdd";
+import { matchFilter } from "applesauce-core/helpers/filter";
 import { PrivateKeySigner } from "applesauce-signers";
-import { ConcordCommunity } from "../src/client/community.ts";
-import { type ConcordDatabaseFactory, type ConcordDiagnostic, Databases } from "../src/client/index.ts";
-import { dissolutionStorageKey, pendingRefoundingStorageKey } from "../src/client/storage/key-value/keys.ts";
+import { filter, firstValueFrom, from, timeout } from "rxjs";
+import { fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
+import { waitFor } from "../src/client/__tests__/settle.ts";
+import { harness } from "../src/client/community-list/__tests__/client-fixtures.ts";
+import type { ConcordCommunity } from "../src/client/community.ts";
+import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
+import {
+  type ConcordEnvelopeDatabase,
+  type ConcordEnvelopeDatabaseFactory,
+  type PartitionState,
+  StalePartitionLeaseError,
+  type StoredEnvelope,
+} from "../src/client/storage/envelopes/database.ts";
+import { createIndexedDBEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/indexeddb/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
+import {
+  accountCleanupJournalKey,
+  pendingRefoundingStorageKey,
+  privateChannelWriteProofsKey,
+} from "../src/client/storage/key-value/keys.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
-import { asyncMemoryDatabase, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
-import { harness, settle } from "../src/client/community-list/__tests__/client-fixtures.ts";
+import { createMemoryMediaStoreFactory } from "../src/client/storage/media/memory.ts";
+import { liveFixture } from "./envelope-fixtures.ts";
 
-it("client-owned stores isolate community/private databases and reopen durable history after disposal", async () => {
+const relay = ["wss://fake"];
+const bytes = new Uint8Array([1, 2, 3]);
+const communityMedia = { kind: "community" } as const;
+const channelMedia = (channelId: string) => ({ kind: "private-channel" as const, channelId });
+const channelPartition = (id: string) => `channel:${id}`;
+const recoveryKeys = (account: string, cid: string): string[] => [
+  pendingRefoundingStorageKey(account, cid),
+  privateChannelWriteProofsKey(account, cid),
+];
+
+async function waitChannel(community: ConcordCommunity, channelId: string): Promise<void> {
+  await waitFor(() => community.getChannel(channelId) !== undefined);
+}
+
+async function waitAuthority(community: ConcordCommunity): Promise<void> {
+  await firstValueFrom(community.authoritative$.pipe(filter(Boolean), timeout(3000)));
+}
+
+it("client-owned envelope storage isolates accounts and partitions, and reloads private history without a relay", async () => {
   const h = harness();
   const signer = new PrivateKeySigner();
+  const account = await signer.getPublicKey();
+  const otherAccount = await new PrivateKeySigner().getPublicKey();
   const net = fakeRelayPool();
-  const databases = new Map<string, ReturnType<typeof asyncMemoryDatabase>>();
-  const requests: string[] = [];
   const storage = memoryStorage();
-  const databaseFactory: ConcordDatabaseFactory = (communityId, planeKey) => {
-    const key = `${communityId}/${planeKey}`;
-    requests.push(key);
-    if (planeKey !== "channels" && !planeKey.startsWith("channel:")) return undefined;
-    let database = databases.get(key);
-    if (!database) databases.set(key, database = asyncMemoryDatabase());
-    return database;
+  const open = createIndexedDBEnvelopeDatabaseFactory({ prefix: crypto.randomUUID() });
+  const requests: { pubkey: string; cid: string }[] = [];
+  const envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory = (pubkey, cid) => {
+    requests.push({ pubkey, cid });
+    return open(pubkey, cid);
   };
-  let reopened: ConcordCommunity | undefined;
   try {
-    const client = h.client(signer, net.pool, storage, { databaseFactory, pinUpkeep: false });
+    const client = h.client(signer, net.pool, storage, { envelopeDatabaseFactory, pinUpkeep: false });
     await client.start();
-    const first = await client.createNewCommunity("First", "", ["wss://fake"]);
-    const second = await client.createNewCommunity("Second", "", ["wss://fake"]);
-    const privateId = await first.createChannel("Private", { private: true });
-    await settle();
-    expect(first.controlStore).toBeInstanceOf(RumorStore);
-    expect(first.rumorStore).toBeInstanceOf(AsyncRumorStore);
-    expect(first.rumorStore).not.toBe(second.rumorStore);
-    const privateStore = first.channelStore(privateId);
-    expect(privateStore).toBeInstanceOf(AsyncRumorStore);
-    expect(first.getChannel(privateId)!.rumorStore).toBe(privateStore);
-    expect(privateStore).not.toBe(first.rumorStore);
-    expect(requests.filter((key) => key === `${first.communityId}/channel:${privateId}`)).toHaveLength(1);
+    const first = await client.createNewCommunity("First", "", relay);
+    const second = await client.createNewCommunity("Second", "", relay);
+    const privateId = await first.admin.createChannel("Private", { private: true });
+    await waitChannel(first, privateId);
+    await first.getChannel(privateId)!.sendMessage({ text: "durable private history" });
+    const scoped = open(account, first.communityId);
+    const neighbor = open(account, second.communityId);
+    const stranger = open(otherAccount, first.communityId);
+    let saved: StoredEnvelope | undefined;
+    let original: PartitionState | undefined;
+    const partition = channelPartition(privateId);
+    try {
+      await waitFor(async () => {
+        const rows = await scoped.envelopes({}, { partition }, { limit: 32 });
+        saved = rows.rows.find((row) => row.rumor.kind === 9);
+        return saved !== undefined;
+      });
+      original = await scoped.partitionState(partition);
+      expect(original?.state).toBe("open");
+      expect(saved?.rumor.content).toBe("durable private history");
+      expect(saved?.wrap.kind).toBe(1059);
+      expect(await scoped.count({ kinds: [9] }, { partition: "channels" })).toBe(0);
+      expect(await neighbor.partitionState(partition)).toBeUndefined();
+      expect(await stranger.partitionState(partition)).toBeUndefined();
+      expect(new Set(requests.map(({ cid }) => cid))).toEqual(new Set([first.communityId, second.communityId]));
+      expect(requests.every(({ pubkey }) => pubkey === account)).toBe(true);
+    } finally {
+      await scoped.close();
+      await neighbor.close();
+      await stranger.close();
+    }
 
-    await first.sendMessage(privateId, "durable private history");
-    const saved = await privateStore.getTimeline([{ kinds: [9] }]);
-    expect(saved).toHaveLength(1);
-    expect(await first.rumorStore.getTimeline([{ kinds: [9] }])).toHaveLength(0);
-    expect(await second.rumorStore.getTimeline([{ kinds: [9] }])).toHaveLength(0);
-    const material = first.material;
-    const pubkey = await signer.getPublicKey();
-    expect(() =>
-      Databases.createChannelInputStorage({
-        pubkey,
-        communityId: first.communityId,
-        channelKey: material.channels.find((channel) => channel.id === privateId)!,
-        storage,
-        database: databases.get(`${first.communityId}/channel:${privateId}`)!,
-      })
-    ).toThrow("active owner");
-    let disposals = 0;
-    const dispose = privateStore.dispose.bind(privateStore);
-    privateStore.dispose = () => {
-      disposals++;
-      dispose();
-    };
-    first.dispose();
-    expect(disposals).toBe(1);
-    await first.drain();
-    expect(await databases.get(`${first.communityId}/channel:${privateId}`)!.getTimeline([{ kinds: [9] }]))
-      .toEqual(saved);
-
-    reopened = new ConcordCommunity({
-      material,
-      signer,
-      pubkey,
-      pool: net.pool,
-      eventStore: h.stores[0],
-      storage,
-      databaseFactory,
+    client.dispose();
+    await Promise.all([first.drain(), second.drain()]);
+    const reopenedClient = h.client(signer, fakeRelayPool().pool, storage, {
+      envelopeDatabaseFactory,
       pinUpkeep: false,
     });
-    const restored = reopened.channelStore(privateId);
-    expect(restored).not.toBe(privateStore);
-    expect(await restored.getTimeline([{ kinds: [9] }])).toEqual(saved);
-    expect(requests.filter((key) => key === `${first.communityId}/channel:${privateId}`)).toHaveLength(2);
+    await reopenedClient.start();
+    await waitFor(() => reopenedClient.getCommunity(first.communityId)?.getChannel(privateId) !== undefined);
+    const reopened = reopenedClient.getCommunity(first.communityId)!;
+    expect(reopened).not.toBe(first);
+    const timeline = await firstValueFrom(
+      reopened.getChannel(privateId)!.timeline$([{ kinds: [9] }]).pipe(
+        filter((rows) => rows.some((row) => row.id === saved!.rumorId)),
+        timeout(3000),
+      ),
+    );
+    expect(timeline.map(({ id }) => id)).toEqual([saved!.rumorId]);
+    const retained = open(account, first.communityId);
+    try {
+      expect(await retained.partitionState(partition)).toMatchObject({
+        generation: original!.generation,
+        state: "open",
+      });
+      expect(await retained.has([saved!.wrapId], original!)).toEqual(new Set([saved!.wrapId]));
+    } finally {
+      await retained.close();
+    }
   } finally {
-    reopened?.dispose();
     await h.teardown();
   }
 });
 
-it("leaving, removal and private channel loss delete their partitions and recovery keys", async () => {
+it("erases a private leave and a signed refounding exclusion without touching other communities or accounts", async () => {
   const h = harness();
   const signer = new PrivateKeySigner();
-  const pubkey = await signer.getPublicKey();
+  const owner = new PrivateKeySigner();
+  const [account, founder] = await Promise.all([signer.getPublicKey(), owner.getPublicKey()]);
   const net = fakeRelayPool();
+  const incoming = liveFixture(net.pool);
+  net.setRequest((filters) =>
+    from(net.published.filter((event) => filters.some((query) => matchFilter(query, event))))
+  );
   const storage = memoryStorage();
-  const drops: string[] = [];
-  const databaseFactory: ConcordDatabaseFactory = Object.assign(() => undefined, {
-    drop: (communityId: string, planeKey?: string) => {
-      drops.push(planeKey ? `${communityId}/${planeKey}` : communityId);
-      return Promise.resolve();
-    },
-  });
+  const envelopeDatabaseFactory = createMemoryEnvelopeDatabaseFactory();
+  const mediaFactory = createMemoryMediaStoreFactory();
+  const handles: ConcordEnvelopeDatabase[] = [];
+  const feed = net.published$.subscribe(incoming);
   try {
-    const client = h.client(signer, net.pool, storage, { databaseFactory, pinUpkeep: false });
-    await client.start();
-    const left = await client.createNewCommunity("Left", "", ["wss://fake"]);
-    const removed = await client.createNewCommunity("Removed", "", ["wss://fake"]);
-    const kept = await client.createNewCommunity("Kept", "", ["wss://fake"]);
-    const leftChannel = await left.createChannel("Leaving", { private: true });
-    const deletedChannel = await left.createChannel("Deleted", { private: true });
-    await settle();
+    const client = h.client(signer, net.pool, storage, { envelopeDatabaseFactory, mediaFactory, pinUpkeep: false });
+    const founderClient = h.client(owner, net.pool, memoryStorage(), { envelopeDatabaseFactory, pinUpkeep: false });
+    await Promise.all([client.start(), founderClient.start()]);
+    const left = await client.createNewCommunity("Left", "", relay);
+    const kept = await client.createNewCommunity("Kept", "", relay);
+    const doomed = await founderClient.createNewCommunity("Doomed", "", relay);
+    await waitAuthority(doomed);
+    const invite = await founderClient.invites.create(doomed.communityId, { base: "https://app.example" });
+    const removed = await client.joinByLink(invite.url);
+    await waitFor(() => removed.phase$.value === "live");
 
-    await left.leaveChannel(leftChannel);
-    await left.deleteChannel(deletedChannel);
-    await settle();
-    expect(drops).toEqual([
-      `${left.communityId}/channel:${leftChannel}`,
-      `${left.communityId}/channel:${deletedChannel}`,
+    const privateId = await left.admin.createChannel("Private", { private: true });
+    const deletedId = await left.admin.createChannel("Deleted", { private: true });
+    const publicId = await left.admin.createChannel("Public");
+    const doomedId = await doomed.admin.createChannel("Shared");
+    await Promise.all([
+      waitChannel(left, privateId),
+      waitChannel(left, deletedId),
+      waitChannel(left, publicId),
+      waitChannel(doomed, doomedId),
     ]);
-    drops.length = 0;
+    await left.getChannel(privateId)!.sendMessage({ text: "private storage" });
+    await left.getChannel(deletedId)!.sendMessage({ text: "removed from the UI only" });
+    await left.getChannel(publicId)!.sendMessage({ text: "public-era history" });
+    await doomed.getChannel(doomedId)!.sendMessage({ text: "shared before rotation" });
+    const ldb = envelopeDatabaseFactory(account, left.communityId);
+    const rdb = envelopeDatabaseFactory(account, removed.communityId);
+    const fdb = envelopeDatabaseFactory(founder, doomed.communityId);
+    const kdb = envelopeDatabaseFactory(account, kept.communityId);
+    handles.push(ldb, rdb, fdb, kdb);
+    const privateName = channelPartition(privateId);
+    const deletedName = channelPartition(deletedId);
+    const oldLease = (await ldb.partitionState(privateName))!;
+    expect(oldLease.state).toBe("open");
+    const oldWrap = (await ldb.envelopes({}, oldLease, { limit: 32 })).rows.find((row) => row.rumor.kind === 9)!;
+    expect(oldWrap.rumor.content).toBe("private storage");
+    await ldb.setCheckpoint("writer-mint:old", { retained: true }, oldLease);
+    await waitFor(async () => await rdb.count({ kinds: [9] }, { partition: "channels" }) === 1);
 
-    const keys = (cid: string) => [dissolutionStorageKey(cid), pendingRefoundingStorageKey(pubkey, cid)];
+    const privateCache = mediaFactory(left.communityId, channelMedia(privateId));
+    const deletedCache = mediaFactory(left.communityId, channelMedia(deletedId));
+    const sharedCache = mediaFactory(left.communityId, communityMedia);
+    const removedCache = mediaFactory(removed.communityId, communityMedia);
+    const keptCache = mediaFactory(kept.communityId, communityMedia);
+    for (const cache of [privateCache, deletedCache, sharedCache, removedCache, keptCache]) {
+      await cache.put("blob", bytes);
+    }
+
+    await left.getChannel(privateId)!.leave();
+    expect(await ldb.partitionState(privateName)).toMatchObject({ state: "erased", generation: oldLease.generation });
+    await expect(ldb.put([oldWrap], oldLease)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+    await expect(ldb.setCheckpoint("writer-mint:late", true, oldLease)).rejects.toBeInstanceOf(
+      StalePartitionLeaseError,
+    );
+    await expect(privateCache.put("late", bytes)).rejects.toThrow("retired");
+    expect(await mediaFactory(left.communityId, channelMedia(privateId)).get("blob")).toBeUndefined();
+    expect(await sharedCache.get("blob")).toEqual(bytes);
+    expect(await ldb.count({ kinds: [9] }, { partition: "channels" })).toBe(1);
+
+    // A Control deletion hides the channel; it does not assert loss of its private read capability.
+    await left.admin.deleteChannel(deletedId);
+    await waitFor(() => left.getChannel(deletedId) === undefined);
+    expect(await ldb.partitionState(deletedName)).toMatchObject({ state: "open" });
+    expect(await ldb.count({ kinds: [9] }, { partition: deletedName })).toBe(1);
+    expect(await deletedCache.get("blob")).toEqual(bytes);
+
+    const removedGeneration = await rdb.communityState();
+    const founderGeneration = await fdb.communityState();
+    const leftGeneration = await ldb.communityState();
+    const retainedKey = pendingRefoundingStorageKey(founder, removed.communityId);
+    await storage.setItem(retainedKey, "another account");
     for (const cid of [left.communityId, removed.communityId, kept.communityId]) {
-      for (const key of keys(cid)) await storage.setItem(key, "x");
+      for (const key of recoveryKeys(account, cid)) await storage.setItem(key, "owned recovery data");
     }
 
     await client.leave(left.communityId);
-    expect(drops).toEqual([left.communityId]);
-    for (const key of keys(left.communityId)) expect(await storage.getItem(key)).toBeNull();
+    expect(await ldb.communityState()).toMatchObject({ state: "erased", generation: leftGeneration.generation });
+    expect(client.getCommunity(left.communityId)).toBeUndefined();
+    for (const key of recoveryKeys(account, left.communityId)) expect(await storage.getItem(key)).toBeNull();
+    await expect(sharedCache.get("blob")).rejects.toThrow("retired");
+    await expect(deletedCache.get("blob")).rejects.toThrow("retired");
 
-    (removed as unknown as { handleRemoved: () => void }).handleRemoved();
-    await settle();
-    expect(drops).toEqual([left.communityId, removed.communityId]);
-    for (const key of keys(removed.communityId)) expect(await storage.getItem(key)).toBeNull();
-    for (const key of keys(kept.communityId)) expect(await storage.getItem(key)).toBe("x");
+    await waitAuthority(doomed);
+    await doomed.admin.refound({ keep: [founder] });
+    await waitFor(async () =>
+      client.getCommunity(removed.communityId) === undefined &&
+      (await rdb.communityState()).state === "erased" &&
+      (await storage.getItem(pendingRefoundingStorageKey(account, removed.communityId))) === null
+    );
+    expect(await rdb.communityState()).toMatchObject({ generation: removedGeneration.generation, state: "erased" });
+    expect(await rdb.count({}, { partition: "channels" })).toBe(0);
+    for (const key of recoveryKeys(account, removed.communityId)) expect(await storage.getItem(key)).toBeNull();
+    await expect(removedCache.get("blob")).rejects.toThrow("retired");
+    expect(await fdb.communityState()).toMatchObject({ generation: founderGeneration.generation, state: "open" });
+    expect(await fdb.count({ kinds: [9] }, { partition: "channels" })).toBe(1);
+    expect(await storage.getItem(retainedKey)).toBe("another account");
+    expect(await kdb.communityState()).toMatchObject({ state: "open" });
+    expect(client.getCommunity(kept.communityId)).toBe(kept);
+    expect(await keptCache.get("blob")).toEqual(bytes);
+    for (const key of recoveryKeys(account, kept.communityId)) {
+      expect(await storage.getItem(key)).toBe("owned recovery data");
+    }
   } finally {
+    feed.unsubscribe();
+    await Promise.all(handles.map((db) => db.close()));
     await h.teardown();
   }
 });
 
-it("a failing drop is a storage-cleanup diagnostic and the leave still completes", async () => {
+it("reports a failed database erase, completes leave, and retries cleanup on restart without reopening the old generation", async () => {
   const h = harness();
   const signer = new PrivateKeySigner();
+  const account = await signer.getPublicKey();
   const net = fakeRelayPool();
+  const storage = memoryStorage();
+  const open = createMemoryEnvelopeDatabaseFactory();
+  const mediaFactory = createMemoryMediaStoreFactory();
   const failure = new Error("quota");
-  const databaseFactory: ConcordDatabaseFactory = Object.assign(() => undefined, {
-    drop: () => Promise.reject(failure),
-  });
+  let failErase = true;
+  const envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory = (pubkey, cid) => {
+    const db = open(pubkey, cid);
+    const realDrop = db.drop.bind(db);
+    db.drop = (generation) => failErase ? Promise.reject(failure) : realDrop(generation);
+    return db;
+  };
   try {
-    const client = h.client(signer, net.pool, memoryStorage(), { databaseFactory, pinUpkeep: false });
+    const client = h.client(signer, net.pool, storage, { envelopeDatabaseFactory, mediaFactory, pinUpkeep: false });
     const diagnostics: ConcordDiagnostic[] = [];
-    client.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
-    await client.start();
-    const community = await client.createNewCommunity("Left", "", ["wss://fake"]);
-    await client.leave(community.communityId);
-    expect(client.getCommunity(community.communityId)).toBeUndefined();
-    expect(diagnostics.filter((d) => d.stage === "storage-cleanup")).toEqual([
-      expect.objectContaining({ communityId: community.communityId, error: failure }),
-    ]);
+    const events = client.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
+    try {
+      await client.start();
+      const community = await client.createNewCommunity("Left", "", relay);
+      const cid = community.communityId;
+      const db = open(account, cid);
+      const media = mediaFactory(cid, communityMedia);
+      try {
+        const generation = (await db.communityState()).generation;
+        await media.put("blob", bytes);
+        await storage.setItem(pendingRefoundingStorageKey(account, cid), "erase on recovery");
+        await client.leave(cid);
+        expect(client.getCommunity(cid)).toBeUndefined();
+        expect(diagnostics.filter(({ stage }) => stage === "storage-cleanup")).toEqual([
+          expect.objectContaining({ communityId: cid, error: failure }),
+        ]);
+        expect(await db.communityState()).toMatchObject({ generation, state: "closing" });
+        await expect(db.openPartition("late", false, generation)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+        expect(await media.get("blob")).toEqual(bytes);
+        expect(await storage.getItem(accountCleanupJournalKey(account))).not.toBeNull();
+        client.dispose();
+        await community.drain();
+
+        failErase = false;
+        const restarted = h.client(signer, fakeRelayPool().pool, storage, {
+          envelopeDatabaseFactory,
+          mediaFactory,
+          pinUpkeep: false,
+        });
+        await restarted.start();
+        await waitFor(async () =>
+          (await db.communityState()).state === "erased" &&
+          (await storage.getItem(accountCleanupJournalKey(account))) === null
+        );
+        expect(await db.communityState()).toMatchObject({ generation, state: "erased" });
+        expect(restarted.getCommunity(cid)).toBeUndefined();
+        expect(await storage.getItem(pendingRefoundingStorageKey(account, cid))).toBeNull();
+        await expect(media.get("blob")).rejects.toThrow("retired");
+      } finally {
+        await db.close();
+      }
+    } finally {
+      events.unsubscribe();
+    }
   } finally {
     await h.teardown();
   }

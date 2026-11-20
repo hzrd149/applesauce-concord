@@ -4,7 +4,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, spy } from "@std/testing/mock";
-import { EventStore, RumorStore } from "applesauce-core";
+import { EventStore } from "applesauce-core";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import "applesauce-common/casts";
@@ -12,6 +12,7 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { ConcordClient } from "../src/client/client.ts";
 import { ConcordCommunityAdmin } from "../src/client/administration/admin.ts";
+import { unusedAdminEffects } from "../src/client/administration/__tests__/admin-fixtures.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { InviteRevocationPublishError, RequiredPublishError } from "../src/client/invites/revocation.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
@@ -101,7 +102,6 @@ describe("stage-labelled required publication (FND-04, D-09)", () => {
     const owner = await signer.getPublicKey();
     const link = "22".repeat(32);
     const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
-    const store = new RumorStore();
     let state: CommunityState = foldControl([], genesis.material);
     const keys = deriveConcordKeys(state.material, []);
     const history: DecodedEvent[] = [];
@@ -109,37 +109,31 @@ describe("stage-labelled required publication (FND-04, D-09)", () => {
       const { wrap } = await wrapForTarget(keys, { plane: "control" }, signer, rumor, { plaintext: true });
       const decoded = decodeWrap(wrap, keys.control.convKey)!;
       history.push(decoded);
-      store.add(decoded.rumor);
       state = foldControl(history, state.material, state.controlVerification);
       return decoded.rumor.id;
     };
     const publishRequired = spy((rumor: RumorTemplate, _check?: () => void, _stage?: string) => record(rumor));
     const admin = new ConcordCommunityAdmin({
-      community: {} as ConstructorParameters<typeof ConcordCommunityAdmin>[0]["community"],
-      store,
+      ...unusedAdminEffects(),
       state: () => state,
       pubkey: owner,
       publish: record,
       publishRequired,
       mintChannelKey: () => {},
     });
-    try {
-      await admin.registerInviteLink(link);
-      await admin.publishEdition(
-        VSK.BANLIST,
-        banlistLocator(hexToBytes(genesis.material.community_id)),
-        "[]",
-        "banlist publication",
-      );
-      assertSpyCalls(publishRequired, 1);
-      expect(publishRequired.calls[0].args[2]).toBe("banlist publication");
+    await admin.registerInviteLink(link);
+    await admin.publishEdition(
+      VSK.BANLIST,
+      banlistLocator(hexToBytes(genesis.material.community_id)),
+      "[]",
+      "banlist publication",
+    );
+    assertSpyCalls(publishRequired, 1);
+    expect(publishRequired.calls[0].args[2]).toBe("banlist publication");
 
-      await admin.unregisterInviteLink(link);
-      assertSpyCalls(publishRequired, 2);
-      expect(publishRequired.calls[1].args[2]).toBe("invite registry unregister");
-    } finally {
-      store.dispose();
-    }
+    await admin.unregisterInviteLink(link);
+    assertSpyCalls(publishRequired, 2);
+    expect(publishRequired.calls[1].args[2]).toBe("invite registry unregister");
   });
 
   it("invite revocation failures keep their legacy error class and message", async () => {

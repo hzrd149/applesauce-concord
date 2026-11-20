@@ -1,8 +1,5 @@
 // The channel send methods of ONE community (CORD-03 §3): chat messages and titled forum posts, thread replies,
-// reactions, edits and deletion requests. Moved out of community.ts to keep that module within its line budget; this
-// module is internal and not exported from any barrel (only `ConcordSendMessageOptions` is public, re-exported by
-// community.ts). It owns no engine state: the host closures read the community's keys, uploader and publish path at
-// call time, so key rotation and test patches of `publishToPlane` apply to every send.
+// reactions, edits and deletion requests. Compose and revalidate against one coherent channel route.
 
 import { ChatMessageFactory, CommentFactory, ReactionFactory } from "applesauce-common/factories";
 import { DeleteFactory, type Emoji } from "applesauce-core/factories";
@@ -12,6 +9,7 @@ import { includeEmojis } from "applesauce-core/operations/content";
 
 import { assertSubject } from "../../helpers/caps.ts";
 import type { AttachmentEncryption, MediaAttachment } from "../../helpers/imeta.ts";
+import { canActOn, communityChannelPermissions, resolveStanding, vacVerifier } from "../../helpers/permissions.ts";
 import { EditFactory } from "../../factories/edit.ts";
 import {
   bindToChannel,
@@ -19,10 +17,17 @@ import {
   includeSubject,
   type MediaEncryption,
 } from "../../operations/channel.ts";
-import type { Rumor } from "../../types.ts";
+import { type CommunityState, PERM, type Rumor } from "../../types.ts";
 import type { ConcordUploader, ConcordUploadProgress } from "../storage/media/uploader.ts";
+import type { PlanePublishOptions, Publisher } from "../runtime/publisher.ts";
+import { sameActionCoordinate } from "../runtime/action-authority.ts";
+import type { ControlAdministration } from "../administration/admin.ts";
+import type { Authority } from "../state/authority.ts";
+import type { ChannelEvidenceQueries } from "./envelope-timeline.ts";
+import { MissingChannelKeyError } from "./capability-error.ts";
+import type { ModerationAuthority } from "./timeline.ts";
 
-/** Options for {@link ConcordCommunity.sendMessage}. */
+/** Options for {@link CommunityMessaging.sendMessage}. */
 export interface ConcordSendMessageOptions {
   /** Reports attachment progress across the whole send, so a composer can show one
    *  aggregate indicator rather than guessing which file is in flight. */
@@ -33,28 +38,32 @@ export interface ConcordSendMessageOptions {
   subject?: string;
 }
 
-/** An unsigned channel rumor ready to seal and wrap. */
-type ChannelRumor = { kind: number; content: string; tags: string[][]; created_at?: number };
-
 /** The parent a chat message replies to. */
 type ReplyParent = { id: string; author: string };
 
-/** What {@link CommunityMessaging} needs from its community; closures keep it free of engine state. */
-export interface CommunityMessagingHost {
-  /** The community id, passed to the uploader. */
-  communityId(): string;
-  /** The configured media uploader, when there is one. */
-  uploader(): ConcordUploader | undefined;
-  /** Throw `MissingChannelKeyError` for a known private channel whose key is not held. */
-  requireChannelKey(channelId: string): void;
-  /** Resolve the channel's wrapping key so an unknown channel fails before any upload. */
-  assertChannel(channelId: string): void;
-  /** The epoch a channel's outgoing messages bind to. */
-  channelEpoch(channelId: string): number;
-  /** Look up an edit target across the channel's current and retained storage. */
-  channelRumor(channelId: string, id: string): Promise<Rumor | undefined>;
-  /** Seal, wrap and publish a bound rumor on the channel plane. */
-  publish(channelId: string, rumor: ChannelRumor): Promise<string>;
+interface CommunityMessagingOptions {
+  readonly authority: Pick<Authority, "current">;
+  readonly channels: ChannelEvidenceQueries;
+  readonly privateWrites: { assertPrivateWrite(channelId: string): void };
+  readonly publisher: Pick<Publisher, "publish">;
+  readonly editions: Pick<ControlAdministration, "pubkey" | "vacFor">;
+  readonly uploader?: ConcordUploader;
+}
+
+/** Reversible deletion authority shared by dispatch and the target timeline. */
+export function moderationAuthority(state: CommunityState, channelId?: string): ModerationAuthority {
+  const owner = state.material.owner;
+  const roles = new Map(state.roles.map((role) => [role.role_id, role]));
+  const standing = (member: string) => resolveStanding(member, owner, roles, state.grants);
+  const verify = vacVerifier(state, state.everyone ? 0n : PERM.MANAGE_MESSAGES);
+  return (moderator, author, vac) => {
+    const target = standing(author);
+    const actor = standing(moderator);
+    const allowed = state.everyone && channelId ? communityChannelPermissions(state, channelId, moderator) : undefined;
+    return !target.isOwner && (!state.everyone || allowed !== undefined) &&
+      canActOn({ ...actor, permissions: allowed ?? actor.permissions }, target, PERM.MANAGE_MESSAGES) &&
+      (moderator === owner || verify(moderator, vac, author));
+  };
 }
 
 /** Split `sendMessage`'s overloaded third argument into the reply parent and the options, refusing ambiguous calls. */
@@ -86,15 +95,62 @@ function sendMessageArguments(
   return { replyTo: undefined, options: third as ConcordSendMessageOptions };
 }
 
-/** The channel send methods of one community, delegated to by `ConcordCommunity`. */
+/** The message publishing actions of one community. */
 export class CommunityMessaging {
-  constructor(private readonly host: CommunityMessagingHost) {}
+  constructor(private readonly host: CommunityMessagingOptions) {}
+
+  private coordinate(channelId: string) {
+    const snapshot = this.host.authority.current;
+    const channel = snapshot.state.channels.find(({ channel_id }) => channel_id === channelId);
+    const address = snapshot.planes.channels.get(channelId)?.pk;
+    if (channel?.private) {
+      if (!snapshot.material.channels.some(({ id }) => id === channelId)) throw new MissingChannelKeyError(channelId);
+      this.host.privateWrites.assertPrivateWrite(channelId);
+    }
+    if (!address) throw new Error("unknown channel");
+    return {
+      material: snapshot.material,
+      address,
+      epoch: snapshot.planes.channelEpochs.get(channelId) ?? snapshot.material.root_epoch,
+    };
+  }
+
+  private publish(
+    channelId: string,
+    draft: EventTemplate,
+    initial: ReturnType<CommunityMessaging["coordinate"]>,
+    options?: PlanePublishOptions,
+  ): Promise<string> {
+    const assertCurrent = () => {
+      const selected = this.coordinate(channelId);
+      if (
+        !sameActionCoordinate(initial.material, selected.material) ||
+        initial.epoch !== selected.epoch || initial.address !== selected.address
+      ) {
+        throw new Error("channel binding changed before publication");
+      }
+      options?.assertCurrent?.();
+    };
+    assertCurrent();
+    return this.host.publisher.publish({ plane: "channel", channelId }, draft, { ...options, assertCurrent });
+  }
 
   /** Bind a built draft to its channel and publish it. */
   private async publishBound(channelId: string, build: () => PromiseLike<EventTemplate>): Promise<void> {
-    this.host.requireChannelKey(channelId);
-    const epoch = this.host.channelEpoch(channelId);
-    await this.host.publish(channelId, await bindToChannel(channelId, epoch)(await build()));
+    const initial = this.coordinate(channelId);
+    const rumor = await bindToChannel(channelId, initial.epoch)(await build());
+    await this.publish(channelId, rumor, initial);
+  }
+
+  /** Bind and publish a channel event; resolves to the signed inner rumor ID. */
+  async sendEvent(
+    channelId: string,
+    source: PromiseLike<EventTemplate> | EventTemplate,
+    options?: PlanePublishOptions,
+  ): Promise<string> {
+    const initial = this.coordinate(channelId);
+    const rumor = await bindToChannel(channelId, initial.epoch)(await source);
+    return await this.publish(channelId, rumor, initial, options);
   }
 
   /** Send a chat message, optionally titled, with attachments, a reply parent and custom emoji. Files are
@@ -116,13 +172,11 @@ export class CommunityMessaging {
     const subject = typeof options.subject === "string" && options.subject.trim() !== "" ? options.subject : undefined;
     if (subject !== undefined) assertSubject(subject);
 
-    this.host.requireChannelKey(channelId);
-    this.host.assertChannel(channelId);
-    const epoch = this.host.channelEpoch(channelId);
+    const initial = this.coordinate(channelId);
     let content = text;
     let attachments: MediaAttachment[] | undefined;
     if (files?.length) {
-      const uploader = this.host.uploader();
+      const uploader = this.host.uploader;
       if (!uploader) throw new Error("no uploader configured: cannot send file attachments");
       attachments = [];
       for (let i = 0; i < files.length; i++) {
@@ -132,7 +186,7 @@ export class CommunityMessaging {
           options.onUploadProgress?.({ total: files.length, done: i, phase });
         };
         emit("encrypting");
-        const attachment = await uploader.upload(files[i], this.host.communityId(), { onProgress: emit });
+        const attachment = await uploader.upload(files[i], initial.material.community_id, { onProgress: emit });
         if (!attachment.url) throw new Error("uploader did not return a url");
         attachments.push(attachment);
         options.onUploadProgress?.({ total: files.length, done: i + 1, phase });
@@ -151,9 +205,9 @@ export class CommunityMessaging {
 
     let rumor: EventTemplate = await factory;
     if (subject !== undefined) rumor = await includeSubject(subject)(rumor);
-    rumor = await bindToChannel(channelId, epoch)(rumor);
+    rumor = await bindToChannel(channelId, initial.epoch)(rumor);
     rumor = await includeMediaEncryption(encryption)(rumor);
-    await this.host.publish(channelId, rumor);
+    await this.publish(channelId, rumor, initial);
   }
 
   /**
@@ -189,7 +243,7 @@ export class CommunityMessaging {
   ): Promise<void> {
     return this.publishBound(channelId, async () => {
       const id = typeof target === "string" ? target : target.id;
-      const original = await this.host.channelRumor(channelId, id);
+      const [original] = await this.host.channels.forChannel(channelId).retainedTargets([id]);
       if (original && original.tags.find((tag) => tag[0] === "channel")?.[1] !== channelId) {
         throw new Error("Message belongs to another channel");
       }
@@ -203,16 +257,28 @@ export class CommunityMessaging {
 
   /** Request deletion of a message. A request, not an erasure — relays and peers that
    *  already hold the rumor decide whether to honour it. */
-  deleteMessage(channelId: string, target: Rumor, vac?: [string, string, string]): Promise<void> {
-    return this.publishBound(channelId, async () => {
-      // A Concord Rumor never carries a `sig`, so `setDeleteEvents`' `isEvent(event)`
-      // branch never fires for it and no "k" tag would be emitted. Pass only the id
-      // (the bare-string branch) and apply `ensureKTag` explicitly with the target's
-      // real kind on the awaited template before binding it to the channel.
-      const template = await DeleteFactory.fromEvents([target.id]);
-      // A moderator deleting someone else's message cites the Grant it acts under, as Armada does.
-      const tags = ensureKTag(template.tags, target.kind);
-      return { ...template, tags: vac ? [...tags, ["vac", ...vac]] : tags };
+  async deleteMessage(channelId: string, target: Rumor): Promise<void> {
+    const initial = this.coordinate(channelId);
+    const { pubkey } = this.host.editions;
+    const moderate = target.pubkey !== pubkey;
+    const vac = moderate ? await this.host.editions.vacFor(pubkey) : undefined;
+    const assertCurrent = () => {
+      if (
+        moderate && !moderationAuthority(this.host.authority.current.state, channelId)(
+          pubkey,
+          target.pubkey,
+          vac ?? ["", "", ""],
+        )
+      ) throw new Error("need MANAGE_MESSAGES and a higher rank than the author to delete their message");
+    };
+    assertCurrent();
+    // A Concord Rumor has no sig and carries no native DeleteFactory `k` tag.
+    const template = await DeleteFactory.fromEvents([target.id]);
+    const tags = ensureKTag(template.tags, target.kind);
+    const draft = await bindToChannel(channelId, initial.epoch)({
+      ...template,
+      tags: vac ? [...tags, ["vac", ...vac]] : tags,
     });
+    await this.publish(channelId, draft, initial, { assertCurrent });
   }
 }

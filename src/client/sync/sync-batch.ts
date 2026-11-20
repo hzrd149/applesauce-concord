@@ -3,6 +3,7 @@
 // public `syncAuthors` keeps its signature.
 import type { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
 import type { DecodedEvent } from "../../types.ts";
 import { createSyncLoader } from "applesauce-loaders/loaders";
 import { filter, firstValueFrom, forkJoin, fromEvent, merge, Observable, Subject, takeUntil, tap, toArray } from "rxjs";
@@ -92,6 +93,7 @@ export async function syncAuthorBatch(
   const requested = new Set(authors);
   const { until } = options;
   const arrived: NostrEvent[] = [];
+  const chatById = new Map<string, NostrEvent>();
   const satisfied$ = new Subject<void>();
   let satisfied = false;
   const accepts = (event: NostrEvent): boolean => {
@@ -104,14 +106,26 @@ export async function syncAuthorBatch(
     return info !== undefined && decode(event, info) !== null;
   };
   // The installed loader funnels both NIP-77 and paginated REQ through
-  // mapEventsToStore.add BEFORE emission. Forward to the same canonical store;
-  // no alternate store, verification cache or downstream-only retention guard.
+  // mapEventsToStore.add BEFORE emission. Only non-Chat evidence uses the
+  // shared canonical cache; scoped Chat ownership starts at the caller's route.
   const guarded:
     & Parameters<typeof createSyncLoader>[0]["eventStore"]
     & Pick<EventStore, "getByFilters" | "getTimeline" | "getEvent" | "hasEvent"> = {
       add: (event) => {
         if (accepts(event)) {
-          const canonical = addWrap(ctx.eventStore, event, planes?.get(event.pubkey));
+          const info = planes?.get(event.pubkey);
+          if (info?.type === "channel") {
+            // The loader deduplicates its output by ID and marks provenance after
+            // calling add. Its relay sightings must land on the same batch-local wire.
+            const previous = chatById.get(event.id);
+            if (previous) {
+              for (const relay of getSeenRelays(event) ?? []) addSeenRelay(previous, relay);
+              return previous;
+            }
+            chatById.set(event.id, event);
+            return event;
+          }
+          const canonical = addWrap(ctx.eventStore, event, info);
           if (canonical && accepts(canonical)) return canonical;
         }
         // Refused here or by the store, such as a non-channel wrap under a past outer tag: counted, never retained.
@@ -127,7 +141,7 @@ export async function syncAuthorBatch(
         return null;
       },
       update: (event) => {
-        if (accepts(event)) ctx.eventStore.update(event);
+        if (accepts(event) && planes?.get(event.pubkey)?.type !== "channel") ctx.eventStore.update(event);
       },
       remove: (event) => ctx.eventStore.remove(event),
       getByFilters: (filters) => ctx.eventStore.getByFilters(filters),
@@ -188,7 +202,8 @@ export async function syncAuthorBatch(
   // Negentropy transfers only missing wraps. Rebuild folds from the verified
   // local history too, including wraps retained during an earlier failed run.
   const events = new Map(result.events.map((event) => [event.id, event]));
-  for (const event of ctx.eventStore.getByFilters({ kinds: BACKFILL_KINDS, authors })) {
+  const replay = authors.filter((author) => planes?.get(author)?.type !== "channel");
+  for (const event of replay.length ? ctx.eventStore.getByFilters({ kinds: BACKFILL_KINDS, authors: replay }) : []) {
     if (!events.has(event.id) && accepts(event)) events.set(event.id, event);
   }
   batch.events = [...events.values()];

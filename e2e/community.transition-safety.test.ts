@@ -1,15 +1,16 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
-import { EventStore, RumorStore } from "applesauce-core";
-import type { Rumor } from "applesauce-core/helpers/event";
+import { EventStore } from "applesauce-core";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { NEVER } from "rxjs";
+import { firstValueFrom, from, NEVER, timeout } from "rxjs";
 
 import { ConcordCommunity } from "../src/client/community.ts";
-import { ConcordPrivateChannel } from "../src/client/channels/private-channel.ts";
+import { ConcordPrivateChannel, type PrivateChannelKeyCommit } from "../src/client/channels/private-channel.ts";
+import { MemoryEnvelopeDatabase } from "../src/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "../src/client/storage/envelopes/store.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { EditionFactory } from "../src/factories/control.ts";
 import { createLegacyCommunity, historicalBaseRotation } from "../src/helpers/__tests__/test-utils.ts";
@@ -18,13 +19,13 @@ import { grantLocator } from "../src/helpers/crypto.ts";
 import { computeEditionHash } from "../src/helpers/editions.ts";
 import {
   type ChannelRekeyOutcome,
-  type ConcordKeys,
   deriveConcordKeys,
   readRekey,
   rollForwardChannel,
   wrapForTarget,
 } from "../src/helpers/keys.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
+import { RootRotation } from "../src/client/sync/root-rotation.ts";
 import { refoundAuthority, vacVerifier } from "../src/helpers/permissions.ts";
 import { type ChannelKey, type JoinMaterial, PERM, VSK } from "../src/types.ts";
 
@@ -34,16 +35,11 @@ function gate() {
   return { promise, resolve };
 }
 
-type PreparedKey = (() => void) & { abort: () => Promise<void> };
-
-interface CommunitySeam {
-  prepareChannelKeyChange(key: ChannelKey): Promise<PreparedKey>;
-  removeIfCurrent(keys: ConcordKeys, material: JoinMaterial): Promise<boolean>;
-  storeFor(plane: string): { getTimeline(filters: object[]): Rumor[] | Promise<Rumor[]> };
-  handleRemoved(): void;
+interface HostCommit {
+  commitKeyChange(key: ChannelKey, guards: PrivateChannelKeyCommit): Promise<boolean>;
 }
 
-/** These tests never start transport: the seams isolate the actual commit barriers. */
+/** No relay traffic: the seams isolate the actual commit barriers. */
 const pool = { subscription: () => NEVER } as unknown as RelayPool;
 
 it("abandoned private preparation restores durable keys and releases the next material transition", async () => {
@@ -56,11 +52,15 @@ it("abandoned private preparation restores durable keys and releases the next ma
   const later = rollForwardChannel(channel, "44".repeat(32), 2);
   const staged = gate();
   const release = gate();
+  const successorEntered = gate();
+  const releaseSuccessor = gate();
   let durable = structuredClone(material);
   let firstSave = true;
   const saves: JoinMaterial[] = [];
   const eventStore = new EventStore();
-  const store = new RumorStore();
+  const database = new MemoryEnvelopeDatabase(pubkey, material.community_id);
+  const store = new ConcordEnvelopeStore(database);
+  const partition = await store.partition(`channel:${channel.id}`);
   const parent = new ConcordCommunity({
     material,
     signer,
@@ -69,6 +69,10 @@ it("abandoned private preparation restores durable keys and releases the next ma
     eventStore,
     storage: memoryStorage(),
     onMaterialChange: async (value) => {
+      if (value.channels[0].key === later.key) {
+        successorEntered.resolve();
+        await releaseSuccessor.promise;
+      }
       durable = structuredClone(value);
       saves.push(durable);
       if (firstSave) {
@@ -78,9 +82,8 @@ it("abandoned private preparation restores durable keys and releases the next ma
       }
     },
   });
-  const parentSeam = parent as unknown as CommunitySeam;
+  const host = (parent as unknown as { privateChannelHost: HostCommit }).privateChannelHost;
   let authorized = true;
-  let aborts = 0;
   const child = new ConcordPrivateChannel({
     channelKey: channel,
     material: () => parent.material,
@@ -88,19 +91,18 @@ it("abandoned private preparation restores durable keys and releases the next ma
     pubkey,
     pool,
     eventStore,
-    store,
+    partition,
+    commitRemoval: () => Promise.resolve(false),
     relays: [],
     isAuthorized: () => authorized,
-    prepareKeyChange: async (key) => {
-      const prepared = await parentSeam.prepareChannelKeyChange(key);
-      const abort = prepared.abort;
-      prepared.abort = async () => {
-        aborts++;
-        await abort();
-      };
-      return prepared;
-    },
+    commitKeyChange: (key, guards) =>
+      host.commitKeyChange(key, {
+        ...guards,
+        validate: () => authorized && guards.validate(),
+      }),
   });
+  await child.start();
+  await child.drain();
   const childSeam = child as unknown as {
     readRotation(): Promise<ChannelRekeyOutcome>;
     adoptChannelKey(key: ChannelKey): Promise<boolean>;
@@ -112,38 +114,49 @@ it("abandoned private preparation restores durable keys and releases the next ma
       authorized ? { kind: "adopt", next, rotator: pubkey, epoch: next.epoch } : { kind: "none" },
   );
   let adoption: Promise<boolean> | undefined;
+  let successor: Promise<boolean> | undefined;
   try {
     adoption = childSeam.adoptChannelKey(next);
-    await staged.promise;
+    await Promise.race([
+      firstValueFrom(from(staged.promise).pipe(timeout(2000))),
+      adoption.then(() => {
+        throw new Error("Channel adoption completed before its guarded save was staged");
+      }),
+    ]);
     expect(durable.channels[0]).toEqual(next);
     expect(parent.material.channels[0]).toEqual(channel);
     authorized = false;
+    successor = host.commitKeyChange(later, {
+      validate: () => true,
+      install: () => expect(durable.channels[0]).toEqual(later),
+    });
+    // The next proposal can enter the lane while the abandoned save is still parked,
+    // but must not save or expose its key until restoration finishes.
+    await Promise.resolve();
+    expect(saves.map((value) => value.channels[0].key)).toEqual([next.key]);
     release.resolve();
     expect(await adoption).toBe(false);
-    expect(aborts).toBe(1);
     expect(child.epoch$.value).toBe(1);
+    await successorEntered.promise;
     expect(parent.material.channels[0]).toEqual(channel);
     expect(durable.channels[0]).toEqual(channel);
     expect(saves.map((value) => value.channels[0].key)).toEqual([next.key, channel.key]);
-
-    // A leaked prepare lock leaves this promise pending forever, without timers or I/O.
-    const prepared = await parentSeam.prepareChannelKeyChange(later);
-    try {
-      expect(parent.material.channels[0]).toEqual(channel);
-      expect(durable.channels[0]).toEqual(later);
-      prepared();
-    } finally {
-      await prepared.abort();
-    }
+    releaseSuccessor.resolve();
+    expect(await successor).toBe(true);
+    expect(saves.map((value) => value.channels[0].key)).toEqual([next.key, channel.key, later.key]);
+    expect(saves[1].channels[0]).toEqual(channel);
     expect(parent.material.channels[0]).toEqual(later);
     expect(durable.channels[0]).toEqual(later);
   } finally {
     release.resolve();
+    releaseSuccessor.resolve();
     child.dispose();
     await adoption;
+    await successor;
     await child.drain();
     parent.dispose();
     store.dispose();
+    await database.close();
     eventStore.dispose();
   }
 });
@@ -200,36 +213,42 @@ async function removalFixture() {
   const decode = (wraps: typeof removal.rekeyWraps) => wraps.map((wrap) => decodeReceivedWrap(wrap, rekeyPlane)!);
   const removedEvents = decode(removal.rekeyWraps);
   const keptEvents = decode(keep.rekeyWraps);
-  const eventStore = new EventStore();
-  const community = new ConcordCommunity({
-    material: genesis.material,
-    signer: reader,
-    pubkey,
-    pool,
-    eventStore,
-    storage: memoryStorage(),
-  });
-  community.state$.next(state);
-  return { community, eventStore, state, keys, reader, pubkey, actor, removedEvents, keptEvents };
+  return { state, keys, reader, owner, pubkey, actor, removedEvents, keptEvents };
 }
 
 for (const change of ["demotion", "keep evidence"] as const) {
   it(`root removal rejects stale ${change} at the final evidence-read barrier`, async () => {
     const f = await removalFixture();
-    const seam = f.community as unknown as CommunitySeam;
     const entered = gate();
     const release = gate();
     let evidence = f.removedEvents;
     let reads = 0;
     let removals = 0;
     let pending: Promise<boolean> | undefined;
-    using _remove = stub(seam, "handleRemoved", () => removals++);
-    using _timeline = stub(seam.storeFor("rekey"), "getTimeline", async () => {
-      if (++reads === 2) {
-        entered.resolve();
-        await release.promise;
-      }
-      return evidence.map((event) => event.rumor);
+    let state = f.state;
+    const rotation = new RootRotation({
+      snapshot: () => ({ keys: f.keys, state, live: true, pending: false, predecessors: new Set() }),
+      readEvidence: async () => {
+        if (++reads === 2) {
+          entered.resolve();
+          await release.promise;
+        }
+        return evidence;
+      },
+      admittedEvidence: () => evidence,
+      controlEvidence: () => [],
+      signer: f.reader,
+      ownerSigner: f.owner,
+      self: f.pubkey,
+      predecessorReadable: () => false,
+      stageSibling: () => undefined,
+      commit: () => Promise.resolve(false),
+      retain: () => Promise.resolve(false),
+      removed: () => removals++,
+      adopted: () => {},
+      onFailure: (error) => {
+        throw error;
+      },
     });
     try {
       // Establish that these real signed candidates actually authorize removal.
@@ -244,37 +263,34 @@ for (const change of ["demotion", "keep evidence"] as const) {
         vacVerifier(f.state, PERM.BAN),
       );
       expect(baseline.kind).toBe("removed");
-      pending = seam.removeIfCurrent(f.keys, f.community.material);
+      pending = rotation.removeIfCurrent(f.keys, f.keys.material);
       await entered.promise;
       if (change === "demotion") {
-        f.community.state$.next({
+        state = {
           ...f.state,
           roles: f.state.roles.map((role) => ({ ...role, permissions: "0" })),
-        });
-        expect(refoundAuthority(f.community.state$.value)(f.actor)).toBe(false);
+        };
+        expect(refoundAuthority(state)(f.actor)).toBe(false);
       } else {
         evidence = [...f.removedEvents, ...f.keptEvents];
       }
       release.resolve();
       expect(await pending).toBe(false);
       expect(removals).toBe(0);
-      expect(f.community.material).toBe(f.keys.material);
-      expect(f.community.phase$.value).not.toBe("removed");
 
       // Retrying with the new evidence/authority must remain non-destructive.
-      expect(await seam.removeIfCurrent(f.keys, f.community.material)).toBe(false);
+      expect(await rotation.removeIfCurrent(f.keys, f.keys.material)).toBe(false);
       expect(removals).toBe(0);
 
       // The same boundary still permits a fresh, valid terminal decision.
       evidence = f.removedEvents;
-      f.community.state$.next(f.state);
-      expect(await seam.removeIfCurrent(f.keys, f.community.material)).toBe(true);
+      state = f.state;
+      expect(await rotation.removeIfCurrent(f.keys, f.keys.material)).toBe(true);
       expect(removals).toBe(1);
     } finally {
       release.resolve();
       await pending;
-      f.community.dispose();
-      f.eventStore.dispose();
+      rotation.dispose();
     }
   });
 }

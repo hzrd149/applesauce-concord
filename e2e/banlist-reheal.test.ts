@@ -1,6 +1,5 @@
-// CORD-04 §4 Banlist re-heal end to end: a ban this client published that a concurrent sibling edition displaced is
-// re-applied on top of the winning verified head, on bounded, cancellable duties owned by the community DutyScope
-// (D-11..D-15, D-19). Every delay is driven by a ManualClock; nothing waits on real duty timers.
+// CORD-04 §4 Banlist re-heal: the public integration observes a signed heal on the winning verified head. Tests of
+// exact budgets and queued intent races construct the service with its own DutyScope and ManualClock.
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
@@ -13,10 +12,14 @@ import { BanlistRateLimitError } from "../src/client/administration/banlist.ts";
 import { BanlistReHealError } from "../src/client/administration/banlist-reheal.ts";
 import type { ConcordCommunity } from "../src/client/community.ts";
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
+import { PublishedLocalEchoError } from "../src/client/index.ts";
 import { RequiredPublishError } from "../src/client/invites/revocation.ts";
+import { deriveBaseKeys } from "../src/helpers/keys.ts";
 import {
+  banlistActions,
   banlistEditions,
   banlistHead,
+  deliverFixture,
   diagnosticsOf,
   disposeAll,
   dutiesSettled,
@@ -26,8 +29,10 @@ import {
   type OwnerEngine,
   ownerEngine,
   randomMember,
+  refoundInServiceFixture,
   relayInto,
   restartEngine,
+  retainedControl,
   settle as settleNet,
   type StaffEngine,
   staffEngine,
@@ -36,6 +41,7 @@ import {
   writerOf,
 } from "../src/client/administration/__tests__/banlist-fixtures.ts";
 import { Gate, gatedSigner, type ManualClock } from "../src/client/__tests__/test-utils.ts";
+import { waitFor } from "../src/client/__tests__/settle.ts";
 
 const BAN_STAFF = PERM.BAN | PERM.MANAGE_ROLES;
 const SLOT = "banlist-reheal";
@@ -82,6 +88,20 @@ function parkable(inner: PrivateKeySigner) {
   return { signer, sign, encrypt, parking };
 }
 
+it("public Banlist actions re-apply a lost ban on an authenticated sibling head", async () => {
+  const owner = await ownerEngine();
+  try {
+    const { lost, winner, sibling } = await lostBan(owner);
+    await waitFor(() => banlistEditions(owner.community, owner.net).length === 2, 5_000);
+    const [, healed] = banlistEditions(owner.community, owner.net);
+    expect(healed.prevHash).toBe(sibling.hash);
+    expect(JSON.parse(healed.content)).toEqual([winner, lost]);
+    await waitFor(() => owner.community.state$.value.banlist.has(lost));
+  } finally {
+    await disposeAll(owner);
+  }
+});
+
 describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // Non-vacuity: without the re-healer the owner's lost ban stays lost, so the second edition never appears and the
   // folded Banlist keeps only the sibling's member.
@@ -118,7 +138,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     const owner = await ownerEngine();
     try {
       const { clock } = useDutyClock(owner.community);
-      const pool = owner.net.pool as unknown as { publish(relays: string[], event: NostrEvent): Promise<unknown> };
+      const pool = owner.net.pool;
       const original = pool.publish.bind(pool);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => release = resolve);
@@ -132,7 +152,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
         return result;
       };
       const member = randomMember();
-      const banning = owner.community.ban(member);
+      const banning = banlistActions(owner.community).ban(member);
       await settle(owner.community);
       expect(parked).toBe(true);
       const own = banlistEditions(owner.community, owner.net)[0];
@@ -189,7 +209,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const { lost, winner } = await lostBan(healer, owner);
       expect(duties.slotPending(SLOT)).toBe(true);
 
-      await healer.community.unban(lost);
+      await banlistActions(healer.community).unban(lost);
       await settle(healer.community);
       await advance(healer.community, clock, 120_000);
 
@@ -216,7 +236,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const { clock, duties } = useDutyClock(healer.community);
       const { lost } = await lostBan(healer, owner);
       healer.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked" }]);
-      expect(await rejection(healer.community.unban(lost))).toBeInstanceOf(RequiredPublishError);
+      expect(await rejection(banlistActions(healer.community).unban(lost))).toBeInstanceOf(RequiredPublishError);
       healer.net.setPublishOutcome();
       expect(writerOf(healer.community).intents().get(lost)?.action).toBe("unban");
 
@@ -236,8 +256,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     try {
       const { clock, duties } = useDutyClock(owner.community);
       const { lost } = await lostBan(owner);
-      for (let i = 0; i < 9; i++) await owner.community.ban(randomMember());
-      expect(await rejection(owner.community.unban(lost))).toBeInstanceOf(BanlistRateLimitError);
+      for (let i = 0; i < 9; i++) await banlistActions(owner.community).ban(randomMember());
+      expect(await rejection(banlistActions(owner.community).unban(lost))).toBeInstanceOf(BanlistRateLimitError);
       expect(writerOf(owner.community).intents().get(lost)?.action).toBe("unban");
 
       await advance(owner.community, clock, 120_000);
@@ -259,13 +279,13 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const { clock, duties } = useDutyClock(owner.community);
       const { lost, winner } = await lostBan(owner);
       const parked = parkNextPublishThenRefuse(owner.net);
-      const banning = rejection(owner.community.ban(randomMember()));
+      const banning = rejection(banlistActions(owner.community).ban(randomMember()));
       await settleNet();
       expect(parked.parked()).toBe(true);
       clock.tick(3_000);
       await settleNet();
 
-      const unbanning = rejection(owner.community.unban(lost));
+      const unbanning = rejection(banlistActions(owner.community).unban(lost));
       expect(writerOf(owner.community).intents().get(lost)?.action).toBe("unban");
       parked.release();
       expect(await banning).toBeInstanceOf(RequiredPublishError);
@@ -289,17 +309,17 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     try {
       const { clock, duties } = useDutyClock(owner.community);
       const { lost } = await lostBan(owner);
-      for (let i = 0; i < 7; i++) await owner.community.ban(randomMember());
+      for (let i = 0; i < 7; i++) await banlistActions(owner.community).ban(randomMember());
       await settleNet();
       const before = banlistEditions(owner.community, owner.net).length;
       const parked = parkNextPublishThenRefuse(owner.net);
-      const banning = rejection(owner.community.ban(randomMember()));
+      const banning = rejection(banlistActions(owner.community).ban(randomMember()));
       await settleNet();
       expect(parked.parked()).toBe(true);
       clock.tick(3_000);
       await settleNet();
 
-      expect(await rejection(owner.community.unban(lost))).toBeInstanceOf(BanlistRateLimitError);
+      expect(await rejection(banlistActions(owner.community).unban(lost))).toBeInstanceOf(BanlistRateLimitError);
       expect(writerOf(owner.community).intents().get(lost)?.action).toBe("unban");
       parked.release();
       expect(await banning).toBeInstanceOf(RequiredPublishError);
@@ -322,7 +342,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     try {
       const { clock, duties } = useDutyClock(owner.community);
       const [unbanned, kept] = [randomMember(), randomMember()];
-      await owner.community.banMembers([unbanned, kept]);
+      await banlistActions(owner.community).banMembers([unbanned, kept]);
       await settleNet();
       const own = banlistEditions(owner.community, owner.net)[0];
       await injectBanlist(owner.community, owner, {
@@ -330,16 +350,16 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
         version: 1,
         beat: getEventHash(own.rumor),
       });
-      for (let i = 0; i < 7; i++) await owner.community.ban(randomMember());
+      for (let i = 0; i < 7; i++) await banlistActions(owner.community).ban(randomMember());
       await settleNet();
       const before = banlistEditions(owner.community, owner.net).length;
       const parked = parkNextPublishThenRefuse(owner.net);
-      const banning = rejection(owner.community.ban(randomMember()));
+      const banning = rejection(banlistActions(owner.community).ban(randomMember()));
       await settleNet();
       clock.tick(3_000);
       await settleNet();
 
-      expect(await rejection(owner.community.unban(unbanned))).toBeInstanceOf(BanlistRateLimitError);
+      expect(await rejection(banlistActions(owner.community).unban(unbanned))).toBeInstanceOf(BanlistRateLimitError);
       parked.release();
       expect(await banning).toBeInstanceOf(RequiredPublishError);
       await dutiesSettled(owner.community);
@@ -370,7 +390,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       gates.parking.sign = true;
       clock.tick(SESSION_DELAY_MS);
       const call = await gates.sign.next();
-      const unbanning = rejection(owner.community.unban(lost));
+      const unbanning = rejection(banlistActions(owner.community).unban(lost));
       expect(writerOf(owner.community).intents().get(lost)?.action).toBe("unban");
       gates.parking.sign = false;
       call.release();
@@ -395,11 +415,12 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const member = randomMember();
       // Every intent the ledger shows for the member, in order: the ban's late acknowledgment must never show up as one.
       const shown: Array<string | undefined> = [];
+      useDutyClock(owner.community);
       const watching = writerOf(owner.community).intents$.subscribe(() => {
         shown.push(writerOf(owner.community).intents().get(member)?.action);
       });
-      const banning = owner.community.ban(member);
-      const unbanning = owner.community.unban(member);
+      const banning = banlistActions(owner.community).ban(member);
+      const unbanning = banlistActions(owner.community).unban(member);
       expect(writerOf(owner.community).intents().get(member)?.action).toBe("unban");
       await Promise.all([banning, unbanning]);
       watching.unsubscribe();
@@ -507,7 +528,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     try {
       const { clock, duties } = useDutyClock(healer.community);
       const lost = randomMember();
-      await healer.community.ban(lost);
+      await banlistActions(healer.community).ban(lost);
       await dutiesSettled(healer.community);
       const own = banlistEditions(healer.community, healer.net)[0];
       await injectBanlist(healer.community, { signer: owner.signer, pubkey: owner.pubkey }, {
@@ -542,7 +563,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     try {
       const { clock, duties } = useDutyClock(healer.community);
       const target = randomMember();
-      await healer.community.ban(target);
+      await banlistActions(healer.community).ban(target);
       await dutiesSettled(healer.community);
       const own = banlistEditions(healer.community, healer.net)[0];
       await injectBanlist(healer.community, { signer: owner.signer, pubkey: owner.pubkey }, {
@@ -577,7 +598,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
         await lostBan(owner);
         expect(duties.slotPending(SLOT)).toBe(true);
 
-        if (ending === "dissolve") await owner.community.dissolve();
+        if (ending === "dissolve") await owner.community.admin.dissolve();
         else owner.community.dispose();
         await settle(owner.community);
         expect(duties.slotPending(SLOT)).toBe(false);
@@ -602,7 +623,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       expect(writerOf(owner.community).intents().size).toBe(1);
       const epoch = owner.community.material.root_epoch;
 
-      await owner.community.refound({ keep: [owner.pubkey] });
+      await refoundInServiceFixture(owner.community, { keep: [owner.pubkey] });
       await dutiesSettled(owner.community);
 
       expect(owner.community.material.root_epoch).toBeGreaterThan(epoch);
@@ -621,35 +642,44 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // cleared ledger, so a session heal could later cross the Refounding; the writer now drops intents across an epoch.
   it("a ban acknowledged after a Refounding adoption records no intent in the new epoch (D-15)", async () => {
     const owner = await ownerEngine();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => release = resolve);
     try {
-      useDutyClock(owner.community);
-      const pool = owner.net.pool as unknown as { publish(relays: string[], event: NostrEvent): Promise<unknown> };
+      const { clock } = useDutyClock(owner.community);
+      const pool = owner.net.pool;
       const original = pool.publish.bind(pool);
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => release = resolve);
-      let parked = false;
+      let accepted: NostrEvent | undefined;
       pool.publish = async (relays, event) => {
         const result = await original(relays, event);
-        if (!parked) {
-          parked = true;
+        if (!accepted) {
+          expect(result).toEqual([{ ok: true, from: "wss://fake" }]);
+          accepted = structuredClone(event);
           await gate;
         }
         return result;
       };
       const member = randomMember();
-      const banning = rejection(owner.community.ban(member));
+      const banning = rejection(banlistActions(owner.community).ban(member));
       await settle(owner.community);
-      expect(parked).toBe(true);
+      expect(accepted).toBeDefined();
       const epoch = owner.community.material.root_epoch;
-      await owner.community.refound({ keep: [owner.pubkey] });
+      await refoundInServiceFixture(owner.community, { keep: [owner.pubkey] });
       await settle(owner.community);
       expect(owner.community.material.root_epoch).toBeGreaterThan(epoch);
 
+      const from = owner.net.published.length;
       release();
-      expect(await banning).toBeUndefined();
-      await settle(owner.community);
+      // The predecessor wrap reached a relay, but must not be admitted as a local current-epoch echo.
+      const error = await banning;
+      expect(error).toBeInstanceOf(PublishedLocalEchoError);
+      expect((error as PublishedLocalEchoError).wrapId).toBe(accepted!.id);
+      expect(structuredClone(owner.net.published.filter(({ id }) => id === accepted!.id))).toEqual([accepted]);
+      await advance(owner.community, clock, 120_000);
+      expect(owner.net.published).toHaveLength(from);
+      expect(owner.community.state$.value.banlist.has(member)).toBe(false);
       expect(writerOf(owner.community).intents().size).toBe(0);
     } finally {
+      release();
       await disposeAll(owner);
     }
   });
@@ -661,10 +691,10 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     try {
       useDutyClock(owner.community);
       const [banned, unbanned] = [randomMember(), randomMember()];
-      await owner.community.ban(unbanned);
+      await banlistActions(owner.community).ban(unbanned);
       await settle(owner.community);
       const epoch = owner.community.material.root_epoch;
-      const pool = owner.net.pool as unknown as { publish(relays: string[], event: NostrEvent): Promise<unknown> };
+      const pool = owner.net.pool;
       const original = pool.publish.bind(pool);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => release = resolve);
@@ -676,13 +706,13 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
         }
         return await original(relays, event);
       };
-      const refounding = rejection(owner.community.refound({ keep: [owner.pubkey] }));
+      const refounding = rejection(refoundInServiceFixture(owner.community, { keep: [owner.pubkey] }));
       for (let i = 0; i < 50 && !parked; i++) await settleNet();
       expect(parked).toBe(true);
       expect(owner.community.material.root_epoch).toBeGreaterThan(epoch);
 
-      await owner.community.ban(banned);
-      await owner.community.unban(unbanned);
+      await banlistActions(owner.community).ban(banned);
+      await banlistActions(owner.community).unban(unbanned);
       expect(writerOf(owner.community).intents().get(banned)?.action).toBe("ban");
       release();
       expect(await refounding).toBeUndefined();
@@ -696,8 +726,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     }
   });
 
-  // Non-vacuity: without the in-flight counter the heal would publish a Banlist edition while a Refounding is being
-  // prepared; with it no duty is armed until the Refounding fails and the heal then resumes.
+  // An already armed heal is suspended throughout an actual Refounding and resumes if preparation fails.
   it("no heal runs while a Refounding is in flight, and a failed Refounding lets it resume", async () => {
     const parked = { current: undefined as ReturnType<typeof parkable> | undefined };
     const owner = await ownerEngine({}, (inner) => (parked.current = parkable(inner)).signer);
@@ -705,30 +734,35 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const staff = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
       const { clock, duties } = useDutyClock(owner.community);
       const gates = parked.current!;
-      const member = randomMember();
-      await owner.community.ban(member);
-      await settle(owner.community);
-      const own = banlistEditions(owner.community, owner.net)[0];
+      const { lost, sibling } = await lostBan(owner);
+      expect(duties.slotPending(SLOT)).toBe(true);
 
+      // Fold the sibling before Refounding captures Control: a sibling arriving after capture aborts
+      // that proof and ends the operation, even if the original signer call is still parked.
       gates.parking.encrypt = true;
-      const refounding = rejection(owner.community.refound({ keep: [owner.pubkey, staff.pubkey] }));
-      const call = await gates.encrypt.next();
-      const sibling = await injectBanlist(owner.community, owner, {
-        content: JSON.stringify([randomMember()]),
-        version: 1,
-        beat: getEventHash(own.rumor),
-      });
-      expect(owner.community.state$.value.banlist.has(member)).toBe(false);
-      expect(duties.slotPending(SLOT)).toBe(false);
+      let finished = false;
+      const refounding = rejection(refoundInServiceFixture(owner.community, { keep: [owner.pubkey, staff.pubkey] }))
+        .finally(() => finished = true);
+      try {
+        await Promise.race([
+          gates.encrypt.next(),
+          refounding.then((outcome) => {
+            throw new Error("Refounding ended before reaching its signer", { cause: outcome });
+          }),
+        ]);
+        expect(owner.community.state$.value.banlist.has(lost)).toBe(false);
+        expect(duties.slotPending(SLOT)).toBe(false);
 
-      const published = owner.net.published.length;
-      await advance(owner.community, clock, 120_000);
-      expect(owner.net.published).toHaveLength(published);
-      expect(duties.slotPending(SLOT)).toBe(false);
-
-      gates.parking.encrypt = false;
-      call.fail(new Error("signer refused"));
-      expect(await refounding).toBeInstanceOf(Error);
+        const published = owner.net.published.length;
+        await advance(owner.community, clock, 120_000);
+        expect(finished).toBe(false);
+        expect(owner.net.published).toHaveLength(published);
+        expect(duties.slotPending(SLOT)).toBe(false);
+      } finally {
+        gates.parking.encrypt = false;
+        for (const call of gates.encrypt.calls) call.fail(new Error("signer refused"));
+        expect(await refounding).toBeInstanceOf(Error);
+      }
       await dutiesSettled(owner.community);
       expect(duties.slotPending(SLOT)).toBe(true);
 
@@ -736,7 +770,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const editions = banlistEditions(owner.community, owner.net);
       expect(editions).toHaveLength(2);
       expect(editions[1].prevHash).toBe(sibling.hash);
-      expect(JSON.parse(editions[1].content)).toContain(member);
+      expect(JSON.parse(editions[1].content)).toContain(lost);
     } finally {
       await disposeAll(owner);
     }
@@ -750,9 +784,9 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     try {
       const { clock, duties } = useDutyClock(owner.community);
       const members = Array.from({ length: 10 }, () => randomMember());
-      for (const member of members.slice(0, 9)) await owner.community.ban(member);
+      for (const member of members.slice(0, 9)) await banlistActions(owner.community).ban(member);
       const head = banlistHead(owner.community)!;
-      await owner.community.ban(members[9]);
+      await banlistActions(owner.community).ban(members[9]);
       await settle(owner.community);
       const own = banlistEditions(owner.community, owner.net)[9];
       const winner = randomMember();
@@ -790,7 +824,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const { clock, duties } = useDutyClock(owner.community);
       const { lost } = await lostBan(owner);
       const full = stub(
-        writerOf(owner.community) as unknown as { rateLimitDelay(): number },
+        writerOf(owner.community),
         "rateLimitDelay",
         () => 60_000,
       );
@@ -822,7 +856,7 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
     try {
       const { clock, duties } = useDutyClock(owner.community);
       const { lost, winner } = await lostBan(owner);
-      const writer = writerOf(owner.community) as unknown as { rateLimitDelay(): number };
+      const writer = writerOf(owner.community);
       const deferThrice = async () => {
         const full = stub(writer, "rateLimitDelay", () => 60_000);
         try {
@@ -923,18 +957,21 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     const staff = await staffEngine(owner, { position: 4, permissions: BAN_STAFF });
     let restarted: Awaited<ReturnType<typeof restartEngine>> | undefined;
     try {
-      useDutyClock(staff.community);
-      const { lost, winner, sibling } = await lostBan(staff, owner);
+      const lost = randomMember();
+      const winner = randomMember();
+      await staff.community.admin.ban(lost);
       staff.community.dispose();
+      // Prepare the competing signed edition on the owner's pool, where the staff healer cannot run.
+      const sibling = await injectBanlist(owner.community, owner, { content: JSON.stringify([winner]), version: 1 });
 
       restarted = await restartStaff(owner, staff, [sibling.wrap]);
-      expect(restarted.engine.state$.value.banlist.has(lost)).toBe(false);
-      expect(restarted.duties.slotPending(SLOT)).toBe(true);
       expect(writerOf(restarted.engine).intents().size).toBe(0);
 
       // A heal sourced only from retained history waits out its window (at least 5 s): another device usually heals first.
       await advance(restarted.engine, restarted.clock, 4_999);
       expect(banlistEditions(restarted.engine, restarted.net)).toHaveLength(0);
+      expect(restarted.engine.state$.value.banlist.has(lost)).toBe(false);
+      expect(restarted.duties.slotPending(SLOT)).toBe(true);
       await advance(restarted.engine, restarted.clock, 30_000);
       const heals = banlistEditions(restarted.engine, restarted.net);
       expect(heals).toHaveLength(1);
@@ -959,7 +996,7 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     try {
       useDutyClock(staff.community);
       const { lost, winner, sibling } = await lostBan(staff, owner);
-      await staff.community.unban(lost);
+      await banlistActions(staff.community).unban(lost);
       await dutiesSettled(staff.community);
       expect(banlistEditions(staff.community, staff.net).length).toBeGreaterThan(1);
       staff.community.dispose();
@@ -1124,7 +1161,7 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     try {
       const { clock, duties } = useDutyClock(healer.community);
       const by = randomMember();
-      await healer.community.ban(by);
+      await banlistActions(healer.community).ban(by);
       await dutiesSettled(healer.community);
       const own = banlistEditions(healer.community, healer.net)[0];
       await injectBanlist(healer.community, { signer: owner.signer, pubkey: owner.pubkey }, {
@@ -1161,7 +1198,7 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     try {
       const { clock } = useDutyClock(healer.community);
       const by = randomMember();
-      await healer.community.ban(by);
+      await banlistActions(healer.community).ban(by);
       await dutiesSettled(healer.community);
       const own = banlistEditions(healer.community, healer.net)[0];
       const head = await injectBanlist(healer.community, { signer: owner.signer, pubkey: owner.pubkey }, {
@@ -1170,7 +1207,7 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
         beat: getEventHash(own.rumor),
       });
 
-      await expect(healer.community.unban(by)).resolves.toBeUndefined();
+      await expect(banlistActions(healer.community).unban(by)).resolves.toBeUndefined();
       await dutiesSettled(healer.community);
       expect(banlistEditions(healer.community, healer.net)).toHaveLength(1);
       expect(writerOf(healer.community).intents().get(by)?.action).toBe("unban");
@@ -1198,12 +1235,12 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
       useDutyClock(owner.community);
       const { lost } = await lostBan(owner);
       const epoch = owner.community.material.root_epoch;
-      await owner.community.refound({ keep: [owner.pubkey] });
+      await refoundInServiceFixture(owner.community, { keep: [owner.pubkey] });
       await dutiesSettled(owner.community);
       expect(owner.community.material.root_epoch).toBeGreaterThan(epoch);
       const before = banlistEditions(owner.community, owner.net).length;
 
-      await owner.community.unban(lost);
+      await banlistActions(owner.community).unban(lost);
       await dutiesSettled(owner.community);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(before);
       expect(owner.community.state$.value.banlist.has(lost)).toBe(false);
@@ -1222,7 +1259,7 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     try {
       const { clock } = useDutyClock(healer.community);
       const by = randomMember();
-      await healer.community.ban(by);
+      await banlistActions(healer.community).ban(by);
       await dutiesSettled(healer.community);
       const own = banlistEditions(healer.community, healer.net)[0];
       const head = await injectBanlist(healer.community, { signer: owner.signer, pubkey: owner.pubkey }, {
@@ -1256,26 +1293,46 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
   // epoch's edition in its history and re-apply a ban the Refounding did not carry.
   it("a ban lost before a Refounding is not re-applied after a restart into the new epoch (D-15)", async () => {
     const owner = await ownerEngine();
+    const staff = await staffEngine(owner, { position: 2, permissions: BAN_STAFF });
     let restarted: Awaited<ReturnType<typeof restartEngine>> | undefined;
     try {
-      const { duties } = useDutyClock(owner.community);
-      const { lost, sibling } = await lostBan(owner);
+      const { duties } = useDutyClock(staff.community);
+      const { lost, winner, own, sibling } = await lostBan(staff, owner);
       expect(duties.slotPending(SLOT)).toBe(true);
+      const oldAddress = deriveBaseKeys(staff.community.material).control.pk;
+      const ownId = getEventHash(own.rumor);
+      const ownWrap = (await retainedControl(staff.community)).find(({ rumor }) => rumor.id === ownId)!.wrap;
+      expect(ownWrap.pubkey).toBe(oldAddress);
+
+      deliverFixture(owner.community, sibling.wrap);
+      await waitFor(() => banlistHead(owner.community)?.hash === sibling.hash);
       const epoch = owner.community.material.root_epoch;
-      await owner.community.refound({ keep: [owner.pubkey] });
+      await refoundInServiceFixture(owner.community, { keep: [owner.pubkey, staff.pubkey] });
       await dutiesSettled(owner.community);
       expect(owner.community.material.root_epoch).toBeGreaterThan(epoch);
-      owner.community.dispose();
+      staff.community.dispose();
 
-      restarted = await restartEngine(owner, owner.community.material, [sibling.wrap]);
-      expect(restarted.engine.material.root_epoch).toBeGreaterThan(epoch);
-      expect(restarted.engine.state$.value.banlist.has(lost)).toBe(false);
-      await advance(restarted.engine, restarted.clock, 60_000);
-      expect(banlistEditions(restarted.engine, restarted.net)).toHaveLength(0);
-      expect(restarted.engine.state$.value.banlist.has(lost)).toBe(false);
+      restarted = await restartEngine({ ...staff, net: owner.net }, owner.community.material, [sibling.wrap, ownWrap]);
+      const { engine, net, clock } = restarted;
+      expect(engine.material.root_epoch).toBeGreaterThan(epoch);
+      expect(engine.admin.canDo(PERM.BAN)).toBe(true);
+      expect(engine.state$.value.banlist.has(winner)).toBe(true);
+      expect(engine.state$.value.banlist.has(lost)).toBe(false);
+      const currentAddress = deriveBaseKeys(engine.material).control.pk;
+      expect(oldAddress).not.toBe(currentAddress);
+      await waitFor(async () => (await retainedControl(engine)).some(({ wrapId }) => wrapId === ownWrap.id));
+      const candidates = (await retainedControl(engine)).filter(({ rumor }) => rumor.id === ownId);
+      expect(candidates.map(({ wrap }) => wrap.id)).toEqual([ownWrap.id]);
+      expect(candidates.flatMap(({ sources }) => sources.map(({ controlAddress }) => controlAddress))).not.toContain(
+        currentAddress,
+      );
+
+      await advance(engine, clock, 60_000);
+      expect(banlistEditions(engine, net)).toHaveLength(0);
+      expect(engine.state$.value.banlist.has(lost)).toBe(false);
       expect(restarted.duties.pending).toBe(0);
     } finally {
-      await disposeAll(owner, ...(restarted ? [{ community: restarted.engine, store: restarted.store }] : []));
+      await disposeAll(owner, staff, ...(restarted ? [{ community: restarted.engine, store: restarted.store }] : []));
     }
   });
 });
@@ -1290,7 +1347,7 @@ function settle(community: ConcordCommunity): Promise<void> {
  * moving the head. Later publications go through unchanged.
  */
 function parkNextPublishThenRefuse(net: Parameters<typeof banlistEditions>[1]) {
-  const pool = net.pool as unknown as { publish(relays: string[], event: NostrEvent): Promise<unknown> };
+  const pool = net.pool;
   const original = pool.publish.bind(pool);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => release = resolve);

@@ -7,6 +7,7 @@ import { stub } from "@std/testing/mock";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { PrivateKeySigner } from "applesauce-signers";
 
 import { editionAdditions } from "../src/helpers/edition-lineage.ts";
 import { banlistLocator, grantLocator } from "../src/helpers/crypto.ts";
@@ -21,15 +22,19 @@ import {
   BanMembersError,
 } from "../src/client/administration/banlist.ts";
 import type { ConcordCommunity } from "../src/client/community.ts";
-import type { RefoundingResult } from "../src/client/administration/refounding.ts";
+import { decodeWrap } from "../src/helpers/gift-wrap.ts";
+import { deriveConcordKeys } from "../src/helpers/keys.ts";
+import { parseRekey, rekeyLocator, ROOT_SCOPE_HEX } from "../src/helpers/rekey.ts";
 import { RequiredPublishError } from "../src/client/invites/revocation.ts";
 import {
+  banlistActions,
   banlistEditions,
   banlistHead,
   controlEditionLog,
   disposeAll,
   grantEditions,
   injectBanlist,
+  joinedHistory,
   memberEngine,
   type OwnerEngine,
   ownerEngine,
@@ -62,7 +67,7 @@ describe("batch bans (BAN-01, D-09)", () => {
       const roleless = randomMember();
       const stripsBefore = grantEditions(owner.community, owner.net, holder.pubkey).length;
 
-      const result = await owner.community.banMembers([holder.pubkey, roleless.toUpperCase()]);
+      const result = await owner.community.admin.banMembers([holder.pubkey, roleless.toUpperCase()]);
       await settle();
 
       expect(result).toEqual({ banned: [holder.pubkey, roleless] });
@@ -99,7 +104,7 @@ describe("batch bans (BAN-01, D-09)", () => {
     try {
       const valid = randomMember();
       const error = await rejection(
-        engine.community.banMembers([valid, owner.pubkey, "not-a-key", senior.pubkey]),
+        engine.community.admin.banMembers([valid, owner.pubkey, "not-a-key", senior.pubkey]),
       );
       expect(error).toBeInstanceOf(BanMembersError);
       const failures = (error as BanMembersError).failures;
@@ -118,34 +123,38 @@ describe("batch bans (BAN-01, D-09)", () => {
   });
 
   it("banMembers with refound runs one shared Refounding that excludes every target", async () => {
-    const owner = await ownerEngine();
-    const first = randomMember();
-    const second = randomMember();
-    const fake: RefoundingResult = {
-      rotationId: "r".repeat(8),
-      epoch: 2,
-      warnings: [],
-      evidence: [],
-      commonRelays: [],
-    };
-    // The writer reaches the Refounding through the community at call time, so a stub on the instance is honored.
-    const refound = stub(owner.community, "refound", () => Promise.resolve(fake));
+    const members = Array.from({ length: 3 }, () => new PrivateKeySigner(generateSecretKey()));
+    const [first, second, unbanned] = await Promise.all(members.map((signer) => signer.getPublicKey()));
+    const owner = await ownerEngine({}, undefined, (material) => joinedHistory(material, members));
+    const material = owner.community.material;
+    const key = deriveConcordKeys(material, []).nextBaseRekey.key;
+    const keep = [...owner.community.state$.value.members].filter((member) => member !== first && member !== second);
     try {
-      const result = await owner.community.banMembers([first, second], { refound: true });
-      expect(refound.calls).toHaveLength(1);
-      const options = refound.calls[0].args[0];
-      expect(options.exclude).toEqual([first, second]);
-      const expectedKeep = [...owner.community.state$.value.members].filter((m) => m !== first && m !== second);
-      expect(new Set(options.keep)).toEqual(new Set(expectedKeep));
-      expect(options.keep).not.toContain(first);
+      expect(owner.community.state$.value.members).toEqual(new Set([owner.pubkey, first, second, unbanned]));
+      const result = await owner.community.admin.banMembers([first, second], { refound: true });
       expect(result.banned).toEqual([first, second]);
-      expect(result.refounding).toBe(fake);
+      expect(result.refounding?.epoch).toBe(material.root_epoch + 1);
+      expect(owner.community.material.root_epoch).toBe(material.root_epoch + 1);
+      const rotations = owner.net.published.filter((wrap) => wrap.pubkey === key.pk).map((wrap) => {
+        const decoded = decodeWrap(wrap, key.convKey);
+        return decoded ? parseRekey(decoded) : null;
+      });
+      expect(rotations).toHaveLength(1);
+      const locators = new Set(rotations.flatMap((rotation) => rotation?.blobs.map(({ locator }) => locator) ?? []));
+      const locate = (member: string) =>
+        rekeyLocator(owner.pubkey, member, ROOT_SCOPE_HEX, BigInt(material.root_epoch + 1));
+      expect(locators).toEqual(new Set([...keep, owner.pubkey].map(locate)));
+      expect(locators.has(locate(first))).toBe(false);
+      expect(locators.has(locate(second))).toBe(false);
       // One Banlist edition carries both targets; the Refounding is not a second ban.
-      const editions = banlistEditions(owner.community, owner.net);
+      const controlAddress = deriveConcordKeys(material, []).control.pk;
+      const editions = banlistEditions(owner.community, {
+        ...owner.net,
+        published: owner.net.published.filter((wrap) => wrap.pubkey === controlAddress),
+      });
       expect(editions).toHaveLength(1);
       expect(JSON.parse(editions[0].content)).toEqual([first, second]);
     } finally {
-      refound.restore();
       await disposeAll(owner);
     }
   });
@@ -156,33 +165,32 @@ describe("batch bans (BAN-01, D-09)", () => {
     const owner = await ownerEngine();
     const exposed = getPublicKey(generateSecretKey()); // a curve point, so the Refounding can wrap the root to it
     const covered = randomMember();
-    const store = (owner.community as unknown as { pendingRefounding: { load(): Promise<unknown> } })
-      .pendingRefounding;
-    // A real record refound() can still finish: every relay refuses its root roll, so it stays stored as "prepared".
-    owner.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked: test" }]);
-    await expect(owner.community.refound({ keep: [owner.pubkey, exposed] })).rejects.toThrow(/majority/);
-    owner.net.setPublishOutcome(() => undefined);
-    const record = await store.load() as Record<string, unknown>;
-    const refound = stub(owner.community, "refound", () => Promise.reject(new Error("must not run")));
     try {
-      const error = await rejection(owner.community.banMembers([exposed, covered], { refound: true }));
+      // Every relay refuses the root roll, leaving an authenticated, resumable record.
+      owner.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked: test" }]);
+      await expect(owner.community.admin.refound({ keep: [owner.pubkey, exposed] })).rejects.toThrow(/majority/);
+      owner.net.setPublishOutcome(() => undefined);
+      const record = (await owner.pending.load())!;
+      const from = owner.net.published.length;
+      const error = await rejection(owner.community.admin.banMembers([exposed, covered], { refound: true }));
       expect(error).toBeInstanceOf(BanMembersError);
       expect((error as BanMembersError).failures).toEqual([{ member: exposed, reason: "refounding-pending" }]);
       expect((error as Error).message).toContain("finish it with refound()");
-      expect(refound.calls).toHaveLength(0);
+      expect(owner.net.published).toHaveLength(from);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);
 
       // A stored record that does not name its recipients refuses every target; no stored record lets the call run.
-      const unknown = stub(store, "load", () => Promise.resolve({ ...record, preparation: undefined }));
-      const all = await rejection(owner.community.banMembers([covered], { refound: true }));
+      await owner.pending.save({ ...record, preparation: undefined });
+      const all = await rejection(owner.community.admin.banMembers([covered], { refound: true }));
       expect((all as BanMembersError).failures).toEqual([{ member: covered, reason: "refounding-pending" }]);
-      unknown.restore();
-      const none = stub(store, "load", () => Promise.resolve(null));
-      await expect(owner.community.banMembers([covered], { refound: true })).rejects.toThrow("must not run");
-      none.restore();
-      expect(banlistEditions(owner.community, owner.net)).toHaveLength(1);
+      expect(owner.net.published).toHaveLength(from);
+      await owner.pending.remove();
+      const finished = await owner.community.admin.banMembers([covered], { refound: true });
+      expect(finished.banned).toEqual([covered]);
+      expect(finished.refounding?.rotationId).not.toBe(record.rotationId);
+      expect(banlistEditions(owner.community, owner.net).some(({ content }) => JSON.parse(content).includes(covered)))
+        .toBe(true);
     } finally {
-      refound.restore();
       await disposeAll(owner);
     }
   });
@@ -193,35 +201,32 @@ describe("batch bans (BAN-01, D-09)", () => {
   it("banMembers with refound refuses every target while a stored Refounding cannot be finished", async () => {
     const owner = await ownerEngine();
     const [first, second] = [randomMember(), randomMember()];
-    const store = (owner.community as unknown as { pendingRefounding: { load(): Promise<unknown> } })
-      .pendingRefounding;
-    const epoch = owner.community.material.root_epoch;
-    const refound = stub(owner.community, "refound", () => Promise.reject(new Error("must not run")));
-    const plan = (next: number) => ({ newEpoch: next, next: { material: { root_epoch: next } } });
-    const records = [
-      { blocked: "stale-preparation", priorEpoch: epoch, plan: plan(epoch + 1) },
-      { priorEpoch: epoch + 5, plan: plan(epoch + 6) },
-    ];
     try {
-      for (const record of records) {
-        const load = stub(store, "load", () => Promise.resolve(record));
-        try {
-          const error = await rejection(owner.community.banMembers([first, second], { refound: true }));
-          expect(error).toBeInstanceOf(BanMembersError);
-          expect((error as BanMembersError).failures).toEqual([
-            { member: first, reason: "refounding-blocked" },
-            { member: second, reason: "refounding-blocked" },
-          ]);
-          expect((error as Error).message).toContain("discardPendingRefounding()");
-          expect((error as Error).message).toContain("refound: false");
-        } finally {
-          load.restore();
-        }
-      }
-      expect(refound.calls).toHaveLength(0);
+      owner.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked: test" }]);
+      await expect(owner.community.admin.refound({ keep: [] })).rejects.toThrow(/majority/);
+      owner.net.setPublishOutcome(() => undefined);
+      const record = (await owner.pending.load())!;
+      const assertBlocked = async () => {
+        const from = owner.net.published.length;
+        const error = await rejection(owner.community.admin.banMembers([first, second], { refound: true }));
+        expect(error).toBeInstanceOf(BanMembersError);
+        expect((error as BanMembersError).failures).toEqual([
+          { member: first, reason: "refounding-blocked" },
+          { member: second, reason: "refounding-blocked" },
+        ]);
+        expect((error as Error).message).toContain("discardPendingRefounding()");
+        expect((error as Error).message).toContain("refound: false");
+        expect(owner.net.published).toHaveLength(from);
+      };
+      await owner.pending.save({ ...record, blocked: "stale-preparation" });
+      await assertBlocked();
+      await owner.pending.remove();
+      await owner.community.admin.refound({ keep: [] });
+      await owner.community.admin.refound({ keep: [] });
+      await owner.pending.save(record);
+      await assertBlocked();
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);
     } finally {
-      refound.restore();
       await disposeAll(owner);
     }
   });
@@ -229,14 +234,17 @@ describe("batch bans (BAN-01, D-09)", () => {
   it("a failed shared Refounding leaves the Banlist edition published", async () => {
     const owner = await ownerEngine();
     const target = randomMember();
-    const refound = stub(owner.community, "refound", () => Promise.reject(new Error("refounding failed")));
+    const address = deriveConcordKeys(owner.community.material, []).nextBaseRekey.key.pk;
     try {
-      await expect(owner.community.banMembers([target], { refound: true })).rejects.toThrow("refounding failed");
+      owner.net.setPublishOutcome((wrap) =>
+        wrap.pubkey === address ? [{ ok: false, from: "wss://fake", message: "blocked: test" }] : undefined
+      );
+      await expect(owner.community.admin.banMembers([target], { refound: true })).rejects.toThrow(/majority/);
+      expect((await owner.pending.load())?.stage).toBe("prepared");
       await settle();
       expect(owner.community.state$.value.banlist.has(target)).toBe(true);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(1);
     } finally {
-      refound.restore();
       await disposeAll(owner);
     }
   });
@@ -246,12 +254,12 @@ describe("batch bans (BAN-01, D-09)", () => {
     const junior = await staffMember(owner.community, { position: 5, permissions: BAN_STAFF });
     const engine = await memberEngine(owner, junior);
     try {
-      const error = await rejection(engine.community.ban(owner.pubkey));
+      const error = await rejection(engine.community.admin.ban(owner.pubkey));
       expect(error).toBeInstanceOf(BanMembersError);
       expect((error as Error).message).toMatch(/outrank|BAN/);
       expect(engine.net.published).toHaveLength(0);
       const target = randomMember();
-      await expect(engine.community.ban(target)).resolves.toBeUndefined();
+      await expect(engine.community.admin.ban(target)).resolves.toBeUndefined();
       await settle();
       expect(engine.community.state$.value.banlist.has(target)).toBe(true);
       const editions = banlistEditions(engine.community, engine.net);
@@ -268,7 +276,7 @@ describe("batch bans (BAN-01, D-09)", () => {
       const before = owner.net.published.length;
       // Research assumption A5: one Banlist edition is bounded by the 65,535-byte envelope; a thousand keys exceed it.
       const members = Array.from({ length: 1_000 }, () => randomMember());
-      await expect(owner.community.banMembers(members)).rejects.toThrow();
+      await expect(owner.community.admin.banMembers(members)).rejects.toThrow();
       await settle();
       expect(owner.net.published).toHaveLength(before);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);
@@ -287,7 +295,7 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
     try {
       const first = randomMember();
       const second = randomMember();
-      await Promise.all([owner.community.ban(first), owner.community.ban(second)]);
+      await Promise.all([owner.community.admin.ban(first), owner.community.admin.ban(second)]);
       await settle();
       const editions = banlistEditions(owner.community, owner.net);
       expect(editions.map((edition) => edition.version)).toEqual([1, 2]);
@@ -311,7 +319,9 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
     const owner = await ownerEngine();
     try {
       const member = randomMember();
-      await Promise.all([owner.community.ban(member), owner.community.unban(member)]);
+      useDutyClock(owner.community);
+      const actions = banlistActions(owner.community);
+      await Promise.all([actions.ban(member), actions.unban(member)]);
       await settle();
       expect(owner.community.state$.value.banlist.has(member)).toBe(false);
       expect(writerOf(owner.community).intents().get(member)?.action).toBe("unban");
@@ -324,8 +334,9 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
     const owner = await ownerEngine();
     try {
       const { clock } = useDutyClock(owner.community);
-      for (let i = 0; i < 10; i++) await owner.community.ban(randomMember());
-      const error = await rejection(owner.community.ban(randomMember()));
+      const actions = banlistActions(owner.community);
+      for (let i = 0; i < 10; i++) await actions.ban(randomMember());
+      const error = await rejection(actions.ban(randomMember()));
       expect(error).toBeInstanceOf(BanlistRateLimitError);
       const limited = error as BanlistRateLimitError;
       expect(limited.limit).toBe(10);
@@ -334,7 +345,7 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
       expect(limited.retryAfterMs).toBeLessThanOrEqual(60_000);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(10);
       clock.tick(60_000);
-      await owner.community.ban(randomMember());
+      await actions.ban(randomMember());
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(11);
     } finally {
       await disposeAll(owner);
@@ -346,7 +357,7 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
     try {
       useDutyClock(owner.community);
       const results = await Promise.allSettled(
-        Array.from({ length: 11 }, () => owner.community.ban(randomMember())),
+        Array.from({ length: 11 }, () => banlistActions(owner.community).ban(randomMember())),
       );
       expect(results.slice(0, 10).every((result) => result.status === "fulfilled")).toBe(true);
       expect(results[10].status).toBe("rejected");
@@ -373,7 +384,8 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
     const owner = await ownerEngine();
     try {
       const member = randomMember();
-      await owner.community.unban(member);
+      useDutyClock(owner.community);
+      await banlistActions(owner.community).unban(member);
       await settle();
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);
       const intent = writerOf(owner.community).intents().get(member);
@@ -395,7 +407,7 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
       useDutyClock(staff.community);
       const lost = randomMember();
       const winner = randomMember();
-      await staff.community.ban(lost);
+      await banlistActions(staff.community).ban(lost);
       await settle();
       const own = banlistEditions(staff.community, staff.net)[0];
       // The owner publishes a sibling at the same version that beats this one on authority; its content omits the ban.
@@ -407,7 +419,7 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
       expect(banlistHead(staff.community)?.hash).toBe(sibling.hash);
       expect(staff.community.state$.value.banlist.has(lost)).toBe(false);
 
-      await staff.community.unban(lost);
+      await banlistActions(staff.community).unban(lost);
       await settle();
 
       const editions = banlistEditions(staff.community, staff.net);
@@ -416,9 +428,10 @@ describe("serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12)"
       expect(editions[1].prevHash).toBe(sibling.hash);
       expect(editions[1].content).toBe(JSON.stringify([winner]));
       const eid = banlistEid(staff.community);
-      const newest = newestOwnBanlistEdition(retainedControl(staff.community), eid, staff.pubkey);
+      const retained = await retainedControl(staff.community);
+      const newest = newestOwnBanlistEdition(retained, eid, staff.pubkey);
       expect(newest?.rumor.tags.find((tag) => tag[0] === "ev")?.[1]).toBe("2");
-      expect(editionAdditions(newest!, retainedControl(staff.community), parseBanlist).added).toEqual([]);
+      expect(editionAdditions(newest!, retained, parseBanlist).added).toEqual([]);
       expect(staff.community.state$.value.banlist.has(winner)).toBe(true);
     } finally {
       await disposeAll(owner, staff);
@@ -449,7 +462,8 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
       useDutyClock(owner.community);
       const target = randomMember();
       owner.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked" }]);
-      const error = await rejection(owner.community.banMembers([target]));
+      const actions = banlistActions(owner.community);
+      const error = await rejection(actions.banMembers([target]));
       owner.net.setPublishOutcome();
       expect(error).toBeInstanceOf(RequiredPublishError);
       expect((error as RequiredPublishError).stage).toBe("banlist publication");
@@ -458,7 +472,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
       expect(writerOf(owner.community).intents().size).toBe(0);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);
       // The refused attempt used neither a version nor a slot of the rate window: ten bans still pass.
-      for (let i = 0; i < 10; i++) await owner.community.ban(randomMember());
+      for (let i = 0; i < 10; i++) await actions.ban(randomMember());
       expect(banlistEditions(owner.community, owner.net).map((edition) => edition.version)).toEqual([
         1,
         2,
@@ -486,7 +500,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
       (_vsk, _eid, _content, _required, guard) => Promise.reject(guard?.headChanged?.() ?? new Error("no guard")),
     );
     try {
-      const error = await rejection(owner.community.ban(randomMember()));
+      const error = await rejection(owner.community.admin.ban(randomMember()));
       expect(error).toBeInstanceOf(BanlistHeadChangedError);
       expect(moving.calls).toHaveLength(2);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);
@@ -500,7 +514,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
     const { owner, mid, engine } = await seniorBanSetup();
     try {
       const target = randomMember();
-      const error = await rejection(engine.community.ban(target));
+      const error = await rejection(engine.community.admin.ban(target));
       expect(error).toBeInstanceOf(BanlistWriteBlockedError);
       expect((error as BanlistWriteBlockedError).reason).toBe("unvouched-entries");
       expect((error as BanlistWriteBlockedError).members).toEqual([mid.pubkey]);
@@ -518,7 +532,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
     const { owner, mid, engine } = await seniorBanSetup([lifted]);
     try {
       expect(engine.community.state$.value.banlist.has(lifted)).toBe(true);
-      const error = await rejection(engine.community.unban(lifted));
+      const error = await rejection(engine.community.admin.unban(lifted));
       expect(error).toBeInstanceOf(BanlistWriteBlockedError);
       expect((error as BanlistWriteBlockedError).reason).toBe("unvouched-entries");
       expect((error as BanlistWriteBlockedError).members).toEqual([mid.pubkey]);
@@ -534,7 +548,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
   it("a junior's unban of a ban it cannot vouch for is refused and publishes nothing, while the owner's unban succeeds (D-19)", async () => {
     const { owner, mid, engine } = await seniorBanSetup();
     try {
-      const error = await rejection(engine.community.unban(mid.pubkey));
+      const error = await rejection(engine.community.admin.unban(mid.pubkey));
       expect(error).toBeInstanceOf(BanlistWriteBlockedError);
       expect((error as BanlistWriteBlockedError).reason).toBe("not-outranked");
       expect((error as BanlistWriteBlockedError).members).toEqual([mid.pubkey]);
@@ -542,7 +556,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
       expect(engine.net.published).toHaveLength(0);
       expect(engine.community.state$.value.banlist.has(mid.pubkey)).toBe(true);
 
-      await owner.community.unban(mid.pubkey);
+      await owner.community.admin.unban(mid.pubkey);
       await settle();
       expect(owner.community.state$.value.banlist.has(mid.pubkey)).toBe(false);
       const editions = banlistEditions(owner.community, owner.net);
@@ -558,7 +572,9 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
     try {
       const member = randomMember();
       const eid = banlistEid(owner.community);
-      await owner.community.ban(member);
+      useDutyClock(owner.community);
+      const actions = banlistActions(owner.community);
+      await actions.ban(member);
       await settle();
       const [first] = banlistEditions(owner.community, owner.net);
       const firstHash = computeEditionHash({ vsk: VSK.BANLIST, eid, version: 1, content: first.content });
@@ -566,7 +582,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
       expect(banned?.action).toBe("ban");
       expect(banned?.edition).toEqual({ eid, version: 1, hash: firstHash, prevHash: undefined });
 
-      await owner.community.unban(member);
+      await actions.unban(member);
       await settle();
       const second = banlistEditions(owner.community, owner.net)[1];
       const secondHash = computeEditionHash({
@@ -612,7 +628,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
       const { by } = await carriedBanSetup(owner.community, owner, junior, mid);
 
       const target = randomMember();
-      await owner.community.ban(target);
+      await owner.community.admin.ban(target);
       await settle();
       const editions = banlistEditions(owner.community, owner.net);
       expect(editions).toHaveLength(1);
@@ -621,7 +637,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
         expect(owner.community.state$.value.banlist.has(member)).toBe(true);
       }
 
-      await owner.community.unban(mid.pubkey);
+      await owner.community.admin.unban(mid.pubkey);
       await settle();
       const after = banlistEditions(owner.community, owner.net);
       expect(after).toHaveLength(2);
@@ -643,7 +659,7 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
       await relayInto(owner.net, junior.community);
       await carriedBanSetup(junior.community, owner, junior, mid);
 
-      const error = await rejection(junior.community.unban(mid.pubkey));
+      const error = await rejection(junior.community.admin.unban(mid.pubkey));
       expect(error).toBeInstanceOf(BanlistWriteBlockedError);
       expect((error as BanlistWriteBlockedError).reason).toBe("not-outranked");
       expect((error as BanlistWriteBlockedError).members).toEqual([mid.pubkey]);
@@ -661,14 +677,25 @@ describe("the session intent ledger bound (D-12)", () => {
     const retained: DecodedEvent[] = [];
     const self = randomMember();
     const communityId = randomMember();
-    const state = {
-      material: { owner: self, community_id: communityId, root_epoch: 0 },
+    const state: CommunityState = {
+      material: {
+        owner: self,
+        community_id: communityId,
+        owner_salt: randomMember(),
+        community_root: randomMember(),
+        root_epoch: 0,
+        channels: [],
+        relays: [],
+        name: "Banlist ledger",
+      },
+      channels: [],
+      inviteLinks: new Set(),
       grants: new Map(),
       roles: [],
       members: new Set(),
       banlist: new Set(),
       dissolved: false,
-    } as unknown as CommunityState;
+    };
     const writer = new BanlistWriter({
       self,
       state: () => state,

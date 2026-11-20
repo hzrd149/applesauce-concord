@@ -7,32 +7,29 @@
 // follow channel Rekeys — scoped to a single channel. It carries no fold logic:
 // consumers read ban-aware `timeline()` inputs and retain `store` for diagnostics.
 
-import { AsyncRumorStore, type Debugger, type EventStore, RumorStore } from "applesauce-core";
+import type { Debugger, EventStore } from "applesauce-core";
+import type { ModerationAuthority } from "./timeline.ts";
 import {
   BehaviorSubject,
   combineLatest,
-  filter,
-  firstValueFrom,
-  fromEvent,
   map,
+  merge,
   type Observable,
   of,
   ReplaySubject,
   shareReplay,
-  type Subject,
+  Subject,
   type Subscription,
   switchMap,
   takeUntil,
-  timeout,
 } from "rxjs";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { TimelineModel } from "applesauce-core/models";
 import type { ISigner } from "applesauce-signers";
 import type { RelayPool } from "applesauce-relay";
-import { mergeRelaySets } from "applesauce-core/helpers/relays";
+import { getSeenRelays, mergeRelaySets } from "applesauce-core/helpers/relays";
 
 import { logger } from "../../logger.ts";
 import { connectedRelays$, StreamSigners } from "../runtime/auth.ts";
@@ -46,12 +43,9 @@ import {
 } from "../../helpers/keys.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import { checkChatBinding } from "../../helpers/chat.ts";
-import { rumorMs } from "../../helpers/stream.ts";
-import { channelAccessGroupKey, writerGroupKey } from "../../helpers/crypto.ts";
+import { isRumorExpired, rumorExpiration } from "../../helpers/expiration.ts";
+import { channelAccessGroupKey, channelRekeyGroupKey, controlKeyFor, writerGroupKey } from "../../helpers/crypto.ts";
 import { checkContinuity, groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
-import { ChannelInputRetention } from "./channel-input-retention.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
-import { type NormalizedConcordStorage, normalizeStorage } from "../storage/key-value/storage.ts";
 import type {
   ChannelKey,
   ConcordPrivateChannelStatus,
@@ -59,19 +53,24 @@ import type {
   DecodedEvent,
   JoinMaterial,
 } from "../../types.ts";
-import type { ConcordRumorStore } from "../storage/databases/factory.ts";
+import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
+import { type EnvelopeSource, StaleEnvelopeCursorError, type StoredEnvelope } from "../storage/envelopes/database.ts";
+import { decodedFromEnvelope, envelopeFromDecoded, sourceKey } from "../storage/envelopes/evidence.ts";
+import { valueBytes } from "../storage/envelopes/query.ts";
+import { archiveMaterial, controlPairScope } from "../sync/historical.ts";
 import { type ChannelSyncContext, syncChannelMessages, syncChannelRekeys } from "../sync/channel-sync.ts";
+import type { StreamSyncContext } from "../sync/sync-stream.ts";
 import { sharedSyncScheduler } from "../sync/budget.ts";
 import type { SyncPriority } from "../sync/scheduler.ts";
 import { LiveReceive } from "../sync/live-receive.ts";
-import { addWrap } from "../sync/receive.ts";
 import { streamAuthorBatch } from "../sync/sync-stream.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "../administration/rotation.ts";
-import { chatTimeline, type ModerationAuthority } from "./timeline.ts";
 import { type ChannelAccessPlane, openChannelAccess, type ReceivedChannelDelivery } from "./access-delivery.ts";
-import { HeldWriterChat } from "./held-writer-chat.ts";
+import type { ChannelAccess } from "./channel-access.ts";
+import type { ChannelVisibilityQuery, ChannelVisibilityWindow, ChannelVisibleRow } from "./channel-visibility.ts";
+import { projectSources, sourceAdmission } from "./channel-visibility.ts";
+import { EnvelopeChannelTimeline } from "./envelope-timeline.ts";
 import type { SeenWriterPost } from "./writer-backstop.ts";
-import { sameWriterChatOrigin, writerChatOriginSource, WriterChatProvenance } from "./writer-chat-provenance.ts";
 import { readWriterCertificate, verifyWriterCertificate } from "../../helpers/writers.ts";
 import {
   bindOpenedChannelChat,
@@ -80,32 +79,29 @@ import {
   type ChannelChatSource,
   channelKindMoves,
   type ChannelPostingLedger,
-  judgeChannelChat,
   type OpenChannelChat,
   openChannelChat,
   routeChannelChat,
   type RoutedChannelChat,
   writerPostingAllowed,
   type WriterPostingMaterial,
-  writerTakeBackFrom,
 } from "./writer-chat.ts";
 
 /** Account-scoped writer policy; the engine never treats a held secret as Roster authority. */
 export interface PrivateChannelWriterChat {
   readonly policy: () => { ledger: ChannelPostingLedger; judgment: ChannelChatJudgment } | undefined;
-  /** Managed engines return the settled Control pair, or no authority for retained-Chat take-backs. */
-  readonly takeBackScope?: () => string | undefined;
   readonly postingMaterial: (epoch: number) => WriterPostingMaterial | undefined;
   /** Previously delivered decryption-only history keys, not candidates for current-key adoption or publication. */
   readonly readHistory?: () => readonly ChannelChatReadKey[];
   /** Omit when the owning community runs access-plane transport itself. */
   readonly receiveDelivery?: (received: ReceivedChannelDelivery) => void | Promise<void>;
-  /** Shared across managed engines to enforce the per-community held limit. */
-  readonly held?: HeldWriterChat;
-  /** Account-scoped durable storage for verified wrap identities, never Chat plaintext or signing keys. */
-  readonly provenanceStorage?: NormalizedConcordStorage;
   /** Notify the owning timeline when cached rows become displayable or are fenced. */
   readonly onWriterVisibilityChanged?: () => void;
+  /** Durable writer admission and take-backs for a generation-scoped channel. */
+  readonly scopedAccess: Pick<
+    ChannelAccess,
+    "admit" | "refresh" | "allowsTransient" | "observe" | "readWindow" | "invalidations"
+  >;
 }
 
 /** Prepared durable channel change, with optional idempotent rollback for an abandoned commit. */
@@ -121,9 +117,54 @@ export interface ChannelKeyChangeProof {
 }
 
 /** Options for a {@link ConcordPrivateChannel}, wired by {@link ConcordCommunity}. */
-export interface ConcordPrivateChannelOptions {
-  /** The channel's key material (independent secret + own epoch chain). */
-  channelKey: ChannelKey;
+export type ConcordPrivateChannelOptions =
+  & PrivateChannelOptions
+  & {
+    /** Generation-scoped private-channel partition from the app's account/community envelope store. */
+    partition: ConcordEnvelopePartition;
+    /** Commit verified revocation through the app's durable cleanup coordinator and material ledger. */
+    commitRemoval: (change: PrivateChannelRemoval) => Promise<boolean>;
+    /** Synchronous account-recovery/cleanup fence for this generation, when supplied by the owner. */
+    cleanupBlocked?: () => boolean;
+  }
+  & ({
+    /** Accepted active private key, including any held same-era history. */
+    channelKey: ChannelKey;
+    historical?: false;
+  } | {
+    /** Start from durable read-only private history, never from old posting keys. */
+    historical: true;
+    /** The channel whose `material().private_history` grants the archived read capability. */
+    channelId: string;
+    channelKey?: never;
+  });
+
+/** Exact decision guards for a verified channel rekey. */
+export interface PrivateChannelKeyCommit {
+  readonly proof?: ChannelKeyChangeProof;
+  /** Recheck the original decision dependencies; safe to call synchronously inside a material commit. */
+  validate(): boolean;
+  /** Install the child state synchronously after the parent's material is installed. */
+  install(): void;
+}
+
+/** Removal proposal; the owner persists cleanup intent and capability removal before installation. */
+export interface PrivateChannelRemoval {
+  readonly channelId: string;
+  /** Exact durable generation being removed. */
+  readonly generation: string;
+  /** Accepted authority coordinate and verified Rekey inputs for audit. */
+  readonly evidence: { readonly authority: string; readonly epoch: number; readonly wrapIds: readonly string[] };
+  /** Recheck exact evidence and authority before and after durable capability removal. */
+  validate(): boolean;
+  /** Install terminal local removal; schedule closing and erasure outside the engine. */
+  install(): void;
+}
+
+/** Deadline-bounded shutdown status; expiration does not cancel admitted mutations. */
+export type PrivateChannelDrain = { status: "settled" } | { status: "incomplete" };
+
+interface PrivateChannelOptions {
   /** Accessor for the community's CURRENT material — its root/held_roots move on a
    *  Refounding and the channel-rekey address keys on them. */
   material: () => JoinMaterial;
@@ -141,17 +182,14 @@ export interface ConcordPrivateChannelOptions {
   pool: RelayPool;
   /** Shared wrap-level store (dedup + NIP-77 local store). */
   eventStore: EventStore;
-  /** The `channel:<id>` rumor store (owned by the community's store factory). */
-  store: ConcordRumorStore;
-  /** Shared source-aware retention owner for a managed store, supplied by the parent community. */
-  retention?:
-    & Pick<ChannelInputRetention, "retain" | "install" | "restore" | "drain" | "visible">
-    & Partial<Pick<ChannelInputRetention, "setWriterDisplayFence" | "removeWriterInput">>;
-  /** Current resolved community bans for {@link ConcordPrivateChannel.timeline}.
-   * Community-managed engines receive the parent's current ban stream. A standalone
-   * engine must supply and maintain this source to enforce bans; omission explicitly
-   * uses an empty ban set and performs no author exclusion. */
+  /** Current display bans, which may include provisional authority. A plain standalone channel
+   * hides these authors and refuses new holds from them, but never erases existing holds on this stream alone.
+   * Omission means no author exclusion. Scoped writer policy independently checks its own bans. */
   bans?: Observable<ReadonlySet<string>>;
+  /** Durable ban decisions for plain standalone holds. Emit `undefined` while unsettled, an empty set
+   * for a settled policy with no bans, or the settled banned authors. Only this stream authorizes erasure.
+   * With a live `bans` stream, pending history promotion also waits for a settled snapshot. */
+  settledBans?: Observable<ReadonlySet<string> | undefined>;
   /** Current metadata authority for displaying timer notices; omitted means no notices are trusted. */
   canManageMetadata?: Observable<(author: string) => boolean>;
   /** Current authority for moderator deletions. Omission trusts no moderator deletions. */
@@ -192,18 +230,12 @@ export interface ConcordPrivateChannelOptions {
    *  removed), independent of `isAuthorized`. */
   verifyVac?: (rotator: string, vac: [string, string, string] | undefined) => boolean;
   /**
-   * Called with every authenticated, binding-checked channel-plane input that is unexpired by the library's strict rule
-   * (`expiration <= now`), just before it is retained, so an input whose signed expiry passed after decoding is never
-   * reported. The store may still refuse a reported input, such as in the last half-second before its expiry. A throw is
-   * caught and written to the engine's debug `logger`, and the input is retained anyway. The owning `ConcordCommunity`
-   * uses it to index Edit seals for pin upkeep; standalone engines may omit it.
+   * Called after a new, authenticated channel input becomes durable history. Transient input and silent promotions
+   * do not invoke this hook. A callback failure does not roll back storage.
    */
   onChannelInput?: (info: PlaneInfo, decoded: DecodedEvent) => void;
-  /**
-   * Called before retained inputs from an exact source are hidden past its inclusive Unix-second cutoff.
-   * Configure this on the retention owner instead when injecting one.
-   */
-  onChannelInputSourceInvalidated?: (channelId: string, source: string, cutoff: number) => void;
+  /** Notify the host of a durably admitted history envelope at its recorded disposition. */
+  onDurableChannelEnvelope?: (row: StoredEnvelope) => void;
   /** Persist updated channel material after a Rekey or when history supplies a missing retirement cutoff. */
   onKeyChange?: (channelKey: ChannelKey) => void | Promise<void>;
   /** Internal two-phase parent boundary: persist first, then return the
@@ -211,6 +243,8 @@ export interface ConcordPrivateChannelOptions {
    * An abandoned prepared change awaits its optional abort before settling.
    * Proof is only provided for the selected forward Rekey on the current root's address, never for cutoff recovery. */
   prepareKeyChange?: (channelKey: ChannelKey, proof?: ChannelKeyChangeProof) => Promise<PreparedChannelKeyChange>;
+  /** Commit with exact session evidence guards without network or signer I/O inside the ledger lane. */
+  commitKeyChange?: (channelKey: ChannelKey, guards: PrivateChannelKeyCommit) => Promise<boolean>;
   /** Called when a channel Rekey excludes us from the channel. */
   onRemoved?: (channelId: string) => void;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
@@ -225,14 +259,19 @@ export interface ConcordPrivateChannelOptions {
   writerChat?: PrivateChannelWriterChat;
 }
 
+const PRIVATE_REKEY_LIMIT = 1024;
+const PRIVATE_REKEY_BYTES = 8 * 1024 * 1024;
+const PRIVATE_TIMELINE_LIMIT = 100;
+const PRIVATE_ORIGIN_LIMIT = 128;
+const TIMED_CHAT = new Set([9, 11, 1111, 3302]);
+
 /**
  * The sub-community engine for one private channel. A private channel is keyed
  * independently of the community root (CORD-03) at its own epoch, so it syncs and rotates
  * on its own lifecycle rather than inside the community epoch walk. Carries no fold logic:
- * consumers read {@link timeline} for ban-aware inputs and {@link store} for raw diagnostics.
+ * consumers read {@link timeline} for ban-aware inputs, or the scoped partition for diagnostics.
  */
 export class ConcordPrivateChannel {
-  private readonly ownedRetention?: ChannelInputRetention;
   /** The channel's current epoch (bumps on each adopted Rekey). */
   readonly epoch$: BehaviorSubject<number>;
   /** The channel's sync-lifecycle phase (idle → syncing → live; removed/error). */
@@ -264,19 +303,47 @@ export class ConcordPrivateChannel {
   /** The `:sync:decode` per-dropped-wrap logger (D-07), derived ONCE in the
    *  constructor — never re-`.extend()`d per wrap. */
   private readonly decodeLog: Debugger;
-  private readonly opts: ConcordPrivateChannelOptions;
+  private readonly opts: PrivateChannelOptions & {
+    commitRemoval: (change: PrivateChannelRemoval) => Promise<boolean>;
+    cleanupBlocked?: () => boolean;
+  };
+  private readonly id: string;
+  /** The exact private data generation. */
+  readonly partition: ConcordEnvelopePartition;
+  private historical = false;
+  private removalPending = false;
+  private leaseOpen = false;
+  private leaseRevision = 0;
+  private leaseCheck?: Promise<void>;
+  private leaseSub?: Subscription;
+  private plainEffects?: Promise<void>;
+  private plainDirty = false;
+  private plainTimer?: ReturnType<typeof setTimeout>;
+  private accessFenced = false;
+  private readonly accessState$ = new BehaviorSubject<"active" | "history" | "fenced">("active");
   private readonly timelineDisposed$ = new ReplaySubject<void>(1);
+  private readonly ephemeralInput = new Subject<{ info: PlaneInfo; decoded: DecodedEvent }>();
+  /** Verified transient inputs; never replayed or written as history. */
+  readonly ephemeral$: Observable<{ info: PlaneInfo; decoded: DecodedEvent }> = this.ephemeralInput.asObservable();
   private readonly bans: Observable<ReadonlySet<string>>;
+  private plainBans: ReadonlySet<string> = new Set();
+  private plainSettledBans?: ReadonlySet<string>;
+  private plainBanSub?: Subscription;
+  private plainSettledBanSub?: Subscription;
+  private scopedProjection?: EnvelopeChannelTimeline;
   /** The per-engine transport-only extras holder (D-04) — merges into every
    *  network target this engine dials; `opts.relays` itself is never touched. */
   private readonly extras: ExtraRelays;
   /** This channel's own pubkey→signer holder (D-02/D-06) — constructed here,
    *  never shared with the parent community (T-15-01). */
-  private readonly signers: StreamSigners;
-  private channelKey: ChannelKey;
-  private keys: ChannelKeys;
+  private signers: StreamSigners;
+  private activeChannelKey?: ChannelKey;
+  private activeKeys?: ChannelKeys;
   /** Retained channel-rekey events, for the live rotation check. */
   private readonly rekeyEvents = new Map<string, DecodedEvent>();
+  private readonly rekeyProvenance = new Map<string, Set<string>>();
+  private readonly rekeySizes = new Map<string, number>();
+  private rekeyBytes = 0;
 
   private liveSub?: Subscription;
   /** Reacts to every later `extraRelays` emission (D-08/D-09): re-opens the live
@@ -294,6 +361,8 @@ export class ConcordPrivateChannel {
   private cancellation = new AbortController();
   private readonly jobs = new Set<Promise<unknown>>();
   private liveReceiver!: LiveReceive;
+  private readonly messageGaps = new Map<string, ChannelKey>();
+  private gapWorker?: Promise<void>;
   private authorityRevision = 0;
   private rekeyRevision = 0;
   private walkRevision = 0;
@@ -313,94 +382,55 @@ export class ConcordPrivateChannel {
   private historyActiveForward = false;
   private historySnapshot?: ChannelKey;
   private historyRemaining: ChannelKey[] = [];
-  private readonly heldWriterChat: HeldWriterChat;
-  private readonly writerProvenance?: WriterChatProvenance;
-  private writerReview?: Promise<void>;
-  private writerReviewDirty = false;
-  private writerReviewFrom?: number;
-  private writerDisplayFrom?: number;
-  private writerFenceWrite?: Promise<void>;
-  private writerFenceReady = true;
-  private writerFenceHydration?: Promise<void>;
-  private writerReviewStarted = false;
-  private writerDisplayLedger: ChannelPostingLedger;
-  private writerDisplayCutoff?: number;
-  private writerDisplayJudgment?: ChannelChatJudgment;
-  private readonly writerDisplayApproved = new Map<string, {
-    source: ChannelChatSource;
-    author: string;
-    ms: number;
-    wrapId: string;
-    settledCoordinate?: string;
-  }[]>();
-  private readonly writerDisplayRevision$ = new BehaviorSubject(0);
   private writerEvidenceCoordinate?: string;
   private readonly writerPostEvidence = new Map<string, SeenWriterPost>();
-  private writerLedger: ChannelPostingLedger;
   private writerWork: Promise<void> = Promise.resolve();
   private writerReads = new Set<string>();
   private readonly writerSessionReadKeys = new Set<string>();
   private readonly writerSessionWindows = new Set<number>();
   private writerTransport?: AbortController;
   private writerTransportKey = "";
-  private writerFuture?: ReturnType<typeof setTimeout>;
-  private writerFutureAt?: number;
+  private writerGapWork?: Promise<void>;
   private readonly pendingWriterWraps = new Set<string>();
   private pendingWriterBytes = 0;
+  private rekeyHydration?: { coordinate: string; job: Promise<void> };
+  private rekeyExhausted = false;
+  private pendingRekeys = 0;
+  private readonly incomingRekeys = new Map<string, string>();
+  private archivedRead?: Promise<void>;
+  private archiveCoordinate?: string;
+  private archiveController?: AbortController;
+  private archiveDirty = false;
 
-  /** Derives the channel's keys and builds its reactive surface; no network work happens
-   *  until {@link start}. Self-cleaning: if any step throws, the extras subscription taken
-   *  here is released rather than left attached to the app's source (WR-01). */
+  /** Derive keys and reactive projections without opening relay transport. */
   constructor(options: ConcordPrivateChannelOptions) {
     this.log = options.logger ?? logger;
     this.syncLog = this.log.extend("sync");
     this.decodeLog = this.syncLog.extend("decode");
-    if (!options.retention) {
-      if (options.store instanceof AsyncRumorStore || !(options.store instanceof RumorStore)) {
-        throw new Error(
-          "Persistent private channels require Databases.createChannelInputStorage() and its retention owner",
-        );
-      }
-      this.ownedRetention = new ChannelInputRetention({
-        pubkey: options.pubkey,
-        communityId: options.material().community_id,
-        storage: normalizeStorage(memoryStorage()),
-        invalidateSource: (channelId, source, cutoff) => {
-          try {
-            options.onChannelInputSourceInvalidated?.(channelId, source, cutoff);
-          } catch (error) {
-            this.log("onChannelInputSourceInvalidated threw; retirement still applies: %O", error);
-          }
-        },
-      });
-      this.ownedRetention.attachMemory(`channel:${options.channelKey.id}`, options.store);
-      options = { ...options, retention: this.ownedRetention };
+    this.id = "historical" in options && options.historical === true ? options.channelId : options.channelKey!.id;
+    if (options.partition.lease.partition !== `channel:${this.id}`) {
+      throw new Error("Private channel partition does not match the channel ID");
     }
-    this.opts = options;
-    this.heldWriterChat = options.writerChat?.held ?? new HeldWriterChat();
-    if (options.writerChat) {
-      this.writerProvenance = new WriterChatProvenance({
-        pubkey: options.pubkey,
-        communityId: options.material().community_id,
-        channelId: options.channelKey.id,
-      }, options.writerChat.provenanceStorage ?? normalizeStorage(memoryStorage()));
-      options.retention?.setWriterDisplayFence?.(options.store, (rumor) => this.writerDisplayPermits(rumor));
-      if (options.writerChat.provenanceStorage) {
-        this.writerFenceReady = false;
-        this.writerFenceHydration = this.track(
-          this.writerProvenance.readFence().then((cutoff) => {
-            if (cutoff !== undefined) this.writerDisplayFrom = Math.min(cutoff, this.writerDisplayFrom ?? Infinity);
-          }).catch((cause) => {
-            // Corrupt privacy state may conceal pending Chat, never make it visible.
-            this.writerDisplayFrom = 0;
-            this.backgroundFailed(cause);
-          }).finally(() => {
-            this.writerFenceReady = true;
-            if (!this.disposed) this.notifyWriterVisibility();
-          }),
-        );
-      }
+    const identity = options.partition.identity;
+    if (
+      !identity || identity.accountPubkey !== options.pubkey || identity.communityId !== options.material().community_id
+    ) {
+      throw new Error("Private channel partition belongs to a different account or community");
     }
+    if (typeof options.commitRemoval !== "function") {
+      throw new Error("Private channel requires a durable removal owner");
+    }
+    if (options.writerChat && !options.writerChat.scopedAccess) {
+      throw new Error("Private channel writer policy requires durable ChannelAccess");
+    }
+    this.partition = options.partition;
+    this.historical = options.historical === true;
+    if (this.historical) this.accessState$.next("history");
+    const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(options);
+    // Do not keep a second active signing-key reference inside options after conversion.
+    // Copy descriptors rather than spreading: authority predicates may be live getters.
+    delete descriptors.channelKey;
+    this.opts = Object.defineProperties({}, descriptors) as typeof this.opts;
     this.bans = (options.bans ?? of<ReadonlySet<string>>(new Set<string>())).pipe(
       takeUntil(this.timelineDisposed$),
     );
@@ -412,13 +442,15 @@ export class ConcordPrivateChannel {
     // never enter fatal lifecycle UI state and therefore need no recovery latch.
     this.signers = new StreamSigners();
     try {
-      this.channelKey = options.channelKey;
-      this.keys = deriveChannelKeys(options.material(), options.channelKey);
-      if (options.writerChat) this.updateWriterDisplayPolicy(false);
-      this.installRetirement(this.keys);
-      this.epoch$ = new BehaviorSubject<number>(options.channelKey.epoch);
+      if (options.channelKey) {
+        this.channelKey = options.channelKey;
+        this.keys = deriveChannelKeys(options.material(), options.channelKey);
+      }
+      this.epoch$ = new BehaviorSubject<number>(
+        options.channelKey?.epoch ?? this.archivedReadKeys().reduce((tip, { epoch }) => Math.max(tip, epoch), 0),
+      );
       this.rotation = new RotationCoordinator({
-        scopeId: options.channelKey.id,
+        scopeId: this.id,
         diagnostics: options.rotationDiagnostics,
         read: () => this.readRotation(),
         keyOf: (next) => hexToBytes(next.key),
@@ -429,33 +461,32 @@ export class ConcordPrivateChannel {
           void this.reconcileForward().catch((cause) => this.failRotation(cause));
           return true;
         },
-        remove: async () => {
-          const revision = this.authorityRevision;
-          const rekeyRevision = this.rekeyRevision;
-          const key = this.channelKey;
-          const sources = this.rekeySources(key);
-          const decision = await this.readRotation();
-          if (
-            !this.disposed && revision === this.authorityRevision && rekeyRevision === this.rekeyRevision &&
-            key === this.channelKey && decision.kind === "removed" &&
-            this.sameRekeySources(sources, this.rekeySources(key))
-          ) this.handleRemoved();
-        },
+        remove: () => this.commitVerifiedRemoval(),
         fetch: () => this.reconcileForward(mergeRelaySets(this.opts.relays)),
         onFatal: (cause) => this.failRotation(cause),
       });
       this.liveReceiver = new LiveReceive(
         this.opts.eventStore,
         (author) => this.receivePlane(author),
-        (info, decoded) => this.route(info, decoded),
+        (info, decoded, wrap) => this.route(info, decoded, wrap),
         () => !this.disposed,
-        (cause) => this.failRotation(cause),
+        (cause, authority) => {
+          if (this.partition && authority === false) this.backgroundFailed(cause);
+          else this.failRotation(cause);
+        },
+        (info, decoded, wrap) => this.noteIncomingRekey(info, decoded, wrap),
+        (author, recoverable) => {
+          if (recoverable) this.noteMessageGap(author);
+        },
       );
 
       // Re-derive reactively on every extras emission (D-08) rather than once
       // from a construction-time snapshot — no first-value-only operator here, so
       // a later change on an `extraRelays` Observable keeps taking effect (D-11).
-      this.connected$ = this.extras.relays$.pipe(switchMap(() => connectedRelays$(this.opts.pool, this.transport())));
+      this.connected$ = this.extras.relays$.pipe(
+        switchMap(() => connectedRelays$(this.opts.pool, this.transport())),
+        takeUntil(this.timelineDisposed$),
+      );
       // The replayed disposal signal also prevents late subscribers from attaching to the pool.
       this.status$ = combineLatest({
         phase: this.phase$,
@@ -466,6 +497,7 @@ export class ConcordPrivateChannel {
 
       this.extrasSub = this.extras.relays$.subscribe(() => {
         if (!this.disposed && this.liveSub) this.openLive();
+        if (this.started) this.startArchiveRead();
       });
       this.authoritySub = options.authorityChanges?.subscribe(() => {
         this.authorityRevision++;
@@ -479,10 +511,27 @@ export class ConcordPrivateChannel {
           }
         });
       });
+      this.leaseSub = this.partition.changes$.subscribe((change) => {
+        if (change.type === "reset") this.checkLease();
+        else this.refreshPlainRetention();
+      });
+      if (!options.writerChat) {
+        this.plainBanSub = this.bans.subscribe((bans) => {
+          this.plainBans = bans;
+          this.refreshPlainRetention();
+        });
+        this.plainSettledBanSub = options.settledBans?.subscribe((bans) => {
+          this.plainSettledBans = bans;
+          this.refreshPlainRetention();
+        });
+      }
+      this.checkLease();
     } catch (err) {
-      this.ownedRetention?.close();
       this.authoritySub?.unsubscribe();
       this.extrasSub?.unsubscribe();
+      this.leaseSub?.unsubscribe();
+      this.plainBanSub?.unsubscribe();
+      this.plainSettledBanSub?.unsubscribe();
       this.extras.dispose();
       throw err;
     }
@@ -490,41 +539,172 @@ export class ConcordPrivateChannel {
 
   /** The channel's stable id — unchanged across rekeys, unlike its key and epoch. */
   get channelId(): string {
-    return this.channelKey.id;
+    return this.id;
   }
 
-  /** The channel's raw diagnostic rumor store, including banned authors.
-   * Use {@link timeline} for ban-aware inputs to rendering and effect folds. */
-  get store(): ConcordRumorStore {
-    return this.opts.store;
+  private get channelKey(): ChannelKey {
+    if (!this.activeChannelKey) throw new Error("Private channel has only historical capabilities");
+    return this.activeChannelKey;
+  }
+
+  private set channelKey(value: ChannelKey) {
+    this.activeChannelKey = value;
+  }
+
+  private get keys(): ChannelKeys {
+    if (!this.activeKeys) throw new Error("Private channel has only historical capabilities");
+    return this.activeKeys;
+  }
+
+  private set keys(value: ChannelKeys) {
+    this.activeKeys = value;
   }
 
   /** Ban-aware retained channel inputs using the supplied current bans source.
    * Standalone engines without `options.bans` exclude no authors. Include every
    * kind needed by downstream message/edit/reaction/delete folds.
    * @param filters Nostr filters, defaulting to every kind.
+   * @param limit Maximum scoped history rows projected to this subscriber.
    */
-  timeline(filters: Filter[] = [{}]): Observable<Rumor[]> {
-    return chatTimeline(
-      combineLatest([TimelineModel<Rumor>(filters, { batchWindow: false })(this.store), this.writerDisplayRevision$])
-        .pipe(
-          map(([rumors]) => rumors),
-        ),
-      this.bans,
-      this.opts.canManageMetadata ?? of(() => false),
-      this.opts.canModerate ?? of(() => false),
-      (rumor) => this.opts.retention!.visible(this.store, rumor),
-    ).pipe(
-      takeUntil(this.timelineDisposed$),
+  timeline(filters: Filter[] = [{}], limit: number = PRIVATE_TIMELINE_LIMIT): Observable<Rumor[]> {
+    return this.channelProjection().timeline$(filters, limit);
+  }
+
+  private channelProjection(): EnvelopeChannelTimeline {
+    if (this.scopedProjection) return this.scopedProjection;
+    const partition = this.partition;
+    const access = this.opts.writerChat?.scopedAccess;
+    const changes$ = access
+      ? merge(partition.changes$, access.invalidations(this.channelId, partition.lease))
+      : partition.changes$;
+    return this.scopedProjection = new EnvelopeChannelTimeline(
+      this.channelId,
+      combineLatest([this.accessState$, this.bans]).pipe(map(([state, bans]) => {
+        if (state === "fenced" || !this.readable()) return [];
+        return [{
+          changes$,
+          read: async (query: ChannelVisibilityQuery, current: () => boolean) => {
+            if (!current() || !this.readable()) return;
+            if (!access) return await this.readPlainWindow(query, bans, current);
+            const window = await access.readWindow(this.channelId, partition.lease, query, current);
+            if (!window || !current() || !this.readable()) return;
+            return {
+              ...window,
+              rows: window.rows.filter(({ envelope, source }) => {
+                const read = this.readCapability(source);
+                return !bans.has(envelope.author) && read && envelope.ms < (read.beforeMs ?? Infinity);
+              }),
+            };
+          },
+        }];
+      })),
+      combineLatest({
+        canManageMetadata: this.opts.canManageMetadata ?? of(() => false),
+        canModerate: this.opts.canModerate ?? of(() => false),
+      }),
+      this.timelineDisposed$,
     );
+  }
+
+  private async readPlainWindow(
+    query: ChannelVisibilityQuery,
+    bans: ReadonlySet<string>,
+    current: () => boolean,
+  ): Promise<ChannelVisibilityWindow | undefined> {
+    const partition = this.partition;
+    const scope = { planeType: "channel", disposition: "history", order: "protocol" } as const;
+    const page = await partition.page(query.filters ?? [{}], { limit: query.limit, cursor: query.cursor }, scope);
+    const rows: ChannelVisibleRow[] = [];
+    let originsIncomplete = false;
+    let bytes = 0;
+    for (const rumor of page.rows) {
+      if (!current() || !this.readable()) return;
+      if (bans.has(rumor.pubkey) || isRumorExpired(rumor)) continue;
+      let cursor: string | undefined;
+      for (let remaining = 4; remaining > 0; remaining--) {
+        const origins = await partition.envelopesOf(rumor.id, { limit: PRIVATE_ORIGIN_LIMIT, cursor }, scope);
+        if (!current() || !this.readable()) return;
+        let matched = false;
+        for (const envelope of origins.rows) {
+          const source = this.visibleReadOrigin(envelope);
+          if (!source) continue;
+          const size = valueBytes(envelope);
+          if (size > (query.maxBytes ?? 4 * 1024 * 1024) - bytes) {
+            originsIncomplete = true;
+            matched = true;
+            break;
+          }
+          bytes += size;
+          rows.push({ envelope, source, status: "history", silent: envelope.projection.silent === true });
+          matched = true;
+          break;
+        }
+        cursor = origins.cursor;
+        if (matched || !cursor) break;
+        if (remaining === 1) originsIncomplete = true;
+      }
+    }
+    return { rows, cursor: page.cursor, complete: !page.cursor && !originsIncomplete, takeBackPending: false };
+  }
+
+  private visibleReadOrigin(row: StoredEnvelope): EnvelopeSource | undefined {
+    if (row.plane.channelId !== this.channelId) return;
+    return row.sources.find((source) => {
+      const read = this.readCapability(source);
+      return sourceAdmission(row, source)?.disposition === "history" && read && row.ms < (read.beforeMs ?? Infinity);
+    });
+  }
+
+  private readable(): boolean {
+    return !this.disposed && !this.removalPending && this.leaseOpen && this.opts.cleanupBlocked?.() !== true;
+  }
+
+  private checkLease(): void {
+    if (this.disposed) return;
+    this.leaseRevision++;
+    this.leaseOpen = false;
+    this.accessState$.next("fenced");
+    if (this.leaseCheck) return;
+    const partition = this.partition;
+    const job = this.track((async () => {
+      while (!this.disposed) {
+        const revision = this.leaseRevision;
+        try {
+          const state = await partition.state();
+          if (this.disposed) return;
+          if (revision !== this.leaseRevision) continue;
+          if (state?.state !== "open") {
+            this.fenceAccess();
+            return;
+          }
+          this.leaseOpen = true;
+          if (!this.removalPending && !this.opts.cleanupBlocked?.()) {
+            this.accessState$.next(this.historical ? "history" : "active");
+            this.refreshPlainRetention();
+            if (this.started) this.refreshScopedWriters();
+          }
+          return;
+        } catch (error) {
+          if (revision !== this.leaseRevision) continue;
+          this.backgroundFailed(error);
+          return; // Unknown is not open, and does not renew the handle.
+        }
+      }
+    })());
+    this.leaseCheck = job;
+    void job.finally(() => {
+      if (this.leaseCheck === job) this.leaseCheck = undefined;
+    }).catch(() => {});
   }
 
   /** Establish accepted-current streams and reconcile forward authority, without awaiting message history. */
   async start(): Promise<void> {
-    if (this.started || this.disposed) return;
+    if (!this.leaseOpen && !this.leaseCheck) this.checkLease();
+    await this.leaseCheck;
+    if (this.started || !this.readable() || this.accessFenced) return;
     this.started = true;
-    this.installRetirement(this.keys);
-    this.startWriterReview();
+    this.refreshScopedWriters();
+    this.refreshPlainRetention();
     this.log("starting channel sync walk");
     await this.walk();
   }
@@ -533,9 +713,52 @@ export class ConcordPrivateChannel {
    *  the root, and a Refounding may bundle a channel Rekey sealed under the prior
    *  root (CORD-06 §3). Called by {@link ConcordCommunity} on adopt. */
   async refreshForCommunityEpoch(): Promise<void> {
-    if (!this.started || this.disposed) return;
+    if (!this.started || this.disposed || this.accessFenced) return;
     await this.walk();
     this.refreshWriterChat();
+  }
+
+  /**
+   * CORD-03 §2: a verified private-to-public conversion keeps private-era history but ends local posting
+   * and forward authority immediately. A later private era needs its own accepted current material.
+   */
+  setHistorical(): void {
+    if (this.disposed || this.historical || this.accessFenced) return;
+    this.historical = true;
+    this.authorityRevision++;
+    this.rekeyEvents.clear();
+    this.rekeyProvenance.clear();
+    this.rekeySizes.clear();
+    this.rekeyBytes = 0;
+    this.incomingRekeys.clear();
+    this.walkRevision++;
+    this.liveSub?.unsubscribe();
+    this.authorityRead?.controller.abort();
+    this.writerTransport?.abort();
+    this.writerTransportKey = "";
+    this.cancellation.abort();
+    this.cancellation = new AbortController();
+    this.pendingForward.clear();
+    this.messageGaps.clear();
+    this.historyRemaining = [];
+    this.activeChannelKey = undefined;
+    this.activeKeys = undefined;
+    this.signers = new StreamSigners();
+    this.accessState$.next("history");
+    this.refreshScopedWriters();
+    if (this.started) {
+      this.startArchiveRead();
+      this.phase$.next("live");
+    }
+  }
+
+  /** Immediately stop reads, writes and actions before explicit leave/revocation cleanup. Does not erase data. */
+  fenceAccess(): void {
+    if (this.accessFenced) return;
+    this.accessFenced = true;
+    this.authorityRevision++;
+    this.accessState$.next("fenced");
+    this.dispose();
   }
 
   /** Tears down subscriptions and the rotation coordinator. The rumor store belongs to the
@@ -543,35 +766,60 @@ export class ConcordPrivateChannel {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.ownedRetention?.close();
     this.cancellation.abort();
     this.writerTransport?.abort();
-    if (this.writerFuture !== undefined) clearTimeout(this.writerFuture);
-    this.heldWriterChat.clear(this.channelId);
-    this.writerDisplayApproved.clear();
+    if (this.plainTimer !== undefined) clearTimeout(this.plainTimer);
     this.writerPostEvidence.clear();
-    this.writerDisplayRevision$.complete();
     this.liveReceiver.cancel();
+    this.messageGaps.clear();
     this.pendingForward.clear();
     this.historyRemaining = [];
     this.timelineDisposed$.next();
     this.timelineDisposed$.complete();
+    this.ephemeralInput.complete();
+    this.accessState$.complete();
     this.liveSub?.unsubscribe();
     this.extrasSub?.unsubscribe();
     this.authoritySub?.unsubscribe();
+    this.leaseSub?.unsubscribe();
+    this.plainBanSub?.unsubscribe();
+    this.plainSettledBanSub?.unsubscribe();
     this.extras.dispose();
     this.rotation.dispose();
     // The store is owned by the community's store factory — not disposed here.
   }
 
-  /** Await cancelled transports, admitted writes and rotation commits before deleting the channel partition. */
-  async drain(): Promise<void> {
-    await this.liveReceiver.drain();
-    await this.rotation.idle();
-    while (this.jobs.size) {
-      await Promise.allSettled([...this.jobs]);
+  /** Await cancelled transports, admitted writes and rotation commits. */
+  drain(): Promise<void>;
+  /** Report incomplete shutdown at an absolute Unix-millisecond deadline without cancelling admitted work. */
+  drain(deadline: number): Promise<PrivateChannelDrain>;
+  async drain(deadline?: number): Promise<void | PrivateChannelDrain> {
+    if (deadline === undefined) return await this.drainWork();
+    if (!Number.isFinite(deadline)) throw new RangeError("Private channel drain deadline must be finite");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.drainWork().then((): PrivateChannelDrain => ({ status: "settled" })),
+        new Promise<PrivateChannelDrain>((resolve) => {
+          timer = setTimeout(
+            () => resolve({ status: "incomplete" }),
+            Math.max(0, Math.min(2_147_483_647, deadline - Date.now())),
+          );
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
-    await this.ownedRetention?.drain();
+  }
+
+  private async drainWork(): Promise<void> {
+    do {
+      await this.liveReceiver.drain();
+      await this.rotation.idle();
+      await Promise.allSettled([...this.jobs]);
+      // A durable read may have queued another fold; a fold may in turn schedule a read.
+      await this.rotation.idle();
+    } while (this.jobs.size);
   }
 
   /** Calls {@link dispose} so `using` declarations release this at scope exit. */
@@ -589,15 +837,21 @@ export class ConcordPrivateChannel {
     if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
     const revision = ++this.walkRevision;
     try {
+      if (this.historical) {
+        this.startArchiveRead();
+        this.phase$.next("live");
+        return;
+      }
       // Subscribe before reconciliation to avoid a history/live gap. Neither
       // message lane gates forward authority acquisition or key installation.
       this.openLive();
       this.startMessageJobs();
-      await this.reconcileForward();
-      if (this.disposed || revision !== this.walkRevision) return;
+      this.startArchiveRead();
+      const hydrated = this.restoreRekeys();
       this.phase$.next("live");
-      this.rotation.notify();
-      this.log("channel epoch walk complete tip_epoch=%d", this.channelKey.epoch);
+      void this.track(Promise.all([hydrated, this.reconcileForward()])).catch((cause) => {
+        if (revision === this.walkRevision) this.failRotation(cause);
+      });
     } catch (err) {
       if (this.disposed || revision !== this.walkRevision) return;
       this.error$.next(err instanceof Error ? err.message : String(err));
@@ -611,34 +865,49 @@ export class ConcordPrivateChannel {
     let validatedRevision = -1;
     let validatedRekeyRevision = -1;
     let validatedSources: ReadonlySet<string> = new Set();
+    let validatedAuthority = "";
     let validatedKey: ChannelKey | undefined;
     let validatedNext: ChannelKey | undefined;
     let validatedProof: { rekeyAuthor: string; chunks: string } | undefined;
     const valid = async () => {
-      if (this.disposed) return false;
+      if (this.disposed || this.historical || this.removalPending) return false;
       const revision = this.authorityRevision;
       const rekeyRevision = this.rekeyRevision;
       const key = this.channelKey;
-      const sources = this.rekeySources(key);
+      const material = this.rekeyMaterial();
+      const authority = this.rekeyAuthorityCoordinate(material);
+      const sources = this.rekeySources(key, material);
       const decision = await this.readRotation();
       validatedRevision = revision;
       validatedRekeyRevision = rekeyRevision;
       validatedSources = sources;
+      validatedAuthority = authority;
       validatedKey = key;
       validatedNext = decision.kind === "adopt" ? decision.next : undefined;
-      validatedProof = decision.kind === "adopt" && this.opts.prepareKeyChange
+      validatedProof = decision.kind === "adopt" && (this.opts.prepareKeyChange || this.opts.commitKeyChange)
         ? this.winningCurrentProof(key, decision)
         : undefined;
       return !this.disposed && decision.kind === "adopt" &&
         decision.next.epoch === next.epoch && decision.next.key === next.key;
     };
     const stillCurrent = () =>
-      !this.disposed && validatedRevision === this.authorityRevision && validatedRekeyRevision === this.rekeyRevision &&
-      validatedKey === this.channelKey && this.sameRekeySources(validatedSources, this.rekeySources(this.channelKey));
+      !this.disposed && !this.historical && !this.removalPending &&
+      this.leaseOpen && !this.rekeyExhausted &&
+      !this.incomingRekeys.size &&
+      validatedRevision === this.authorityRevision && validatedRekeyRevision === this.rekeyRevision &&
+      validatedKey === this.channelKey && validatedAuthority === this.rekeyAuthorityCoordinate() &&
+      this.sameRekeySources(validatedSources, this.rekeySources(this.channelKey));
     if (!await valid() || !stillCurrent()) return false;
     const preparedFrom = validatedKey;
     const preparedNext = validatedNext!;
     const preparedProof = validatedProof;
+    if (this.opts.commitKeyChange) {
+      return await this.opts.commitKeyChange(preparedNext, {
+        proof: preparedProof && { rekeyAuthor: preparedProof.rekeyAuthor },
+        validate: stillCurrent,
+        install: () => this.installChannelKey(preparedNext),
+      });
+    }
     const commitParent = this.opts.prepareKeyChange
       ? await this.opts.prepareKeyChange(preparedNext, preparedProof && { rekeyAuthor: preparedProof.rekeyAuthor })
       : (await this.opts.onKeyChange?.(preparedNext), undefined);
@@ -654,14 +923,78 @@ export class ConcordPrivateChannel {
       // key set derived against that same committed parent material.
       commitParent?.();
       committed = true;
-      const keys = deriveChannelKeys(this.opts.material(), preparedNext);
-      this.installRetirement(keys);
-      this.channelKey = preparedNext;
-      this.keys = keys;
-      this.epoch$.next(preparedNext.epoch);
+      this.installChannelKey(preparedNext);
       return true;
     } finally {
       if (!committed) await commitParent?.abort?.();
+    }
+  }
+
+  private installChannelKey(next: ChannelKey, announce = true): void {
+    const prior = this.channelKey;
+    const keys = deriveChannelKeys(this.opts.material(), next);
+    this.channelKey = next;
+    this.keys = keys;
+    if (announce) {
+      const sources = this.rekeySources(next);
+      for (const [id, row] of this.rekeyEvents) {
+        if (!row.wrapAuthor || !sources.has(row.wrapAuthor)) {
+          this.rekeyEvents.delete(id);
+          this.rekeyProvenance.delete(id);
+          this.rekeyBytes -= this.rekeySizes.get(id) ?? 0;
+          this.rekeySizes.delete(id);
+        }
+      }
+      this.rekeyExhausted = false;
+      void this.restoreRekeys().catch((error) => this.failRotation(error));
+    }
+    if (!announce && this.historySnapshot === prior) this.historySnapshot = next;
+    this.accessState$.next(this.historical ? "history" : "active");
+    this.refreshPlainRetention();
+    if (announce) this.epoch$.next(next.epoch);
+  }
+
+  private async commitVerifiedRemoval(): Promise<void> {
+    if (this.disposed || this.historical || this.removalPending) return;
+    const revision = this.authorityRevision;
+    const rekeyRevision = this.rekeyRevision;
+    const key = this.channelKey;
+    const material = this.rekeyMaterial();
+    const scope = controlPairScope(material);
+    const authority = this.rekeyAuthorityCoordinate(material);
+    const sources = this.rekeySources(key, material);
+    const validate = () =>
+      !this.disposed && !this.historical && revision === this.authorityRevision &&
+      this.leaseOpen && !this.rekeyExhausted &&
+      !this.incomingRekeys.size &&
+      rekeyRevision === this.rekeyRevision && key === this.channelKey &&
+      authority === this.rekeyAuthorityCoordinate() && this.sameRekeySources(sources, this.rekeySources(key));
+    const decision = await this.readRotation();
+    if (decision.kind !== "removed" || !validate()) return;
+    this.removalPending = true;
+    this.accessState$.next("fenced");
+    try {
+      const committed = await this.opts.commitRemoval({
+        channelId: this.channelId,
+        generation: this.partition.lease.generation,
+        evidence: {
+          authority: scope,
+          epoch: decision.epoch,
+          wrapIds: this.relevantRekeys(key, material)
+            .map(({ wrapId }) => wrapId).sort(),
+        },
+        validate,
+        install: () => this.handleRemoved(),
+      });
+      if (committed && !this.disposed) throw new Error("Private removal committed without installing its local fence");
+    } catch (error) {
+      // A failed coordinator call can leave an unknown durable outcome. Never expose the old generation behind it.
+      this.failRotation(error);
+      this.fenceAccess();
+      throw error;
+    } finally {
+      this.removalPending = false;
+      if (!this.disposed) this.accessState$.next(this.historical ? "history" : "active");
     }
   }
 
@@ -675,7 +1008,7 @@ export class ConcordPrivateChannel {
     if (!rekeyAuthor) return;
     const epoch = BigInt(from.epoch);
     const key = hexToBytes(from.key);
-    const scoped = [...this.rekeyEvents.values()].flatMap((decoded) => {
+    const scoped = this.relevantRekeys(from).flatMap((decoded) => {
       if (decoded.author !== winner.rotator || !nextRekey.some(({ key }) => key.pk === decoded.wrapAuthor)) return [];
       const parsed = parseRekeyResult(decoded);
       return parsed.kind === "parsed" && parsed.value.scopeIdHex === from.id.toLowerCase() &&
@@ -694,7 +1027,7 @@ export class ConcordPrivateChannel {
 
   /** Legacy callbacks perform their write immediately, so never let a slow write race a newer one. */
   private serializeLegacyWrite<T>(run: () => Promise<T>): Promise<T> {
-    if (this.opts.prepareKeyChange) return run();
+    if (this.opts.prepareKeyChange || this.opts.commitKeyChange) return run();
     const job = this.legacyWrite.then(run);
     this.legacyWrite = job.then(() => {}, () => {});
     return job;
@@ -710,6 +1043,7 @@ export class ConcordPrivateChannel {
     if (new Set(successors.map((held) => held.key)).size !== 1) return;
     const successor = successors[0];
     const generations = new Map<string, DecodedEvent[]>();
+    let bytes = 0;
     const epoch = BigInt(key.epoch);
     const heldKey = hexToBytes(key.key);
     const seen = new Set<string>();
@@ -718,7 +1052,7 @@ export class ConcordPrivateChannel {
     const coverage = await this.schedule("history", (jobSignal) =>
       syncChannelRekeys({
         ...this.syncContext(jobSignal, this.transport(), material),
-        route: (_, decoded) => {
+        route: async (info, decoded, _report, wire) => {
           if (jobSignal.aborted || !decoded.wrapAuthor || !scope.has(decoded.wrapAuthor)) return;
           const parsed = parseRekeyResult(decoded);
           if (
@@ -729,7 +1063,12 @@ export class ConcordPrivateChannel {
           // Rekey resumption can restamp chunks. Never merge signed generations to infer a historical time.
           const coordinate = `${decoded.author}:${decoded.ms}`;
           const generation = generations.get(coordinate) ?? [];
-          if (seen.size >= 1024) throw new Error("Private retirement evidence limit reached");
+          bytes += valueBytes(decoded);
+          if (seen.size >= PRIVATE_REKEY_LIMIT || bytes > PRIVATE_REKEY_BYTES) {
+            throw new Error("Private retirement evidence limit reached");
+          }
+          if (wire?.kind !== GIFT_WRAP_KIND || !await this.persistScoped(info, decoded, wire)) return;
+          if (jobSignal.aborted || snapshot !== this.activeChannelKey) return;
           seen.add(decoded.rumor.id);
           generation.push(decoded);
           generations.set(coordinate, generation);
@@ -762,6 +1101,13 @@ export class ConcordPrivateChannel {
     };
     await this.serializeLegacyWrite(async () => {
       if (!current()) return;
+      if (this.opts.commitKeyChange) {
+        await this.opts.commitKeyChange(enriched, {
+          validate: current,
+          install: () => this.installChannelKey(enriched, false),
+        });
+        return;
+      }
       const commitParent = this.opts.prepareKeyChange
         ? await this.opts.prepareKeyChange(enriched)
         : (await this.opts.onKeyChange?.(enriched), undefined);
@@ -770,11 +1116,7 @@ export class ConcordPrivateChannel {
         if (!current()) return;
         commitParent?.();
         committed = true;
-        const keys = deriveChannelKeys(this.opts.material(), enriched);
-        this.installRetirement(keys);
-        this.channelKey = enriched;
-        this.keys = keys;
-        if (this.historySnapshot === snapshot) this.historySnapshot = enriched;
+        this.installChannelKey(enriched, false);
         this.rotation.notify();
       } finally {
         if (!committed) await commitParent?.abort?.();
@@ -785,7 +1127,13 @@ export class ConcordPrivateChannel {
   /** Feed a wrap into the channel directly (an optimistic echo of a rekey the
    *  community just published, so the rotator adopts without a relay round-trip). */
   ingest(event: NostrEvent): void {
-    if (this.disposed) return;
+    if (this.disposed || this.historical) return;
+    if (this.removalPending) {
+      // Accept only conflicting authority evidence until the durable removal settles.
+      if (this.receivePlane(event.pubkey)?.type === "rekey") this.liveReceiver.ingest(event);
+      return;
+    }
+    if (!this.readable()) return;
     const authority = this.accessPlane();
     if (authority?.key.pk === event.pubkey) {
       const opened = openChannelAccess(event, authority.plane);
@@ -816,7 +1164,7 @@ export class ConcordPrivateChannel {
 
   /** Resolve a private Chat draft with the held read key and the independent, current writer signing material. */
   routeWriterChat(draft: EventTemplate): RoutedChannelChat | undefined {
-    if (this.disposed) return;
+    if (!this.readable() || this.historical) return;
     const policy = this.opts.writerChat?.policy();
     if (!policy) return;
     const material = this.rekeyMaterial();
@@ -824,7 +1172,8 @@ export class ConcordPrivateChannel {
     // A verified rotation can commit in the parent before this observer catches
     // up. Use the committed key so a send never returns to the retired plane.
     const held = committed.channels.find(({ id }) => id === this.channelId);
-    const keys = deriveChannelKeys(committed, held ?? this.channelKey);
+    if (!held) return;
+    const keys = deriveChannelKeys(committed, held);
     const { ledger, judgment } = policy;
     const self = this.opts.pubkey;
     const permitted = self === judgment.owner ||
@@ -857,18 +1206,49 @@ export class ConcordPrivateChannel {
     if (!this.started || this.disposed || !this.opts.writerChat) return;
     this.openLive();
     this.startWriterReads();
-    this.updateWriterDisplayPolicy();
-    this.startWriterReview();
-    void this.queueWriter(() => this.rejudgeHeldWriterInputs()).catch((cause) => this.backgroundFailed(cause));
+    if (this.historical) this.startArchiveRead();
+    this.refreshScopedWriters();
+    this.notifyWriterVisibility();
   }
 
-  /** Unauthorized messages visible only to the current Channel manager, outside retained history. */
-  flaggedWriterChat(): readonly Rumor[] {
-    const policy = this.opts.writerChat?.policy();
-    return policy
-      ? this.heldWriterChat.flagged(this.channelId, this.opts.pubkey, { ...policy.judgment, ledger: policy.ledger })
-        .map(({ event }) => event.rumor)
-      : [];
+  private refreshScopedWriters(): void {
+    if (this.readable()) {
+      this.opts.writerChat?.scopedAccess.refresh(this.channelId, this.partition.lease);
+    }
+  }
+
+  /** Resolve one exact, still-readable private source for a durable writer review. Does not return signing keys. */
+  readCapability(source: EnvelopeSource): ChannelChatReadKey | undefined {
+    if (!this.readable()) return;
+    const read = this.writerReadKeys(true).find((key) =>
+      key.address === source.readAddress && key.epoch === source.readEpoch
+    );
+    if (!read) return;
+    const beforeMs = Math.min(read.beforeMs ?? Infinity, source.beforeMs ?? Infinity);
+    return {
+      address: read.address,
+      epoch: read.epoch,
+      convKey: read.convKey.slice(),
+      beforeMs: Number.isFinite(beforeMs) ? beforeMs : undefined,
+    };
+  }
+
+  /** Observe bounded flagged writer posts for a manager, never mixed into ordinary history. */
+  flaggedWriterChat$(limit: number = PRIVATE_TIMELINE_LIMIT): Observable<readonly Rumor[]> {
+    const access = this.opts.writerChat?.scopedAccess;
+    if (!access) return of([]);
+    return combineLatest([
+      this.accessState$,
+      access.observe(this.channelId, this.partition.lease, { includeFlagged: true, limit }),
+    ]).pipe(
+      map(([state, window]) =>
+        state === "fenced" || !this.readable() ? [] : window.rows.flatMap(({ envelope, source, status }) => {
+          const read = this.readCapability(source);
+          return status === "flagged" && read && envelope.ms < (read.beforeMs ?? Infinity) ? [envelope.rumor] : [];
+        })
+      ),
+      takeUntil(this.timelineDisposed$),
+    );
   }
 
   /** Authenticated, current-epoch writer posts already seen by this device, for manager closing stops. */
@@ -911,102 +1291,7 @@ export class ConcordPrivateChannel {
     }
   }
 
-  private updateWriterDisplayPolicy(notify = true): void {
-    const policy = this.opts.writerChat?.policy();
-    const ledger = policy?.ledger;
-    this.writerDisplayJudgment = policy && { ...policy.judgment, ledger, takeBack: true };
-    if (this.writerDisplayLedger !== ledger) {
-      this.writerDisplayCutoff = ledger === "unavailable" ? undefined : writerTakeBackFrom(undefined, ledger);
-    }
-    this.writerDisplayLedger = ledger;
-    const scope = this.writerTakeBackScope();
-    if (scope && ledger && ledger !== "unavailable") {
-      const cutoff = this.writerDisplayCutoff;
-      if (
-        cutoff !== undefined && cutoff < (this.writerDisplayFrom ?? Infinity) &&
-        this.writerProvenance && !this.writerFenceWrite
-      ) {
-        const guard = () => {
-          const now = this.opts.writerChat?.policy()?.ledger;
-          return this.writerTakeBackScope() === scope && !!now && now !== "unavailable" &&
-            now.head.hash === ledger.head.hash;
-        };
-        const job = this.writerProvenance.keepFence(cutoff, guard).then((committed) => {
-          if (!committed || !guard()) return;
-          this.writerDisplayFrom = Math.min(this.writerDisplayFrom ?? Infinity, cutoff);
-          this.notifyWriterVisibility();
-        }).catch((cause) => this.backgroundFailed(cause)).finally(() => {
-          this.writerFenceWrite = undefined;
-          if (!this.disposed && !guard()) this.updateWriterDisplayPolicy();
-        });
-        this.writerFenceWrite = job;
-        void this.track(job);
-      }
-    }
-    if (notify) this.notifyWriterVisibility();
-  }
-
-  private writerDisplayCoordinate(): string {
-    const material = this.opts.material();
-    return JSON.stringify([
-      material.community_id,
-      material.root_epoch,
-      material.community_root,
-      material.control_pk,
-      this.keys.current.pk,
-    ]);
-  }
-
-  private writerTakeBackScope(): string | undefined {
-    if (this.disposed || !this.opts.writerChat) return;
-    const parent = this.opts.writerChat.takeBackScope;
-    const scope = parent ? parent() : "";
-    if (scope === undefined) return;
-    return `${scope}:${this.writerDisplayCoordinate()}`;
-  }
-
-  private writerDisplayPermits(rumor: Rumor): boolean {
-    if (!channelKindMoves(rumor.kind) || rumor.pubkey === this.opts.pubkey) return true;
-    if (!this.writerFenceReady) return false;
-    const settled = this.writerTakeBackScope() !== undefined;
-    const ledger = this.writerDisplayLedger;
-    const cutoff = settled ? this.writerDisplayCutoff : undefined;
-    if (
-      !rumor.tags.some(([tag]) => tag === "wepoch") &&
-      rumorMs(rumor) < Math.min(cutoff ?? Infinity, this.writerDisplayFrom ?? Infinity) &&
-      ledger !== "unavailable"
-    ) return true;
-    const coordinate = this.writerDisplayCoordinate();
-    return !!this.writerDisplayApproved.get(rumor.id)?.some(({ source, author, ms, wrapId, settledCoordinate }) => {
-      // An earlier approval on this exact pair stands until settled review
-      // disproves every exact origin. Missing wraps/keys are not that proof.
-      if (settledCoordinate === coordinate) return true;
-      const current = this.refreshChatSource(source);
-      if (!current) return false;
-      const chat = { source: current, event: { rumor, author, ms, wrapId, sealKind: 20013 } };
-      const judgment = this.writerDisplayJudgment;
-      return !!judgment && judgeChannelChat(chat, { ...judgment, takeBack: settled }) === "standing";
-    });
-  }
-
-  private approveWriterDisplay(chat: OpenChannelChat): boolean {
-    const { event: { rumor: { id }, author, ms, wrapId }, source } = chat;
-    const candidates = this.writerDisplayApproved.get(id) ?? [];
-    const settledCoordinate = this.writerTakeBackScope() ? this.writerDisplayCoordinate() : undefined;
-    const existing = candidates.find((candidate) => candidate.wrapId === wrapId);
-    if (existing) {
-      if (!settledCoordinate || existing.settledCoordinate === settledCoordinate) return false;
-      existing.settledCoordinate = settledCoordinate;
-      return true;
-    }
-    if (candidates.length >= 16) return false;
-    candidates.push({ source, author, ms, wrapId, settledCoordinate });
-    this.writerDisplayApproved.set(id, candidates);
-    return true;
-  }
-
   private notifyWriterVisibility(): void {
-    this.writerDisplayRevision$.next(this.writerDisplayRevision$.value + 1);
     try {
       this.opts.writerChat?.onWriterVisibilityChanged?.();
     } catch (error) {
@@ -1026,9 +1311,19 @@ export class ConcordPrivateChannel {
     if (this.pendingWriterWraps.has(wrap.id)) return;
     const bytes = new TextEncoder().encode(JSON.stringify(wrap)).length;
     if (this.pendingWriterWraps.size >= 64 || this.pendingWriterBytes + bytes > 4 * 1024 * 1024) {
-      this.writerTransportKey = "";
-      this.writerReads.clear();
       this.backgroundFailed(new Error("Private writer ingress overflow; history reconciliation required"));
+      if (wrap.kind !== EPHEMERAL_GIFT_WRAP_KIND && !this.writerGapWork) {
+        const job = this.track(this.writerWork.then(() => {
+          if (!this.readable() || this.historical) return;
+          this.writerTransportKey = "";
+          this.writerReads.clear();
+          this.startWriterReads();
+        }));
+        this.writerGapWork = job;
+        void job.catch((error) => this.backgroundFailed(error)).finally(() => {
+          if (this.writerGapWork === job) this.writerGapWork = undefined;
+        });
+      }
       return;
     }
     this.pendingWriterWraps.add(wrap.id);
@@ -1040,6 +1335,7 @@ export class ConcordPrivateChannel {
   }
 
   private writerReadKeys(historical: boolean): ChannelChatReadKey[] {
+    if (this.historical) return historical ? this.archivedReadKeys() : [];
     const keys = deriveChannelKeys(this.opts.material(), this.channelKey);
     const result: ChannelChatReadKey[] = [{
       address: keys.current.pk,
@@ -1060,7 +1356,110 @@ export class ConcordPrivateChannel {
         result.push({ ...read, secret: undefined });
       }
     }
+    for (const read of this.archivedReadKeys()) {
+      if (!result.some((key) => key.address === read.address && key.epoch === read.epoch)) result.push(read);
+    }
     return result;
+  }
+
+  private archivedReadKeys(): ChannelChatReadKey[] {
+    return (this.opts.material().private_history ?? []).flatMap((entry) => {
+      if (
+        entry.channel_id !== this.id || !/^[a-f0-9]{64}$/i.test(entry.address) ||
+        !/^[a-f0-9]{64}$/i.test(entry.conv_key) || !Number.isSafeInteger(entry.epoch) || entry.epoch < 0
+      ) return [];
+      const cutoff = Math.min(
+        entry.before_ms ?? Infinity,
+        entry.retired_at === undefined ? Infinity : (entry.retired_at + 1) * 1000,
+      );
+      if (Number.isNaN(cutoff) || cutoff < 0) return [];
+      return [{
+        address: entry.address,
+        epoch: entry.epoch,
+        convKey: hexToBytes(entry.conv_key),
+        beforeMs: Number.isFinite(cutoff) ? cutoff : undefined,
+      }];
+    });
+  }
+
+  private startArchiveRead(): void {
+    if (this.opts.historySync === "off" || this.disposed) return;
+    const reads = this.archivedReadKeys();
+    if (!reads.length) {
+      this.archiveController?.abort();
+      this.archiveCoordinate = undefined;
+      return;
+    }
+    const policy = this.opts.writerChat?.policy();
+    const ledger = policy?.ledger;
+    const writers = this.historical && ledger && ledger !== "unavailable" ? ledger.windows : [];
+    const coordinate = JSON.stringify([
+      this.historical,
+      reads.map(({ address, epoch, beforeMs, convKey }) => [address, epoch, beforeMs, bytesToHex(convKey)]),
+      writers.map(({ writer, epoch }) => [writer, epoch]),
+      this.transport(),
+    ]);
+    if (this.archiveCoordinate === coordinate) return;
+    if (this.archivedRead) {
+      this.archiveDirty = true;
+      this.archiveController?.abort();
+      return;
+    }
+    this.archiveCoordinate = coordinate;
+    const controller = new AbortController();
+    this.archiveController = controller;
+    this.historySyncing$.next(true);
+    const job = this.track((async () => {
+      for (const read of reads) {
+        const key = { channelId: this.channelId, read };
+        const sources: ChannelChatSource[] = [
+          key,
+          ...writers.map(({ writer, epoch }) => ({ ...key, writer: { writer, epoch } })),
+        ];
+        if (this.disposed || controller.signal.aborted) return;
+        const authors = [...new Set(sources.map((source) => source.writer?.writer ?? read.address))];
+        const info = this.sourceInfo(key);
+        const batch = await this.schedule("history", (signal) =>
+          streamAuthorBatch(
+            {
+              ...this.syncContext(signal),
+              signers: new StreamSigners(),
+              onAuthRequired: () => Promise.resolve(undefined),
+              route: async (_info, decoded, _report, wrap) => {
+                if (signal.aborted || this.removalPending || !wrap) return;
+                for (const candidate of sources) {
+                  const source = this.refreshChatSource(candidate);
+                  const chat = source && bindOpenedChannelChat(decoded, source);
+                  if (!source || !chat || decoded.ms >= (source.read.beforeMs ?? Infinity)) continue;
+                  if (this.opts.writerChat) await this.acceptWriterInput(wrap, chat);
+                  else await this.retainChat(info, decoded, wrap, true);
+                  break;
+                }
+              },
+            },
+            authors,
+            new Map(authors.map((author) => [author, info])),
+          ), controller.signal);
+        if (batch.cancelled && this.archiveCoordinate === coordinate) this.archiveCoordinate = undefined;
+        if (!batch.cancelled && !batch.complete) {
+          this.backgroundFailed(new Error("Private archive coverage incomplete: not every relay completed"));
+          if (this.archiveCoordinate === coordinate) this.archiveCoordinate = undefined;
+        }
+      }
+    })());
+    this.archivedRead = job;
+    void job.catch((error) => {
+      if (this.archiveCoordinate === coordinate) this.archiveCoordinate = undefined;
+      this.backgroundFailed(error);
+    }).finally(() => {
+      this.archivedRead = undefined;
+      this.archiveController = undefined;
+      if (!this.historyWorker) this.historySyncing$.next(false);
+      if (this.archiveDirty) {
+        this.archiveDirty = false;
+        this.startArchiveRead();
+      }
+    });
   }
 
   private extraChatSources(address: string, historical: boolean): ChannelChatSource[] {
@@ -1087,6 +1486,7 @@ export class ConcordPrivateChannel {
   }
 
   private accessPlane(): { plane: ChannelAccessPlane; key: ReturnType<typeof channelAccessGroupKey> } | undefined {
+    if (this.historical || this.disposed || this.removalPending) return;
     if (!this.opts.writerChat?.receiveDelivery || !this.opts.writerChat.policy()) return;
     const material = this.rekeyMaterial();
     const plane = {
@@ -1098,6 +1498,7 @@ export class ConcordPrivateChannel {
   }
 
   private writerAuthKey(address: string): ReturnType<typeof writerGroupKey> | undefined {
+    if (this.historical || this.disposed || this.removalPending) return;
     const policy = this.opts.writerChat?.policy();
     const ledger = policy?.ledger;
     const active = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
@@ -1113,9 +1514,12 @@ export class ConcordPrivateChannel {
     return key.pk === address ? key : undefined;
   }
 
-  private readonly onWriterAuthRequired: StreamSigners["onAuthRequired"] = (ctx) => {
-    return this.signers.withTransientKey((address) => this.writerAuthKey(address))(ctx);
-  };
+  private readonly onWriterAuthRequired: StreamSigners["onAuthRequired"] = (ctx) =>
+    this.signers.withTransientKey((pk) => this.writerAuthKey(pk), (address) => {
+      if (this.disposed || this.historical || !this.leaseOpen) return false;
+      // Conflicting authority can still overturn a prepared revoke; Chat/access AUTH cannot.
+      return this.removalPending ? this.receivePlane(address)?.type === "rekey" : this.readable();
+    })(ctx);
 
   private sourceInfo(source: ChannelChatSource): PlaneInfo {
     return {
@@ -1123,90 +1527,302 @@ export class ConcordPrivateChannel {
       channelId: this.channelId,
       epoch: source.read.epoch,
       convKey: source.read.convKey,
+      readAddress: source.read.address,
+      writerEpoch: source.writer?.epoch,
+      beforeMs: source.read.beforeMs,
       ...(source.read.beforeMs === undefined ? {} : { retiredAt: Math.ceil(source.read.beforeMs / 1000) - 1 }),
     };
   }
 
-  private async retainChat(
+  private envelopeSources(info: PlaneInfo, wrap: NostrEvent): EnvelopeSource[] {
+    const base = info.type === "rekey" ? this.rekeyMaterial() : this.opts.material();
+    const roots = info.type === "rekey"
+      ? [base, ...(base.held_roots ?? []).map((root) => archiveMaterial(base, root))]
+        .filter((root) =>
+          channelRekeyGroupKey(hexToBytes(root.community_root), hexToBytes(this.channelId), info.epoch!).pk ===
+            wrap.pubkey
+        )
+      : [base];
+    return roots.map((root): EnvelopeSource => ({
+      rootId: controlPairScope(root),
+      rootEpoch: root.root_epoch,
+      controlAddress: controlKeyFor(root).pk,
+      ...(info.type === "channel"
+        ? {
+          readAddress: info.readAddress ?? wrap.pubkey,
+          readEpoch: info.epoch,
+          beforeMs: Math.min(
+            info.beforeMs ?? Infinity,
+            info.retiredAt === undefined ? Infinity : (info.retiredAt + 1) * 1000,
+          ),
+        }
+        : {}),
+    })).map((source) => source.beforeMs === Infinity ? { ...source, beforeMs: undefined } : source);
+  }
+
+  private scopedEnvelope(
     info: PlaneInfo,
     decoded: DecodedEvent,
-    late = false,
-    recheckWriter?: () => boolean,
-    beforeExpose?: () => void,
-  ): Promise<boolean> {
-    return await this.opts.retention!.retain(
-      this.opts.store,
+    wrap: NostrEvent,
+  ): ReturnType<typeof envelopeFromDecoded> | undefined {
+    const sources = this.envelopeSources(info, wrap);
+    if (!sources.length) return;
+    const expiration = info.type === "channel" ? rumorExpiration(decoded.rumor) : undefined;
+    return envelopeFromDecoded(
+      this.partition.lease.partition,
+      wrap,
       decoded,
-      info,
-      () => {
-        beforeExpose?.();
-        if (late) return;
-        try {
-          this.opts.onChannelInput?.(info, decoded);
-        } catch (error) {
-          this.log("onChannelInput threw; the input is retained anyway: %O", error);
+      {
+        ...info,
+        channelId: this.channelId,
+        readAddress: info.type === "channel" ? info.readAddress ?? wrap.pubkey : undefined,
+      },
+      sources,
+      [...getSeenRelays(wrap) ?? []].map((url) => ({ url, type: "returned" as const })),
+      expiration === undefined ? undefined : { expiresAt: expiration },
+    );
+  }
+
+  private async persistScoped(
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    wrap: NostrEvent,
+    disposition?: "history" | "held",
+    silent = false,
+    validate: () => boolean = () => true,
+  ): Promise<"stored" | "duplicate" | false> {
+    const partition = this.partition;
+    const envelope = this.scopedEnvelope(info, decoded, wrap);
+    if (!envelope) return false;
+    if (!disposition) {
+      const result = await partition.add(envelope, { priority: "authority" });
+      if (result.status !== "durable") {
+        throw new Error(`Private channel envelope persistence ${result.status}: ${result.operationId}`);
+      }
+      return "stored";
+    }
+    const [prior] = (await partition.envelopes({ wrapIds: [wrap.id] }, { limit: 1 })).rows;
+    if (!this.readable() || !validate()) return false;
+    const bans = this.plainBans;
+    const settledBans = this.plainSettledBans;
+    const hold = prior?.projection.disposition === "held" &&
+      ((this.opts.bans && !settledBans) || bans.has(decoded.author) || settledBans?.has(decoded.author));
+    const admitted = hold ? "held" : disposition;
+    const existing = new Set(prior?.sources.map(sourceKey));
+    const updates = envelope.sources.flatMap((source) => {
+      const old = prior && sourceAdmission(prior, source);
+      if (old?.disposition === "history" || old?.disposition === admitted) return [];
+      return [{
+        sourceKey: sourceKey(source),
+        disposition: admitted,
+        admittedHistory: admitted === "history" || old?.admittedHistory,
+        silent: admitted === "history" && (silent || !!prior),
+      }];
+    });
+    if (!updates.length) {
+      const result = await partition.add(envelope);
+      if (result.status !== "durable") {
+        throw new Error(`Private channel envelope persistence ${result.status}: ${result.operationId}`);
+      }
+      return "duplicate";
+    }
+    const projection = projectSources(prior, updates);
+    const expectedSourceRevision = prior
+      ? prior.sourceRevision + Number(envelope.sources.some((source) => !existing.has(sourceKey(source))))
+      : 0;
+    const result = await partition.transition({
+      put: [envelope],
+      mark: [{
+        wrapId: wrap.id,
+        expectedRevision: prior?.projection.judgmentRevision ?? 0,
+        expectedSourceRevision,
+        projection,
+      }],
+    }, {
+      stillCurrent: () =>
+        this.readable() && validate() &&
+        (prior?.projection.disposition !== "held" || admitted !== "history" ||
+          (this.plainBans === bans && this.plainSettledBans === settledBans)),
+    });
+    if (result.status !== "applied" || result.evicted.some(({ wrapId }) => wrapId === wrap.id)) return false;
+    return prior || admitted === "held" ? "duplicate" : "stored";
+  }
+
+  /** Plain channels still need silent clock promotion and expiration of durable evidence. */
+  private refreshPlainRetention(): void {
+    const partition = this.partition;
+    if (!this.started || !this.readable() || this.opts.writerChat) return;
+    this.plainDirty = true;
+    if (this.plainEffects) return;
+    const job = this.track((async () => {
+      while (this.plainDirty && this.readable()) {
+        this.plainDirty = false;
+        let next = Infinity;
+        const now = Date.now();
+        const expired = await partition.envelopes(
+          { expiresBy: Math.floor(now / 1000) },
+          { limit: 64 },
+          { planeType: "channel" },
+          { priority: "history" },
+        );
+        if (!this.readable()) return;
+        if (expired.rows.length) {
+          await partition.remove(
+            expired.rows.filter(({ rumor }) => isRumorExpired(rumor, now / 1000)).map(({ wrapId }) => wrapId),
+            { priority: "history" },
+          );
         }
-      },
-      recheckWriter,
-    );
+        const held = await partition.envelopes({}, { limit: 500 }, { planeType: "channel", disposition: "held" }, {
+          priority: "history",
+        });
+        if (!this.readable()) return;
+        const settledBans = this.plainSettledBans;
+        const promotionSettled = !this.opts.bans || settledBans !== undefined;
+        const bannedHolds = held.rows.filter(({ author }) => settledBans?.has(author)).slice(0, 64);
+        if (bannedHolds.length) {
+          await partition.transition({
+            remove: bannedHolds.map(({ wrapId }) => wrapId),
+            expectedPartitionRevision: held.revision,
+          }, {
+            priority: "history",
+            stillCurrent: () => this.readable() && this.plainSettledBans === settledBans,
+          });
+        }
+        const promote = held.rows.flatMap((row) => {
+          if (
+            !promotionSettled || this.plainBans.has(row.author) || settledBans?.has(row.author) ||
+            isRumorExpired(row.rumor, now / 1000)
+          ) {
+            return [];
+          }
+          const permitted = row.sources.filter((origin) => {
+            const read = this.readCapability(origin);
+            return read && row.ms < (read.beforeMs ?? Infinity);
+          });
+          if (!permitted.length) return [];
+          if (row.ms > now) {
+            next = Math.min(next, row.ms);
+            return [];
+          }
+          return [{
+            wrapId: row.wrapId,
+            expectedRevision: row.projection.judgmentRevision,
+            expectedSourceRevision: row.sourceRevision,
+            projection: projectSources(
+              row,
+              permitted.map((source) => ({
+                sourceKey: sourceKey(source),
+                disposition: "history",
+                admittedHistory: true,
+                silent: true,
+              })),
+            ),
+          }];
+        });
+        if (promote.length) {
+          const revision = this.leaseRevision;
+          const historical = this.historical;
+          const channel = this.activeChannelKey;
+          const bans = this.plainBans;
+          await partition.transition({ mark: promote.slice(0, 64) }, {
+            priority: "history",
+            stillCurrent: () =>
+              this.readable() && revision === this.leaseRevision && historical === this.historical &&
+              this.activeChannelKey === channel && this.plainBans === bans && this.plainSettledBans === settledBans,
+          });
+        }
+        if (this.plainTimer !== undefined) clearTimeout(this.plainTimer);
+        this.plainTimer = undefined;
+        if (this.readable() && Number.isFinite(next)) {
+          this.plainTimer = setTimeout(() => {
+            this.plainTimer = undefined;
+            this.refreshPlainRetention();
+          }, Math.max(1, next - Date.now()));
+        }
+      }
+    })());
+    this.plainEffects = job;
+    void job.catch((error) => this.backgroundFailed(error)).finally(() => {
+      this.plainEffects = undefined;
+      if (this.plainDirty) this.refreshPlainRetention();
+    });
   }
 
-  private writerChatStillStands(chat: OpenChannelChat, takeBack = false): boolean {
-    const latest = this.opts.writerChat?.policy();
-    const source = this.refreshChatSource(chat.source);
-    return !this.disposed && !!source && !!latest && judgeChannelChat(
-          { ...chat, source },
-          { ...latest.judgment, ledger: latest.ledger, takeBack },
-        ) === "standing";
+  private async retainChat(info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent, silent = false): Promise<boolean> {
+    if (!this.readable() || isRumorExpired(decoded.rumor) || decoded.ms > Date.now() + 3_600_000) return false;
+    const validate = () =>
+      this.writerReadKeys(true).some((read) =>
+        read.address === (info.readAddress ?? wrap.pubkey) && read.epoch === info.epoch &&
+        decoded.ms < (read.beforeMs ?? Infinity)
+      );
+    if (!validate()) return false;
+    if (wrap.kind === EPHEMERAL_GIFT_WRAP_KIND) {
+      if (this.plainBans.has(decoded.author) || this.plainSettledBans?.has(decoded.author)) return false;
+      this.ephemeralInput.next({ info, decoded });
+      return true;
+    }
+    if (TIMED_CHAT.has(decoded.rumor.kind) && decoded.ms > Date.now()) {
+      const authorBanned = () =>
+        this.plainBans.has(decoded.author) || this.plainSettledBans?.has(decoded.author) === true;
+      if (authorBanned()) return false;
+      await this.persistScoped(
+        info,
+        decoded,
+        wrap,
+        "held",
+        false,
+        () => !authorBanned() && validate(),
+      );
+      return false;
+    }
+    const retained = await this.persistScoped(info, decoded, wrap, "history", silent, validate);
+    if (!retained || !this.readable() || !validate() || isRumorExpired(decoded.rumor)) return false;
+    if (retained !== "duplicate") {
+      if (!silent) this.notifyRetainedInput(info, decoded);
+      await this.notifyDurableInput(wrap.id);
+    }
+    return true;
   }
 
-  private async retainWriterChat(chat: OpenChannelChat, late = false): Promise<void> {
-    const id = chat.event.rumor.id;
-    await this.writerProvenance?.record(chat);
-    if (!this.writerChatStillStands(chat)) return;
-    this.updateWriterDisplayPolicy(false);
-    const wasApproved = this.writerDisplayApproved.has(id);
-    let addedApproval = false;
-    const retained = await this.retainChat(
-      this.sourceInfo(chat.source),
-      chat.event,
-      late,
-      () => this.writerChatStillStands(chat),
-      () => {
-        addedApproval = this.approveWriterDisplay(chat);
-      },
-    );
-    if (!retained && !wasApproved) this.writerDisplayApproved.delete(id);
-    if (retained && addedApproval) this.notifyWriterVisibility();
-  }
-
-  private async acceptWriterInput(wrap: NostrEvent | undefined, chat: OpenChannelChat): Promise<void> {
-    if (this.disposed) return;
-    const policy = this.opts.writerChat?.policy();
-    if (!policy) return;
-    const judgment = { ...policy.judgment, ledger: policy.ledger };
-    this.noteWriterPost(chat, judgment);
-    const verdict = judgeChannelChat(chat, judgment);
-    if (verdict === "standing") {
-      const info = this.sourceInfo(chat.source);
-      if (wrap) addWrap(this.opts.eventStore, wrap, info);
-      await this.retainWriterChat(chat);
-    } else if (wrap && (verdict === "held" || verdict === "future")) {
-      this.heldWriterChat.ingest(wrap, chat.source, judgment);
-      if (verdict === "future") this.scheduleWriterFuture(chat.event.ms - judgment.nowMs);
+  private notifyRetainedInput(info: PlaneInfo, decoded: DecodedEvent): void {
+    try {
+      this.opts.onChannelInput?.(info, decoded);
+    } catch (error) {
+      this.log("onChannelInput threw; the input is retained anyway: %O", error);
     }
   }
 
-  private scheduleWriterFuture(delay: number): void {
-    const due = Date.now() + Math.max(1, delay);
-    if (this.writerFutureAt !== undefined && this.writerFutureAt <= due) return;
-    if (this.writerFuture !== undefined) clearTimeout(this.writerFuture);
-    this.writerFutureAt = due;
-    this.writerFuture = setTimeout(() => {
-      this.writerFuture = undefined;
-      this.writerFutureAt = undefined;
-      void this.queueWriter(() => this.rejudgeHeldWriterInputs()).catch((cause) => this.backgroundFailed(cause));
-    }, Math.max(1, delay));
+  private async notifyDurableInput(wrapId: string): Promise<void> {
+    if (!this.opts.onDurableChannelEnvelope || !this.readable()) return;
+    try {
+      const [row] = (await this.partition.envelopes(
+        { wrapIds: [wrapId] },
+        { limit: 1 },
+        { planeType: "channel", disposition: "history" },
+      )).rows;
+      if (row && this.readable() && this.visibleReadOrigin(row)) this.opts.onDurableChannelEnvelope(row);
+    } catch (error) {
+      if (this.readable()) this.backgroundFailed(error);
+    }
+  }
+
+  private async acceptWriterInput(wrap: NostrEvent | undefined, chat: OpenChannelChat): Promise<void> {
+    if (!this.readable() || !wrap || chat.event.ms >= (chat.source.read.beforeMs ?? Infinity)) return;
+    const policy = this.opts.writerChat?.policy();
+    const access = this.opts.writerChat?.scopedAccess;
+    if (!access) return;
+    const info = this.sourceInfo(chat.source);
+    if (policy) this.noteWriterPost(chat, { ...policy.judgment, ledger: policy.ledger });
+    if (wrap.kind === EPHEMERAL_GIFT_WRAP_KIND) {
+      if (access.allowsTransient(this.channelId, chat)) this.ephemeralInput.next({ info, decoded: chat.event });
+      return;
+    }
+    const envelope = this.scopedEnvelope(info, chat.event, wrap);
+    if (!envelope) return;
+    const outcome = await access.admit(envelope, this.partition.lease);
+    if (outcome === "retry") throw new Error("Private writer evidence admission incomplete; retry required");
+    if (outcome === "history" && this.readable()) this.notifyRetainedInput(info, chat.event);
+    if (outcome === "history" || outcome === "silent") await this.notifyDurableInput(wrap.id);
   }
 
   private refreshChatSource(prior: ChannelChatSource): ChannelChatSource | undefined {
@@ -1219,174 +1835,11 @@ export class ConcordPrivateChannel {
     return { ...prior, read: { ...read, beforeMs: Number.isFinite(beforeMs) ? beforeMs : undefined } };
   }
 
-  private async refetchWriterInput(id: string, source: ChannelChatSource): Promise<NostrEvent | undefined> {
-    const author = source.writer?.writer ?? source.read.address;
-    const event = this.opts.eventStore.getEvent(id);
-    if (event && openChannelChat(event, source)) return event;
-    if (this.cancellation.signal.aborted || !this.opts.pool.request) return;
-    try {
-      return await this.schedule("history", (signal) =>
-        firstValueFrom(
-          this.opts.pool.request(this.transport(), { ids: [id], authors: [author], kinds: [GIFT_WRAP_KIND] }, {
-            waitForAuth: this.signers.get(author) || this.writerAuthKey(author) ? [author] : [],
-            onAuthRequired: this.onWriterAuthRequired,
-          }).pipe(
-            filter((wrap) => wrap.id === id && openChannelChat(wrap, source) !== undefined),
-            takeUntil(fromEvent(signal, "abort")),
-            timeout({ first: 4000 }),
-          ),
-          { defaultValue: undefined },
-        ));
-    } catch {
-      // Missing, failed or incomplete fetches leave the take-back owed until a later read.
-      return undefined;
-    }
-  }
-
-  private startWriterReview(): void {
-    if (!this.writerProvenance || !this.writerTakeBackScope()) return;
-    this.writerReviewDirty = true;
-    if (this.writerReview) return;
-    const run = async () => {
-      await this.writerFenceHydration;
-      while (this.writerReviewDirty && !this.disposed) {
-        this.writerReviewDirty = false;
-        await this.rejudgeRetainedWriterInputs();
-      }
-    };
-    const review = run();
-    this.writerReview = review;
-    void this.track(review).catch((cause) => this.backgroundFailed(cause)).finally(() => {
-      if (this.writerReview === review) this.writerReview = undefined;
-      if (this.writerReviewDirty && !this.disposed) this.startWriterReview();
-    });
-  }
-
-  private async rejudgeRetainedWriterInputs(): Promise<void> {
-    const policy = this.opts.writerChat?.policy();
-    const index = this.writerProvenance;
-    const scope = this.writerTakeBackScope();
-    const currentAuthority = () => !!scope && this.writerTakeBackScope() === scope;
-    if (!policy || !index || !scope || policy.ledger === "unavailable") return;
-    const prior = this.writerLedger;
-    const cutoff = Math.min(
-      this.writerReviewFrom ?? Infinity,
-      this.writerReviewStarted ? Infinity : this.writerDisplayFrom ?? Infinity,
-      writerTakeBackFrom(
-        prior === "unavailable" ? undefined : prior,
-        policy.ledger,
-      ) ?? Infinity,
-    );
-    let owed: number | undefined;
-    const controller = this.cancellation.signal;
-    for await (const origins of index.scan(0, controller)) {
-      if (!currentAuthority() || controller.aborted) return;
-      const { id, author, ms } = origins[0];
-      if (author === this.opts.pubkey || (!(ms >= cutoff) && !origins.some(({ writerAddress }) => writerAddress))) {
-        continue;
-      }
-      if (!await this.opts.store.getEvent(id)) continue;
-      if (!currentAuthority()) return;
-      let unresolved = false;
-      let standing: OpenChannelChat | undefined;
-      const verified: { wrap: NostrEvent; chat: OpenChannelChat }[] = [];
-      for (const origin of origins) {
-        const held = this.writerReadKeys(true).find((key) =>
-          key.address === origin.readAddress && key.epoch === origin.readEpoch
-        );
-        const source = held && writerChatOriginSource(origin, { channelId: this.channelId, read: held });
-        const wrap = source && await this.refetchWriterInput(origin.wrapId, source);
-        if (!currentAuthority()) return;
-        const currentSource = source && this.refreshChatSource(source);
-        const chat = wrap && currentSource && openChannelChat(wrap, currentSource);
-        const current = this.opts.writerChat?.policy();
-        if (!chat || !wrap || !sameWriterChatOrigin(origin, chat) || !current || current.ledger === "unavailable") {
-          unresolved = true;
-          continue;
-        }
-        const judgment = { ...current.judgment, ledger: current.ledger, takeBack: true };
-        this.noteWriterPost(chat, judgment);
-        const verdict = judgeChannelChat(chat, judgment);
-        if (verdict === "standing") {
-          standing = chat;
-          break;
-        }
-        verified.push({ wrap, chat });
-      }
-      if (standing) {
-        if (this.writerChatStillStands(standing, true) && this.approveWriterDisplay(standing)) {
-          this.notifyWriterVisibility();
-        }
-        continue;
-      }
-      if (unresolved || !verified.length) {
-        if (ms >= cutoff) owed = Math.min(owed ?? Infinity, cutoff);
-        continue;
-      }
-      await this.queueWriter(async () => {
-        const latestOrigins = await index.read(id);
-        if (
-          !currentAuthority() || latestOrigins.length !== origins.length ||
-          latestOrigins.some((origin, i) => origin.wrapId !== origins[i].wrapId)
-        ) return;
-        const canRemove = (): boolean => {
-          const current = this.opts.writerChat?.policy();
-          if (!currentAuthority() || !current || current.ledger === "unavailable") return false;
-          const today = { ...current.judgment, ledger: current.ledger, takeBack: true };
-          let toHold: { wrap: NostrEvent; source: ChannelChatSource } | undefined;
-          for (const known of verified) {
-            const source = this.refreshChatSource(known.chat.source);
-            if (!source) return false;
-            const verdict = judgeChannelChat({ ...known.chat, source }, today);
-            if (verdict === "standing") return false;
-            if (verdict === "held") toHold ??= { wrap: known.wrap, source };
-          }
-          if (toHold) {
-            const held = this.heldWriterChat.ingest(toHold.wrap, toHold.source, today);
-            if (held.verdict !== "held" || !held.retained) return false;
-          }
-          return currentAuthority();
-        };
-        const admitted = () => {
-          this.writerDisplayApproved.delete(id);
-          this.notifyWriterVisibility();
-        };
-        const retention = this.opts.retention!;
-        if (retention.removeWriterInput) {
-          if (!await retention.removeWriterInput(this.opts.store, id, canRemove, admitted) && ms >= cutoff) {
-            owed = Math.min(owed ?? Infinity, cutoff);
-          }
-        } else if (this.opts.store instanceof RumorStore && canRemove()) {
-          this.opts.store.remove(id);
-          admitted();
-        }
-      });
-    }
-    if (currentAuthority() && !controller.aborted) {
-      this.writerLedger = policy.ledger;
-      this.writerReviewStarted = true;
-      this.writerReviewFrom = owed;
-    }
-  }
-
-  private async rejudgeHeldWriterInputs(): Promise<void> {
-    const latest = this.opts.writerChat?.policy();
-    if (!latest || this.disposed) return;
-    const judgment = { ...latest.judgment, ledger: latest.ledger };
-    for (
-      const chat of this.heldWriterChat.rejudge(this.channelId, judgment, (prior) => this.refreshChatSource(prior))
-    ) {
-      if (this.disposed) return;
-      await this.retainWriterChat(chat, true);
-    }
-    const nextFuture = this.heldWriterChat.nextFuture(this.channelId, judgment.nowMs);
-    if (nextFuture !== undefined) this.scheduleWriterFuture(nextFuture - judgment.nowMs);
-  }
-
   /** Sends a decoded rumor to its destination: chat into the store after the CORD-03 §3
    *  channel/epoch binding check, rekeys into the rotation coordinator. */
-  private async route(info: PlaneInfo, decoded: DecodedEvent): Promise<void> {
-    if (this.disposed) return;
+  private async route(info: PlaneInfo, decoded: DecodedEvent, incoming?: NostrEvent): Promise<void> {
+    if (info.type === "rekey" && this.incomingRekeys.delete(decoded.wrapId)) this.rotation.notify();
+    if (this.disposed || !this.leaseOpen) return;
     // Jobs retain their own plane snapshots. A superseded fork may finish
     // decrypting, but may not repopulate a capability the engine no longer holds.
     const currentInfo = decoded.wrapAuthor && this.receivePlane(decoded.wrapAuthor);
@@ -1399,12 +1852,14 @@ export class ConcordPrivateChannel {
       decoded.rumor.created_at > currentInfo.retiredAt
     ) return;
     if (info.type === "channel") {
+      if (this.removalPending) return;
       // CORD-03 §3: drop any rumor whose channel/epoch binding doesn't match the
       // key that opened it.
       if (!checkChatBinding(decoded.rumor.tags, this.channelId, info.epoch ?? this.channelKey.epoch)) return;
       if (decoded.rumor.tags.some(([name]) => name === "wepoch")) return;
+      const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
+      if (decoded.ms > Date.now() + 3_600_000) return; // CORD-02 §5 / CORD-03 §3.
       if (this.opts.writerChat) {
-        const wrap = this.opts.eventStore.getEvent(decoded.wrapId);
         const guard = currentInfo.retiredAt;
         const source: ChannelChatSource = {
           channelId: this.channelId,
@@ -1420,29 +1875,178 @@ export class ConcordPrivateChannel {
           await this.queueWriter(async () => {
             const read = this.refreshChatSource(chat.source);
             if (!read) return;
-            const bound = { ...chat, source: read };
-            if (this.opts.writerChat?.policy()) await this.acceptWriterInput(wrap, bound);
-            else {
-              await this.writerProvenance?.record(bound);
-              if (this.opts.writerChat?.policy()) await this.acceptWriterInput(wrap, bound);
-              else if (!this.disposed) await this.retainChat(currentInfo, decoded);
-            }
+            await this.acceptWriterInput(wrap, { ...chat, source: read });
           });
-        } else if (!this.opts.writerChat.policy()) await this.retainChat(currentInfo, decoded);
-      } else await this.retainChat(currentInfo, decoded);
+        }
+      } else if (wrap) await this.retainChat(currentInfo, decoded, wrap);
     } else if (info.type === "rekey") {
-      if (!this.rekeyEvents.has(decoded.wrapId)) this.rekeyRevision++;
-      this.rekeyEvents.set(decoded.wrapId, decoded);
-      this.rotation.notify();
+      if (this.historical || (incoming && incoming.kind !== GIFT_WRAP_KIND)) return;
+      const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
+      if (!wrap || wrap.kind !== GIFT_WRAP_KIND || !this.boundForwardRekey(decoded)) return;
+      const origins = this.envelopeSources(currentInfo, wrap);
+      this.pendingRekeys++;
+      this.rekeyRevision++;
+      try {
+        if (!await this.persistScoped(currentInfo, decoded, wrap)) return;
+        if (!this.disposed && !this.historical && this.receivePlane(decoded.wrapAuthor!)?.type === "rekey") {
+          this.noteRekey(decoded, origins);
+        }
+      } catch (error) {
+        this.rekeyExhausted = true;
+        throw error;
+      } finally {
+        this.pendingRekeys--;
+        this.rekeyRevision++;
+        this.rotation.notify();
+      }
     }
+  }
+
+  private boundForwardRekey(decoded: DecodedEvent): boolean {
+    if (!this.activeChannelKey) return false;
+    const epoch = BigInt(this.activeChannelKey.epoch);
+    const parsed = parseRekeyResult(decoded);
+    return parsed.kind === "parsed" && parsed.value.scopeIdHex === this.channelId.toLowerCase() &&
+      parsed.value.newEpoch === epoch + 1n &&
+      checkContinuity(parsed.value, epoch, hexToBytes(this.activeChannelKey.key)).ok;
+  }
+
+  /** Already-verified competing evidence must fence irreversible actions before it reaches the write queue. */
+  private noteIncomingRekey(info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent): void {
+    if (
+      wrap.kind !== GIFT_WRAP_KIND || info.type !== "rekey" || !decoded.wrapAuthor ||
+      this.disposed || this.historical ||
+      this.incomingRekeys.has(decoded.wrapId) ||
+      !this.boundForwardRekey(decoded)
+    ) return;
+    const prior = this.rekeyProvenance.get(decoded.wrapId);
+    if (prior && this.envelopeSources(info, wrap).every(({ rootId }) => prior.has(rootId))) return;
+    if (this.incomingRekeys.size >= 128) {
+      this.rekeyExhausted = true;
+      this.rekeyRevision++;
+      this.backgroundFailed(new Error("Private Rekey admission coverage is incomplete"));
+      return;
+    }
+    this.incomingRekeys.set(decoded.wrapId, decoded.wrapAuthor);
+    this.rekeyRevision++;
+  }
+
+  private noteRekey(decoded: DecodedEvent, sources: readonly EnvelopeSource[]): void {
+    const roots = new Set(this.rekeyProvenance.get(decoded.wrapId));
+    const before = roots.size;
+    for (const { rootId } of sources) roots.add(rootId);
+    if (roots.size === before) return;
+    if (roots.size > 64) {
+      this.rekeyExhausted = true;
+      this.rekeyRevision++;
+      throw new Error("Private Rekey source limit reached; authority incomplete");
+    }
+    if (!this.rekeyEvents.has(decoded.wrapId)) {
+      const size = new TextEncoder().encode(JSON.stringify(decoded)).byteLength;
+      if (this.rekeyEvents.size >= PRIVATE_REKEY_LIMIT || size > PRIVATE_REKEY_BYTES - this.rekeyBytes) {
+        this.rekeyExhausted = true;
+        this.rekeyRevision++;
+        throw new Error("Private Rekey evidence limit reached; authority incomplete");
+      }
+      this.rekeySizes.set(decoded.wrapId, size);
+      this.rekeyBytes += size;
+    }
+    this.rekeyProvenance.set(decoded.wrapId, roots);
+    this.rekeyRevision++;
+    this.rekeyEvents.set(decoded.wrapId, decoded);
+    this.rotation.notify();
+  }
+
+  /** Replay only exact, currently accepted authority sources, within the resident rekey budget. */
+  private restoreRekeys(): Promise<void> {
+    const partition = this.partition;
+    if (this.historical || this.disposed) return Promise.resolve();
+    const key = this.channelKey;
+    const sources = this.rekeySources(key);
+    const authority = this.rekeyAuthorityCoordinate();
+    const coordinate = JSON.stringify([
+      this.channelCoordinate(key),
+      authority,
+      [...sources].sort(),
+    ]);
+    const stillCurrent = () =>
+      !this.disposed && !this.historical && key === this.channelKey &&
+      authority === this.rekeyAuthorityCoordinate();
+    if (this.rekeyHydration) {
+      return this.rekeyHydration.coordinate === coordinate
+        ? this.rekeyHydration.job
+        : this.rekeyHydration.job.then(() => this.restoreRekeys());
+    }
+    const job = this.track((async () => {
+      for (const address of sources) {
+        let cursor: string | undefined;
+        let restarts = 0;
+        for (;;) {
+          if (!stillCurrent()) return;
+          try {
+            const page = await partition.envelopes(
+              { wrapAddress: address },
+              { limit: 64, cursor },
+              { planeType: "rekey" },
+              { priority: "authority" },
+            );
+            cursor = page.cursor;
+            for (const row of page.rows) {
+              if (!stillCurrent()) return;
+              const info = this.receivePlane(row.wrapAddress);
+              if (info?.type !== "rekey") continue;
+              const current = this.envelopeSources(info, row.wrap);
+              if (row.sources.some((source) => current.some((allowed) => allowed.rootId === source.rootId))) {
+                this.noteRekey(decodedFromEnvelope(row), row.sources);
+              }
+            }
+            if (!cursor) break;
+          } catch (error) {
+            if (!(error instanceof StaleEnvelopeCursorError) || restarts++ >= 3) throw error;
+            cursor = undefined;
+            continue;
+          }
+        }
+      }
+    })());
+    this.rekeyHydration = { coordinate, job };
+    void job.catch(() => {
+      if (stillCurrent()) this.rekeyExhausted = true;
+    }).finally(() => {
+      if (this.rekeyHydration?.job === job) {
+        this.rekeyHydration = undefined;
+        this.rotation.notify();
+      }
+    }).catch(() => {});
+    return job;
   }
 
   private rekeyMaterial(): JoinMaterial {
     return this.opts.authorityMaterial?.() ?? this.opts.material();
   }
 
+  private rekeyAuthorityCoordinate(material = this.rekeyMaterial()): string {
+    const ancestors = (material.held_roots ?? []).flatMap((held) => {
+      try {
+        return [controlPairScope(archiveMaterial(material, held))];
+      } catch {
+        return [];
+      }
+    });
+    return JSON.stringify([controlPairScope(material), ...new Set(ancestors.sort())]);
+  }
+
   private rekeySources(key: ChannelKey, material = this.rekeyMaterial()): Set<string> {
     return new Set(deriveChannelKeys(material, key).nextRekey.map(({ key }) => key.pk));
+  }
+
+  private relevantRekeys(key: ChannelKey, material = this.rekeyMaterial()): DecodedEvent[] {
+    const sources = this.rekeySources(key, material);
+    const authority = new Set<string>(JSON.parse(this.rekeyAuthorityCoordinate(material)));
+    return [...this.rekeyEvents.values()].filter(({ wrapId, wrapAuthor }) =>
+      wrapAuthor && sources.has(wrapAuthor) &&
+      [...this.rekeyProvenance.get(wrapId) ?? []].some((rootId) => authority.has(rootId))
+    );
   }
 
   private sameRekeySources(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -1451,16 +2055,11 @@ export class ConcordPrivateChannel {
 
   /** Read capability and authority are deliberately separate for an archived root. */
   private receivePlane(author: string): PlaneInfo | undefined {
+    if (this.historical || this.disposed) return;
     const readable = deriveChannelKeys(this.opts.material(), this.channelKey).planes.get(author);
     if (readable?.type === "channel") return readable;
     const authority = deriveChannelKeys(this.rekeyMaterial(), this.channelKey).planes.get(author);
     return authority?.type === "rekey" ? authority : undefined;
-  }
-
-  /** Install the synchronous source fence before epoch notifications; sweep writes drain independently. */
-  private installRetirement(keys: ChannelKeys): void {
-    if (!this.opts.retention) return;
-    void this.track(this.opts.retention.install(keys.planes)).catch((cause) => this.backgroundFailed(cause));
   }
 
   /** The merged transport target for this channel: `opts.relays` unioned with
@@ -1478,7 +2077,7 @@ export class ConcordPrivateChannel {
     signal = this.cancellation.signal,
     relays = this.transport(),
     material = this.opts.material(),
-  ): ChannelSyncContext {
+  ): ChannelSyncContext & StreamSyncContext {
     return {
       pool: this.opts.pool,
       signers: this.signers,
@@ -1490,11 +2089,15 @@ export class ConcordPrivateChannel {
       isAuthorized: this.opts.isAuthorized,
       canRemoveSelf: this.opts.canRemoveSelf,
       verifyVac: this.opts.verifyVac,
-      route: (info, decoded) => {
-        if (signal.aborted || this.disposed) return;
-        return this.route(info, decoded);
+      onRouteAdmission: (info, decoded, wrap) => this.noteIncomingRekey(info, decoded, wrap),
+      route: (info, decoded, _report, wrap) => {
+        if (signal.aborted || this.disposed) {
+          if (this.incomingRekeys.delete(decoded.wrapId)) this.rotation.notify();
+          return;
+        }
+        return this.route(info, decoded, wrap);
       },
-      onAuthRequired: this.signers.onAuthRequired,
+      onAuthRequired: this.onWriterAuthRequired,
       alive: () => !this.disposed && !signal.aborted,
       onCancel: (cancel) => {
         signal.addEventListener("abort", cancel, { once: true });
@@ -1513,13 +2116,16 @@ export class ConcordPrivateChannel {
    *  next-epoch rekey addresses. Re-derives keys first, since the community root may have
    *  moved since the last call. */
   private openLive(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.historical) return;
     this.keys = deriveChannelKeys(this.opts.material(), this.channelKey);
-    this.installRetirement(this.keys);
     const rekeys = deriveChannelKeys(this.rekeyMaterial(), this.channelKey).nextRekey;
+    const rekeyAuthors = new Set(rekeys.map(({ key }) => key.pk));
+    for (const [id, author] of this.incomingRekeys) {
+      if (!rekeyAuthors.has(author)) this.incomingRekeys.delete(id);
+    }
     if (
       this.authorityRead &&
-      !this.sameRekeySources(this.authorityRead.sources, new Set(rekeys.map(({ key }) => key.pk)))
+      !this.sameRekeySources(this.authorityRead.sources, rekeyAuthors)
     ) this.authorityRead.controller.abort();
     const ledger = this.opts.writerChat?.policy()?.ledger;
     const active = ledger && ledger !== "unavailable" && ledger.activeWriter?.root === this.rekeyMaterial().root_epoch
@@ -1568,7 +2174,7 @@ export class ConcordPrivateChannel {
 
   /** Distinct read capability passes for writer (same address across independent private read epochs). */
   private startWriterReads(): void {
-    if (!this.started || this.disposed || !this.opts.writerChat) return;
+    if (!this.started || this.disposed || this.historical || this.removalPending || !this.opts.writerChat) return;
     const policy = this.opts.writerChat.policy();
     const ledger = policy?.ledger;
     const history = this.opts.historySync !== "off";
@@ -1619,9 +2225,9 @@ export class ConcordPrivateChannel {
             streamAuthorBatch(
               {
                 ...context(signal),
-                route: async (_info, decoded) => {
+                route: async (_info, decoded, _report, incoming) => {
                   if (signal.aborted || this.accessPlane()?.key.pk !== access.key.pk) return;
-                  const wrap = this.opts.eventStore.getEvent(decoded.wrapId);
+                  const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
                   const opened = wrap && openChannelAccess(wrap, access.plane);
                   if (opened) await this.opts.writerChat?.receiveDelivery?.(opened);
                 },
@@ -1678,9 +2284,9 @@ export class ConcordPrivateChannel {
             streamAuthorBatch(
               {
                 ...context(signal),
-                route: async (_info, decoded) => {
+                route: async (_info, decoded, _report, incoming) => {
                   if (signal.aborted) return;
-                  const wrap = this.opts.eventStore.getEvent(decoded.wrapId);
+                  const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
                   const expected = decoded.wrapAuthor ? sources.get(decoded.wrapAuthor) : undefined;
                   if (!expected) return;
                   await this.queueWriter(async () => {
@@ -1716,13 +2322,21 @@ export class ConcordPrivateChannel {
   /** Folds the retained rekey events into an adopt / removed / none decision. Total by
    *  construction — unusable candidates come back as diagnostics, never as throws. */
   private async readRotation(): Promise<ChannelRekeyOutcome> {
+    if (
+      this.historical || this.rekeyExhausted || this.disposed || this.pendingRekeys || this.rekeyHydration ||
+      this.incomingRekeys.size
+    ) {
+      return { kind: "none" };
+    }
     const revision = this.authorityRevision;
     const rekeyRevision = this.rekeyRevision;
     const key = this.channelKey;
-    const sources = this.rekeySources(key);
+    const material = this.rekeyMaterial();
+    const authority = this.rekeyAuthorityCoordinate(material);
+    const sources = this.rekeySources(key, material);
     const outcome = await readChannelRekey(
       key,
-      [...this.rekeyEvents.values()].filter((decoded) => decoded.wrapAuthor && sources.has(decoded.wrapAuthor)),
+      this.relevantRekeys(key, material),
       this.opts.isAuthorized,
       this.opts.pubkey,
       this.opts.signer,
@@ -1732,6 +2346,7 @@ export class ConcordPrivateChannel {
     if (this.disposed) return { kind: "none" };
     if (
       revision !== this.authorityRevision || rekeyRevision !== this.rekeyRevision || key !== this.channelKey ||
+      authority !== this.rekeyAuthorityCoordinate() ||
       !this.sameRekeySources(sources, this.rekeySources(key))
     ) {
       return this.readRotation();
@@ -1782,7 +2397,7 @@ export class ConcordPrivateChannel {
   }
 
   private startMessageJobs(): void {
-    if (this.disposed || this.cancellation.signal.aborted) return;
+    if (this.disposed || this.historical || this.cancellation.signal.aborted) return;
     const prior = this.currentJobKey;
     const moved = prior !== undefined && this.channelCoordinate(prior) !== this.channelCoordinate(this.channelKey);
     // One cancelled predecessor may drain alongside the newly accepted tip.
@@ -1845,7 +2460,7 @@ export class ConcordPrivateChannel {
           if (this.currentJob !== job) return;
           this.currentJob = undefined;
           if (
-            !this.disposed && !this.cancellation.signal.aborted &&
+            !this.disposed && !this.historical && !this.cancellation.signal.aborted &&
             (lifetime !== this.cancellation || this.channelCoordinate(key) !== this.channelCoordinate(this.channelKey))
           ) {
             this.startMessageJobs();
@@ -1854,6 +2469,52 @@ export class ConcordPrivateChannel {
       this.currentJob = this.track(job);
     }
     this.startHistoryWorker();
+  }
+
+  /** A regular live-wrap gap is recoverable by the exact read capability; ephemeral gaps are not. */
+  private noteMessageGap(author: string): void {
+    if (!this.readable() || this.historical || this.cancellation.signal.aborted) return;
+    const current = this.channelKey;
+    const keys = this.keys;
+    const capability = keys.current.pk === author
+      ? current
+      : current.held?.find((entry) =>
+        deriveChannelKeys(this.opts.material(), { ...current, ...entry, held: [] }).current.pk === author
+      );
+    if (!capability) return;
+    if (!this.messageGaps.has(author) && this.messageGaps.size >= 16) return;
+    this.messageGaps.set(author, { id: current.id, name: current.name, epoch: capability.epoch, key: capability.key });
+    if (this.gapWorker) return;
+    const lifetime = this.cancellation.signal;
+    const task = this.track((async () => {
+      while (this.readable() && !this.historical && !lifetime.aborted) {
+        const gap = this.messageGaps.entries().next().value;
+        if (!gap) break;
+        const [address, retry] = gap;
+        await this.liveReceiver.drain();
+        this.messageGaps.delete(address);
+        if (!this.readable() || this.historical || lifetime.aborted || !this.holdsChannelCapability(retry)) continue;
+        try {
+          const plane = this.receivePlane(address);
+          const batch = await this.schedule(
+            "current",
+            (signal) => syncChannelMessages(this.syncContext(signal), retry, plane?.retiredAt),
+            lifetime,
+          );
+          if (!batch.cancelled && !batch.complete) {
+            this.backgroundFailed(new Error("Private live gap remains incomplete"));
+          }
+        } catch (error) {
+          if (!lifetime.aborted) this.backgroundFailed(error);
+        }
+      }
+    })());
+    this.gapWorker = task;
+    void task.finally(() => {
+      if (this.gapWorker === task) this.gapWorker = undefined;
+      const next = this.messageGaps.keys().next().value;
+      if (next) this.noteMessageGap(next);
+    }).catch(() => {});
   }
 
   private channelCoordinate(key: ChannelKey): string {
@@ -1868,7 +2529,7 @@ export class ConcordPrivateChannel {
 
   /** A single producer owns both optional backward reads and admitted-current continuations. */
   private startHistoryWorker(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.historical) return;
     if (this.historySnapshot !== this.channelKey) {
       this.historySnapshot = this.channelKey;
       this.historyRemaining = this.opts.historySync === "off" ? [] : [...(this.channelKey.held ?? [])]
@@ -1945,8 +2606,8 @@ export class ConcordPrivateChannel {
     })()).finally(() => {
       if (this.historyWorker !== worker) return;
       this.historyWorker = undefined;
-      this.historySyncing$.next(false);
-      if (!this.cancellation.signal.aborted) this.startHistoryWorker();
+      if (!this.archivedRead) this.historySyncing$.next(false);
+      if (!this.historical && !this.cancellation.signal.aborted) this.startHistoryWorker();
     });
     this.historyWorker = worker;
     void worker.catch((cause) => this.backgroundFailed(cause));
@@ -1957,9 +2618,10 @@ export class ConcordPrivateChannel {
   }
 
   private reconcileForward(relays?: string[]): Promise<void> {
+    if (this.historical || this.disposed) return Promise.resolve();
     if (this.authorityJob) return this.authorityJob;
     this.authorityJob = (async () => {
-      while (!this.disposed && !this.cancellation.signal.aborted) {
+      while (!this.disposed && !this.historical && !this.cancellation.signal.aborted) {
         const key = this.channelKey;
         const material = this.rekeyMaterial();
         const sources = this.rekeySources(key, material);
@@ -1977,19 +2639,21 @@ export class ConcordPrivateChannel {
           this.authorityRead = undefined;
         }
         await this.rotation.idle();
-        if (key === this.channelKey && this.sameRekeySources(sources, this.rekeySources(key))) return;
+        if (
+          this.historical || this.disposed ||
+          (key === this.channelKey && this.sameRekeySources(sources, this.rekeySources(key)))
+        ) return;
       }
     })().finally(() => this.authorityJob = undefined);
     return this.authorityJob;
   }
 
-  /** Handles a rekey that excluded us: report `"removed"`, tear down, then notify the
-   *  parent. Already-synced history stays readable; only new traffic stops decoding. */
+  /** Install verified removal and fence private reads immediately; the owner erases the generation. */
   private handleRemoved(): void {
     const id = this.channelId;
     this.log("channel removed id=%s", id.slice(0, 8));
     this.phase$.next("removed");
-    this.dispose();
+    this.fenceAccess();
     this.opts.onRemoved?.(id);
   }
 }

@@ -7,7 +7,7 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { BehaviorSubject, filter, firstValueFrom, type Observable } from "rxjs";
+import { BehaviorSubject, filter, firstValueFrom, type Observable, take } from "rxjs";
 
 import type { StreamSigners } from "../runtime/auth.ts";
 import {
@@ -23,12 +23,19 @@ import { foldControl, isDissolution } from "../../helpers/control.ts";
 import { resolveEditionPin } from "../../helpers/editions.ts";
 import { readEditionWire } from "../../helpers/edition-wire.ts";
 import { editionBinding, epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
-import { groupRotations, parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
+import { parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { hasMalformedMs } from "../../helpers/stream.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
-import { streamAuthorBatch } from "./sync-stream.ts";
+import {
+  proofWireSize,
+  streamAuthorBatch,
+  type StreamBatch,
+  type StreamRouteOutcome,
+  type StreamSyncContext,
+} from "./sync-stream.ts";
 import type { SyncScheduler } from "./scheduler.ts";
+import { observeRotationSigner } from "./rotation-observation.ts";
 import { foldMembers, snapshotAuthorities } from "../../helpers/guestbook.ts";
 import { refoundAuthority, resolveStanding, vacVerifier } from "../../helpers/permissions.ts";
 import { shouldAdoptRotation } from "../administration/rotation.ts";
@@ -126,7 +133,12 @@ export interface SyncContext {
   relays: string[];
   /** Route one decoded plane event into its plane's RumorStore (the community applies
    *  the CORD-03 channel binding). */
-  route: (info: PlaneInfo, decoded: DecodedEvent) => void | Promise<void>;
+  route: (
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    report?: (outcome: StreamRouteOutcome) => void,
+    wrap?: NostrEvent,
+  ) => void | Promise<void>;
   /** The scope's own reactive auth handler — invoked by the relay when it
    *  refuses THIS operation, never called by the walk itself (D-01). Threaded
    *  into every loader request beside `waitForAuth` so the relay can answer its
@@ -198,6 +210,8 @@ interface SyncAttempt {
   requested: Set<string>;
 }
 
+const MAX_CURRENT_EVIDENCE = 4096;
+
 function newAttempt(ctx: SyncContext, material: JoinMaterial): SyncAttempt {
   const sameCommunity = !ctx.controlVerification || ctx.controlVerification.communityId === material.community_id;
   return {
@@ -238,7 +252,7 @@ export interface AuthorityEpochOptions {
   /** Engine-owned incoming transport, which can outlive the epoch it started on. */
   incoming?: {
     track: (work: Promise<unknown>, retire: () => void) => void;
-    route: (info: PlaneInfo, event: DecodedEvent) => void | Promise<void>;
+    route: StreamSyncContext["route"];
     usable: () => void;
     advancing?: (handoff: () => void) => void;
     alive?: () => boolean;
@@ -265,9 +279,9 @@ export interface AuthorityEpochOptions {
 }
 
 /**
- * CORD-06 §§2–3: independently prove each complete, owner-signed generation
- * on the exact predecessor, then choose the lowest delivered root, not the
- * latest timestamp. A retained pair can never substitute for this delivery.
+ * CORD-06 §§2–3: a positive owner-signed opening does not require the full
+ * chunk set. Rank the lowest delivered root across exact predecessor proofs,
+ * not the latest timestamp. A retained pair never substitutes for an opening.
  */
 export async function readIncomingOwnerSuccessor(
   keys: ConcordKeys,
@@ -297,11 +311,9 @@ export async function readIncomingOwnerSuccessor(
       parsed.scopeIdHex !== ROOT_SCOPE_HEX || parsed.newEpoch !== nextEpoch ||
       parsed.prevEpoch !== heldEpoch || parsed.prevCommit !== commitment
     ) continue;
-    if (parsed.rotator !== owner) {
-      // A bound delegated contender must go through the ordinary authority path.
-      if (parsed.vac) return { kind: "none" };
-      continue;
-    }
+    // CORD-04 §5: a parked delegated citation does not invalidate a
+    // separately proven owner opening. Keep the wire for adjacent reevaluation.
+    if (parsed.rotator !== owner) continue;
     if (event.rumor.tags.some((tag) => tag[0] === "vac")) continue;
     const generation = generations.get(parsed.ms) ?? [];
     generation.push({ event, parsed });
@@ -313,18 +325,13 @@ export async function readIncomingOwnerSuccessor(
   };
   const delivered: Extract<RekeyOutcome, { kind: "adopt" }>[] = [];
   for (const [, generation] of [...generations.entries()].sort(([a], [b]) => b - a)) {
-    const idsByIndex = new Map<number, string>();
     const ciphers = new Set<string>();
-    const sets = groupRotations(generation.map(({ parsed }) => parsed));
-    if (sets.length !== 1 || !sets[0].complete) continue;
-    const consistent = generation.every(({ event, parsed }) => {
-      const existing = idsByIndex.get(parsed.chunkIndex);
-      if (existing && existing !== event.rumor.id) return false;
-      idsByIndex.set(parsed.chunkIndex, event.rumor.id);
+    for (const { parsed } of generation) {
+      // CORD-06 §2: different signed chunks at one index still contribute
+      // blobs; contradictory ciphertexts at our own locator cannot be ranked.
       for (const blob of parsed.blobs) if (blob.locator === locator) ciphers.add(blob.wrapped);
-      return true;
-    });
-    if (!consistent || ciphers.size > 1) return { kind: "none" };
+    }
+    if (ciphers.size > 1) return { kind: "none" };
     if (ciphers.size !== 1) continue;
     const outcome = await readRekey(
       exact,
@@ -418,9 +425,10 @@ async function incomingOwnerSuccessor(
 interface IncomingCoreOptions {
   scheduler?: SyncScheduler;
   track: NonNullable<AuthorityEpochOptions["incoming"]>["track"];
-  route: (info: PlaneInfo, event: DecodedEvent) => Promise<void>;
+  route: StreamSyncContext["route"];
   onCleanRelay: (pendingPeers: boolean) => void;
   onAdmitted?: (info: PlaneInfo, event: DecodedEvent) => void;
+  onReplayDrained?: () => void;
 }
 
 /**
@@ -431,8 +439,8 @@ export function incomingCore(
   ctx: SyncContext,
   keys: ConcordKeys,
   authors: string[],
-  { scheduler, track, route, onCleanRelay, onAdmitted }: IncomingCoreOptions,
-): { settled: Promise<void>; handoff: () => void } {
+  { scheduler, track, route, onCleanRelay, onAdmitted, onReplayDrained }: IncomingCoreOptions,
+): { settled: Promise<void>; handoff: () => void; retire: () => void } {
   const controller = new AbortController();
   const retire = () => controller.abort();
   const cleanup = ctx.onCancel?.(retire);
@@ -453,8 +461,12 @@ export function incomingCore(
       },
       authors,
       keys.planes,
-      { maxPending: 512 },
-      { onCleanRelay, onAdmitted },
+      {
+        maxPending: 512,
+        requireAcknowledgment: true,
+        proof: { select: () => true, maxScannedPerRelay: MAX_CURRENT_EVIDENCE, replay: true },
+      },
+      { onCleanRelay, onAdmitted, onReplayDrained },
     );
     if (
       !batch.cancelled && ctx.alive?.() !== false &&
@@ -477,16 +489,104 @@ export function incomingCore(
     }
   })().finally(cleanup);
   track(settled, retire);
-  return { settled, handoff };
+  return { settled, handoff, retire };
 }
 
 /** An exact dependency is a synchronization request, never a waiver of authority (CORD-04 §1/§5). */
 function matchesControlEvidence(event: DecodedEvent, pending: ControlPendingEvidence, binding: string): boolean {
-  const wire = readEditionWire(event, binding);
+  return matchesControlWire(readEditionWire(event, binding), pending);
+}
+
+function matchesControlWire(wire: ReturnType<typeof readEditionWire>, pending: ControlPendingEvidence): boolean {
   return !!wire && wire.version !== 0 && wire.eid === pending.eid.toLowerCase() &&
     (pending.version !== undefined || pending.hash !== undefined) &&
     (pending.version === undefined || pending.version === wire.version) &&
     (pending.hash === undefined || pending.hash.toLowerCase() === wire.hash);
+}
+
+const MAX_CONTROL_PROOF_BYTES = 16 * 1024 * 1024;
+
+/** Bounded historical Control dependency read; exact owner proofs may end it before relay completion. */
+export async function streamControlDependencies(
+  ctx: SyncContext,
+  material: JoinMaterial,
+  authors: readonly string[],
+  planes: ReadonlyMap<string, PlaneInfo>,
+  requests: readonly ControlPendingEvidence[],
+  onEvidence: (info: PlaneInfo, event: DecodedEvent, wire: NostrEvent) => Promise<boolean>,
+  scheduler?: SyncScheduler,
+): Promise<StreamBatch> {
+  const binding = editionBinding(hexToBytes(material.community_id));
+  const remaining = new Set(requests);
+  const controller = new AbortController();
+  let satisfied = false;
+  let proofBytes = 0;
+  const retire = () => controller.abort();
+  const detach = ctx.onCancel?.(retire);
+  const run = () =>
+    streamAuthorBatch(
+      {
+        ...ctx,
+        alive: () => !controller.signal.aborted && ctx.alive?.() !== false,
+        onCancel: (stop) => {
+          controller.signal.addEventListener("abort", stop, { once: true });
+          if (controller.signal.aborted) stop();
+          return () => controller.signal.removeEventListener("abort", stop);
+        },
+        route: async (info, event, report, wire) => {
+          if (!wire || (controller.signal.aborted && !satisfied) || ctx.alive?.() === false) return;
+          // Each decoded proof contains the signed seal and the parsed rumor.
+          // Charge both using a UTF-8 upper bound before sharing them with the fold.
+          proofBytes += 3 * (JSON.stringify(event.rumor).length + JSON.stringify(event.seal ?? null).length);
+          if (proofBytes > MAX_CONTROL_PROOF_BYTES) {
+            throw new Error("Control dependency proof byte budget exceeded; no absence decision");
+          }
+          if (!await onEvidence(info, event, wire)) {
+            report?.("rejected");
+            return;
+          }
+          report?.("retained");
+          // A legacy hash omits the signer, and a delegated edition still needs
+          // authority resolved by the fold. Do not stop discovery on those alone.
+          if (event.author !== material.owner) return;
+          const edition = readEditionWire(event, binding);
+          for (const pending of remaining) {
+            if (pending.hash !== undefined && matchesControlWire(edition, pending)) {
+              remaining.delete(pending);
+            }
+          }
+          if (!remaining.size) {
+            satisfied = true;
+            retire();
+          }
+        },
+      },
+      [...authors],
+      planes,
+      {
+        proof: {
+          select: (event) => {
+            const edition = readEditionWire(event, binding);
+            for (const pending of requests) {
+              if (matchesControlWire(edition, pending)) return true;
+            }
+            return false;
+          },
+          maxScannedPerRelay: MAX_CURRENT_EVIDENCE,
+        },
+      },
+    );
+  try {
+    return scheduler
+      ? await (await scheduler.schedule("authority", (signal) => {
+        signal.addEventListener("abort", retire, { once: true });
+        if (signal.aborted) retire();
+        return run().finally(() => signal.removeEventListener("abort", retire));
+      }, controller.signal)).result
+      : await run();
+  } finally {
+    detach?.();
+  }
 }
 
 /**
@@ -505,6 +605,9 @@ export async function syncAuthorityEpoch(
   prior?: ConcordKeys,
   options: AuthorityEpochOptions = {},
 ): Promise<EpochResult> {
+  if (options.incoming && (ctx.controlHistory?.length ?? 0) > MAX_CURRENT_EVIDENCE) {
+    throw new Error("Current Control evidence budget exceeded");
+  }
   return syncEpochWithAttempt(ctx, material, prior, false, newAttempt(ctx, material), undefined, options);
 }
 
@@ -518,10 +621,12 @@ async function syncEpochWithAttempt(
   authority?: AuthorityEpochOptions,
 ): Promise<EpochResult> {
   let rumors = 0;
-  const emit = async (info: PlaneInfo, d: DecodedEvent) => {
+  const emit = async (info: PlaneInfo, d: DecodedEvent, wrap?: NostrEvent) => {
     if (authority?.incoming?.alive?.() === false) return;
-    await ctx.route(info, d);
+    let outcome: StreamRouteOutcome | undefined;
+    await ctx.route(info, d, (reported) => outcome = reported, wrap);
     rumors++;
+    return outcome;
   };
 
   // 1. Derive with no channels yet; register the core planes. Registration only
@@ -555,33 +660,64 @@ async function syncEpochWithAttempt(
     let settled = false;
     let revision = 0;
     let pendingRekeys = 0;
+    let replayDrained = false;
+    let evidenceOverflow = false;
+    let chargedBytes = 0;
+    let liveRekeyBytes = 0;
+    const charged = new Set<string>();
     const changes = new BehaviorSubject(0);
     const seenRekeys = new Set<string>();
     const rememberRekey = (event: DecodedEvent) => {
-      if (seenRekeys.has(event.rumor.id)) return false;
-      seenRekeys.add(event.rumor.id);
+      if (seenRekeys.has(event.wrapId)) return false;
+      // Live authenticated deliveries can arrive independently of the finite
+      // proof stream. Bound their retained decoded footprint too.
+      liveRekeyBytes += event.seal ? 3 * (proofWireSize(event.seal) ?? Infinity) : 3 * event.rumor.content.length;
+      if (seenRekeys.size >= MAX_CURRENT_EVIDENCE || liveRekeyBytes > MAX_CONTROL_PROOF_BYTES) {
+        evidenceOverflow = true;
+        return false;
+      }
+      seenRekeys.add(event.wrapId);
       rekey.push(event);
       return true;
     };
     const live = incoming.liveRekeys?.subscribe((event) => {
-      if (accepting && event.wrapAuthor === keys.nextBaseRekey.key.pk && rememberRekey(event)) {
-        changes.next(++revision);
+      if (accepting && event.wrapAuthor === keys.nextBaseRekey.key.pk) {
+        if (rememberRekey(event) || evidenceOverflow) changes.next(++revision);
       }
     });
     const run = incomingCore(ctx, keys, coreAuthors, {
       scheduler: authority.transportScheduler,
       track: incoming.track,
-      route: async (info, event) => {
-        if (accepting) {
-          if (info.type === "control") retainControl(attempt, event, keys.control.pk);
-          else if (info.type === "rekey") rememberRekey(event);
-        }
-        await incoming.route(info, event);
-        if (!accepting) return;
-        rumors++;
-        if (info.type === "rekey") {
-          pendingRekeys--;
-          changes.next(++revision);
+      route: async (info, event, report, wrap) => {
+        let outcome: StreamRouteOutcome | undefined;
+        try {
+          await incoming.route(info, event, (reported) => {
+            outcome = reported;
+            report?.(reported);
+          }, wrap);
+          if (!accepting || outcome !== "retained") return;
+          rumors++;
+          if (wrap && !charged.has(wrap.id)) {
+            chargedBytes += proofWireSize(wrap) ?? Infinity;
+            if (charged.size >= MAX_CURRENT_EVIDENCE || chargedBytes > MAX_CONTROL_PROOF_BYTES) {
+              evidenceOverflow = true;
+              changes.next(++revision);
+              return;
+            }
+            charged.add(wrap.id);
+          }
+          if (info.type === "control") {
+            const id = event.author + ":" + event.rumor.id;
+            if (attempt.history.size >= MAX_CURRENT_EVIDENCE && !attempt.history.has(id)) {
+              evidenceOverflow = true;
+              changes.next(++revision);
+            } else retainControl(attempt, event, keys.control.pk);
+          } else if (info.type === "rekey") rememberRekey(event);
+        } finally {
+          if (accepting && info.type === "rekey") {
+            pendingRekeys--;
+            changes.next(++revision);
+          }
         }
       },
       onCleanRelay: (pendingPeers) => {
@@ -594,11 +730,19 @@ async function syncEpochWithAttempt(
       },
       onAdmitted: (info) => {
         if (!accepting) return;
-        if (info.type === "dissolved") tombstone = true;
+        if (info.type === "dissolved") {
+          tombstone = true;
+          changes.next(++revision);
+        }
         if (info.type === "rekey") {
           pendingRekeys++;
-          revision++;
+          changes.next(++revision);
         }
+      },
+      onReplayDrained: () => {
+        if (!accepting) return;
+        replayDrained = true;
+        changes.next(++revision);
       },
     });
     const terminal = run.settled.finally(() => {
@@ -612,15 +756,27 @@ async function syncEpochWithAttempt(
         const routed = await firstValueFrom(changes.pipe(filter((value) => value > checked)));
         if (settled || tombstone || ctx.alive?.() === false || incoming.alive?.() === false) break;
         checked = routed;
-        if (pendingRekeys === 0 && routed === revision) {
+        if (evidenceOverflow) {
+          run.retire();
+          break;
+        }
+        if (replayDrained && pendingRekeys === 0 && routed === revision) {
+          const scope = new AbortController();
+          const changed = changes.pipe(filter((value) => value > routed), take(1)).subscribe(() => scope.abort());
+          const detach = ctx.onCancel?.(() => scope.abort());
           const early = await incomingOwnerSuccessor(
-            ctx,
+            { ...ctx, signer: observeRotationSigner(ctx.signer, scope.signal) },
             keys,
             rekey,
             attempt.history,
             attempt.verification,
-            () => !tombstone && incoming.alive?.() !== false && pendingRekeys === 0 && routed === revision,
-          );
+            () =>
+              !tombstone && !evidenceOverflow && incoming.alive?.() !== false && pendingRekeys === 0 &&
+              routed === revision,
+          ).finally(() => {
+            detach?.();
+            changed.unsubscribe();
+          });
           if (early) {
             incoming.advancing?.(run.handoff);
             return { ...early, rumors };
@@ -628,6 +784,9 @@ async function syncEpochWithAttempt(
         }
       }
       await terminal;
+      if (evidenceOverflow && !tombstone && ctx.alive?.() !== false && incoming.alive?.() !== false) {
+        throw new Error("Current authority evidence budget exceeded; no absence decision");
+      }
       if (tombstone || ctx.alive?.() === false || incoming.alive?.() === false) {
         return { epoch: epochMaterial.root_epoch, keys, transition: "dissolved", rumors };
       }
@@ -652,7 +811,7 @@ async function syncEpochWithAttempt(
       if (info?.type !== "dissolved") continue;
       const decoded = coreBatch.decode(event, info);
       if (!decoded || !isDissolution(decoded.rumor, epochMaterial)) continue;
-      await emit(info, decoded);
+      await emit(info, decoded, event);
       return { epoch: epochMaterial.root_epoch, keys, transition: "dissolved", rumors };
     }
 
@@ -683,7 +842,7 @@ async function syncEpochWithAttempt(
       else if (info.type === "dissolved") dissolved.push(d);
       else if (info.type === "rekey") rekey.push(d);
       else continue;
-      await emit(info, d);
+      await emit(info, d, ev);
     }
     // D-05 litmus: this MUST fire even when coreFetched.length === 0 — a zero-event
     // sync must read `fetched=0`, distinct from an arrived-but-undecryptable sync.
@@ -770,21 +929,56 @@ async function syncEpochWithAttempt(
       needed.add(author);
     }
   }
-  if (needed.size && ctx.alive?.() !== false && authority?.incoming?.alive?.() !== false) {
+  let dependencyCoverage: StreamBatch | undefined;
+  if (authority && needed.size && ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
+    const binding = editionBinding(hexToBytes(epochMaterial.community_id));
+    const unresolved = requests.filter((pending) =>
+      ![...attempt.history.values()].some((event) => matchesControlEvidence(event, pending, binding))
+    );
+    if (unresolved.length) {
+      const alive = () => ctx.alive?.() !== false && authority.incoming?.alive?.() !== false;
+      dependencyCoverage = await streamControlDependencies(
+        {
+          ...ctx,
+          alive,
+          onCancel: (stop) => {
+            const detach = ctx.onCancel?.(stop);
+            const detachCoordinate = authority.incoming?.onCoordinateLost?.(stop);
+            return () => {
+              detach?.();
+              detachCoordinate?.();
+            };
+          },
+        },
+        epochMaterial,
+        [...needed],
+        attempt.held,
+        unresolved,
+        async (info, event, wrap) => {
+          const id = event.author + ":" + event.rumor.id;
+          const known = attempt.history.has(id);
+          if (!known && attempt.history.size >= MAX_CURRENT_EVIDENCE) {
+            throw new Error("Current Control evidence budget exceeded; no absence decision");
+          }
+          const outcome = await emit(info, event, wrap);
+          if (!alive() || (outcome !== "retained" && (authority.incoming || outcome !== undefined))) return false;
+          if (!known) {
+            retainControl(attempt, event, keys.control.pk);
+            control.push(event);
+          }
+          return true;
+        },
+        authority.transportScheduler,
+      );
+    }
+  } else if (needed.size && ctx.alive?.() !== false) {
     // Outer wraps contain no eid/ev/hash tags. Author filters are hints;
     // verify every returned signature and bind it to this exact held plane.
     const batch = await syncAuthorBatch(
-      authority?.incoming?.alive
-        ? {
-          ...ctx,
-          alive: () => ctx.alive?.() !== false && authority.incoming?.alive?.() !== false,
-          onCancel: authority.incoming.onCoordinateLost,
-        }
-        : ctx,
+      ctx,
       [...needed],
       attempt.held,
       undefined,
-      authority?.transportScheduler,
     );
     for (const event of batch.events) {
       if (ctx.alive?.() === false) break;
@@ -796,7 +990,7 @@ async function syncEpochWithAttempt(
       if (attempt.history.has(id)) continue;
       retainControl(attempt, decoded, keys.control.pk);
       control.push(decoded);
-      await emit(info, decoded);
+      await emit(info, decoded, event);
     }
   }
   if (authority?.resolveControlEvidence && ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
@@ -812,10 +1006,31 @@ async function syncEpochWithAttempt(
         if (!unresolved.some((pending) => matchesControlEvidence(event, pending, binding))) continue;
         const id = event.author + ":" + event.rumor.id;
         if (attempt.history.has(id)) continue;
+        if (attempt.history.size >= MAX_CURRENT_EVIDENCE) {
+          throw new Error("Current Control evidence budget exceeded; no absence decision");
+        }
         retainControl(attempt, event, keys.control.pk);
         control.push(event);
         await emit(info, event);
       }
+    }
+  }
+  if (
+    dependencyCoverage && !dependencyCoverage.cancelled && !dependencyCoverage.complete &&
+    ctx.alive?.() !== false && authority?.incoming?.alive?.() !== false
+  ) {
+    const binding = editionBinding(hexToBytes(epochMaterial.community_id));
+    if (
+      requests.some((pending) =>
+        pending.hash === undefined ||
+        ![...attempt.history.values()].some((event) =>
+          event.author === epochMaterial.owner && matchesControlEvidence(event, pending, binding)
+        )
+      )
+    ) {
+      throw new Error("Control dependency synchronization incomplete; no absence decision", {
+        cause: dependencyCoverage.relays,
+      });
     }
   }
   state0 = foldControl([...attempt.history.values()], epochMaterial, attempt.verification);
@@ -861,7 +1076,7 @@ async function syncEpochWithAttempt(
       }
       channelDecodedCount++;
       channelDecoded.push(d);
-      await emit(info, d);
+      await emit(info, d, ev);
     }
     // D-05 litmus: always-on, even for zero fetched public-channel wraps.
     ctx.logger(
@@ -1100,7 +1315,7 @@ export async function syncEpochs(ctx: SyncContext, material: JoinMaterial): Prom
       if (ctx.alive?.() === false) break;
       const info = tipKeys.planes.get(event.pubkey)!;
       const decoded = batch.decode(event, info);
-      if (decoded) await ctx.route(info, decoded);
+      if (decoded) await ctx.route(info, decoded, undefined, event);
     }
   }
 
