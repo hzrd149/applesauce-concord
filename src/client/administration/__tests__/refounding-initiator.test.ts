@@ -19,7 +19,7 @@ import { type JoinMaterial, PERM, type RumorTemplate, VSK } from "../../../types
 import type { ConcordDiagnostic } from "../../runtime/diagnostics.ts";
 import type { SnapshotIdentity } from "../../state/membership-projections.ts";
 import type { EnvelopeChange, EnvelopeSource } from "../../storage/envelopes/database.ts";
-import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
+import { envelopeFromDecoded, sourceKey } from "../../storage/envelopes/evidence.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
 import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
 import { memoryStorage } from "../../storage/key-value/memory.ts";
@@ -569,6 +569,119 @@ it("a durable pending save remains retryable on proof churn but blocks a verifie
       }
     } finally {
       parked.open();
+      initiator.dispose();
+      await initiator.idle();
+    }
+  }
+});
+
+it("coalesces concurrent Control probes without sharing invalidation across operations", async () => {
+  const f = await fixture();
+  const { keys } = f.current();
+  const source = historyEnvelopeSource(keys, keys.control.pk, keys.planes.get(keys.control.pk)!);
+  for (const invalidation of ["insertion", "disposal"] as const) {
+    const entered = gate();
+    const release = gate();
+    const owner = new AbortController();
+    const changes$ = new Subject<EnvelopeChange>();
+    let park = false;
+    let probes = 0;
+    const port = createRefoundingProofPort({
+      changes$,
+      envelopes: async (query, scope) => {
+        if (park && scope.partition === "control" && query.wrapIds?.length === 0) {
+          probes++;
+          entered.open();
+          await release.promise;
+        }
+        return { rows: [], revision: 0 };
+      },
+    });
+    const proof = port.open(owner.signal);
+    const other = port.open(new AbortController().signal);
+    try {
+      await proof.watchControl([keys]);
+      await other.watchControl([keys]);
+      park = true;
+      const results = Promise.allSettled([proof.revalidateControl(), proof.revalidateControl()]);
+      await entered.promise;
+      expect(probes).toBe(1);
+      if (invalidation === "insertion") {
+        changes$.next({
+          type: "inserted",
+          partition: "control",
+          wrapIds: ["new"],
+          wrapAddress: keys.control.pk,
+          sourceKeys: [sourceKey(source)],
+        });
+      } else owner.abort(new Error("closed first operation"));
+      release.open();
+      expect((await results).map((result) => result.status)).toEqual(["rejected", "rejected"]);
+      if (invalidation === "disposal") {
+        park = false;
+        await other.revalidateControl();
+        expect(other.signal.aborted).toBe(false);
+      }
+    } finally {
+      release.open();
+      proof.close();
+      other.close();
+    }
+  }
+});
+
+it("captures the refolded local Control view and cancels before a parked load on disposal", async () => {
+  for (const cancelled of [false, true]) {
+    const f = await fixture();
+    const { keys, state } = f.current();
+    const entered = gate();
+    const release = gate();
+    const initiator = new RefoundingInitiator({
+      ...f.options,
+      authority: {
+        ...f.options.authority,
+        waitHydrated: async (signal) => {
+          entered.open();
+          await release.promise;
+          signal.throwIfAborted();
+        },
+      },
+    });
+    const operation = initiator.refound({ keep: [] });
+    try {
+      await entered.promise;
+      expect(f.sent).toEqual([]);
+      if (cancelled) {
+        const error = expect(operation).rejects.toThrow("community disposed");
+        initiator.dispose();
+        await error;
+        await initiator.idle();
+        expect(f.sent).toEqual([]);
+        expect(await f.store.load()).toBeNull();
+      } else {
+        const { wrap } = await wrapForTarget(
+          keys,
+          { plane: "control" },
+          f.signer,
+          await EditionFactory.create({
+            vsk: VSK.ROLE,
+            eid: "ff".repeat(32),
+            version: 1,
+            content: '{"name":"locally refolded","position":5,"permissions":"2","scope":{"kind":"server"}}',
+          }),
+          { plaintext: true },
+        );
+        await f.retain(keys, wrap);
+        f.wires.push(wrap);
+        f.install(keys);
+        expect(f.current().state).not.toBe(state);
+        expect(f.current().state.roles.some(({ name }) => name === "locally refolded")).toBe(true);
+        release.open();
+        await operation;
+        expect(f.current().state.roles.some(({ name }) => name === "locally refolded")).toBe(true);
+      }
+    } finally {
+      release.open();
       initiator.dispose();
       await initiator.idle();
     }

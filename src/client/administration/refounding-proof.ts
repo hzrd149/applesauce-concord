@@ -120,6 +120,7 @@ class EnvelopeRefoundingProof implements RefoundingProof {
     routes: Map<string, ControlRoute>;
     allow: ReadonlySet<string>;
     stamps: Map<string, ControlStamp>;
+    validating?: Promise<void>;
   };
   private winnerAddress?: string;
   private winnerSource?: string;
@@ -225,7 +226,14 @@ class EnvelopeRefoundingProof implements RefoundingProof {
     const watch = this.controlWatch;
     if (!watch) return;
     try {
-      await this.readControlStamps(watch);
+      // Up to eight publication slots can reach the same preflight concurrently.
+      // Share the bounded in-flight probe instead of creating eight scans that
+      // compete with each other's newly admitted compaction receipts.
+      const validation = watch.validating ??= this.readControlStamps(watch).finally(() => {
+        watch.validating = undefined;
+      });
+      await validation;
+      this.assertCurrent();
     } catch (cause) {
       // A suspended or failed adapter read is not proof of changed authority;
       // it leaves the signed pending operation retryable.
@@ -243,7 +251,7 @@ class EnvelopeRefoundingProof implements RefoundingProof {
   private async readControlStamps(watch: NonNullable<EnvelopeRefoundingProof["controlWatch"]>): Promise<void> {
     const budget = { rows: CONTROL_ROWS, bytes: CONTROL_BYTES, pages: CONTROL_ROWS };
     partitionLoop: for (const partition of CONTROL_PARTITIONS) {
-      for (let attempt = 0; attempt < 4; attempt++) {
+      for (let attempt = 0; attempt < 8; attempt++) {
         const revision = await this.revision(partition);
         const previous = watch.stamps.get(partition);
         if (revision === previous?.revision) continue partitionLoop;

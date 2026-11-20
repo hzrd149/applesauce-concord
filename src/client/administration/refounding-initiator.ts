@@ -92,7 +92,7 @@ export interface RefoundingInitiatorOptions {
   readonly authority: {
     ready(): Promise<void>;
     assertActive(): void;
-    assertHydrated?(): void;
+    waitHydrated?(signal: AbortSignal): Promise<void>;
     current(): RefoundingView;
     /** Verify/cache just these two Control coordinates and route authenticated Dissolution first. */
     restoreControl(current: ConcordKeys, prior: ConcordKeys, alive: () => boolean, signal: AbortSignal): Promise<void>;
@@ -386,6 +386,13 @@ export class RefoundingInitiator {
     );
   }
 
+  private async waitHydrated(proof: RefoundingProof): Promise<void> {
+    const wait = this.options.authority.waitHydrated;
+    if (wait) await this.wait(wait(proof.signal), proof.signal);
+    this.assertActive();
+    proof.assertCurrent();
+  }
+
   private preparationView(state: CommunityState, proof: RefoundingProof): PreparationView {
     const { keys } = this.view;
     return {
@@ -547,6 +554,7 @@ export class RefoundingInitiator {
   /** Prepare, persist, and advance a single operation without changing its signed artifacts. */
   private async prepare(request: RefoundingRequest, proof: RefoundingProof): Promise<RefoundingResult> {
     const { actor, signer, rekeySigner, store, authority, publisher, ledger } = this.options;
+    await this.waitHydrated(proof);
     const initial = this.view;
     const initialMaterial = initial.keys.material;
     assertBaseRotationSupported(initialMaterial);
@@ -585,10 +593,9 @@ export class RefoundingInitiator {
     const exactSuccessor = stored && isPreparedSuccessor(stored, this.material);
     const immediate = stored && storedRefoundingRefusal(stored, this.preparationView(now.state, proof));
     if (!immediate) {
-      if (!exactSuccessor) authority.assertHydrated?.();
       await this.watchControl(proof, stored ?? undefined);
-      if (!exactSuccessor) authority.assertHydrated?.();
-      await this.loadControl(proof, now.state, !!stored);
+      if (!exactSuccessor) await this.waitHydrated(proof);
+      await this.loadControl(proof, this.view.state, !!stored);
     }
     if (stored && isCompletedRefounding(stored, this.material)) {
       let same = false;
@@ -851,6 +858,7 @@ export class RefoundingInitiator {
           !isPreparedSuccessor(pending, this.material)
         ) throw new Error("refounding adoption superseded");
       }
+      await this.waitHydrated(proof);
       pending = await store.updateStage(pending, "adopted", {}, assertCurrent);
     }
     if (pending.stage === "adopted") {
@@ -937,9 +945,8 @@ export class RefoundingInitiator {
     };
     try {
       assertCurrent();
-      authority.assertHydrated?.();
       await this.watchControl(proof);
-      authority.assertHydrated?.();
+      await this.waitHydrated(proof);
       assertCurrent();
       // Reopen the actual signed winning evidence at the parent's continuity point. Epoch/root alone is not proof.
       const priorMaterial = acceptedPredecessor(this.material);
