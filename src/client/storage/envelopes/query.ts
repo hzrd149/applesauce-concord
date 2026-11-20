@@ -5,6 +5,7 @@ import {
   type EnvelopeFilters,
   type EnvelopeQuery,
   type EnvelopeScope,
+  type EnvelopeSource,
   type Page,
   StaleEnvelopeCursorError,
   type StoredEnvelope,
@@ -99,6 +100,11 @@ export function cursor(binding: string, revision: number, key: Key, state?: unkn
   return JSON.stringify({ binding, revision, key, state });
 }
 
+function hasAcceptedSource(envelope: StoredEnvelope, sources: readonly EnvelopeSource[]): boolean {
+  const keys = new Set(sources.map(sourceKey));
+  return envelope.sources.some((source) => keys.has(sourceKey(source)));
+}
+
 /** Match verified envelope metadata, not mutable or inferred plane authority. */
 export function matchesScope(envelope: StoredEnvelope, scope: EnvelopeScope): boolean {
   return envelope.partition === scope.partition &&
@@ -107,7 +113,8 @@ export function matchesScope(envelope: StoredEnvelope, scope: EnvelopeScope): bo
     (scope.epoch === undefined || envelope.plane.epoch === scope.epoch) &&
     (scope.disposition === undefined || envelope.projection.disposition === scope.disposition) &&
     (scope.hasHeldSource === undefined || scope.hasHeldSource === hasHeldSource(envelope)) &&
-    (!scope.source || envelope.sources.some((source) => sourceKey(source) === sourceKey(scope.source!)));
+    (!scope.source || envelope.sources.some((source) => sourceKey(source) === sourceKey(scope.source!))) &&
+    (!scope.sources || hasAcceptedSource(envelope, scope.sources));
 }
 
 /** Scope an envelope for per-source repair independently of actual retained-hold accounting. */

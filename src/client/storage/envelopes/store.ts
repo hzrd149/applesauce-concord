@@ -103,6 +103,10 @@ export type EnvelopeHydration =
 export interface EnvelopeEvidenceView {
   rows: Envelope[];
   hydration: EnvelopeHydration;
+  /** Local row revision; unchanged when just hydration changes. */
+  rowsRevision?: number;
+  /** Only an intermediate page of the first durable refill, never a write or invalidation. */
+  coldPage?: true;
 }
 
 interface ViewOptions {
@@ -127,6 +131,8 @@ const evidenceKeys = new WeakMap<Envelope, string>();
 interface ViewState {
   rows: ViewRow[];
   hydration: EnvelopeHydration;
+  rowsRevision: number;
+  coldPage?: true;
 }
 
 interface View {
@@ -136,6 +142,7 @@ interface View {
   refs: number;
   revision: number;
   destructiveRevision: number;
+  firstRefill: boolean;
   dirty: boolean;
   running: boolean;
   base: ViewRow[];
@@ -200,6 +207,11 @@ function sameRow(a: ViewRow, b: ViewRow): boolean {
   if (a === b) return true;
   if ("rumor" in a && "rumor" in b) {
     if (a.wrapId !== b.wrapId || readKey(a) !== readKey(b) || a.relays.length !== b.relays.length) return false;
+    if (
+      a.sources.some((source) =>
+        !b.sources.some((other) => sourceKey(source) === sourceKey(other) && source.beforeMs === other.beforeMs)
+      )
+    ) return false;
     return a.relays.every((relay) => b.relays.some((other) => relay.url === other.url && relay.type === other.type));
   }
   return !("rumor" in a) && !("rumor" in b) && a.id === b.id;
@@ -717,17 +729,20 @@ export class ConcordEnvelopeStore {
       if (!view) {
         if (this.views.size >= this.maxViews) {
           const exhausted: EnvelopeHydration = { status: "incomplete", reason: "budget" };
-          subscriber.next(hydration === "snapshot" ? { rows: [], hydration: exhausted } : hydration ? exhausted : []);
+          subscriber.next(
+            hydration === "snapshot" ? { rows: [], hydration: exhausted, rowsRevision: 0 } : hydration ? exhausted : [],
+          );
           subscriber.complete();
           return;
         }
         view = {
           opts,
-          state: new BehaviorSubject<ViewState>({ rows: [], hydration: { status: "provisional" } }),
+          state: new BehaviorSubject<ViewState>({ rows: [], hydration: { status: "provisional" }, rowsRevision: 0 }),
           controller: new AbortController(),
           refs: 0,
           revision: 0,
           destructiveRevision: 0,
+          firstRefill: true,
           dirty: false,
           running: false,
           base: [],
@@ -751,7 +766,7 @@ export class ConcordEnvelopeStore {
             // snapshot or let an observer mutate the cache behind its byte accounting.
             subscriber.next(
               hydration === "snapshot"
-                ? { rows: structuredClone(value.rows), hydration: value.hydration }
+                ? { ...value, rows: structuredClone(value.rows) }
                 : hydration
                 ? next
                 : structuredClone(next),
@@ -789,7 +804,7 @@ export class ConcordEnvelopeStore {
       : this.rowFor(view, entry.row);
   }
 
-  private emit(view: View): void {
+  private emit(view: View, coldPage = false): void {
     if (view.controller.signal.aborted || this.disposed) return;
     let pending = false;
     let unknown = [...this.unknownWrites.values()].some((partition) => partition === view.opts.scope.partition);
@@ -802,8 +817,9 @@ export class ConcordEnvelopeStore {
       rows.push(row);
     }
     const result = collectRows(view.opts, rows);
-    const previous = view.state.value.rows;
-    const stable = result.rows.length === previous.length && result.rows.every((row, i) => sameRow(row, previous[i]));
+    const previous = view.state.value;
+    const stable = result.rows.length === previous.rows.length &&
+      result.rows.every((row, i) => sameRow(row, previous.rows[i]));
     const lost = view.writeLossOverflow || view.writeLosses.size > 0;
     const hydration: EnvelopeHydration = unknown
       ? { status: "incomplete", reason: "write" }
@@ -812,8 +828,14 @@ export class ConcordEnvelopeStore {
       : pending && view.hydration.status === "ready"
       ? { status: "provisional" }
       : view.hydration;
-    if (!stable || hydration !== view.state.value.hydration) {
-      view.state.next({ rows: stable ? previous : result.rows, hydration });
+    const cold = coldPage && !stable && !pending && !unknown && !lost && hydration.status === "provisional";
+    if (!stable || hydration !== previous.hydration) {
+      view.state.next({
+        rows: stable ? previous.rows : result.rows,
+        rowsRevision: stable ? previous.rowsRevision : previous.rowsRevision + 1,
+        hydration,
+        ...(cold ? { coldPage: true } : {}),
+      });
     }
   }
 
@@ -860,6 +882,13 @@ export class ConcordEnvelopeStore {
     }
     for (const view of this.views.values()) {
       if (!applies(view.opts.scope.partition)) continue;
+      // Exact source hints accompany content insertion or new sources. Scope-less mutations,
+      // generation changes and unknown outcomes still invalidate conservatively.
+      const selected = view.opts.scope.sources;
+      if (
+        selected && change.type === "inserted" && change.sourceKeys &&
+        !selected.some((source) => change.sourceKeys!.includes(sourceKey(source)))
+      ) continue;
       if (
         change.type === "reset" || change.type === "removed" ||
         (change.type === "updated" && view.opts.scope.disposition)
@@ -926,7 +955,7 @@ export class ConcordEnvelopeStore {
             // Keep such head updates provisional and retry, but never merge an old
             // read across a removal, scoped disposition change, or generation reset.
             view.base = collectRows(opts, [...rows, ...view.base]).rows;
-            this.emit(view);
+            this.emit(view, view.firstRefill && opts.mode === "evidence" && version === view.revision && !!cursor);
             if (version !== view.revision) break;
             if (overflow || !cursor || (opts.mode === "window" && rows.length >= opts.limit)) {
               complete = !overflow && (!cursor || opts.mode === "window");
@@ -935,6 +964,7 @@ export class ConcordEnvelopeStore {
             }
           }
           if (version === view.revision) {
+            view.firstRefill = false;
             if (complete || overflow) view.base = rows;
             view.hydration = complete
               ? { status: "ready", revision }
@@ -945,6 +975,7 @@ export class ConcordEnvelopeStore {
           if (signal.aborted || this.disposed) return;
           if (error instanceof StaleEnvelopeCursorError && restarts < 2) view.dirty = true;
           else if (version === view.revision) {
+            view.firstRefill = false;
             if (error instanceof EnvelopeOperationError && error.reason === "capacity") {
               this.waitingForCapacity.add(view);
             }

@@ -162,6 +162,35 @@ export function envelopeDatabaseConformance(name: string, create: () => ConcordE
     });
 
     scoped(
+      "pages the union of exact verified sources once per wrap and binds the cursor to that scope",
+      async (db, lease) => {
+        const current = { rootId: "current", rootEpoch: 2, controlAddress: "shared" };
+        const prior = { rootId: "prior", rootEpoch: 1, controlAddress: "parent" };
+        const losing = { ...current, rootId: "sibling" };
+        const one = fixture(lease.partition, 1, { source: current });
+        const both = { ...fixture(lease.partition, 2, { source: prior }), sources: [prior, current] };
+        const parent = fixture(lease.partition, 3, { source: prior });
+        const unrelated = fixture(lease.partition, 4, { source: losing });
+        await db.put([one, both, parent, unrelated], lease);
+        const scope = { ...lease, sources: [current, prior] };
+        const records = await pages(
+          (page) => db.envelopes({}, scope, page),
+          1,
+        );
+        expect(records.map(({ wrapId }) => wrapId).sort()).toEqual([one.wrapId, both.wrapId, parent.wrapId]);
+        expect(await db.count({}, scope)).toBe(3);
+        expect(await db.count({}, { ...lease, channelId: "chat" })).toBe(4);
+        expect(await db.count({}, { ...lease, channelId: "chat", source: current })).toBe(2);
+        expect(await db.has([unrelated.wrapId, both.wrapId], scope)).toEqual(new Set([both.wrapId]));
+        const { cursor } = await db.envelopes({}, scope, { limit: 1 });
+        expect(cursor).toBeDefined();
+        await expect(
+          db.envelopes({}, { ...scope, sources: [current, losing] }, { limit: 1, cursor }),
+        ).rejects.toThrow();
+      },
+    );
+
+    scoped(
       "persists effect-only admission across observation merges and later visibility repairs",
       async (db, lease) => {
         const event = fixture(lease.partition, 1);

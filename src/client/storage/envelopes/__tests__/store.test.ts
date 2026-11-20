@@ -8,15 +8,17 @@ import {
   type Envelope,
   type EnvelopeFilters,
   EnvelopeOperationUnknownError,
+  type EnvelopeQuery,
   type EnvelopeScope,
   type Page,
   type PageResult,
   type PartitionLease,
   StalePartitionLeaseError,
+  type StoredEnvelope,
 } from "../database.ts";
 import { createMemoryEnvelopeDatabaseFactory, MemoryEnvelopeDatabase } from "../memory/database.ts";
 import { valueBytes } from "../query.ts";
-import { ConcordEnvelopeStore, type EnvelopeHydration } from "../store.ts";
+import { ConcordEnvelopeStore, type EnvelopeEvidenceView, type EnvelopeHydration } from "../store.ts";
 import { fixture } from "./conformance.ts";
 
 function gate(): { promise: Promise<void>; open: () => void } {
@@ -674,6 +676,124 @@ describe("ConcordEnvelopeStore", () => {
     } finally {
       writeGate.open();
       sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("tags intermediate cold pages but not optimistic, durable, or invalidated evidence", async () => {
+    const releaseRead = gate();
+    const releaseWrite = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async envelopes(
+        query: EnvelopeQuery,
+        scope: EnvelopeScope,
+        page: Page,
+      ): Promise<PageResult<StoredEnvelope>> {
+        if (page.cursor) await releaseRead.promise;
+        return await super.envelopes(query, scope, page);
+      }
+      override async put(rows: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        if (rows.some(({ wrapId }) => wrapId === "w0100")) await releaseWrite.promise;
+        return await super.put(rows, lease);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const rows = Array.from({ length: 20 }, (_, i) => fixture("control", i + 1));
+    const lease = await db.openPartition("control");
+    await db.put(rows, lease);
+    const partition = await store.partition("control");
+    const states: EnvelopeEvidenceView[] = [];
+    const views$ = partition.residentEvidenceView$({}, { maxRows: 40, maxBytes: 128_000 });
+    const sub = views$.subscribe((view) => states.push(view));
+    try {
+      const cold = await firstValueFrom(views$.pipe(filter(({ coldPage }) => coldPage === true)));
+      expect(cold.hydration.status).toBe("provisional");
+      expect(cold.rows).toHaveLength(8);
+      const write = partition.add(fixture("control", 100, { wrapAt: 100 }));
+      const pending = states.at(-1)!;
+      expect(pending.rows[0].wrapId).toBe("w0100");
+      expect(pending.hydration.status).toBe("provisional");
+      expect(pending.coldPage).toBeUndefined();
+      releaseWrite.open();
+      releaseRead.open();
+      expect((await write).status).toBe("durable");
+      const ready = await firstValueFrom(views$.pipe(filter(({ hydration }) => hydration.status === "ready")));
+      expect(ready.coldPage).toBeUndefined();
+      expect(ready.rows).toHaveLength(21);
+      const invalidated = firstValueFrom(
+        views$.pipe(filter(({ rows }) => !rows.some(({ wrapId }) => wrapId === "w0100"))),
+      );
+      await partition.remove(["w0100"]);
+      const removed = await invalidated;
+      expect(removed.coldPage).toBeUndefined();
+      expect(removed.rowsRevision).toBeGreaterThan(ready.rowsRevision!);
+      const repaired = await firstValueFrom(views$.pipe(filter(({ hydration }) => hydration.status === "ready")));
+      expect(repaired.coldPage).toBeUndefined();
+      const prior = states.at(-2)!;
+      expect(prior.rowsRevision).toBe(repaired.rowsRevision);
+    } finally {
+      releaseRead.open();
+      releaseWrite.open();
+      sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("fences unresolved scoped writes without blocking a disjoint exact source; fences unscoped unknowns conservatively", async () => {
+    const losing = { rootId: "losing", rootEpoch: 1, controlAddress: "shared" };
+    const winning = { ...losing, rootId: "winning" };
+    const parkAdd = gate();
+    const parkRemove = gate();
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async put(rows: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        if (rows.some((row) => row.sources.some((source) => source.rootId === losing.rootId))) await parkAdd.promise;
+        await super.put(rows, lease);
+      }
+      override async remove(ids: readonly string[], lease: PartitionLease): Promise<number> {
+        await parkRemove.promise;
+        return await super.remove(ids, lease);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("control");
+    const good = fixture("control", 1, { source: winning });
+    expect((await partition.add(good)).status).toBe("durable");
+    const selected = (source: typeof winning) =>
+      partition.residentEvidenceView$({}, { maxRows: 8, maxBytes: 128_000 }, { sources: [source] });
+    const good$ = selected(winning);
+    const bad$ = selected(losing);
+    const goodStates: EnvelopeEvidenceView[] = [];
+    const badStates: EnvelopeEvidenceView[] = [];
+    const goodSub = good$.subscribe((view) => goodStates.push(view));
+    const badSub = bad$.subscribe((view) => badStates.push(view));
+    const ready = (views: typeof good$) =>
+      firstValueFrom(views.pipe(filter(({ hydration }) => hydration.status === "ready")));
+    try {
+      await Promise.all([ready(good$), ready(bad$)]);
+      const losingAdd = partition.add(fixture("control", 2, { source: losing }), { timeoutMs: 15 });
+      expect(badStates.at(-1)?.hydration.status).toBe("provisional");
+      expect(goodStates.at(-1)?.hydration.status).toBe("ready");
+      expect((await losingAdd).status).toBe("unknown");
+      expect(badStates.at(-1)?.hydration).toMatchObject({ status: "incomplete", reason: "write" });
+      expect(goodStates.at(-1)?.hydration.status).toBe("ready");
+      expect(goodStates.at(-1)?.rows.map(({ wrapId }) => wrapId)).toEqual([good.wrapId]);
+      parkAdd.open();
+      await ready(bad$);
+      const remove = partition.remove([good.wrapId], { timeoutMs: 15 });
+      await expect(remove).rejects.toThrow();
+      expect(goodStates.at(-1)?.hydration).toMatchObject({ status: "incomplete", reason: "write" });
+      expect(badStates.at(-1)?.hydration).toMatchObject({ status: "incomplete", reason: "write" });
+    } finally {
+      parkAdd.open();
+      parkRemove.open();
+      goodSub.unsubscribe();
+      badSub.unsubscribe();
       store.dispose();
       await store.drain();
       await db.close();

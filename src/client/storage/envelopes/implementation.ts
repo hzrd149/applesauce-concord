@@ -134,9 +134,12 @@ async function root(tx: Transaction): Promise<LifecycleRow | undefined> {
 
 async function checked(
   tx: Transaction,
-  scope: Pick<EnvelopeScope, "partition" | "generation" | "communityGeneration">,
+  scope: Pick<EnvelopeScope, "partition" | "generation" | "communityGeneration" | "source" | "sources">,
 ): Promise<LifecycleRow | undefined> {
   partitionName(scope.partition);
+  if (scope.source !== undefined && scope.sources !== undefined) {
+    throw new RangeError("Envelope scope cannot combine source with sources");
+  }
   const [global, state] = await Promise.all([root(tx), tx.get("lifecycle", [scope.partition])]);
   checkCommunity(global, scope.communityGeneration);
   if (
@@ -448,9 +451,16 @@ async function eraseBatch(tx: Transaction, partition: string): Promise<boolean> 
 }
 
 async function hasScopedRumor(tx: Transaction, scope: EnvelopeScope, id: string): Promise<boolean> {
+  if (scope.sources) {
+    for (const source of scope.sources) {
+      if (await hasIndex(tx, "envelopes", "scopes", [scope.partition, id, scopeKey({ ...scope, source })])) return true;
+    }
+    return false;
+  }
   if (
     scope.planeType === undefined && scope.channelId === undefined && scope.epoch === undefined &&
-    scope.source === undefined && scope.disposition === undefined && scope.hasHeldSource === undefined
+    scope.source === undefined && scope.sources === undefined &&
+    scope.disposition === undefined && scope.hasHeldSource === undefined
   ) return true;
   return await hasIndex(tx, "envelopes", "scopes", [scope.partition, id, scopeKey(scope)]);
 }
@@ -464,7 +474,7 @@ async function hasIndex(tx: Transaction, table: "envelopes" | "relations", index
 
 async function collect<T, R>(
   input: AsyncIterable<{ key: Key; row: T }>,
-  project: (row: T) => R | undefined | Promise<R | undefined>,
+  project: (row: T, key: Key) => R | undefined | Promise<R | undefined>,
   page: Page,
   query: string,
   revision: number,
@@ -485,7 +495,7 @@ async function collect<T, R>(
       return { rows, revision, cursor: cursor(query, baseline, last!, state), changed: revision !== baseline };
     }
     bytes += size;
-    const value = await project(row);
+    const value = await project(row, key);
     if (value !== undefined) {
       rows.push(value);
     }
@@ -719,7 +729,8 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
       if (!await checked(tx, scope)) return hits;
       const onlyPartition = scope.planeType === undefined && scope.channelId === undefined &&
         scope.epoch === undefined &&
-        scope.disposition === undefined && scope.source === undefined && scope.hasHeldSource === undefined;
+        scope.disposition === undefined && scope.source === undefined && scope.sources === undefined &&
+        scope.hasHeldSource === undefined;
       for (const id of ids) {
         const key = [scope.partition, id];
         if (onlyPartition && tx.exists) {
@@ -750,6 +761,10 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
     }
     const byInsertion = !byExpiry && (afterRevision !== undefined || throughRevision !== undefined);
     const ids = query.wrapIds && new Set(query.wrapIds);
+    const acceptedSources = scope.sources && [...new Set(scope.sources.map(sourceKey))].sort();
+    const acceptedKeys = acceptedSources && new Set(acceptedSources);
+    const exactWrap = !byInsertion && ids && ids.size <= 1;
+    const indexedUnion = !exactWrap && !!acceptedSources && !byExpiry && !byInsertion && query.rumorId === undefined;
     const name = binding("envelopes", this.identity, scope, query);
     return this.backend.run(false, async (tx) => {
       const state = await checked(tx, scope);
@@ -793,6 +808,16 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
       const baseline = start?.revision ?? revision;
       const upper = Math.min(throughRevision ?? baseline, baseline);
       async function* scanned(): AsyncGenerator<{ key: Key; row: EnvelopeRow }> {
+        if (indexedUnion && acceptedSources) {
+          // One indexed cursor prefix at a time, in source-key order; emit duplicate wraps only under their
+          // first matching source. The continuation includes that source prefix and cannot cross scopes.
+          for (const key of acceptedSources) {
+            if (start && compareKey([key], [start.key[1]!]) < 0) continue;
+            const after = start?.key[1] === key ? start.key : undefined;
+            yield* tx.scan("envelopes", "sources", [p, key], after);
+          }
+          return;
+        }
         const after = start?.key ??
           (byInsertion && afterRevision !== undefined ? [...prefix, afterRevision + 1] : undefined);
         for await (const candidate of tx.scan("envelopes", index, prefix, after)) {
@@ -802,9 +827,13 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
         }
       }
       const result = await collect(
-        !byInsertion && ids && ids.size <= 1 ? exact() : scanned(),
-        ({ value, addedRevision }) =>
+        exactWrap ? exact() : scanned(),
+        ({ value, addedRevision }, key) =>
           addedRevision <= upper && (afterRevision === undefined || addedRevision > afterRevision) &&
+            (!indexedUnion || !value.sources.some((source) => {
+              const other = sourceKey(source);
+              return acceptedKeys!.has(other) && other < (key[1] as string);
+            })) &&
             matchesScope(value, scope) &&
             matchesEnvelope(value, query, ids)
             ? value
@@ -915,7 +944,7 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
     protocolBoundary(scope);
     const filter = list.length === 1 ? list[0] : undefined;
     if (
-      filter && !scope.source && scope.planeType === undefined && scope.channelId === undefined &&
+      filter && !scope.source && !scope.sources && scope.planeType === undefined && scope.channelId === undefined &&
       scope.epoch === undefined && scope.disposition === undefined && scope.hasHeldSource === undefined &&
       scope.beforeProtocol === undefined
     ) {

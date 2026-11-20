@@ -107,6 +107,8 @@ export interface EnvelopeScope {
   channelId?: string;
   epoch?: number;
   source?: EnvelopeSource;
+  /** Match any exact verified source instead of `source`; uses the source index for envelope pages. */
+  sources?: readonly EnvelopeSource[];
   disposition?: EnvelopeDisposition;
   /** Include/exclude envelopes with a held source, even when another source keeps the same wrap in history. */
   hasHeldSource?: boolean;
