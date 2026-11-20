@@ -8,6 +8,7 @@ import { getEventHash } from "applesauce-core/helpers/event";
 import type { PendingRefoundingRecord, PendingRefoundingStage } from "./refounding.ts";
 import { evaluateCommonRelayCoverage } from "./refounding.ts";
 import { rememberPreparedChannelSecrets } from "./refounding-pending.ts";
+import { RefoundingProofRetryError } from "./refounding-proof.ts";
 import { deriveConcordKeys } from "../../helpers/keys.ts";
 import { baseRekeyGroupKey, channelRekeyGroupKey, type GroupKey } from "../../helpers/crypto.ts";
 import { verifyOwner } from "../../helpers/community.ts";
@@ -470,7 +471,11 @@ export class PendingRefoundingStore {
     } catch (error) {
       // A generic storage write cannot be cancelled. Retain explicit blocked work,
       // never turn a saved stale ciphertext into fresh authorization (CORD-06 §3).
-      await this.save({ ...record, blocked: "stale-preparation" });
+      // Mere proof churn is not a verified contradiction; the record may resume
+      // after the exact durable evidence is acquired again.
+      if (!(error instanceof RefoundingProofRetryError)) {
+        await this.save({ ...record, blocked: "stale-preparation" });
+      }
       throw error;
     }
   }
