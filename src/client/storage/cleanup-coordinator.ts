@@ -1,0 +1,586 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
+import { canonicalJson } from "../../helpers/community-list.ts";
+import type { JoinMaterial } from "../../types.ts";
+import type { MaterialRemovalHooks } from "../runtime/material-ledger.ts";
+import type { ConcordEnvelopeDatabaseFactory } from "./envelopes/database.ts";
+import type { ConcordMediaStoreFactory } from "./media/store.ts";
+import { accountCleanupJournalKey } from "./key-value/keys.ts";
+import { type ConcordStorage, normalizeStorage } from "./key-value/storage.ts";
+
+/** Internal wiring: a client and all of its facades share a single account journal owner. */
+export const accountCleanupCoordinator: unique symbol = Symbol("concord.accountCleanupCoordinator");
+/** Internal notice that a persisted material candidate passed synchronous post-save proof checks. */
+export const materialInstalled: unique symbol = Symbol("concord.materialInstalled");
+
+/** Stable commitment to a canonical durable decision snapshot, not its embedded keys. */
+export function materialCleanupFingerprint(value: unknown): string {
+  return bytesToHex(sha256(utf8ToBytes(canonicalJson(value))));
+}
+
+/** Match one private capability transition without depending on mirror-assigned snapshot revisions. */
+export function privateCapabilityCleanupFingerprint(material: JoinMaterial | undefined, channelId: string): string {
+  return materialCleanupFingerprint(
+    material === undefined ? null : {
+      coordinate: [
+        material.community_id,
+        material.owner,
+        material.owner_salt,
+        material.community_root,
+        material.root_epoch,
+        material.control_pk ?? null,
+      ],
+      channels: material.channels.filter((channel) => channel.id === channelId),
+      history: material.private_history?.filter((channel) => channel.channel_id === channelId) ?? [],
+    },
+  );
+}
+
+/** Exact durable-state fingerprints only. Never put secret key material in the journal. */
+export interface CleanupTransition {
+  readonly before: string;
+  readonly after: string;
+}
+
+/** A verified removal or explicit leave, never an inference from missing keys or metadata. */
+export interface CleanupRequest {
+  readonly communityId: string;
+  readonly channelId?: string;
+  readonly reason: "leave" | "revocation";
+  /** Required for a whole community or previously opened private partition. */
+  readonly generation?: string;
+  readonly transition: CleanupTransition;
+}
+
+/** A durable operation can be retried without an open facade. */
+export interface CleanupIntent extends CleanupRequest {
+  readonly id: string;
+  readonly account: string;
+  readonly partition?: string;
+  readonly phase: "prepared" | "committed";
+  readonly completed: readonly CleanupSurface[];
+}
+
+/** Each acknowledged surface is journaled before releasing the scope. */
+export type CleanupSurface = "close" | "database" | "media" | "key-value";
+
+/** A prepared decision authorizes erasure only if revalidated and known durable. */
+export type CleanupDecision = "committed" | "restored" | "unresolved";
+
+/** Durable database operations; repetitions must be idempotent and reject stale private generations. */
+export interface CleanupDatabase {
+  /** Revalidate the target generation even when retrying only a non-database surface. */
+  validate?(intent: CleanupIntent): Promise<void>;
+  /** Fence old writers before erasure. */
+  close(intent: CleanupIntent): Promise<void>;
+  /** Erase content, checkpoints and obligations without deleting lifecycle metadata. */
+  erase(intent: CleanupIntent): Promise<void>;
+}
+
+/** Storage dependencies live at the account boundary, not on a community facade. */
+export interface AccountCleanupOptions {
+  account: string;
+  storage: ConcordStorage;
+  database: CleanupDatabase;
+  mediaFactory?: ConcordMediaStoreFactory;
+  /** Only erase state owned by the given scope; account/community state is not a private partition. */
+  eraseKeyValue?(intent: CleanupIntent): Promise<void>;
+  /** Read durable material and revalidate proof; incomplete evidence returns unresolved. */
+  resolvePrepared(intent: CleanupIntent): Promise<CleanupDecision>;
+  /** Optional durable proof receipt, written only after the material owner confirmed the decision. */
+  approvePrepared?(intent: CleanupIntent): Promise<void>;
+  /** Release temporary rollback material only after restoration or erasure approval. */
+  releaseRollback?(intent: CleanupIntent): Promise<void>;
+  report?(error: unknown, intent?: CleanupIntent): void;
+  /** Notification only; accepted cleanup never waits on observers. */
+  onSettled?(intent: CleanupIntent): void;
+}
+
+/** Adapters cannot reopen this scope behind outstanding or ambiguous work. */
+export class CleanupPendingError extends Error {
+  /** A stable diagnostic with no material or storage contents. */
+  constructor() {
+    super("Storage cleanup pending");
+    this.name = "CleanupPendingError";
+  }
+}
+
+/** Report whether accepted cleanup fully settled before a deadline. */
+export type CleanupDrainResult = { status: "settled" } | {
+  status: "incomplete";
+  operationIds: readonly string[];
+  journalReady: boolean;
+};
+
+const surfaces: readonly CleanupSurface[] = ["close", "database", "media", "key-value"];
+// A complete 50-membership Community List can commit one authenticated tombstone per membership.
+const maxActive = 128;
+const maxIntents = 256;
+const maxJournalBytes = 4 * 1024 * 1024;
+const recoverySlots = 8;
+const partitionFor = (channelId: string | undefined): string | undefined =>
+  channelId === undefined ? undefined : `channel:${channelId}`;
+const contains = (intent: CleanupIntent, communityId: string, channelId?: string): boolean =>
+  intent.communityId === communityId && (intent.channelId === undefined || intent.channelId === channelId);
+const overlap = (one: CleanupIntent, other: CleanupIntent): boolean =>
+  contains(one, other.communityId, other.channelId) || contains(other, one.communityId, one.channelId);
+const token = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 1024;
+
+function handoff<T>(): { promise: Promise<T>; resolve(value: T): void; reject(error: unknown): void } {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((accept, refuse) => {
+    resolve = accept;
+    reject = refuse;
+  });
+  return { promise, resolve, reject };
+}
+
+function validIntent(value: unknown, account: string): value is CleanupIntent {
+  if (!value || typeof value !== "object") return false;
+  const entry = value as Partial<CleanupIntent>;
+  return token(entry.id) && entry.account === account && token(entry.communityId) &&
+    (entry.channelId === undefined || token(entry.channelId)) &&
+    entry.partition === partitionFor(entry.channelId) &&
+    (entry.generation === undefined || token(entry.generation)) &&
+    (entry.partition !== undefined || entry.generation !== undefined) &&
+    (entry.reason === "leave" || entry.reason === "revocation") &&
+    token(entry.transition?.before) && token(entry.transition?.after) &&
+    entry.transition.before !== entry.transition.after &&
+    (entry.phase === "prepared" || entry.phase === "committed") &&
+    Array.isArray(entry.completed) && entry.completed.every((step) => surfaces.includes(step)) &&
+    new Set(entry.completed).size === entry.completed.length &&
+    (!entry.completed.length || entry.phase === "committed") &&
+    (!entry.completed.length || entry.completed.includes("close")) &&
+    (entry.completed.every((step) => step === "close" || step === "database") || entry.completed.includes("database"));
+}
+
+/**
+ * Use the same account-scoped factory as readers. Each call owns its independently closeable connection, as required
+ * by the factory contract; database lifecycle mutations preserve fencing across connections.
+ */
+export function envelopeCleanupDatabase(factory: ConcordEnvelopeDatabaseFactory): CleanupDatabase {
+  const withDatabase = async (
+    intent: CleanupIntent,
+    work: (database: ReturnType<ConcordEnvelopeDatabaseFactory>) => Promise<void>,
+  ): Promise<void> => {
+    const database = factory(intent.account, intent.communityId);
+    try {
+      await work(database);
+    } finally {
+      await database.close();
+    }
+  };
+  return {
+    validate: (intent) =>
+      withDatabase(intent, async (database) => {
+        if (intent.partition === undefined) {
+          const state = await database.communityState();
+          if (
+            state.generation !== intent.generation &&
+            !(database.volatile && state.state === "open" && state.vacant)
+          ) throw new CleanupPendingError();
+          return;
+        }
+        const state = await database.partitionState(intent.partition);
+        if (
+          (state && state.generation !== intent.generation) ||
+          (!state && intent.generation !== undefined && !database.volatile)
+        ) throw new CleanupPendingError();
+      }),
+    close: (intent) =>
+      withDatabase(intent, async (database) => {
+        if (intent.partition === undefined) {
+          const state = database.volatile ? await database.communityState() : undefined;
+          if (state && state.state === "open" && state.vacant && state.generation !== intent.generation) return;
+          return database.closeCommunity(intent.generation!);
+        }
+        if (database.volatile && !await database.partitionState(intent.partition)) return;
+        if (intent.generation === undefined) {
+          // A partition never opened on this device needs no deletion. Never adopt an unexpected generation.
+          if (await database.partitionState(intent.partition)) throw new CleanupPendingError();
+          return;
+        }
+        await database.closePartition({ partition: intent.partition, generation: intent.generation });
+      }),
+    erase: (intent) =>
+      withDatabase(intent, async (database) => {
+        if (intent.partition === undefined) {
+          const state = database.volatile ? await database.communityState() : undefined;
+          if (state && state.state === "open" && state.vacant && state.generation !== intent.generation) return;
+          return database.drop(intent.generation!);
+        }
+        if (database.volatile && !await database.partitionState(intent.partition)) return;
+        if (intent.generation === undefined) {
+          if (await database.partitionState(intent.partition)) throw new CleanupPendingError();
+          return;
+        }
+        await database.erasePartition({ partition: intent.partition, generation: intent.generation });
+      }),
+  };
+}
+
+/**
+ * Account-owned local cleanup; neither facade disposal nor a deadline cancels accepted work.
+ * The single owner serializes journal changes because ConcordStorage has no compare-and-swap;
+ * envelope transactions independently fence stale handles across database connections.
+ */
+export class AccountCleanupCoordinator {
+  private readonly storage;
+  private readonly key;
+  private entries = new Map<string, CleanupIntent>();
+  private readonly preparing = new Map<string, CleanupIntent>();
+  private readonly decisions = new Map<string, Exclude<CleanupDecision, "unresolved">>();
+  private readonly active = new Map<string, Promise<CleanupDecision>>();
+  private readonly handedOff = new Set<string>();
+  private readonly notices = new Map<string, CleanupIntent>();
+  private tail: Promise<void> = Promise.resolve();
+  private loading?: Promise<void>;
+  private recovery?: Promise<void>;
+  private ready = false;
+
+  /** Construct one coordinator per account and inject it into all facade/engine entry points. */
+  constructor(private readonly options: AccountCleanupOptions) {
+    this.storage = normalizeStorage(options.storage);
+    this.key = accountCleanupJournalKey(options.account);
+  }
+
+  /** Hydrate the barriers without waiting for any media, database, or proof recovery. */
+  load(): Promise<void> {
+    if (this.ready) return Promise.resolve();
+    return this.loading ??= this.readJournal().then((entries) => {
+      this.entries = entries;
+      this.ready = true;
+    }).catch((error: unknown) => {
+      this.report(error);
+      throw error;
+    }).finally(() => {
+      this.loading = undefined;
+    });
+  }
+
+  /** Community intents fence every partition; private intents do not block public-era content. */
+  blocked(communityId: string, channelId?: string): boolean {
+    if (!this.ready) return true;
+    for (const entry of this.pending()) if (contains(entry, communityId, channelId)) return true;
+    return false;
+  }
+
+  /** Startup/retry enumerates the account journal even for communities that are no longer joined. */
+  recover(): Promise<void> {
+    return this.recovery ??= this.load().then(async () => {
+      const remaining = Array.from(this.pending(), (intent) => intent.id).values();
+      const run = async (): Promise<void> => {
+        // Separate slots let unaffected communities recover even when an adapter never settles a mutation.
+        for (;;) {
+          const { value: id, done } = remaining.next();
+          if (done) return;
+          try {
+            await this.attempt(id);
+          } catch {
+            // The scope remains fenced and the attempt reported its own failure.
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: recoverySlots }, run));
+    }).finally(() => {
+      this.recovery = undefined;
+    });
+  }
+
+  /** Wait for matching work; throw rather than reopening behind a failed or unresolved operation. */
+  async waitForCleanup(communityId: string, channelId?: string): Promise<void> {
+    await this.load();
+    for (const entry of this.pending()) {
+      if (contains(entry, communityId, channelId)) await this.attempt(entry.id);
+    }
+    if (this.blocked(communityId, channelId)) throw new CleanupPendingError();
+  }
+
+  /** Fence synchronously and prepare durably before asking the material owner to commit. */
+  remove(
+    request: CleanupRequest,
+    commit: (intent: CleanupIntent) => Promise<CleanupDecision>,
+  ): Promise<CleanupDecision> {
+    return this.startRemoval(request, commit, crypto.randomUUID());
+  }
+
+  /** Adapt the ledger's existing serialized removal phases without making the ledger wait on erasure. */
+  removalHooks(
+    request: Omit<CleanupRequest, "transition"> & { channelId: string; fence?: () => void },
+  ): MaterialRemovalHooks {
+    let complete: Promise<CleanupDecision> | undefined;
+    let id: string | undefined;
+    const prepared = handoff<void>();
+    const decision = handoff<CleanupDecision>();
+    const marker = handoff<void>();
+    return {
+      fence: () => request.fence?.(),
+      prepare: (context, held, candidate) => {
+        id = context.operationId;
+        complete = this.startRemoval(
+          {
+            ...request,
+            transition: {
+              before: privateCapabilityCleanupFingerprint(held, request.channelId),
+              after: privateCapabilityCleanupFingerprint(candidate, request.channelId),
+            },
+          },
+          () => {
+            prepared.resolve();
+            return decision.promise;
+          },
+          context.operationId,
+          () => marker.resolve(),
+        );
+        void complete.catch(prepared.reject);
+        return prepared.promise.then(() => "applied");
+      },
+      commit: async () => {
+        if (!complete) return "not-applied";
+        void complete.catch(marker.reject);
+        decision.resolve("committed");
+        await marker.promise;
+        return "applied";
+      },
+      abort: async () => {
+        if (!complete) return "not-applied";
+        decision.resolve("restored");
+        await complete;
+        return "applied";
+      },
+      handoff: () => {
+        if (id !== undefined && this.active.has(id)) this.handedOff.add(id);
+        decision.resolve("unresolved");
+      },
+    };
+  }
+
+  private startRemoval(
+    request: CleanupRequest,
+    commit: (intent: CleanupIntent) => Promise<CleanupDecision>,
+    id: string,
+    markCommitted?: () => void,
+  ): Promise<CleanupDecision> {
+    const intent: CleanupIntent = {
+      id,
+      account: this.options.account,
+      communityId: request.communityId,
+      channelId: request.channelId,
+      reason: request.reason,
+      generation: request.generation,
+      transition: { ...request.transition },
+      partition: partitionFor(request.channelId),
+      phase: "prepared",
+      completed: [],
+    };
+    if (!validIntent(intent, this.options.account)) return Promise.reject(new Error("Invalid cleanup intent"));
+    if (this.active.size >= maxActive || this.active.has(id) || this.entries.has(id) || this.conflicts(intent)) {
+      return Promise.reject(new CleanupPendingError());
+    }
+    if (this.preparing.size >= maxIntents || this.entries.size >= maxIntents) {
+      return Promise.reject(new Error("Account cleanup journal capacity exceeded"));
+    }
+    this.preparing.set(intent.id, intent);
+    return this.track(intent.id, async () => {
+      await this.load();
+      if (this.conflicts(intent) || this.entries.size >= maxIntents) {
+        this.preparing.delete(intent.id);
+        throw new CleanupPendingError();
+      }
+      await this.update((entries) => {
+        if (entries.size >= maxIntents) throw new Error("Account cleanup journal capacity exceeded");
+        entries.set(intent.id, intent);
+      });
+      this.preparing.delete(intent.id);
+      const decision = await commit(intent);
+      if (decision !== "unresolved") this.decisions.set(intent.id, decision);
+      return this.continue(intent, decision, markCommitted);
+    });
+  }
+
+  /** Observe settlement until the absolute wall-clock deadline, without cancelling any operation. */
+  async drain(deadline: number): Promise<CleanupDrainResult> {
+    const running = [...this.active.values(), ...(this.loading ? [this.loading] : [])];
+    const remaining = Math.max(0, deadline - Date.now());
+    if (running.length && remaining > 0 && Number.isFinite(remaining)) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(running),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.min(remaining, 2_147_483_647));
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const operationIds = [...new Set([...this.active.keys(), ...Array.from(this.pending(), (intent) => intent.id)])];
+    if (this.ready && !operationIds.length) return { status: "settled" };
+    if (this.active.size || this.loading) this.report(new Error("Storage cleanup drain incomplete"));
+    return { status: "incomplete", operationIds, journalReady: this.ready };
+  }
+
+  private *pending(): IterableIterator<CleanupIntent> {
+    yield* this.entries.values();
+    for (const [id, entry] of this.preparing) if (!this.entries.has(id)) yield entry;
+  }
+
+  private conflicts(intent: CleanupIntent): boolean {
+    for (const other of this.pending()) if (other.id !== intent.id && overlap(intent, other)) return true;
+    return false;
+  }
+
+  private track(id: string, run: () => Promise<CleanupDecision>): Promise<CleanupDecision> {
+    const operation = Promise.resolve().then(run).catch((error: unknown) => {
+      this.report(error, this.entries.get(id) ?? this.preparing.get(id));
+      throw error;
+    }).finally(() => {
+      this.active.delete(id);
+      this.handedOff.delete(id);
+      const intent = this.notices.get(id);
+      this.notices.delete(id);
+      if (intent) {
+        try {
+          this.options.onSettled?.(intent);
+        } catch (error) {
+          this.report(error, intent);
+        }
+      }
+    });
+    this.active.set(id, operation);
+    return operation;
+  }
+
+  private attempt(id: string): Promise<CleanupDecision> {
+    const running = this.active.get(id);
+    if (running) {
+      return this.handedOff.has(id) ? running.catch(() => this.attempt(id)) : running;
+    }
+    if (this.active.size >= maxActive) return Promise.reject(new CleanupPendingError());
+    return this.track(id, async () => {
+      // A previous journal write may have thrown after applying. Re-read before deciding whether work is owed.
+      await this.update();
+      const entry = this.entries.get(id);
+      this.preparing.delete(id); // A missing row means there was no accepted prepare or completion was durable.
+      if (!entry) {
+        this.decisions.delete(id);
+        return "restored";
+      }
+      const decision = entry.phase === "committed"
+        ? "committed"
+        : this.decisions.get(id) ?? await this.options.resolvePrepared(entry);
+      return this.continue(entry, decision);
+    });
+  }
+
+  private async continue(
+    intent: CleanupIntent,
+    decision: CleanupDecision,
+    markCommitted?: () => void,
+  ): Promise<CleanupDecision> {
+    if (decision === "restored") {
+      await this.options.releaseRollback?.(intent);
+      await this.complete(intent.id);
+      return decision;
+    }
+    if (decision !== "committed") throw new CleanupPendingError();
+    if (intent.phase === "prepared") {
+      await this.options.approvePrepared?.(intent);
+      await this.update((entries) => entries.set(intent.id, { ...intent, phase: "committed" }));
+      intent = this.entries.get(intent.id)!;
+    }
+    markCommitted?.();
+    await this.options.database.validate?.(intent);
+    await this.options.releaseRollback?.(intent);
+    await this.step(intent, "close", () => this.options.database.close(intent));
+    await this.step(intent, "database", () => this.options.database.erase(intent));
+    // Independent surfaces: try key/value cleanup after a known media failure, without clearing either debt.
+    const errors: unknown[] = [];
+    try {
+      await this.step(intent, "media", async () => {
+        await this.options.mediaFactory?.drop(
+          intent.communityId,
+          intent.channelId === undefined ? undefined : { kind: "private-channel", channelId: intent.channelId },
+        );
+      });
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      await this.step(intent, "key-value", async () => await this.options.eraseKeyValue?.(intent));
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length) throw new AggregateError(errors, "Storage cleanup failed");
+    await this.complete(intent.id);
+    return decision;
+  }
+
+  private async step(intent: CleanupIntent, surface: CleanupSurface, run: () => Promise<void>): Promise<void> {
+    if (this.entries.get(intent.id)?.completed.includes(surface)) return;
+    await run();
+    await this.update((entries) => {
+      const current = entries.get(intent.id);
+      if (!current || current.phase !== "committed") throw new CleanupPendingError();
+      entries.set(intent.id, { ...current, completed: [...current.completed, surface] });
+    });
+  }
+
+  private async complete(id: string): Promise<void> {
+    const intent = this.entries.get(id);
+    await this.update((entries) => entries.delete(id));
+    this.decisions.delete(id);
+    if (intent) this.notices.set(id, intent);
+  }
+
+  private update(change?: (entries: Map<string, CleanupIntent>) => void): Promise<void> {
+    const operation = this.tail.then(async () => {
+      const entries = await this.readJournal();
+      if (change) {
+        change(entries);
+        if (entries.size) {
+          const data = JSON.stringify({ intents: [...entries.values()] });
+          if (utf8ToBytes(data).length > maxJournalBytes) throw new Error("Account cleanup journal capacity exceeded");
+          await this.storage.setItem(this.key, data);
+        } else await this.storage.removeItem(this.key);
+      }
+      this.entries = entries;
+    });
+    this.tail = operation.catch(() => {});
+    return operation;
+  }
+
+  private async readJournal(): Promise<Map<string, CleanupIntent>> {
+    const raw = await this.storage.getItem(this.key);
+    const entries = new Map<string, CleanupIntent>();
+    if (raw === null) return entries;
+    if (raw.length > maxJournalBytes || utf8ToBytes(raw).length > maxJournalBytes) {
+      throw new Error("Account cleanup journal exceeds readable capacity");
+    }
+    const journal = JSON.parse(raw) as { intents?: unknown } | null;
+    if (!Array.isArray(journal?.intents) || journal.intents.length > maxIntents) {
+      throw new Error("Invalid account cleanup journal");
+    }
+    for (const value of journal.intents) {
+      if (!validIntent(value, this.options.account) || entries.has(value.id)) {
+        throw new Error("Invalid account cleanup journal");
+      }
+      for (const existing of entries.values()) {
+        if (overlap(existing, value)) throw new Error("Overlapping account cleanup intents");
+      }
+      entries.set(value.id, value);
+    }
+    return entries;
+  }
+
+  private report(error: unknown, intent?: CleanupIntent): void {
+    try {
+      this.options.report?.(error, intent);
+    } catch {
+      // Diagnostics must not affect persistence or release a fence.
+    }
+  }
+}

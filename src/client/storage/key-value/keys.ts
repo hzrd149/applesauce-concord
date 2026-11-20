@@ -18,9 +18,26 @@ export function dismissedInvitesKey(pubkey: string): string {
   return `concord:direct-invites:${pubkey}:dismissed`;
 }
 
+/** Enumerable cleanup intents for one account, kept outside the databases they erase. */
+export function accountCleanupJournalKey(pubkey: string): string {
+  return `concord:cleanup:v1:${bytesToHex(sha256(utf8ToBytes(pubkey)))}`;
+}
+
+/** Temporary rollback material during one prepared private capability removal. Same trust boundary as the mirror. */
+export function accountCleanupRollbackKey(pubkey: string, operationId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, operationId]))));
+  return `concord:cleanup-rollback:v1:${scope}`;
+}
+
 /** The `ConcordStorage` key holding a community's verified Dissolution seal. */
 export function dissolutionStorageKey(communityId: string): string {
   return `concord:dissolution:${communityId}`;
+}
+
+/** The account-local key holding a community's verified Dissolution seal. */
+export function accountDissolutionStorageKey(pubkey: string, communityId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
+  return `concord:dissolution:v2:${scope}`;
 }
 
 /** The `ConcordStorage` key of one account's pending Refounding for a community; the key discloses neither. */
