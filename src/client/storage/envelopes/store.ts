@@ -338,6 +338,28 @@ export class ConcordEnvelopeStore {
     );
   }
 
+  /** Fence and erase one retired generation after previously admitted writes to that partition drain. */
+  retirePartition(lease: PartitionLease, stillRetired: () => boolean): Promise<void> {
+    const snapshot = { ...lease };
+    return this.work(
+      async () => {
+        const state = await this.database.partitionState(snapshot.partition, await this.generation);
+        if (!state || state.generation !== snapshot.generation || state.state === "erased") return;
+        if (state.state === "open") {
+          if (!stillRetired()) return;
+          await this.database.closePartition(snapshot, stillRetired);
+        }
+        // Once committed, the close owns erasure even across a crash; no
+        // replacement generation can open before the closed one is erased.
+        await this.database.erasePartition(snapshot);
+      },
+      [snapshot],
+      {},
+      "background",
+      snapshot.partition,
+    );
+  }
+
   /** Persist verified evidence and expose it provisionally as soon as the bounded scheduler accepts it. */
   async add(envelope: Envelope, options: EnvelopeWorkOptions = {}, lease?: PartitionLease): Promise<EnvelopeAddResult> {
     const operationId = crypto.randomUUID();

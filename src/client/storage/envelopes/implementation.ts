@@ -631,17 +631,21 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
   }
 
   /** Atomically fence this exact generation. */
-  closePartition(lease: PartitionLease): Promise<void> {
+  closePartition(lease: PartitionLease, stillCurrent?: () => boolean): Promise<void> {
     return this.write(async (tx, changes) => {
       partitionName(lease.partition);
       const state = await tx.get("lifecycle", [lease.partition]);
       if (!state || state.generation !== lease.generation) throw new StalePartitionLeaseError();
       if (state.state !== "open") return;
+      if (stillCurrent?.() === false) throw new StalePartitionLeaseError();
       state.state = "closing";
       await detachPartitionHolds(tx, lease.partition);
       await bump(tx, state);
       const global = await root(tx);
       if (global) await bump(tx, global);
+      // Roll the entire fence transaction back if material changed while the
+      // adapter was preparing it.
+      if (stillCurrent?.() === false) throw new StalePartitionLeaseError();
       changes.push({ partition: lease.partition, type: "reset" });
     });
   }

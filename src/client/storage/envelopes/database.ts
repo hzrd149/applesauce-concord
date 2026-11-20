@@ -318,7 +318,8 @@ export interface ConcordEnvelopeDatabase {
   /** Open an unseen partition or get the current open generation. Reopening erased data is explicit. */
   openPartition(partition: string, reopen?: boolean, expectedCommunityGeneration?: string): Promise<PartitionLease>;
   partitionState(partition: string, expectedCommunityGeneration?: string): Promise<PartitionState | undefined>;
-  closePartition(lease: PartitionLease): Promise<void>;
+  /** Fence an exact generation, rechecking the optional synchronous retirement guard before commit. */
+  closePartition(lease: PartitionLease, stillCurrent?: () => boolean): Promise<void>;
   /** Remove only this closed generation's content, preserving its fence and checkpoint lifecycle. */
   erasePartition(lease: PartitionLease): Promise<void>;
   partitions(page: Page, expectedCommunityGeneration?: string): Promise<PageResult<PartitionState>>;

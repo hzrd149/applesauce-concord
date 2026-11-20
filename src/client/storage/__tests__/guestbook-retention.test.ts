@@ -1,0 +1,137 @@
+import { expect } from "@std/expect";
+import { it } from "@std/testing/bdd";
+import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
+import { deferred } from "../../__tests__/test-utils.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "../envelopes/store.ts";
+import { GuestbookRetention } from "../guestbook-retention.ts";
+import type { JoinMaterial } from "../../../types.ts";
+
+async function fixture() {
+  const account = getPublicKey(generateSecretKey());
+  const { material: genesis } = await createLegacyCommunity({ ownerPubkey: account, name: "Retention", relays: [] });
+  const factory = createMemoryEnvelopeDatabaseFactory();
+  const connect = () => factory(account, genesis.community_id);
+  const material: JoinMaterial = {
+    ...genesis,
+    root_epoch: 3,
+    held_roots: [{ epoch: 1, key: genesis.community_root }],
+  };
+  return { connect, material };
+}
+
+it("retires only old unheld Guestbooks, after accepted reads release their exact lease", async () => {
+  const { connect, material } = await fixture();
+  const db = connect();
+  const store = new ConcordEnvelopeStore(db);
+  const reader = deferred();
+  const release = deferred();
+  const reports: unknown[] = [];
+  const retention = new GuestbookRetention({
+    store,
+    material: () => material,
+    retireReads: async (partition) => {
+      expect(partition).toBe("guestbook@0");
+      reader.resolve();
+      await release.promise;
+    },
+    report: (error) => reports.push(error),
+  });
+  try {
+    const old = await store.partition("guestbook@0");
+    await old.setCheckpoint("proof", "old");
+    for (const partition of ["control", "guestbook@1", "guestbook@3", "guestbook@4"]) {
+      await (await store.partition(partition)).setCheckpoint("proof", "kept");
+    }
+
+    retention.refresh();
+    await reader.promise;
+    expect(retention.blocks("guestbook@0")).toBe(true);
+    expect(await old.checkpoint("proof")).toBe("old");
+    release.resolve();
+    await retention.drain();
+    expect(reports).toEqual([]);
+    expect(await db.partitionState("guestbook@0")).toMatchObject({ state: "erased", generation: old.lease.generation });
+    await expect(old.setCheckpoint("proof", "stale")).rejects.toThrow();
+    for (const partition of ["control", "guestbook@1", "guestbook@3", "guestbook@4"]) {
+      expect(retention.blocks(partition)).toBe(false);
+      expect(await (await store.partition(partition)).checkpoint("proof")).toBe("kept");
+    }
+  } finally {
+    release.resolve();
+    retention.dispose();
+    await retention.drain();
+    store.dispose();
+    await store.drain();
+    await db.close();
+  }
+});
+
+it("rechecks newly accepted history before fencing a Guestbook", async () => {
+  const { connect, material } = await fixture();
+  const db = connect();
+  const store = new ConcordEnvelopeStore(db);
+  const reports: unknown[] = [];
+  let held = material;
+  const retention = new GuestbookRetention({
+    store,
+    material: () => held,
+    retireReads: () => {
+      held = { ...material, held_roots: [{ epoch: 0, key: material.community_root }] };
+      return Promise.resolve();
+    },
+    report: (error) => reports.push(error),
+  });
+  try {
+    const old = await store.partition("guestbook@0");
+    await old.setCheckpoint("proof", "held");
+    retention.refresh();
+    await retention.drain();
+    expect(reports).toEqual([]);
+    expect(retention.blocks("guestbook@0")).toBe(false);
+    expect(await old.checkpoint("proof")).toBe("held");
+  } finally {
+    retention.dispose();
+    store.dispose();
+    await store.drain();
+    await db.close();
+  }
+});
+
+it("finishes persisted closing debt after reopening and cannot erase a replacement generation", async () => {
+  const { connect, material } = await fixture();
+  const first = connect();
+  const old = await first.openPartition("guestbook@0");
+  await first.setCheckpoint("proof", "expired", old);
+  await first.closePartition(old);
+  await first.close();
+
+  const db = connect();
+  const store = new ConcordEnvelopeStore(db);
+  const reports: unknown[] = [];
+  const retention = new GuestbookRetention({
+    store,
+    material: () => material,
+    retireReads: () => Promise.resolve(),
+    report: (error) => reports.push(error),
+  });
+  try {
+    await expect(db.openPartition("guestbook@0", true)).rejects.toThrow();
+    retention.refresh();
+    await retention.drain();
+    expect(reports).toEqual([]);
+    expect(await db.partitionState("guestbook@0")).toMatchObject({ state: "erased", generation: old.generation });
+    const replacement = await store.partition("guestbook@0", true);
+    expect(replacement.lease.generation).not.toBe(old.generation);
+    expect(await replacement.checkpoint("proof")).toBeUndefined();
+    await replacement.setCheckpoint("proof", "new");
+    await store.retirePartition(old, () => true);
+    expect(await replacement.checkpoint("proof")).toBe("new");
+  } finally {
+    retention.dispose();
+    store.dispose();
+    await store.drain();
+    await db.close();
+  }
+});
