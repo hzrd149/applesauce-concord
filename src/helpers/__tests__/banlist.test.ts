@@ -361,6 +361,7 @@ describe("Banlist fold (CORD-04 §§1, 3, 4, 5)", () => {
     const low = await banEdition(world, BAN_ONLY, [TARGET], { id: "01".repeat(32) });
     const high = await banEdition(world, JUNIOR, [OTHER], { id: "02".repeat(32) });
     const fold = (...events: DecodedEvent[]) => foldControl([...world.events, ...events], world.material).banlist;
+    expect([...fold(low.event, high.event)]).toEqual([TARGET]);
     expect([...fold(high.event, low.event)]).toEqual([TARGET]);
   });
 

@@ -935,6 +935,7 @@ describe("fragment persistence seam (LIST-03)", () => {
     const one = await signed(1, document(2, [entry(2)]));
     const zero = await signed(0, document(2, [entry(1)]));
     await sync.receive(one, false);
+    expect(snapshots).toHaveLength(1);
     const locked = snapshots.at(-1)!;
     expect(locked.events).toEqual([one]);
     expect(locked.count).toBeUndefined();

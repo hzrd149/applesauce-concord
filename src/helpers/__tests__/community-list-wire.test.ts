@@ -59,6 +59,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
     const seed = {
       ...material,
       name: "old",
+      relays: ["wss://old.example"],
       channels: [{ ...material.channels[0], name: "old", held: [{ epoch: 0, key: material.owner }] }],
     };
     const current = { ...material, root_epoch: 1, community_root: material.owner };
@@ -67,6 +68,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
     );
     expect(wire.entries[0].seed.root_epoch).toBe(0);
     expect(wire.entries[0].seed.name).toBe("new");
+    expect(wire.entries[0].seed.relays).toEqual(current.relays);
     expect(wire.entries[0].seed.channels[0].name).toBe("renamed");
     expect(wire.entries[0].seed.channels[0].held).toBeUndefined();
     const decoded = decodeCommunityListFragment(JSON.stringify(wire));

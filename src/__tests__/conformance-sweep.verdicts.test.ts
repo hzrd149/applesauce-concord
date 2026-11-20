@@ -15,6 +15,9 @@
 // Client subsystem relocation (fab3524): digests were migrated after checking all 307 mutation definitions against
 // fab3524^, allowing only the moved file paths and three barrel-import paths to differ. Test bodies and mutation
 // behavior are unchanged; `sweptAt` and `failing` retain the original sweep evidence, not a claim of a new sweep.
+// Envelope-store cutover: refreshed entries tagged with the 58320c9, 221e3bc or 98f43c1 bases are from isolated
+// working-tree snapshots.
+// Each cited test passed the typed baseline and failed with an assertion in two typed mutant runs.
 
 /// <reference lib="deno.ns" />
 // Test-only: see conformance-ledger.test.ts for why this guard opts into the Deno namespace.
@@ -51,18 +54,37 @@ interface RecordedVerdict {
   sweptAt: string;
 }
 
+const SUPPLEMENTAL_VERDICTS: readonly RecordedVerdict[] = [
+  {
+    row: "EXP-01.every-folded-channel",
+    verdict: "killed",
+    mutation: "exp-purge-opened-stores-only",
+    digest: "e40a05cefa326e32a01fa33b39696af62cdbeb19fde142d77685baa55ac63724",
+    failing:
+      "community envelope expiry (CORD-08 §§2–3) > purge sweeps a persistent channel store never opened this session",
+    sweptAt: "f9c5bb7e4d03bb7ef465afb499739c2200db6e77",
+  },
+  {
+    row: "EXP-01.private-and-held-epochs",
+    verdict: "killed",
+    mutation: "exp-purge-held-epochs-missed",
+    digest: "5a0a40c6d8f074ec44b681df2ff0cb54a826ba8316aa68674c01e1263ae024bf",
+    failing:
+      "community envelope expiry (CORD-08 §§2–3) > purge removes expired wraps under an older private epoch after a restart (D-02, D-18)",
+    sweptAt: "f9c5bb7e4d03bb7ef465afb499739c2200db6e77",
+  },
+];
+
 const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
-  // Measured in an isolated snapshot of the implementation working tree over this base, not at the clean commit.
-  // The `purge reach` describe in e2e/expiration-purge.test.ts passed unmodified. With both drop sites suppressed
-  // and the sweep's runtime-only `--no-check` mode, only the post-leave empty-database assertion failed.
+  // The envelope and media cleanup witnesses both failed after suppressing the two erasure sites.
   {
     row: "EXP-01.private-leave-erasure",
     verdict: "killed",
     mutation: "private-leave-persistence-retained",
-    digest: "9efee3752d66d6cfa4d738694fb39316a799a3df11747742acc886f5b3a650e6",
+    digest: "da2a096df18b5e44528dba046928fedc35cef162ff0810e793c54e89d79d086a",
     failing:
-      "purge reach (EXP-01, CORD-08 §3) > private channel leave erases its database and later purges do not reopen it",
-    sweptAt: "6a973953e7e8441b8560d8d666adca79be969730",
+      "community envelope expiry (CORD-08 §§2–3) > private channel leave erases its database and later purges do not reopen it",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "LIST-01.dirty-reflects-relay-copy",
@@ -131,10 +153,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-01.resumable-join",
     verdict: "killed",
     mutation: "list-join-save-skipped-after-failed-publish",
-    digest: "1f8a108ef846f194e350d8560f33b6bcd03c4348f0a7a6785ab0657ba48b8fff",
+    digest: "58a21afdb9fa2fececf21feb552540bdc6d3cceffb330f153f18d7b89f7de1fe",
     failing:
       "Resumable joins (D-34) > a join rejected after it recorded the membership keeps it saved, and a retried join publishes exactly one Join and resolves (D-34, model seed 40)",
-    sweptAt: "024cf60f5b1277f69a47e7154a09b9d1d9949440",
+    sweptAt: "609d35641267a661546bc5b187488c39608ec121",
   },
   {
     row: "LIST-01.save-view-current",
@@ -149,10 +171,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-01.single-lane",
     verdict: "killed",
     mutation: "list-lane-serial-tail",
-    digest: "d60cda17e5f23d6d8b3cfd2d21a911fb93207c3b1f70d8c8fa1158657bef6932",
+    digest: "464654bb4bff212ea49a49199663ffc8a2fa2b4753fa53a49e0155a99e59055b",
     failing:
       "Community List lane regressions (D-31, REVIEW-FOCUSED-2) > a membership change made while start()'s read is still open waits for that read instead of superseding it (IN-01)",
-    sweptAt: "024cf60f5b1277f69a47e7154a09b9d1d9949440",
+    sweptAt: "609d35641267a661546bc5b187488c39608ec121",
   },
   {
     row: "LIST-02.newest-seen-governs",
@@ -166,10 +188,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-02.no-demotion-under-interleaving",
     verdict: "killed",
     mutation: "list-lane-stored-view-not-checked",
-    digest: "28bcf81c7462bd569293331a24e788dc1d9fced2a115fb493a69f5066fd451d0",
+    digest: "fca2c9db835db46fbdf7b32b4f2c5135b5636df7933897115b1a9d443af206fa",
     failing:
       "Community List gap regressions (01-REVIEW-GAPS) > a save queued behind a parked unlock ingests the fragment that arrived while it waited and holds instead of publishing frags: 1 over frags: 2 (CR-01)",
-    sweptAt: "024cf60f5b1277f69a47e7154a09b9d1d9949440",
+    sweptAt: "609d35641267a661546bc5b187488c39608ec121",
   },
   {
     row: "LIST-02.sync-api-needs-open-lane",
@@ -193,28 +215,28 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-03.persist-verified-winners",
     verdict: "killed",
     mutation: "list-persist-skipped",
-    digest: "7c15945021f020547b2055b96cc2ba192ba374534b50eb2496136e054fb8cc97",
+    digest: "97191e688275638dfc10f4d4fa4edcf92790f774e19834ff58f795095bd4825a",
     failing:
-      "Community List restart recovery (LIST-03) > the stored record holds only signed ciphertext events, never membership plaintext (LIST-03)",
-    sweptAt: "024cf60f5b1277f69a47e7154a09b9d1d9949440",
+      "fragment persistence seam (LIST-03) > every new winner is handed to persist as signed events with the advisory count (D-01)",
+    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
   },
   {
     row: "LIST-03.restore-before-relay",
     verdict: "killed",
     mutation: "list-restore-skipped-at-start",
-    digest: "e109d0ccee04856038100bb393bc3bce6b7766e4f780f97f1c8296cbf2ffa9ea",
+    digest: "127a272b43ca7b149c59980aebf8726605a8bf44def66bbc94afdc10f46dc881",
     failing:
       "Community List restart recovery (LIST-03) > a restarted client restores its stored fragments before any relay answers and unlocks them on request (LIST-03)",
-    sweptAt: "024cf60f5b1277f69a47e7154a09b9d1d9949440",
+    sweptAt: "609d35641267a661546bc5b187488c39608ec121",
   },
   {
     row: "LIST-03.restore-verified",
     verdict: "killed",
     mutation: "list-restore-skips-authentication",
-    digest: "eae1d67f8eeb6ebe644aa3c5bcfad117fcd19b87472207189cacdbd5bfec573d",
+    digest: "7540b784887d7ec69e442d1be257f17679c008e12d2249495a74ed277018008c",
     failing:
       "fragment persistence seam (LIST-03) > restore() drops forged, foreign, wrong-kind and non-canonical events and reports one fragment-restore diagnostic (D-03)",
-    sweptAt: "024cf60f5b1277f69a47e7154a09b9d1d9949440",
+    sweptAt: "609d35641267a661546bc5b187488c39608ec121",
   },
   {
     row: "LIST-03.restored-not-evidence",
@@ -238,9 +260,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-04.baseline-recheck",
     verdict: "killed",
     mutation: "list-repack-baseline-recheck-skipped",
-    digest: "42aa765c8b3c2c5e084e679eac321f573c076520d2209b329186b5178cd7867f",
+    digest: "40375738dd5ad266f4179de472a57d66b52b382dcbc9beb92309a27f9f481c26",
     failing: "retires a staged repack when another device adds content between phases",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "LIST-04.dormant-merged",
@@ -282,10 +304,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-05.cancel-across-lifecycles",
     verdict: "killed",
     mutation: "list-publish-assert-current-skipped",
-    digest: "263a7a7853cecce0639aaea627f95a54dabb9f362cf4932c71b41831d3c5b66b",
+    digest: "9e9de4a0f5840071d796d2940a94e561745320d08f24499f3fb46cf65d0cf156",
     failing:
       "fragment persistence seam (LIST-03) > a write refused while it waits on persist publishes nothing more (CR-01, D-30)",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "LIST-05.durable-before-publish",
@@ -309,28 +331,28 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-05.single-repair-owner",
     verdict: "killed",
     mutation: "list-repair-rearmed-by-automatic-trigger",
-    digest: "d5ab6d182b6811b4778794d8f1e85a9a4cae44449c56ff1f98752e84ad8896a2",
+    digest: "f94cd369138d29ce3e69697168c5e849b91a6744dd06165e69e5c0d8f421f7b2",
     failing:
       "Community List repair duty (LIST-05, D-07, D-19) > a repair is never re-armed by its own publications and stays quiet once its budget is spent (LIST-05)",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "LIST-06.no-fragment-fields-above-zero",
     verdict: "killed",
     mutation: "list-scoped-write-keeps-fields-above-zero",
-    digest: "e589cdaa66b2c16fada658a0d4ba280d45430a4453f6691e21b8b25add3c8b0b",
+    digest: "48508207d3c163b4275c4ad38f8db3778096fe5031c6372c4124262c0e838e77",
     failing:
       "fragment-level extension placement (LIST-06) > a scoped write to fragment 1 drops fragment-level fields that fragment 0 already carries (D-09)",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "LIST-06.stranded-to-zero",
     verdict: "killed",
     mutation: "list-stranded-extension-keys-hidden",
-    digest: "28d6f7934b00b559efbcf808706d2ffa8cd0c5528f72441f68de6b6daf3c22b4",
+    digest: "0e4d9b57a03f8c438e1952d3e85eac74a1a95537d6b37656e5b79b1c5b0aa1cc",
     failing:
       "fragment-level extension placement (LIST-06) > a scoped write to fragment 1 writes fragment 0 first with stranded fields, then fragment 1 without them (D-18)",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "LIST-06.unknown-fields-survive",
@@ -354,9 +376,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-07.memberships-api",
     verdict: "killed",
     mutation: "list-memberships-runtime-export",
-    digest: "0833f58a871d99ff3ce6e56cd99e0e060a9d3f6e4dabe64a1d0b3ea0f9cb0168",
+    digest: "2f21f03f279f4763248f3db46a91d17f55ed6ceed738cf0cfe5bd1ab3841e87a",
     failing: "concord exports > client barrel exposes the ConcordMemberships type for memberships$ (D-13)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "LIST-08.no-lost-keys",
@@ -371,10 +393,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-08.no-overwritten-unread",
     verdict: "killed",
     mutation: "list-assert-readable-disabled",
-    digest: "3c7f24794aeb642f0ff4ad9564fb461f2815ce7570f5ce2c84a82e6e0d52b108",
+    digest: "9430923832524f6f926c6a35f000a97c8d9c06859376284d1c2d8c0f0ccf62a0",
     failing:
       "repack restart prefixes (LIST-04, D-17, D-20) > a locked dormant copy blocks a repack and nothing is published (D-05)",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "LIST-08.no-revived-tombstones",
@@ -398,10 +420,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.list-base64url-named-fields",
     verdict: "killed",
     mutation: "list-wire-keys-not-reencoded",
-    digest: "ee64072ac39ddc291dff3b450c1019a42eb4c06d938b509d80d4ec321a020410",
+    digest: "9326b40f5db12e7ab22c58dc781d79a9e99a304a3b8206187a426f2ed4985c3d",
     failing:
       "CORD-02 §8 fragment wire boundary > uses base64url, inherits identity, elides equal seeds and preserves staff roots",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "c2c797361a74417ade3208b9d2c47bc2fe8b90f6",
   },
   {
     row: "REL-01.list-count-governs-newest-larger-wins",
@@ -415,10 +437,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.list-event-ceiling",
     verdict: "killed",
     mutation: "list-event-overflow-ignored",
-    digest: "eafb51464b241365c7f8d8188c8af38f9d90e639e9c01fe9ca65b87c4561e053",
+    digest: "f4521bcc60ba92d613c7d5c3da3a83e8547464ebf0d2261b3dfe24a23d2de2c3",
     failing:
       "Community List event ceiling (CORD-02 §8) > a join that would push a nearly full fragment past 65,536 bytes starts a new fragment and every published event stays within the ceiling (CORD-02 §8)",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "REL-01.list-liveness-newest-wins",
@@ -476,10 +498,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.list-shrink-exempt",
     verdict: "killed",
     mutation: "list-shrink-exemption-removed",
-    digest: "ee4715eb9a3ec003b1c82588bdbf1e081368fc1188ab0fc50363c6e4946270d2",
+    digest: "d1172e8ca777299f148913bd2e4a0bf79ba487a7147226c258dcc5bc0b49e2dc",
     failing:
       "Community List event ceiling (CORD-02 §8) > a write that strictly shrinks a fragment already past the ceiling is published in place, while one that grows it splits (CORD-02 §8)",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "REL-01.list-snapshot-membership-subset",
@@ -503,10 +525,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.list-snapshot-omits-community-id",
     verdict: "killed",
     mutation: "list-wire-embedded-keeps-community-id",
-    digest: "9f77f2560a25d5b41a06774885d9f31b4187732184c76e2cd23d5396cbc4b196",
+    digest: "56de00bc6ed73162a75895e059c92c8770047257ccee3b54445ca7200bf1150d",
     failing:
       "CORD-02 §8 fragment wire boundary > uses base64url, inherits identity, elides equal seeds and preserves staff roots",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "c2c797361a74417ade3208b9d2c47bc2fe8b90f6",
   },
   {
     row: "REL-01.list-tombstone-wins-omit-entry",
@@ -547,10 +569,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "DEC-02.first-pin-after-proven-absence",
     verdict: "killed",
     mutation: "pin-first-write-absence-not-proved",
-    digest: "8321fdcbf021ab31fda2c70f6b2225bfbab6fbfda5edbcca0e59e91c5e1bb41a",
+    digest: "84965c9f0f6b956a0828613572a434da64400428b8fcb49e370284eae5c2f696",
     failing:
-      "ConcordCommunity setPins bootstrap > setPins rejects with unverified-edition while live when a retained edition may still verify (D-33)",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+      "ConcordChannel setPins bootstrap > setPins rejects with unverified-edition while live when a retained edition may still verify (D-33)",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "DEC-02.setpins-head-guard",
@@ -573,19 +595,19 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-01.deleted-edit-ignored",
     verdict: "killed",
     mutation: "pin-edit-deletions-ignored",
-    digest: "300722f6440a98695c479ecbf3ba3593f6eddd366eb94df551444a1080dbb11c",
+    digest: "6b3ddec44cbfdc51e13f756a4012b4bcc2c3141faea1e5f44f5b886cf3a6985b",
     failing:
       "edit helpers > newestValidEdit > newestValidEdit skips an Edit its own author deleted and falls back to the next undeleted Edit (D-31)",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "PIN-01.duplicate-entries-newest-bundle",
     verdict: "killed",
     mutation: "pin-edit-deletions-ignored",
-    digest: "300722f6440a98695c479ecbf3ba3593f6eddd366eb94df551444a1080dbb11c",
+    digest: "6b3ddec44cbfdc51e13f756a4012b4bcc2c3141faea1e5f44f5b886cf3a6985b",
     failing:
       "pin projection > a message listed more than once > a duplicate whose bundled Edit its author deleted never wins over an undeleted bundle (D-32)",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "PIN-01.never-older-edit",
@@ -649,10 +671,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-04.duplicate-entries-never-regress",
     verdict: "killed",
     mutation: "pin-collapse-last-copy-wins",
-    digest: "6cbdd898048c0b31672eda6e1a22dd7506d522f07d0d250522a4f039a689f856",
+    digest: "a6fcfdac014dbaa27d56d873db77a3c666f3f80a7ae7d2f2b60864156494d0f6",
     failing:
       "planPinUpkeep duplicate entries > an omission rewrite keeps the duplicate whose bundled Edit is newest (D-32)",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "PIN-04.never-bundle-deleted-edit",
@@ -667,17 +689,17 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-04.never-regress",
     verdict: "killed",
     mutation: "pin-refresh-regresses-to-older-edit",
-    digest: "c68db8935feb2fa527c46b42232093146a9793fd7c4eebe3973da55cac7a091c",
+    digest: "4a068c8e7032ba1b72c23a679ec1e5b0b993690554dd161d2734272fb61638d3",
     failing: "PinMaintainer edit-proof refresh > refresh never attaches an Edit older than the entry carries",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "PIN-04.no-other-form",
     verdict: "killed",
     mutation: "pin-refresh-attaches-unproven-edit",
-    digest: "ebc6145c3a9ba2f83de911c9b0fd2cf2bdf97c1c9e8fccc89660a6bb1d7089f5",
+    digest: "d49b30bb976fc03a7a62a5745b07a1c4d1e15ae595cf7d22692f36fb03fdf158",
     failing: "planPinUpkeep edit-proof refresh > a refresh replaces only the entry's edit bundle with a verified proof",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "PIN-05.newest-seal-retained",
@@ -751,10 +773,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-08.dissolved-self-scrub-only",
     verdict: "killed",
     mutation: "pin-dissolved-self-scrub-not-retained",
-    digest: "291b3ab740f478049708ea101787b4b61a77117f93cb688e8c11ec153d1c6ffa",
+    digest: "6e0e722519168a9e241b3b7c07bd08c7287b875ecb73e42f4ee2a654be711d80",
     failing:
       "ConcordCommunity pins after dissolution > after dissolution a self-deletion of a stored pinned message hides the pin and publishes no Pin List edition",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "98f43c16971f08b3e02cb32335ef1c8dec92139c",
   },
   {
     row: "PIN-08.stops-on-authority-loss",
@@ -779,15 +801,15 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     digest: "f4fdabade343a1f5f08caf2587abaaf92b86e9e1f2548b58c9f8617ddd61b9da",
     failing:
       "ConcordCommunity pin regressions across heads and Refoundings > an omission lost to a concurrent sibling edition is re-applied on the winning head",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "c0f4bdccab421a6df22e97d89aa2505db93e4781",
   },
   {
     row: "PIN-10.deleted-channels",
     verdict: "killed",
     mutation: "pin-duty-for-deleted-channel",
-    digest: "5ff82039985f8cbbe3d95e5827afa1c3267ef40da0c8893c1cbf4e35c2ae2a09",
+    digest: "603035cf0dbd56778150d3e5aae3e25c3c41529e13d4e2761af58d6c7ee4ea6f",
     failing: "PinMaintainer upkeep > a channel deleted while armed is not maintained",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "c0f4bdccab421a6df22e97d89aa2505db93e4781",
   },
   {
     row: "PIN-10.demotion",
@@ -809,10 +831,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-10.post-dissolution",
     verdict: "killed",
     mutation: "pin-dissolved-self-scrub-not-retained",
-    digest: "291b3ab740f478049708ea101787b4b61a77117f93cb688e8c11ec153d1c6ffa",
+    digest: "6e0e722519168a9e241b3b7c07bd08c7287b875ecb73e42f4ee2a654be711d80",
     failing:
       "ConcordCommunity pins after dissolution > after dissolution a self-deletion of a stored pinned message hides the pin and publishes no Pin List edition",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "98f43c16971f08b3e02cb32335ef1c8dec92139c",
   },
   {
     row: "PIN-10.replayed-heads",
@@ -880,27 +902,25 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-01.bounded-sweep",
     verdict: "killed",
     mutation: "exp-purge-wall-clock",
-    digest: "67a092eb1bbc0f801d7172b5fa825b6949316a145b03915ed7a27f2f37e48da2",
-    failing: "purge reach (EXP-01, CORD-08 §3) > purge judges expiry on the injected duty clock (D-07)",
-    sweptAt: "5f3b586e195d3214ac176b96a71557f5a7dfe3e6",
+    digest: "5d86800517d297378cb3b0389e47ef75ad912111a0670dd397cdb938eaee3380",
+    failing: "expiry reconciles its own batch deletes and keeps newer inserts outside that sweep",
+    sweptAt: "f9c5bb7e4d03bb7ef465afb499739c2200db6e77",
   },
   {
     row: "EXP-02.never-displayed",
     verdict: "killed",
-    mutation: "exp-open-sweep-skipped",
-    digest: "174ee7a85595ca3a775193b6419cff28112cdd0448f10a116bd67675b71d1ef1",
-    failing:
-      "cache hydration (EXP-02, CORD-08 §3) > an expired cached rumor is never displayed and is removed from the database when its store opens",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    mutation: "exp-window-shows-cached-expired",
+    digest: "567b7f76be3507b8532e8de714c74cdcd19582fb1a69cb9a2e6994e4e528a772",
+    failing: "hides an expired visible message at the exact signed boundary and refills without relay input",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "EXP-02.never-retained",
     verdict: "killed",
-    mutation: "exp-open-sweep-skipped",
-    digest: "174ee7a85595ca3a775193b6419cff28112cdd0448f10a116bd67675b71d1ef1",
-    failing:
-      "cache hydration (EXP-02, CORD-08 §3) > an expired cached rumor is never displayed and is removed from the database when its store opens",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    mutation: "exp-retain-gate-removed",
+    digest: "c0dc9c9f6ec868832bd488a575fa16d67bd9707987919b91f1fbc6c996a1ad44",
+    failing: "retention rechecks a verified Edit's signed expiry at admission",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "EXP-03.bounded",
@@ -923,17 +943,17 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-03.opt-in-owned",
     verdict: "killed",
     mutation: "exp-schedule-default-on",
-    digest: "48c0a9d9ee6c49e899faff1ab31a798c7df18daff8c53e7ac5153c4e8b6ba6bc",
+    digest: "c4f0cbfa24809f3508d8f5ef5d8e5f84f5085efb00c205912531583e18e8791a",
     failing: "community.schedulePurge (EXP-03, D-09..D-12) > no purge is scheduled by default",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "EXP-03.options-type-only",
     verdict: "killed",
     mutation: "exp-purge-options-exported-as-value",
-    digest: "9cd299762daa0341d8b902d216612ec5310c90877a3014b84123eb22c6f17576",
+    digest: "b9e8286ee1e478d91780162d37dc282e48e601baa2cc66abc11316124efb3327",
     failing: "concord exports > client barrel exposes the ConcordPurgeScheduleOptions type for schedulePurge (D-09)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "EXP-04.signed-tag-only",
@@ -955,18 +975,19 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-05.forged-outer-hide",
     verdict: "killed",
     mutation: "exp-community-addwrap-plain",
-    digest: "827f892384947de45bb8aeba91b3af9f3d46bcea9204b69b908ae1a6f0e6d93a",
+    digest: "d36af139967d330349e62a8c15c4e4e33ffd1c15fc9a40b41c1f379e8800b095",
     failing:
-      "forged outer expiration tags (CORD-08 §2, D-06) > a live rumor under a forged past outer tag is retained and displayed",
-    sweptAt: "e0c9601c83ffd6016d5d7f81d25d23540d65f56e",
+      "community envelope expiry (CORD-08 §§2–3) > a live rumor under a forged past outer tag is retained and displayed",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "EXP-05.forged-outer-revive",
     verdict: "killed",
     mutation: "exp-ingest-accepts-expired",
-    digest: "6a027ad4b1606cb596dc954e08e91bc0c210ea289b4d4e2a99e033f5bd36c5c3",
-    failing: "the receive boundary refuses an already-expired Chat rumor whatever its outer tag says (CORD-08 §2, §3)",
-    sweptAt: "02e5c7651346e962c501187e3177638a7509ee47",
+    digest: "d101caec5fabbc7c9f306c5c4cf781b28a6fd49d399456068b27e45dfe378f18",
+    failing:
+      "community envelope expiry (CORD-08 §§2–3) > an expired rumor under an absent or future outer tag is refused at ingest",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   // Rechecked the purge guard in an isolated working-tree snapshot over this base: the unmodified test
   // passed, and applying the timer to older Chat removed the unstamped message.
@@ -974,18 +995,18 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-05.non-retroactive",
     verdict: "killed",
     mutation: "exp-purge-applies-current-timer",
-    digest: "0690dec0f0797fb9ee838dbe329985f133ffc1ee727e7e39f8ab851452c2112a",
+    digest: "c83dd8023c10e21e1da71507b479ee8f814ee296db8ea81f38a1626b6af42221",
     failing:
-      "purge reach (EXP-01, CORD-08 §3) > timer changes are not retroactive: only messages stamped under a timer expire (CORD-08 §2)",
-    sweptAt: "6a973953e7e8441b8560d8d666adca79be969730",
+      "the timer and its notices (CORD-08 §§1, 4) > timer changes are not retroactive and announce the change in the readable channel",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "EXP-05.stamp-durable",
     verdict: "killed",
     mutation: "exp-stamp-skipped",
-    digest: "5db8b1ca412140d46e8b286f78f611d6cdc114731891cdc3271a9a0ba2c46f8e",
+    digest: "bdea5fd3053e373a6d725ce9a6524ff7c4bb3ca8d9e1a0ad2866eb43d721851c",
     failing: "copies author expiration onto the durable wrap and rechecks cached receives as time advances",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "EXP-05.tombstones",
@@ -993,8 +1014,8 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "exp-tombstones-expire",
     digest: "2b322e0348252e992b000df0d7db6f47460a82eb9482c30e3f0d49be6d07ec00",
     failing:
-      "cache hydration (EXP-02, CORD-08 §3) > retained deletion tombstones survive purge and hydration and a purged target is never resurrected (D-15)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+      "community envelope expiry (CORD-08 §§2–3) > retained deletion tombstones survive purge and hydration and a purged target is never resurrected (D-15)",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   // Both EXP-06 purge guards were rechecked separately in isolated working-tree snapshots over this base:
   // the unmodified cases passed, and each mutation failed its cited purge removal assertion.
@@ -1002,46 +1023,47 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-06.purge-pinned",
     verdict: "killed",
     mutation: "exp-purge-skips-chat-messages",
-    digest: "3bcd54ef4598ade19185b3deb7ade182aaacc9a58e50e6016713569ce72fcf53",
+    digest: "8ddd796c61bd56f39406c8b2a66702db62f06bb489cc617eaf0f786d5ff491de",
     failing:
       "ConcordCommunity pins and expiration purge (EXP-06) > purge removes an expired pinned message while the pin stays hidden and no Control edition is published (EXP-06)",
-    sweptAt: "6a973953e7e8441b8560d8d666adca79be969730",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "EXP-06.purge-wins",
     verdict: "killed",
     mutation: "exp-purge-skips-edits",
-    digest: "0abc9856c5d23892a5b90d3ad2df399d48ebb1051bf5a3f0d28cea6a4a1ea8d6",
+    digest: "c725c825038e8b7a849d13a4da04f0a59c548518c2198ff5dcad57a7733c0fe0",
     failing:
       "ConcordCommunity pins and expiration purge (EXP-06) > purge removes an expired newest Edit even when a pin then shows older bundled text (D-19)",
-    sweptAt: "6a973953e7e8441b8560d8d666adca79be969730",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "REL-01.exp-malformed-timer-off",
     verdict: "killed",
-    mutation: "exp-community-timer-unread",
-    digest: "0c5fa775c5326f3ff45ea43a0be83540d0ae493aa9ff3ea8bdc42be76646287f",
+    mutation: "exp-timer-coerced",
+    digest: "16b6cd29012b9ddde5e685a110a433759388a7703a44265d2aea50646a1979a7",
     failing:
-      "the timer and its notices (CORD-08 §1, §4) > a malformed message_expiration in the folded metadata reads as off, so a send carries no expiration (CORD-08 §1)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+      "the timer and its notices (CORD-08 §§1, 4) > a malformed message_expiration in the folded metadata reads as off, so a send carries no expiration (CORD-08 §1)",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
   {
     row: "REL-01.exp-notice-gated",
     verdict: "killed",
     mutation: "exp-notice-authority-open",
-    digest: "b4e7c42d87a6d462ff2f7c14a9491b47e9fc3e5990243677bce85de502592604",
+    digest: "f415e015a76705dcecd6f544de0d3814f577a47182a2fa1e00f426363909c912",
     failing:
-      "the timer and its notices (CORD-08 §1, §4) > a timer notice is displayed only when its author holds MANAGE_METADATA in the fold (CORD-08 §4)",
-    sweptAt: "02e5c7651346e962c501187e3177638a7509ee47",
+      "the timer and its notices (CORD-08 §§1, 4) > a timer notice is displayed only when its author holds MANAGE_METADATA in the fold (CORD-08 §4)",
+    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
   },
+  // Confirmed A8 group sweep on the frozen migration source; existing end-to-end witnesses retained.
   {
     row: "DEC-03.send-thread-alias",
     verdict: "killed",
-    mutation: "forum-subject-tag-omitted",
-    digest: "d7881c8e5db3206678a51f2ee77bf75f65fac4358a2de2f713462b5000d928fc",
+    mutation: "forum-send-message-thread-title-dropped",
+    digest: "f06c0cf73a44cb0c12fd9a59fe07e13c3619fb9fbb60bf56f112d3cd2bc2d75a",
     failing:
-      "titled forum posts (FORUM-01, FORUM-02, DEC-03) > sendThread publishes a titled kind 9 and never a kind 11 (DEC-03, D-02)",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+      "titled forum posts (FORUM-01, FORUM-02, DEC-03) > a new forum thread publishes a titled kind 9 and never a kind 11 (DEC-03, D-02)",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-01.subject-cap",
@@ -1050,33 +1072,33 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     digest: "f0f85d4d026ce7ba496c84f36b62a08ced09c000bd3312afcdbb23b528a028a0",
     failing:
       "forum subjects (CORD-03 §3, FORUM-01, FORUM-02) > assertSubject accepts exactly 256 UTF-8 bytes and rejects 257 with a RangeError (D-03)",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-01.subject-wire",
     verdict: "killed",
     mutation: "forum-subject-tag-omitted",
-    digest: "d7881c8e5db3206678a51f2ee77bf75f65fac4358a2de2f713462b5000d928fc",
+    digest: "31c3bc8419ba13592c53056cebdaa1e548263040d8217e84124d92dd8e22af46",
     failing:
       "titled forum posts (FORUM-01, FORUM-02, DEC-03) > sendMessage with a subject publishes kind 9 with one subject tag and the channel binding (CORD-03 §3)",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "FORUM-02.display-truncation",
     verdict: "killed",
     mutation: "forum-overlong-subject-dropped",
-    digest: "276541b2e7477edfaef674db51dad3da9ebfe91315f44935f1b3f4fdaa190dfb",
+    digest: "700f1d871c7d2bf07bdbc92d1e2ed6a25ab30ed6c30e5d80ae33aa6cdbf4250d",
     failing:
       "titled forum posts (FORUM-01, FORUM-02, DEC-03) > a received post with an overlong subject is kept and displays truncated on a code-point boundary (FORUM-02, D-04)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-03.channels-reemit",
     verdict: "killed",
     mutation: "forum-channel-views-always-chat",
-    digest: "ba0eb7c63dac263be0711db440006dce91bf31e70d6fb639e7859e2d48139e48",
+    digest: "06bb5b60346c0b18e63e82b86df31f8d9642e0a74c2b9d41a4563d3162b662d9",
     failing: "channel view mode (FORUM-03, D-05, D-06, D-23) > channels$ re-emits when a channel's view changes (D-06)",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "FORUM-03.create-view",
@@ -1085,7 +1107,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     digest: "5deec8d8c1e69712acb16d37e928b41922f2bb7b56327692e7dd7ae9c454488d",
     failing:
       "channel view mode (FORUM-03, D-05, D-06, D-23) > createChannel rejects an unknown view before minting a key",
-    sweptAt: "b42ea0441368b65f0ace046a2c4cc980d256cdb6",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-03.view-preserved",
@@ -1094,7 +1116,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     digest: "eafe86609af27585e6c37e6fdbf1abeece1bc5f7d09c3ee7b8bcfe33f8ccf857",
     failing:
       "channel view mode (FORUM-03, D-05, D-06, D-23) > an unknown view value presents as chat and survives deleteChannel unchanged (D-05)",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-03.view-typed",
@@ -1103,7 +1125,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     digest: "2e448a9443898fff3c4764677757db77ee886c265449a7fe3233d23432dc44cd",
     failing:
       "channel view mode (CORD-03 §2, FORUM-03) > channelViewMode presents forum only for the exact value and chat for anything else (D-05)",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-04.receiver-ignores-k",
@@ -1111,16 +1133,16 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "forum-edit-requires-k",
     digest: "5a67ff77207dc6779b096868fbdcf572a633805201c2553c48200728ffdb6c70",
     failing: "edit target kinds (FORUM-04, D-07) > an Edit with no k, a wrong k or k=11 still applies to its target",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-05.kind-11-readable",
     verdict: "killed",
     mutation: "forum-kind-11-dropped-on-receive",
-    digest: "70644cc886febf5001fe217788b1291fe8d98333933c4ad176f45a77a3a589d4",
+    digest: "f041b330f14e1a5610f986c7a0cc1ef4b91f74717d9ddc75f6e52f30a96af906",
     failing:
       "legacy kind 11 history (FORUM-05, D-08) > a retained kind 11 thread root stays readable in channelTimeline",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-06.subject-exports",
@@ -1128,7 +1150,7 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "forum-export-subject-max-bytes-hidden",
     digest: "746c3b8c040e12bc3c340a2a7e962e7bddac8393099077d7f62b54c562cec33b",
     failing: "concord exports > forum subject helpers and includeSubject are public runtime exports (FORUM-06)",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "FORUM-06.view-exports",
@@ -1136,24 +1158,24 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     mutation: "forum-export-channel-view-mode-hidden",
     digest: "a5c2a274aa61583b7485aad463fef0b3e59ce6d0fdf451426ea8886e47646832",
     failing: "concord exports > channelViewMode is a public runtime export (FORUM-06)",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "REL-01.forum-binding-commit",
     verdict: "killed",
     mutation: "forum-binding-channel-tag-omitted",
-    digest: "0544aa487c41daa5a9b1f6b6bd2d7bd9b111d4c741c8a3d3d290c6ff106adcc0",
+    digest: "e15726d770062c4fe7281db790a0e2aec1887461c607d4147a360cc99b29581a",
     failing: "chat operations > includeChannelBinding adds channel + epoch tags",
-    sweptAt: "88000d6794cb703eff14a8ca853f64c3f305d011",
+    sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
     row: "REL-01.forum-binding-drop",
     verdict: "killed",
     mutation: "forum-community-route-skips-binding",
-    digest: "ec8420f8a63976f0322b68795ba45fef72252477f1e328b1f6b0b206b2eb47ee",
+    digest: "5c208d85086465e7c9e7742003caff177c3082ffb1d465a08d092538fd8d10df",
     failing:
       "channel and epoch binding (CORD-03 §3) > a received rumor whose channel or epoch tag does not strict-equal its plane is dropped (CORD-03 §3)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
   },
   {
     row: "BAN-01.exports",
@@ -1177,19 +1199,19 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "BAN-02.last-intent-wins",
     verdict: "killed",
     mutation: "ban-unban-lost-own-not-republished",
-    digest: "bd6192e8b8c18d53a02b4a30ea7b3f0c02cd2a92bcf6a782540044466a5804b4",
+    digest: "e30a6738b34de666ededf7261b33b5d434ef9574a4df9cfa3a39dfed002274db",
     failing:
       "serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12) > unban of a lost own ban republishes the head unchanged so the ban cannot be revived (D-12, D-21)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
   },
   {
     row: "BAN-02.serialized",
     verdict: "killed",
     mutation: "ban-writes-not-serialized",
-    digest: "2bad3035edec09a577dbaebb0a724ec80c1f37465d59bbf74a28c9599e02faec",
+    digest: "1befd776bdeabd4b44174242dc11f74d0dfb1c7c1161018f9271d35a9f695543",
     failing:
       "serialized and rate-limited Banlist writes (BAN-02, D-10, D-11, D-12) > parallel ban calls chain into consecutive editions and keep every ban (D-10)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
   },
   {
     row: "BAN-03.no-revive-removal",
@@ -1213,10 +1235,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "BAN-03.own-bans-only",
     verdict: "killed",
     mutation: "ban-heal-seeds-foreign-edition",
-    digest: "49d39aa4f31d71bd21a277987266d894339785a51d671d6abd45a8b5b13ecc66",
+    digest: "ec52d108844899163aaef1d49d2e3368573d345b7dc89baf889b5076abfeb834",
     failing:
       "planBanlistReHeal (CORD-04 §4, BAN-03, D-12..D-15, D-19, D-21) > only editions this client authored seed candidates (D-14)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
   },
   {
     row: "BAN-04.bounded-owned",
@@ -1239,17 +1261,18 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "BAN-04.stops-on-authority-loss",
     verdict: "killed",
     mutation: "ban-heal-authority-loss-unchecked",
-    digest: "4deeed89bf83ea378a235e7a91a762ce9e9ccacd0959ffe659b365372b9bcb5b",
+    digest: "56e46ea2fd6d065483f066444e81dbdbf2e473507ea19d4657c514dcf981b3c8",
     failing: "ban re-heal (BAN-03, BAN-04, D-11..D-15) > demotion while a heal waits cancels it (D-15)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
   },
   {
     row: "BAN-04.stops-on-lifecycle",
     verdict: "killed",
-    mutation: "ban-heal-survives-dissolution",
-    digest: "241fc015e87dbee6327e70f14b9350664d233c9106fba881f05cc5daa9cbd515",
-    failing: "ban re-heal (BAN-03, BAN-04, D-11..D-15) > dissolution and dispose cancel a waiting heal (D-15)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    mutation: "ban-heal-runs-during-refounding",
+    digest: "29b93ec094b4f843f20322f07c0e9bb8ef7d1509ea1a8aaf5eae761ab3c279ce",
+    failing:
+      "ban re-heal (BAN-03, BAN-04, D-11..D-15) > no heal runs while a Refounding is in flight, and a failed Refounding lets it resume",
+    sweptAt: "c0f4bdccab421a6df22e97d89aa2505db93e4781",
   },
   {
     row: "BAN-04.typed-non-convergence",
@@ -1264,10 +1287,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "BAN-05.devices",
     verdict: "killed",
     mutation: "ban-heal-not-keyed-to-head",
-    digest: "911872d071397e05794e1d4bec4cf9a65fa60050cd6ed010fa0bba3480189fec",
+    digest: "18ccac3224ea038cc0f7745b67d79763fe2f8064cc39ad60ef7e6e8e1caa4d73",
     failing:
       "ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-19, D-21) > two engines with one signer publish at most one heal between them",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
   },
   {
     row: "BAN-05.mixed-rank-heal",
@@ -1291,10 +1314,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "BAN-05.other-holders",
     verdict: "killed",
     mutation: "ban-heal-seeds-foreign-edition",
-    digest: "49d39aa4f31d71bd21a277987266d894339785a51d671d6abd45a8b5b13ecc66",
+    digest: "ec52d108844899163aaef1d49d2e3368573d345b7dc89baf889b5076abfeb834",
     failing:
       "ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-19, D-21) > another BAN holder never re-applies a ban it did not write (D-14)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
   },
   {
     row: "BAN-05.refounding-scope",
@@ -1303,34 +1326,34 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     digest: "8bc242eb3cdbcf3343cf665a5f35893665ee41766828b6437f17cfd4c646bbd1",
     failing:
       "ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-19, D-21) > a ban lost before a Refounding is not re-applied after a restart into the new epoch (D-15)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "c0f4bdccab421a6df22e97d89aa2505db93e4781",
   },
   {
     row: "BAN-05.rejected-ack",
     verdict: "killed",
     mutation: "ban-publish-not-acknowledged",
-    digest: "1d02415cb197374dfc82c767ac4511dcd2bd98f315709d2c40cbf2c8843e3d35",
+    digest: "d81b5386e744d554e78301170307e1dc12190ef098815608121a0d3d70e24515",
     failing:
       "acknowledged and rank-safe Banlist writes (D-13, D-19, D-20) > a rejected acknowledgment rejects with RequiredPublishError and changes no local state (D-20)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
   },
   {
     row: "BAN-05.restart",
     verdict: "killed",
-    mutation: "ban-unban-lost-own-not-republished",
-    digest: "bd6192e8b8c18d53a02b4a30ea7b3f0c02cd2a92bcf6a782540044466a5804b4",
+    mutation: "ban-retained-heal-immediate",
+    digest: "e4cdfe68316d7981086679b3dd1d93d3918e162f02c518200240f085e7efe8dd",
     failing:
-      "ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-19, D-21) > a restarted engine never revives a ban its later own unban cancelled (D-21)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+      "ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-19, D-21) > a restarted engine heals a lost newest own ban once (D-21)",
+    sweptAt: "c0f4bdccab421a6df22e97d89aa2505db93e4781",
   },
   {
     row: "DEC-04.banned-self-delete",
     verdict: "killed",
     mutation: "ban-self-delete-ignored-by-upkeep",
-    digest: "8f31c21e1140272c3286527dc13332d8029ae1337dfc840afab490cd39d0375d",
+    digest: "a530d866de856dabec67d58b865c5bea06788991e767ff3600a3c6123a0d1468",
     failing:
       "banned pinners (DEC-04, D-16) > a banned author's own deletion of a pinned message still hides it and is upkept once (D-16)",
-    sweptAt: "0adb90c57503376efce6baf030f02db2e315fd7c",
+    sweptAt: "609d35641267a661546bc5b187488c39608ec121",
   },
   {
     row: "DEC-04.fallback-no-republish",
@@ -1345,10 +1368,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "DEC-04.writer-replaces-reverted-head",
     verdict: "killed",
     mutation: "ban-writer-chains-over-rejected-edition",
-    digest: "b6bbc2a689395a2d5bd620d1f96b54f00b9c11dc6c79a4a6c18684091067231d",
+    digest: "272f17ee6f8ad44a9d0cb19b0b1370abe034f65b2de407e295f4f7a2ef8d14ac",
     failing:
       "banned pinners (DEC-04, D-16) > the next authorized writer replaces a reverted Pin List head after a pinner is banned (D-16)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "c0f4bdccab421a6df22e97d89aa2505db93e4781",
   },
   {
     row: "REL-01.ban-derived-coordinate",
@@ -1405,10 +1428,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.ban-same-version-converges",
     verdict: "killed",
     mutation: "ban-tie-higher-rumor-id",
-    digest: "93d3be5a4cc9f89f36723da6bdbb2f373ad64a988a5845d5906ed307dbea74ea",
+    digest: "6f97f15f1f4045040ffa6afaa4658dfb9cb9352e52d2a787b98eb97ded9aaf52",
     failing:
-      "Banlist fold (CORD-04 §§1, 3, 4, 5) > keeps the higher-ranked of two same-version Banlist editions and drops the other's addition (CORD-04 §1, §4)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+      "Banlist fold (CORD-04 §§1, 3, 4, 5) > breaks a same-version tie between equal authorities by the lower rumor id (CORD-04 §1)",
+    sweptAt: "c0f4bdccab421a6df22e97d89aa2505db93e4781",
   },
   {
     row: "REL-01.ban-signer-holds-ban",
@@ -1621,6 +1644,26 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
     // The table claims nothing outside the in-scope MUST rows.
     expect(CONFORMANCE_VERDICTS.filter((verdict) => !inScope.includes(verdict.row)).map((verdict) => verdict.row))
       .toEqual([]);
+  });
+
+  it("supplemental kills only document covered SHOULD rows in their own sweep groups", async () => {
+    expect(SUPPLEMENTAL_VERDICTS.map(({ row }) => row)).toEqual([
+      "EXP-01.every-folded-channel",
+      "EXP-01.private-and-held-epochs",
+    ]);
+    expect(await verdictProblems(SUPPLEMENTAL_VERDICTS, GUARD_MUTATIONS, MUTATION_EXEMPTIONS, CONFORMANCE_LEDGER))
+      .toEqual([]);
+    for (const verdict of SUPPLEMENTAL_VERDICTS) {
+      const entry = CONFORMANCE_LEDGER.find((candidate) => candidate.id === verdict.row)!;
+      const mutation = GUARD_MUTATIONS.find((candidate) => candidate.id === verdict.mutation);
+      expect({ verdict: verdict.verdict, status: entry.status, level: entry.level, group: mutation?.group }).toEqual({
+        verdict: "killed",
+        status: "covered",
+        level: "SHOULD",
+        group: sweepGroupOf(entry),
+      });
+      expect(SWEEP_GROUPS).toContain(mutation!.group);
+    }
   });
 
   it("the verdict checker rejects stale or malformed entries", async () => {

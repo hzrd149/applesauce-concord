@@ -177,7 +177,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/lane.ts",
         find: "    const run = this.tail.then(() => (this.isClosed ? undefined : step()));",
-        replace: "    const run = Promise.resolve().then(() => (this.isClosed ? undefined : step()));",
+        replace:
+          "    void this.tail;\n    const run = Promise.resolve().then(() => (this.isClosed ? undefined : step()));",
       },
     ],
     note:
@@ -239,7 +240,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "client/client.ts",
         find: "    assertLive();\n    await this.saveCommunityList().catch((error) => {",
         replace:
-          "    if (failure) throw failure.error;\n    assertLive();\n    await this.saveCommunityList().catch((error) => {",
+          "    const rethrow = (result: { error: unknown } | undefined): void => { if (result) throw result.error; };\n    rethrow(failure);\n    assertLive();\n    await this.saveCommunityList().catch((error) => {",
       },
     ],
     note:
@@ -295,12 +296,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/lane.ts",
         find: "  private async ingestStored(): Promise<boolean> {\n",
-        replace: "  private async ingestStored(): Promise<boolean> {\n    if (this.options) return true;\n",
+        replace: "  private async ingestStored(): Promise<boolean> {\n    if (Boolean(this.options)) return true;\n",
       },
       {
         file: "client/community-list/lane.ts",
         find: "  private viewCurrent(): boolean {\n",
-        replace: "  private viewCurrent(): boolean {\n    if (this.options) return true;\n",
+        replace: "  private viewCurrent(): boolean {\n    if (Boolean(this.options)) return true;\n",
       },
     ],
     note:
@@ -385,7 +386,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/sync.ts",
         find: "    if (!persist) return;",
-        replace: "    return;",
+        replace: "    if (!persist || Boolean(persist)) return;",
       },
     ],
     note:
@@ -413,7 +414,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/sync.ts",
         find: "        const accepted = this.accept(event, pubkey);",
-        replace: "        const accepted = this.shape(event);",
+        replace: "        void pubkey;\n        const accepted = this.shape(event);",
       },
     ],
     note:
@@ -428,7 +429,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "client/community-list/store.ts",
         find:
           "    !isPlainObject(parsed) || parsed.version !== COMMUNITY_LIST_FRAGMENT_RECORD_VERSION || parsed.pubkey !== pubkey ||",
-        replace: "    !isPlainObject(parsed) ||",
+        replace: "    !isPlainObject(parsed) || Boolean(pubkey) && false ||",
       },
     ],
     note:
@@ -442,7 +443,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/lane.ts",
         find: "    await this.restoreStored();\n    if (this.isClosed) return CANCELLED;",
-        replace: "    await Promise.resolve();\n    if (this.isClosed) return CANCELLED;",
+        replace: "    void this.restoreStored;\n    await Promise.resolve();\n    if (this.isClosed) return CANCELLED;",
       },
     ],
     note:
@@ -579,7 +580,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/sync.ts",
         find: "        if (this.seen.get(coordinate)?.id !== baseline.get(coordinate)) {",
-        replace: "        if (false) {",
+        replace: "        void coordinate;\n        if (false) {",
       },
     ],
     note:
@@ -622,7 +623,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "client/community-list/sync.ts",
         find:
           '    if (this.seen.get(index)?.id !== this.fragments.get(index)?.id) throw new Error("Newest fragment is unread");',
-        replace: '    if (false) throw new Error("Newest fragment is unread");',
+        replace: '    void index;\n    if (false) throw new Error("Newest fragment is unread");',
       },
     ],
     note:
@@ -636,7 +637,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/lane.ts",
         find: '    if (request() !== "quiet" || !explicit) return;',
-        replace: '    if (request() !== "quiet") return;',
+        replace: '    void explicit;\n    if (request() !== "quiet") return;',
       },
     ],
     note:
@@ -693,7 +694,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/sync.ts",
         find: "      this.assertReadable(index);\n      assertCurrent();\n      // D-31: evidence withdrawn",
-        replace: "      this.assertReadable(index);\n      // D-31: evidence withdrawn",
+        replace: "      this.assertReadable(index);\n      void assertCurrent;\n      // D-31: evidence withdrawn",
       },
     ],
     note:
@@ -778,7 +779,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "client/community-list/fragments.ts",
         find:
           "    const own = retainExtensions ? previous!.document : {};\n    return { ...own, frags: this.count, entries, tombstones };",
-        replace: "    return { ...previous?.document, ...merged, frags: this.count, entries, tombstones };",
+        replace:
+          "    void retainExtensions;\n    return { ...previous?.document, ...merged, frags: this.count, entries, tombstones };",
       },
     ],
     note:
@@ -792,7 +794,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/fragments.ts",
         find: "    return Object.keys(extras).filter((key) => !zero || !(key in zero)).sort();",
-        replace: "    return [];",
+        replace: "    void extras;\n    void zero;\n    return [];",
       },
     ],
     note:
@@ -820,7 +822,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/community-list-wire.ts",
         find: "        ...extras,\n        community_id: key(entry.community_id, true),",
-        replace: "        added_at: entry.added_at,\n        community_id: key(entry.community_id, true),",
+        replace:
+          "        ...(void extras, {}),\n        added_at: entry.added_at,\n        community_id: key(entry.community_id, true),",
       },
     ],
     note:
@@ -906,7 +909,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "client/index.ts",
         find: 'export type { ConcordMemberships } from "./community-list/memberships.ts";',
         replace:
-          'export type { ConcordMemberships } from "./community-list/memberships.ts";\nexport const ConcordMemberships = undefined;',
+          'export type ConcordMemberships = import("./community-list/memberships.ts").ConcordMemberships;\nexport const ConcordMemberships = undefined;',
       },
     ],
     note:
@@ -948,7 +951,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/community-list-wire.ts",
         find: "    return base64urlnopad.encode(hexToBytes(value));",
-        replace: "    return value;",
+        replace: "    void hexToBytes;\n    return value;",
       },
     ],
     note:
@@ -976,7 +979,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/community-list-wire.ts",
         find: "  if (embedded) delete out.community_id;\n  else out.community_id = key(out.community_id, encode);",
-        replace: "  out.community_id = key(out.community_id, encode);",
+        replace: "  void embedded;\n  out.community_id = key(out.community_id, encode);",
       },
     ],
     note:
@@ -1032,7 +1035,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/community-list-wire.ts",
         find: "        return latest ? { ...channel, name: latest.name } : channel;",
-        replace: "        return channel;",
+        replace: "        void latest;\n        return channel;",
       },
     ],
     note:
@@ -1204,7 +1207,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/sync.ts",
         find: "    return bytes > COMMUNITY_LIST_EVENT_MAX_BYTES && (!previous || bytes >= eventSize(previous));",
-        replace: "    return false;",
+        replace: "    void bytes;\n    void previous;\n    return false;",
       },
     ],
     note:
@@ -1253,7 +1256,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/community-list/sync.ts",
         find: "    return bytes > COMMUNITY_LIST_EVENT_MAX_BYTES && (!previous || bytes >= eventSize(previous));",
-        replace: "    return bytes > COMMUNITY_LIST_EVENT_MAX_BYTES;",
+        replace: "    void previous;\n    return bytes > COMMUNITY_LIST_EVENT_MAX_BYTES;",
       },
     ],
     note:
@@ -1313,7 +1316,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         find:
           "if (options.deletions && isAuthorDeleted({ id, pubkey: candidate.pubkey }, options.deletions)) continue;",
         replace:
-          "if (false && options.deletions && isAuthorDeleted({ id, pubkey: candidate.pubkey }, options.deletions)) continue;",
+          "if (options.deletions && Boolean(false) && isAuthorDeleted({ id, pubkey: candidate.pubkey }, options.deletions)) continue;",
       },
     ],
     note:
@@ -1355,7 +1358,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/pin-upkeep.ts",
         find: "      ...(wins ? { entry, pin } : { entry: kept.entry, pin: kept.pin }),",
-        replace: "      ...(wins || true ? { entry, pin } : { entry: kept.entry, pin: kept.pin }),",
+        replace: "      ...(wins || Boolean(true) ? { entry, pin } : { entry: kept.entry, pin: kept.pin }),",
       },
     ],
     note:
@@ -1438,8 +1441,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pins.ts",
-        find: "      isBanned: (pubkey) => state.banlist.has(pubkey),",
-        replace: "      isBanned: (pubkey) => state.banlist.has(pubkey) && false,",
+        find: "        isBanned: (pubkey) => view.state.banlist.has(pubkey),",
+        replace: "        isBanned: (pubkey) => view.state.banlist.has(pubkey) && false,",
       },
     ],
     note:
@@ -1510,7 +1513,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/pin-upkeep.ts",
         find: "  if (\n    input.displayHeads?.has(input.eid) ||",
-        replace: "  if (\n    false &&\n    (input.displayHeads?.has(input.eid) ||",
+        replace: "  if (\n    Boolean(false) &&\n    (input.displayHeads?.has(input.eid) ||",
       },
       {
         file: "helpers/pin-upkeep.ts",
@@ -1643,7 +1646,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/pin-upkeep.ts",
         find: "    if (proof) return { ...entry, edit: proof };",
-        replace: "    if (proof || true) return { ...entry, edit: proof };",
+        replace: "    if (proof || Boolean(true)) return { ...entry, edit: proof };",
       },
     ],
     note:
@@ -1657,7 +1660,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/pin-upkeep.ts",
         find: "      pin.edit &&\n      newestValidEdit(pin.rumor, [pin.edit, candidate]",
-        replace: "      pin.edit && false &&\n      newestValidEdit(pin.rumor, [pin.edit, candidate]",
+        replace: "      pin.edit && Boolean(false) &&\n      newestValidEdit(pin.rumor, [pin.edit, candidate]",
       },
     ],
     note:
@@ -1672,7 +1675,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "helpers/pin-upkeep.ts",
         find: "  if (!current || (input.now !== undefined && isRumorExpired(current, input.now))) return fallback;",
         replace:
-          "  if (!current || (input.now !== undefined && false && isRumorExpired(current, input.now))) return fallback;",
+          "  if (!current || (input.now !== undefined && Boolean(false) && isRumorExpired(current, input.now))) return fallback;",
       },
     ],
     note:
@@ -1863,6 +1866,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pin-maintainer.ts",
+        find: "        wanted.has(channelId) && watch.head === this.host.headHash(channelId) &&",
+        replace:
+          "        (wanted.has(channelId) || !this.host.state().channels.some((value) => value.channel_id === channelId)) &&\n        watch.head === this.host.headHash(channelId) &&",
+      },
+      {
+        file: "client/pins/pin-maintainer.ts",
         find:
           "      this.host.state().channels.some((value) => value.channel_id === channelId) &&\n      this.host.headHash(channelId) === headHash;",
         replace: "      this.host.headHash(channelId) === headHash;",
@@ -1879,7 +1888,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
     ],
     note:
-      "A channel deleted while upkeep is armed is not maintained; ignoring the folded channel list keeps a duty alive for a channel that no longer exists.",
+      "A channel deleted while upkeep is armed is not maintained; retaining its watch and bypassing the live-channel checks keeps the duty alive.",
   },
   {
     id: "pin-dissolved-self-scrub-not-retained",
@@ -1888,8 +1897,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "    } else if (this.sealed && !await this.pinning.isHistoricalSelfDelete(info, decoded.rumor)) return;",
-        replace: "    } else if (this.sealed) return;",
+        find: '    if (this.sealed && !await proveSelfScrub()) return "rejected";',
+        replace:
+          '    if (this.sealed && !await proveSelfScrub()) return "rejected";\n    if (this.sealed) return "retained";',
       },
     ],
     note:
@@ -1902,10 +1912,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pins.ts",
-        find:
-          "      pinned ??= this.pinnedBy(info.channelId, rumor.pubkey);\n      if (!pinned.has(tag[1])) return false;",
+        find: "      pinned ??= this.pinnedBy(info, rumor.pubkey);\n      if (!pinned.has(tag[1])) return false;",
         replace:
-          "      pinned ??= this.pinnedBy(info.channelId, rumor.pubkey);\n      if (!pinned.has(tag[1]) && false) return false;",
+          "      pinned ??= this.pinnedBy(info, rumor.pubkey);\n      if (!pinned.has(tag[1]) && false) return false;",
       },
     ],
     note:
@@ -2234,10 +2243,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find:
-          "    // CORD-08 \u00a73: judged at the engine's duty clock, in Unix seconds.\n    const now = host.duties().clock.now() / 1000;",
-        replace:
-          "    // CORD-08 \u00a73: judged at the engine's duty clock, in Unix seconds.\n    const now = Date.now() / 1000;",
+        find: "    return this.sweepExpired(this.host.duties.clock.now() / 1000, alive);",
+        replace: "    return this.sweepExpired(Date.now() / 1000, alive);",
       },
     ],
     note:
@@ -2250,13 +2257,13 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find:
-          '        host.diagnostics.report({ stage: "expiration-purge", key: ids[i], error: entry.error });\n        continue;',
-        replace: "        continue;",
+        find: '          const generation = await host.store.partitionState(name, { priority: "background" });',
+        replace:
+          '          const generation = await Promise.resolve().then(() => host.store.partitionState(name, { priority: "background" })).catch(() => undefined);',
       },
     ],
     note:
-      "A channel store that cannot be opened is reported as expiration-purge with its channel id; swallowing the error hides a purge that silently skipped a channel (CORD-08 \u00a73).",
+      "Failure reading a retained generation is reported as expiration-purge; swallowing it silently leaves a sweep incomplete (CORD-08 §3).",
   },
   {
     id: "exp-purge-failure-aborts",
@@ -2265,8 +2272,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "error: entry.error });\n        continue;",
-        replace: "error: entry.error });\n        break;",
+        find: '            host.diagnostics.report({ stage: "expiration-purge", key: name, error });\n          }',
+        replace:
+          '            host.diagnostics.report({ stage: "expiration-purge", key: name, error });\n            break;\n          }',
       },
     ],
     note:
@@ -2279,8 +2287,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: '        host.diagnostics.report({ stage: "expiration-purge", key: ids[i], error });',
-        replace: "        void error;",
+        find: '            host.diagnostics.report({ stage: "expiration-purge", key: name, error });',
+        replace: "            void error;",
       },
     ],
     note:
@@ -2293,8 +2301,13 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (this.host.disposed()) return Promise.resolve(0);",
-        replace: "    if (false && this.host.disposed()) return Promise.resolve(0);",
+        find: "    if (this.host.duties.disposed) return Promise.resolve(0);",
+        replace: "    if (false && this.host.duties.disposed) return Promise.resolve(0);",
+      },
+      {
+        file: "client/channels/expiration-purge.ts",
+        find: "this.sweep(Math.floor(now), () => alive() && !this.host.duties.disposed)",
+        replace: "this.sweep(Math.floor(now), alive)",
       },
     ],
     note:
@@ -2322,41 +2335,49 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/channels/timeline.ts",
         find: "expand(({ delay }) => delay === undefined ? EMPTY : timer(delay).pipe(map(compute)))",
-        replace: "expand(() => EMPTY)",
+        replace: "expand(() => (void timer, EMPTY))",
+      },
+      {
+        file: "client/channels/envelope-timeline.ts",
+        find: "              if (times.length) {",
+        replace: "              if (times.length && false) {",
       },
     ],
     note:
       "A message stored before its expiry passed must still disappear without new traffic (CORD-08 \u00a73); the re-check at the next expiry boundary is what hides it, and a clock that never fires keeps it displayed.",
   },
   {
-    id: "exp-open-sweep-skipped",
+    id: "exp-window-shows-cached-expired",
     group: "A4",
-    rows: ["EXP-02.never-displayed", "EXP-02.never-retained"],
+    rows: ["EXP-02.never-displayed"],
     sites: [
       {
-        file: "client/community.ts",
-        find:
-          '      if (planeKey.startsWith("channel:")) this.expiry.hydrate(planeKey.slice("channel:".length), store);',
-        replace:
-          '      if (false && planeKey.startsWith("channel:")) this.expiry.hydrate(planeKey.slice("channel:".length), store);',
+        file: "client/channels/channel-visibility.ts",
+        find: "envelope.ms > nowMs || (!expiredEdit && chatExpired(envelope, nowMs)) ||",
+        replace: "envelope.ms > nowMs ||",
+      },
+      {
+        file: "client/channels/envelope-timeline.ts",
+        find: "isRumorExpired(candidate.rumor) || deleted(candidate.rumor, effects.rumors, ctx.policy) ||",
+        replace: "deleted(candidate.rumor, effects.rumors, ctx.policy) ||",
       },
     ],
     note:
-      "An expired rumor cached by an earlier session is deleted when its channel store opens (CORD-08 \u00a73); without the open-time sweep it stays on disk and in the display.",
+      "A retained expired rumor is never displayed even before an explicit purge (CORD-08 §3); disabling both read gates exposes previously stored expired text.",
   },
   {
-    id: "exp-open-sweep-after-dispose",
+    id: "exp-sweep-removes-after-dispose",
     group: "A4",
-    rows: ["EXP-02.never-retained"],
+    rows: ["EXP-01.bounded-sweep"],
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (host.disposed()) return;\n    const now = host.duties().clock.now() / 1000;",
-        replace: "    if (false && host.disposed()) return;\n    const now = host.duties().clock.now() / 1000;",
+        find: "            if (!eligible()) break;\n            cursor = page.cursor;",
+        replace: "            cursor = page.cursor;",
       },
     ],
     note:
-      "The open-time sweep never starts once the engine is disposed (CORD-08 \u00a73); without the guard a late store open sweeps after teardown.",
+      "The sweep never submits deletions after disposal (CORD-08 §3); without the post-read guard a read completing after teardown starts a mutation.",
   },
   {
     id: "exp-retain-gate-removed",
@@ -2364,9 +2385,14 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["EXP-02.never-retained"],
     sites: [
       {
-        file: "client/channels/channel-input.ts",
-        find: "  if (isRumorExpired(rumor)) return;\n  accepted?.();",
-        replace: "  accepted?.();",
+        file: "client/channels/channel-access.ts",
+        find: "envelope.sources.length > MAX_SOURCE_ASSOCIATIONS || chatExpired(envelope, this.now()) ||",
+        replace: "envelope.sources.length > MAX_SOURCE_ASSOCIATIONS ||",
+      },
+      {
+        file: "client/channels/channel-visibility.ts",
+        find: 'if (chatExpired(envelope, nowMs) || !policy.acceptsSource(envelope, source)) return "drop";',
+        replace: 'if (!policy.acceptsSource(envelope, source)) return "drop";',
       },
     ],
     note:
@@ -2389,13 +2415,39 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         replace: "        return decoded ? structuredClone(decoded) : null;",
       },
       {
-        file: "client/channels/channel-input.ts",
-        find: "  if (isRumorExpired(rumor)) return;\n  accepted?.();",
-        replace: "  accepted?.();",
+        file: "client/sync/receive.ts",
+        find: "decoded?.sealKind !== ENCRYPTED_SEAL_KIND || isRumorExpired(decoded.rumor) ||",
+        replace: "decoded?.sealKind !== ENCRYPTED_SEAL_KIND ||",
+      },
+      {
+        file: "client/sync/receive.ts",
+        find: 'import { isRumorExpired } from "../../helpers/expiration.ts";',
+        replace: "",
+      },
+      {
+        file: "client/runtime/ingress.ts",
+        find: "      if (expiresAt !== undefined && expiresAt <= now / 1000) return;",
+        replace: "",
+      },
+      {
+        file: "client/channels/channel-access.ts",
+        find: "envelope.sources.length > MAX_SOURCE_ASSOCIATIONS || chatExpired(envelope, this.now()) ||",
+        replace: "envelope.sources.length > MAX_SOURCE_ASSOCIATIONS ||",
+      },
+      {
+        file: "client/channels/channel-visibility.ts",
+        find: 'if (chatExpired(envelope, nowMs) || !policy.acceptsSource(envelope, source)) return "drop";',
+        replace: 'if (!policy.acceptsSource(envelope, source)) return "drop";',
+      },
+      {
+        file: "client/channels/private-channel.ts",
+        find:
+          "    if (!this.readable() || isRumorExpired(decoded.rumor) || decoded.ms > Date.now() + 3_600_000) return false;",
+        replace: "    if (!this.readable() || decoded.ms > Date.now() + 3_600_000) return false;",
       },
     ],
     note:
-      "The receive boundary and the retention step each refuse a Chat rumor whose signed expiry passed (CORD-08 \u00a73); removing every library gate leaves only the upstream store's own check between an expired message and the display.",
+      "Each receive and retention gate refuses a Chat rumor whose signed expiry passed (CORD-08 §3); disabling the gates admits expired evidence to durable storage.",
   },
   {
     id: "exp-schedule-default-on",
@@ -2404,9 +2456,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "        forgetExpired: (now) => this.pinning.forgetExpiredInputs(now),\n      });",
+        find: "        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),\n      });",
         replace:
-          "        forgetExpired: (now) => this.pinning.forgetExpiredInputs(now),\n      });\n      this.expiry.schedule();",
+          "        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),\n      });\n      this.expiry.schedule();",
       },
     ],
     note:
@@ -2419,8 +2471,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "      this.activeSchedule = 0;\n      host.duties().reevaluate();",
-        replace: "      host.duties().reevaluate();",
+        find: "      this.activeSchedule = 0;\n      host.duties.reevaluate();",
+        replace: "      host.duties.reevaluate();",
       },
     ],
     note:
@@ -2433,8 +2485,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "        eligible: () => this.activeSchedule === id && !host.disposed(),",
-        replace: "        eligible: () => !host.disposed(),",
+        find: "        eligible: () => this.activeSchedule === id && !host.duties.disposed,",
+        replace: "        eligible: () => !host.duties.disposed,",
       },
     ],
     note:
@@ -2448,7 +2500,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/channels/expiration-purge.ts",
         find: "    this.sweepNow?.();",
-        replace: "    void 0;",
+        replace: "    void this.sweepNow;",
       },
     ],
     note:
@@ -2489,8 +2541,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: '  if (typeof value !== "number") throw new TypeError("purge interval must be a number");',
-        replace: '  if (false) throw new TypeError("purge interval must be a number");',
+        find:
+          '  const value: unknown = options?.intervalMs;\n  if (value === undefined) return DEFAULT_PURGE_INTERVAL_MS;\n  if (typeof value !== "number") throw new TypeError("purge interval must be a number");',
+        replace: "  const value = options?.intervalMs;\n  if (value === undefined) return DEFAULT_PURGE_INTERVAL_MS;",
       },
     ],
     note:
@@ -2503,8 +2556,10 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    this.running ??= this.sweep().finally(() => {",
-        replace: "    this.running = this.sweep().finally(() => {",
+        find:
+          "    this.running ??= this.sweep(Math.floor(now), () => alive() && !this.host.duties.disposed).finally(() => {",
+        replace:
+          "    this.running = this.sweep(Math.floor(now), () => alive() && !this.host.duties.disposed).finally(() => {",
       },
     ],
     note:
@@ -2617,8 +2672,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "if (!decoded || !isRumorExpired(decoded.rumor, now)) continue;",
-        replace: "if (!decoded || !isRumorExpired({ kind: wrap.kind, tags: wrap.tags }, now)) continue;",
+        find: "const ids = page.rows.filter(({ rumor }) => isRumorExpired(rumor, now)).map(({ wrapId }) => wrapId);",
+        replace:
+          "const ids = page.rows.filter(({ rumor, wrap }) => isRumorExpired({ kind: rumor.kind, tags: wrap.tags }, now)).map(({ wrapId }) => wrapId);",
       },
     ],
     note:
@@ -2632,7 +2688,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/sync/receive.ts",
         find: "return outer && outer <= unixNow() && verifyReceiveEnvelope(wire) ? wire : null;",
-        replace: "return null;",
+        replace: "void outer;\n  void unixNow;\n  return null;",
       },
     ],
     note:
@@ -2646,7 +2702,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/sync/receive.ts",
         find: 'if (stored || (info !== undefined && info.type !== "channel")) return stored;',
-        replace: "if (stored) return stored;",
+        replace: "void info;\n  if (stored) return stored;",
       },
     ],
     note:
@@ -2674,11 +2730,32 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/sync/live-receive.ts",
         find: "const canonical = addWrap(this.eventStore, wire, info);",
-        replace: "const canonical = this.eventStore.add(structuredClone(wire));",
+        replace: "const canonical = (void addWrap, this.eventStore.add(structuredClone(wire)));",
       },
     ],
     note:
       "The shared live receiver used by private channels preserves the outer-tag fallback (D-17); direct insertion hides valid private messages.",
+  },
+  {
+    id: "exp-live-chat-trusts-outer-expiration",
+    group: "A4",
+    rows: ["EXP-05.forged-outer-hide"],
+    sites: [
+      {
+        file: "client/sync/live-receive.ts",
+        find: 'import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";',
+        replace:
+          'import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";\nimport { getExpirationTimestamp } from "applesauce-core/helpers/expiration";\nimport { unixNow } from "applesauce-core/helpers/time";',
+      },
+      {
+        file: "client/sync/live-receive.ts",
+        find: '      if (info.type === "channel") {\n        const lane = this.data;',
+        replace:
+          '      if (info.type === "channel") {\n        if ((getExpirationTimestamp(wire) ?? Infinity) <= unixNow()) return;\n        const lane = this.data;',
+      },
+    ],
+    note:
+      "The authenticated live Chat lane must not let a past outer expiration hide a rumor that is still live (CORD-08 §2).",
   },
   {
     id: "exp-community-addwrap-plain",
@@ -2687,13 +2764,13 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "const canonical = await Promise.resolve(addWrap(this.eventStore, wire, info));",
-        replace: "const canonical = await Promise.resolve(this.eventStore.add(structuredClone(wire)));",
+        find: 'const canonical = info.type === "channel" ? wire : addWrap(this.eventStore, wire, info);',
+        replace: "const canonical = this.eventStore.add(structuredClone(wire));",
       },
       {
         file: "client/sync/live-receive.ts",
         find: "const canonical = addWrap(this.eventStore, wire, info);",
-        replace: "const canonical = this.eventStore.add(structuredClone(wire));",
+        replace: "const canonical = (void addWrap, this.eventStore.add(structuredClone(wire)));",
       },
     ],
     note:
@@ -2707,7 +2784,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/expiration.ts",
         find: "    !ephemeral && seconds && rumor.kind !== 5 && rumor.kind !== TIMER_NOTICE_KIND &&",
-        replace: "    false && !ephemeral && seconds && rumor.kind !== 5 && rumor.kind !== TIMER_NOTICE_KIND &&",
+        replace:
+          "    Boolean(false) && !ephemeral && seconds && rumor.kind !== 5 && rumor.kind !== TIMER_NOTICE_KIND &&",
       },
     ],
     note:
@@ -2852,9 +2930,14 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (!isRumorExpired(rumor, now)) continue;\n    if (await store.remove(rumor)) removed++;",
+        find: '              { order: "expiry", expiresBy: now },',
+        replace: "              {},",
+      },
+      {
+        file: "client/channels/expiration-purge.ts",
+        find: "const ids = page.rows.filter(({ rumor }) => isRumorExpired(rumor, now)).map(({ wrapId }) => wrapId);",
         replace:
-          "    if (!isRumorExpired(rumor, now) && !(rumor.kind === 9 && rumor.created_at + 60 <= now)) continue;\n    if (await store.remove(rumor)) removed++;",
+          "const ids = page.rows.filter(({ rumor }) => isRumorExpired(rumor, now) || (rumor.kind === 9 && rumor.created_at + 60 <= now)).map(({ wrapId }) => wrapId);",
       },
     ],
     note:
@@ -2863,12 +2946,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
   {
     id: "exp-community-timer-unread",
     group: "A4",
-    rows: ["EXP-05.non-retroactive", "REL-01.exp-malformed-timer-off"],
+    rows: ["EXP-05.non-retroactive"],
     sites: [
       {
         file: "client/community.ts",
-        find: "      messageExpiration: this.state$.value.metadata?.message_expiration,",
-        replace: "      messageExpiration: undefined,",
+        find: "      messageExpiration: () => this.state$.value.metadata?.message_expiration,",
+        replace: "      messageExpiration: () => undefined,",
       },
     ],
     note: "A send reads the folded timer (CORD-08 \u00a71-2); ignoring it sends every message without a lifetime.",
@@ -2880,9 +2963,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (!isRumorExpired(rumor, now)) continue;\n    if (await store.remove(rumor)) removed++;",
+        find: "const ids = page.rows.filter(({ rumor }) => isRumorExpired(rumor, now)).map(({ wrapId }) => wrapId);",
         replace:
-          "    if (!isRumorExpired(rumor, now) || rumor.kind === 9) continue;\n    if (await store.remove(rumor)) removed++;",
+          "const ids = page.rows.filter(({ rumor }) => rumor.kind !== 9 && isRumorExpired(rumor, now)).map(({ wrapId }) => wrapId);",
       },
     ],
     note:
@@ -2910,27 +2993,39 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (!isRumorExpired(rumor, now)) continue;\n    if (await store.remove(rumor)) removed++;",
+        find: "const ids = page.rows.filter(({ rumor }) => isRumorExpired(rumor, now)).map(({ wrapId }) => wrapId);",
         replace:
-          "    if (!isRumorExpired(rumor, now) || rumor.kind === 3302) continue;\n    if (await store.remove(rumor)) removed++;",
+          "const ids = page.rows.filter(({ rumor }) => rumor.kind !== 3302 && isRumorExpired(rumor, now)).map(({ wrapId }) => wrapId);",
       },
     ],
     note:
       "Purge removes an expired newest Edit even when a pin then shows older bundled text (D-19); a purge that spares Edits keeps the expired text on disk.",
   },
   {
-    id: "exp-forget-expired-skipped",
+    id: "exp-forget-expired-proof-cache-skipped",
+    group: "A4",
+    rows: ["EXP-06.purge-wins"],
+    sites: [{
+      file: "client/channels/expiration-purge.ts",
+      find: "    if (alive()) host.forgetExpiredProofs?.(now);",
+      replace: "    if (alive() && false) host.forgetExpiredProofs?.(now);",
+    }],
+    note:
+      "Purge clears expired Edit proofs in memory even when the durable envelope has already been removed (CORD-08 §3).",
+  },
+  {
+    id: "exp-expired-edit-envelope-not-erased",
     group: "A4",
     rows: ["EXP-06.purge-wins"],
     sites: [
       {
-        file: "client/channels/expiration-purge.ts",
-        find: "    host.forgetExpired(now);\n    const ids = host.channels()",
-        replace: "    const ids = host.channels()",
+        file: "client/storage/envelopes/implementation.ts",
+        find: '  await tx.delete("envelopes", [partition, id]);',
+        replace: '  if (row.value.rumor.kind !== 3302) await tx.delete("envelopes", [partition, id]);',
       },
     ],
     note:
-      "A purge drops every expired Edit's seal from memory by its signed expiry (CORD-08 \u00a73); without it the seal outlives the Edit, still decryptable.",
+      "A purge erases the envelope carrying the expired Edit and its seal (CORD-08 §3); unlinking the rumor alone leaves decryptable text behind.",
   },
   {
     id: "exp-seal-expiry-ignored",
@@ -2982,7 +3077,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/channels/timeline.ts",
         find: "(rumor.kind !== TIMER_NOTICE_KIND || authorized(rumor.pubkey))",
-        replace: "(rumor.kind !== TIMER_NOTICE_KIND || true)",
+        replace: "(rumor.kind !== TIMER_NOTICE_KIND || (void authorized, true))",
+      },
+      {
+        file: "client/channels/envelope-timeline.ts",
+        find: "(candidate.rumor.kind !== TIMER_NOTICE_KIND || ctx.policy.canManageMetadata(candidate.rumor.pubkey))",
+        replace: "(candidate.rumor.kind !== TIMER_NOTICE_KIND || true)",
       },
     ],
     note:
@@ -2995,8 +3095,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "      this.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),\n",
-        replace: "      this.state$.pipe(map((_state) => (_author: string) => true)),\n",
+        find: "      canManageMetadata: refoundAuthority(state, PERM.MANAGE_METADATA),",
+        replace: "      canManageMetadata: (_author: string) => true,",
       },
     ],
     note:
@@ -3009,8 +3109,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    for (const channel of host.channels()) {\n      if (channel.private &&",
-        replace: "    for (const channel of host.channels().slice(0, 0)) {\n      if (channel.private &&",
+        find: "    for (const { channel_id: id } of held.state.channels) {",
+        replace: "    for (const { channel_id: id } of held.state.channels.slice(0, 0)) {",
       },
     ],
     note:
@@ -3024,8 +3124,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/channels/expiration-purge.ts",
         find:
-          "      if (channel.private && !host.keys().material.channels.some((key) => key.id === channel.channel_id)) continue;",
-        replace: "      if (false) continue;",
+          "      if (!channel || channel.deleted || (channel.private && !hasChannelKey(view.material, id))) continue;",
+        replace: "      if (!channel || channel.deleted) continue;",
       },
     ],
     note:
@@ -3045,15 +3145,45 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     note: "The notice carries the new value in seconds (CORD-08 \u00a74); a fixed value announces the wrong policy.",
   },
   {
+    id: "exp-purge-opens-deleted-private-generation",
+    group: "A4",
+    rows: ["EXP-01.every-folded-channel"],
+    sites: [
+      {
+        file: "client/channels/expiration-purge.ts",
+        find: ".filter(({ channel_id, deleted }) => !deleted && held.has(channel_id))",
+        replace: ".filter(({ channel_id }) => held.has(channel_id))",
+      },
+      {
+        file: "client/channels/expiration-purge.ts",
+        find: "return state.channels.some(({ channel_id, deleted }) => channel_id === id && !deleted) &&",
+        replace: "return state.channels.some(({ channel_id }) => channel_id === id) &&",
+      },
+    ],
+    note:
+      "A purge never visits deleted private channels (CORD-08 §3); ignoring the folded channel state lets it read a deleted channel's retained generation.",
+  },
+  {
     id: "exp-purge-opened-stores-only",
     group: "A4",
     rows: ["EXP-01.every-folded-channel"],
     sites: [
       {
         file: "client/community.ts",
-        find: "          const opened = openEach(readable, (id) => this.channelStore(id));",
+        find: "        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),",
         replace:
-          '          const opened = openEach(readable.filter((id) => this.stores.has(`channel:${id}`) || this.stores.has("channels")), (id) => this.channelStore(id));',
+          "        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),\n        openedThisSession: (name: string) => this.channelLeases.has(name),",
+      },
+      {
+        file: "client/channels/expiration-purge.ts",
+        find: "  forgetExpiredProofs?(now: number): void;",
+        replace: "  forgetExpiredProofs?(now: number): void;\n  openedThisSession?(name: string): boolean;",
+      },
+      {
+        file: "client/channels/expiration-purge.ts",
+        find: '          if (!eligible() || generation?.state !== "open") continue;',
+        replace:
+          '          if (!eligible() || generation?.state !== "open" || host.openedThisSession?.(name) === false) continue;',
       },
     ],
     note:
@@ -3065,16 +3195,16 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["EXP-01.private-leave-erasure"],
     sites: [
       {
-        file: "client/community.ts",
-        find:
-          "          drop ? () => Promise.resolve(drop.call(this.databaseFactory, this.communityId, partition)) : undefined,",
-        replace: "          undefined,",
+        file: "client/storage/cleanup-coordinator.ts",
+        find: "        await database.erasePartition({ partition: intent.partition, generation: intent.generation });",
+        replace: "        void database;",
       },
       {
-        file: "client/community.ts",
+        file: "client/storage/cleanup-coordinator.ts",
         find:
-          '        Promise.resolve().then(() => this.mediaFactory.drop(this.communityId, { kind: "private-channel", channelId })),',
-        replace: "        Promise.resolve(),",
+          '          intent.channelId === undefined ? undefined : { kind: "private-channel", channelId: intent.channelId },',
+        replace:
+          '          intent.channelId === undefined ? undefined : { kind: "private-channel", channelId: `ignored:${intent.channelId}` },',
       },
     ],
     note:
@@ -3087,8 +3217,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    for (const [pubkey, info] of deriveChannelKeys(keys.material, key).planes) {",
-        replace: "    for (const [pubkey, info] of []) {",
+        find: '              { ...lease, planeType: "channel" },',
+        replace:
+          '              { ...lease, planeType: "channel", epoch: host.authority.current.material.channels.find(({ id }) => `channel:${id}` === name)?.epoch },',
       },
     ],
     note:
@@ -3103,7 +3234,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "client/index.ts",
         find: 'export type { ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";',
         replace:
-          'export type { ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";\nexport const ConcordPurgeScheduleOptions = undefined;',
+          'export type ConcordPurgeScheduleOptions = import("./channels/expiration-purge.ts").ConcordPurgeScheduleOptions;\nexport const ConcordPurgeScheduleOptions = undefined;',
       },
     ],
     note:
@@ -3116,7 +3247,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "operations/channel.ts",
       find: '  return modifyPublicTags(setSingletonTag(["subject", title]));',
-      replace: "  return modifyPublicTags();",
+      replace: "  void title;\n  return modifyPublicTags();",
     }],
     note:
       "A titled post is a kind 9 message with a subject tag (CORD-03 §3); an includeSubject that writes no tag publishes every titled post as an untitled message.",
@@ -3158,16 +3289,16 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       "A blank or whitespace-only title publishes no subject tag (D-22, CORD-03 §3); testing for a string only publishes an empty subject tag, so an empty title no longer yields an untitled message.",
   },
   {
-    id: "forum-send-thread-title-dropped",
+    id: "forum-send-message-thread-title-dropped",
     group: "A8",
     rows: ["DEC-03.send-thread-alias"],
     sites: [{
       file: "client/channels/messaging.ts",
-      find: "    return this.sendMessage(channelId, body, { subject: title });",
-      replace: "    return this.sendMessage(channelId, body, {});",
+      find: "    if (subject !== undefined) rumor = await includeSubject(subject)(rumor);",
+      replace: "    void subject;\n    void includeSubject;",
     }],
     note:
-      "sendThread is an alias that publishes a titled kind 9 post (DEC-03, CORD-03 §3); dropping the title publishes an untitled message.",
+      "A new forum thread is sent as a titled kind 9 post (DEC-03, CORD-03 §3); ignoring the send option drops the title.",
   },
   {
     id: "forum-subject-cap-unchecked",
@@ -3206,7 +3337,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "client/channels/messaging.ts",
       find: "    if (subject !== undefined) assertSubject(subject);",
-      replace: "",
+      replace: "    void assertSubject;",
     }],
     note: "sendMessage must refuse an over-cap title (CORD-03 §3); never asserting it publishes an over-cap subject.",
   },
@@ -3256,10 +3387,10 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     group: "A8",
     rows: ["FORUM-02.display-truncation"],
     sites: [{
-      file: "client/community.ts",
-      find: "      if (!checkChatBinding(decoded.rumor.tags, info.channelId!, epoch)) return;",
+      file: "client/runtime/ingress.ts",
+      find: '      const writer = decoded.rumor.tags.filter(([name]) => name === "wepoch");',
       replace:
-        '      if (!checkChatBinding(decoded.rumor.tags, info.channelId!, epoch)) return;\n      if (new TextEncoder().encode(decoded.rumor.tags.find((t) => t[0] === "subject")?.[1] ?? "").length > 256) return;',
+        '      if (new TextEncoder().encode(decoded.rumor.tags.find((t) => t[0] === "subject")?.[1] ?? "").length > 256) return;\n      const writer = decoded.rumor.tags.filter(([name]) => name === "wepoch");',
     }],
     note:
       "A receiver MUST NOT drop a message because its subject is over-long (CORD-03 §3); a route that drops such a post loses the message.",
@@ -3280,10 +3411,10 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     group: "A8",
     rows: ["FORUM-05.kind-11-readable"],
     sites: [{
-      file: "client/community.ts",
-      find: "      if (!checkChatBinding(decoded.rumor.tags, info.channelId!, epoch)) return;",
+      file: "client/runtime/ingress.ts",
+      find: '      const writer = decoded.rumor.tags.filter(([name]) => name === "wepoch");',
       replace:
-        "      if (!checkChatBinding(decoded.rumor.tags, info.channelId!, epoch) || decoded.rumor.kind === 11) return;",
+        '      if (decoded.rumor.kind === 11) return;\n      const writer = decoded.rumor.tags.filter(([name]) => name === "wepoch");',
     }],
     note: "Retained kind 11 thread roots stay readable (FORUM-05); a route that drops kind 11 makes history disappear.",
   },
@@ -3409,7 +3540,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "client/channels/channel-view.ts",
       find: "    view: channelViewMode(channel),",
-      replace: '    view: "chat",',
+      replace: '    view: (void channelViewMode, "chat"),',
     }],
     note: "channels$ presents each channel's view (CORD-03 §2); presenting every channel as chat hides forums.",
   },
@@ -3444,7 +3575,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "client/channels/channel-view.ts",
       find: "    if (canonicalJson(a[i]) !== canonicalJson(b[i])) return false;",
-      replace: "    if (a[i]?.name !== b[i]?.name) return false;",
+      replace: "    void canonicalJson;\n    if (a[i]?.name !== b[i]?.name) return false;",
     }],
     note:
       "channels$ re-emits when a channel's view changes (D-06); comparing only the name leaves the view change unseen.",
@@ -3566,7 +3697,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       file: "operations/channel.ts",
       find:
         '  return modifyPublicTags(setSingletonTag(["channel", channelId]), setSingletonTag(["epoch", String(epoch)]));',
-      replace: '  return modifyPublicTags(setSingletonTag(["epoch", String(epoch)]));',
+      replace: '  void channelId;\n  return modifyPublicTags(setSingletonTag(["epoch", String(epoch)]));',
     }],
     note:
       "Each message commits the channel_id inside the signed rumor (CORD-03 §3); omitting the channel tag lets a wrap be replayed into another Channel.",
@@ -3579,7 +3710,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       file: "operations/channel.ts",
       find:
         '  return modifyPublicTags(setSingletonTag(["channel", channelId]), setSingletonTag(["epoch", String(epoch)]));',
-      replace: '  return modifyPublicTags(setSingletonTag(["channel", channelId]));',
+      replace: '  void epoch;\n  return modifyPublicTags(setSingletonTag(["channel", channelId]));',
     }],
     note:
       "Each message commits the epoch inside the signed rumor (CORD-03 §3); omitting the epoch tag lets a message be replayed across an epoch.",
@@ -3591,7 +3722,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "helpers/chat.ts",
       find: "  return ch === channelId && ep === String(epoch);",
-      replace: "  return true;",
+      replace: "  void ch;\n  void channelId;\n  void ep;\n  void epoch;\n  return true;",
     }],
     note:
       "A receiver drops a rumor whose channel or epoch binding does not match (CORD-03 §3); accepting every binding removes the anti-replay check.",
@@ -3603,7 +3734,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "helpers/chat.ts",
       find: "  return ch === channelId && ep === String(epoch);",
-      replace: "  return ep === String(epoch);",
+      replace: "  void ch;\n  void channelId;\n  return ep === String(epoch);",
     }],
     note:
       "The channel tag must strict-equal the Channel whose key opened the wrap (CORD-03 §3); ignoring it admits a message re-wrapped into another Channel.",
@@ -3615,7 +3746,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "helpers/chat.ts",
       find: "  return ch === channelId && ep === String(epoch);",
-      replace: "  return ch === channelId;",
+      replace: "  void ep;\n  void epoch;\n  return ch === channelId;",
     }],
     note:
       "The epoch tag must strict-equal the epoch whose key opened the wrap (CORD-03 §3); ignoring it admits a message replayed across an epoch.",
@@ -3637,9 +3768,10 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     group: "A8",
     rows: ["REL-01.forum-binding-drop"],
     sites: [{
-      file: "client/community.ts",
-      find: "      if (!checkChatBinding(decoded.rumor.tags, info.channelId!, epoch)) return;",
-      replace: "      void checkChatBinding;",
+      file: "client/runtime/ingress.ts",
+      find:
+        "      if (epoch === undefined || !plane.channelId || !checkChatBinding(decoded.rumor.tags, plane.channelId, epoch)) {\n        return;\n      }",
+      replace: "      if (epoch === undefined || !plane.channelId) return;\n      void checkChatBinding;",
     }],
     note:
       "The community route applies the binding check before retaining a channel rumor (CORD-03 §3); skipping it retains mismatched rumors.",
@@ -3795,8 +3927,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.ban-same-version-converges"],
     sites: [{
       file: "helpers/control.ts",
-      find: "    if (!w || e.rumorId < w.rumorId) byVersion.set(e.version, e);",
-      replace: "    if (!w || e.rumorId > w.rumorId) byVersion.set(e.version, e);",
+      find: "          (compareRanks(rankOf(e), rankOf(head)) || e.rumorId.localeCompare(head.rumorId)) < 0)",
+      replace: "          (compareRanks(rankOf(e), rankOf(head)) || head.rumorId.localeCompare(e.rumorId)) < 0)",
     }],
     note:
       "Two authorized editions at the same version converge on the lower rumor id (CORD-04 §1); the higher id would pick a different head than other clients.",
@@ -3844,7 +3976,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "client/administration/banlist.ts",
       find: "    const run = this.tail.then(async () => {",
-      replace: "    const run = Promise.resolve().then(async () => {",
+      replace: "    void this.tail;\n    const run = Promise.resolve().then(async () => {",
     }],
     note:
       "Every local Banlist write waits for the previous one on a single promise tail so each builds on the head the last write produced; starting each at once makes parallel bans overwrite each other.",
@@ -3856,7 +3988,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "client/administration/banlist.ts",
       find: "    if (prior && prior.seq > seq) return;",
-      replace: "    if (false && prior && prior.seq > seq) return;",
+      replace: "    if (prior && Boolean(false) && prior.seq > seq) return;",
     }],
     note:
       "The last local intent per member wins by call order; letting an earlier queued ban that completes later replace a later unban revives the ban.",
@@ -3868,7 +4000,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "client/administration/banlist.ts",
       find: "        const force = !inHead && this.stillListed(key, eid);",
-      replace: "        const force = false;",
+      replace: "        void this.stillListed;\n        const force = false;",
     }],
     note:
       "An unban of a member the head omits republishes the head unchanged when this client's own newest edition still adds the member, so a restart cannot revive the ban; never forcing it leaves the restart candidate alive.",
@@ -3880,7 +4012,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "client/administration/banlist.ts",
       find: "        await host.publishEdition(VSK.BANLIST, eid, content, BANLIST_PUBLICATION_STAGE, {",
-      replace: "        await host.publishEdition(VSK.BANLIST, eid, content, false, {",
+      replace: '        await host.publishEdition(VSK.BANLIST, eid, content, "", {',
     }],
     note:
       "Every Banlist write waits for a relay acknowledgment and rejects with RequiredPublishError when none accepts it; publishing without the required stage treats an unacknowledged edition as sent.",
@@ -3997,7 +4129,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       file: "client/administration/banlist.ts",
       find:
         '        if ((intent?.seq ?? 0) !== seqs.get(member) || intent?.action === "unban") throw new IntentMoved();',
-      replace: "        if (false) throw new IntentMoved();",
+      replace: "        void intent;\n        if (false) throw new IntentMoved();",
     }],
     note:
       "A heal queued or waiting on the signer is abandoned when a later ban or unban call of its member lands (D-12); never abandoning it publishes the stale heal.",
@@ -4021,7 +4153,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "helpers/banlist.ts",
       find: "rumor.kind !== CONTROL_KIND || record.author !== self || !Array.isArray(rumor.tags)",
-      replace: "rumor.kind !== CONTROL_KIND || !Array.isArray(rumor.tags)",
+      replace: "rumor.kind !== CONTROL_KIND || (void self, false) || !Array.isArray(rumor.tags)",
     }],
     note:
       "Only editions this account sealed seed a heal (D-14); counting another BAN holder's edition re-applies a ban this client did not write.",
@@ -4052,7 +4184,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/administration/banlist-reheal.ts",
         find: "        members.every((member) => this.canBan(member)),",
-        replace: "        true,",
+        replace: "        (void members, true),",
       },
       {
         file: "helpers/banlist-reheal.ts",
@@ -4167,7 +4299,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/administration/banlist-reheal.ts",
         find: "      exhausted: this.exhausted(),",
-        replace: "      exhausted: new Set<string>(),",
+        replace: "      exhausted: (void this.exhausted, new Set<string>()),",
       },
     ],
     note:
@@ -4258,7 +4390,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "helpers/banlist-reheal.ts",
       find: '      if (additions.predecessor === "found" || additions.predecessor === "first") {',
-      replace: "      if (false) {",
+      replace:
+        '      if (Boolean(false) && (additions.predecessor === "found" || additions.predecessor === "first")) {',
     }],
     note:
       "A restarted engine seeds a heal from the additions of its newest own Banlist edition (D-21); without the seed a lost ban stays lost after a restart.",
@@ -4294,7 +4427,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/administration/banlist.ts",
         find: "      if (head?.hash !== expectedHead) throw new HeadMoved();",
-        replace: "      void HeadMoved;",
+        replace: "      if (!head) throw new HeadMoved();",
       },
       {
         file: "helpers/banlist-reheal.ts",
@@ -4324,7 +4457,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "helpers/banlist-reheal.ts",
       find: "    for (const member of members) if (!headSet.has(member)) content.push(member);",
-      replace: "    for (const member of members) content.push(member);",
+      replace: "    void headSet;\n    for (const member of members) content.push(member);",
     }],
     note:
       "A member the head content already lists but the fold dropped by rank is healed with the content unchanged (D-19); appending it again republishes a duplicate entry.",
@@ -4348,8 +4481,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pins.ts",
-        find: "      chainOver: readiness.head ? undefined : this.host.rejectedEditionBase(eid),",
-        replace: "      chainOver: this.host.rejectedEditionBase(eid),",
+        find: "      chainOver: readiness.head ? undefined : rejectedChainBase(history(), eid, state),",
+        replace: "      chainOver: rejectedChainBase(history(), eid, state),",
       },
       {
         file: "client/administration/admin.ts",
@@ -4366,9 +4499,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["DEC-04.banned-self-delete"],
     sites: [{
       file: "client/pins/pins.ts",
-      find: "      channelInputs: (id) => host.channelInputs(id),",
+      find: "      channelInputs: (id) => this.pinEffects$(id, this.pinList(id)),",
       replace:
-        "      channelInputs: (id) => host.channelInputs(id).pipe(map((rumors) => rumors.filter((rumor) => !host.state().banlist.has(rumor.pubkey)))),",
+        "      channelInputs: (id) => this.pinEffects$(id, this.pinList(id)).pipe(map((effect) => ({ ...effect, rumors: effect.rumors.filter((rumor) => !host.authority.current.state.banlist.has(rumor.pubkey)) }))),",
     }],
     note:
       "A banned author's own deletion of a pinned message is still upkept (D-16, self-erasure outranks curation); reading deletions through the ban filter loses it.",
@@ -4392,7 +4525,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [{
       file: "client/administration/banlist-reheal.ts",
       find: '    if (plan.kind !== "heal") return;',
-      replace: "    if (true) return;",
+      replace: '    if (plan.kind !== "heal" || Boolean(true)) return;',
     }],
     note:
       "A ban displaced by a concurrent sibling is re-applied on top of the winning head (CORD-04 §4 re-heal); never arming the heal leaves the list short a ban.",

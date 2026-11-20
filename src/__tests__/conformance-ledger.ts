@@ -68,6 +68,7 @@ const WIRE = "helpers/__tests__/community-list-wire.test.ts";
 const LIST_HELPERS = "helpers/__tests__/community-list.test.ts";
 const CEILING = "client/community-list/__tests__/sync.ceiling.test.ts";
 const PURGE = "../e2e/expiration-purge.test.ts";
+const PURGE_LANE = "client/channels/__tests__/expiration-purge.test.ts";
 const SCHEDULE = "../e2e/expiration-purge.schedule.test.ts";
 const EXPIRY = "helpers/__tests__/expiration.test.ts";
 const RECEIVE = "client/sync/__tests__/receive.test.ts";
@@ -90,6 +91,7 @@ const CONTROL = "helpers/__tests__/control.test.ts";
 const GUESTBOOK = "helpers/__tests__/guestbook.test.ts";
 const EDIT_HELPERS = "helpers/__tests__/edit.test.ts";
 const COMMUNITY = "../e2e/community.test.ts";
+const GUESTBOOK_RETENTION = "client/storage/__tests__/guestbook-retention.test.ts";
 const MODELS = "client/state/__tests__/community.test.ts";
 const MODELS_CHAT = "client/channels/__tests__/timeline.test.ts";
 const VOICE_KEYS = "helpers/__tests__/crypto.voice-keys.test.ts";
@@ -125,6 +127,46 @@ const MODEL_RUNS = refs(
  * an envelope rule outside the A3 to A9 sweep groups, proven by its cited tests and not mutation-swept, D-18).
  */
 export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
+  {
+    id: "ROTATE-04.guestbook-omission",
+    requirement: "ROTATE-04",
+    spec: "CORD-02 §5",
+    level: "MUST",
+    rule:
+      "A complete successor snapshot's proven omission keeps pre-Refounding Joins and old observed activity from restoring an omitted member; an incomplete snapshot cannot prove omission.",
+    phase: 6,
+    status: "covered",
+    tests: [
+      ...refs(
+        COMMUNITY,
+        "drops a member excluded by a Refounding even with a prior-epoch Join or observed authorship (ROTATE-04)",
+        "retains observed public Chat membership until the successor Guestbook proves omission",
+      ),
+      ...refs(
+        "client/state/__tests__/membership-projections.test.ts",
+        "requires exact lineage, refounder, complete base and addenda, and independent catch-up for omission",
+      ),
+    ],
+  },
+  {
+    id: "ROTATE-04.retired-guestbook",
+    requirement: "ROTATE-04",
+    level: "MUST",
+    rule:
+      "A past Guestbook no longer present in held material is fenced and erased after accepted reads drain; current and held Guestbooks remain readable, and an interrupted erase resumes without touching a replacement generation.",
+    phase: 6,
+    status: "covered",
+    tests: [
+      ...refs(COMMUNITY, "D-03: disposes+deletes a guestbook store whose epoch ages out of held_roots"),
+      ...refs(
+        GUESTBOOK_RETENTION,
+        "retires only old unheld Guestbooks, after accepted reads release their exact lease",
+        "rechecks newly accepted history before fencing a Guestbook",
+        "rolls back the actual closure if retirement permission changes inside the transaction",
+        "finishes persisted closing debt after reopening and cannot erase a replacement generation",
+      ),
+    ],
+  },
   {
     id: "FND-01.owned-cancellation",
     requirement: "FND-01",
@@ -764,7 +806,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(PIN_PROJECTION, "a self-deletion by the proven author hides the pin; one by another pubkey does not"),
-      ...refs(PINS_MODEL, "ConcordPinsModel hides a pin as soon as its author's deletion arrives"),
+      ...refs(PINS_MODEL, "observePins hides a pin as soon as targeted author deletion evidence arrives"),
       ...refs(PINS, "pins$ hides a pin as soon as its author deletes the message, before any new Pin List edition"),
     ],
   },
@@ -2217,11 +2259,16 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       "Purge removes expired Chat from every readable non-deleted channel, including persistent stores not opened this session, and never reopens deleted or access-retired private stores.",
     phase: 4,
     status: "covered",
-    tests: refs(
-      PURGE,
-      "purge sweeps a persistent channel store never opened this session",
-      "purge never opens a deleted channel's store (D-03)",
-    ),
+    tests: [
+      ...refs(
+        PURGE,
+        "purge sweeps a persistent channel store never opened this session",
+        "purge removes expired wraps under an older private epoch after a restart (D-02, D-18)",
+        "purge never opens a deleted channel's store (D-03)",
+        "private channel leave erases its database and later purges do not reopen it",
+      ),
+      ...refs(PURGE_LANE, "expiry never visits a deleted channel whose key and open generation are still held"),
+    ],
   },
   {
     id: "EXP-01.private-and-held-epochs",
@@ -2232,11 +2279,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       "Purge reaches authorized private channels and retained wraps under every held epoch, including older private epochs after a restart.",
     phase: 4,
     status: "covered",
-    tests: refs(
-      PURGE,
-      "purge removes expired wraps under an older private epoch after a restart (D-02, D-18)",
-      "the wrap sweep plane map reaches every held private epoch from material alone (D-18)",
-    ),
+    tests: refs(PURGE, "purge removes expired wraps under an older private epoch after a restart (D-02, D-18)"),
   },
   {
     id: "EXP-01.private-leave-erasure",
@@ -2250,7 +2293,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(PURGE, "private channel leave erases its database and later purges do not reopen it"),
       ...refs(
         "client/media/__tests__/services.test.ts",
-        "uses stable handles and actual visibility, gates regrant, and erases both private partitions despite save failure",
+        "keeps stable handles, fences a failed private leave, and gates regrant until both private stores are erased",
       ),
     ],
   },
@@ -2263,11 +2306,13 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     phase: 4,
     status: "covered",
     tests: refs(
-      PURGE,
-      "purge judges expiry on the injected duty clock (D-07)",
-      "a failing channel store is reported as expiration-purge and the sweep continues",
-      "a channel store accessor that throws is reported with its id and the other channels are still swept",
-      "purge after dispose resolves 0 and opens no store",
+      PURGE_LANE,
+      "expiry reconciles its own batch deletes and keeps newer inserts outside that sweep",
+      "expiry stops after a pending read on disposal without submitting deletes",
+      "purge after dispose resolves zero without enumerating a generation",
+      "expiry reports a partition enumeration failure without counting an unswept lane",
+      "expiry reports unknown removal outcomes and never counts or duplicates a timed-out write",
+      "expiry skips a generation fenced between page and removal and continues past a failing partition",
     ),
   },
   {
@@ -2281,9 +2326,13 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     tests: [
       ...refs(
         PURGE,
-        "an expired cached rumor is never displayed and is removed from the database when its store opens",
+        "sweeps expired wraps and updates an active timeline while leaving permanent rows and other planes",
       ),
       ...refs(EXPIRY, "hides messages without new traffic and gates notices on changing authority"),
+      ...refs(
+        "client/channels/__tests__/envelope-timeline.test.ts",
+        "hides an expired visible message at the exact signed boundary and refills without relay input",
+      ),
     ],
   },
   {
@@ -2292,22 +2341,24 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     spec: "CORD-08 §3",
     level: "MUST",
     rule:
-      "An expired Chat rumor is refused before retention and an expired cached rumor is deleted when its store opens, public or private.",
+      "Expired Chat is refused before retention, and an explicit purge removes already-retained expired wraps without deleting permanent Chat or other planes.",
     phase: 4,
     status: "covered",
     tests: [
       ...refs(EXPIRY, "rejects expired rumors before retention"),
+      ...refs(
+        "__tests__/conformance-sweep.expiry.test.ts",
+        "retention rechecks a verified Edit's signed expiry at admission",
+      ),
       ...refs(
         RECEIVE,
         "the receive boundary refuses an already-expired Chat rumor whatever its outer tag says (CORD-08 §2, §3)",
       ),
       ...refs(
         PURGE,
-        "an expired cached rumor is never displayed and is removed from the database when its store opens",
-        "a private channel's cached expired rumor is removed when its engine opens the store",
-        "live cached rumors and timer notices survive the open-time sweep",
-        "purge counts rows the open-time sweep removed",
-        "the open-time sweep runs once per store and never after dispose",
+        "an expired rumor under an absent or future outer tag is refused at ingest",
+        "sweeps expired wraps and updates an active timeline while leaving permanent rows and other planes",
+        "purge removes expired wraps under an older private epoch after a restart (D-02, D-18)",
       ),
     ],
   },
@@ -2380,7 +2431,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(
         PURGE,
         "a live rumor under a forged past outer tag is retained and displayed",
-        "purge removes retained wraps by the signed rumor alone, whatever the outer tag says (D-06)",
+        "sweeps expired wraps and updates an active timeline while leaving permanent rows and other planes",
         "a control edition under a past outer tag stays refused, so a Refounding still recovers every head seal",
       ),
       ...refs(
@@ -2423,7 +2474,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(
         PURGE,
         "an expired rumor under an absent or future outer tag is refused at ingest",
-        "purge removes retained wraps by the signed rumor alone, whatever the outer tag says (D-06)",
+        "sweeps expired wraps and updates an active timeline while leaving permanent rows and other planes",
       ),
       ...refs(
         RECEIVE,
@@ -2441,7 +2492,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: refs(
       PURGE,
-      "timer changes are not retroactive: only messages stamped under a timer expire (CORD-08 §2)",
+      "timer changes are not retroactive and announce the change in the readable channel",
     ),
   },
   {
@@ -2507,7 +2558,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     requirement: "EXP-06",
     level: "MUST",
     rule:
-      "Purge removes an expired newest Edit even when a pin then shows older bundled text, a refreshed bundle keeps the pin hidden, and purge drops every expired Edit's seal from memory by its signed expiry, even after a store's own expiry timer removed the Edit.",
+      "Purge removes an expired newest Edit even when a pin then shows older bundled text, a refreshed bundle keeps the pin hidden, and purge drops every expired Edit's seal from memory by its signed expiry even if the durable envelope was already removed.",
     phase: 4,
     status: "covered",
     tests: [
@@ -2515,9 +2566,9 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
         PINS,
         "purge removes an expired newest Edit even when a pin then shows older bundled text (D-19)",
         "a pin whose bundled Edit was refreshed stays hidden after its expired Edit is purged (D-19)",
-        "a purge drops an Edit's seal after the stores' own expiry timers removed its row and wrap (CORD-08 §3)",
+        "purge drops an expired Edit's cached seal even after the durable envelope was removed (CORD-08 §3)",
         "an Edit already expired when retention judges it is never noted as a seal (CORD-08 §3)",
-        "the seal of an Edit the store refuses in its last half-second is dropped by the next purge (CORD-08 §3, D-21)",
+        "keeps an Edit through its last half-second and purges its proof at exact expiry (CORD-08 §3)",
       ),
       ...refs(SEALS, "judges each seal by its signed Edit expiry, at note, at proof and on forgetExpired (CORD-08 §3)"),
     ],
@@ -2610,7 +2661,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(
         FORUM,
         "sendMessage with a subject publishes kind 9 with one subject tag and the channel binding (CORD-03 §3)",
-        "sendMessage takes an options object as its third argument and keeps the positional reply parent (D-18)",
+        "sendMessage keeps subject options and the reply parent (D-18)",
         "an empty or whitespace-only subject publishes no subject tag (D-22)",
       ),
       ...refs(FORUM_OPS, "includeSubject sets exactly one subject tag and keeps the title verbatim"),
@@ -2692,13 +2743,13 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     requirement: "DEC-03",
     level: "MUST",
     rule:
-      "sendThread is a deprecated alias that publishes a titled kind 9 post and never a kind 11; an empty title publishes an untitled message.",
+      "Posting a forum thread through sendMessage publishes a titled kind 9 post, never kind 11; an empty title publishes an untitled message.",
     phase: 5,
     status: "covered",
     tests: refs(
       FORUM,
-      "sendThread publishes a titled kind 9 and never a kind 11 (DEC-03, D-02)",
-      "sendThread with an empty title publishes an untitled kind 9 (D-22)",
+      "a new forum thread publishes a titled kind 9 and never a kind 11 (DEC-03, D-02)",
+      "posting with an empty title publishes an untitled kind 9 (D-22)",
     ),
   },
   {
