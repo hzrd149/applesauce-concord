@@ -137,6 +137,22 @@ describe("conformance sweep verdicts (REL-01)", () => {
     expect(enclosingDescribe(text, "absent")).toBeUndefined();
   });
 
+  it("enclosingDescribe selects the global BDD suite when the file has a module-level hook", () => {
+    const body = [
+      "afterEach(async () => {});",
+      'describe("per-channel checks", () => {',
+      '  it("signed binding", () => {});',
+      "});",
+      'Deno.test("plain test", () => {});',
+    ].join("\n");
+    expect(enclosingDescribe(body, "per-channel checks")).toBe("global");
+    expect(enclosingDescribe(body, "signed binding")).toBe("global");
+    expect(enclosingDescribe(body, "plain test")).toBe("plain test");
+    expect(enclosingDescribe(body, "missing")).toBeUndefined();
+    expect(enclosingDescribe('describe("outer", () => {\n  afterEach(() => {});\n  it("step", () => {});\n});', "step"))
+      .toBe("outer");
+  });
+
   it("filterArg matches names literally", () => {
     expect(filterArg(["a", "b"])).toBe("/^(?:a|b)$/");
     const arg = filterArg(["a.b (c) [d] x/y", "e|f+"]);
@@ -164,6 +180,7 @@ describe("conformance sweep verdicts (REL-01)", () => {
     expect(parseJunit(LEAK_XML).map((c) => c.name)).toEqual(["leaky", "leaky > leaks a timer"]);
     expect(parseJunit(LEAK_XML)[0].failure).toContain("Leaks detected");
     expect(parseJunit(LINK_XML)).toEqual([]);
+    expect(parseJunit('<testcase name="skipped"><skipped/></testcase><testcase name="ran"/>')).toEqual([pass("ran")]);
   });
 
   it("rowVerdict finds a cited test whose own name contains ' > '", () => {

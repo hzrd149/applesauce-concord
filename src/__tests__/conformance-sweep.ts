@@ -151,13 +151,16 @@ export function applyMutation(
 /**
  * The name of the top-level `describe` (or top-level `it` / `Deno.test`) that holds the static test named `name`, which
  * is what `--filter` can select; `undefined` when the file does not declare `name`. A top-level declaration returns
- * `name` itself.
+ * `name` itself. A file-level @std/testing/bdd hook puts its BDD cases under `global`.
  */
 export function enclosingDescribe(fileText: string, name: string): string | undefined {
   const quoted = escapeRegex(JSON.stringify(name));
   const declaration = new RegExp(`(?<![\\w.$])(?:it|describe|Deno\\.test)\\(${quoted}`).exec(fileText);
   if (!declaration) return undefined;
   const at = declaration.index;
+  if (!declaration[0].startsWith("Deno.test(") && /^(?:beforeAll|beforeEach|afterEach|afterAll)\(/m.test(fileText)) {
+    return "global";
+  }
   if (at === 0 || fileText[at - 1] === "\n") return name;
   let found: string | undefined;
   for (const top of fileText.matchAll(/^(?:describe|it|Deno\.test)\(("(?:[^"\\\n]|\\.)*")/gm)) {
@@ -200,7 +203,7 @@ export function parseJunit(xml: string): JunitCase[] {
   const cases: JunitCase[] = [];
   for (const match of xml.matchAll(/<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g)) {
     const name = attribute(match[1], "name");
-    if (name === undefined) continue;
+    if (name === undefined || /<skipped\b/.test(match[2] ?? "")) continue;
     const failure = /<(?:failure|error)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:failure|error)>)/.exec(match[2] ?? "");
     if (!failure) {
       cases.push({ name });
