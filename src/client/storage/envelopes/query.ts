@@ -3,10 +3,12 @@ import type { Filter } from "applesauce-core/helpers/filter";
 import type { Key } from "./backend.ts";
 import {
   type EnvelopeFilters,
+  EnvelopePageBudgetError,
   type EnvelopeQuery,
   type EnvelopeScope,
   type EnvelopeSource,
   type Page,
+  type PageResult,
   StaleEnvelopeCursorError,
   type StoredEnvelope,
 } from "./database.ts";
@@ -181,4 +183,41 @@ export function matchesRumor(filter: Filter, rumor: Rumor): boolean {
     }
   }
   return true;
+}
+
+/** Collect one bounded page from an indexed scan, projecting rows and minting a continuation cursor. */
+export async function collect<T, R>(
+  input: AsyncIterable<{ key: Key; row: T }>,
+  project: (row: T, key: Key) => R | undefined | Promise<R | undefined>,
+  page: Page,
+  query: string,
+  revision: number,
+  state?: unknown,
+  baseline: number = revision,
+  finished?: () => boolean,
+  after?: Key,
+): Promise<PageResult<R>> {
+  const rows: R[] = [];
+  let steps = 0;
+  let bytes = 0;
+  let last = after;
+  const max = page.maxBytes ?? MAX_VALUE_BYTES;
+  for await (const { key, row } of input) {
+    const size = valueBytes(row);
+    if (bytes + size > max) {
+      if (steps === 0) throw new EnvelopePageBudgetError();
+      return { rows, revision, cursor: cursor(query, baseline, last!, state), changed: revision !== baseline };
+    }
+    bytes += size;
+    const value = await project(row, key);
+    if (value !== undefined) {
+      rows.push(value);
+    }
+    last = key;
+    if (finished?.()) return { rows, revision, changed: revision !== baseline };
+    if (++steps >= SCAN_BUDGET || rows.length >= page.limit || bytes >= max) {
+      return { rows, revision, cursor: cursor(query, baseline, key, state), changed: revision !== baseline };
+    }
+  }
+  return { rows, revision, changed: revision !== baseline };
 }
