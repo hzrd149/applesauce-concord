@@ -1,19 +1,14 @@
-import { Observable, Subject, type Subscription } from "rxjs";
+import { Observable, Subject } from "rxjs";
+import { openDatabase, requestResult as result, transactionCommitted } from "../../indexeddb.ts";
 import { type Backend, compareKey, type Key, type Rows, schema, type Table, type Transaction } from "../backend.ts";
+import { ChangeFanout, type ChangeFanoutMember } from "../change-fanout.ts";
 import type { EnvelopeChange } from "../database.ts";
 
 const version = 1;
 const tables = Object.keys(schema) as Table[];
-const localChanges = new Map<string, { subject: Subject<EnvelopeChange>; users: number }>();
+const localChanges = new ChangeFanout<undefined>(() => undefined);
 const realm = (): string => (realmId ??= crypto.randomUUID());
 let realmId: string | undefined;
-
-function result<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
 
 function adapter(tx: IDBTransaction): Transaction {
   function sourceFor(table: Table, index: string): IDBObjectStore | IDBIndex {
@@ -69,7 +64,7 @@ export class IndexedDBEnvelopeBackend implements Backend {
   private opening?: Promise<IDBDatabase>;
   private connection?: IDBDatabase;
   private closing?: Promise<void>;
-  private local?: Subscription;
+  private local?: ChangeFanoutMember<undefined>;
   private channel?: BroadcastChannel;
 
   /** Includes commits from other connections to the same account/community database. */
@@ -101,7 +96,7 @@ export class IndexedDBEnvelopeBackend implements Backend {
       } catch {
         // Delivery is advisory; an unavailable channel cannot turn a committed write into a failure.
       }
-      localChanges.get(this.name)?.subject.next(change);
+      this.local.publish([change]);
     }
   }
 
@@ -112,25 +107,15 @@ export class IndexedDBEnvelopeBackend implements Backend {
       this.connection = undefined;
       this.channel?.close();
       this.channel = undefined;
-      if (this.local) {
-        this.local.unsubscribe();
-        this.local = undefined;
-        const bus = localChanges.get(this.name);
-        if (bus && --bus.users === 0) localChanges.delete(this.name);
-      }
+      this.local?.leave();
+      this.local = undefined;
       this.changes.complete();
     });
   }
 
   private listen(): void {
     if (this.local) return;
-    let bus = localChanges.get(this.name);
-    if (!bus) {
-      bus = { subject: new Subject<EnvelopeChange>(), users: 0 };
-      localChanges.set(this.name, bus);
-    }
-    bus.users++;
-    this.local = bus.subject.subscribe((change) => this.changes.next(change));
+    this.local = localChanges.join(this.name, this.changes);
     // Same-realm invalidation works even in environments without BroadcastChannel. Each listening
     // handle receives remote messages directly so a remote commit isn't fanned out twice locally.
     try {
@@ -151,10 +136,7 @@ export class IndexedDBEnvelopeBackend implements Backend {
   private async transact<T>(write: boolean, work: (tx: Transaction) => Promise<T>): Promise<T> {
     const db = await this.open();
     const tx = write ? db.transaction(tables, "readwrite", { durability: "strict" }) : db.transaction(tables);
-    const committed = new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error ?? new DOMException("IndexedDB transaction aborted", "AbortError"));
-    });
+    const committed = transactionCommitted(tx, () => new DOMException("IndexedDB transaction aborted", "AbortError"));
     // A failed request can abort before the worker gets to await commit.
     void committed.catch(() => {});
     try {
@@ -175,48 +157,30 @@ export class IndexedDBEnvelopeBackend implements Backend {
 
   private open(): Promise<IDBDatabase> {
     if (this.opening) return this.opening;
-    // `open` itself can throw synchronously in restricted contexts.
-    const request = indexedDB.open(this.name, version);
-    return this.opening = new Promise<IDBDatabase>((resolve, reject) => {
-      let blocked = false;
-      request.onblocked = () => {
-        blocked = true;
-        // The browser still owns this request. Don't enqueue retries behind it until it settles.
-        reject(new Error("IndexedDB envelope database open is blocked by another connection"));
-      };
-      request.onupgradeneeded = () => {
-        if (blocked) {
-          request.transaction!.abort();
-          return;
+    const opening: Promise<IDBDatabase> = openDatabase(this.name, version, (db) => {
+      for (const table of tables) {
+        const { primary, indexes } = schema[table];
+        const store = db.createObjectStore(table, { keyPath: primary });
+        for (const [name, { keyPath, multiEntry }] of Object.entries(indexes)) {
+          store.createIndex(name, keyPath, { multiEntry });
         }
-        for (const table of tables) {
-          const { primary, indexes } = schema[table];
-          const store = request.result.createObjectStore(table, { keyPath: primary });
-          for (const [name, { keyPath, multiEntry }] of Object.entries(indexes)) {
-            store.createIndex(name, keyPath, { multiEntry });
-          }
-        }
+      }
+    }, {
+      // The browser still owns a blocked request. Don't enqueue retries behind it until it settles.
+      onBlocked: () => new Error("IndexedDB envelope database open is blocked by another connection"),
+      onDiscarded: () => {
+        if (this.opening === opening) this.opening = undefined;
+      },
+    }).then((db) => {
+      this.connection = db;
+      db.onversionchange = () => {
+        // Never reopen a physical deletion or incompatible upgrade on an old logical handle.
+        db.close();
+        void this.close();
       };
-      request.onerror = () => {
-        this.opening = undefined;
-        reject(request.error);
-      };
-      request.onsuccess = () => {
-        const db = request.result;
-        if (blocked) {
-          db.close();
-          this.opening = undefined;
-          return;
-        }
-        this.connection = db;
-        db.onversionchange = () => {
-          // Never reopen a physical deletion or incompatible upgrade on an old logical handle.
-          db.close();
-          void this.close();
-        };
-        db.onclose = () => void this.close();
-        resolve(db);
-      };
+      db.onclose = () => void this.close();
+      return db;
     });
+    return this.opening = opening;
   }
 }
