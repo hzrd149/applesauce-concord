@@ -5,7 +5,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { Rumor } from "applesauce-core/helpers/event";
 import { distinctUntilChanged, map, merge, of, switchMap } from "rxjs";
-import type { Observable } from "rxjs";
+import type { Observable, Subscription } from "rxjs";
 
 import { isAuthorDeleted } from "../../helpers/author-deletion.ts";
 import { channelGroupKey, pinsLocator } from "../../helpers/crypto.ts";
@@ -38,6 +38,7 @@ import type { DutyScope } from "../runtime/lifecycle.ts";
 import { sameActionCoordinate } from "../runtime/action-authority.ts";
 import { PinMaintainer } from "./pin-maintainer.ts";
 import type { ChannelEffects, ChannelEvidenceQueries } from "../channels/envelope-timeline.ts";
+import type { ChannelSourceRetirement } from "../sync/channel-retirement.ts";
 import type { Authority, ConcordCommunityView } from "../state/authority.ts";
 import { controlRecords } from "../state/authority-evidence.ts";
 
@@ -153,6 +154,8 @@ interface CommunityPinsOptions {
   readonly editions: Pick<ControlAdministration, "publishEdition" | "canDo" | "pubkey">;
   readonly phase: { current(): ConcordSyncPhase; readonly changes$: Observable<ConcordSyncPhase> };
   readonly privateWrites: { assertPrivateWrite(channelId: string): void };
+  /** Accepted source cutoffs, emitted before the cutoff-filtered channel inputs are re-read. */
+  readonly sourceRetirements$: Observable<ChannelSourceRetirement>;
   readonly duties: DutyScope;
   readonly diagnostics: DiagnosticsSink;
   readonly upkeep: boolean;
@@ -163,10 +166,11 @@ export class CommunityPins {
   private readonly cache = new PinVerificationCache();
   private readonly locators = new Map<string, string>();
   private readonly maintainer?: PinMaintainer;
+  private readonly retirements?: Subscription;
 
   constructor(private readonly host: CommunityPinsOptions) {
     if (!host.upkeep) return;
-    this.maintainer = new PinMaintainer({
+    const maintainer = this.maintainer = new PinMaintainer({
       duties: () => host.duties,
       diagnostics: host.diagnostics,
       self: host.editions.pubkey,
@@ -192,6 +196,11 @@ export class CommunityPins {
       publishPinList: (id, content, expectedHead, stage: PinUpkeepStage, check) =>
         this.publish(id, content, stage, { expectedHead, check }),
     });
+    // Chat-derived evidence past a retired source's cutoff stops counting at once; Control Pin List proofs remain
+    // independent (CORD-04 §7, CORD-06 §3).
+    this.retirements = host.sourceRetirements$.subscribe(({ channelId, source, cutoff }) =>
+      maintainer.invalidateChannelInputSource(channelId, source, cutoff)
+    );
   }
 
   private locator(channelId: string): string {
@@ -531,11 +540,6 @@ export class CommunityPins {
     this.maintainer?.noteChannelInput(info, decoded, source);
   }
 
-  /** Retire chat-derived evidence past this address's cutoff; Control Pin List proofs remain independent (CORD-04 §7). */
-  invalidateChannelInputSource(channelId: string, source: string, cutoff: number): void {
-    this.maintainer?.invalidateChannelInputSource(channelId, source, cutoff);
-  }
-
   /** Forget the Edit seals whose signed expiry passed by `now`, in Unix seconds (CORD-08 §3). A no-op when upkeep is off. */
   forgetExpiredInputs(now: number): void {
     this.maintainer?.forgetExpiredInputs(now);
@@ -551,6 +555,7 @@ export class CommunityPins {
 
   /** Stop upkeep and release the verification cache. */
   dispose(): void {
+    this.retirements?.unsubscribe();
     this.maintainer?.dispose();
     this.cache.clear();
   }

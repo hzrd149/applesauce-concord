@@ -1,3 +1,4 @@
+import { type Observable, Subject } from "rxjs";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import { EnvelopeConflictError } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
@@ -64,5 +65,64 @@ export async function retirePublicChannelWraps(
     }
     cursor = page.cursor;
     if (!cursor) return;
+  }
+}
+
+/** An accepted exact-source cutoff that is new or tighter than the last one installed for its channel. */
+export interface ChannelSourceRetirement {
+  /** The channel whose wrap source was cut off. */
+  readonly channelId: string;
+  /** The retired wrap address (the plane pubkey). */
+  readonly source: string;
+  /** Unix seconds; rumors from this source signed after it are no longer admissible (CORD-06 §3). */
+  readonly cutoff: number;
+}
+
+/**
+ * Tracks accepted per-channel source cutoffs and announces each new or tightened one on {@link retired$}
+ * synchronously inside {@link install}, so consumers fence work planned from now-invalid inputs before the
+ * cutoff-filtered re-reads that follow can emit.
+ */
+export class ChannelSourceRetirements {
+  readonly #retired$ = new Subject<ChannelSourceRetirement>();
+  #cutoffs = new Map<string, ChannelSourceRetirement>();
+  #revision?: string;
+  #disposed = false;
+
+  /** New or tightened source cutoffs, emitted synchronously while {@link install} runs. */
+  readonly retired$: Observable<ChannelSourceRetirement> = this.#retired$.asObservable();
+
+  /**
+   * Install the current accepted cutoffs for `channelIds`. `revision` identifies the cutoff input so an unchanged
+   * install skips re-deriving them; only cutoffs that are new or tighter than the previous install are emitted.
+   */
+  install(
+    revision: string,
+    channelIds: readonly string[],
+    cutoffs: (channelId: string) => ReadonlyMap<string, PlaneInfo>,
+  ): void {
+    const input = JSON.stringify([revision, channelIds]);
+    if (this.#revision === input || this.#disposed) return;
+    this.#revision = input;
+    const next = new Map<string, ChannelSourceRetirement>();
+    for (const channelId of channelIds) {
+      for (const [source, plane] of cutoffs(channelId)) {
+        const cutoff = plane.retiredAt;
+        if (plane.type !== "channel" || cutoff === undefined || !Number.isSafeInteger(cutoff) || cutoff < 0) continue;
+        const key = JSON.stringify([channelId, source]);
+        if (cutoff < (next.get(key)?.cutoff ?? Infinity)) next.set(key, { channelId, source, cutoff });
+      }
+    }
+    const retired = [...next].filter(([key, { cutoff }]) => cutoff < (this.#cutoffs.get(key)?.cutoff ?? Infinity))
+      .map(([, retirement]) => retirement);
+    this.#cutoffs = next;
+    for (const retirement of retired) this.#retired$.next(retirement);
+  }
+
+  /** Complete {@link retired$} and forget installed cutoffs. */
+  dispose(): void {
+    this.#disposed = true;
+    this.#cutoffs.clear();
+    this.#retired$.complete();
   }
 }

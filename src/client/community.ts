@@ -51,7 +51,7 @@ import { Authority, type AuthorityStateStream, type ConcordCommunityView } from 
 import { acceptedControlSources, controlRecords } from "./state/authority-evidence.ts";
 import { type CurrentRoutes, CurrentSync } from "./sync/current-sync.ts";
 import { HistorySync } from "./sync/history-sync.ts";
-import { retirePublicChannelWraps } from "./sync/channel-retirement.ts";
+import { ChannelSourceRetirements, retirePublicChannelWraps } from "./sync/channel-retirement.ts";
 import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource, readEnvelopeSource } from "./sync/history-evidence.ts";
 import { historicalSigner, type HistoryProofEvidence } from "./sync/history-proof.ts";
 import { RootRotation, type RootRotationProof, sameMaterialCoordinate } from "./sync/root-rotation.ts";
@@ -360,6 +360,7 @@ export class ConcordCommunity {
   private readonly liveReceive: LiveReceive;
   private readonly pendingRouteWrites = new Set<Promise<StreamRouteOutcome | undefined>>();
   private cutoffRevision?: string;
+  private readonly sourceRetirements = new ChannelSourceRetirements();
   private cutoffRead?: AbortController;
   private cutoffWork?: Promise<undefined>;
   private cutoffRequested = false;
@@ -1229,6 +1230,7 @@ export class ConcordCommunity {
           changes$: merge(this.phase$, this.authoritative$).pipe(map(() => this.authorityPhase())),
         },
         privateWrites: { assertPrivateWrite: (id) => this.privateChannelHost.assertPrivateWrite(id) },
+        sourceRetirements$: this.sourceRetirements.retired$,
         duties: this.duties,
         diagnostics: this.diagnostics,
         upkeep: options.pinUpkeep !== false,
@@ -1928,6 +1930,14 @@ export class ConcordCommunity {
   }
 
   private installChannelCutoffs(): void {
+    if (!this.disposed && !this.sealed) {
+      // Fence work planned from a newly retired source before the refresh below re-reads cutoff-filtered inputs.
+      this.sourceRetirements.install(
+        this.history.channelCutoffRevision(),
+        this.authority.current.state.channels.map(({ channel_id }) => channel_id),
+        (id) => this.history.channelCutoffs(id),
+      );
+    }
     this.refreshWriterTakeBack();
     if (this.disposed || this.sealed) return;
     const revision = this.history.channelCutoffRevision();
@@ -2152,6 +2162,7 @@ export class ConcordCommunity {
     this.dataSync.cancel();
     this.liveReceive.cancel();
     this.pinning.dispose();
+    this.sourceRetirements.dispose();
     this.banlist.dispose();
     this.duties.dispose();
     this.syncCancelled.next();

@@ -43,7 +43,7 @@ import { newestValidEdit } from "../src/helpers/edit.ts";
 import { rumorExpiration } from "../src/helpers/expiration.ts";
 import { EditionFactory } from "../src/factories/control.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
-import { PERM, VSK } from "../src/types.ts";
+import { type ChannelKey, PERM, VSK } from "../src/types.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "../src/client/community.ts";
 import { CommunityPins, PinListNotReadyError, PinVerificationCache } from "../src/client/pins/pins.ts";
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
@@ -1478,6 +1478,88 @@ describe("ConcordCommunity private channel rekey refresh", () => {
   });
 });
 
+describe("ConcordCommunity pin upkeep across source cutoffs", () => {
+  interface PrivateEngine {
+    ingest(wrap: NostrEvent): void;
+    installChannelKey(key: ChannelKey, announce: boolean): void;
+  }
+  interface PrivateHost {
+    get(id: string): unknown;
+    commitKeyChange(key: ChannelKey, guards: { validate(): boolean; install(): void }): Promise<boolean>;
+  }
+
+  // Non-vacuity: drop the community's source-retirement wiring into CommunityPins. The omission planned from the
+  // deletion keeps signing after its source is cut off, so the pinned message leaves the Pin List.
+  it("a tightened private-channel source cutoff fences a pin omission already signing", async () => {
+    const gate = new Gate<[draft: Parameters<ISigner["signEvent"]>[0]], Awaited<ReturnType<ISigner["signEvent"]>>>();
+    let parking = false;
+    const { community, net, store, signer, pubkey } = await ownerCommunity((inner) =>
+      ({
+        getPublicKey: () => inner.getPublicKey(),
+        signEvent: gate.wrap((draft) => Promise.resolve(inner.signEvent(draft)), () => parking),
+        nip44: inner.nip44,
+      }) as ISigner
+    );
+    try {
+      const { id, messageId } = await pinnedPrivate(community, net, "keep me");
+      const message = (await community.getChannel(id)!.findRumor(messageId))!;
+      // The rotation lands in a later second, so a cutoff one second before it still admits the pinned message.
+      await new Promise((resolve) => setTimeout(resolve, 1_050 - Date.now() % 1_000));
+      await community.admin.rotateChannel(id, { keep: [pubkey] });
+      await dutiesSettled(community);
+      await dutiesSettled(community);
+      const rotated = community.material.channels.find((key) => key.id === id)!;
+      const old = rotated.held!.find((entry) => entry.epoch === 1)!;
+      const retiredAt = old.retired_at!;
+      expect(retiredAt).toBeGreaterThan(message.created_at);
+      const before = pinEditionRumors(community, net, id);
+
+      const host = (community as unknown as { privateChannelHost: PrivateHost }).privateChannelHost;
+      // An epoch-1 deletion at the accepted cutoff second is admissible and plans an omission of the own pin.
+      const route = channelGroupKey(hexToBytes(old.key), hexToBytes(id), 1);
+      const deletion = {
+        kind: 5,
+        content: "",
+        tags: [["e", message.id], ["k", "9"], ["channel", id], ["epoch", "1"], ["ms", "0"]],
+        created_at: retiredAt,
+      };
+      parking = true;
+      const parked = gate.next();
+      const { wrap } = await wrapForTarget(
+        (community as unknown as { keys: ConcordKeys }).keys,
+        { plane: "channel", channelId: id },
+        signer,
+        deletion,
+        { channelRoute: { address: route.pk, signingKey: route.sk, convKey: route.convKey } },
+      );
+      const engine = host.get(id) as PrivateEngine;
+      engine.ingest(wrap);
+      const sealing = await parked;
+      parking = false;
+
+      // A verified tighter cutoff for that epoch-1 source arrives while the omission is signing.
+      const tightened = {
+        ...rotated,
+        held: rotated.held!.map((entry) => entry.epoch === 1 ? { ...entry, retired_at: retiredAt - 1 } : entry),
+      };
+      expect(
+        await host.commitKeyChange(tightened, {
+          validate: () => true,
+          install: () => engine.installChannelKey(tightened, false),
+        }),
+      ).toBe(true);
+      sealing.release();
+      await dutiesSettled(community);
+      await dutiesSettled(community);
+
+      // The deletion is no longer admissible evidence, so the pin stays and no omission edition is published.
+      expect(pinEditionRumors(community, net, id)).toHaveLength(before.length);
+      expect((await community.getChannel(id)!.getPins()).map((pin) => pin.text)).toEqual(["keep me"]);
+    } finally {
+      await finish(community, store);
+    }
+  });
+});
 /** The channel's Pin List head as the community folded it, which must exist. */
 function pinHead(community: ConcordCommunity, channelId: string) {
   const eid = pinsLocator(hexToBytes(community.communityId), channelId);

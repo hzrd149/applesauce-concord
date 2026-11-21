@@ -4,7 +4,11 @@ import type { PlaneInfo } from "../../../helpers/keys.ts";
 import { fixture } from "../../storage/envelopes/__tests__/conformance.ts";
 import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
 import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { retirePublicChannelWraps } from "../channel-retirement.ts";
+import {
+  type ChannelSourceRetirement,
+  ChannelSourceRetirements,
+  retirePublicChannelWraps,
+} from "../channel-retirement.ts";
 
 it("retires hidden channel wraps through bounded pages while preserving alternate exact sources", async () => {
   const db = new MemoryEnvelopeDatabase();
@@ -45,4 +49,46 @@ it("retires hidden channel wraps through bounded pages while preserving alternat
     await store.drain();
     await db.close();
   }
+});
+
+function plane(channelId: string, retiredAt?: number): PlaneInfo {
+  return { type: "channel", epoch: 1, channelId, convKey: new Uint8Array(32), retiredAt };
+}
+
+it("announces only new or tightened source cutoffs, synchronously and per channel", () => {
+  const retirements = new ChannelSourceRetirements();
+  const seen: ChannelSourceRetirement[] = [];
+  retirements.retired$.subscribe((retirement) => seen.push(retirement));
+  // A retired public root's plane and a private channel's held key are both exact-source cutoffs.
+  const cutoffs = new Map<string, Map<string, PlaneInfo>>([
+    ["public", new Map([["old-root-plane", plane("public", 100)], ["current", plane("public")]])],
+    ["private", new Map([["held-epoch", plane("private", 200)]])],
+  ]);
+  const install = (revision: string, ids = ["public", "private"]) =>
+    retirements.install(revision, ids, (id) => cutoffs.get(id) ?? new Map());
+
+  install("a");
+  expect(seen).toEqual([
+    { channelId: "public", source: "old-root-plane", cutoff: 100 },
+    { channelId: "private", source: "held-epoch", cutoff: 200 },
+  ]);
+  seen.length = 0;
+  install("a");
+  install("b");
+  expect(seen).toEqual([]);
+
+  cutoffs.get("private")!.set("held-epoch", plane("private", 150));
+  cutoffs.get("public")!.set("old-root-plane", plane("public", 120));
+  install("c");
+  expect(seen).toEqual([{ channelId: "private", source: "held-epoch", cutoff: 150 }]);
+  seen.length = 0;
+
+  // A channel that leaves and returns announces its cutoffs again; disposal completes the stream.
+  install("c", ["private"]);
+  install("c", ["private", "public"]);
+  expect(seen).toEqual([{ channelId: "public", source: "old-root-plane", cutoff: 120 }]);
+  let completed = false;
+  retirements.retired$.subscribe({ complete: () => completed = true });
+  retirements.dispose();
+  expect(completed).toBe(true);
 });

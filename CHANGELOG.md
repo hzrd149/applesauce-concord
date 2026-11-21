@@ -51,6 +51,8 @@
 
 ### Fixed
 
+- Automatic Pin List upkeep no longer drops or rewrites a pin from channel evidence whose source a newly accepted
+  rotation cutoff has retired, including an upkeep edition that was already being signed.
 - Owner-authorized root rotations can advance from one decryptable delivery chunk while removal still requires a
   complete proof, and unresolved delegated rotations remain recoverable with message history disabled.
 - Required-ack publication throws `PublishedLocalEchoError` when a relay accepted the event but local retention did not
