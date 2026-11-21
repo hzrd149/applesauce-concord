@@ -4,7 +4,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { Rumor } from "applesauce-core/helpers/event";
-import { distinctUntilChanged, map, merge, of, switchMap } from "rxjs";
+import { distinctUntilChanged, map, of, switchMap } from "rxjs";
 import type { Observable, Subscription } from "rxjs";
 
 import { isAuthorDeleted } from "../../helpers/author-deletion.ts";
@@ -35,6 +35,7 @@ import { type CommunityState, type ConcordSyncPhase, type DecodedEvent, PERM, VS
 import type { ControlAdministration, EditionGuard } from "../administration/admin.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 import { sameActionCoordinate } from "../runtime/action-authority.ts";
 import { PinMaintainer } from "./pin-maintainer.ts";
 import type { ChannelEffects, ChannelEvidenceQueries } from "../channels/envelope-timeline.ts";
@@ -152,7 +153,8 @@ interface CommunityPinsOptions {
   readonly authority: Pick<Authority, "current" | "view$" | "controlRows" | "controlEvidenceReady">;
   readonly channels: ChannelEvidenceQueries;
   readonly editions: Pick<ControlAdministration, "publishEdition" | "canDo" | "pubkey">;
-  readonly phase: { current(): ConcordSyncPhase; readonly changes$: Observable<ConcordSyncPhase> };
+  /** The community's authority-gated sync phase. */
+  readonly phase: ValueStream<ConcordSyncPhase>;
   readonly privateWrites: { assertPrivateWrite(channelId: string): void };
   /** Accepted source cutoffs, emitted before the cutoff-filtered channel inputs are re-read. */
   readonly sourceRetirements$: Observable<ChannelSourceRetirement>;
@@ -174,9 +176,8 @@ export class CommunityPins {
       duties: () => host.duties,
       diagnostics: host.diagnostics,
       self: host.editions.pubkey,
-      state: () => host.authority.current.state,
-      phase: () => host.phase.current(),
-      updates$: merge(host.authority.view$, host.phase.changes$),
+      view: host.authority.view$,
+      phase: host.phase,
       canWrite: () =>
         host.authority.controlEvidenceReady && !!host.authority.current.baseKeys.control.signing && this.canPin(),
       pinList: (id) => this.pinList(id),
@@ -389,7 +390,7 @@ export class CommunityPins {
    * `pins(channelId, { showBanned: true })`: a default read omits banned authors' pins, and this call would drop them.
    */
   async setPins(channelId: string, entries: PinEntry[]): Promise<void> {
-    if (this.host.phase.current() !== "live") throw new PinListNotReadyError(channelId, "not-synced");
+    if (this.host.phase.value !== "live") throw new PinListNotReadyError(channelId, "not-synced");
     if (!this.canPin()) throw new Error("PIN_MESSAGES required");
     const initial = this.host.authority.current;
     const channel = initial.state.channels.find((value) => value.channel_id === channelId);
@@ -421,7 +422,7 @@ export class CommunityPins {
     const { state, material } = view;
     const history = () => controlRecords(this.host.authority.controlRows, material);
     const readiness = pinWriteReadiness({
-      phase: this.host.phase.current(),
+      phase: this.host.phase.value,
       eid,
       verification: state.controlVerification,
       displayHeads: state.heads,

@@ -6,7 +6,7 @@
 // `BanlistReHealError`.
 
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { combineLatest, distinctUntilChanged, map, type Observable, type Subscription } from "rxjs";
+import { combineLatest, distinctUntilChanged, map, type Subscription } from "rxjs";
 
 import { type BanlistReHealPlan, planBanlistReHeal } from "../../helpers/banlist-reheal.ts";
 import { banlistLocator } from "../../helpers/crypto.ts";
@@ -22,6 +22,7 @@ import {
 import type { BanlistWriter } from "./banlist.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyContext, type DutyScope } from "../runtime/lifecycle.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 
 /** How long a heal of a ban made in this session waits before it acts, in milliseconds (a jittered point in the window). */
 export const BANLIST_REHEAL_SESSION_DELAY_MS: { min: number; max: number } = { min: 0, max: 2_000 };
@@ -82,22 +83,16 @@ export interface BanlistReHealerHost {
   diagnostics: { report(diagnostic: ConcordDiagnostic): void };
   /** The local user's pubkey. */
   self: string;
-  /** Current folded community state. */
-  state(): CommunityState;
-  /** Folded state changes. */
-  state$: Observable<CommunityState>;
+  /** Current folded community state; emits on every projection revision. */
+  state: ValueStream<CommunityState>;
   /** The community sync phase. */
-  phase(): ConcordSyncPhase;
-  /** Sync phase changes. */
-  phase$: Observable<ConcordSyncPhase>;
+  phase: ValueStream<ConcordSyncPhase>;
   /** The current root epoch; a change means a Refounding was adopted. */
   epoch(): number;
   /** Whether the local user may publish a Banlist edition now: not disposed or sealed, can sign Control, holds BAN. */
   canWrite(): boolean;
   /** Whether a Refounding started by this client is in flight. */
-  refounding(): boolean;
-  /** Changes of {@link refounding}. */
-  refounding$: Observable<boolean>;
+  refounding: ValueStream<boolean>;
   /** The retained Control history. */
   retained(): Iterable<DecodedEvent>;
   /** Whether a retained record sits at the current epoch's Control address. */
@@ -140,7 +135,7 @@ export class BanlistReHealer {
     this.epoch = host.epoch();
     // The intent ledger is an input too: an own ban acknowledged after the sibling that displaced it was folded leaves
     // the head and the effective set unchanged, so only the recorded intent can trigger the re-plan (CORD-04 §4).
-    this.subscription = combineLatest([host.state$, host.phase$, host.refounding$, host.writer.intents$]).pipe(
+    this.subscription = combineLatest([host.state, host.phase, host.refounding, host.writer.intents$]).pipe(
       map(([, , , revision]) => this.signature(revision)),
       distinctUntilChanged(),
     ).subscribe(() => this.reconcile());
@@ -160,11 +155,11 @@ export class BanlistReHealer {
 
   /** Whether this client may heal now: live, allowed to write Banlist editions and not running a Refounding. */
   private live(): boolean {
-    return !this.disposed && this.host.phase() === "live" && this.host.canWrite() && !this.host.refounding();
+    return !this.disposed && this.host.phase.value === "live" && this.host.canWrite() && !this.host.refounding.value;
   }
 
   private read(): { eid: string; head: VerifiedControlHead | undefined; suspended: boolean } {
-    const state = this.host.state();
+    const state = this.host.state.value;
     const eid = banlistLocator(hexToBytes(state.material.community_id));
     const verification = state.controlVerification;
     return { eid, head: verification?.heads.get(eid), suspended: verification?.suspended.has(eid) ?? false };
@@ -177,7 +172,7 @@ export class BanlistReHealer {
   private signature(revision: number): string {
     if (!this.live()) return "idle";
     const { head, suspended } = this.read();
-    const banned = [...this.host.state().banlist].sort();
+    const banned = [...this.host.state.value.banlist].sort();
     return [this.host.epoch(), head?.hash ?? "", suspended ? "suspended" : "", revision, banned, this.authority()]
       .join("#");
   }
@@ -187,7 +182,7 @@ export class BanlistReHealer {
    * {@link canBan}, so any change of rank or permission on either side changes the fingerprint.
    */
   private authority(): string {
-    const verification = this.host.state().controlVerification;
+    const verification = this.host.state.value.controlVerification;
     if (!verification) return "";
     const parts: string[] = [];
     for (const head of verification.heads.values()) {
@@ -214,7 +209,7 @@ export class BanlistReHealer {
   }
 
   private canBan(member: string): boolean {
-    return refoundAuthority(this.host.state(), PERM.BAN, member)(this.host.self);
+    return refoundAuthority(this.host.state.value, PERM.BAN, member)(this.host.self);
   }
 
   /** The per-intent budget key of a member: its call position in this session, 0 when only history names it. */
@@ -235,7 +230,7 @@ export class BanlistReHealer {
   /** Plan from current state; used both to decide a request and to re-plan at fire time. */
   private plan(): { plan: BanlistReHealPlan; headHash: string | undefined } {
     const { head, suspended } = this.read();
-    const state = this.host.state();
+    const state = this.host.state.value;
     const plan = planBanlistReHeal({
       self: this.host.self,
       owner: state.material.owner,

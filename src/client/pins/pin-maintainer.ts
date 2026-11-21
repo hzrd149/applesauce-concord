@@ -4,7 +4,7 @@
 // DutyScope; this module creates no timer of its own and stores no duty. Duties are derived from verified state each
 // time the head, the channel inputs or the authority change, keyed by channel, selected head hash and cutoff revision,
 // so a new head or a cutoff revision supersedes old work. Internal: not exported from any barrel.
-import { distinctUntilChanged, map, type Observable, type Subscription } from "rxjs";
+import { distinctUntilChanged, map, merge, type Observable, type Subscription } from "rxjs";
 import type { Rumor } from "applesauce-core/helpers/event";
 
 import type { PlaneInfo } from "../../helpers/keys.ts";
@@ -20,6 +20,7 @@ import { type PinUpkeepPlan, type PinUpkeepStage, planPinUpkeep } from "../../he
 import type { CommunityState, ConcordSyncPhase, DecodedEvent } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyOptions, type DutyScope } from "../runtime/lifecycle.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 import { PinEditSeals } from "./pin-edit-seals.ts";
 import type { ChannelEffects } from "../channels/envelope-timeline.ts";
 
@@ -65,12 +66,10 @@ export interface PinMaintainerHost {
   diagnostics: { report(diagnostic: ConcordDiagnostic): void };
   /** The local user's pubkey. */
   self: string;
-  /** Current folded community state. */
-  state(): CommunityState;
-  /** The community sync phase. */
-  phase(): ConcordSyncPhase;
-  /** Coherent channel authority/key changes or changes to mutation readiness. Emits an initial value. */
-  updates$: Observable<unknown>;
+  /** The coherent projection; every revision, including a key-only one, re-derives the watched set. */
+  view: ValueStream<{ readonly state: CommunityState }>;
+  /** The community sync phase, which gates mutation readiness. */
+  phase: ValueStream<ConcordSyncPhase>;
   /** Whether the local user may publish a Pin List now: not disposed or sealed, can sign Control, holds PIN_MESSAGES. */
   canWrite(): boolean;
   /** The opened selected Pin List of a channel. */
@@ -142,7 +141,7 @@ export class PinMaintainer {
     this.witnessDelayMs = options.witnessDelayMs ?? PIN_UPKEEP_WITNESS_DELAY_MS;
     this.rateLimit = options.rateLimit ?? PIN_UPKEEP_RATE_LIMIT;
     // Re-derive the watched set only when something it depends on changed, not on every chat-driven state emission.
-    this.subscription = this.host.updates$.pipe(
+    this.subscription = merge(this.host.view, this.host.phase).pipe(
       map(() => this.signature()),
       distinctUntilChanged(),
     ).subscribe(() => this.reconcile());
@@ -277,9 +276,9 @@ export class PinMaintainer {
    * local Edits a plan may bundle).
    */
   private signature(): string {
-    const live = this.host.phase() === "live" && this.host.canWrite();
+    const live = this.host.phase.value === "live" && this.host.canWrite();
     if (!live) return "idle";
-    const state = this.host.state();
+    const state = this.host.view.value.state;
     const channels = state.channels.map(({ channel_id: id, private: isPrivate }) => {
       const keys = isPrivate
         ? `${this.host.privateChannelKey(id)?.epoch ?? "none"}/${this.host.channelKeyEpochs(id)}`
@@ -292,16 +291,16 @@ export class PinMaintainer {
   private reconcile(): void {
     if (this.disposed) return;
     const wanted = new Set<string>();
-    if (this.host.phase() === "live" && this.host.canWrite()) {
-      for (const channel of this.host.state().channels) {
+    if (this.host.phase.value === "live" && this.host.canWrite()) {
+      for (const channel of this.host.view.value.state.channels) {
         if (this.host.headHash(channel.channel_id) === undefined) continue;
         const list = this.host.pinList(channel.channel_id);
         if (list.available && list.entries.length > 0) wanted.add(channel.channel_id);
       }
     }
     // Once live, a channel that left the folded state keeps no seals; before then the state may still be filling.
-    if (this.host.phase() === "live") {
-      const present = new Set(this.host.state().channels.map((channel) => channel.channel_id));
+    if (this.host.phase.value === "live") {
+      const present = new Set(this.host.view.value.state.channels.map((channel) => channel.channel_id));
       for (const channelId of this.seals.channelIds()) if (!present.has(channelId)) this.seals.dropChannel(channelId);
     }
     for (const [channelId, watch] of [...this.watched]) {
@@ -335,7 +334,7 @@ export class PinMaintainer {
 
   /** Plan from current state; used both to decide a request and to re-plan at fire time. */
   private plan(channelId: string): { plan: PinUpkeepPlan; list: PinListRead; key: SealKey | undefined } {
-    const channel = this.host.state().channels.find((value) => value.channel_id === channelId);
+    const channel = this.host.view.value.state.channels.find((value) => value.channel_id === channelId);
     const now = this.host.duties().clock.now() / 1000;
     const list = this.host.pinList(channelId);
     const key = channel?.private ? this.host.privateChannelKey(channelId) : undefined;
@@ -352,7 +351,7 @@ export class PinMaintainer {
           return proofs ? proofs.get(edit.id) : this.seals.proof(channelId, pin, edit, now);
         },
         now,
-        isBanned: (pubkey) => this.host.state().banlist.has(pubkey),
+        isBanned: (pubkey) => this.host.view.value.state.banlist.has(pubkey),
         verify: (entry, id) => this.host.verify(entry, id),
       })
       : { kind: "none" as const };
@@ -387,8 +386,8 @@ export class PinMaintainer {
     const limitDelayMs = this.rateLimitDelay(channelId);
     const delayMs = Math.max(witnessDelayMs, limitDelayMs);
     const currentHead = () =>
-      !this.disposed && this.host.phase() === "live" && this.host.canWrite() &&
-      this.host.state().channels.some((value) => value.channel_id === channelId) &&
+      !this.disposed && this.host.phase.value === "live" && this.host.canWrite() &&
+      this.host.view.value.state.channels.some((value) => value.channel_id === channelId) &&
       this.host.headHash(channelId) === headHash;
     const request: DutyOptions = {
       key: `pin-upkeep:${channelId}:${headHash}`,

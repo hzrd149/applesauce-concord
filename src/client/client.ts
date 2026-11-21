@@ -129,6 +129,7 @@ import { clientStatus$ } from "./runtime/client-status.ts";
 import type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 import { type ConcordPurgeScheduleOptions, PurgeSchedules } from "./channels/expiration-purge.ts";
 import { DutyScope } from "./runtime/lifecycle.ts";
+import { valueStream } from "./runtime/value-stream.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
 import { RekeyDecryptionCache, rekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import type { MaterialWriteContext, MaterialWriteOutcome } from "./runtime/material-ledger.ts";
@@ -672,8 +673,7 @@ export class ConcordClient {
       pool: this.pool,
       eventStore: this.eventStore,
       pubkey: this.pubkey,
-      relays: () => this.transport(),
-      relays$: this.extras.relays$.pipe(map(() => this.transport())),
+      relays: valueStream(() => this.transport(), this.extras.relays$.pipe(map(() => this.transport()))),
       onAuthRequired: this.userOnAuthRequired,
       store: this.fragmentStore,
     }));

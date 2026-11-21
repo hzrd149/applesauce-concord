@@ -25,6 +25,7 @@ import { COMMUNITY_LIST_READ_RETRY, COMMUNITY_LIST_REPAIR_RETRY, ListRelayPublis
 import { ConcordCommunityListSync } from "../sync.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnostics.ts";
 import { DutyScope } from "../../runtime/lifecycle.ts";
+import { valueStream } from "../../runtime/value-stream.ts";
 import { fakeRelayPool, Gate, gatedSigner, ManualClock, type SignerGates } from "../../__tests__/test-utils.ts";
 
 import { settle, waitFor } from "../../__tests__/settle.ts";
@@ -126,8 +127,7 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
       pool: net.pool,
       eventStore,
       pubkey,
-      relays: () => ["wss://fake"],
-      relays$: of(["wss://fake"]),
+      relays: valueStream(() => ["wss://fake"], of(["wss://fake"])),
       onAuthRequired: createUserAuthHandler(signer, () => pubkey),
     });
     lanes.push(built);

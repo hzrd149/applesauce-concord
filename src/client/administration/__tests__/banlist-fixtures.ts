@@ -421,7 +421,7 @@ export function useDutyClock(community: ConcordCommunity): { clock: ManualClock;
       view$: valueStream(view, community.state$.pipe(map(view))),
       controlEvidenceReady: true,
     },
-    phase: { current: () => community.phase$.value, changes$: community.phase$ },
+    phase: community.phase$,
     duties,
     evidence: {
       retained: retainedControl,

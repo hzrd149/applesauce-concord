@@ -1,7 +1,7 @@
 // CORD-04 §§4, 6: the per-community Banlist writer and re-heal, using exact Control evidence.
 
 import type { ISigner } from "applesauce-signers";
-import { map, type Observable } from "rxjs";
+import { map } from "rxjs";
 
 import { assertBaseRotationSupported } from "../../helpers/keys.ts";
 import { type ConcordSyncPhase, type DecodedEvent, PERM } from "../../types.ts";
@@ -14,6 +14,7 @@ import { BanlistReHealer } from "./banlist-reheal.ts";
 import { BanlistWriter, type BanMembersOptions, type BanMembersResult } from "./banlist.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
+import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
 import type { RefoundingActivity } from "./refounding-activity.ts";
 
@@ -42,7 +43,8 @@ export function banlistControlEvidence(
 
 interface CommunityBanlistOptions {
   authority: Pick<Authority, "current" | "view$" | "controlEvidenceReady">;
-  phase: { current(): ConcordSyncPhase; readonly changes$: Observable<ConcordSyncPhase> };
+  /** The community's authority-gated sync phase. */
+  phase: ValueStream<ConcordSyncPhase>;
   duties: DutyScope;
   evidence: BanlistControlEvidence;
   editions: Pick<ControlAdministration, "pubkey" | "canDo" | "latestEdition" | "publishEdition" | "grantRoles">;
@@ -97,16 +99,14 @@ export class CommunityBanlist {
       duties: () => duties,
       diagnostics: host.diagnostics,
       self: editions.pubkey,
-      state,
-      state$: authority.view$.pipe(map(({ state }) => state)),
-      phase: () => phase.current(),
-      phase$: phase.changes$,
+      // Every projection revision, including a key-only one, re-plans: the epoch can change without a fold.
+      state: valueStream(state, authority.view$.pipe(map(({ state }) => state))),
+      phase,
       epoch,
       canWrite: () =>
         !duties.disposed && authority.controlEvidenceReady &&
         !!authority.current.baseKeys.control.signing && editions.canDo(PERM.BAN),
-      refounding: () => refoundingActivity.busy,
-      refounding$: refoundingActivity.busy$,
+      refounding: refoundingActivity.busy$,
       retained: () => evidence.retained(),
       current: (record) => evidence.current(record),
       writer: this.writer,

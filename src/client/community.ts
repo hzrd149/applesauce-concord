@@ -1192,12 +1192,13 @@ export class ConcordCommunity {
           },
         },
       });
+      const authorityPhase$ = valueStream(
+        () => this.authorityPhase(),
+        merge(this.phase$, this.authoritative$).pipe(map(() => this.authorityPhase())),
+      );
       this.banlist = new CommunityBanlist({
         authority: this.authority,
-        phase: {
-          current: () => this.authorityPhase(),
-          changes$: merge(this.phase$, this.authoritative$).pipe(map(() => this.authorityPhase())),
-        },
+        phase: authorityPhase$,
         duties: this.duties,
         evidence: banlistControlEvidence(this.authority),
         editions: this.admin,
@@ -1240,10 +1241,7 @@ export class ConcordCommunity {
         authority: this.authority,
         channels: { forChannel: (id) => this.channelProjection(id) },
         editions: this.admin,
-        phase: {
-          current: () => this.authorityPhase(),
-          changes$: merge(this.phase$, this.authoritative$).pipe(map(() => this.authorityPhase())),
-        },
+        phase: authorityPhase$,
         privateWrites: { assertPrivateWrite: (id) => this.privateChannelHost.assertPrivateWrite(id) },
         sourceRetirements$: this.sourceRetirements.retired$,
         duties: this.duties,

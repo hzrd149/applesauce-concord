@@ -1837,8 +1837,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/pins/pin-maintainer.ts",
         find:
-          '      !this.disposed && this.host.phase() === "live" && this.host.canWrite() &&\n      this.host.state().channels.some',
-        replace: '      !this.disposed && this.host.phase() === "live" &&\n      this.host.state().channels.some',
+          '      !this.disposed && this.host.phase.value === "live" && this.host.canWrite() &&\n      this.host.view.value.state.channels.some',
+        replace:
+          '      !this.disposed && this.host.phase.value === "live" &&\n      this.host.view.value.state.channels.some',
       },
     ],
     note:
@@ -1868,12 +1869,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         file: "client/pins/pin-maintainer.ts",
         find: "        wanted.has(channelId) && watch.head === this.host.headHash(channelId) &&",
         replace:
-          "        (wanted.has(channelId) || !this.host.state().channels.some((value) => value.channel_id === channelId)) &&\n        watch.head === this.host.headHash(channelId) &&",
+          "        (wanted.has(channelId) || !this.host.view.value.state.channels.some((value) => value.channel_id === channelId)) &&\n        watch.head === this.host.headHash(channelId) &&",
       },
       {
         file: "client/pins/pin-maintainer.ts",
         find:
-          "      this.host.state().channels.some((value) => value.channel_id === channelId) &&\n      this.host.headHash(channelId) === headHash;",
+          "      this.host.view.value.state.channels.some((value) => value.channel_id === channelId) &&\n      this.host.headHash(channelId) === headHash;",
         replace: "      this.host.headHash(channelId) === headHash;",
       },
       {
@@ -4178,8 +4179,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/administration/banlist-reheal.ts",
-        find: 'this.host.phase() === "live" && this.host.canWrite() && !this.host.refounding()',
-        replace: 'this.host.phase() === "live" && !this.host.refounding()',
+        find: 'this.host.phase.value === "live" && this.host.canWrite() && !this.host.refounding.value',
+        replace: 'this.host.phase.value === "live" && !this.host.refounding.value',
       },
       {
         file: "client/administration/banlist-reheal.ts",
@@ -4212,8 +4213,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["BAN-04.stops-on-lifecycle"],
     sites: [{
       file: "client/administration/banlist-reheal.ts",
-      find: 'this.host.phase() === "live" && this.host.canWrite() && !this.host.refounding()',
-      replace: 'this.host.phase() === "live" && this.host.canWrite()',
+      find: 'this.host.phase.value === "live" && this.host.canWrite() && !this.host.refounding.value',
+      replace: 'this.host.phase.value === "live" && this.host.canWrite()',
     }],
     note:
       "No heal runs while a Refounding this client started is in flight (D-15); dropping the check lets a heal race the rotation.",
@@ -4230,8 +4231,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
       {
         file: "client/administration/banlist-reheal.ts",
-        find: 'this.host.phase() === "live" && this.host.canWrite() && !this.host.refounding()',
-        replace: 'this.host.phase() === "live" && !this.host.refounding()',
+        find: 'this.host.phase.value === "live" && this.host.canWrite() && !this.host.refounding.value',
+        replace: 'this.host.phase.value === "live" && !this.host.refounding.value',
       },
       {
         file: "client/administration/banlist.ts",
@@ -4255,8 +4256,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/administration/banlist-reheal.ts",
         find:
-          '    return !this.disposed && this.host.phase() === "live" && this.host.canWrite() && !this.host.refounding();',
-        replace: '    return this.host.phase() === "live" && !this.host.refounding();',
+          '    return !this.disposed && this.host.phase.value === "live" && this.host.canWrite() && !this.host.refounding.value;',
+        replace: '    return this.host.phase.value === "live" && !this.host.refounding.value;',
       },
     ],
     note:

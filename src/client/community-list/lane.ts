@@ -28,7 +28,7 @@
 
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { defer, distinctUntilChanged, map, type Observable, of, Subject, type Subscription } from "rxjs";
+import { defer, distinctUntilChanged, map, of, Subject, type Subscription } from "rxjs";
 import type { Debugger, EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
@@ -51,6 +51,7 @@ import { CommunityListUnknownError, ConcordClientNotStartedError, type ConcordCo
 import type { CommunityListFragmentStore } from "./store.ts";
 import { type DiagnosticsSink, ReportedDutyFailure } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyContext, type DutyScope } from "../runtime/lifecycle.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 
 /** The client's local Community List document and publication bookkeeping, as the lane sees it. */
 export interface CommunityListHost {
@@ -106,10 +107,8 @@ export interface CommunityListLaneOptions {
   eventStore: EventStore;
   /** The user's pubkey. */
   pubkey: string;
-  /** Current transport targets. */
-  relays: () => string[];
-  /** Transport target changes. */
-  relays$: Observable<string[]>;
+  /** Current transport targets and their changes. */
+  relays: ValueStream<string[]>;
   /** NIP-42 handler for the user's own relays. */
   onAuthRequired: RelayAuthHandler;
   /**
@@ -202,7 +201,7 @@ export class CommunityListLane {
    * this lifecycle's read step; afterwards a relay-set change or any loss of read evidence arms the read duty.
    */
   async start(): Promise<CommunityListReadResult> {
-    const { eventStore, diagnostics, sync, pool, pubkey, relays$, onAuthRequired } = this.options;
+    const { eventStore, diagnostics, sync, pool, pubkey, relays, onAuthRequired } = this.options;
     await this.restoreStored();
     if (this.isClosed) return CANCELLED;
     this.subscriptions.push(
@@ -210,7 +209,7 @@ export class CommunityListLane {
     );
     this.subscriptions.push(
       watchUserList({
-        relays$,
+        relays$: relays,
         pool,
         eventStore,
         pubkey,
@@ -503,7 +502,7 @@ export class CommunityListLane {
     const { duties, relays } = this.options;
     return duties.request({
       // Public parts only: never the document or its fingerprint.
-      key: `community-list-read:${this.lifecycle}:${this.episode}:${relays().join(",")}`,
+      key: `community-list-read:${this.lifecycle}:${this.episode}:${relays.value.join(",")}`,
       slot: "community-list-read",
       stage: "community-list-read",
       eligible: () => !this.isClosed,
@@ -533,7 +532,7 @@ export class CommunityListLane {
     return readUserList({
       pool,
       eventStore,
-      relays: relays(),
+      relays: relays.value,
       pubkey,
       kind,
       onAuthRequired: userAuthForSync(onAuthRequired),
@@ -734,7 +733,7 @@ export class CommunityListLane {
         "publishing community list entries=%d tombstones=%d targets=%d",
         entries.length,
         tombstones.length,
-        relays().length,
+        relays.value.length,
       );
       // Extras first, merged arrays after (WIRE-09/D-23): a stale `entries` key in the extras can never win.
       const ids = changedCommunityIds(entries, tombstones, sync.fragments.document);

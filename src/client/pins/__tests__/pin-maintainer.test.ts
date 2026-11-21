@@ -14,6 +14,7 @@ import type { CommunityState, ConcordSyncPhase } from "../../../types.ts";
 import { createPinProof, encodePinList, type PinEntry, verifyPinEntry } from "../../../helpers/pins.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnostics.ts";
 import { DutyScope } from "../../runtime/lifecycle.ts";
+import { valueStream } from "../../runtime/value-stream.ts";
 import { PinMaintainer, type PinMaintainerHost, type PinMaintainerOptions } from "../pin-maintainer.ts";
 import { RequiredPublishError } from "../../invites/revocation.ts";
 import { type Deferred, deferred, ManualClock } from "../../__tests__/test-utils.ts";
@@ -112,7 +113,8 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
   };
   const state$ = new BehaviorSubject<CommunityState>(stateOf(channels.live, options.channelPrivate === true));
   const phase$ = new BehaviorSubject<ConcordSyncPhase>("live");
-  const materialChanged$ = new Subject<void>();
+  /** A projection revision that leaves the folded state unchanged, as a key commit does. */
+  const keysChanged$ = new Subject<void>();
   const inputs$ = new BehaviorSubject<Rumor[]>([]);
   const calls: PublishCall[] = [];
   const control: {
@@ -132,9 +134,11 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
     duties: () => scope,
     diagnostics: sink,
     self: SELF,
-    state: () => state$.value,
-    phase: () => live.phase,
-    updates$: merge(state$, phase$, materialChanged$),
+    view: valueStream(
+      () => ({ state: state$.value }),
+      merge(state$, keysChanged$).pipe(map(() => ({ state: state$.value }))),
+    ),
+    phase: valueStream(() => live.phase, phase$.pipe(map(() => live.phase))),
     canWrite: () => live.canWrite,
     pinList: () =>
       live.head === undefined || !live.readable ? { available: false } : { available: true, entries: live.entries },
@@ -167,7 +171,7 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
     live,
     state$,
     phase$,
-    materialChanged$,
+    keysChanged$,
     inputs$,
     host,
     get maintainer(): PinMaintainer {
@@ -688,7 +692,7 @@ describe("PinMaintainer upkeep", () => {
     h.maintainer.dispose();
     expect(h.state$.observed).toBe(false);
     expect(h.phase$.observed).toBe(false);
-    expect(h.materialChanged$.observed).toBe(false);
+    expect(h.keysChanged$.observed).toBe(false);
     expect(h.inputs$.observed).toBe(false);
     expect(h.scope.pending).toBe(0);
     await h.tick(60_000);
@@ -900,10 +904,10 @@ describe("PinMaintainer rekey refresh", () => {
     return { options, h: harness(entries, options) };
   }
 
-  /** The channel moves to epoch 2: the key commit emits materialChanged$. */
+  /** The channel moves to epoch 2: the key commit emits a projection revision. */
   function rekey(h: ReturnType<typeof harness>, options: HarnessOptions): void {
     options.sealKey = { epoch: 2, convKey: CONV_KEY };
-    h.materialChanged$.next();
+    h.keysChanged$.next();
   }
 
   // Non-vacuity: in PinMaintainer.evaluate, ignore the rotation flag (always use the witness delay); the rotator's
@@ -983,14 +987,14 @@ describe("PinMaintainer rekey refresh", () => {
       options.sealKey = { epoch: 2, convKey: CONV_KEY };
       h.live.readable = false;
       h.live.keyEpochs = "2";
-      h.materialChanged$.next();
+      h.keysChanged$.next();
       await h.tick(60_000);
       expect(h.inputs$.observed).toBe(false);
       expect(h.scope.pending).toBe(0);
       // A key expansion delivers the epoch 1 key; the current key is unchanged.
       h.live.readable = true;
       h.live.keyEpochs = "2,1";
-      h.materialChanged$.next();
+      h.keysChanged$.next();
       expect(h.inputs$.observed).toBe(true);
       expect(h.scope.pending).toBe(1);
       await h.tick(5_000);
