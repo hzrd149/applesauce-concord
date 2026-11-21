@@ -159,11 +159,6 @@ import {
 } from "./media/services.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
 import { defaultStorage } from "./storage/key-value/local-storage.ts";
-import {
-  accountCleanupRollbackKey,
-  pendingRefoundingStorageKey,
-  privateChannelWriteProofsKey,
-} from "./storage/key-value/keys.ts";
 import { PendingRefoundingStore } from "./administration/pending-refounding-store.ts";
 import { createRefoundingProofPort, RefoundingInitiator } from "./administration/refounding-initiator.ts";
 import { ChannelAdministration } from "./administration/channel-administration.ts";
@@ -179,12 +174,11 @@ import { type ConcordEnvelopePartition, ConcordEnvelopeStore } from "./storage/e
 import { decodedFromEnvelope, preferredEnvelope } from "./storage/envelopes/evidence.ts";
 import { GuestbookRetention } from "./storage/guestbook-retention.ts";
 import {
-  AccountCleanupCoordinator,
-  accountCleanupCoordinator,
-  envelopeCleanupDatabase,
+  type AccountCleanupCoordinator,
+  createAccountCleanup,
   materialInstalled,
-  privateCapabilityCleanupFingerprint,
 } from "./storage/cleanup-coordinator.ts";
+import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordInviteLink } from "./invites/invite-manager.ts";
 import { reportUnacknowledgedPublish } from "./invites/revocation.ts";
 
@@ -194,8 +188,6 @@ export type { ConcordSendMessageOptions } from "./channels/messaging.ts";
 export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   /** Opens the account-and-community-scoped envelope database. Defaults to memory. */
   envelopeDatabaseFactory?: ConcordEnvelopeDatabaseFactory;
-  /** @internal The account owner provides its durable cleanup coordinator. */
-  [accountCleanupCoordinator]?: AccountCleanupCoordinator;
   /** @internal Expose accepted account material after the ledger revalidates the save. */
   [materialInstalled]?: (material: JoinMaterial) => void;
   /** Automatically backfill older held epochs; defaults to `"background"`. `"off"` preserves local history
@@ -532,8 +524,11 @@ export class ConcordCommunity {
 
   /** Derives the community's keys and builds its reactive surface; no network work runs
    *  until {@link start}. Self-cleaning: a throw anywhere in the tail releases the extras
-   *  subscription rather than leaving it attached to the app's source. */
-  constructor(options: ConcordCommunityOptions) {
+   *  subscription rather than leaving it attached to the app's source.
+   *
+   * @param host Internal: a managing client passes the account's shared cleanup owner. A standalone community omits
+   *   it and builds its own with the same policy. */
+  constructor(options: ConcordCommunityOptions, host: { cleanup?: AccountCleanupCoordinator } = {}) {
     const restored = options.controlVerification?.communityId === options.material.community_id
       ? options.controlVerification
       : undefined;
@@ -684,12 +679,12 @@ export class ConcordCommunity {
     );
     this.envelopes = new ConcordEnvelopeStore(this.envelopeDatabase);
     this.storage = options.storage ? normalizeStorage(options.storage) : defaultStorage();
-    this.cleanupCoordinator = options[accountCleanupCoordinator] ?? new AccountCleanupCoordinator({
+    this.cleanupCoordinator = host.cleanup ?? createAccountCleanup({
       account: this.pubkey,
       storage: this.storage,
-      database: envelopeCleanupDatabase(envelopeFactory),
+      envelopeDatabaseFactory: envelopeFactory,
       mediaFactory: this.mediaFactory,
-      resolvePrepared: async (intent) => {
+      resolvePrepared: async (intent, rollback) => {
         if (intent.communityId !== options.material.community_id) return "unresolved";
         if (intent.channelId !== undefined) {
           const known = privateCapabilityCleanupFingerprint(this.material, intent.channelId);
@@ -697,23 +692,15 @@ export class ConcordCommunity {
           if (known !== intent.transition.after) return "unresolved";
           if (intent.reason === "leave") return "committed";
         }
-        const raw = await this.storage.getItem(accountCleanupRollbackKey(intent.account, intent.id));
-        return raw === JSON.stringify({ approved: intent.transition.after }) ? "committed" : "unresolved";
+        return await rollback.approved(intent) ? "committed" : "unresolved";
       },
-      approvePrepared: (intent) =>
-        this.storage.setItem(
-          accountCleanupRollbackKey(intent.account, intent.id),
-          JSON.stringify({ approved: intent.transition.after }),
-        ),
-      releaseRollback: (intent) => this.storage.removeItem(accountCleanupRollbackKey(intent.account, intent.id)),
-      eraseKeyValue: async (intent) => {
-        if (intent.channelId !== undefined) return;
-        await Promise.all([
-          this.storage.removeItem(privateChannelWriteProofsKey(intent.account, intent.communityId)),
-          this.storage.removeItem(pendingRefoundingStorageKey(intent.account, intent.communityId)),
-        ]);
-      },
-      report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
+      report: (error, intent) =>
+        this.diagnostics.report({
+          stage: "storage-cleanup",
+          communityId: intent?.communityId,
+          key: intent?.channelId,
+          error,
+        }),
       onSettled: () => this.resumeAfterStorageCleanup(),
     });
     this.channelAccess = new ChannelAccess({

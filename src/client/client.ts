@@ -59,23 +59,17 @@ import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
 import { defaultStorage } from "./storage/key-value/local-storage.ts";
 import {
-  AccountCleanupCoordinator,
-  accountCleanupCoordinator,
+  type AccountCleanupCoordinator,
   type CleanupDecision,
   type CleanupIntent,
   CleanupPendingError,
-  envelopeCleanupDatabase,
-  materialCleanupFingerprint,
+  createAccountCleanup,
   materialInstalled,
-  privateCapabilityCleanupFingerprint,
 } from "./storage/cleanup-coordinator.ts";
+import { CleanupRollbackJournal } from "./storage/cleanup-rollback.ts";
+import { materialCleanupFingerprint, privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "./storage/envelopes/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "./storage/envelopes/memory/database.ts";
-import {
-  accountCleanupRollbackKey,
-  pendingRefoundingStorageKey,
-  privateChannelWriteProofsKey,
-} from "./storage/key-value/keys.ts";
 // Side-effect import: registers the `User.concord*List$` getters used below (the named
 // imports are type-only, so without this bare import the registration would be elided).
 import "../casts/index.ts";
@@ -321,6 +315,10 @@ export class ConcordClient {
   private readonly extras: ExtraRelays;
   private readonly envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory;
   private cleanup?: AccountCleanupCoordinator;
+  /** Temporary removal rollback records, shared by the material owner and the cleanup policy. */
+  private get rollback(): CleanupRollbackJournal {
+    return new CleanupRollbackJournal(this.storage, this.pubkey);
+  }
   private provisionalMaterial?: {
     operationId: string;
     source: ConcordCommunity;
@@ -1280,7 +1278,6 @@ export class ConcordClient {
       historySync: typeof this.historySync === "function" ? this.historySync(material) : this.historySync,
       storage: this.storage,
       envelopeDatabaseFactory: this.envelopeDatabaseFactory,
-      [accountCleanupCoordinator]: this.cleanup,
       [materialInstalled]: () => {
         const pending = this.provisionalMaterial;
         if (pending?.source === community) pending.install();
@@ -1295,7 +1292,7 @@ export class ConcordClient {
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
       onRefounded: (cid) => this.refreshInvitesFor(cid),
       onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
-    });
+    }, { cleanup: this.cleanup });
     // Construction can reject malformed private snapshots. Keep the current
     // engine until its replacement has been constructed successfully.
     if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);
@@ -1337,9 +1334,7 @@ export class ConcordClient {
       }
       const previous = this.list.find((entry) => entry.community_id === changed.community_id);
       const capability = context?.capability;
-      const rollbackKey = context && capability?.kind === "remove-private-channel"
-        ? accountCleanupRollbackKey(this.pubkey, context.operationId)
-        : undefined;
+      const rollbackId = context && capability?.kind === "remove-private-channel" ? context.operationId : undefined;
       const held = this.list;
       const current = previous ? listDocument.mergeMaterialChange(previous, changed) : changed;
       let staged = refreshCommunity(current)(this.list, this.tombstones).communities;
@@ -1374,15 +1369,12 @@ export class ConcordClient {
             ],
           };
         });
-        if (rollbackKey) {
+        if (rollbackId !== undefined) {
           // Bind compensation to the complete saved entry so unrelated later updates are not overwritten.
-          await this.storage.setItem(
-            rollbackKey,
-            JSON.stringify({
-              before: previous,
-              after: materialCleanupFingerprint(staged.find((entry) => entry.community_id === changed.community_id)),
-            }),
-          );
+          await this.rollback.write(rollbackId, {
+            before: previous,
+            after: materialCleanupFingerprint(staged.find((entry) => entry.community_id === changed.community_id)),
+          });
         }
       }
       const restore = async (): Promise<void> => {
@@ -1531,52 +1523,20 @@ export class ConcordClient {
 
   /** Account startup builds one owner; durable recovery never depends on an engine being open. */
   private createCleanup(account: string): AccountCleanupCoordinator {
-    const envelope = envelopeCleanupDatabase(this.envelopeDatabaseFactory);
-    return new AccountCleanupCoordinator({
+    return createAccountCleanup({
       account,
       storage: this.storage,
-      database: {
-        validate: envelope.validate,
-        close: (intent) => envelope.close(intent),
-        erase: async (intent) => {
-          await envelope.erase(intent);
-          if (intent.channelId === undefined) {
-            const predecessors = this.cleanupPredecessors.get(intent.communityId);
-            if (predecessors) {
-              await Promise.all(
-                [...predecessors].map(([source, pending]) => pending ?? this.drainRetiredStorage(source)),
-              );
-            }
-            this.cleanupPredecessors.delete(intent.communityId);
-          }
-        },
-      },
+      envelopeDatabaseFactory: this.envelopeDatabaseFactory,
       mediaFactory: this.mediaFactory,
-      eraseKeyValue: async ({ communityId, channelId }) => {
-        if (channelId !== undefined) return; // Channel checkpoints belong to its envelope partition.
-        const results = await Promise.allSettled([
-          this.storage.removeItem(pendingRefoundingStorageKey(account, communityId)),
-          this.storage.removeItem(privateChannelWriteProofsKey(account, communityId)),
-        ]);
-        const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
-        if (failures.length) throw new AggregateError(failures, "Community key-value cleanup failed");
-      },
-      resolvePrepared: (intent) => this.resolvePreparedCleanup(intent),
-      approvePrepared: async (intent) => {
-        if (intent.reason === "revocation") {
-          await this.storage.setItem(
-            accountCleanupRollbackKey(account, intent.id),
-            JSON.stringify({
-              approved: intent.transition.after,
-            }),
-          );
+      afterErase: async (intent) => {
+        if (intent.channelId !== undefined) return;
+        const predecessors = this.cleanupPredecessors.get(intent.communityId);
+        if (predecessors) {
+          await Promise.all([...predecessors].map(([source, pending]) => pending ?? this.drainRetiredStorage(source)));
         }
+        this.cleanupPredecessors.delete(intent.communityId);
       },
-      releaseRollback: async (intent) => {
-        if (intent.channelId !== undefined || intent.reason === "revocation") {
-          await this.storage.removeItem(accountCleanupRollbackKey(account, intent.id));
-        }
-      },
+      resolvePrepared: (intent, rollback) => this.resolvePreparedCleanup(intent, rollback),
       report: (error, intent) =>
         this.diagnostics.report({
           stage: "storage-cleanup",
@@ -1597,7 +1557,7 @@ export class ConcordClient {
     });
   }
 
-  private resolvePreparedCleanup(intent: CleanupIntent): Promise<CleanupDecision> {
+  private resolvePreparedCleanup(intent: CleanupIntent, journal: CleanupRollbackJournal): Promise<CleanupDecision> {
     // Serialize recovery with the mirror; a concurrent merge must not be overwritten by compensation.
     return this.mutateCommunityList(
       async () => {
@@ -1621,7 +1581,7 @@ export class ConcordClient {
         }
         // A revocation candidate can match disk before post-write proof validation. Require a durable approval
         // receipt; otherwise restore the exact held entry without erasing history.
-        const raw = await this.storage.getItem(accountCleanupRollbackKey(intent.account, intent.id));
+        const raw = await journal.read(intent.id);
         if (!raw) return "unresolved";
         let rollback: {
           approved?: string;
@@ -1722,13 +1682,7 @@ export class ConcordClient {
               community_id === cid
             );
             const priorTombstone = this.tombstones.find(({ community_id }) => community_id === cid);
-            await this.storage.setItem(
-              accountCleanupRollbackKey(this.pubkey, intent.id),
-              JSON.stringify({
-                before: previous,
-                priorTombstone,
-              }),
-            );
+            await this.rollback.write(intent.id, { before: previous, priorTombstone });
           }
           await writeMirrorDocument(this.storage, this.pubkey, this.documentExtras, entries, tombstones);
           if (reason === "revocation" && !ownsMembership()) {
