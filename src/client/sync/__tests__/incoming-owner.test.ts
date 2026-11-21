@@ -133,7 +133,6 @@ it("never stages an owner correction from wrong predecessor proof or a nonowner 
       readEvidence: exactRead,
       admittedEvidence: exactRead,
       controlEvidence: () => undefined, // predecessor Control remains stalled
-      ownerSigner: f.reader,
       signer: f.reader,
       self: f.self,
       predecessorReadable: (author) => author === priorAuthor,

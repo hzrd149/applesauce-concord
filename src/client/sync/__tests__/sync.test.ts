@@ -161,7 +161,6 @@ describe("syncEpochs — D-04 down-only re-read spine (ROTATE-06)", () => {
       self: selfPub,
       relays: ["wss://fake"],
       route: () => {},
-      onAuthRequired: () => {},
       logger: logger.extend("test"),
       decodeLogger: logger.extend("test").extend("decode"),
     };
@@ -261,7 +260,6 @@ describe("syncEpochs — D-04 down-only re-read spine (ROTATE-06)", () => {
       self: selfPub,
       relays: ["wss://fake"],
       route: () => {},
-      onAuthRequired: () => {},
       logger: logger.extend("test"),
       decodeLogger: logger.extend("test").extend("decode"),
     };
@@ -302,7 +300,6 @@ describe("syncAuthors — backfill filter requests only the retained kind (D-01/
       self: selfPub,
       relays: ["wss://fake"],
       route: () => {},
-      onAuthRequired: () => {},
       logger: logger.extend("test"),
       decodeLogger: logger.extend("test").extend("decode"),
     };
@@ -333,7 +330,6 @@ describe("syncAuthors — v7 historical reliability", () => {
       eventStore: new EventStore(),
       relays: ["wss://fake"],
       route: () => {},
-      onAuthRequired: () => {},
       logger: logger.extend("test"),
       decodeLogger: logger.extend("test:decode"),
     };
@@ -506,10 +502,9 @@ describe("buildChain — per-epoch refounder attribution (ROTATE-12/L01)", () =>
 
 describe("SyncContext.onAuthRequired type narrowing (WR-07 regression guard)", () => {
   it("accepts a StreamSigners handler and rejects a request-reading handler at compile time", () => {
-    // Positive: every syncContext() in this codebase assigns this.signers.onAuthRequired
-    // (a StreamSigners instance's handler, RelayAuthHandler & SyncAuthHandler) directly
-    // here — it must type-check with no cast, proving Task 1's contravariant typing holds
-    // at this boundary too.
+    // Positive: a StreamSigners instance's handler (RelayAuthHandler & SyncAuthHandler),
+    // which internal sync now reads from `signers`, still fits the deprecated override
+    // with no cast, proving Task 1's contravariant typing holds at this boundary too.
     const positiveHandler: SyncContext["onAuthRequired"] = new StreamSigners().onAuthRequired;
     void positiveHandler;
 
@@ -554,7 +549,6 @@ it("dissolution is an epoch barrier even when later epochs are already held", as
       route: (info) => {
         routed.push(info.type);
       },
-      onAuthRequired: () => {},
       logger,
       decodeLogger: logger.extend("decode"),
     }, next.material);
@@ -599,7 +593,6 @@ it("sync rejects wrong plane seals and oversized layers before retaining relay d
         eventStore,
         relays: ["wss://fake"],
         route: () => {},
-        onAuthRequired: () => {},
         logger,
         decodeLogger: logger.extend("decode"),
       },

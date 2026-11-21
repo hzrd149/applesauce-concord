@@ -15,7 +15,9 @@ import { deriveChannelKeys, readChannelRekey } from "../../helpers/keys.ts";
 import { decodeReceivedWrap } from "./receive.ts";
 import { shouldAdoptRotation } from "../administration/rotation.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../types.ts";
-import { syncAuthors } from "./sync.ts";
+import type { SyncAuthHandler } from "applesauce-loaders/loaders";
+import type { EpochWalkInputs } from "./context.ts";
+import { syncAuthors, syncContextAuth } from "./sync.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
 import {
   streamAuthorBatch,
@@ -91,10 +93,13 @@ export async function syncChannelHistory(ctx: ChannelSyncContext, channel: Chann
   if (failure) throw failure;
 }
 
-/** The sync context for a private channel: the community walk's context plus the
+/** The sync context for a private channel: an incremental read plus the walk inputs, the
  *  community `material` (the root(s) the channel-rekey address keys on) and the
  *  channel-rekey authority predicate (`MANAGE_CHANNELS` + outranks the target). */
-export interface ChannelSyncContext extends StreamSyncContext {
+export interface ChannelSyncContext extends StreamSyncContext, EpochWalkInputs {
+  /** @deprecated Relay AUTH is answered by `signers.onAuthRequired`. When set, it still
+   *  overrides that handler for {@link syncChannelEpochs}. */
+  onAuthRequired?: SyncAuthHandler;
   /** The community material this walk derives channel-rekey addresses from. A snapshot
    *  taken when the context is built, so a Refounding mid-walk cannot retarget it
    *  underneath the walk. */
@@ -263,7 +268,11 @@ async function reReadHeldChannelEpochs(
  * new epoch's message plane before reading the next rekey — until the tip or a
  * removal.
  */
-export async function syncChannelEpochs(ctx: ChannelSyncContext, channelKey: ChannelKey): Promise<ChannelWalkResult> {
+export async function syncChannelEpochs(
+  context: ChannelSyncContext,
+  channelKey: ChannelKey,
+): Promise<ChannelWalkResult> {
+  const ctx = syncContextAuth(context);
   const reRead = await reReadHeldChannelEpochs(ctx, channelKey);
   if (reRead.removed) return { removed: true };
 

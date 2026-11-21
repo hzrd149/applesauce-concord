@@ -4514,7 +4514,7 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
       eventStore: store,
       relays: [AUTH_URL],
     });
-    (community as unknown as { syncContext: () => never }).syncContext = () => {
+    (community as unknown as { epochWalkInputs: () => never }).epochWalkInputs = () => {
       throw new Error("fatal sync failure");
     };
 

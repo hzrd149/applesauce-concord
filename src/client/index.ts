@@ -55,6 +55,15 @@ export {
   syncEpoch,
   syncEpochs,
 } from "./sync/sync.ts";
+export type {
+  EpochWalkInputs,
+  PlaneIngress,
+  SyncCancellation,
+  SyncRead,
+  SyncRouteOutcome,
+  SyncSigners,
+  SyncTransport,
+} from "./sync/context.ts";
 export type { ConcordPlaneSyncCoverage } from "../types.ts";
 /** Verified receive boundaries for manual consumers before retaining wire events or decoded rumors. */
 export { decodeReceivedWrap, verifyReceiveEnvelope } from "./sync/receive.ts";

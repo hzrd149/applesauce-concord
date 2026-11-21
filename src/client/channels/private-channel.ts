@@ -60,6 +60,7 @@ import { valueBytes } from "../storage/envelopes/query.ts";
 import { archiveMaterial, controlPairScope } from "../sync/historical.ts";
 import { type ChannelSyncContext, syncChannelMessages, syncChannelRekeys } from "../sync/channel-sync.ts";
 import type { StreamSyncContext } from "../sync/sync-stream.ts";
+import type { SyncSigners } from "../sync/context.ts";
 import { sharedSyncScheduler } from "../sync/budget.ts";
 import type { SyncPriority } from "../sync/scheduler.ts";
 import { LiveReceive } from "../sync/live-receive.ts";
@@ -1423,8 +1424,8 @@ export class ConcordPrivateChannel {
           streamAuthorBatch(
             {
               ...this.syncContext(signal),
+              // Holds no key, so these reads wait for and answer no AUTH.
               signers: new StreamSigners(),
-              onAuthRequired: () => Promise.resolve(undefined),
               route: async (_info, decoded, _report, wrap) => {
                 if (signal.aborted || this.removalPending || !wrap) return;
                 for (const candidate of sources) {
@@ -1520,6 +1521,18 @@ export class ConcordPrivateChannel {
       // Conflicting authority can still overturn a prepared revoke; Chat/access AUTH cannot.
       return this.removalPending ? this.receivePlane(address)?.type === "rekey" : this.readable();
     })(ctx);
+
+  /** Sync jobs register into `signers` and answer AUTH with its transient writer capability too. */
+  private readonly syncSigners: SyncSigners = this.writerSyncSigners(() => this.signers);
+
+  /** A sync signer view over `held` whose AUTH answers include the active writer capability. */
+  private writerSyncSigners(held: () => StreamSigners): SyncSigners {
+    return {
+      get: (pubkey) => held().get(pubkey),
+      register: (keys) => held().register(keys),
+      onAuthRequired: this.onWriterAuthRequired,
+    };
+  }
 
   private sourceInfo(source: ChannelChatSource): PlaneInfo {
     return {
@@ -2080,7 +2093,7 @@ export class ConcordPrivateChannel {
   ): ChannelSyncContext & StreamSyncContext {
     return {
       pool: this.opts.pool,
-      signers: this.signers,
+      signers: this.syncSigners,
       eventStore: this.opts.eventStore,
       signer: this.opts.signer,
       self: this.opts.pubkey,
@@ -2097,7 +2110,6 @@ export class ConcordPrivateChannel {
         }
         return this.route(info, decoded, wrap);
       },
-      onAuthRequired: this.onWriterAuthRequired,
       alive: () => !this.disposed && !signal.aborted,
       onCancel: (cancel) => {
         signal.addEventListener("abort", cancel, { once: true });
@@ -2206,11 +2218,8 @@ export class ConcordPrivateChannel {
     // Scoped signers are discarded with this exact source snapshot; no departed writer key stays in the registry.
     const signers = new StreamSigners();
     signers.register([...(auth ? [auth] : []), ...(access ? [access.key] : [])]);
-    const context = (signal: AbortSignal) => ({
-      ...this.syncContext(signal, relays),
-      signers,
-      onAuthRequired: this.onWriterAuthRequired,
-    });
+    const scoped = this.writerSyncSigners(() => signers);
+    const context = (signal: AbortSignal) => ({ ...this.syncContext(signal, relays), signers: scoped });
     let complete = true;
     const failed = (cause: unknown) => {
       complete = false;

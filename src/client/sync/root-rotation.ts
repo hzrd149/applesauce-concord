@@ -71,8 +71,8 @@ export interface RootRotationOptions {
   controlEvidence: (keys: ConcordKeys, limit: number) => DecodedEvent[] | undefined;
   /** Fetch only the exact adjacent predecessor's bounded Control evidence, never bulk history. */
   recoverPredecessorControl?: (keys: ConcordKeys, signal: AbortSignal) => Promise<boolean>;
+  /** The user's signer: decrypts self-addressed rekey chunks for delegated selection and owner successors. */
   signer: ISigner;
-  ownerSigner: ISigner;
   self: string;
   predecessorReadable: (author: string) => boolean;
   stageSibling: (
@@ -456,7 +456,7 @@ export class RootRotation {
             keys,
             retained,
             this.options.self,
-            this.#boundedSigner(this.options.ownerSigner, signal),
+            this.#boundedSigner(this.options.signer, signal),
             view.state.channels,
           )
           : await this.#select(keys, retained, view.state, heldNext, signal);
@@ -527,7 +527,7 @@ export class RootRotation {
           keys,
           events,
           this.options.self,
-          this.#boundedSigner(this.options.ownerSigner, signal),
+          this.#boundedSigner(this.options.signer, signal),
           view.state.channels,
         )
         : await this.#select(keys, events, view.state, predecessor ? initial : undefined, signal);

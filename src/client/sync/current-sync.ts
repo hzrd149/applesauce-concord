@@ -27,6 +27,7 @@ import { DataSync } from "./data-sync.ts";
 import { sameMaterialCoordinate } from "./root-coordinate.ts";
 import { type EpochResult, syncAuthorityEpoch } from "./sync.ts";
 import type { StreamBatch, StreamSyncContext } from "./sync-stream.ts";
+import type { EpochWalkInputs, PlaneIngress, SyncRead } from "./context.ts";
 
 /** Exact requested capabilities; unrelated view emissions must preserve these values. */
 export interface CurrentRoutes {
@@ -38,7 +39,12 @@ export interface CurrentRoutes {
 
 export interface CurrentSyncOptions {
   terminalReady: () => Promise<void>;
-  context: () => StreamSyncContext;
+  /** The held community transport; each read snapshots its live relay set. */
+  transport: SyncRead;
+  /** Routes data and authority-walk events into the community stores. */
+  ingress: PlaneIngress;
+  /** Authority inputs for the accepted-current walk; built once per authority wave. */
+  walkInputs: () => EpochWalkInputs;
   material: () => JoinMaterial;
   materialChanged$: Observable<unknown>;
   routes: () => CurrentRoutes;
@@ -477,7 +483,7 @@ export class CurrentSync {
     this.#live?.unsubscribe();
     this.#liveKey = key;
     this.#liveTerminated = false;
-    const { pool, signers } = this.options.context();
+    const { pool, signers } = this.options.transport;
     const branch = this.#live = new Subscription();
     if (!routes.live.length || !routes.relays.length) return;
     const terminated = () => {
@@ -613,7 +619,7 @@ export class CurrentSync {
         this.recordCoverage(author, "current", undefined, new Error("No current read relay"), info.epoch);
         continue;
       }
-      const base = this.options.context();
+      const base = { ...this.options.transport, ...this.options.ingress };
       const current = () => !this.#cancel.signal.aborted && this.#readReady && this.#selected.get(author) === request;
       const lane = new DataSync(
         sharedSyncScheduler(base.eventStore),
@@ -690,7 +696,7 @@ export class CurrentSync {
         }
         const initial = options.material();
         const signers = new StreamSigners();
-        const base = options.context();
+        const base = { ...options.transport, ...options.ingress, ...options.walkInputs() };
         base.logger("current authority read epoch=%d targets=%d", initial.root_epoch, base.relays.length);
         const key = this.#scopeKey(sorted(base.relays));
         const scope = new AbortController();
@@ -715,7 +721,6 @@ export class CurrentSync {
           ...base,
           signer: options.startupSigner(AbortSignal.any([signal, scope.signal])),
           signers,
-          onAuthRequired: signers.onAuthRequired,
           alive: () => !signal.aborted && !scope.signal.aborted && base.alive?.() !== false,
           onCancel,
         };

@@ -118,6 +118,7 @@ import {
   mergeControlVerification,
 } from "./sync/historical.ts";
 import { proofWireSize, type StreamRouteOutcome, type StreamSyncContext } from "./sync/sync-stream.ts";
+import type { EpochWalkInputs, PlaneIngress, SyncRead } from "./sync/context.ts";
 import { sharedSyncScheduler } from "./sync/budget.ts";
 import { DataSync } from "./sync/data-sync.ts";
 import { LiveReceive } from "./sync/live-receive.ts";
@@ -416,11 +417,13 @@ export class ConcordCommunity {
   private settledControlInput?: ControlVerification;
   private settledControlIdentity = "";
   private settledControlRevision = 0;
-  /** The `:sync` sub-logger, derived ONCE in the constructor — handed to every
-   *  sync context this instance builds. `syncContext()` runs once per
-   *  `start()` AND once per `reconcileLive()` batch, so `.extend()`ing there
-   *  would reallocate and re-run namespace enable-matching each time. */
+  /** The `:sync` sub-logger, derived ONCE in the constructor and held by the
+   *  sync transport, so no sync job `.extend()`s it again. */
   private readonly syncLog: Debugger;
+  /** The sync transport, built once; its `relays` reads {@link transport} live. */
+  private readonly syncTransport: SyncRead;
+  /** Routes decoded plane events into this community's stores. */
+  private readonly planeIngress: PlaneIngress;
   /** The `:sync:decode` per-dropped-wrap logger (D-07), derived ONCE in the
    *  constructor — never re-`.extend()`d per wrap (that reallocates and
    *  re-runs namespace enable-matching on every call). */
@@ -590,9 +593,28 @@ export class ConcordCommunity {
     this.userOnAuthRequired = options.userOnAuthRequired;
     this.eventStore = options.eventStore ?? new EventStore();
     this.historySync = options.historySync ?? "background";
+    const relays = () => this.transport();
+    this.syncTransport = {
+      pool: this.pool,
+      signers: this.signers,
+      eventStore: this.eventStore,
+      get relays() {
+        return relays();
+      },
+      logger: this.syncLog,
+      decodeLogger: this.decodeLog,
+      alive: () => !this.disposed && !this.sealed,
+      onCancel: (cancel) => {
+        const subscription = this.syncCancelled.subscribe(cancel);
+        return () => subscription.unsubscribe();
+      },
+    };
+    this.planeIngress = { route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire) };
     this.currentSync = new CurrentSync({
       terminalReady: () => this.startupReady,
-      context: () => this.syncContext(),
+      transport: this.syncTransport,
+      ingress: this.planeIngress,
+      walkInputs: () => this.epochWalkInputs(),
       material: () => this.material,
       materialChanged$: this.materialChanged$,
       routes: () => this.currentRoutes(),
@@ -649,7 +671,7 @@ export class ConcordCommunity {
     this.usable$ = this.currentSync.usable$.asObservable();
     this.dataSync = new DataSync(
       sharedSyncScheduler(this.eventStore),
-      () => this.syncContext(),
+      () => this.ingressContext(),
       (author, batch, error) => {
         if (this.disposed) return;
         this.currentSync.recordCoverage(author, "history", batch, error, this.dataPlane(author)?.epoch);
@@ -1001,7 +1023,7 @@ export class ConcordCommunity {
           prepareConversionEvidence: (material, key) => this.privateChannelHost.prepareWriteEvidence(material, key),
         },
         proposeMaterial: (initial, reconcile, proof) => this.proposeMaterial(initial, reconcile, proof),
-        syncContext: () => this.syncContext(),
+        syncTransport: this.syncTransport,
         authorityMaterial: () => this.privateChannelHost.authorityMaterial(),
         scheduler: sharedSyncScheduler(this.eventStore),
       });
@@ -1034,7 +1056,7 @@ export class ConcordCommunity {
         partition: (name) => this.partition(name),
         transport: {
           urls: () => this.transport(),
-          context: () => this.syncContext(),
+          sync: this.syncTransport,
           onCoordinateLost: (material, cancel) => this.onAuthorityCoordinateLost(material, cancel),
           coverage: () => this.syncCoverage$.value,
           retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
@@ -1240,7 +1262,8 @@ export class ConcordCommunity {
         mode: this.historySync,
         eventStore: this.eventStore,
         envelopes: this.envelopes,
-        context: () => this.syncContext(),
+        transport: this.syncTransport,
+        ingress: this.planeIngress,
         scheduler: sharedSyncScheduler(this.eventStore),
         predecessorAcquired: (author) => this.currentSync.predecessors.has(author),
         signer: this.rekeySigner,
@@ -1277,7 +1300,6 @@ export class ConcordCommunity {
         controlEvidence: (keys, limit) => this.retainedControl(keys, limit),
         recoverPredecessorControl: (keys, signal) => this.history.recoverPredecessorControl(keys, signal),
         signer: this.rekeySigner,
-        ownerSigner: this.rekeySigner,
         self: this.pubkey,
         predecessorReadable: (author) => this.history.predecessorPlane(author) !== undefined,
         stageSibling: (...args) => this.history.prepareSibling(...args),
@@ -1298,7 +1320,7 @@ export class ConcordCommunity {
         recovery: () => {
           const listens = this.rotation.keys();
           return {
-            context: { ...this.syncContext(), relays: mergeRelaySets(this.relays()) },
+            context: { ...this.ingressContext(), relays: mergeRelaySets(this.relays()) },
             authors: listens.map((keys) => keys.nextBaseRekey.key.pk),
             planes: new Map(listens.flatMap((keys) => [...keys.planes])),
           };
@@ -2023,9 +2045,8 @@ export class ConcordCommunity {
         const signers = new StreamSigners();
         if (keys.control.signing) signers.register([keys.control.signing]);
         const context = {
-          ...this.syncContext(),
+          ...this.syncTransport,
           signers,
-          onAuthRequired: signers.onAuthRequired,
           alive: () => !this.disposed && !this.sealed && sameMaterialCoordinate(material, this.material),
           onCancel: (cancel: () => void) => this.onAuthorityCoordinateLost(material, cancel),
         };
@@ -3019,27 +3040,20 @@ export class ConcordCommunity {
     return overlap.size ? mergeRelaySets(current, [...overlap]) : current;
   }
 
-  /** Builds the context one sync pass runs against, snapshotting the merged transport set
-   *  and handing over the pre-derived sub-loggers. */
-  private syncContext(): StreamSyncContext {
+  /** One finite read over the held transport into this community's stores, snapshotting
+   *  the merged transport set. Decodes nothing. */
+  private ingressContext(): StreamSyncContext {
+    return { ...this.syncTransport, ...this.planeIngress };
+  }
+
+  /** Authority inputs for an epoch walk. Decodes the retained Control history, so only
+   *  authority walks call it. */
+  private epochWalkInputs(): EpochWalkInputs {
     return {
       controlVerification: this.controlVerification,
       controlHistory: this.controlRecords(),
-      pool: this.pool,
-      signers: this.signers,
-      eventStore: this.eventStore,
       signer: this.rekeySigner,
       self: this.pubkey,
-      relays: this.transport(),
-      route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
-      onAuthRequired: this.signers.onAuthRequired,
-      alive: () => !this.disposed && !this.sealed,
-      onCancel: (cancel) => {
-        const subscription = this.syncCancelled.subscribe(cancel);
-        return () => subscription.unsubscribe();
-      },
-      logger: this.syncLog,
-      decodeLogger: this.decodeLog,
     };
   }
 
@@ -3440,9 +3454,8 @@ export class ConcordCommunity {
     const dissolved = keys.planes.get(keys.dissolved.pk)!;
     const wires = await syncAuthorityAuthors(
       {
-        ...this.syncContext(),
+        ...this.syncTransport,
         signers,
-        onAuthRequired: signers.onAuthRequired,
         alive,
         onCancel: (cancel) => {
           if (signal.aborted) cancel();

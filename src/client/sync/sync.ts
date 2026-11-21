@@ -1,15 +1,20 @@
 // Epoch synchronization (CORD-06): the compatibility walk fetches every plane;
 // accepted-current authority streams paginated REQ and follows verified owner proof independently.
 
-import type { Debugger, EventStore } from "applesauce-core";
 import type { SyncAuthHandler } from "applesauce-loaders/loaders";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import type { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { BehaviorSubject, filter, firstValueFrom, type Observable, take } from "rxjs";
 
-import type { StreamSigners } from "../runtime/auth.ts";
+import type {
+  EpochWalkInputs,
+  PlaneIngress,
+  SyncCancellation,
+  SyncRead,
+  SyncSigners,
+  SyncTransport,
+} from "./context.ts";
 import {
   type ConcordKeys,
   currentBaseRekeys,
@@ -111,60 +116,39 @@ export interface EpochWalkResult {
   dissolved?: boolean;
 }
 
-/** Everything the sync walk needs, injected by the {@link ConcordCommunity}. */
-export interface SyncContext {
-  /** Same-community verified continuity restored after cache truncation. */
-  controlVerification?: ControlVerification;
-  /** Already authenticated control history belonging to this community. */
-  controlHistory?: DecodedEvent[];
-  /** Relay pool every plane fetch and live subscription runs on. */
-  pool: RelayPool;
-  /** This scope's own pubkey→signer holder (D-02/D-06) — never shared across
-   *  engines, so two scopes on the same relay never cross-authenticate. */
-  signers: StreamSigners;
-  /** Wrap-level store: dedups kind-1059 wraps and doubles as the NIP-77 local store. */
-  eventStore: EventStore;
-  /** The user's signer. NIP-44 support decides whether the walk can follow a rotation at
-   *  all — without it the walk stops at `"cannot-follow"` rather than failing. */
-  signer: ISigner;
-  /** The logged-in user's hex pubkey. */
-  self: string;
-  /** The relays to walk, already merged with any transport-only extras by the caller. */
-  relays: string[];
-  /** Route one decoded plane event into its plane's RumorStore (the community applies
-   *  the CORD-03 channel binding). */
-  route: (
-    info: PlaneInfo,
-    decoded: DecodedEvent,
-    report?: (outcome: StreamRouteOutcome) => void,
-    wrap?: NostrEvent,
-  ) => void | Promise<void>;
-  /** The scope's own reactive auth handler — invoked by the relay when it
-   *  refuses THIS operation, never called by the walk itself (D-01). Threaded
-   *  into every loader request beside `waitForAuth` so the relay can answer its
-   *  own challenge against exactly this scope's held keys.
-   *
-   *  Typed `SyncAuthHandler`, not `RelayAuthHandler`: the loader's own auth
-   *  context carries `relay`/`url`/`challenge`/`requirement`/the still-needed
-   *  pubkey list/`reason` and NOT `request`, so a handler assigned here must
-   *  not read `request`. That is the whole point of the narrower type — it
-   *  makes the constraint visible to an external consumer of the public
-   *  `SyncContext` / `syncAuthors` API
-   *  rather than leaving it as an in-package convention. */
-  onAuthRequired: SyncAuthHandler;
-  /** Cooperative cancellation: return false to abort the walk between epochs. */
-  alive?: () => boolean;
-  /** Registers immediate transport cancellation and returns listener cleanup.
-   * Manual contexts without this callback retain cooperative `alive` polling. */
-  onCancel?: (cancel: () => void) => () => void;
-  /** The sync-scoped debug logger (always a real value — constructed internally by
-   *  each instance's own `syncContext()`, never `undefined`; see Pitfall 2). */
-  logger: Debugger;
-  /** The `:sync:decode` child logger for per-dropped-wrap detail (D-07), derived
-   *  ONCE by `syncContext()` alongside `logger` — never re-`.extend()`d inside a
-   *  decode loop, since `Debugger.extend()` allocates and re-runs namespace
-   *  enable-matching on every call. */
-  decodeLogger: Debugger;
+/**
+ * Everything a standalone epoch walk needs: a {@link SyncTransport}, cancellation, the
+ * {@link PlaneIngress} route and the walk's {@link EpochWalkInputs}.
+ */
+export interface SyncContext extends SyncTransport, SyncCancellation, PlaneIngress, EpochWalkInputs {
+  /** @deprecated Relay AUTH is answered by `signers.onAuthRequired`. When set, it still
+   *  overrides that handler for the public sync functions. Typed `SyncAuthHandler`: the
+   *  loader's auth context carries no `request`, so a handler here must not read one. */
+  onAuthRequired?: SyncAuthHandler;
+}
+
+/** The internal epoch walk's context: transport, cancellation, ingress and authority inputs. */
+type EpochWalkContext = SyncRead & PlaneIngress & EpochWalkInputs;
+
+/**
+ * Apply a public context's deprecated `onAuthRequired` override to its signers; internal
+ * sync code answers AUTH only through `signers.onAuthRequired`.
+ * @param ctx A public sync context.
+ * @returns The same context, or a copy whose signers answer AUTH with the override.
+ */
+export function syncContextAuth<T extends { signers: SyncSigners; onAuthRequired?: SyncAuthHandler }>(ctx: T): T {
+  const handler = ctx.onAuthRequired;
+  if (!handler || handler === ctx.signers.onAuthRequired) return ctx;
+  const signers = ctx.signers;
+  return {
+    ...ctx,
+    signers: {
+      get: (pubkey: string) => signers.get(pubkey),
+      register: (keys: Parameters<SyncSigners["register"]>[0]) => signers.register(keys),
+      // Only loader requests (SyncAuthHandler contexts) reach a walk's signers.
+      onAuthRequired: handler as SyncSigners["onAuthRequired"],
+    },
+  };
 }
 
 /**
@@ -174,7 +158,7 @@ export interface SyncContext {
  * backward through REQ blocks. Authentication waits only for requested authors
  * whose signing keys this scope actually holds; read-only control addresses
  * remain in the filter. When a relay refuses the request it
- * invokes `ctx.onAuthRequired` with the relay-reported still-needed pubkeys
+ * invokes `ctx.signers.onAuthRequired` with the relay-reported still-needed pubkeys
  * narrowed to this operation's own `waitForAuth`, and the shared retry operator
  * resends once the keys land. Verified local history is included even when
  * negentropy transfers no events. Rejects when every relay fails or is skipped.
@@ -190,12 +174,12 @@ export async function syncAuthors(
   authors: string[],
   planes?: ReadonlyMap<string, PlaneInfo>,
 ): Promise<NostrEvent[]> {
-  return (await syncAuthorBatch(ctx, authors, planes)).events;
+  return (await syncAuthorBatch(syncContextAuth(ctx), authors, planes)).events;
 }
 
 /** Internal finite authority fetch; selection and routing belong to the caller, outside the budget. */
 export async function syncAuthorityAuthors(
-  ctx: SyncContext,
+  ctx: SyncRead,
   scheduler: SyncScheduler,
   authors: string[],
   planes: ReadonlyMap<string, PlaneInfo>,
@@ -212,7 +196,7 @@ interface SyncAttempt {
 
 const MAX_CURRENT_EVIDENCE = 4096;
 
-function newAttempt(ctx: SyncContext, material: JoinMaterial): SyncAttempt {
+function newAttempt(ctx: EpochWalkInputs, material: JoinMaterial): SyncAttempt {
   const sameCommunity = !ctx.controlVerification || ctx.controlVerification.communityId === material.community_id;
   return {
     history: new Map(
@@ -244,7 +228,8 @@ export async function syncEpoch(
   prior: ConcordKeys | undefined,
   chainHasNext: boolean,
 ): Promise<EpochResult> {
-  return syncEpochWithAttempt(ctx, epochMaterial, prior, chainHasNext, newAttempt(ctx, epochMaterial));
+  const walk = syncContextAuth(ctx);
+  return syncEpochWithAttempt(walk, epochMaterial, prior, chainHasNext, newAttempt(walk, epochMaterial));
 }
 
 /** Scheduling hooks for an accepted epoch's authority read, separate from data completion. */
@@ -256,7 +241,7 @@ export interface AuthorityEpochOptions {
     usable: () => void;
     advancing?: (handoff: () => void) => void;
     alive?: () => boolean;
-    onCoordinateLost?: SyncContext["onCancel"];
+    onCoordinateLost?: SyncCancellation["onCancel"];
     liveRekeys?: Observable<DecodedEvent>;
   };
   /** Budget only individual relay acquisitions, not routing, dependency resolution or successor selection. */
@@ -394,7 +379,7 @@ export async function readIncomingOwnerSuccessor(
 
 /** CORD-06 §2–3: only an owner-signed positive successor can leave a partially reconciled startup read. */
 async function incomingOwnerSuccessor(
-  ctx: SyncContext,
+  ctx: EpochWalkContext,
   keys: ConcordKeys,
   events: DecodedEvent[],
   control: ReadonlyMap<string, DecodedEvent>,
@@ -436,7 +421,7 @@ interface IncomingCoreOptions {
  * predecessor to the community; transport and admitted writes remain tracked.
  */
 export function incomingCore(
-  ctx: SyncContext,
+  ctx: SyncRead,
   keys: ConcordKeys,
   authors: string[],
   { scheduler, track, route, onCleanRelay, onAdmitted, onReplayDrained }: IncomingCoreOptions,
@@ -508,7 +493,7 @@ const MAX_CONTROL_PROOF_BYTES = 16 * 1024 * 1024;
 
 /** Bounded historical Control dependency read; exact owner proofs may end it before relay completion. */
 export async function streamControlDependencies(
-  ctx: SyncContext,
+  ctx: SyncRead,
   material: JoinMaterial,
   authors: readonly string[],
   planes: ReadonlyMap<string, PlaneInfo>,
@@ -600,7 +585,7 @@ export async function streamControlDependencies(
  * This function selects a successor but never commits or installs its material.
  */
 export async function syncAuthorityEpoch(
-  ctx: SyncContext,
+  ctx: EpochWalkContext,
   material: JoinMaterial,
   prior?: ConcordKeys,
   options: AuthorityEpochOptions = {},
@@ -612,7 +597,7 @@ export async function syncAuthorityEpoch(
 }
 
 async function syncEpochWithAttempt(
-  ctx: SyncContext,
+  ctx: EpochWalkContext,
   epochMaterial: JoinMaterial,
   prior: ConcordKeys | undefined,
   chainHasNext: boolean,
@@ -1224,7 +1209,8 @@ async function syncEpochWithAttempt(
  * longer follow. Returns the tip keys so the caller can open the live subscription
  * there (and nowhere else).
  */
-export async function syncEpochs(ctx: SyncContext, material: JoinMaterial): Promise<EpochWalkResult> {
+export async function syncEpochs(context: SyncContext, material: JoinMaterial): Promise<EpochWalkResult> {
+  const ctx: EpochWalkContext = syncContextAuth(context);
   const epochs: EpochResult[] = [];
   let prior: ConcordKeys | undefined;
   let chain = buildChain(material);

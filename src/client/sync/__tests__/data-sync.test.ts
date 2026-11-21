@@ -40,7 +40,6 @@ function fixture(request: (filters: Filter[]) => Observable<NostrEvent> = () => 
     signers: new StreamSigners(),
     self: "07".repeat(32),
     relays: ["wss://fake"],
-    onAuthRequired: () => {},
     route: () => {},
     logger: logger.extend("data-test"),
     decodeLogger: logger.extend("data-test:decode"),

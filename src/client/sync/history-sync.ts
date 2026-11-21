@@ -39,14 +39,9 @@ import {
   sameHistoryPair,
 } from "./history-proof.ts";
 import { decodeReceivedWrap } from "./receive.ts";
+import type { PlaneIngress, SyncRead } from "./context.ts";
 import type { SyncScheduler } from "./scheduler.ts";
-import {
-  proofWireSize,
-  streamAuthorBatch,
-  type StreamSyncContext,
-  SyncIngressOverflow,
-  SyncStreamError,
-} from "./sync-stream.ts";
+import { proofWireSize, streamAuthorBatch, SyncIngressOverflow, SyncStreamError } from "./sync-stream.ts";
 
 type HeldRoot = NonNullable<JoinMaterial["held_roots"]>[number];
 type Channels = CommunityState["channels"];
@@ -79,7 +74,10 @@ export interface HistorySyncOptions {
   eventStore: EventStore;
   /** Durable proof recovery; no plaintext or preferred-rumor projection supplies proof. */
   envelopes?: ConcordEnvelopeStore;
-  context(): StreamSyncContext;
+  /** The held community transport; each read snapshots its live relay set. */
+  transport: SyncRead;
+  /** Routes recovered evidence into the community stores. */
+  ingress: PlaneIngress;
   scheduler: SyncScheduler;
   /** CurrentSync may already own this exact predecessor's handoff transport. */
   predecessorAcquired?: (author: string) => boolean;
@@ -323,7 +321,7 @@ export class HistorySync {
   }
 
   #relayIdentity(): string {
-    return canonicalJson([...new Set(this.#options.context().relays)].sort());
+    return canonicalJson([...new Set(this.#options.transport.relays)].sort());
   }
 
   /** Re-evaluate dependency selectors, not whole-state emissions or rolling membership. */
@@ -475,7 +473,7 @@ export class HistorySync {
     if (!prior) return Promise.resolve();
     const keys = deriveConcordKeys(prior, []);
     const author = keys.nextBaseRekey.key.pk;
-    const route = this.#options.context().route;
+    const route = this.#options.ingress.route;
     this.#local = (async () => {
       const rows = await this.#replay(keys, author, this.signal);
       if (!rows) return;
@@ -501,7 +499,7 @@ export class HistorySync {
     if (this.#terminal) return this.#terminal;
     if (!this.#active()) return Promise.resolve();
     const terminal = Promise.resolve().then(async () => {
-      if (this.#active()) await this.#options.context().route(info, event, undefined, wrap);
+      if (this.#active()) await this.#options.ingress.route(info, event, undefined, wrap);
     }).catch((cause) => {
       if (this.#active()) this.#options.log?.("historical dissolution delivery failed: %O", cause);
     }).finally(() => this.#terminal = undefined);
@@ -576,7 +574,8 @@ export class HistorySync {
     ingress = false,
   ): Promise<boolean> {
     const info = keys.planes.get(author)!;
-    const base = this.#options.context();
+    // Snapshot the live relay set so the request and its coverage verdict agree.
+    const base = { ...this.#options.transport };
     // AUTH and replay are isolated to the exact stage. Start with a bounded local snapshot, not the full signed cache.
     const local = this.#localRows(keys, author);
     if (!local) return Promise.resolve(false);
@@ -605,7 +604,6 @@ export class HistorySync {
           ...base,
           eventStore,
           signers,
-          onAuthRequired: signers.onAuthRequired,
           alive: () => this.#active() && !signal.aborted,
           onCancel: (stop) => {
             signal.addEventListener("abort", stop, { once: true });
@@ -616,7 +614,7 @@ export class HistorySync {
             if (signal.aborted || !this.#active()) return;
             if (plane.type === "dissolved") return this.#routeTerminal(plane, event, wrap);
             if (ingress && (plane.type === "control" || this.predecessorPlane(author))) {
-              return base.route(plane, event, report, wrap);
+              return this.#options.ingress.route(plane, event, report, wrap);
             }
           },
           onRouteAdmission: (_plane, event, wrap) => {
@@ -1042,7 +1040,7 @@ export class HistorySync {
       }
       this.#planes = { input, value: planes, signers };
     }
-    if (register) this.#options.context().signers.register(this.#planes.signers);
+    if (register) this.#options.transport.signers.register(this.#planes.signers);
     return this.#planes.value;
   }
 

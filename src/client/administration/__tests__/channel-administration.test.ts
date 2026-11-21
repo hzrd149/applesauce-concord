@@ -145,18 +145,14 @@ async function fixture(privateChannel: boolean) {
       });
       return result.kind === "installed";
     },
-    syncContext: () => ({
+    syncTransport: {
       pool,
-      signer,
       signers,
       eventStore: store,
-      self: actor,
       relays: [relay],
-      route: () => {},
-      onAuthRequired: async () => {},
       logger: log,
       decodeLogger: log,
-    }),
+    },
     authorityMaterial: () => ledger.current.material,
     scheduler,
   });

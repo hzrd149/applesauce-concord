@@ -60,7 +60,6 @@ async function fixture(count = 3) {
     self: await signer.getPublicKey(),
     relays: ["wss://healthy", "wss://stalled"],
     route: () => {},
-    onAuthRequired: () => {},
     logger: logger.extend("stream-test"),
     decodeLogger: logger.extend("stream-test:decode"),
   };

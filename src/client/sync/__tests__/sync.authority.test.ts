@@ -89,7 +89,6 @@ async function fixture() {
     route: (info) => {
       routed.push(info.type);
     },
-    onAuthRequired: () => {},
     logger: logger.extend("authority-test"),
     decodeLogger: logger.extend("authority-test:decode"),
   };

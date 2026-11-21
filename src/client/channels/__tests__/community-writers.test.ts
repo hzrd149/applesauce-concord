@@ -107,7 +107,9 @@ async function fixture() {
     partition: (name) => store.partition(name),
     transport: {
       urls: () => [],
-      context: neverExpected,
+      get sync(): never {
+        return neverExpected();
+      },
       onCoordinateLost: () => {
         rolloverEntered();
         return () => {};
