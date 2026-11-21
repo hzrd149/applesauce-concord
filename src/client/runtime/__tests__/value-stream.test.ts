@@ -1,6 +1,6 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { BehaviorSubject, map, Subject } from "rxjs";
+import { BehaviorSubject, map } from "rxjs";
 
 import { asValueStream, deriveValueStream, valueStream } from "../value-stream.ts";
 
@@ -19,17 +19,19 @@ describe("ValueStream", () => {
     expect(subject.observed).toBe(false);
   });
 
-  it("valueStream reads through on each access and emits what its change stream emits", () => {
+  it("valueStream replays the current value, reads through on each access and emits each announced change", () => {
     let current = "a";
-    const changes = new Subject<void>();
+    const changes = new BehaviorSubject<void>(undefined);
     const stream = valueStream(() => current, changes.pipe(map(() => current)));
     const seen: string[] = [];
     stream.subscribe((value) => seen.push(value));
+    expect(seen).toEqual(["a"]);
     current = "b";
+    // Between a write and its announcement, .value already reads ahead of the last emission.
     expect(stream.value).toBe("b");
-    expect(seen).toEqual([]);
+    expect(seen).toEqual(["a"]);
     changes.next();
-    expect(seen).toEqual(["b"]);
+    expect(seen).toEqual(["a", "b"]);
   });
 
   it("deriveValueStream projects the value and drops unchanged projections", () => {

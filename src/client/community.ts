@@ -493,8 +493,9 @@ export class ConcordCommunity {
   private readonly keyCache: KeysCache;
   /** Installed material, announced once its authority projection has been published (see {@link bindAuthority}). */
   private readonly materialInstalls: BehaviorSubject<JoinMaterial>;
-  /** Committed material, including channel-key deliveries and folded relay adoption. `.value` reads the ledger; an
-   *  emission follows the projection that installed it, after the epoch and before sync's coordinate checks. */
+  /** Committed material, including channel-key deliveries and folded relay adoption. `.value` reads the ledger, so it
+   *  may be ahead of the last emission while a commit awaits its projection; an emission follows the projection that
+   *  installed it, after the epoch and before sync's coordinate checks. */
   private readonly material$: ValueStream<JoinMaterial>;
   /** Pin reads and the explicit replacement write (CORD-04 §7). */
   private readonly pinning: CommunityPins;

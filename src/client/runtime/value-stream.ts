@@ -27,7 +27,9 @@ class ReadValueStream<T> extends Observable<T> implements ValueStream<T> {
 
 /**
  * Pair a synchronous reader with the stream that announces its changes. `changes$` must emit the current value on
- * subscription (for example a `BehaviorSubject` or a `startWith`), and `read()` must return what it last emitted.
+ * subscription (for example a `BehaviorSubject` or a `startWith`), and `read()` must return what it last emitted once
+ * each change is announced. `read()` is called on every access, so between a write and its announcement `.value` may
+ * already be ahead of the last emission.
  *
  * @param read Reads the current value synchronously.
  * @param changes$ Emits the current value first, then each change.
