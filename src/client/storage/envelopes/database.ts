@@ -309,7 +309,12 @@ export class EnvelopePageBudgetError extends Error {
   }
 }
 
-/** Shared transactional contract for an account/community database. */
+/**
+ * Shared transactional contract for an account/community database.
+ *
+ * Implemented by the library (the built-in adapters and `createEnvelopeDatabase`); apps type against it but supply a
+ * storage engine by implementing the much smaller `Backend` seam instead.
+ */
 export interface ConcordEnvelopeDatabase {
   readonly volatile?: boolean;
   readonly identity?: EnvelopeDatabaseIdentity;

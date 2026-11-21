@@ -189,3 +189,39 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
     return this.backend.close();
   }
 }
+
+/** Options for {@link createEnvelopeDatabase}. */
+export interface CreateEnvelopeDatabaseOptions {
+  /** Set when the backend loses its data on restart, as an in-memory store does. */
+  volatile?: boolean;
+}
+
+class BackendEnvelopeDatabase extends EnvelopeDatabaseBase {
+  constructor(backend: Backend, identity: EnvelopeDatabaseIdentity | undefined, readonly volatile?: boolean) {
+    super(backend, identity);
+  }
+}
+
+/**
+ * Build a complete envelope database on an app-supplied storage backend.
+ *
+ * The backend only provides serialized transactions over indexed tables (see {@link Backend} and the `Transaction`
+ * contract); generations, fencing, retention, take-back and paging all run in the library on top of it. Pass the
+ * account and community the handle belongs to so the store and cleanup can verify ownership.
+ *
+ * @example
+ * ```ts
+ * const envelopeDatabaseFactory = (account, community) =>
+ *   Envelopes.createEnvelopeDatabase(openMyBackend(account, community), {
+ *     accountPubkey: account,
+ *     communityId: community,
+ *   });
+ * ```
+ */
+export function createEnvelopeDatabase(
+  backend: Backend,
+  identity?: EnvelopeDatabaseIdentity,
+  options: CreateEnvelopeDatabaseOptions = {},
+): ConcordEnvelopeDatabase {
+  return new BackendEnvelopeDatabase(backend, identity && { ...identity }, options.volatile);
+}

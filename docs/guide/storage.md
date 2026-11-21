@@ -172,9 +172,26 @@ const envelopeDatabaseFactory = Envelopes.createSqliteEnvelopeDatabaseFactory(
 ```
 
 With SQLite, supply a dedicated connection and close it after the adapter has closed. With memory, reuse one
-`createMemoryEnvelopeDatabaseFactory()` instance to share data across opens in the same process. A custom factory
-returns a `ConcordEnvelopeDatabase` for each account and community and must enforce partition generations in its
-transactions.
+`createMemoryEnvelopeDatabaseFactory()` instance to share data across opens in the same process.
+
+### Custom storage engines
+
+To store messages somewhere else, implement a `Backend`: a handful of indexed tables (`Envelopes.envelopeTableSchema`)
+with atomic, serialized transactions that can get, put, delete and scan by key prefix in `compareKey` order. Then let
+`createEnvelopeDatabase` build the database on top of it; generations, fencing, retention and paging all stay in the
+library.
+
+```ts
+const envelopeDatabaseFactory = (account, community) =>
+  Envelopes.createEnvelopeDatabase(openMyBackend(account, community), {
+    accountPubkey: account,
+    communityId: community,
+  });
+```
+
+Open every handle for the same account and community on the same data, publish `notify()`ed changes to all of their
+`changes$`, and pass `{ volatile: true }` when the data does not survive a restart. `ConcordEnvelopeDatabase` is the
+interface the library implements; type against it, but don't implement it yourself.
 
 ### Standalone private channels
 

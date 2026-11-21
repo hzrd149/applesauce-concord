@@ -12,6 +12,23 @@ export {
   createSqliteEnvelopeDatabaseFactory,
   SqliteEnvelopeDatabase,
 } from "./sqlite/database.ts";
+export { createEnvelopeDatabase, type CreateEnvelopeDatabaseOptions } from "./implementation.ts";
+export { compareKey, envelopeTableSchema } from "./backend.ts";
+export type {
+  Backend,
+  BudgetRow,
+  CheckpointRow,
+  EnvelopeRow,
+  Key,
+  LifecycleRow,
+  RelationRow,
+  Rows,
+  RumorRow,
+  Table,
+  TableSchema,
+  TakeBackRow,
+  Transaction,
+} from "./backend.ts";
 export { ConcordEnvelopePartition, ConcordEnvelopeStore, EnvelopeOperationError } from "./store.ts";
 export type {
   ConcordEnvelopeStoreOptions,
