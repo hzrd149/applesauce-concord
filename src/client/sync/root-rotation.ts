@@ -1,7 +1,7 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import { logger } from "applesauce-core";
-import { type Observable, Subject, type Subscription } from "rxjs";
+import { type Observable, type Observer, Subject, type Subscription } from "rxjs";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { foldControl } from "../../helpers/control.ts";
 import { epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
@@ -89,7 +89,8 @@ export interface RootRotationOptions {
   adopted: () => void;
   recovery?: () => RootRecovery;
   onFailure: (cause: unknown) => void;
-  diagnostics?: Subject<RotationDiagnostic>;
+  /** Also receives each decision, so the community can surface root and channel decisions on one stream. */
+  diagnostics?: Pick<Observer<RotationDiagnostic>, "next">;
   signerTimeoutMs?: number;
   maxEvidenceRecords?: number;
 }
@@ -122,8 +123,9 @@ const reconciliable = new Set([
 /** Serialize one proof evaluation while leaving its transport independent of other engines. */
 export class RootRotation {
   readonly #abort = new AbortController();
-  readonly #diagnostics: Subject<RotationDiagnostic>;
-  readonly diagnostics$: Observable<RotationDiagnostic>;
+  readonly #diagnostics = new Subject<RotationDiagnostic>();
+  /** This engine's decisions; completes on {@link dispose}. */
+  readonly diagnostics$: Observable<RotationDiagnostic> = this.#diagnostics.asObservable();
   readonly #changes?: Subscription;
   readonly #diagnosed = new Set<string>();
   readonly #latches = new Map<number, Uint8Array>();
@@ -142,8 +144,6 @@ export class RootRotation {
   #predecessor?: { material: JoinMaterial; keys?: ConcordKeys };
 
   constructor(private readonly options: RootRotationOptions) {
-    this.#diagnostics = options.diagnostics ?? new Subject();
-    this.diagnostics$ = this.#diagnostics.asObservable();
     this.#changes = options.changes$?.subscribe({
       next: () => this.viewChanged(),
       error: options.onFailure,
@@ -228,7 +228,7 @@ export class RootRotation {
     this.#controlFetch?.scope.abort();
     this.#pending = false;
     this.#changes?.unsubscribe();
-    if (!this.options.diagnostics) this.#diagnostics.complete();
+    this.#diagnostics.complete();
   }
 
   async drain(): Promise<void> {
@@ -595,6 +595,11 @@ export class RootRotation {
     this.#reportDiagnostics(diagnostics, initial);
   }
 
+  #report(diagnostic: RotationDiagnostic): void {
+    this.#diagnostics.next(diagnostic);
+    this.options.diagnostics?.next(diagnostic);
+  }
+
   #reportDiagnostics(diagnostics: CandidateDiagnostics, initial: JoinMaterial): void {
     const fetch = diagnostics.find((item) => item.status === "parked" && reconciliable.has(item.reason));
     const key = fetch && canonicalJson([initial.community_root, fetch.candidateId, fetch.reason]);
@@ -603,7 +608,7 @@ export class RootRotation {
         if (this.#diagnosed.has(item.candidateId) || this.#diagnosed.size >= 128) continue;
         this.#diagnosed.add(item.candidateId);
       }
-      this.#diagnostics.next({ scopeId: "root", ...item });
+      this.#report({ scopeId: "root", ...item });
     }
     if (!fetch || !key || !this.options.recovery || this.#fetch || this.#abort.signal.aborted) return;
     if (key !== this.#fetchKey) {
@@ -612,7 +617,7 @@ export class RootRotation {
     }
     if (this.#fetchCount > 3) return;
     if (this.#fetchCount++ === 3) {
-      this.#diagnostics.next({
+      this.#report({
         scopeId: "root",
         candidateId: fetch.candidateId,
         status: "rejected",
@@ -633,7 +638,7 @@ export class RootRotation {
       (cause) => {
         this.#fetch = undefined;
         if (!this.#abort.signal.aborted && !scope.signal.aborted) {
-          this.#diagnostics.next({ scopeId: "root", ...fetch, cause });
+          this.#report({ scopeId: "root", ...fetch, cause });
         } else this.notify();
       },
     );

@@ -15,6 +15,7 @@ import {
   map,
   merge,
   type Observable,
+  type Observer,
   of,
   ReplaySubject,
   shareReplay,
@@ -250,9 +251,9 @@ interface PrivateChannelOptions {
   onRemoved?: (channelId: string) => void;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
   logger?: Debugger;
-  /** Shared diagnostics sink, so a parent community can surface every channel's rotation
-   *  decisions on one stream. When omitted the coordinator owns a private subject. */
-  rotationDiagnostics?: Subject<RotationDiagnostic>;
+  /** Receives every rotation decision, so a parent community can surface every channel's decisions on one stream
+   *  it owns. A `Subject` works; the channel only calls `next`. */
+  rotationDiagnostics?: Pick<Observer<RotationDiagnostic>, "next">;
   /** Automatically reconcile pre-session held message capabilities; defaults to background.
    * Reads admitted as current this session continue at history priority in either mode. */
   historySync?: "background" | "off";

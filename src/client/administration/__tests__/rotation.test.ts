@@ -186,6 +186,36 @@ describe("RotationCoordinator", () => {
     expect(h.fatal).toEqual([]);
   });
 
+  it("forwards each decision to a parent sink in order and completes only its own stream on dispose", async () => {
+    const diagnostics = [
+      { candidateId: "first", status: "rejected" as const, reason: "malformed" as const },
+      { candidateId: "second", status: "rejected" as const, reason: "malformed" as const },
+    ];
+    const parent: RotationDiagnostic[] = [];
+    const own: RotationDiagnostic[] = [];
+    let completed = false;
+    const coordinator = new RotationCoordinator<Next>({
+      scopeId: "channel-id",
+      read: async () => ({ kind: "none", diagnostics }),
+      keyOf: (next) => next.key,
+      adopt: spy(),
+      remove: spy(),
+      onFatal: spy(),
+      diagnostics: { next: (diagnostic) => parent.push(diagnostic) },
+    });
+    coordinator.diagnostics$.subscribe({
+      next: (diagnostic) => own.push(diagnostic),
+      complete: () => completed = true,
+    });
+    coordinator.notify();
+    await coordinator.idle();
+    const expected = diagnostics.map((diagnostic) => ({ scopeId: "channel-id", ...diagnostic }));
+    expect(parent).toEqual(expected);
+    expect(own).toEqual(expected);
+    coordinator.dispose();
+    expect(completed).toBe(true);
+  });
+
   it("preserves the original local transition failure as fatal", async () => {
     const cause = new Error("persistence failed");
     const h = harness([{ kind: "adopt", epoch: 1, next: { key: Uint8Array.of(1) } }]);

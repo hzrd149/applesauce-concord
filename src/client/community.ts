@@ -12,6 +12,7 @@ import {
   map,
   merge,
   type Observable,
+  type Observer,
   ReplaySubject,
   shareReplay,
   skip,
@@ -511,6 +512,10 @@ export class ConcordCommunity {
   /** Reopens live subscriptions when the shared transport stream changes. */
   private transportSub: Subscription;
   private readonly rotationDiagnostics = new Subject<RotationDiagnostic>();
+  /** The only write access children get to {@link rotationDiagnostics$}. */
+  private readonly rotationDiagnosticSink: Pick<Observer<RotationDiagnostic>, "next"> = {
+    next: (diagnostic) => this.rotationDiagnostics.next(diagnostic),
+  };
   /** Rotation decisions for this community's root and for every private channel it spawns,
    *  on one stream. Emits as each non-adopted candidate is parked or rejected. */
   readonly rotationDiagnostics$: Observable<RotationDiagnostic> = this.rotationDiagnostics.asObservable();
@@ -884,7 +889,7 @@ export class ConcordCommunity {
         protocolRelays: () => this.relays(),
         transportRelays: this.relays$,
         bans: this.banlist$,
-        rotationDiagnostics: this.rotationDiagnostics,
+        rotationDiagnostics: this.rotationDiagnosticSink,
         ledger: this.ledger,
         authority: {
           state$: this.state$,
@@ -1306,7 +1311,7 @@ export class ConcordCommunity {
           pending: this.currentSync.authorityPending,
           predecessors: this.currentSync.predecessors,
         }),
-        diagnostics: this.rotationDiagnostics,
+        diagnostics: this.rotationDiagnosticSink,
         readEvidence: (keys, limit, signal) => this.durableRekeys(keys, limit, signal),
         admittedEvidence: (keys) => this.admittedRekeys(keys),
         controlEvidence: (keys, limit) => this.retainedControl(keys, limit),

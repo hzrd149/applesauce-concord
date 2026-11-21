@@ -1,4 +1,4 @@
-import { type Observable, Subject } from "rxjs";
+import { type Observable, type Observer, Subject } from "rxjs";
 import type { RekeyCandidateDiagnostic } from "../../helpers/keys.ts";
 import { isStrictlyLowerKey } from "../../helpers/rekey.ts";
 
@@ -44,7 +44,8 @@ export interface RotationCoordinatorOptions<T> {
   remove: () => void | Promise<void>;
   fetch?: () => void | Promise<void>;
   onFatal: (cause: unknown) => void;
-  diagnostics?: Subject<RotationDiagnostic>;
+  /** Also receives each decision, so a parent can surface several coordinators on one stream it owns. */
+  diagnostics?: Pick<Observer<RotationDiagnostic>, "next">;
   maxAttempts?: number;
   lifetimeMs?: number;
   now?: () => number;
@@ -74,12 +75,15 @@ export class RotationCoordinator<T> {
   private queued = false;
   private disposed = false;
   private replacementRevision = 0;
-  readonly diagnostics$: Observable<RotationDiagnostic>;
-  private readonly diagnostics: Subject<RotationDiagnostic>;
+  private readonly diagnostics = new Subject<RotationDiagnostic>();
+  /** This coordinator's decisions; completes on {@link dispose}. */
+  readonly diagnostics$: Observable<RotationDiagnostic> = this.diagnostics.asObservable();
 
-  constructor(private readonly opts: RotationCoordinatorOptions<T>) {
-    this.diagnostics = opts.diagnostics ?? new Subject<RotationDiagnostic>();
-    this.diagnostics$ = this.diagnostics.asObservable();
+  constructor(private readonly opts: RotationCoordinatorOptions<T>) {}
+
+  private report(diagnostic: RotationDiagnostic): void {
+    this.diagnostics.next(diagnostic);
+    this.opts.diagnostics?.next(diagnostic);
   }
 
   notify(): void {
@@ -112,7 +116,7 @@ export class RotationCoordinator<T> {
 
   dispose(): void {
     this.disposed = true;
-    if (!this.opts.diagnostics) this.diagnostics.complete();
+    this.diagnostics.complete();
   }
 
   /** Calls {@link dispose} so `using` declarations release this at scope exit. */
@@ -133,7 +137,7 @@ export class RotationCoordinator<T> {
         if (this.reportedConflicts.size >= 128) continue;
         this.reportedConflicts.add(diagnostic.candidateId);
       }
-      this.diagnostics.next({ scopeId: this.opts.scopeId, ...diagnostic });
+      this.report({ scopeId: this.opts.scopeId, ...diagnostic });
       if (diagnostic.status === "parked" && RECONCILABLE.has(diagnostic.reason)) this.reconcile(diagnostic);
     }
     if (this.disposed || outcome.kind === "none") return;
@@ -161,7 +165,7 @@ export class RotationCoordinator<T> {
     const maxAttempts = this.opts.maxAttempts ?? 3;
     const lifetimeMs = this.opts.lifetimeMs ?? 8_000;
     if (state.attempts >= maxAttempts || now - state.started >= lifetimeMs) {
-      this.diagnostics.next({
+      this.report({
         scopeId: this.opts.scopeId,
         candidateId: diagnostic.candidateId,
         status: "rejected",
@@ -181,7 +185,7 @@ export class RotationCoordinator<T> {
       })
       .catch((cause) => {
         if (this.disposed) return;
-        this.diagnostics.next({
+        this.report({
           scopeId: this.opts.scopeId,
           candidateId: diagnostic.candidateId,
           status: "parked",
