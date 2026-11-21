@@ -1,40 +1,12 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { canonicalJson } from "../../helpers/community-list.ts";
-import type { JoinMaterial } from "../../types.ts";
-import type { MaterialRemovalHooks } from "../runtime/material-ledger.ts";
+import { utf8ToBytes } from "@noble/hashes/utils.js";
 import type { ConcordEnvelopeDatabaseFactory } from "./envelopes/database.ts";
 import type { ConcordMediaStoreFactory } from "./media/store.ts";
-import { accountCleanupJournalKey } from "./key-value/keys.ts";
+import { CleanupRollbackJournal } from "./cleanup-rollback.ts";
+import { accountCleanupJournalKey, communityKeyValueKeys } from "./key-value/keys.ts";
 import { type ConcordStorage, normalizeStorage } from "./key-value/storage.ts";
 
-/** Internal wiring: a client and all of its facades share a single account journal owner. */
-export const accountCleanupCoordinator: unique symbol = Symbol("concord.accountCleanupCoordinator");
 /** Internal notice that a persisted material candidate passed synchronous post-save proof checks. */
 export const materialInstalled: unique symbol = Symbol("concord.materialInstalled");
-
-/** Stable commitment to a canonical durable decision snapshot, not its embedded keys. */
-export function materialCleanupFingerprint(value: unknown): string {
-  return bytesToHex(sha256(utf8ToBytes(canonicalJson(value))));
-}
-
-/** Match one private capability transition without depending on mirror-assigned snapshot revisions. */
-export function privateCapabilityCleanupFingerprint(material: JoinMaterial | undefined, channelId: string): string {
-  return materialCleanupFingerprint(
-    material === undefined ? null : {
-      coordinate: [
-        material.community_id,
-        material.owner,
-        material.owner_salt,
-        material.community_root,
-        material.root_epoch,
-        material.control_pk ?? null,
-      ],
-      channels: material.channels.filter((channel) => channel.id === channelId),
-      history: material.private_history?.filter((channel) => channel.channel_id === channelId) ?? [],
-    },
-  );
-}
 
 /** Exact durable-state fingerprints only. Never put secret key material in the journal. */
 export interface CleanupTransition {
@@ -126,16 +98,6 @@ const overlap = (one: CleanupIntent, other: CleanupIntent): boolean =>
   contains(one, other.communityId, other.channelId) || contains(other, one.communityId, one.channelId);
 const token = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 1024;
-
-function handoff<T>(): { promise: Promise<T>; resolve(value: T): void; reject(error: unknown): void } {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((accept, refuse) => {
-    resolve = accept;
-    reject = refuse;
-  });
-  return { promise, resolve, reject };
-}
 
 function validIntent(value: unknown, account: string): value is CleanupIntent {
   if (!value || typeof value !== "object") return false;
@@ -306,55 +268,21 @@ export class AccountCleanupCoordinator {
     return this.startRemoval(request, commit, crypto.randomUUID());
   }
 
-  /** Adapt the ledger's existing serialized removal phases without making the ledger wait on erasure. */
-  removalHooks(
-    request: Omit<CleanupRequest, "transition"> & { channelId: string; fence?: () => void },
-  ): MaterialRemovalHooks {
-    let complete: Promise<CleanupDecision> | undefined;
-    let id: string | undefined;
-    const prepared = handoff<void>();
-    const decision = handoff<CleanupDecision>();
-    const marker = handoff<void>();
-    return {
-      fence: () => request.fence?.(),
-      prepare: (context, held, candidate) => {
-        id = context.operationId;
-        complete = this.startRemoval(
-          {
-            ...request,
-            transition: {
-              before: privateCapabilityCleanupFingerprint(held, request.channelId),
-              after: privateCapabilityCleanupFingerprint(candidate, request.channelId),
-            },
-          },
-          () => {
-            prepared.resolve();
-            return decision.promise;
-          },
-          context.operationId,
-          () => marker.resolve(),
-        );
-        void complete.catch(prepared.reject);
-        return prepared.promise.then(() => "applied");
-      },
-      commit: async () => {
-        if (!complete) return "not-applied";
-        void complete.catch(marker.reject);
-        decision.resolve("committed");
-        await marker.promise;
-        return "applied";
-      },
-      abort: async () => {
-        if (!complete) return "not-applied";
-        decision.resolve("restored");
-        await complete;
-        return "applied";
-      },
-      handoff: () => {
-        if (id !== undefined && this.active.has(id)) this.handedOff.add(id);
-        decision.resolve("unresolved");
-      },
-    };
+  /**
+   * Like {@link remove}, under a caller-chosen operation id. `markCommitted` runs once the committed phase is durable,
+   * before any erasure starts.
+   */
+  begin(
+    request: CleanupRequest,
+    commit: (intent: CleanupIntent) => Promise<CleanupDecision>,
+    options: { id: string; markCommitted?: () => void },
+  ): Promise<CleanupDecision> {
+    return this.startRemoval(request, commit, options.id, options.markCommitted);
+  }
+
+  /** The owner handed an active operation's decision off as unresolved; a later attempt may retry it. */
+  handOff(id: string): void {
+    if (this.active.has(id)) this.handedOff.add(id);
   }
 
   private startRemoval(
@@ -583,4 +511,66 @@ export class AccountCleanupCoordinator {
       // Diagnostics must not affect persistence or release a fence.
     }
   }
+}
+
+/** What differs between account owners; the rollback, receipt and key-value erasure policy does not. */
+export interface AccountCleanupSetup {
+  /** The account whose journal, rollback records and storage surfaces this owner manages. */
+  account: string;
+  /** Durable account-scoped key-value storage holding the journal and rollback records. */
+  storage: ConcordStorage;
+  /** The same account-scoped factory readers use. */
+  envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory;
+  /** Media to drop with each erased scope. */
+  mediaFactory?: ConcordMediaStoreFactory;
+  /** The account's rollback journal, when the owner also writes rollback records; built over `storage` otherwise. */
+  rollback?: CleanupRollbackJournal;
+  /** Read durable material and revalidate proof; incomplete evidence returns unresolved. */
+  resolvePrepared(intent: CleanupIntent, rollback: CleanupRollbackJournal): Promise<CleanupDecision>;
+  /** Extra work after a generation's envelopes are erased, before the database surface is journaled done. */
+  afterErase?(intent: CleanupIntent): Promise<void>;
+  /** Diagnostics only. */
+  report?(error: unknown, intent?: CleanupIntent): void;
+  /** Notification only; accepted cleanup never waits on observers. */
+  onSettled?(intent: CleanupIntent): void;
+}
+
+/**
+ * Build an account's cleanup owner with the single shared policy: every committed removal first writes a durable
+ * approval receipt (so any resolver can finish it after a crash), the operation's rollback record is always released,
+ * and each of a whole community's account keys is attempted even when another fails.
+ */
+export function createAccountCleanup(setup: AccountCleanupSetup): AccountCleanupCoordinator {
+  const storage = normalizeStorage(setup.storage);
+  const rollback = setup.rollback ?? new CleanupRollbackJournal(storage, setup.account);
+  const envelope = envelopeCleanupDatabase(setup.envelopeDatabaseFactory);
+  const afterErase = setup.afterErase;
+  return new AccountCleanupCoordinator({
+    account: setup.account,
+    storage,
+    database: afterErase
+      ? {
+        validate: envelope.validate,
+        close: envelope.close,
+        erase: async (intent) => {
+          await envelope.erase(intent);
+          await afterErase(intent);
+        },
+      }
+      : envelope,
+    mediaFactory: setup.mediaFactory,
+    eraseKeyValue: async ({ account, communityId, channelId }) => {
+      if (channelId !== undefined) return; // Channel checkpoints belong to its envelope partition.
+      const results = await Promise.allSettled(
+        communityKeyValueKeys(account, communityId).map((key) => storage.removeItem(key)),
+      );
+      const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+      if (failures.length) throw new AggregateError(failures, "Community key-value cleanup failed");
+    },
+    resolvePrepared: (intent) => setup.resolvePrepared(intent, rollback),
+    approvePrepared: (intent) => rollback.approve(intent),
+    releaseRollback: (intent) => rollback.release(intent.id),
+    report: setup.report,
+    onSettled: setup.onSettled,
+  });
 }
