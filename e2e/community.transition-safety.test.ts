@@ -238,7 +238,6 @@ for (const change of ["demotion", "keep evidence"] as const) {
       admittedEvidence: () => evidence,
       controlEvidence: () => [],
       signer: f.reader,
-      ownerSigner: f.owner,
       self: f.pubkey,
       predecessorReadable: () => false,
       stageSibling: () => undefined,

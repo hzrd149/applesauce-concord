@@ -24,7 +24,7 @@ import type { Publisher } from "../runtime/publisher.ts";
 import { explicitAncestors } from "../sync/historical.ts";
 import type { SyncScheduler } from "../sync/scheduler.ts";
 import { syncAuthorBatch } from "../sync/sync-batch.ts";
-import type { SyncContext } from "../sync/sync.ts";
+import type { SyncRead } from "../sync/context.ts";
 
 interface ConversionEvidence {
   persistEvidence(): Promise<void>;
@@ -63,7 +63,8 @@ interface ChannelAdministrationOptions<S> {
     reconcile: (held: JoinMaterial) => JoinMaterial | undefined,
     proof: { validate(held: JoinMaterial): boolean; persistEvidence?: () => Promise<void>; install?: () => void },
   ): Promise<boolean>;
-  syncContext(): SyncContext;
+  /** The held community sync transport. */
+  syncTransport: SyncRead;
   authorityMaterial(): JoinMaterial;
   scheduler: SyncScheduler;
 }
@@ -363,7 +364,7 @@ export class ChannelAdministration<S = never> {
         { type: "channel-bootstrap", convKey: key.convKey, channelId, epoch },
       ]));
       this.#o.signers.register(keys);
-      const context = this.#o.syncContext();
+      const context = this.#o.syncTransport;
       const batch = await syncAuthorBatch(context, [...planes.keys()], planes, epoch, this.#o.scheduler);
       check();
       if (!batch.complete) throw new Error("private channel rotation history is incomplete");

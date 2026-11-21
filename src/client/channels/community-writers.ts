@@ -74,7 +74,8 @@ import type { HistorySync } from "../sync/history-sync.ts";
 import { controlPairScope, explicitAncestors } from "../sync/historical.ts";
 import { createReceiveDecoder } from "../sync/receive.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
-import { streamAuthorBatch, type StreamRouteOutcome, type StreamSyncContext } from "../sync/sync-stream.ts";
+import type { SyncRead } from "../sync/context.ts";
+import { streamAuthorBatch, type StreamRouteOutcome } from "../sync/sync-stream.ts";
 import { buildChannelAccessWraps, openChannelAccess } from "./access-delivery.ts";
 import type { ChannelAccess, ChannelVisibilityPolicy } from "./channel-access.ts";
 import type { PrivateChannelHost, PrivateChannelMaterialStage } from "./private-channel-host.ts";
@@ -99,7 +100,8 @@ import { WriterLedgerEffects, type WriterLedgerEffectSnapshot } from "./writer-l
 
 interface WriterTransport {
   urls(): string[];
-  context(): StreamSyncContext;
+  /** The held community sync transport. */
+  sync: SyncRead;
   onCoordinateLost(material: JoinMaterial, cancel: () => void): () => void;
   coverage(): ReadonlyMap<string, ConcordPlaneSyncCoverage>;
   retainAccess(wrap: NostrEvent, info: PlaneInfo): Promise<boolean>;
@@ -552,7 +554,7 @@ export class CommunityWriters {
       const current = () => alive() && !jobSignal.aborted;
       return streamAuthorBatch(
         {
-          ...this.options.transport.context(),
+          ...this.options.transport.sync,
           alive: current,
           onCancel: (cancel) => {
             const retire = this.onCoordinateLost(initial, cancel);

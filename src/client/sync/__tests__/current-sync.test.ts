@@ -97,21 +97,23 @@ it("exposes healthy current data and follows owner proof while slow and silent p
   };
   const engine = new CurrentSync({
     terminalReady: () => Promise.resolve(),
-    context: () => ({
+    transport: {
       pool,
       eventStore,
-      self,
-      signer,
       signers,
-      relays: routes.relays,
-      onAuthRequired: signers.onAuthRequired,
+      get relays() {
+        return routes.relays;
+      },
+      logger: logger.extend("current-engine"),
+      decodeLogger: logger.extend("current-engine:decode"),
+    },
+    ingress: {
       route: (_info, event, confirm) => {
         routed.push(event.rumor.content);
         confirm?.("retained");
       },
-      logger: logger.extend("current-engine"),
-      decodeLogger: logger.extend("current-engine:decode"),
-    }),
+    },
+    walkInputs: () => ({ self, signer }),
     material: () => material,
     materialChanged$: changed,
     routes: () => routes,

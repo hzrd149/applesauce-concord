@@ -78,20 +78,19 @@ async function engine(
     signer: f.signer,
     self: f.self,
     view: () => view,
-    context: () => ({
+    transport: {
       pool: net.pool,
       signers: new StreamSigners(),
       eventStore,
-      signer: f.signer,
-      self: f.self,
       relays: [],
+      logger: logger.extend("history-test"),
+      decodeLogger: logger.extend("history-test:decode"),
+    },
+    ingress: {
       route: (_info, _event, _report, wire) => {
         if (wire) routes.push(wire);
       },
-      onAuthRequired: () => {},
-      logger: logger.extend("history-test"),
-      decodeLogger: logger.extend("history-test:decode"),
-    }),
+    },
     commit: (_next, _initial, stage) => {
       commits.push(stage);
       return Promise.resolve(true);
@@ -125,8 +124,7 @@ it("HistorySync keeps archives optional and stops a silent background acquisitio
   const opened = deferred();
   const e = await engine(f, (opts) => {
     opts.mode = "background";
-    const base = opts.context;
-    opts.context = () => ({ ...base(), relays: ["wss://silent"] });
+    opts.transport = { ...opts.transport, relays: ["wss://silent"] };
   });
   let requests = 0;
   e.net.setRequest(() => {
@@ -270,8 +268,7 @@ it("HistorySync stages an incoming owner sibling before a silent peer settles an
   const events = candidate.rekeyWraps.map((wrap) => decodeReceivedWrap(wrap, descriptors.get(wrap.pubkey)!)!);
   const e = await engine(f, (opts, view) => {
     view.live = false;
-    const base = opts.context;
-    opts.context = () => ({ ...base(), relays: ["wss://healthy", "wss://silent"] });
+    opts.transport = { ...opts.transport, relays: ["wss://healthy", "wss://silent"] };
   });
   const relay = e.net.pool.relay("wss://healthy");
   using _relay = stub(

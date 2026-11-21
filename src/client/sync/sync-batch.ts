@@ -12,7 +12,7 @@ import { BACKFILL_KINDS } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import { addWrap, createReceiveDecoder, verifyReceiveEnvelope } from "./receive.ts";
 import type { SyncScheduler } from "./scheduler.ts";
-import type { SyncContext } from "./sync.ts";
+import type { SyncRead } from "./context.ts";
 
 /** What one author batch synced: the accepted wraps and the arrivals refused at the loader boundary. */
 export interface SyncBatch {
@@ -25,7 +25,7 @@ export interface SyncBatch {
   decode: (event: NostrEvent, info: PlaneInfo) => DecodedEvent | null;
 }
 
-function cancellation(ctx: SyncContext): Observable<void> {
+function cancellation(ctx: SyncRead): Observable<void> {
   return new Observable<void>((subscriber) => {
     if (ctx.alive?.() === false) {
       subscriber.next();
@@ -41,7 +41,7 @@ function cancellation(ctx: SyncContext): Observable<void> {
 }
 
 async function acquire<T>(
-  ctx: SyncContext,
+  ctx: SyncRead,
   scheduler: SyncScheduler | undefined,
   drain: (signal?: AbortSignal) => Promise<T>,
 ): Promise<T | undefined> {
@@ -79,7 +79,7 @@ export interface SyncBatchOptions {
  * the same rule live receive uses, so a wrap dropped live and during sync reports the same `epoch=`.
  */
 export async function syncAuthorBatch(
-  ctx: SyncContext,
+  ctx: SyncRead,
   authors: string[],
   planes?: ReadonlyMap<string, PlaneInfo>,
   epoch?: number,
@@ -155,7 +155,7 @@ export async function syncAuthorBatch(
       relays: ctx.relays,
       filter: { kinds: BACKFILL_KINDS, authors },
       waitForAuth: authors.filter((pk) => ctx.signers.get(pk) !== undefined),
-      onAuthRequired: ctx.onAuthRequired,
+      onAuthRequired: ctx.signers.onAuthRequired,
     });
     // Observe final status in the same shared run: all-relay failure must not
     // masquerade as successful empty history.

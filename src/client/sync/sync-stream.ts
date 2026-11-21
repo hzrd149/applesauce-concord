@@ -10,24 +10,19 @@ import { BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND } from "../../helpers/gift-wra
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { DecodedEvent } from "../../types.ts";
 import { addWrap, createReceiveDecoder } from "./receive.ts";
-import type { SyncContext } from "./sync.ts";
+import type { PlaneIngress, SyncCancellation, SyncRouteOutcome, SyncTransport } from "./context.ts";
 import { MAX_PROOF_WIRE_BYTES, proofWireSize, signedWire } from "./wire-bounds.ts";
 
 export { proofWireSize } from "./wire-bounds.ts";
 
 /** Only report outcomes established at the owning route's commit boundary. */
-export type StreamRouteOutcome = "retained" | "rejected" | "unclassified";
+export type StreamRouteOutcome = SyncRouteOutcome;
 
-/** Internal reporting hook; legacy route callbacks can ignore the third argument. */
-export interface StreamSyncContext extends SyncContext {
+/** A finite incremental read: transport, cancellation and ingress, plus internal reporting hooks.
+ *  Legacy route callbacks can ignore the third argument. */
+export interface StreamSyncContext extends SyncTransport, SyncCancellation, PlaneIngress {
   /** Synchronous proof fence for a verified input accepted by the bounded route queue. */
   onRouteAdmission?: (info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent) => void;
-  route: (
-    info: PlaneInfo,
-    decoded: DecodedEvent,
-    report?: (outcome: StreamRouteOutcome) => void,
-    wrap?: NostrEvent,
-  ) => void | Promise<void>;
   /** Reports a partial copy of finite coverage without waiting for other relay sources. */
   progress?: (batch: StreamBatch) => void;
 }
@@ -171,7 +166,9 @@ export async function streamAuthorBatch(
   }
   const requested = new Set(authors);
   // A relay can have at most one undrained page. Keep the sum of those page limits within admission.
-  const concurrency = Math.max(1, Math.min(10, maxPending, ctx.relays.length));
+  // Read a live transport relay set once, so the request and its coverage verdict agree.
+  const relays = ctx.relays;
+  const concurrency = Math.max(1, Math.min(10, maxPending, relays.length));
   const pageLimit = Math.max(1, Math.floor(maxPending / concurrency));
   const decode = createReceiveDecoder(proof ? 8 : undefined);
   const completed = new Set<string>();
@@ -428,12 +425,12 @@ export async function streamAuthorBatch(
         },
         filterRelays: ctx.pool.filterRelays ? (relays) => ctx.pool.filterRelays(relays) : undefined,
       })({
-        relays: ctx.relays,
+        relays,
         concurrency,
         limit: pageLimit,
         filter: { kinds: BACKFILL_KINDS, authors },
         waitForAuth: authors.filter((pk) => ctx.signers.get(pk) !== undefined),
-        onAuthRequired: ctx.onAuthRequired,
+        onAuthRequired: ctx.signers.onAuthRequired,
       });
       // Attach events too: status-only use makes this loader buffer every event in pendingEvents.
       const events = events$.pipe(takeUntil(stop$)).subscribe({
@@ -490,6 +487,6 @@ export async function streamAuthorBatch(
   }
   const outcomes = Object.values(result.relays);
   result.complete = !result.cancelled && outcomes.length > 0 &&
-    new Set(ctx.relays).size === outcomes.length && outcomes.every((relay) => relay.state === "complete");
+    new Set(relays).size === outcomes.length && outcomes.every((relay) => relay.state === "complete");
   return result;
 }

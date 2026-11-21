@@ -1095,7 +1095,6 @@ it("does not claim coverage when a hostile relay ignores bounded request limits"
     signers: new StreamSigners(),
     relays: ["wss://fake"],
     isAuthorized: () => true,
-    onAuthRequired: () => {},
     route: async (_info, decoded) => {
       await Promise.resolve();
       retained.add(decoded.rumor.content);
@@ -1142,7 +1141,6 @@ it("continues to older held capabilities after a newer history failure and repor
     signers: new StreamSigners(),
     relays: ["wss://fake"],
     isAuthorized: () => true,
-    onAuthRequired: () => {},
     route: (_info, decoded) => {
       retained.push(decoded.rumor.content);
     },
@@ -1188,7 +1186,6 @@ it("historical private reads preserve the inclusive committed cutoff when recons
     signers: new StreamSigners(),
     relays: ["wss://fake"],
     isAuthorized: () => true,
-    onAuthRequired: () => {},
     route: (info, decoded) => {
       expect(info.retiredAt).toBe(10);
       retained.push(decoded.rumor.created_at);
