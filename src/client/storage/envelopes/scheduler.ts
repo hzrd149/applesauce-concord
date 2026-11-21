@@ -1,3 +1,5 @@
+import { type Observable, Subject } from "rxjs";
+
 /** Storage work classes, from time-sensitive authority work to background replay. */
 export type EnvelopeLane = "authority" | "foreground" | "ingest" | "background";
 
@@ -65,7 +67,8 @@ interface Task {
   bootstrap?: boolean;
 }
 
-interface Work<T> {
+/** One unit of scheduled storage work. */
+export interface Work<T> {
   id: string;
   lane: EnvelopeLane;
   bytes: number;
@@ -78,7 +81,8 @@ interface Work<T> {
   settled?: (error: unknown, success: boolean) => void;
 }
 
-interface Ticket<T> {
+/** Admission receipt and eventual result of submitted work. */
+export interface Ticket<T> {
   admitted: boolean;
   result: Promise<T>;
 }
@@ -125,8 +129,9 @@ export class EnvelopeScheduler {
   private pumping = false;
   private disposed = false;
   private bootstrapping = false;
-  /** Notify bounded views that work refused for capacity can be attempted again. */
-  onCapacity?: () => void;
+  private readonly capacity = new Subject<void>();
+  /** Emits synchronously whenever released capacity lets work refused for capacity be attempted again. */
+  readonly capacity$: Observable<void> = this.capacity.asObservable();
 
   /** Create a scheduler with a hard total budget and a reserved authority share. */
   constructor(options: EnvelopeSchedulerOptions = {}) {
@@ -256,7 +261,7 @@ export class EnvelopeScheduler {
         for (const drained of this.drains) drained();
       }
       this.requestPump();
-      if (!this.disposed) this.onCapacity?.();
+      if (!this.disposed) this.capacity.next();
     }
   }
 
@@ -328,6 +333,7 @@ export class EnvelopeScheduler {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.capacity.complete();
     for (const task of [...this.queue, ...this.active]) {
       if (!task.writeKey) this.stopWaiting(task, "Envelope store is disposed");
     }

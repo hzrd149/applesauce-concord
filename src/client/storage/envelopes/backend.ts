@@ -98,7 +98,10 @@ export interface BudgetRow {
   owners?: Key;
 }
 
-/** Transaction tables shared between adapters. */
+/**
+ * Row value stored in each table. Custom backends treat rows as opaque structured-cloneable values and address them
+ * only through the {@link envelopeTableSchema} key paths; their fields are the engine's internal index encoding.
+ */
 export interface Rows {
   envelopes: EnvelopeRow;
   rumors: RumorRow;
@@ -118,8 +121,19 @@ export interface TableSchema {
   indexes: Record<string, { keyPath: string | string[]; multiEntry?: boolean }>;
 }
 
-/** Fixed version-one schema. All content keys start with the opaque partition name. */
-export const schema: Record<Table, TableSchema> = {
+/** Version of {@link envelopeTableSchema}; any change to it is breaking for custom backends. */
+export const ENVELOPE_SCHEMA_VERSION = 1 as const;
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** Fixed version-one schema, deeply frozen. All content keys start with the opaque partition name. */
+export const schema: Record<Table, TableSchema> = deepFreeze({
   envelopes: {
     primary: ["partition", "id"],
     indexes: {
@@ -170,17 +184,29 @@ export const schema: Record<Table, TableSchema> = {
       owners: { keyPath: "owners" },
     },
   },
-};
+});
 
-/** Cursor scan yields independently owned snapshots of rows, with exclusive full index-key continuation. */
+/**
+ * One serialized transaction over the {@link envelopeTableSchema} tables.
+ *
+ * Rows are structured-cloneable values; return independently owned copies. Keys order as {@link compareKey} does, and
+ * an index name is one of the table's schema indexes, or `""` for its primary key.
+ */
 export interface Transaction {
+  /** Read one row by its full primary key. */
   get<K extends Table>(table: K, key: Key): Promise<Rows[K] | undefined>;
   /** Optional native scalar index count without loading payloads. */
   count?(table: Table, index: string, prefix: Key): Promise<number>;
   /** Optional native index existence check without walking the entire range or loading payloads. */
   exists?(table: Table, index: string, prefix: Key): Promise<boolean>;
+  /** Insert or replace a row and maintain every index; a multi-entry index path holds an array of keys. */
   put<K extends Table>(table: K, row: Rows[K]): Promise<void>;
+  /** Delete a row by its full primary key; a missing row is not an error. */
   delete(table: Table, key: Key): Promise<void>;
+  /**
+   * Walk index entries whose key starts with `prefix` in ascending order, strictly after `after` when given. Earlier
+   * writes in the same transaction are visible, and the walk tolerates writes made while it is suspended.
+   */
   scan<K extends Table>(
     table: K,
     index: string,
@@ -189,13 +215,29 @@ export interface Transaction {
   ): AsyncIterable<{ key: Key; row: Rows[K] }>;
 }
 
-/** Minimal index/cursor operations; all protocol-neutral transactional behavior lives in the shared database. */
+/**
+ * Minimal storage seam behind `createEnvelopeDatabase`: indexed tables with atomic, serialized transactions.
+ * Generations, fencing, retention, take-back and paging all run in the shared engine on top of it.
+ */
 export interface Backend {
+  /** Committed changes from every handle on the same data; live views refresh from it. */
   readonly changes$: Observable<EnvelopeChange>;
+  /**
+   * Run `work` in one transaction serialized against every other writer of the same data. Commit atomically when it
+   * resolves; roll back every write when it rejects.
+   */
   run<T>(write: boolean, work: (tx: Transaction) => Promise<T>): Promise<T>;
+  /** Publish changes the engine committed to the `changes$` of this and every other handle on the same data. */
   notify(changes: readonly EnvelopeChange[]): void;
+  /** Release resources after in-flight transactions finish and complete `changes$`; never erase data. */
   close(): Promise<void>;
 }
+
+/**
+ * The fixed table and index schema a custom {@link Backend} must store, at {@link ENVELOPE_SCHEMA_VERSION}. It is
+ * deeply frozen and shared with the built-in adapters.
+ */
+export const envelopeTableSchema: Readonly<Record<Table, TableSchema>> = schema;
 
 /** Compare compound keys using IndexedDB's ordering for numbers, strings and array prefixes. */
 export function compareKey(a: Key, b: Key): number {

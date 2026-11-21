@@ -85,6 +85,7 @@ describe("concord exports", () => {
     expect(Object.keys(client.Envelopes).sort()).toEqual([
       "ConcordEnvelopePartition",
       "ConcordEnvelopeStore",
+      "ENVELOPE_SCHEMA_VERSION",
       "EnvelopeConflictError",
       "EnvelopeOperationError",
       "EnvelopeOperationUnknownError",
@@ -94,9 +95,12 @@ describe("concord exports", () => {
       "SqliteEnvelopeDatabase",
       "StaleEnvelopeCursorError",
       "StalePartitionLeaseError",
+      "compareKey",
+      "createEnvelopeDatabase",
       "createIndexedDBEnvelopeDatabaseFactory",
       "createMemoryEnvelopeDatabaseFactory",
       "createSqliteEnvelopeDatabaseFactory",
+      "envelopeTableSchema",
     ]);
     expect(root.Envelopes.createMemoryEnvelopeDatabaseFactory).toBe(
       client.Envelopes.createMemoryEnvelopeDatabaseFactory,

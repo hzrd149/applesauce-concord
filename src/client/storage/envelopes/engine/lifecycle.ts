@@ -6,7 +6,6 @@ import type { Backend, EnvelopeRow, Key, LifecycleRow, Transaction } from "../ba
 import { detachHeld, detachPartitionHolds } from "../budget.ts";
 import {
   type CommunityStorageState,
-  type EnvelopeChange,
   type EnvelopeDatabaseIdentity,
   type EnvelopeScope,
   type Page,
@@ -16,6 +15,7 @@ import {
   StalePartitionLeaseError,
 } from "../database.ts";
 import { binding, collect, pageStart } from "../query.ts";
+import { write } from "./transaction.ts";
 
 /** What every engine operation needs from its owning database handle. */
 export interface EngineContext {
@@ -23,17 +23,6 @@ export interface EngineContext {
   readonly backend: Backend;
   /** Owner-supplied account/community identity, bound into cursors. */
   readonly identity: EnvelopeDatabaseIdentity | undefined;
-}
-
-/** Run a write transaction and notify its changes only after commit. */
-export async function write<T>(
-  backend: Backend,
-  work: (tx: Transaction, changes: EnvelopeChange[]) => Promise<T>,
-): Promise<T> {
-  const changes: EnvelopeChange[] = [];
-  const result = await backend.run(true, (tx) => work(tx, changes));
-  if (changes.length) backend.notify(changes);
-  return result;
 }
 
 const ROOT = "";
@@ -54,6 +43,12 @@ async function root(tx: Transaction): Promise<LifecycleRow | undefined> {
   return await tx.get("lifecycle", [ROOT]);
 }
 
+/**
+ * Resolve the open lifecycle row a scope addresses inside a transaction.
+ *
+ * Returns `undefined` for an unleased scope whose partition is not open in the open community generation, and throws
+ * {@link StalePartitionLeaseError} when an explicit partition or community generation no longer matches.
+ */
 export async function checked(
   tx: Transaction,
   scope: Pick<EnvelopeScope, "partition" | "generation" | "communityGeneration" | "source" | "sources">,
@@ -81,11 +76,16 @@ function checkCommunity(global: LifecycleRow | undefined, generation?: string): 
   }
 }
 
+/** Require that a lease still owns its open generation and return that lifecycle row for mutation. */
 export async function own(tx: Transaction, lease: PartitionLease): Promise<LifecycleRow> {
   if (!lease.generation) throw new StalePartitionLeaseError();
   return (await checked(tx, lease))!;
 }
 
+/**
+ * Advance a partition's content revision (or, with `obligations`, its take-back obligation revision) and persist it,
+ * invalidating cursors that were bound to the previous revision.
+ */
 export async function bump(tx: Transaction, state: LifecycleRow, obligations = false): Promise<void> {
   if (obligations) state.obligationRevision++;
   else state.revision++;

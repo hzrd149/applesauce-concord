@@ -54,6 +54,8 @@ export function createIndexedDBDraftStore(options: ConcordIndexedDBDraftStoreOpt
     const task = (async () => {
       const transaction = (await open()).transaction(store, mode);
       const done = transactionCommitted(transaction);
+      // A failed request aborts the transaction; its rejection is reported by the request, not left unhandled.
+      void done.catch(() => {});
       const result = await requestResult(operation(transaction.objectStore(store)));
       await done;
       return result as T;
