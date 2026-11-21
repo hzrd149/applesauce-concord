@@ -2840,6 +2840,54 @@ describe("ConcordCommunity permissions + granular reads", () => {
     return { community, store, owner, ownerSigner, member, genesis };
   }
 
+  it("can$ turns true when authority settles after a restored community is already live", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const relays = ["wss://fake", "wss://slow"];
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
+    const storage = memoryStorage();
+    const { factory: envelopeDatabaseFactory } = testEnvelopes();
+    const options = { material: genesis.material, signer, pubkey, storage, envelopeDatabaseFactory, relays };
+    const firstStore = new EventStore();
+    const first = new ConcordCommunity({ ...options, pool: fakePool(), eventStore: firstStore });
+    await first.start();
+    for (const rumor of genesis.controlRumors) {
+      await first.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
+    }
+    await settle();
+    first.dispose();
+    await first.drain();
+    firstStore.dispose();
+
+    // One relay holds every read open, so the restored projection is live before the authority barrier settles.
+    const gate = new Subject<NostrEvent>();
+    const pool = fakePool();
+    const fast = pool.relay("wss://fake");
+    (pool as unknown as { relay: unknown }).relay = (url: string) =>
+      url === "wss://slow" ? { ...fast, url, request: () => gate } : fast;
+    const store = new EventStore();
+    const community = new ConcordCommunity({ ...options, pool, eventStore: store });
+    const phases: Array<[string, boolean]> = [];
+    const allowed: boolean[] = [];
+    const subs = [
+      community.phase$.subscribe((phase) => phases.push([phase, community.canDo(PERM.MANAGE_CHANNELS)])),
+      community.can$(PERM.MANAGE_CHANNELS).subscribe((value) => allowed.push(value)),
+    ];
+    try {
+      await community.start();
+      await waitFor(() => community.canDo(PERM.MANAGE_CHANNELS));
+      // phase$ reached live once, before authority; no second live emission announced the barrier settling.
+      expect(phases).toEqual([["idle", true], ["syncing", false], ["live", false]]);
+      expect(allowed).toEqual([true, false, true]);
+      gate.complete();
+    } finally {
+      for (const sub of subs) sub.unsubscribe();
+      community.dispose();
+      await community.drain();
+      store.dispose();
+    }
+  });
+
   it("can$ re-emits when a grant changes the answer", async () => {
     const { community, store, owner, ownerSigner, member, genesis } = await memberCommunity();
 

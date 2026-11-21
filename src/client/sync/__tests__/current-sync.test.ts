@@ -10,7 +10,7 @@ import { createLegacyCommunity, decoded, historicalBaseRotation } from "../../..
 import { foldControl } from "../../../helpers/control.ts";
 import { deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
 import { bindToChannel } from "../../../operations/channel.ts";
-import type { ConcordPlaneSyncCoverage, ConcordSyncPhase, JoinMaterial } from "../../../types.ts";
+import type { ConcordPlaneSyncCoverage, JoinMaterial } from "../../../types.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import { valueStream } from "../../runtime/value-stream.ts";
 import { type CurrentRoutes, CurrentSync } from "../current-sync.ts";
@@ -82,7 +82,6 @@ it("exposes healthy current data and follows owner proof while slow and silent p
     }),
   } as unknown as RelayPool;
   const signers = new StreamSigners();
-  const phase = new BehaviorSubject<ConcordSyncPhase>("idle");
   let material: JoinMaterial = genesis.material;
   const changed = new BehaviorSubject<JoinMaterial>(material);
   let held = keys;
@@ -117,7 +116,6 @@ it("exposes healthy current data and follows owner proof while slow and silent p
     walkInputs: () => ({ self, signer }),
     material$: valueStream(() => material, changed),
     routes: () => routes,
-    phase$: phase,
     startupSigner: () => signer,
     prepare: () => {},
     opened: () => {},

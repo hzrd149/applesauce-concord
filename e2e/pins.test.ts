@@ -705,10 +705,14 @@ describe("ConcordChannel setPins bootstrap", () => {
     const { community, net, store, generalId } = await ownerCommunity();
     try {
       const channel = community.getChannel(generalId)!;
-      // A channel already known from verified Control can be listed before a sync attempt reaches live.
-      community.phase$.next("syncing");
+      // A channel already known from verified Control can be listed before a sync attempt reaches live: fail the
+      // engine, then retry it so a fresh startup is syncing when the call is made.
+      (community as unknown as { currentSync: { fail(): void } }).currentSync.fail();
+      const restart = community.start();
+      expect(community.phase$.value).toBe("syncing");
       const before = net.published.length;
       const error = await rejection(channel.setPins([]));
+      await restart;
       expect(error).toBeInstanceOf(PinListNotReadyError);
       expect((error as PinListNotReadyError).reason).toBe("not-synced");
       expect((error as PinListNotReadyError).channelId).toBe(generalId);

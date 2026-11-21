@@ -50,7 +50,7 @@ import { type PlaneDraft, type PlanePublishOptions, Publisher } from "./runtime/
 import { Ingress } from "./runtime/ingress.ts";
 import { Authority, type AuthorityStateStream, type ConcordCommunityView } from "./state/authority.ts";
 import { KeysCache } from "./state/keys-cache.ts";
-import { type ValueStream, valueStream } from "./runtime/value-stream.ts";
+import { asValueStream, type ValueStream, valueStream } from "./runtime/value-stream.ts";
 import { acceptedControlSources, controlRecords } from "./state/authority-evidence.ts";
 import { type CurrentRoutes, CurrentSync } from "./sync/current-sync.ts";
 import { HistorySync } from "./sync/history-sync.ts";
@@ -346,9 +346,14 @@ export class ConcordCommunity {
   /** The community's members. */
   readonly members$: Observable<Set<string>>;
   /** The community's sync-lifecycle phase (idle → syncing → live; removed/error). */
-  readonly phase$: BehaviorSubject<ConcordSyncPhase> = new BehaviorSubject<ConcordSyncPhase>("idle");
+  readonly phase$: ValueStream<ConcordSyncPhase>;
+  /** {@link phase$} held at `"syncing"` until the startup authority barrier settles; authority-dependent actions
+   *  read this, never UI readiness. */
+  private readonly authorityPhase$: ValueStream<ConcordSyncPhase>;
+  /** The only phase this engine writes itself; every other phase is CurrentSync's. */
+  private readonly removed = new BehaviorSubject(false);
   /** Finite current/history data-read coverage, independent of the current live lifecycle. */
-  readonly syncCoverage$: BehaviorSubject<ReadonlyMap<string, ConcordPlaneSyncCoverage>>;
+  readonly syncCoverage$: ValueStream<ReadonlyMap<string, ConcordPlaneSyncCoverage>>;
   private readonly historySync: "background" | "off";
   private readonly currentSync: CurrentSync;
   private readonly history: HistorySync;
@@ -368,10 +373,12 @@ export class ConcordCommunity {
   private readonly provenRestoredFloors = new Set<string>();
   private unresolvedRestoredFloors = new Map<string, ControlPendingEvidence>();
   private restoreBranchWork?: Promise<void>;
+  private readonly epoch: BehaviorSubject<number>;
   /** The community's current root epoch (bumps on each adopted Refounding). */
-  readonly epoch$: BehaviorSubject<number>;
+  readonly epoch$: ValueStream<number>;
+  private readonly error = new BehaviorSubject<string | null>(null);
   /** The last sync error message, or null. */
-  readonly error$: BehaviorSubject<string | null> = new BehaviorSubject<string | null>(null);
+  readonly error$: ValueStream<string | null> = asValueStream(this.error);
   /** Whether the owner has dissolved the community. */
   readonly dissolved$: Observable<boolean>;
   /** Whether any of the community's relays (plus any configured `extraRelays`) has
@@ -622,7 +629,7 @@ export class ConcordCommunity {
       routes: () => this.currentRoutes(),
       startupSigner: (signal) => historicalSigner(this.rekeySigner, signal),
       prepare: () => {
-        this.error$.next(null);
+        this.error.next(null);
         this.restoreScopedControlFloors();
       },
       opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
@@ -636,7 +643,7 @@ export class ConcordCommunity {
       routeIncoming: (info, event, report, wire) => this.route(info, event, report, true, wire),
       ingestLive: (event) => this.ingestLive(event),
       onLiveError: (cause) => this.syncLog("current live transport incomplete: %O", cause),
-      onStartupError: (cause) => this.error$.next(cause instanceof Error ? cause.message : String(cause)),
+      onStartupError: (cause) => this.error.next(cause instanceof Error ? cause.message : String(cause)),
       onRelayRecovered: () => this.onRelayRecovered(),
       onReadError: (cause) => this.syncLog("current data incomplete: %O", cause),
       onCoverage: () => this.notifyCoverage(),
@@ -667,9 +674,21 @@ export class ConcordCommunity {
           );
         },
       },
-      phase$: this.phase$,
     });
-    this.syncCoverage$ = this.currentSync.coverage$;
+    const phase = (removed: boolean, sync: ConcordSyncPhase): ConcordSyncPhase => removed ? "removed" : sync;
+    const currentSync = this.currentSync;
+    this.phase$ = valueStream(
+      () => phase(this.removed.value, currentSync.phase$.value),
+      combineLatest([this.removed, currentSync.phase$]).pipe(map(([removed, sync]) => phase(removed, sync))),
+    );
+    this.authorityPhase$ = valueStream(
+      () => phase(this.removed.value, currentSync.authorityPhase$.value),
+      combineLatest([this.removed, currentSync.authorityPhase$]).pipe(
+        map(([removed, sync]) => phase(removed, sync)),
+        distinctUntilChanged(),
+      ),
+    );
+    this.syncCoverage$ = asValueStream(this.currentSync.coverage$);
     this.usable$ = this.currentSync.usable$.asObservable();
     this.dataSync = new DataSync(
       sharedSyncScheduler(this.eventStore),
@@ -801,10 +820,11 @@ export class ConcordCommunity {
           ),
         );
       }
-      this.epoch$ = new BehaviorSubject<number>(options.material.root_epoch);
+      this.epoch = new BehaviorSubject<number>(options.material.root_epoch);
+      this.epoch$ = asValueStream(this.epoch);
       // The epoch moves with the installed root coordinate, before any other material$ observer runs.
       this.material$.pipe(distinctUntilChanged(sameMaterialCoordinate), skip(1), takeUntil(this.disposed$))
-        .subscribe((material) => this.epoch$.next(material.root_epoch));
+        .subscribe((material) => this.epoch.next(material.root_epoch));
 
       this.dissolved$ = this.state$.pipe(
         map((s) => s.dissolved),
@@ -1192,9 +1212,10 @@ export class ConcordCommunity {
           },
         },
       });
+      // Banlist and pin duties also re-check their authority-dependent gates whenever authority itself moves.
       const authorityPhase$ = valueStream(
         () => this.authorityPhase(),
-        merge(this.phase$, this.authoritative$).pipe(map(() => this.authorityPhase())),
+        merge(this.authorityPhase$, this.authoritative$).pipe(map(() => this.authorityPhase())),
       );
       this.banlist = new CommunityBanlist({
         authority: this.authority,
@@ -1723,7 +1744,7 @@ export class ConcordCommunity {
 
   /** UI readiness is not permission to run duties or destructively change material. */
   private authorityPhase(): ConcordSyncPhase {
-    return this.currentSync.authorityPhase();
+    return this.authorityPhase$.value;
   }
 
   private get authorityStorageReady(): boolean {
@@ -3327,7 +3348,7 @@ export class ConcordCommunity {
           this.rotation?.replaceLatch(material.root_epoch, hexToBytes(material.community_root));
         } else this.rotation?.latch(material.root_epoch, hexToBytes(material.community_root));
         this.materialFailureReported = false;
-        this.error$.next(null);
+        this.error.next(null);
         if (next.control.signing) this.signers.register([next.control.signing]);
       },
     });
@@ -3351,16 +3372,15 @@ export class ConcordCommunity {
    *  rotation failures only — routine per-candidate rejections go to `rotationDiagnostics$`. */
   private failRotation(cause: unknown): void {
     if (this.disposed) return;
-    this.error$.next(cause instanceof Error ? cause.message : String(cause));
-    this.phase$.next("error");
-    this.currentSync.pause();
+    this.error.next(cause instanceof Error ? cause.message : String(cause));
+    this.currentSync.fail();
   }
 
   /** Preserve committed reads and the original local failure while a candidate
    * remains retryable. Repeated failed notifications emit one bounded diagnostic. */
   private failMaterialTransition(cause: unknown): void {
     if (this.disposed) return;
-    this.error$.next("material transition failed");
+    this.error.next("material transition failed");
     if (this.materialFailureReported) return;
     this.materialFailureReported = true;
     this.rotationDiagnostics.next({
@@ -3392,7 +3412,7 @@ export class ConcordCommunity {
   private handleRemoved(): void {
     const cid = this.communityId;
     this.log("community removed cid=%s", cid.slice(0, 8));
-    this.phase$.next("removed");
+    this.removed.next(true);
     this.dispose();
     const cleanup = () => this.dropPersistence();
     // A client may serialize cleanup with its membership commit and suppress
@@ -3564,7 +3584,8 @@ export class ConcordCommunity {
 
   /** Reactive {@link canDo} — prefer this in a render path. */
   can$(perm: bigint, targetPosition: number | string = 0xffffffff): Observable<boolean> {
-    return combineLatest([this.state$, this.phase$]).pipe(
+    // Authority settling after reads are already live changes only authorityPhase$.
+    return combineLatest([this.state$, this.authorityPhase$]).pipe(
       map(() => this.canDo(perm, targetPosition)),
       distinctUntilChanged(),
     );
@@ -3578,7 +3599,7 @@ export class ConcordCommunity {
    * forget the self-check.
    */
   canModerate$(member: string, perm: bigint): Observable<boolean> {
-    return combineLatest([this.state$, this.phase$]).pipe(
+    return combineLatest([this.state$, this.authorityPhase$]).pipe(
       map(([state]) =>
         !this.currentSync.authorityPending && !this.sealed &&
         member !== this.pubkey && refoundAuthority(state, perm, member)(this.pubkey)

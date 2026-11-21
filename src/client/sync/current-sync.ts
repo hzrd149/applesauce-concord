@@ -3,8 +3,11 @@ import type { ISigner } from "applesauce-signers";
 import {
   asyncScheduler,
   BehaviorSubject,
+  combineLatest,
+  distinctUntilChanged,
   filter,
   firstValueFrom,
+  map,
   ReplaySubject,
   skip,
   Subject,
@@ -22,7 +25,7 @@ import type {
   JoinMaterial,
 } from "../../types.ts";
 import { lookupRelayStatus, StreamSigners } from "../runtime/auth.ts";
-import type { ValueStream } from "../runtime/value-stream.ts";
+import { asValueStream, type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import { sharedSyncScheduler } from "./budget.ts";
 import { DataSync } from "./data-sync.ts";
 import { sameMaterialCoordinate } from "./root-coordinate.ts";
@@ -71,7 +74,6 @@ export interface CurrentSyncOptions {
   /** A still-readable current job superseded by a new coordinate can continue in the history engine. */
   forwardHistory?: (author: string, info: PlaneInfo) => void;
   migration?: CurrentRelayMigration;
-  phase$: BehaviorSubject<ConcordSyncPhase>;
   /** The authority walk may hand off only one predecessor while its next read is open. */
   maxDetachedReads?: number;
 }
@@ -106,6 +108,10 @@ const planeKey = (author: string, info: PlaneInfo): string =>
     info.writerReads?.map(({ address, epoch, convKey, beforeMs }) => [address, epoch, Array.from(convKey), beforeMs]),
     Array.from(info.convKey),
   ]);
+/** The startup lifecycle CurrentSync owns; a community adds its own terminal `"removed"`. */
+export type CurrentSyncPhase = Exclude<ConcordSyncPhase, "removed">;
+const authorityPhase = (phase: CurrentSyncPhase, pending: boolean): CurrentSyncPhase =>
+  pending && phase === "live" ? "syncing" : phase;
 const abortRead = () => new DOMException("Current synchronization stopped", "AbortError");
 const MAX_DATA_WORK = 8;
 const MAX_DATA_REQUESTS = 256;
@@ -127,6 +133,18 @@ export class CurrentSync {
   );
   readonly usable$: BehaviorSubject<boolean> = new BehaviorSubject(false);
   readonly authoritative$: BehaviorSubject<boolean> = new BehaviorSubject(false);
+  readonly #phase = new BehaviorSubject<CurrentSyncPhase>("idle");
+  readonly #pending = new BehaviorSubject(false);
+  /** The startup lifecycle this engine alone writes: idle, syncing, live (reads usable) or error. */
+  readonly phase$: ValueStream<CurrentSyncPhase> = asValueStream(this.#phase);
+  /** {@link phase$}, held at `"syncing"` while the startup authority barrier is still open. */
+  readonly authorityPhase$: ValueStream<CurrentSyncPhase> = valueStream(
+    () => authorityPhase(this.#phase.value, this.#pending.value),
+    combineLatest([this.#phase, this.#pending]).pipe(
+      map(([phase, pending]) => authorityPhase(phase, pending)),
+      distinctUntilChanged(),
+    ),
+  );
   readonly #predecessors = new Set<string>();
   readonly #incomingRekeys = new Subject<DecodedEvent>();
   readonly #detached = new Map<Promise<unknown>, (() => void) | undefined>();
@@ -134,7 +152,6 @@ export class CurrentSync {
   #started = false;
   #readReady = false;
   #projection = false;
-  #pending = false;
   #startup?: Promise<void>;
   #startupReady?: Promise<void>;
   #readiness?: Subscription;
@@ -170,7 +187,7 @@ export class CurrentSync {
     return this.#readReady;
   }
   get authorityPending(): boolean {
-    return this.#pending;
+    return this.#pending.value;
   }
   get projection(): boolean {
     return this.#projection;
@@ -182,8 +199,15 @@ export class CurrentSync {
     return this.#overlap;
   }
 
-  authorityPhase(): ConcordSyncPhase {
-    return this.#pending && this.options.phase$.value === "live" ? "syncing" : this.options.phase$.value;
+  /** A fatal failure outside startup (an unadoptable rotation) ends the engine's lifecycle in `"error"`; a later
+   * {@link start} may retry. */
+  fail(): void {
+    this.#setPhase("error");
+    this.pause();
+  }
+
+  #setPhase(phase: CurrentSyncPhase): void {
+    if (this.#phase.value !== phase) this.#phase.next(phase);
   }
 
   /** Start once (or retry a failed start); resolve on usable projection, settlement or teardown. */
@@ -192,7 +216,7 @@ export class CurrentSync {
     if (!this.#startupReady) {
       const ended = new ReplaySubject<void>(1);
       this.#started = true;
-      this.#pending = true;
+      this.#pending.next(true);
       this.#projection = false;
       this.#startup = Promise.resolve().then(() => this.#walk()).finally(() => {
         this.#startup = undefined;
@@ -204,17 +228,17 @@ export class CurrentSync {
       });
       const ready = firstValueFrom(this.usable$.pipe(filter(Boolean), takeUntil(ended)), { defaultValue: false });
       this.#startupReady = Promise.race([this.#startup, ready]).then(() => undefined);
-      this.options.phase$.next("syncing");
+      this.#setPhase("syncing");
     }
     return this.#startupReady;
   }
 
   markProjection(): void {
-    if (this.#pending) this.#projection = true;
+    if (this.#pending.value) this.#projection = true;
   }
 
   observeProjection(showable: boolean): void {
-    if (!this.#projection || !this.#pending || !showable || this.usable$.value) return;
+    if (!this.#projection || !this.#pending.value || !showable || this.usable$.value) return;
     this.#readiness ??= asyncScheduler.schedule(() => {
       this.#readiness = undefined;
       this.#reportUsable();
@@ -222,7 +246,7 @@ export class CurrentSync {
   }
 
   observeRekey(event: DecodedEvent): void {
-    if (this.#pending && !this.#cancel.signal.aborted) this.#incomingRekeys.next(event);
+    if (this.#pending.value && !this.#cancel.signal.aborted) this.#incomingRekeys.next(event);
   }
 
   retireCurrent(): void {
@@ -233,7 +257,7 @@ export class CurrentSync {
   /** CORD-02 §6, §8: verified metadata sets the protocol list; overlap is session-only. */
   adoptMetadataRelays(relays: string[]): void {
     const migration = this.options.migration;
-    if (!migration || this.#cancel.signal.aborted || this.authorityPhase() !== "live") return;
+    if (!migration || this.#cancel.signal.aborted || this.authorityPhase$.value !== "live") return;
     const material = this.options.material$.value;
     if (sameRelaySet(relays, material.relays)) return;
     this.#migrationNext = { relays: [...relays], metadata: migration.metadataVersion(), material };
@@ -476,7 +500,7 @@ export class CurrentSync {
 
   #reportUsable(): void {
     if (this.#cancel.signal.aborted || !this.#readReady || this.usable$.value) return;
-    if (this.options.phase$.value === "syncing") this.options.phase$.next("live");
+    if (this.#phase.value === "syncing") this.#setPhase("live");
     if (!this.#cancel.signal.aborted) this.usable$.next(true);
   }
 
@@ -544,7 +568,7 @@ export class CurrentSync {
     this.#migrationNext = undefined;
     const previous = migration.protocolRelays();
     const stillCurrent = () =>
-      !this.#cancel.signal.aborted && this.authorityPhase() === "live" &&
+      !this.#cancel.signal.aborted && this.authorityPhase$.value === "live" &&
       sameMaterialCoordinate(material, this.options.material$.value) && metadata === migration.metadataVersion();
     this.#migrationWork = Promise.resolve().then(async () => {
       if (!stillCurrent() || sameRelaySet(relays, this.options.material$.value.relays)) return;
@@ -827,12 +851,9 @@ export class CurrentSync {
           options.onAdopted();
           continue;
         }
-        this.#pending = false;
-        if (this.usable$.value) {
-          // Some existing consumers sample authority on phase emissions. Re-emit
-          // live when the authority barrier settles even if reads were already usable.
-          this.options.phase$.next("live");
-        } else this.#reportUsable();
+        // Clearing the barrier moves authorityPhase$ to live when reads are already usable.
+        this.#pending.next(false);
+        if (!this.usable$.value) this.#reportUsable();
         if (signal.aborted) return;
         this.authoritative$.next(true);
         options.onSettled();
@@ -844,7 +865,7 @@ export class CurrentSync {
       this.#started = false;
       this.pause();
       options.onStartupError(cause);
-      if (!signal.aborted) options.phase$.next("error");
+      if (!signal.aborted) this.#setPhase("error");
     }
   }
 }
