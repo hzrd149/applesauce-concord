@@ -49,8 +49,9 @@
 - Making a private channel public keeps its existing holders' private-era message history without retaining private
   posting keys.
 - Manual `SyncContext` and `ChannelSyncContext` values are now composed from the exported `SyncTransport`,
-  `SyncCancellation`, `PlaneIngress` and `EpochWalkInputs` parts and answer relay AUTH through `signers.onAuthRequired`,
-  so their `onAuthRequired` field is optional and deprecated.
+  `SyncCancellation`, `PlaneIngress` and `EpochWalkInputs` parts, type `signers` as the narrower `SyncSigners` (only
+  `get`, `register` and `onAuthRequired`, so read `addSecretKey` from your own `StreamSigners`) and answer relay AUTH
+  through `signers.onAuthRequired`, making their `onAuthRequired` field optional and deprecated.
 
 ### Fixed
 
