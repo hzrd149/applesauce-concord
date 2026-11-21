@@ -5,8 +5,8 @@ import {
   BehaviorSubject,
   filter,
   firstValueFrom,
-  type Observable,
   ReplaySubject,
+  skip,
   Subject,
   Subscription,
   takeUntil,
@@ -22,6 +22,7 @@ import type {
   JoinMaterial,
 } from "../../types.ts";
 import { lookupRelayStatus, StreamSigners } from "../runtime/auth.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 import { sharedSyncScheduler } from "./budget.ts";
 import { DataSync } from "./data-sync.ts";
 import { sameMaterialCoordinate } from "./root-coordinate.ts";
@@ -45,8 +46,8 @@ export interface CurrentSyncOptions {
   ingress: PlaneIngress;
   /** Authority inputs for the accepted-current walk; built once per authority wave. */
   walkInputs: () => EpochWalkInputs;
-  material: () => JoinMaterial;
-  materialChanged$: Observable<unknown>;
+  /** Committed material; `.value` is the ledger, emissions follow the projection that installed it. */
+  material$: ValueStream<JoinMaterial>;
   routes: () => CurrentRoutes;
   startupSigner: (signal: AbortSignal) => ISigner;
   prepare: () => void;
@@ -233,7 +234,7 @@ export class CurrentSync {
   adoptMetadataRelays(relays: string[]): void {
     const migration = this.options.migration;
     if (!migration || this.#cancel.signal.aborted || this.authorityPhase() !== "live") return;
-    const material = this.options.material();
+    const material = this.options.material$.value;
     if (sameRelaySet(relays, material.relays)) return;
     this.#migrationNext = { relays: [...relays], metadata: migration.metadataVersion(), material };
     this.#pumpMigration();
@@ -544,9 +545,9 @@ export class CurrentSync {
     const previous = migration.protocolRelays();
     const stillCurrent = () =>
       !this.#cancel.signal.aborted && this.authorityPhase() === "live" &&
-      sameMaterialCoordinate(material, this.options.material()) && metadata === migration.metadataVersion();
+      sameMaterialCoordinate(material, this.options.material$.value) && metadata === migration.metadataVersion();
     this.#migrationWork = Promise.resolve().then(async () => {
-      if (!stillCurrent() || sameRelaySet(relays, this.options.material().relays)) return;
+      if (!stillCurrent() || sameRelaySet(relays, this.options.material$.value.relays)) return;
       await migration.adopt(material, relays, stillCurrent, () => {
         for (const relay of previous) this.#addMigrationRelay(this.#overlap, relay);
         for (const relay of relays) {
@@ -652,9 +653,9 @@ export class CurrentSync {
 
   #onCoordinateLost(initial: JoinMaterial, stop: () => void): () => void {
     const check = () => {
-      if (!sameMaterialCoordinate(initial, this.options.material()) || this.#cancel.signal.aborted) stop();
+      if (!sameMaterialCoordinate(initial, this.options.material$.value) || this.#cancel.signal.aborted) stop();
     };
-    const subscription = this.options.materialChanged$.subscribe(check);
+    const subscription = this.options.material$.pipe(skip(1)).subscribe(check);
     this.#cancel.signal.addEventListener("abort", stop, { once: true });
     check();
     return () => {
@@ -665,7 +666,7 @@ export class CurrentSync {
 
   #scopeKey(relays: string[]): string {
     const { owner, owner_salt, community_id, community_root, root_epoch, control_pk, control_root } = this.options
-      .material();
+      .material$.value;
     return JSON.stringify([
       owner,
       owner_salt,
@@ -694,7 +695,7 @@ export class CurrentSync {
         if (this.#detached.size >= (options.maxDetachedReads ?? 4)) {
           throw new Error("Current authority transport capacity exhausted");
         }
-        const initial = options.material();
+        const initial = options.material$.value;
         const signers = new StreamSigners();
         const base = { ...options.transport, ...options.ingress, ...options.walkInputs() };
         base.logger("current authority read epoch=%d targets=%d", initial.root_epoch, base.relays.length);
@@ -705,8 +706,8 @@ export class CurrentSync {
           cancel: () => scope.abort(abortRead()),
         };
         this.#wave = wave;
-        const changed = options.materialChanged$.subscribe(() => {
-          if (!sameMaterialCoordinate(initial, options.material())) wave.cancel();
+        const changed = options.material$.pipe(skip(1)).subscribe(() => {
+          if (!sameMaterialCoordinate(initial, options.material$.value)) wave.cancel();
         });
         const onCancel = (stop: () => void) => {
           signal.addEventListener("abort", stop, { once: true });
@@ -728,7 +729,7 @@ export class CurrentSync {
         let handoff: (() => void) | undefined;
         let retireCurrent: (() => void) | undefined;
         let settleCurrent: Promise<unknown> | undefined;
-        const current = () => context.alive() && sameMaterialCoordinate(initial, options.material());
+        const current = () => context.alive() && sameMaterialCoordinate(initial, options.material$.value);
         const read = syncAuthorityEpoch(context, initial, undefined, {
           transportScheduler: sharedSyncScheduler(base.eventStore),
           resolveControlEvidence: (pending) => options.resolveControl(initial, pending),

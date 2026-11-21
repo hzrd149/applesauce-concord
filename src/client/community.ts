@@ -14,6 +14,7 @@ import {
   type Observable,
   ReplaySubject,
   shareReplay,
+  skip,
   startWith,
   Subject,
   type Subscription,
@@ -48,6 +49,8 @@ import {
 import { type PlaneDraft, type PlanePublishOptions, Publisher } from "./runtime/publisher.ts";
 import { Ingress } from "./runtime/ingress.ts";
 import { Authority, type AuthorityStateStream, type ConcordCommunityView } from "./state/authority.ts";
+import { KeysCache } from "./state/keys-cache.ts";
+import { type ValueStream, valueStream } from "./runtime/value-stream.ts";
 import { acceptedControlSources, controlRecords } from "./state/authority-evidence.ts";
 import { type CurrentRoutes, CurrentSync } from "./sync/current-sync.ts";
 import { HistorySync } from "./sync/history-sync.ts";
@@ -478,10 +481,13 @@ export class ConcordCommunity {
    *  is never touched. */
   private readonly extras: ExtraRelays;
 
-  /** The current key state; rolled forward on a Refounding. */
-  private keys: ConcordKeys;
-  /** Emits on material changes, including channel-key deliveries and folded relay adoption. */
-  private readonly materialChanged$ = new Subject<void>();
+  /** The single writer of the composed key view; see {@link KeysCache} for its deliberately lagging update points. */
+  private readonly keyCache: KeysCache;
+  /** Installed material, announced once its authority projection has been published (see {@link bindAuthority}). */
+  private readonly materialInstalls: BehaviorSubject<JoinMaterial>;
+  /** Committed material, including channel-key deliveries and folded relay adoption. `.value` reads the ledger; an
+   *  emission follows the projection that installed it, after the epoch and before sync's coordinate checks. */
+  private readonly material$: ValueStream<JoinMaterial>;
   /** Pin reads and the explicit replacement write (CORD-04 §7). */
   private readonly pinning: CommunityPins;
   /** Expired-Chat purge and the CORD-08 §4 timer change (CORD-08 §3). */
@@ -572,6 +578,8 @@ export class ConcordCommunity {
     // diagnostic paths. Preventing transient AUTH from entering fatal UI state
     // is stronger than latching it here and trying to clear it later.
     this.signers = new StreamSigners();
+    this.materialInstalls = new BehaviorSubject(options.material);
+    this.material$ = valueStream(() => this.material, this.materialInstalls.asObservable());
     this.publisher = new Publisher({
       pool: this.pool,
       signer: this.signer,
@@ -610,8 +618,7 @@ export class ConcordCommunity {
       transport: this.syncTransport,
       ingress: this.planeIngress,
       walkInputs: () => this.epochWalkInputs(),
-      material: () => this.material,
-      materialChanged$: this.materialChanged$,
+      material$: this.material$,
       routes: () => this.currentRoutes(),
       startupSigner: (signal) => historicalSigner(this.rekeySigner, signal),
       prepare: () => {
@@ -620,7 +627,7 @@ export class ConcordCommunity {
       },
       opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
       onKeys: (keys) => {
-        this.keys = deriveConcordKeys(this.material, this.state$.value.channels, keys);
+        this.keyCache.advance(this.material, this.state$.value.channels, { prior: keys });
       },
       resolveControl: (material, pending) => this.resolveControlDependencies(material, pending),
       onEpoch: (epoch, initial, fastOwner) => this.installStartupEpoch(epoch, initial, fastOwner),
@@ -777,7 +784,7 @@ export class ConcordCommunity {
     // release this subscription only: the rest of the instance may be uninitialized.
     this.extras = new ExtraRelays(options.extraRelays);
     try {
-      this.keys = deriveConcordKeys(options.material, []);
+      this.keyCache = new KeysCache(options.material);
       this.authority = new Authority(this.ledger.current);
       this.state$ = this.authority.state$;
       this.membership = new MembershipProjections(this.membershipAuthority(this.state$.value));
@@ -795,6 +802,9 @@ export class ConcordCommunity {
         );
       }
       this.epoch$ = new BehaviorSubject<number>(options.material.root_epoch);
+      // The epoch moves with the installed root coordinate, before any other material$ observer runs.
+      this.material$.pipe(distinctUntilChanged(sameMaterialCoordinate), skip(1), takeUntil(this.disposed$))
+        .subscribe((material) => this.epoch$.next(material.root_epoch));
 
       this.dissolved$ = this.state$.pipe(
         map((s) => s.dissolved),
@@ -831,12 +841,8 @@ export class ConcordCommunity {
         distinctUntilChanged((before, after) => sameSet(before, after)),
       );
 
-      // The epoch covers a Refounding's new relay set; materialChanged$ covers other material writes.
-      this.relays$ = combineLatest([
-        this.extras.relays$,
-        this.epoch$,
-        this.materialChanged$.pipe(startWith(undefined)),
-      ]).pipe(
+      // The epoch covers a Refounding's new relay set; material$ covers other material writes.
+      this.relays$ = combineLatest([this.extras.relays$, this.epoch$, this.material$]).pipe(
         map(() => this.transport()),
         distinctUntilChanged(sameRelaySet),
         takeUntil(this.disposed$),
@@ -888,7 +894,7 @@ export class ConcordCommunity {
         signals: this.signals,
         writers: { forPrivateChannel: (id) => this.writers.forPrivateChannel(id) },
         installMaterial: (material, install) => {
-          this.keys = deriveConcordKeys(material, this.state$.value.channels, this.keys);
+          this.keyCache.advance(material, this.state$.value.channels);
           install();
         },
         storageEffects: {
@@ -1387,6 +1393,11 @@ export class ConcordCommunity {
     return this.ledger.current.material;
   }
 
+  /** The composed key view last committed to {@link keyCache}. */
+  private get keys(): ConcordKeys {
+    return this.keyCache.current;
+  }
+
   /** The ledger is the only material writer; the cached keys are a derived view. */
   private async proposeMaterial(
     initial: JoinMaterial,
@@ -1419,10 +1430,10 @@ export class ConcordCommunity {
           staged: {
             correctionState: options.correctionState,
             install: (actual) => {
-              const exposed = actual === installed && options.channels
-                ? next
-                : deriveConcordKeys(actual, options.channels ?? this.state$.value.channels, options.prior ?? this.keys);
-              this.keys = exposed;
+              const exposed = this.keyCache.advance(actual, options.channels ?? this.state$.value.channels, {
+                prior: options.prior,
+                derived: options.channels ? next : undefined,
+              });
               options.install?.(exposed);
             },
           },
@@ -1539,7 +1550,6 @@ export class ConcordCommunity {
   resumeAfterStorageCleanup(): void {
     if (!this.disposed) {
       this.privateChannelHost.resumeAfterCleanup();
-      this.materialChanged$.next();
     }
   }
 
@@ -1894,7 +1904,8 @@ export class ConcordCommunity {
   }
 
   private onAuthorityCoordinateLost(material: JoinMaterial, cancel: () => void): () => void {
-    const changed = this.materialChanged$.subscribe(() => {
+    // The explicit check below covers the current value; react only to later installs.
+    const changed = this.material$.pipe(skip(1)).subscribe(() => {
       if (!sameMaterialCoordinate(material, this.material)) cancel();
     });
     const disposed = this.syncCancelled.subscribe(cancel);
@@ -2454,7 +2465,6 @@ export class ConcordCommunity {
         this.writers.notifyWriterBackstop(channel.channel_id);
       }
     });
-    let previousMaterial = this.authority.current.material;
     let previousSigning = Boolean(this.authority.current.baseKeys.control.signing);
     this.view$.pipe(
       distinctUntilChanged((previous, next) => previous.material === next.material),
@@ -2463,13 +2473,11 @@ export class ConcordCommunity {
       if (!active()) return;
       this.installChannelCutoffs();
       if (revision === 0) return;
-      const rootChanged = !sameMaterialCoordinate(previousMaterial, material);
       const gainedSigning = !previousSigning && Boolean(baseKeys.control.signing);
-      previousMaterial = material;
       previousSigning = Boolean(baseKeys.control.signing);
       onMaterialInstalled?.(material);
-      if (rootChanged) this.epoch$.next(material.root_epoch);
-      this.materialChanged$.next();
+      // Announce only now: the projection is published and the installer has run.
+      this.materialInstalls.next(material);
       if (gainedSigning) this.currentSync.refresh();
     });
     projection$.pipe(filter((state) => Boolean(state.everyone))).subscribe((state) => {
@@ -3164,7 +3172,7 @@ export class ConcordCommunity {
 
   private reconcileLive(channels: CommunityState["channels"]): void {
     if (this.disposed || this.sealed || !this.currentSync.readReady) return;
-    this.keys = deriveConcordKeys(this.material, channels, this.keys);
+    this.keyCache.advance(this.material, channels);
     this.reconcilePrivateChannels(channels, this.authorityPhase() !== "live");
     this.currentSync.refresh();
   }

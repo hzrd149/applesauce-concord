@@ -4,7 +4,7 @@ import {
   distinctUntilChanged,
   filter,
   map,
-  Observable,
+  type Observable,
   observeOn,
   queueScheduler,
   shareReplay,
@@ -21,6 +21,7 @@ import type { Envelope } from "../storage/envelopes/database.ts";
 import { sourceKey } from "../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopeStore, EnvelopeEvidenceView, EnvelopeResidentBudget } from "../storage/envelopes/store.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
+import { asValueStream, deriveValueStream, type ValueStream } from "../runtime/value-stream.ts";
 import {
   acceptedControlSources,
   controlRecords,
@@ -47,12 +48,7 @@ export interface ConcordCommunityView {
 }
 
 /** Read-only observable with synchronous access to the same folded state. */
-export interface AuthorityStateStream extends Observable<CommunityState> {
-  /** Most recent folded projection. */
-  readonly value: CommunityState;
-  /** Read the same projection synchronously. */
-  getValue(): CommunityState;
-}
+export type AuthorityStateStream = ValueStream<CommunityState>;
 
 /** Bind the committed material ledger and bounded authority models. */
 interface AuthorityOptions<S> {
@@ -68,18 +64,6 @@ interface AuthorityOptions<S> {
   stagedState?(snapshot: MaterialSnapshot<S>): CommunityState | undefined;
   priorKeys?(): ConcordKeys;
   operational$: Observable<boolean>;
-}
-
-class StateStream extends Observable<CommunityState> implements AuthorityStateStream {
-  constructor(private read: () => CommunityState, changes$: Observable<CommunityState>) {
-    super((subscriber) => changes$.subscribe(subscriber));
-  }
-  get value(): CommunityState {
-    return this.read();
-  }
-  getValue(): CommunityState {
-    return this.value;
-  }
 }
 
 function initialState(material: JoinMaterial): CommunityState {
@@ -120,7 +104,7 @@ export class Authority {
   private durableControl: Envelope[] = [];
 
   /** The latest coherent revision, including a provisional first emission. */
-  readonly view$: Observable<ConcordCommunityView>;
+  readonly view$: ValueStream<ConcordCommunityView>;
   readonly state$: AuthorityStateStream;
   readonly hydration$: Observable<boolean> = this.storageReady.asObservable();
   readonly authority$: Observable<boolean> = this.authorityReady.asObservable();
@@ -137,11 +121,8 @@ export class Authority {
       state: initialState(material),
       planes: deriveChannelPlanes(material, []),
     });
-    this.view$ = this.subject.asObservable();
-    this.state$ = new StateStream(
-      () => this.current.state,
-      this.view$.pipe(map(({ state }) => state), distinctUntilChanged()),
-    );
+    this.view$ = asValueStream(this.subject);
+    this.state$ = deriveValueStream(this.view$, ({ state }) => state);
   }
 
   get current(): ConcordCommunityView {

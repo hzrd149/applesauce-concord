@@ -30,6 +30,7 @@ import { liveFixture, signedPlaneFixture, testEnvelopes } from "../../../../e2e/
 import { PendingRefoundingStore } from "../pending-refounding-store.ts";
 import { CommunityBanlist } from "../banlist-wiring.ts";
 import { RefoundingActivity } from "../refounding-activity.ts";
+import { valueStream } from "../../runtime/value-stream.ts";
 import { deriveBaseKeys, deriveChannelPlanes } from "../../../helpers/keys.ts";
 
 import { settle } from "../../__tests__/settle.ts";
@@ -417,7 +418,7 @@ export function useDutyClock(community: ConcordCommunity): { clock: ManualClock;
       get current() {
         return view();
       },
-      view$: community.state$.pipe(map(view)),
+      view$: valueStream(view, community.state$.pipe(map(view))),
       controlEvidenceReady: true,
     },
     phase: { current: () => community.phase$.value, changes$: community.phase$ },

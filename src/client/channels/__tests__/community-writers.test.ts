@@ -9,6 +9,7 @@ import { giftWrap } from "../../../operations/gift-wrap.ts";
 import { logger } from "../../../logger.ts";
 import { type CommunityState, PERM } from "../../../types.ts";
 import { MaterialLedger } from "../../runtime/material-ledger.ts";
+import { valueStream } from "../../runtime/value-stream.ts";
 import { MembershipProjections } from "../../state/membership-projections.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
 import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
@@ -68,6 +69,13 @@ async function fixture() {
     relayUrls: () => [],
     reread: () => EMPTY,
   });
+  const currentView = () => ({
+    material,
+    state,
+    revision: 0,
+    baseKeys: ledger.current.baseKeys,
+    planes: deriveChannelPlanes(material, channels),
+  });
   const writers: CommunityWriters = new CommunityWriters({
     pubkey,
     signer,
@@ -78,15 +86,9 @@ async function fixture() {
     signers: { register: neverExpected },
     publisher: { sendUnchanged: neverExpected },
     authority: {
-      view$: EMPTY,
+      view$: valueStream(currentView, EMPTY),
       get current() {
-        return {
-          material,
-          state,
-          revision: 0,
-          baseKeys: ledger.current.baseKeys,
-          planes: deriveChannelPlanes(material, channels),
-        };
+        return currentView();
       },
     },
     ledger,

@@ -673,7 +673,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     // accessible:false value — proving the grant alone is the sole trigger.
     expect(await community.receiveChannelKeys([key])).toBe(true);
 
-    // channels$ reacted to the grant alone, driven by materialChanged$.
+    // channels$ reacted to the grant alone, driven by the projection that installed the key.
     expect(views.at(-1)).toBe(true);
     expect(views.length).toBeGreaterThan(1);
 
@@ -4913,8 +4913,12 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
     // after buildChannelRekey has captured its `material` argument (protecting
     // the wraps' actual seal address) but before rotateChannel's post-build code
     // re-reads `this.material`.
+    type Keys = { material: Record<string, unknown> } & Record<string, unknown>;
     const keysAccess = community as unknown as {
-      keys: { material: Record<string, unknown> } & Record<string, unknown>;
+      keyCache: {
+        current: Keys;
+        advance(material: unknown, channels: unknown[], options: { derived: Keys }): unknown;
+      };
     };
     let mutated = false;
     const originalEncrypt = signer.nip44!.encrypt.bind(signer.nip44);
@@ -4922,8 +4926,9 @@ describe("ConcordCommunity publish-answerability oracle — T-15-10 (15-05 Task 
       if (!mutated) {
         mutated = true;
         const differentRoot = bytesToHex(generateSecretKey());
-        const priorKeys = keysAccess.keys;
-        keysAccess.keys = { ...priorKeys, material: { ...priorKeys.material, community_root: differentRoot } };
+        const priorKeys = keysAccess.keyCache.current;
+        const material = { ...priorKeys.material, community_root: differentRoot };
+        keysAccess.keyCache.advance(material, [], { derived: { ...priorKeys, material } });
       }
       return originalEncrypt(pk, plain);
     });

@@ -12,6 +12,7 @@ import { deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
 import { bindToChannel } from "../../../operations/channel.ts";
 import type { ConcordPlaneSyncCoverage, ConcordSyncPhase, JoinMaterial } from "../../../types.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
+import { valueStream } from "../../runtime/value-stream.ts";
 import { type CurrentRoutes, CurrentSync } from "../current-sync.ts";
 
 it("exposes healthy current data and follows owner proof while slow and silent peers remain unsettled", async () => {
@@ -81,9 +82,9 @@ it("exposes healthy current data and follows owner proof while slow and silent p
     }),
   } as unknown as RelayPool;
   const signers = new StreamSigners();
-  const changed = new Subject<void>();
   const phase = new BehaviorSubject<ConcordSyncPhase>("idle");
   let material: JoinMaterial = genesis.material;
+  const changed = new BehaviorSubject<JoinMaterial>(material);
   let held = keys;
   const adopted = new Subject<boolean>();
   let ownerProof = false;
@@ -114,8 +115,7 @@ it("exposes healthy current data and follows owner proof while slow and silent p
       },
     },
     walkInputs: () => ({ self, signer }),
-    material: () => material,
-    materialChanged$: changed,
+    material$: valueStream(() => material, changed),
     routes: () => routes,
     phase$: phase,
     startupSigner: () => signer,
@@ -127,7 +127,7 @@ it("exposes healthy current data and follows owner proof while slow and silent p
       if (result.transition !== "adopt" || !result.adoptedMaterial) return "settled";
       material = result.adoptedMaterial;
       held = deriveConcordKeys(material, state.channels, held);
-      changed.next();
+      changed.next(material);
       routes = { ...routes, live: [held.control.pk, channel.pk] };
       ownerProof = fastOwner;
       return "adopted";
