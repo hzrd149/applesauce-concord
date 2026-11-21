@@ -1,6 +1,7 @@
 import { type Observable, Subject } from "rxjs";
 import type { ConcordSQLiteDatabase, ConcordSQLiteValue } from "../../drafts/sqlite/store.ts";
 import { type Backend, type Key, type Rows, schema, type Table, type Transaction } from "../backend.ts";
+import { ChangeFanout, type ChangeFanoutMember } from "../change-fanout.ts";
 import { type EnvelopeChange, type EnvelopeDatabaseIdentity, EnvelopeOperationUnknownError } from "../database.ts";
 import { decodeKey, encodeKey, prefixEnd } from "./keys.ts";
 
@@ -24,12 +25,12 @@ interface Layout {
 interface Lane {
   tail: Promise<void>;
   pending: number;
-  listeners: Set<Subject<EnvelopeChange>>;
 }
 
 // Queue same-realm handles for a logical database. A sync driver must not block the JS thread waiting for a lock
 // owned by a transaction whose next statement also needs that thread. SQLite locks still fence independent clients.
-const lanes = new Map<string, Lane>();
+// The lane lives exactly as long as its change fan-out group.
+const lanes = new ChangeFanout<Lane>(() => ({ tail: Promise.resolve(), pending: 0 }));
 const claims = new WeakMap<ConcordSQLiteDatabase, { lane: Lane; count: number }>();
 const quarantined = new WeakSet<ConcordSQLiteDatabase>();
 
@@ -92,7 +93,7 @@ export class SqliteEnvelopeBackend implements Backend {
   readonly changes$: Observable<EnvelopeChange>;
   private readonly changes = new Subject<EnvelopeChange>();
   private readonly layouts: Map<Table, Layout>;
-  private readonly laneKey: string;
+  private readonly member: ChangeFanoutMember<Lane>;
   private readonly lane: Lane;
   private readonly identityTable: string;
   private ready = false;
@@ -110,10 +111,8 @@ export class SqliteEnvelopeBackend implements Backend {
     prefix = prefix.toLowerCase();
     this.layouts = createLayouts(prefix);
     this.identityTable = `${prefix}envelope_identity`;
-    this.laneKey = JSON.stringify([prefix, identity.accountPubkey, identity.communityId]);
-    this.lane = lanes.get(this.laneKey) ?? { tail: Promise.resolve(), pending: 0, listeners: new Set() };
-    lanes.set(this.laneKey, this.lane);
-    this.lane.listeners.add(this.changes);
+    this.member = lanes.join(JSON.stringify([prefix, identity.accountPubkey, identity.communityId]), this.changes);
+    this.lane = this.member.shared;
     this.changes$ = this.changes.asObservable();
   }
 
@@ -156,16 +155,13 @@ export class SqliteEnvelopeBackend implements Backend {
   }
 
   notify(changes: readonly EnvelopeChange[]): void {
-    for (const change of changes) {
-      for (const listener of this.lane.listeners) listener.next(change);
-    }
+    this.member.publish(changes);
   }
 
   close(): Promise<void> {
     return this.closing ??= this.pending.then(() => {
-      this.lane.listeners.delete(this.changes);
+      this.member.leave();
       this.changes.complete();
-      if (this.lane.listeners.size === 0) lanes.delete(this.laneKey);
       if (this.connection) {
         const claim = claims.get(this.connection)!;
         if (--claim.count === 0) claims.delete(this.connection);

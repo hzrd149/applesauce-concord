@@ -1,47 +1,37 @@
+import {
+  deleteDatabase as deleteIndexedDB,
+  openDatabase as openIndexedDB,
+  transactionCommitted,
+} from "../../indexeddb.ts";
+
 /** Opens a private media database without accessing IndexedDB at module evaluation time. */
-export function openDatabase(name: string, registry = false): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(name, 1);
-    let failed = false;
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (registry) {
-        db.createObjectStore("partitions", { keyPath: "name" });
-        db.createObjectStore("pending", { keyPath: "key" });
-      } else {
-        db.createObjectStore("records", { keyPath: "key" }).createIndex("access", "access");
-        db.createObjectStore("metadata");
-      }
-    };
-    request.onblocked = () => {
-      failed = true;
-      reject(new Error("Media database open blocked"));
-    };
-    request.onerror = () => reject(request.error ?? new Error("Media database open failed"));
-    request.onsuccess = () => {
-      if (failed) request.result.close();
-      else resolve(request.result);
-    };
+export async function openDatabase(name: string, registry = false): Promise<IDBDatabase> {
+  // Media opens are not cached: a blocked open rejects promptly and the owner's next operation retries.
+  return await openIndexedDB(name, 1, (db) => {
+    if (registry) {
+      db.createObjectStore("partitions", { keyPath: "name" });
+      db.createObjectStore("pending", { keyPath: "key" });
+    } else {
+      db.createObjectStore("records", { keyPath: "key" }).createIndex("access", "access");
+      db.createObjectStore("metadata");
+    }
+  }, {
+    onBlocked: () => new Error("Media database open blocked"),
+    failed: () => new Error("Media database open failed"),
   });
 }
 
 /** Deletes a database, rejecting promptly when another connection blocks erasure. */
 export function deleteDatabase(name: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.deleteDatabase(name);
-    request.onsuccess = () => resolve();
-    request.onerror = () => reject(request.error ?? new Error("Media database deletion failed"));
-    request.onblocked = () => reject(new Error("Media database deletion blocked"));
+  return deleteIndexedDB(name, {
+    blocked: () => new Error("Media database deletion blocked"),
+    failed: () => new Error("Media database deletion failed"),
   });
 }
 
 /** Resolves only after all writes in a transaction have committed. */
 export function transactionDone(transaction: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve();
-    transaction.onabort = () => reject(transaction.error ?? new Error("Media transaction aborted"));
-    transaction.onerror = () => {/* The abort handler observes the final transaction failure. */};
-  });
+  return transactionCommitted(transaction, () => new Error("Media transaction aborted"));
 }
 
 interface CiphertextRecord {

@@ -3019,7 +3019,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["EXP-06.purge-wins"],
     sites: [
       {
-        file: "client/storage/envelopes/implementation.ts",
+        file: "client/storage/envelopes/engine/rows.ts",
         find: '  await tx.delete("envelopes", [partition, id]);',
         replace: '  if (row.value.rumor.kind !== 3302) await tx.delete("envelopes", [partition, id]);',
       },
