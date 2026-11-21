@@ -90,10 +90,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-01.dirty-reflects-relay-copy",
     verdict: "killed",
     mutation: "list-dirty-flag-not-cleared",
-    digest: "3f162b0754c7cc03aa5ca54cdaff4ba04a5ff5ec98b220e58d81989f3a7856e0",
+    digest: "9a92e930c62c7f407c4eb2ec92fafa6c551f97f1b5e7b3c56bfa9e17d1dc9659",
     failing:
       "Community List lane regressions (D-31, REVIEW-FOCUSED-2) > communityListDirty$ returns to false after a held save across three fragments is released",
-    sweptAt: "024cf60f5b1277f69a47e7154a09b9d1d9949440",
+    sweptAt: "a559a8d488bcbe506dfd906e470354f7004c19d0",
   },
   {
     row: "LIST-01.held-write-release",
