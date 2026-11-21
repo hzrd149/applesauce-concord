@@ -105,6 +105,9 @@ Good to know:
 
 ## Client observables
 
+`communities$`, `phase$`, `communityListDirty$` and `directInvites$` are read-only `ValueStream`s: subscribe for changes
+or read `.value` for the latest one. Only the client writes them.
+
 - `communities$`: the folded state of every running community (plain snapshots, not engines).
 - `phase$`: `"idle"`, `"starting"` or `"ready"`.
 - `status$`: phase plus aggregated syncing, live and connected flags across all communities.
@@ -183,6 +186,8 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `getChannel(id)`: a stable handle for a listed channel, with bounded message windows and live-only signals.
 
 ### Status
+
+`phase$`, `epoch$`, `error$` and `syncCoverage$` are read-only `ValueStream`s: subscribe, or read `.value`.
 
 - `phase$`: `"idle"`, `"syncing"`, `"live"`, `"removed"` (a Refounding excluded you) or `"error"`.
 - `epoch$`: the current epoch; it goes up with each Refounding.

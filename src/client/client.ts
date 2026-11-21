@@ -52,6 +52,7 @@ import type { ISigner } from "applesauce-signers";
 
 import { logger } from "../logger.ts";
 import { createUserAuthHandler } from "./runtime/auth.ts";
+import { asValueStream, type ValueStream } from "./runtime/value-stream.ts";
 import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
 import type { ConcordUploader } from "./storage/media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
@@ -256,21 +257,20 @@ export class ConcordClient {
    *  in the constructor and reused at every community-list publish trace/
    *  dual-emit site — never re-`.extend()`d per call. */
   private readonly publishLog: Debugger;
+  private readonly communitiesState = new BehaviorSubject<CommunityState[]>([]);
   /** Every joined community's current folded state. */
-  readonly communities$: BehaviorSubject<CommunityState[]> = new BehaviorSubject<CommunityState[]>([]);
+  readonly communities$: ValueStream<CommunityState[]> = asValueStream(this.communitiesState);
+  private readonly phaseState = new BehaviorSubject<ConcordClientStatus["phase"]>("idle");
   /** `"idle"` before `start()`, `"starting"` during startup, `"ready"` afterward. */
-  readonly phase$: BehaviorSubject<ConcordClientStatus["phase"]> = new BehaviorSubject<ConcordClientStatus["phase"]>(
-    "idle",
-  );
+  readonly phase$: ValueStream<ConcordClientStatus["phase"]> = asValueStream(this.phaseState);
   /** A flat snapshot of the manager's status (lifecycle + aggregate sync/connection
    *  across every joined community), for UI to react to as one value. */
   readonly status$: Observable<ConcordClientStatus>;
+  private readonly directInvitesState = new BehaviorSubject<ConcordDirectInvites>(EMPTY_DIRECT_INVITES);
   /** The user's CORD-05 §6 Direct Invites, empty until {@link start} and after {@link stop}: locked invites waiting to
    *  be unlocked, decrypted valid invites and the dismissed ids. Decrypted channel grants for joined communities are
    *  applied automatically; joining a new community is left to the app ({@link joinByBundle}). */
-  readonly directInvites$: BehaviorSubject<ConcordDirectInvites> = new BehaviorSubject<ConcordDirectInvites>(
-    EMPTY_DIRECT_INVITES,
-  );
+  readonly directInvites$: ValueStream<ConcordDirectInvites> = asValueStream(this.directInvitesState);
   /** The user's public invite-link manager (private kind-13303 list + community invite creation). */
   readonly invites: ConcordInviteManager;
 
@@ -395,6 +395,7 @@ export class ConcordClient {
   private observedCommunityListId?: string;
   /** An explicit or opted-in save deferred by unread remote material, scoped to its lifecycle. */
   private deferredCommunityListSaveLifecycle?: number;
+  private readonly listDirtyState = new BehaviorSubject<boolean>(false);
   /** True when the in-memory community list has diverged from the copy we last saved to nostr —
    *  an epoch caught up during sync, or a refounding removal. UI can subscribe to show an
    *  "unpublished changes" indicator, and the opt-in auto-save debounces off it. Set by
@@ -402,7 +403,7 @@ export class ConcordClient {
    *  Explicit join/leave/create request publication immediately; a selected unread edition
    *  defers it until reconciliation completes. The sync-time flush is opt-in via
    *  {@link ConcordClientOptions.autoSaveCommunityList}. */
-  readonly communityListDirty$: BehaviorSubject<boolean> = new BehaviorSubject<boolean>(false);
+  readonly communityListDirty$: ValueStream<boolean> = asValueStream(this.listDirtyState);
   /** The debounced auto-save subscription over {@link communityListDirty$}, live only while
    *  {@link autoSaveCommunityList} is on (created after hydration in {@link start}). */
   private autoSaveSub?: Subscription;
@@ -431,7 +432,7 @@ export class ConcordClient {
     published: () => this.publishedListFingerprint,
     markPublished: (fingerprint) => {
       this.publishedListFingerprint = fingerprint;
-      this.communityListDirty$.next(false);
+      this.listDirtyState.next(false);
     },
     settled: () => this.communityListMutationTail,
     deferred: () => this.deferCommunityListSave(),
@@ -443,7 +444,7 @@ export class ConcordClient {
       return () => this.listPublicationInvalidators.delete(retire);
     },
     retire: () => this.invalidateCommunityListPublication(),
-    flagHeld: () => this.communityListDirty$.value || this.communityListDirty$.next(true),
+    flagHeld: () => this.listDirtyState.value || this.listDirtyState.next(true),
   };
 
   /** Wires up shared infrastructure and derives the sub-loggers once. No relay or storage
@@ -632,7 +633,7 @@ export class ConcordClient {
     const live = (): boolean => this.started && lifecycle === this.listLifecycle;
     this.invalidateCommunityListPublication();
     this.observedCommunityListId = undefined;
-    this.phase$.next("starting");
+    this.phaseState.next("starting");
     this.log("start requested");
     const pubkey = await this.signer.getPublicKey();
     if (!live()) return;
@@ -700,7 +701,7 @@ export class ConcordClient {
     // read duty does the same when it completes the read later.
     if (this.autoSaveCommunityList) this.startAutoSave();
     if (this.heldSaveDue()) void lane.save(); // D-15/D-26: false until this lifecycle's read is recorded
-    this.phase$.next("ready");
+    this.phaseState.next("ready");
     this.log("start complete communities=%d", this.communities.size);
   }
 
@@ -732,7 +733,7 @@ export class ConcordClient {
     this.directInviteSub = undefined;
     this.handledInvites.clear();
     if (this.ownsReceiver) this.receiver?.stop();
-    this.directInvites$.next(EMPTY_DIRECT_INVITES);
+    this.directInvitesState.next(EMPTY_DIRECT_INVITES);
     this.autoSaveSub?.unsubscribe();
     this.autoSaveSub = undefined;
     this.invites.stop();
@@ -741,9 +742,9 @@ export class ConcordClient {
     this.purgeSchedules.detachAll();
     for (const community of this.communities.values()) this.retireStorage(community);
     this.communities.clear();
-    this.communities$.next([]);
-    this.communityListDirty$.next(false);
-    this.phase$.next("idle");
+    this.communitiesState.next([]);
+    this.listDirtyState.next(false);
+    this.phaseState.next("idle");
   }
 
   /** Releases every engine's subscription to the app-supplied `extraRelays`
@@ -904,7 +905,7 @@ export class ConcordClient {
           all: inbox.all.map(cast),
           dismissed: inbox.dismissed,
         };
-        this.directInvites$.next(directInvites);
+        this.directInvitesState.next(directInvites);
         for (const invite of directInvites.invites) this.onDirectInvite(invite);
       });
 
@@ -1814,7 +1815,7 @@ export class ConcordClient {
 
   /** Re-emits the aggregate community snapshot from each engine's current state. */
   private emitCommunities(): void {
-    this.communities$.next([...this.communities.values()].map((c) => c.state$.value));
+    this.communitiesState.next([...this.communities.values()].map((c) => c.state$.value));
   }
 
   /** Re-post a community's live invite bundles after a Refounding (CORD-05 §2). The
@@ -1930,7 +1931,7 @@ export class ConcordClient {
             mergeCommunities([], communities),
             mergeCommunityTombstones([], cast.tombstones ?? []),
           );
-          this.communityListDirty$.next(this.communityListFingerprint() !== this.publishedListFingerprint);
+          this.listDirtyState.next(this.communityListFingerprint() !== this.publishedListFingerprint);
           this.signalListHydrated?.(); // release start()'s pre-auto-save wait now the relay copy is merged
         });
         void transaction.then(async () => {
@@ -1990,7 +1991,7 @@ export class ConcordClient {
           mergeCommunities([], remote.entries),
           mergeCommunityTombstones([], remote.tombstones),
         );
-        this.communityListDirty$.next(this.communityListFingerprint() !== this.publishedListFingerprint);
+        this.listDirtyState.next(this.communityListFingerprint() !== this.publishedListFingerprint);
       }
     }, false);
     if (live()) await this.reconcileCommunities();
@@ -2100,7 +2101,7 @@ export class ConcordClient {
    *  removal). Emitting on each change resets the auto-save debounce so a burst of adoptions
    *  collapses into one save; UI subscribers see the "unpublished changes" state. */
   private markCommunityListDirty(): void {
-    this.communityListDirty$.next(true);
+    this.listDirtyState.next(true);
   }
 
   /** Wire the opt-in debounced flush: whenever the list is dirty, publish once after the changes

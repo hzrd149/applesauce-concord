@@ -143,6 +143,8 @@ export type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 export type { ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";
 /** Typed background failures reported on `diagnostics$`; the sink that emits them stays internal. */
 export type { ConcordDiagnostic, ConcordDiagnosticBase, ConcordDiagnosticStage } from "./runtime/diagnostics.ts";
+/** The read-only stream-with-`.value` type of client and community state such as `phase$` and `communities$`. */
+export type { ValueStream } from "./runtime/value-stream.ts";
 
 export * from "./community-list/sync.ts";
 /** The shape `ConcordClient.memberships$` and `memberships()` report; type only, the builders stay internal. */

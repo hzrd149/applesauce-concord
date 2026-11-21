@@ -19,9 +19,15 @@
   reads from settled authority.
 - `Envelopes` provides account-scoped memory, IndexedDB and SQLite factories for storing verified community evidence.
 - `ConcordChannel.ephemeral$` receives verified typing and voice signals without retaining them in history.
+- `ConcordPrivateChannelOptions.rotationDiagnostics` accepts any object with `next`, not only a `Subject`.
 
 ### Breaking Changes
 
+- Client `communities$`, `phase$`, `directInvites$` and `communityListDirty$` and community `phase$`, `epoch$`, `error$`
+  and `syncCoverage$` are now read-only `ValueStream`s (an `Observable` with `.value`) instead of writable
+  `BehaviorSubject`s, so code that called `.next()` on them must stop; subscribing and `.value` work as before.
+- Community `phase$` no longer emits `"live"` a second time when authority settles after reads are already live; watch
+  `authoritative$` or `can$()` for that moment.
 - Control edition APIs now use `EditionVersion`: safe counters remain numbers and larger counters are exact decimal
   strings, so use `BigInt(version)` for arithmetic across the full range.
 - `Role` now covers both legacy positions and Roles v2 rank keys; narrow the role before reading `position` or `scope`,

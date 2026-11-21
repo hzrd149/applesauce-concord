@@ -267,7 +267,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/client.ts",
-        find: "      this.publishedListFingerprint = fingerprint;\n      this.communityListDirty$.next(false);",
+        find: "      this.publishedListFingerprint = fingerprint;\n      this.listDirtyState.next(false);",
         replace: "      this.publishedListFingerprint = fingerprint;",
       },
     ],

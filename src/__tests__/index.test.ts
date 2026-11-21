@@ -10,7 +10,12 @@ import * as operations from "../operations/index.ts";
 import * as factories from "../factories/index.ts";
 import * as casts from "../casts/index.ts";
 import * as client from "../client/index.ts";
-import type { ConcordMemberships, ConcordPlaneSyncCoverage, ConcordPurgeScheduleOptions } from "../client/index.ts";
+import type {
+  ConcordMemberships,
+  ConcordPlaneSyncCoverage,
+  ConcordPurgeScheduleOptions,
+  ValueStream,
+} from "../client/index.ts";
 import type { ConcordEnvelopeDatabaseFactory as RootEnvelopeDatabaseFactory } from "../index.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "../client/index.ts";
 
@@ -25,6 +30,24 @@ describe("concord exports", () => {
       expect(typeof method).toBe("function");
     }
     expect(typeof community.channelTimeline).toBe("function");
+  });
+  it("types public lifecycle state as read-only value streams", () => {
+    type Community = InstanceType<typeof client.ConcordCommunity>;
+    type Client = InstanceType<typeof client.ConcordClient>;
+    type Exposed =
+      | Community["phase$"]
+      | Community["epoch$"]
+      | Community["error$"]
+      | Community["syncCoverage$"]
+      | Client["communities$"]
+      | Client["phase$"]
+      | Client["directInvites$"]
+      | Client["communityListDirty$"];
+    type Writable = Exposed extends { next(value: never): void } ? Exposed : never;
+    const readOnly: [Writable] extends [never] ? true : false = true;
+    const phase: ValueStream<string> | undefined = undefined as Community["phase$"] | undefined;
+    expect(readOnly).toBe(true);
+    expect(phase).toBeUndefined();
   });
   it("exposes finite plane coverage without exporting internal synchronization engines", () => {
     const coverage: ConcordPlaneSyncCoverage = {
