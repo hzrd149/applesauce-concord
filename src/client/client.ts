@@ -315,10 +315,8 @@ export class ConcordClient {
   private readonly extras: ExtraRelays;
   private readonly envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory;
   private cleanup?: AccountCleanupCoordinator;
-  /** Temporary removal rollback records, shared by the material owner and the cleanup policy. */
-  private get rollback(): CleanupRollbackJournal {
-    return new CleanupRollbackJournal(this.storage, this.pubkey);
-  }
+  /** Temporary removal rollback records, shared with the cleanup owner; built with it at account startup. */
+  private rollback?: CleanupRollbackJournal;
   private provisionalMaterial?: {
     operationId: string;
     source: ConcordCommunity;
@@ -1371,7 +1369,7 @@ export class ConcordClient {
         });
         if (rollbackId !== undefined) {
           // Bind compensation to the complete saved entry so unrelated later updates are not overwritten.
-          await this.rollback.write(rollbackId, {
+          await this.rollback!.write(rollbackId, {
             before: previous,
             after: materialCleanupFingerprint(staged.find((entry) => entry.community_id === changed.community_id)),
           });
@@ -1523,9 +1521,11 @@ export class ConcordClient {
 
   /** Account startup builds one owner; durable recovery never depends on an engine being open. */
   private createCleanup(account: string): AccountCleanupCoordinator {
+    const rollback = this.rollback = new CleanupRollbackJournal(this.storage, account);
     return createAccountCleanup({
       account,
       storage: this.storage,
+      rollback,
       envelopeDatabaseFactory: this.envelopeDatabaseFactory,
       mediaFactory: this.mediaFactory,
       afterErase: async (intent) => {
@@ -1682,7 +1682,7 @@ export class ConcordClient {
               community_id === cid
             );
             const priorTombstone = this.tombstones.find(({ community_id }) => community_id === cid);
-            await this.rollback.write(intent.id, { before: previous, priorTombstone });
+            await this.rollback!.write(intent.id, { before: previous, priorTombstone });
           }
           await writeMirrorDocument(this.storage, this.pubkey, this.documentExtras, entries, tombstones);
           if (reason === "revocation" && !ownsMembership()) {

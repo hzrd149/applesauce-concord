@@ -526,8 +526,8 @@ export class ConcordCommunity {
    *  until {@link start}. Self-cleaning: a throw anywhere in the tail releases the extras
    *  subscription rather than leaving it attached to the app's source.
    *
-   * @param host Internal: a managing client passes the account's shared cleanup owner. A standalone community omits
-   *   it and builds its own with the same policy. */
+   * @param host @internal A managing client passes the account's shared cleanup owner. A standalone community
+   *   omits it and builds its own with the same policy. */
   constructor(options: ConcordCommunityOptions, host: { cleanup?: AccountCleanupCoordinator } = {}) {
     const restored = options.controlVerification?.communityId === options.material.community_id
       ? options.controlVerification

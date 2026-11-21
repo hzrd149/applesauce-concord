@@ -523,6 +523,8 @@ export interface AccountCleanupSetup {
   envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory;
   /** Media to drop with each erased scope. */
   mediaFactory?: ConcordMediaStoreFactory;
+  /** The account's rollback journal, when the owner also writes rollback records; built over `storage` otherwise. */
+  rollback?: CleanupRollbackJournal;
   /** Read durable material and revalidate proof; incomplete evidence returns unresolved. */
   resolvePrepared(intent: CleanupIntent, rollback: CleanupRollbackJournal): Promise<CleanupDecision>;
   /** Extra work after a generation's envelopes are erased, before the database surface is journaled done. */
@@ -540,7 +542,7 @@ export interface AccountCleanupSetup {
  */
 export function createAccountCleanup(setup: AccountCleanupSetup): AccountCleanupCoordinator {
   const storage = normalizeStorage(setup.storage);
-  const rollback = new CleanupRollbackJournal(storage, setup.account);
+  const rollback = setup.rollback ?? new CleanupRollbackJournal(storage, setup.account);
   const envelope = envelopeCleanupDatabase(setup.envelopeDatabaseFactory);
   const afterErase = setup.afterErase;
   return new AccountCleanupCoordinator({
