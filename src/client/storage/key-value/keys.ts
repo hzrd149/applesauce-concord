@@ -23,7 +23,7 @@ export function accountCleanupJournalKey(pubkey: string): string {
   return `concord:cleanup:v1:${bytesToHex(sha256(utf8ToBytes(pubkey)))}`;
 }
 
-/** Temporary rollback material during one prepared private capability removal. Same trust boundary as the mirror. */
+/** Temporary rollback material or approval receipt of one prepared removal. Same trust boundary as the mirror. */
 export function accountCleanupRollbackKey(pubkey: string, operationId: string): string {
   const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, operationId]))));
   return `concord:cleanup-rollback:v1:${scope}`;
@@ -38,6 +38,11 @@ export function pendingRefoundingStorageKey(pubkey: string, communityId: string)
 export function privateChannelWriteProofsKey(pubkey: string, communityId: string): string {
   const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
   return `concord:private-channel-write-proofs:v1:${scope}`;
+}
+
+/** Community-scoped account keys erased with a whole community; channel state lives in its envelope partition. */
+export function communityKeyValueKeys(pubkey: string, communityId: string): readonly string[] {
+  return [pendingRefoundingStorageKey(pubkey, communityId), privateChannelWriteProofsKey(pubkey, communityId)];
 }
 
 /** Exact Chat wrap provenance for one account, Community and Channel; `shard` is two lowercase hex digits. */

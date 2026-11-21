@@ -8,12 +8,8 @@ import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
 import type { CommunityListCommunity } from "../../types.ts";
 import { ConcordClient } from "../client.ts";
 import { readMirrorDocument, writeMirrorDocument } from "../community-list/mirror.ts";
-import {
-  AccountCleanupCoordinator,
-  envelopeCleanupDatabase,
-  materialCleanupFingerprint,
-  privateCapabilityCleanupFingerprint,
-} from "../storage/cleanup-coordinator.ts";
+import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "../storage/cleanup-coordinator.ts";
+import { materialCleanupFingerprint, privateCapabilityCleanupFingerprint } from "../runtime/material-cleanup.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
 import {
   accountCleanupJournalKey,
@@ -158,6 +154,30 @@ it("an incomplete retired-owner drain leaves cleanup owed and preserves recovery
   }
 });
 
+it("a client leave durably approves its whole-community removal and then releases the receipt", async () => {
+  const f = await fixture();
+  const receipts = new Map<string, string>();
+  const setItem = f.storage.setItem;
+  f.storage.setItem = (key, value) => {
+    if (key.startsWith("concord:cleanup-rollback:")) receipts.set(key, value);
+    return setItem(key, value);
+  };
+  const client = f.client();
+  try {
+    await client.start();
+    await client.leave(f.cid);
+    await waitFor(async () => !await f.storage.getItem(f.journal));
+    expect(receipts.size).toBe(1);
+    const [[key, value]] = receipts;
+    expect(JSON.parse(value)).toEqual({ approved: expect.any(String) });
+    expect(await f.storage.getItem(key)).toBeNull();
+  } finally {
+    client.dispose();
+    f.eventStore.dispose();
+    await settle();
+  }
+});
+
 for (const approved of [false, true]) {
   it(`restart ${approved ? "applies approved" : "rolls back tentative"} whole-community revocation`, async () => {
     const f = await fixture();
@@ -167,13 +187,14 @@ for (const approved of [false, true]) {
     await db.setCheckpoint("saved", true, lease);
     const tombstone = { community_id: f.cid, removed_at: 2 };
     const after = materialCleanupFingerprint({ tombstone });
+    let record: string | undefined;
     await expect(f.owner.remove({
       communityId: f.cid,
       generation,
       reason: "revocation",
       transition: { before: materialCleanupFingerprint({ entry: f.entry }), after },
     }, async (intent) => {
-      const record = accountCleanupRollbackKey(f.account, intent.id);
+      record = accountCleanupRollbackKey(f.account, intent.id);
       await f.storage.setItem(record, JSON.stringify({ before: f.entry }));
       await writeMirrorDocument(f.storage, f.account, {}, [], [tombstone]);
       if (approved) await f.storage.setItem(record, JSON.stringify({ approved: after }));
@@ -185,6 +206,7 @@ for (const approved of [false, true]) {
       await client.retryStorageCleanup();
       const mirror = await readMirrorDocument(f.storage, f.account);
       expect(await f.storage.getItem(f.journal)).toBeNull();
+      expect(await f.storage.getItem(record!)).toBeNull();
       expect(mirror?.entries).toEqual(approved ? [] : [f.entry]);
       if (approved) {
         expect((await db.communityState()).state).toBe("erased");

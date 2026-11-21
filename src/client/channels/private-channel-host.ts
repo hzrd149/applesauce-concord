@@ -25,7 +25,8 @@ import type { StreamSigners } from "../runtime/auth.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import { requirePublishAck } from "../invites/revocation.ts";
 import type { MaterialCapabilityChange, MaterialLedger } from "../runtime/material-ledger.ts";
-import { type AccountCleanupCoordinator, privateCapabilityCleanupFingerprint } from "../storage/cleanup-coordinator.ts";
+import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
+import { materialRemovalHooks, privateCapabilityCleanupFingerprint } from "../runtime/material-cleanup.ts";
 import type { ConcordEnvelopePartition, ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
 import type { StoredEnvelope } from "../storage/envelopes/database.ts";
 import { privateChannelWriteProofsKey } from "../storage/key-value/keys.ts";
@@ -77,7 +78,7 @@ interface PrivateChannelHostOptions {
   ledger: MaterialLedger<PrivateChannelMaterialStage>;
   authority: PrivateChannelAuthorityView;
   store: Pick<ConcordEnvelopeStore, "partition" | "partitionState">;
-  cleanup: Pick<AccountCleanupCoordinator, "blocked" | "waitForCleanup" | "removalHooks">;
+  cleanup: Pick<AccountCleanupCoordinator, "blocked" | "waitForCleanup" | "begin" | "handOff">;
   storage: NormalizedConcordStorage;
   diagnostics: Pick<DiagnosticsSink, "report">;
   signals: ChannelEphemerals;
@@ -608,7 +609,7 @@ export class PrivateChannelHost {
         ]);
       }
       const generation = evidence?.generation ?? (await this.options.store.partitionState(`channel:${id}`))?.generation;
-      const cleanup = this.options.cleanup.removalHooks({ communityId, channelId: id, reason, generation });
+      const cleanup = materialRemovalHooks(this.options.cleanup, { communityId, channelId: id, reason, generation });
       const installed = await this.#propose(initial, (held) => held, {
         capability: {
           kind: "remove-private-channel",
