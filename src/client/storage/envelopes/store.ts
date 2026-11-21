@@ -1,70 +1,54 @@
 import type { Rumor } from "applesauce-core/helpers/event";
-import { BehaviorSubject, filter, Observable, Subject, type Subscription } from "rxjs";
-import { rumorMs } from "../../../helpers/stream.ts";
-import {
-  type ConcordEnvelopeDatabase,
-  type Envelope,
-  type EnvelopeChange,
-  type EnvelopeCheckpointCompare,
-  type EnvelopeDatabaseIdentity,
-  type EnvelopeFilters,
-  type EnvelopeGroup,
-  EnvelopePageBudgetError,
-  type EnvelopeProjection,
-  type EnvelopeQuery,
-  type EnvelopeScope,
-  type HeldTotals,
-  type LatestRumor,
-  type Page,
-  type PageResult,
-  type PartitionLease,
-  type PartitionState,
-  type RetentionTransition,
-  StaleEnvelopeCursorError,
-  StalePartitionLeaseError,
-  type StoredEnvelope,
-  type TakeBackRecord,
-  type TransitionResult,
+import { filter, type Observable, Subject, type Subscription } from "rxjs";
+import type {
+  ConcordEnvelopeDatabase,
+  Envelope,
+  EnvelopeChange,
+  EnvelopeCheckpointCompare,
+  EnvelopeDatabaseIdentity,
+  EnvelopeFilters,
+  EnvelopeGroup,
+  EnvelopeProjection,
+  EnvelopeQuery,
+  EnvelopeScope,
+  HeldTotals,
+  LatestRumor,
+  Page,
+  PageResult,
+  PartitionLease,
+  PartitionState,
+  RetentionTransition,
+  StoredEnvelope,
+  TakeBackRecord,
+  TransitionResult,
 } from "./database.ts";
-import { sourceKey } from "./evidence.ts";
+import { asStored, type PendingWrite, PendingWriteOverlay } from "./pending-overlay.ts";
+import { envelopeWriteBytes, MAX_VALUE_BYTES, valueBytes } from "./query.ts";
+import { type EnvelopeWorkOptions, errorStatus, ScheduledEnvelopeReader, workLane } from "./reader.ts";
+import type { EnvelopeDrain, EnvelopeSchedulerOptions } from "./scheduler.ts";
 import {
-  binding,
-  envelopeWriteBytes,
-  filterList,
-  matchesRumor,
-  matchesScope,
-  MAX_VALUE_BYTES,
-  valueBytes,
-} from "./query.ts";
-import {
-  type EnvelopeDrain,
-  type EnvelopeLane,
-  EnvelopeOperationError,
-  EnvelopeScheduler,
-  type EnvelopeSchedulerOptions,
-  scheduleEnvelopeTimer,
-} from "./scheduler.ts";
+  type EnvelopeEvidenceView,
+  type EnvelopeHydration,
+  type EnvelopeResidentBudget,
+  EnvelopeViewCache,
+  type EnvelopeViewCacheOptions,
+  type EnvelopeWindowOptions,
+} from "./view-cache.ts";
 
 export { EnvelopeOperationError } from "./scheduler.ts";
+export type { EnvelopeWorkOptions } from "./reader.ts";
+export type {
+  EnvelopeEvidenceView,
+  EnvelopeHydration,
+  EnvelopeResidentBudget,
+  EnvelopeWindowOptions,
+} from "./view-cache.ts";
 
 /** Store resource limits; scheduler limits include unknown-outcome work. */
-export interface ConcordEnvelopeStoreOptions extends EnvelopeSchedulerOptions {
-  maxViews?: number;
-  maxViewRows?: number;
-  maxViewBytes?: number;
-  maxRefillPages?: number;
-  maxScanBytes?: number;
-}
+export interface ConcordEnvelopeStoreOptions extends EnvelopeSchedulerOptions, EnvelopeViewCacheOptions {}
 
 /** Scope within an acquired partition; callers cannot replace its lease. */
 export type PartitionEnvelopeScope = Omit<EnvelopeScope, keyof PartitionLease | "communityGeneration">;
-
-/** Optional caller deadline and work priority. */
-export interface EnvelopeWorkOptions {
-  priority?: EnvelopeLane | "live" | "history";
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}
 
 /** Optional authority guard rechecked in the retention transaction before commit. */
 export interface EnvelopeTransitionOptions extends EnvelopeWorkOptions {
@@ -81,281 +65,81 @@ export type EnvelopeAddResult =
   | { status: "durable"; operationId: string }
   | { status: "rejected" | "unknown"; operationId: string; error: unknown };
 
-/** Explicit cap on distinct resident rows and their serialized UTF-8 size. */
-export interface EnvelopeResidentBudget {
-  maxRows: number;
-  maxBytes: number;
-}
-
-/** Newest bounded window; hydration is tracked separately from the first emission. */
-export interface EnvelopeWindowOptions extends EnvelopeResidentBudget {
-  limit: number;
-}
-
-/** Read coverage, never implied by the presence or absence of rows. */
-export type EnvelopeHydration =
-  | { status: "provisional" }
-  | { status: "ready"; revision: number }
-  | { status: "incomplete"; reason: "budget" | "refill" | "storage" | "write"; error?: unknown; revision?: number }
-  | { status: "error"; error: unknown };
-
-/** Rows and their matching coverage, published atomically for authority consumers. */
-export interface EnvelopeEvidenceView {
-  rows: Envelope[];
-  hydration: EnvelopeHydration;
-  /** Local row revision; unchanged when just hydration changes. */
-  rowsRevision?: number;
-  /** Only an intermediate page of the first durable refill, never a write or invalidation. */
-  coldPage?: true;
-}
-
-interface ViewOptions {
-  filters: EnvelopeFilters;
-  scope: EnvelopeScope;
-  mode: "window" | "resident" | "evidence";
-  limit: number;
-  maxBytes: number;
-}
-
-interface Pending {
-  row: StoredEnvelope;
-  lease: Pick<EnvelopeScope, "partition" | "generation">;
-  unknown: boolean;
-  fenced: boolean;
-}
-
-type ViewRow = Rumor | Envelope;
-const rowBytes = new WeakMap<ViewRow, number>();
-const evidenceKeys = new WeakMap<Envelope, string>();
-
-interface ViewState {
-  rows: ViewRow[];
-  hydration: EnvelopeHydration;
-  rowsRevision: number;
-  coldPage?: true;
-}
-
-interface View {
-  opts: ViewOptions;
-  state: BehaviorSubject<ViewState>;
-  controller: AbortController;
-  refs: number;
-  revision: number;
-  destructiveRevision: number;
-  firstRefill: boolean;
-  dirty: boolean;
-  running: boolean;
-  base: ViewRow[];
-  writeLosses: Map<string, unknown>;
-  writeLossOverflow: boolean;
-  hydration: EnvelopeHydration;
-}
-
-function positive(value: number, name: string): number {
-  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`Invalid ${name}`);
-  return value;
-}
-
-function yieldToStorage(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      cancelTimer();
-      signal.removeEventListener("abort", done);
-      resolve();
-    };
-    const cancelTimer = scheduleEnvelopeTimer(done, 0);
-    signal.addEventListener("abort", done, { once: true });
-  });
-}
-
-function lane(options: EnvelopeWorkOptions, fallback: EnvelopeLane): EnvelopeLane {
-  if (options.priority === "live") return "ingest";
-  if (options.priority === "history") return "background";
-  return options.priority ?? fallback;
-}
-
-function errorStatus(error: unknown): "rejected" | "unknown" {
-  return error instanceof EnvelopeOperationError ? error.status : "rejected";
-}
-
-function asStored(row: Envelope): StoredEnvelope {
-  return { ...row, projection: { disposition: "pending", judgmentRevision: 0 }, sourceRevision: 0 };
-}
-
-function readKey(row: ViewRow): string {
-  if (!("rumor" in row)) return row.id;
-  let key = evidenceKeys.get(row);
-  if (key === undefined) {
-    key = JSON.stringify([row.rumorId, row.seal.id, [...new Set(row.sources.map(sourceKey))].sort()]);
-    evidenceKeys.set(row, key);
-  }
-  return key;
-}
-
-function compareRows(a: ViewRow, b: ViewRow, scope: EnvelopeScope): number {
-  if ("rumor" in a && "rumor" in b) {
-    return b.wrapCreatedAt - a.wrapCreatedAt || (a.wrapId < b.wrapId ? -1 : a.wrapId > b.wrapId ? 1 : 0);
-  }
-  const ra = a as Rumor;
-  const rb = b as Rumor;
-  const time = scope.order === "protocol" ? rumorMs(rb) - rumorMs(ra) : rb.created_at - ra.created_at;
-  return time || (ra.id < rb.id ? -1 : ra.id > rb.id ? 1 : 0);
-}
-
-function sameRow(a: ViewRow, b: ViewRow): boolean {
-  if (a === b) return true;
-  if ("rumor" in a && "rumor" in b) {
-    if (a.wrapId !== b.wrapId || readKey(a) !== readKey(b) || a.relays.length !== b.relays.length) return false;
-    if (
-      a.sources.some((source) =>
-        !b.sources.some((other) => sourceKey(source) === sourceKey(other) && source.beforeMs === other.beforeMs)
-      )
-    ) return false;
-    return a.relays.every((relay) => b.relays.some((other) => relay.url === other.url && relay.type === other.type));
-  }
-  return !("rumor" in a) && !("rumor" in b) && a.id === b.id;
-}
-
-function collectRows(view: ViewOptions, rows: Iterable<ViewRow>): { rows: ViewRow[]; overflow: boolean } {
-  const distinct = new Map<string, ViewRow>();
-  for (const row of rows) {
-    const key = readKey(row);
-    const previous = distinct.get(key);
-    if (!previous || compareRows(row, previous, view.scope) < 0) distinct.set(key, row);
-  }
-  const ordered = [...distinct.values()].sort((a, b) => compareRows(a, b, view.scope));
-  const filters = filterList(view.filters);
-  const counts = filters.map(() => 0);
-  let bytes = 2; // Serialized array brackets.
-  const result: ViewRow[] = [];
-  for (const row of ordered) {
-    if (view.mode !== "evidence") {
-      const matched = filters.map((f, i) => counts[i] < (f.limit ?? Infinity) && matchesRumor(f, row as Rumor));
-      if (!matched.includes(true)) continue;
-      matched.forEach((match, i) => {
-        if (match) counts[i]++;
-      });
-    }
-    let bytesForRow = rowBytes.get(row);
-    if (bytesForRow === undefined) {
-      bytesForRow = valueBytes(row);
-      rowBytes.set(row, bytesForRow);
-    }
-    const size = bytesForRow + Number(result.length > 0);
-    if (result.length >= view.limit || bytes + size > view.maxBytes) return { rows: result, overflow: true };
-    result.push(row);
-    bytes += size;
-  }
-  return { rows: result, overflow: false };
-}
-
-/** Community-generation-bound owner of bounded storage work and live read projections. */
+/**
+ * Community-generation-bound owner of bounded storage work and live read projections.
+ *
+ * Composes a {@link ScheduledEnvelopeReader} (every database call), a {@link PendingWriteOverlay} (admitted adds and
+ * unknown-outcome writes) and an {@link EnvelopeViewCache} (shared live projections).
+ */
 export class ConcordEnvelopeStore {
   readonly identity: EnvelopeDatabaseIdentity | undefined;
   readonly changes$: Observable<EnvelopeChange>;
 
-  private readonly scheduler: EnvelopeScheduler;
-  private readonly generation: Promise<string>;
+  private readonly reader: ScheduledEnvelopeReader;
+  private readonly overlay = new PendingWriteOverlay();
+  private readonly views: EnvelopeViewCache;
   private readonly databaseSubscription: Subscription;
   private readonly changes = new Subject<EnvelopeChange>();
-  private readonly pending = new Map<string, Pending>();
-  private readonly unknownWrites = new Map<string, string>();
-  private readonly knownLeases = new WeakSet<PartitionLease>();
-  private readonly views = new Map<string, View>();
-  private readonly waitingForCapacity = new Set<View>();
-  private readonly maxViews: number;
-  private readonly maxViewRows: number;
-  private readonly maxViewBytes: number;
-  private readonly maxRefillPages: number;
-  private readonly maxScanBytes: number;
   private disposed = false;
 
   /** Bind immediately to the current community generation, including when no partitions have been requested. */
   constructor(private readonly database: ConcordEnvelopeDatabase, options: ConcordEnvelopeStoreOptions = {}) {
     this.identity = database.identity && { ...database.identity };
-    this.scheduler = new EnvelopeScheduler(options);
-    this.scheduler.onCapacity = () => {
-      for (const view of this.waitingForCapacity) this.refresh(view);
-      this.waitingForCapacity.clear();
-    };
-    this.maxViews = positive(options.maxViews ?? 32, "envelope view count");
-    this.maxViewRows = positive(options.maxViewRows ?? 4096, "envelope view row cap");
-    this.maxViewBytes = positive(options.maxViewBytes ?? 16 * 1024 * 1024, "envelope view byte cap");
-    this.maxRefillPages = positive(options.maxRefillPages ?? 1024, "envelope refill cap");
-    this.maxScanBytes = positive(options.maxScanBytes ?? 1024 * 1024, "envelope refill byte cap");
-    if (this.maxScanBytes > MAX_VALUE_BYTES) throw new RangeError("Envelope refill byte cap exceeds adapter limit");
+    this.reader = new ScheduledEnvelopeReader(database, this.overlay, options);
+    this.views = new EnvelopeViewCache(this, this.overlay, this.reader.capacity$, options);
     this.changes$ = this.changes.asObservable();
     this.databaseSubscription = database.changes$.subscribe({
-      next: (change) => this.invalidate(change),
-      error: (error) => {
-        for (const view of this.views.values()) {
-          view.hydration = { status: "error", error };
-          this.emit(view);
-        }
+      next: (change) => {
+        if (this.disposed) return;
+        this.overlay.fence(change);
+        this.views.invalidate(change);
+        this.changes.next(change);
       },
+      error: (error) => this.views.fail(error),
     });
-    this.generation = this.scheduler.submit({
-      id: crypto.randomUUID(),
-      lane: "authority",
-      bytes: 0,
-      // The adapter may create the durable root record in this transaction.
-      writeKey: "\0community",
-      immediate: true,
-      // The single generation bind does not consume caller admission capacity.
-      bootstrap: true,
-      run: async () => {
-        const state = await database.communityState();
-        if (state.state !== "open") throw new StalePartitionLeaseError();
-        return state.generation;
-      },
-    }).result;
-    // Construction may outlive an adapter failure without any caller ever opening a partition.
-    void this.generation.catch(() => {});
   }
 
   /** Acquire a partition only within the original community generation. */
   async partition(name: string, reopen = false): Promise<ConcordEnvelopePartition> {
-    const lease = await this.work(
-      async () => this.database.openPartition(name, reopen, await this.generation),
-      [name],
-      {},
-      "authority",
-      name,
-    );
+    const lease = await this.reader.work({
+      run: async () => this.database.openPartition(name, reopen, await this.reader.generation),
+      input: [name],
+      lane: "authority",
+      writeKey: name,
+    });
     if (this.disposed) throw new Error("Envelope store is disposed");
     const partition = new ConcordEnvelopePartition(this, lease);
-    this.knownLeases.add(partition.lease);
+    this.reader.own(partition.lease);
     return partition;
   }
 
   /** Page the community's partition lifecycle records. */
   partitions(page: Page, options: EnvelopeWorkOptions = {}): Promise<PageResult<PartitionState>> {
     const snapshot = { ...page };
-    return this.work(
-      async () => this.database.partitions(snapshot, await this.generation),
-      [snapshot],
+    return this.reader.work({
+      run: async () => this.database.partitions(snapshot, await this.reader.generation),
+      input: [snapshot],
       options,
-      "background",
-    );
+      lane: "background",
+    });
   }
 
   /** Read the current lifecycle record for a named partition without opening it. */
   partitionState(name: string, options: EnvelopeWorkOptions = {}): Promise<PartitionState | undefined> {
-    return this.work(
-      async () => this.database.partitionState(name, await this.generation),
-      [name],
+    return this.reader.work({
+      run: async () => this.database.partitionState(name, await this.reader.generation),
+      input: [name],
       options,
-      "authority",
-    );
+      lane: "authority",
+    });
   }
 
   /** Fence and erase one retired generation after previously admitted writes to that partition drain. */
   retirePartition(lease: PartitionLease, stillRetired: () => boolean): Promise<void> {
     const snapshot = { ...lease };
-    return this.work(
-      async () => {
-        const state = await this.database.partitionState(snapshot.partition, await this.generation);
+    return this.reader.work({
+      run: async () => {
+        const state = await this.database.partitionState(snapshot.partition, await this.reader.generation);
         if (!state || state.generation !== snapshot.generation || state.state === "erased") return;
         if (state.state === "open") {
           if (!stillRetired()) return;
@@ -365,11 +149,10 @@ export class ConcordEnvelopeStore {
         // replacement generation can open before the closed one is erased.
         await this.database.erasePartition(snapshot);
       },
-      [snapshot],
-      {},
-      "background",
-      snapshot.partition,
-    );
+      input: [snapshot],
+      lane: "background",
+      writeKey: snapshot.partition,
+    });
   }
 
   /** Persist verified evidence and expose it provisionally as soon as the bounded scheduler accepts it. */
@@ -383,105 +166,39 @@ export class ConcordEnvelopeStore {
       const bytes = envelopeWriteBytes(envelope);
       if (bytes > MAX_VALUE_BYTES) throw new RangeError("Envelope exceeds the storage byte cap");
       const snapshot = structuredClone(envelope);
-      const entry: Pending = {
+      const entry: PendingWrite = {
         row: asStored(snapshot),
         lease: lease ? { ...lease } : { partition: snapshot.partition },
         unknown: false,
         fenced: false,
       };
-      const ticket = this.scheduler.submit({
+      const ticket = this.reader.submit({
         id: operationId,
-        lane: lane(options, "ingest"),
+        lane: workLane(options, "ingest"),
         bytes,
         signal: options.signal,
         timeoutMs: options.timeoutMs,
         writeKey: snapshot.partition,
         run: async () => {
           const owned = lease
-            ? await this.boundLease(lease, entry.lease.generation!)
+            ? await this.reader.boundLease(lease, entry.lease.generation!)
             // A hung open is part of this operation, not a separate unbounded waiter.
-            : await this.database.openPartition(snapshot.partition, false, await this.generation);
+            : await this.database.openPartition(snapshot.partition, false, await this.reader.generation);
           await this.database.put([snapshot], owned);
         },
-        settled: (error, success) => this.settled(operationId, entry, success, error),
+        settled: (error, success) => this.overlay.settled(operationId, entry, success, error),
       });
-      if (ticket.admitted) {
-        this.pending.set(operationId, entry);
-        this.pendingChanged(entry);
-      }
+      if (ticket.admitted) this.overlay.add(operationId, entry);
       try {
         await ticket.result;
       } catch (error) {
-        if (errorStatus(error) === "unknown" && this.pending.has(operationId)) {
-          entry.unknown = true;
-          this.pendingChanged(entry);
-        }
+        if (errorStatus(error) === "unknown") this.overlay.markUnknown(operationId, entry);
         throw error;
       }
       return { status: "durable", operationId };
     } catch (error) {
       return { status: errorStatus(error), operationId, error };
     }
-  }
-
-  private async boundLease(lease: PartitionLease, generation = lease.generation): Promise<PartitionLease> {
-    if (this.knownLeases.has(lease)) return lease;
-    const snapshot = { partition: lease.partition, generation };
-    const current = await this.database.partitionState(snapshot.partition, await this.generation);
-    if (current?.generation !== snapshot.generation || current?.state !== "open") throw new StalePartitionLeaseError();
-    return snapshot;
-  }
-
-  private work<T>(
-    run: () => Promise<T>,
-    input: unknown,
-    options: EnvelopeWorkOptions,
-    fallback: EnvelopeLane,
-    writeKey?: string,
-    id = crypto.randomUUID(),
-    bytes = valueBytes(input),
-  ): Promise<T> {
-    let finished = false;
-    const result = this.scheduler.submit({
-      id,
-      lane: lane(options, fallback),
-      bytes,
-      run,
-      writeKey,
-      signal: options.signal,
-      timeoutMs: options.timeoutMs,
-      settled: writeKey
-        ? () => {
-          finished = true;
-          if (this.unknownWrites.delete(id)) this.refreshPartition(writeKey);
-        }
-        : undefined,
-    }).result;
-    if (!writeKey) return result;
-    return result.catch((error: unknown) => {
-      if (!finished && !this.disposed && errorStatus(error) === "unknown") {
-        this.unknownWrites.set(id, writeKey);
-        this.refreshPartition(writeKey);
-      }
-      throw error;
-    });
-  }
-
-  private read<A, T>(
-    scope: EnvelopeScope,
-    read: (scope: EnvelopeScope, input: A) => Promise<T>,
-    input: A,
-    options: EnvelopeWorkOptions,
-    fallback: EnvelopeLane,
-  ): Promise<T> {
-    const snapshot = structuredClone(scope);
-    const args = structuredClone(input);
-    return this.work(
-      async () => read({ ...snapshot, communityGeneration: await this.generation }, args),
-      [snapshot, args],
-      options,
-      fallback,
-    );
   }
 
   /** Read one bounded page of distinct rumors. */
@@ -491,7 +208,7 @@ export class ConcordEnvelopeStore {
     page: Page,
     options: EnvelopeWorkOptions = {},
   ): Promise<PageResult<Rumor>> {
-    return this.read(
+    return this.reader.read(
       scope,
       (bound, [filters, page]) => this.database.rumors(filters, bound, page),
       [filters, page] as const,
@@ -507,7 +224,7 @@ export class ConcordEnvelopeStore {
     page: Page,
     options: EnvelopeWorkOptions = {},
   ): Promise<PageResult<StoredEnvelope>> {
-    return this.read(
+    return this.reader.read(
       scope,
       (bound, [query, page]) => this.database.envelopes(query, bound, page),
       [query, page] as const,
@@ -532,12 +249,18 @@ export class ConcordEnvelopeStore {
     scope: EnvelopeScope,
     options: EnvelopeWorkOptions = {},
   ): Promise<ReadonlySet<string>> {
-    return this.read(scope, (bound, ids) => this.database.has(ids, bound), wrapIds, options, "foreground");
+    return this.reader.read(scope, (bound, ids) => this.database.has(ids, bound), wrapIds, options, "foreground");
   }
 
   /** Count matching durable rumors without materializing the result. */
   count(filters: EnvelopeFilters, scope: EnvelopeScope, options: EnvelopeWorkOptions = {}): Promise<number> {
-    return this.read(scope, (bound, filters) => this.database.count(filters, bound), filters, options, "foreground");
+    return this.reader.read(
+      scope,
+      (bound, filters) => this.database.count(filters, bound),
+      filters,
+      options,
+      "foreground",
+    );
   }
 
   /** Read a bounded page of raw latest-by-group rumors. */
@@ -548,7 +271,7 @@ export class ConcordEnvelopeStore {
     page: Page,
     options: EnvelopeWorkOptions = {},
   ): Promise<PageResult<LatestRumor>> {
-    return this.read(
+    return this.reader.read(
       scope,
       (bound, [filters, group, page]) => this.database.latest(filters, bound, group, page),
       [filters, group, page] as const,
@@ -564,7 +287,7 @@ export class ConcordEnvelopeStore {
     byAuthor?: boolean,
     options: EnvelopeWorkOptions = {},
   ): Promise<PageResult<HeldTotals>> {
-    return this.read(
+    return this.reader.read(
       scope,
       (bound, [page, byAuthor]) => this.database.held(bound, page, byAuthor),
       [page, byAuthor] as const,
@@ -575,12 +298,18 @@ export class ConcordEnvelopeStore {
 
   /** Read take-back obligations and scan progress in bounded pages. */
   takeBack(scope: EnvelopeScope, page: Page, options: EnvelopeWorkOptions = {}): Promise<PageResult<TakeBackRecord>> {
-    return this.read(scope, (bound, page) => this.database.takeBack(bound, page), page, options, "background");
+    return this.reader.read(scope, (bound, page) => this.database.takeBack(bound, page), page, options, "background");
   }
 
   /** Read a durable partition checkpoint. */
   checkpoint<T>(name: string, scope: EnvelopeScope, options: EnvelopeWorkOptions = {}): Promise<T | undefined> {
-    return this.read(scope, (bound, name) => this.database.checkpoint<T>(name, bound), name, options, "authority");
+    return this.reader.read(
+      scope,
+      (bound, name) => this.database.checkpoint<T>(name, bound),
+      name,
+      options,
+      "authority",
+    );
   }
 
   /** Store a durable checkpoint inside the provided generation. */
@@ -595,13 +324,13 @@ export class ConcordEnvelopeStore {
       expected: structuredClone(options.compare.expected),
       stillCurrent: options.compare.stillCurrent,
     };
-    return this.work(
-      async () => this.database.setCheckpoint(name, snapshot, await this.boundLease(lease), compare),
-      [name, snapshot, compare?.expected],
+    return this.reader.work({
+      run: async () => this.database.setCheckpoint(name, snapshot, await this.reader.boundLease(lease), compare),
+      input: [name, snapshot, compare?.expected],
       options,
-      "authority",
-      lease.partition,
-    );
+      lane: "authority",
+      writeKey: lease.partition,
+    });
   }
 
   /** Conditionally update cached judgments. */
@@ -614,13 +343,13 @@ export class ConcordEnvelopeStore {
   ): Promise<boolean> {
     const snapshot = structuredClone(projection);
     const ids = [...wrapIds];
-    return this.work(
-      async () => this.database.mark(ids, snapshot, await this.boundLease(lease), expectedRevision),
-      [ids, snapshot],
+    return this.reader.work({
+      run: async () => this.database.mark(ids, snapshot, await this.reader.boundLease(lease), expectedRevision),
+      input: [ids, snapshot],
       options,
-      "ingest",
-      lease.partition,
-    );
+      lane: "ingest",
+      writeKey: lease.partition,
+    });
   }
 
   /** Apply one atomic retention transition. */
@@ -632,38 +361,35 @@ export class ConcordEnvelopeStore {
     const snapshot = structuredClone(change);
     const { stillCurrent, signal } = options;
     const guard = stillCurrent || signal ? () => !signal?.aborted && (stillCurrent?.() ?? true) : undefined;
-    const bytes = valueBytes(snapshot) + (snapshot.put?.reduce((size, row) => size + envelopeWriteBytes(row), 0) ?? 0);
-    return this.work(
-      async () => this.database.transition(snapshot, await this.boundLease(lease), guard),
-      snapshot,
+    return this.reader.work({
+      run: async () => this.database.transition(snapshot, await this.reader.boundLease(lease), guard),
+      bytes: valueBytes(snapshot) + (snapshot.put?.reduce((size, row) => size + envelopeWriteBytes(row), 0) ?? 0),
       options,
-      "ingest",
-      lease.partition,
-      undefined,
-      bytes,
-    );
+      lane: "ingest",
+      writeKey: lease.partition,
+    });
   }
 
   /** Remove specified wraps and return the number actually removed. */
   remove(wrapIds: readonly string[], lease: PartitionLease, options: EnvelopeWorkOptions = {}): Promise<number> {
     const ids = [...wrapIds];
-    return this.work(
-      async () => this.database.remove(ids, await this.boundLease(lease)),
-      ids,
+    return this.reader.work({
+      run: async () => this.database.remove(ids, await this.reader.boundLease(lease)),
+      input: ids,
       options,
-      "ingest",
-      lease.partition,
-    );
+      lane: "ingest",
+      writeKey: lease.partition,
+    });
   }
 
   /** Emit an immediate bounded raw rumor window, then merge durable pages. */
   window$(filters: EnvelopeFilters, scope: EnvelopeScope, options: EnvelopeWindowOptions): Observable<Rumor[]> {
-    return this.observe(filters, scope, options, "window", false) as Observable<Rumor[]>;
+    return this.views.observe(filters, scope, options, "window", "rows") as Observable<Rumor[]>;
   }
 
   /** Emit budgeted distinct rumor inputs; inspect hydration before assuming they are complete. */
   resident$(filters: EnvelopeFilters, scope: EnvelopeScope, budget: EnvelopeResidentBudget): Observable<Rumor[]> {
-    return this.observe(filters, scope, budget, "resident", false) as Observable<Rumor[]>;
+    return this.views.observe(filters, scope, budget, "resident", "rows") as Observable<Rumor[]>;
   }
 
   /** Emit budgeted proof representatives coalesced by rumor, seal, and verified source set. */
@@ -672,7 +398,7 @@ export class ConcordEnvelopeStore {
     scope: EnvelopeScope,
     budget: EnvelopeResidentBudget,
   ): Observable<Envelope[]> {
-    return this.observe(filters, scope, budget, "evidence", false) as Observable<Envelope[]>;
+    return this.views.observe(filters, scope, budget, "evidence", "rows") as Observable<Envelope[]>;
   }
 
   /** Observe proof representatives and coverage from the same state update. */
@@ -681,7 +407,7 @@ export class ConcordEnvelopeStore {
     scope: EnvelopeScope,
     budget: EnvelopeResidentBudget,
   ): Observable<EnvelopeEvidenceView> {
-    return this.observe(filters, scope, budget, "evidence", "snapshot") as Observable<EnvelopeEvidenceView>;
+    return this.views.observe(filters, scope, budget, "evidence", "snapshot") as Observable<EnvelopeEvidenceView>;
   }
 
   /** Report the status of a matching rumor window or resident projection. */
@@ -690,9 +416,8 @@ export class ConcordEnvelopeStore {
     scope: EnvelopeScope,
     budget: EnvelopeResidentBudget,
   ): Observable<EnvelopeHydration> {
-    return this.observe(filters, scope, budget, "limit" in budget ? "window" : "resident", true) as Observable<
-      EnvelopeHydration
-    >;
+    const mode = "limit" in budget ? "window" : "resident";
+    return this.views.observe(filters, scope, budget, mode, "hydration") as Observable<EnvelopeHydration>;
   }
 
   /** Report completeness of a matching proof projection independently of its values. */
@@ -701,325 +426,23 @@ export class ConcordEnvelopeStore {
     scope: EnvelopeScope,
     budget: EnvelopeResidentBudget,
   ): Observable<EnvelopeHydration> {
-    return this.observe(filters, scope, budget, "evidence", true) as Observable<EnvelopeHydration>;
-  }
-
-  private observe(
-    filters: EnvelopeFilters,
-    scope: EnvelopeScope,
-    budget: EnvelopeResidentBudget,
-    mode: ViewOptions["mode"],
-    hydration: boolean | "snapshot",
-  ): Observable<ViewRow[] | EnvelopeHydration | ViewState> {
-    filterList(filters);
-    const maxRows = positive(budget.maxRows, "envelope row budget");
-    const maxBytes = positive(budget.maxBytes, "envelope byte budget");
-    const requested = "limit" in budget ? positive(budget.limit as number, "envelope window limit") : maxRows;
-    if (maxRows > this.maxViewRows || maxBytes > this.maxViewBytes) {
-      throw new RangeError("Envelope view exceeds store caps");
-    }
-    const opts = structuredClone({ filters, scope, mode, limit: Math.min(maxRows, requested), maxBytes });
-    const key = binding(opts);
-    return new Observable((subscriber) => {
-      if (this.disposed) {
-        subscriber.complete();
-        return;
-      }
-      let view = this.views.get(key);
-      if (!view) {
-        if (this.views.size >= this.maxViews) {
-          const exhausted: EnvelopeHydration = { status: "incomplete", reason: "budget" };
-          subscriber.next(
-            hydration === "snapshot" ? { rows: [], hydration: exhausted, rowsRevision: 0 } : hydration ? exhausted : [],
-          );
-          subscriber.complete();
-          return;
-        }
-        view = {
-          opts,
-          state: new BehaviorSubject<ViewState>({ rows: [], hydration: { status: "provisional" }, rowsRevision: 0 }),
-          controller: new AbortController(),
-          refs: 0,
-          revision: 0,
-          destructiveRevision: 0,
-          firstRefill: true,
-          dirty: false,
-          running: false,
-          base: [],
-          writeLosses: new Map(),
-          writeLossOverflow: false,
-          hydration: { status: "provisional" },
-        };
-        this.views.set(key, view);
-        this.emit(view);
-        this.refresh(view);
-      }
-      view.refs++;
-      const acquired = view;
-      let last: ViewRow[] | EnvelopeHydration | ViewState | undefined;
-      const sub = acquired.state.subscribe({
-        next: (value) => {
-          const next = hydration === "snapshot" ? value : hydration ? value.hydration : value.rows;
-          if (next !== last) {
-            last = next;
-            // Subscribers may annotate events. Never give out the queued write's
-            // snapshot or let an observer mutate the cache behind its byte accounting.
-            subscriber.next(
-              hydration === "snapshot"
-                ? { ...value, rows: structuredClone(value.rows) }
-                : hydration
-                ? next
-                : structuredClone(next),
-            );
-          }
-        },
-        complete: () => subscriber.complete(),
-      });
-      return () => {
-        sub.unsubscribe();
-        if (--acquired.refs === 0) {
-          acquired.controller.abort();
-          this.waitingForCapacity.delete(acquired);
-          this.views.delete(key);
-        }
-      };
-    });
-  }
-
-  private rowFor(view: View, row: StoredEnvelope): ViewRow | undefined {
-    if (
-      !matchesScope(row, view.opts.scope) ||
-      !filterList(view.opts.filters).some((filter) => matchesRumor(filter, row.rumor))
-    ) {
-      return;
-    }
-    if (view.opts.mode !== "evidence") return row.rumor;
-    const { projection: _projection, sourceRevision: _sourceRevision, ...evidence } = row;
-    return evidence;
-  }
-
-  private pendingFor(view: View, entry: Pending): ViewRow | undefined {
-    return entry.fenced || (view.opts.scope.generation && view.opts.scope.generation !== entry.lease.generation)
-      ? undefined
-      : this.rowFor(view, entry.row);
-  }
-
-  private emit(view: View, coldPage = false): void {
-    if (view.controller.signal.aborted || this.disposed) return;
-    let pending = false;
-    let unknown = [...this.unknownWrites.values()].some((partition) => partition === view.opts.scope.partition);
-    const rows = [...view.base];
-    for (const entry of this.pending.values()) {
-      const row = this.pendingFor(view, entry);
-      if (!row) continue;
-      pending = true;
-      unknown ||= entry.unknown;
-      rows.push(row);
-    }
-    const result = collectRows(view.opts, rows);
-    const previous = view.state.value;
-    const stable = result.rows.length === previous.rows.length &&
-      result.rows.every((row, i) => sameRow(row, previous.rows[i]));
-    const lost = view.writeLossOverflow || view.writeLosses.size > 0;
-    const hydration: EnvelopeHydration = unknown
-      ? { status: "incomplete", reason: "write" }
-      : lost && view.hydration.status !== "error"
-      ? { status: "incomplete", reason: "write", error: view.writeLosses.values().next().value }
-      : pending && view.hydration.status === "ready"
-      ? { status: "provisional" }
-      : view.hydration;
-    const cold = coldPage && !stable && !pending && !unknown && !lost && hydration.status === "provisional";
-    if (!stable || hydration !== previous.hydration) {
-      view.state.next({
-        rows: stable ? previous.rows : result.rows,
-        rowsRevision: stable ? previous.rowsRevision : previous.rowsRevision + 1,
-        hydration,
-        ...(cold ? { coldPage: true } : {}),
-      });
-    }
-  }
-
-  private pendingChanged(entry: Pending): void {
-    for (const view of this.views.values()) if (this.pendingFor(view, entry)) this.emit(view);
-  }
-
-  private refreshPartition(partition: string): void {
-    for (const view of this.views.values()) if (view.opts.scope.partition === partition) this.refresh(view);
-  }
-
-  private settled(id: string, entry: Pending, success: boolean, error: unknown): void {
-    this.pending.delete(id);
-    if (this.disposed) return;
-    for (const view of this.views.values()) {
-      const row = this.pendingFor(view, entry);
-      if (!row) continue;
-      const key = JSON.stringify([entry.row.wrapId, readKey(entry.row)]);
-      if (success) {
-        // Keep just the bounded hot head until an indexed read confirms it. A duplicate put
-        // cannot establish the row's current disposition, so scoped visibility uses DB reads.
-        if (view.opts.scope.disposition === undefined) {
-          view.base = collectRows(view.opts, [...view.base, row]).rows;
-        }
-        view.writeLosses.delete(key);
-        this.refresh(view);
-      } else {
-        if (view.writeLosses.size < Math.min(32, view.opts.limit) || view.writeLosses.has(key)) {
-          view.writeLosses.set(key, error);
-        } else view.writeLossOverflow = true;
-      }
-      this.emit(view);
-    }
-  }
-
-  private invalidate(change: EnvelopeChange): void {
-    if (this.disposed) return;
-    const applies = (partition: string) => change.partition === undefined || change.partition === partition;
-    if (change.type === "reset" || change.type === "removed") {
-      const ids = change.wrapIds && new Set(change.wrapIds);
-      for (const entry of this.pending.values()) {
-        if (applies(entry.lease.partition) && (!ids || ids.has(entry.row.wrapId))) entry.fenced = true;
-      }
-    }
-    for (const view of this.views.values()) {
-      if (!applies(view.opts.scope.partition)) continue;
-      // Exact source hints accompany content insertion or new sources. Scope-less mutations,
-      // generation changes and unknown outcomes still invalidate conservatively.
-      const selected = view.opts.scope.sources;
-      if (
-        selected && change.type === "inserted" && change.sourceKeys &&
-        !selected.some((source) => change.sourceKeys!.includes(sourceKey(source)))
-      ) continue;
-      if (
-        change.type === "reset" || change.type === "removed" ||
-        (change.type === "updated" && view.opts.scope.disposition)
-      ) {
-        view.base = [];
-        view.destructiveRevision++;
-      }
-      this.refresh(view);
-    }
-    this.changes.next(change);
-  }
-
-  private refresh(view: View): void {
-    view.revision++;
-    view.dirty = true;
-    view.hydration = { status: "provisional" };
-    this.emit(view);
-    if (view.running || view.controller.signal.aborted || this.disposed) return;
-    view.running = true;
-    queueMicrotask(() => void this.refill(view));
-  }
-
-  private async refill(view: View): Promise<void> {
-    const { opts, controller: { signal } } = view;
-    // A bulk resident scan is not itself an authority mutation; let it share
-    // ordinary foreground slots, preserving the reserve if reads hang.
-    const work = { signal, priority: "foreground" as const };
-    try {
-      // A dirty scan restarts from the head. Keep the last known bounded rows (unless a
-      // removal invalidated them); don't publish a stale continuation as coherent data.
-      let restarts = 0;
-      while (view.dirty && !signal.aborted && !this.disposed) {
-        view.dirty = false;
-        const version = view.revision;
-        const destructive = view.destructiveRevision;
-        let cursor: string | undefined;
-        let revision = 0;
-        let rows: ViewRow[] = [];
-        let complete = false;
-        let overflow = false;
-        try {
-          for (let i = 0; i < this.maxRefillPages; i++) {
-            const page: Page = {
-              limit: opts.mode === "window" ? Math.min(opts.limit, 16) : opts.mode === "evidence" ? 8 : 16,
-              maxBytes: this.maxScanBytes,
-              cursor,
-              consistency: "strict",
-            };
-            const result: PageResult<ViewRow> = opts.mode === "evidence"
-              ? await this.envelopes({}, opts.scope, page, work)
-              : await this.page(opts.filters, opts.scope, page, work);
-            if (signal.aborted || this.disposed) return;
-            if (version !== view.revision && (i > 0 || destructive !== view.destructiveRevision)) break;
-            if (result.changed || (i > 0 && revision !== result.revision)) throw new StaleEnvelopeCursorError();
-            revision = result.revision;
-            const batch = opts.mode === "evidence"
-              ? result.rows.flatMap((row) => this.rowFor(view, row as StoredEnvelope) ?? [])
-              : result.rows;
-            const collected = collectRows(opts, [...rows, ...batch]);
-            rows = collected.rows;
-            cursor = result.cursor;
-            overflow = collected.overflow;
-            // A concurrent insert cannot invalidate already authenticated evidence.
-            // Keep such head updates provisional and retry, but never merge an old
-            // read across a removal, scoped disposition change, or generation reset.
-            view.base = collectRows(opts, [...rows, ...view.base]).rows;
-            this.emit(view, view.firstRefill && opts.mode === "evidence" && version === view.revision && !!cursor);
-            if (version !== view.revision) break;
-            if (overflow || !cursor || (opts.mode === "window" && rows.length >= opts.limit)) {
-              complete = !overflow && (!cursor || opts.mode === "window");
-              if (opts.mode === "window" && rows.length >= opts.limit) complete = true;
-              break;
-            }
-          }
-          if (version === view.revision) {
-            view.firstRefill = false;
-            if (complete || overflow) view.base = rows;
-            view.hydration = complete
-              ? { status: "ready", revision }
-              : { status: "incomplete", reason: overflow ? "budget" : "refill", revision };
-            this.emit(view);
-          }
-        } catch (error) {
-          if (signal.aborted || this.disposed) return;
-          if (error instanceof StaleEnvelopeCursorError && restarts < 2) view.dirty = true;
-          else if (version === view.revision) {
-            view.firstRefill = false;
-            if (error instanceof EnvelopeOperationError && error.reason === "capacity") {
-              this.waitingForCapacity.add(view);
-            }
-            view.hydration = error instanceof EnvelopePageBudgetError
-              ? { status: "incomplete", reason: "budget", error }
-              : error instanceof EnvelopeOperationError
-              ? { status: "incomplete", reason: "storage", error }
-              : { status: "error", error };
-            this.emit(view);
-          }
-        }
-        if (++restarts > 2 && view.dirty) {
-          view.hydration = { status: "incomplete", reason: "refill" };
-          this.emit(view);
-          // Give other scopes a turn under steady mutation and retry from the head.
-          await yieldToStorage(signal);
-          restarts = 0;
-        }
-      }
-    } finally {
-      view.running = false;
-    }
+    return this.views.observe(filters, scope, budget, "evidence", "hydration") as Observable<EnvelopeHydration>;
   }
 
   /** Close admission, release reactive projections and cancel reads without closing the injected adapter. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.scheduler.dispose();
+    this.reader.dispose();
     this.databaseSubscription.unsubscribe();
-    for (const view of this.views.values()) {
-      view.controller.abort();
-      view.state.complete();
-    }
-    this.views.clear();
-    this.waitingForCapacity.clear();
-    this.pending.clear();
-    this.unknownWrites.clear();
+    this.views.dispose();
+    this.overlay.dispose();
     this.changes.complete();
   }
 
   /** Wait for owned work until an absolute epoch-millisecond deadline. */
   drain(deadline?: number): Promise<EnvelopeDrain> {
-    return this.scheduler.drain(deadline);
+    return this.reader.drain(deadline);
   }
 }
 

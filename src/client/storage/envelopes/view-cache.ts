@@ -1,0 +1,554 @@
+import type { Rumor } from "applesauce-core/helpers/event";
+import { BehaviorSubject, Observable, type Subscription } from "rxjs";
+import { rumorMs } from "../../../helpers/stream.ts";
+import {
+  type Envelope,
+  type EnvelopeChange,
+  type EnvelopeFilters,
+  EnvelopePageBudgetError,
+  type EnvelopeQuery,
+  type EnvelopeScope,
+  type Page,
+  type PageResult,
+  StaleEnvelopeCursorError,
+  type StoredEnvelope,
+} from "./database.ts";
+import { sourceKey } from "./evidence.ts";
+import type { PendingWrite, PendingWriteEvent, PendingWriteOverlay } from "./pending-overlay.ts";
+import { binding, filterList, matchesRumor, matchesScope, MAX_VALUE_BYTES, valueBytes } from "./query.ts";
+import type { EnvelopeWorkOptions } from "./reader.ts";
+import { EnvelopeOperationError, scheduleEnvelopeTimer } from "./scheduler.ts";
+
+/** Explicit cap on distinct resident rows and their serialized UTF-8 size. */
+export interface EnvelopeResidentBudget {
+  maxRows: number;
+  maxBytes: number;
+}
+
+/** Newest bounded window; hydration is tracked separately from the first emission. */
+export interface EnvelopeWindowOptions extends EnvelopeResidentBudget {
+  limit: number;
+}
+
+/** Read coverage, never implied by the presence or absence of rows. */
+export type EnvelopeHydration =
+  | { status: "provisional" }
+  | { status: "ready"; revision: number }
+  | { status: "incomplete"; reason: "budget" | "refill" | "storage" | "write"; error?: unknown; revision?: number }
+  | { status: "error"; error: unknown };
+
+/** Rows and their matching coverage, published atomically for authority consumers. */
+export interface EnvelopeEvidenceView {
+  rows: Envelope[];
+  hydration: EnvelopeHydration;
+  /** Local row revision; unchanged when just hydration changes. */
+  rowsRevision?: number;
+  /** Only an intermediate page of the first durable refill, never a write or invalidation. */
+  coldPage?: true;
+}
+
+/** View cache limits. */
+export interface EnvelopeViewCacheOptions {
+  maxViews?: number;
+  maxViewRows?: number;
+  maxViewBytes?: number;
+  maxRefillPages?: number;
+  maxScanBytes?: number;
+}
+
+/** Scheduled durable page reads that refill views. */
+export interface EnvelopeViewSource {
+  /** Distinct-rumor page. */
+  page(
+    filters: EnvelopeFilters,
+    scope: EnvelopeScope,
+    page: Page,
+    options: EnvelopeWorkOptions,
+  ): Promise<PageResult<Rumor>>;
+  /** Original envelope page. */
+  envelopes(
+    query: EnvelopeQuery,
+    scope: EnvelopeScope,
+    page: Page,
+    options: EnvelopeWorkOptions,
+  ): Promise<PageResult<StoredEnvelope>>;
+}
+
+/** Projection shape requested by a public observer. */
+export type EnvelopeViewMode = "window" | "resident" | "evidence";
+
+/** What a public observer receives from a shared view. */
+export type EnvelopeViewOutput = "rows" | "hydration" | "snapshot";
+
+interface ViewOptions {
+  filters: EnvelopeFilters;
+  scope: EnvelopeScope;
+  mode: EnvelopeViewMode;
+  limit: number;
+  maxBytes: number;
+}
+
+type ViewRow = Rumor | Envelope;
+const rowBytes = new WeakMap<ViewRow, number>();
+const evidenceKeys = new WeakMap<Envelope, string>();
+
+interface ViewState {
+  rows: ViewRow[];
+  hydration: EnvelopeHydration;
+  rowsRevision: number;
+  coldPage?: true;
+}
+
+interface View {
+  opts: ViewOptions;
+  state: BehaviorSubject<ViewState>;
+  controller: AbortController;
+  refs: number;
+  revision: number;
+  destructiveRevision: number;
+  firstRefill: boolean;
+  dirty: boolean;
+  running: boolean;
+  base: ViewRow[];
+  writeLosses: Map<string, unknown>;
+  writeLossOverflow: boolean;
+  hydration: EnvelopeHydration;
+}
+
+function positive(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`Invalid ${name}`);
+  return value;
+}
+
+function yieldToStorage(signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      cancelTimer();
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const cancelTimer = scheduleEnvelopeTimer(done, 0);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+function readKey(row: ViewRow): string {
+  if (!("rumor" in row)) return row.id;
+  let key = evidenceKeys.get(row);
+  if (key === undefined) {
+    key = JSON.stringify([row.rumorId, row.seal.id, [...new Set(row.sources.map(sourceKey))].sort()]);
+    evidenceKeys.set(row, key);
+  }
+  return key;
+}
+
+function compareRows(a: ViewRow, b: ViewRow, scope: EnvelopeScope): number {
+  if ("rumor" in a && "rumor" in b) {
+    return b.wrapCreatedAt - a.wrapCreatedAt || (a.wrapId < b.wrapId ? -1 : a.wrapId > b.wrapId ? 1 : 0);
+  }
+  const ra = a as Rumor;
+  const rb = b as Rumor;
+  const time = scope.order === "protocol" ? rumorMs(rb) - rumorMs(ra) : rb.created_at - ra.created_at;
+  return time || (ra.id < rb.id ? -1 : ra.id > rb.id ? 1 : 0);
+}
+
+function sameRow(a: ViewRow, b: ViewRow): boolean {
+  if (a === b) return true;
+  if ("rumor" in a && "rumor" in b) {
+    if (a.wrapId !== b.wrapId || readKey(a) !== readKey(b) || a.relays.length !== b.relays.length) return false;
+    if (
+      a.sources.some((source) =>
+        !b.sources.some((other) => sourceKey(source) === sourceKey(other) && source.beforeMs === other.beforeMs)
+      )
+    ) return false;
+    return a.relays.every((relay) => b.relays.some((other) => relay.url === other.url && relay.type === other.type));
+  }
+  return !("rumor" in a) && !("rumor" in b) && a.id === b.id;
+}
+
+function collectRows(view: ViewOptions, rows: Iterable<ViewRow>): { rows: ViewRow[]; overflow: boolean } {
+  const distinct = new Map<string, ViewRow>();
+  for (const row of rows) {
+    const key = readKey(row);
+    const previous = distinct.get(key);
+    if (!previous || compareRows(row, previous, view.scope) < 0) distinct.set(key, row);
+  }
+  const ordered = [...distinct.values()].sort((a, b) => compareRows(a, b, view.scope));
+  const filters = filterList(view.filters);
+  const counts = filters.map(() => 0);
+  let bytes = 2; // Serialized array brackets.
+  const result: ViewRow[] = [];
+  for (const row of ordered) {
+    if (view.mode !== "evidence") {
+      const matched = filters.map((f, i) => counts[i] < (f.limit ?? Infinity) && matchesRumor(f, row as Rumor));
+      if (!matched.includes(true)) continue;
+      matched.forEach((match, i) => {
+        if (match) counts[i]++;
+      });
+    }
+    let bytesForRow = rowBytes.get(row);
+    if (bytesForRow === undefined) {
+      bytesForRow = valueBytes(row);
+      rowBytes.set(row, bytesForRow);
+    }
+    const size = bytesForRow + Number(result.length > 0);
+    if (result.length >= view.limit || bytes + size > view.maxBytes) return { rows: result, overflow: true };
+    result.push(row);
+    bytes += size;
+  }
+  return { rows: result, overflow: false };
+}
+
+/** Shared, reference-counted, bounded live read projections merged with pending writes. */
+export class EnvelopeViewCache {
+  private readonly views = new Map<string, View>();
+  private readonly waitingForCapacity = new Set<View>();
+  private readonly subscriptions: Subscription[] = [];
+  private readonly maxViews: number;
+  private readonly maxViewRows: number;
+  private readonly maxViewBytes: number;
+  private readonly maxRefillPages: number;
+  private readonly maxScanBytes: number;
+  private disposed = false;
+
+  /** Validate caps and follow overlay and capacity notifications. */
+  constructor(
+    private readonly source: EnvelopeViewSource,
+    private readonly overlay: PendingWriteOverlay,
+    capacity$: Observable<void>,
+    options: EnvelopeViewCacheOptions = {},
+  ) {
+    this.maxViews = positive(options.maxViews ?? 32, "envelope view count");
+    this.maxViewRows = positive(options.maxViewRows ?? 4096, "envelope view row cap");
+    this.maxViewBytes = positive(options.maxViewBytes ?? 16 * 1024 * 1024, "envelope view byte cap");
+    this.maxRefillPages = positive(options.maxRefillPages ?? 1024, "envelope refill cap");
+    this.maxScanBytes = positive(options.maxScanBytes ?? 1024 * 1024, "envelope refill byte cap");
+    if (this.maxScanBytes > MAX_VALUE_BYTES) throw new RangeError("Envelope refill byte cap exceeds adapter limit");
+    this.subscriptions.push(
+      capacity$.subscribe(() => {
+        for (const view of this.waitingForCapacity) this.refresh(view);
+        this.waitingForCapacity.clear();
+      }),
+      overlay.events$.subscribe((event) => this.pendingEvent(event)),
+    );
+  }
+
+  /** Observe one shared view as rows, hydration, or an atomic snapshot of both. */
+  observe(
+    filters: EnvelopeFilters,
+    scope: EnvelopeScope,
+    budget: EnvelopeResidentBudget | EnvelopeWindowOptions,
+    mode: EnvelopeViewMode,
+    output: EnvelopeViewOutput,
+  ): Observable<unknown> {
+    const hydration = output === "snapshot" ? "snapshot" : output === "hydration";
+    filterList(filters);
+    const maxRows = positive(budget.maxRows, "envelope row budget");
+    const maxBytes = positive(budget.maxBytes, "envelope byte budget");
+    const requested = "limit" in budget ? positive(budget.limit as number, "envelope window limit") : maxRows;
+    if (maxRows > this.maxViewRows || maxBytes > this.maxViewBytes) {
+      throw new RangeError("Envelope view exceeds store caps");
+    }
+    const opts = structuredClone({ filters, scope, mode, limit: Math.min(maxRows, requested), maxBytes });
+    const key = binding(opts);
+    return new Observable((subscriber) => {
+      if (this.disposed) {
+        subscriber.complete();
+        return;
+      }
+      let view = this.views.get(key);
+      if (!view) {
+        if (this.views.size >= this.maxViews) {
+          const exhausted: EnvelopeHydration = { status: "incomplete", reason: "budget" };
+          subscriber.next(
+            hydration === "snapshot" ? { rows: [], hydration: exhausted, rowsRevision: 0 } : hydration ? exhausted : [],
+          );
+          subscriber.complete();
+          return;
+        }
+        view = {
+          opts,
+          state: new BehaviorSubject<ViewState>({ rows: [], hydration: { status: "provisional" }, rowsRevision: 0 }),
+          controller: new AbortController(),
+          refs: 0,
+          revision: 0,
+          destructiveRevision: 0,
+          firstRefill: true,
+          dirty: false,
+          running: false,
+          base: [],
+          writeLosses: new Map(),
+          writeLossOverflow: false,
+          hydration: { status: "provisional" },
+        };
+        this.views.set(key, view);
+        this.emit(view);
+        this.refresh(view);
+      }
+      view.refs++;
+      const acquired = view;
+      let last: ViewRow[] | EnvelopeHydration | ViewState | undefined;
+      const sub = acquired.state.subscribe({
+        next: (value) => {
+          const next = hydration === "snapshot" ? value : hydration ? value.hydration : value.rows;
+          if (next !== last) {
+            last = next;
+            // Subscribers may annotate events. Never give out the queued write's
+            // snapshot or let an observer mutate the cache behind its byte accounting.
+            subscriber.next(
+              hydration === "snapshot"
+                ? { ...value, rows: structuredClone(value.rows) }
+                : hydration
+                ? next
+                : structuredClone(next),
+            );
+          }
+        },
+        complete: () => subscriber.complete(),
+      });
+      return () => {
+        sub.unsubscribe();
+        if (--acquired.refs === 0) {
+          acquired.controller.abort();
+          this.waitingForCapacity.delete(acquired);
+          this.views.delete(key);
+        }
+      };
+    });
+  }
+
+  private rowFor(view: View, row: StoredEnvelope): ViewRow | undefined {
+    if (
+      !matchesScope(row, view.opts.scope) ||
+      !filterList(view.opts.filters).some((filter) => matchesRumor(filter, row.rumor))
+    ) {
+      return;
+    }
+    if (view.opts.mode !== "evidence") return row.rumor;
+    const { projection: _projection, sourceRevision: _sourceRevision, ...evidence } = row;
+    return evidence;
+  }
+
+  private pendingFor(view: View, entry: PendingWrite): ViewRow | undefined {
+    return entry.fenced || (view.opts.scope.generation && view.opts.scope.generation !== entry.lease.generation)
+      ? undefined
+      : this.rowFor(view, entry.row);
+  }
+
+  private emit(view: View, coldPage = false): void {
+    if (view.controller.signal.aborted || this.disposed) return;
+    let pending = false;
+    let unknown = this.overlay.uncertain(view.opts.scope.partition);
+    const rows = [...view.base];
+    for (const entry of this.overlay.entries()) {
+      const row = this.pendingFor(view, entry);
+      if (!row) continue;
+      pending = true;
+      unknown ||= entry.unknown;
+      rows.push(row);
+    }
+    const result = collectRows(view.opts, rows);
+    const previous = view.state.value;
+    const stable = result.rows.length === previous.rows.length &&
+      result.rows.every((row, i) => sameRow(row, previous.rows[i]));
+    const lost = view.writeLossOverflow || view.writeLosses.size > 0;
+    const hydration: EnvelopeHydration = unknown
+      ? { status: "incomplete", reason: "write" }
+      : lost && view.hydration.status !== "error"
+      ? { status: "incomplete", reason: "write", error: view.writeLosses.values().next().value }
+      : pending && view.hydration.status === "ready"
+      ? { status: "provisional" }
+      : view.hydration;
+    const cold = coldPage && !stable && !pending && !unknown && !lost && hydration.status === "provisional";
+    if (!stable || hydration !== previous.hydration) {
+      view.state.next({
+        rows: stable ? previous.rows : result.rows,
+        rowsRevision: stable ? previous.rowsRevision : previous.rowsRevision + 1,
+        hydration,
+        ...(cold ? { coldPage: true } : {}),
+      });
+    }
+  }
+
+  private pendingEvent(event: PendingWriteEvent): void {
+    if (event.type === "changed") this.pendingChanged(event.entry);
+    else if (event.type === "settled") this.settled(event.entry, event.success, event.error);
+    else this.refreshPartition(event.partition);
+  }
+
+  private pendingChanged(entry: PendingWrite): void {
+    for (const view of this.views.values()) if (this.pendingFor(view, entry)) this.emit(view);
+  }
+
+  private refreshPartition(partition: string): void {
+    for (const view of this.views.values()) if (view.opts.scope.partition === partition) this.refresh(view);
+  }
+
+  private settled(entry: PendingWrite, success: boolean, error: unknown): void {
+    if (this.disposed) return;
+    for (const view of this.views.values()) {
+      const row = this.pendingFor(view, entry);
+      if (!row) continue;
+      const key = JSON.stringify([entry.row.wrapId, readKey(entry.row)]);
+      if (success) {
+        // Keep just the bounded hot head until an indexed read confirms it. A duplicate put
+        // cannot establish the row's current disposition, so scoped visibility uses DB reads.
+        if (view.opts.scope.disposition === undefined) {
+          view.base = collectRows(view.opts, [...view.base, row]).rows;
+        }
+        view.writeLosses.delete(key);
+        this.refresh(view);
+      } else {
+        if (view.writeLosses.size < Math.min(32, view.opts.limit) || view.writeLosses.has(key)) {
+          view.writeLosses.set(key, error);
+        } else view.writeLossOverflow = true;
+      }
+      this.emit(view);
+    }
+  }
+
+  /** Refill views a durable change may affect; fence the overlay first. */
+  invalidate(change: EnvelopeChange): void {
+    if (this.disposed) return;
+    const applies = (partition: string) => change.partition === undefined || change.partition === partition;
+    for (const view of this.views.values()) {
+      if (!applies(view.opts.scope.partition)) continue;
+      // Exact source hints accompany content insertion or new sources. Scope-less mutations,
+      // generation changes and unknown outcomes still invalidate conservatively.
+      const selected = view.opts.scope.sources;
+      if (
+        selected && change.type === "inserted" && change.sourceKeys &&
+        !selected.some((source) => change.sourceKeys!.includes(sourceKey(source)))
+      ) continue;
+      if (
+        change.type === "reset" || change.type === "removed" ||
+        (change.type === "updated" && view.opts.scope.disposition)
+      ) {
+        view.base = [];
+        view.destructiveRevision++;
+      }
+      this.refresh(view);
+    }
+  }
+
+  private refresh(view: View): void {
+    view.revision++;
+    view.dirty = true;
+    view.hydration = { status: "provisional" };
+    this.emit(view);
+    if (view.running || view.controller.signal.aborted || this.disposed) return;
+    view.running = true;
+    queueMicrotask(() => void this.refill(view));
+  }
+
+  private async refill(view: View): Promise<void> {
+    const { opts, controller: { signal } } = view;
+    // A bulk resident scan is not itself an authority mutation; let it share
+    // ordinary foreground slots, preserving the reserve if reads hang.
+    const work = { signal, priority: "foreground" as const };
+    try {
+      // A dirty scan restarts from the head. Keep the last known bounded rows (unless a
+      // removal invalidated them); don't publish a stale continuation as coherent data.
+      let restarts = 0;
+      while (view.dirty && !signal.aborted && !this.disposed) {
+        view.dirty = false;
+        const version = view.revision;
+        const destructive = view.destructiveRevision;
+        let cursor: string | undefined;
+        let revision = 0;
+        let rows: ViewRow[] = [];
+        let complete = false;
+        let overflow = false;
+        try {
+          for (let i = 0; i < this.maxRefillPages; i++) {
+            const page: Page = {
+              limit: opts.mode === "window" ? Math.min(opts.limit, 16) : opts.mode === "evidence" ? 8 : 16,
+              maxBytes: this.maxScanBytes,
+              cursor,
+              consistency: "strict",
+            };
+            const result: PageResult<ViewRow> = opts.mode === "evidence"
+              ? await this.source.envelopes({}, opts.scope, page, work)
+              : await this.source.page(opts.filters, opts.scope, page, work);
+            if (signal.aborted || this.disposed) return;
+            if (version !== view.revision && (i > 0 || destructive !== view.destructiveRevision)) break;
+            if (result.changed || (i > 0 && revision !== result.revision)) throw new StaleEnvelopeCursorError();
+            revision = result.revision;
+            const batch = opts.mode === "evidence"
+              ? result.rows.flatMap((row) => this.rowFor(view, row as StoredEnvelope) ?? [])
+              : result.rows;
+            const collected = collectRows(opts, [...rows, ...batch]);
+            rows = collected.rows;
+            cursor = result.cursor;
+            overflow = collected.overflow;
+            // A concurrent insert cannot invalidate already authenticated evidence.
+            // Keep such head updates provisional and retry, but never merge an old
+            // read across a removal, scoped disposition change, or generation reset.
+            view.base = collectRows(opts, [...rows, ...view.base]).rows;
+            this.emit(view, view.firstRefill && opts.mode === "evidence" && version === view.revision && !!cursor);
+            if (version !== view.revision) break;
+            if (overflow || !cursor || (opts.mode === "window" && rows.length >= opts.limit)) {
+              complete = !overflow && (!cursor || opts.mode === "window");
+              if (opts.mode === "window" && rows.length >= opts.limit) complete = true;
+              break;
+            }
+          }
+          if (version === view.revision) {
+            view.firstRefill = false;
+            if (complete || overflow) view.base = rows;
+            view.hydration = complete
+              ? { status: "ready", revision }
+              : { status: "incomplete", reason: overflow ? "budget" : "refill", revision };
+            this.emit(view);
+          }
+        } catch (error) {
+          if (signal.aborted || this.disposed) return;
+          if (error instanceof StaleEnvelopeCursorError && restarts < 2) view.dirty = true;
+          else if (version === view.revision) {
+            view.firstRefill = false;
+            if (error instanceof EnvelopeOperationError && error.reason === "capacity") {
+              this.waitingForCapacity.add(view);
+            }
+            view.hydration = error instanceof EnvelopePageBudgetError
+              ? { status: "incomplete", reason: "budget", error }
+              : error instanceof EnvelopeOperationError
+              ? { status: "incomplete", reason: "storage", error }
+              : { status: "error", error };
+            this.emit(view);
+          }
+        }
+        if (++restarts > 2 && view.dirty) {
+          view.hydration = { status: "incomplete", reason: "refill" };
+          this.emit(view);
+          // Give other scopes a turn under steady mutation and retry from the head.
+          await yieldToStorage(signal);
+          restarts = 0;
+        }
+      }
+    } finally {
+      view.running = false;
+    }
+  }
+
+  /** Report an adapter change-stream failure on every live view. */
+  fail(error: unknown): void {
+    for (const view of this.views.values()) {
+      view.hydration = { status: "error", error };
+      this.emit(view);
+    }
+  }
+
+  /** Release reactive projections and cancel their reads. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const subscription of this.subscriptions) subscription.unsubscribe();
+    for (const view of this.views.values()) {
+      view.controller.abort();
+      view.state.complete();
+    }
+    this.views.clear();
+    this.waitingForCapacity.clear();
+  }
+}
