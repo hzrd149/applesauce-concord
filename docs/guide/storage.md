@@ -191,7 +191,8 @@ const envelopeDatabaseFactory = (account, community) =>
 
 Open every handle for the same account and community on the same data, publish `notify()`ed changes to all of their
 `changes$`, and pass `{ volatile: true }` when the data does not survive a restart. `ConcordEnvelopeDatabase` is the
-interface the library implements; type against it, but don't implement it yourself.
+interface the library implements; type against it, but don't implement it yourself. Treat rows as opaque values
+addressed only through the schema's key paths; a new `ENVELOPE_SCHEMA_VERSION` is a breaking change for custom backends.
 
 ### Standalone private channels
 

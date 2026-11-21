@@ -19,7 +19,8 @@
   reads from settled authority.
 - `Envelopes` provides account-scoped memory, IndexedDB and SQLite factories for storing verified community evidence.
 - `Envelopes.createEnvelopeDatabase(backend, identity)` builds a full message database on your own storage engine, which
-  only implements the small `Backend`/`Transaction` table interface instead of all of `ConcordEnvelopeDatabase`.
+  only implements the small `Backend`/`Transaction` table interface over the frozen `envelopeTableSchema` (versioned by
+  `ENVELOPE_SCHEMA_VERSION`) instead of all of `ConcordEnvelopeDatabase`.
 - `ConcordChannel.ephemeral$` receives verified typing and voice signals without retaining them in history.
 
 ### Breaking Changes

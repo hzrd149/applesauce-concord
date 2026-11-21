@@ -1,6 +1,13 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { type ConcordEnvelopeDatabaseFactory, ConcordEnvelopeStore, createEnvelopeDatabase } from "../index.ts";
+import {
+  type ConcordEnvelopeDatabaseFactory,
+  ConcordEnvelopeStore,
+  createEnvelopeDatabase,
+  createMemoryEnvelopeDatabaseFactory,
+  envelopeTableSchema,
+  type TableSchema,
+} from "../index.ts";
 import { envelopeDatabaseConformance, fixture } from "./conformance.ts";
 import { naiveBackendFactory } from "./naive-backend.ts";
 
@@ -37,5 +44,33 @@ describe("createEnvelopeDatabase", () => {
     const backend = naiveBackendFactory()("a", "c");
     expect(createEnvelopeDatabase(backend, undefined, { volatile: true }).volatile).toBe(true);
     expect(createEnvelopeDatabase(backend).volatile).toBeUndefined();
+  });
+
+  it("refuses consumer mutation of the shared schema that built-in adapters read", async () => {
+    const schema = envelopeTableSchema as unknown as Record<string, TableSchema>;
+    const indexes = schema.envelopes.indexes;
+    expect(() => {
+      indexes.order = { keyPath: "id" };
+    }).toThrow(TypeError);
+    expect(() => {
+      delete indexes.author;
+    }).toThrow(TypeError);
+    expect(() => {
+      (schema.envelopes.primary as string[]).push("extra");
+    }).toThrow(TypeError);
+    expect(() => {
+      schema.extra = { primary: "id", indexes: {} };
+    }).toThrow(TypeError);
+    expect(indexes.order).toEqual({ keyPath: "order" });
+    expect(schema.envelopes.primary).toEqual(["partition", "id"]);
+
+    const database = createMemoryEnvelopeDatabaseFactory()("account", "community");
+    try {
+      const lease = await database.openPartition("channel:one");
+      await database.put([fixture(lease.partition, 1)], lease);
+      expect((await database.rumors({}, lease, { limit: 5 })).rows).toHaveLength(1);
+    } finally {
+      await database.close();
+    }
   });
 });

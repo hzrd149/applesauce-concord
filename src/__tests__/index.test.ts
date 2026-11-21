@@ -62,6 +62,7 @@ describe("concord exports", () => {
     expect(Object.keys(client.Envelopes).sort()).toEqual([
       "ConcordEnvelopePartition",
       "ConcordEnvelopeStore",
+      "ENVELOPE_SCHEMA_VERSION",
       "EnvelopeConflictError",
       "EnvelopeOperationError",
       "EnvelopeOperationUnknownError",

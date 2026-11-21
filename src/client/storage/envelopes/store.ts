@@ -433,10 +433,11 @@ export class ConcordEnvelopeStore {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.reader.dispose();
-    this.databaseSubscription.unsubscribe();
+    // Release projections first so a write settling synchronously during scheduler disposal cannot refresh them.
     this.views.dispose();
     this.overlay.dispose();
+    this.reader.dispose();
+    this.databaseSubscription.unsubscribe();
     this.changes.complete();
   }
 

@@ -98,7 +98,10 @@ export interface BudgetRow {
   owners?: Key;
 }
 
-/** Transaction tables shared between adapters. */
+/**
+ * Row value stored in each table. Custom backends treat rows as opaque structured-cloneable values and address them
+ * only through the {@link envelopeTableSchema} key paths; their fields are the engine's internal index encoding.
+ */
 export interface Rows {
   envelopes: EnvelopeRow;
   rumors: RumorRow;
@@ -118,8 +121,19 @@ export interface TableSchema {
   indexes: Record<string, { keyPath: string | string[]; multiEntry?: boolean }>;
 }
 
-/** Fixed version-one schema. All content keys start with the opaque partition name. */
-export const schema: Record<Table, TableSchema> = {
+/** Version of {@link envelopeTableSchema}; any change to it is breaking for custom backends. */
+export const ENVELOPE_SCHEMA_VERSION = 1 as const;
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** Fixed version-one schema, deeply frozen. All content keys start with the opaque partition name. */
+export const schema: Record<Table, TableSchema> = deepFreeze({
   envelopes: {
     primary: ["partition", "id"],
     indexes: {
@@ -170,7 +184,7 @@ export const schema: Record<Table, TableSchema> = {
       owners: { keyPath: "owners" },
     },
   },
-};
+});
 
 /**
  * One serialized transaction over the {@link envelopeTableSchema} tables.
@@ -219,7 +233,10 @@ export interface Backend {
   close(): Promise<void>;
 }
 
-/** The fixed table and index schema a custom {@link Backend} must store. */
+/**
+ * The fixed table and index schema a custom {@link Backend} must store, at {@link ENVELOPE_SCHEMA_VERSION}. It is
+ * deeply frozen and shared with the built-in adapters.
+ */
 export const envelopeTableSchema: Readonly<Record<Table, TableSchema>> = schema;
 
 /** Compare compound keys using IndexedDB's ordering for numbers, strings and array prefixes. */
