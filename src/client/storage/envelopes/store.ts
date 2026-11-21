@@ -446,6 +446,9 @@ export class ConcordEnvelopeStore {
   }
 }
 
+// The scoping methods below are written out rather than generated: each one moves the store's scope/lease argument
+// to an optional trailing position, which a mapped type cannot express, and JSR slow-type checks need explicit
+// signatures on every public member.
 /** Generation-scoped operations for one partition in a community envelope store. */
 export class ConcordEnvelopePartition {
   readonly identity: EnvelopeDatabaseIdentity | undefined;

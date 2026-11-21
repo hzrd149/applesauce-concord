@@ -25,7 +25,8 @@ import {
 } from "../database.ts";
 import { publicSource, sourceKey } from "../evidence.ts";
 import { binding, checkBatch, checkIds, valueBytes } from "../query.ts";
-import { bump, type EngineContext, own, write } from "./lifecycle.ts";
+import { bump, type EngineContext, own } from "./lifecycle.ts";
+import { write } from "./transaction.ts";
 import { checkEnvelopeBatch, insert, removeOne, rowOf, validateProjection } from "./rows.ts";
 
 /** Held-message caps applied when a transition holds new envelopes (CORD-03 §1). */

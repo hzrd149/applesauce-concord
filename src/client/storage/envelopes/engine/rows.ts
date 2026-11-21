@@ -16,10 +16,12 @@ import type {
 } from "../database.ts";
 import { publicSource, sourceKey, wireEvent } from "../evidence.ts";
 import { checkBatch, checkIds, envelopeWriteBytes, hasHeldSource, MAX_VALUE_BYTES, valueBytes } from "../query.ts";
-import { bump, type EngineContext, own, write } from "./lifecycle.ts";
+import { bump, type EngineContext, own } from "./lifecycle.ts";
+import { write } from "./transaction.ts";
 
 const pending: EnvelopeProjection = { disposition: "pending", judgmentRevision: 0 };
 
+/** Reject a put batch that is malformed or whose derived index rows would exceed the adapter value budget. */
 export function checkEnvelopeBatch(values: readonly Envelope[]): void {
   checkBatch(values);
   let bytes = 0;
@@ -88,6 +90,7 @@ function scopeKeys(value: StoredEnvelope): Key[] {
   return scopes;
 }
 
+/** Encode a stored envelope and every derived index key into its backend row. */
 export function rowOf(value: StoredEnvelope, addedRevision: number): EnvelopeRow {
   const p = value.partition, id = value.wrapId, w = -value.wrapCreatedAt, ms = -value.ms;
   const channel = value.plane.channelId ?? "", disposition = value.projection.disposition;
@@ -119,6 +122,7 @@ export function rowOf(value: StoredEnvelope, addedRevision: number): EnvelopeRow
   };
 }
 
+/** Validate a cached judgment and copy only its known fields, so callers cannot persist extra data. */
 export function validateProjection(projection: EnvelopeProjection): EnvelopeProjection {
   const { disposition, judgmentRevision, admittedHistory, silent, sourceAdmissions } = projection;
   if (
@@ -153,6 +157,12 @@ export function validateProjection(projection: EnvelopeProjection): EnvelopeProj
   };
 }
 
+/**
+ * Insert a verified envelope or merge new sources and relays into the existing immutable copy.
+ *
+ * Returns the change to notify after commit, or `undefined` when nothing new was observed; throws on a
+ * conflicting immutable copy or when merged observations exceed their budget.
+ */
 export async function insert(
   tx: Transaction,
   input: Envelope,
@@ -282,6 +292,7 @@ export async function insert(
   };
 }
 
+/** Delete one wrap with its relation and hold, and the rumor once no wrap still references it. */
 export async function removeOne(tx: Transaction, partition: string, id: string): Promise<boolean> {
   const row = await tx.get("envelopes", [partition, id]);
   if (!row) return false;
@@ -293,6 +304,7 @@ export async function removeOne(tx: Transaction, partition: string, id: string):
   return true;
 }
 
+/** Whether some envelope of this rumor matches the scope's plane, source and disposition filters. */
 export async function hasScopedRumor(tx: Transaction, scope: EnvelopeScope, id: string): Promise<boolean> {
   if (scope.sources) {
     for (const source of scope.sources) {
