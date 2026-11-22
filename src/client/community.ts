@@ -159,13 +159,8 @@ import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } 
 import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
-import { ConcordMediaResolver } from "./media/resolver.ts";
-import {
-  channelMedia,
-  communityMedia,
-  type ConcordChannelMedia,
-  type ConcordCommunityMedia,
-} from "./media/services.ts";
+import { CommunityMediaAccess } from "./media/access.ts";
+import type { ConcordChannelMedia, ConcordCommunityMedia } from "./media/services.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
 import { defaultStorage } from "./storage/key-value/local-storage.ts";
 import { PendingRefoundingStore } from "./administration/pending-refounding-store.ts";
@@ -306,11 +301,8 @@ function sameStanding(a: Standing, b: Standing): boolean {
 export class ConcordCommunity {
   /** Verified icon and banner reads; apps own display object URLs. */
   readonly media: ConcordCommunityMedia;
-  private readonly mediaResolver: ConcordMediaResolver;
-  private readonly mediaFactory: ConcordMediaStoreFactory;
-  private readonly mediaTokens = new Map<string, AbortController>();
-  private readonly mediaAccess = new Map<string, boolean>();
-  private readonly restoredPrivateChannels: Set<string>;
+  /** Channel media tokens, access reconciliation and the resolver behind {@link media}. */
+  private readonly mediaAccess: CommunityMediaAccess;
   private readonly disposedSignal = new ReplaySubject<void>(1);
   /** Completes channel-owned observations when the community is disposed. */
   readonly disposed$: Observable<void> = this.disposedSignal.asObservable();
@@ -575,18 +567,7 @@ export class ConcordCommunity {
       communityId: options.material.community_id,
     });
     this.diagnostics$ = this.diagnostics.diagnostics$;
-    this.mediaFactory = options.mediaFactory ?? createMemoryMediaStoreFactory();
-    this.restoredPrivateChannels = new Set(options.material.channels.map((channel) => channel.id));
-    this.mediaResolver = new ConcordMediaResolver({
-      communityId: options.material.community_id,
-      factory: this.mediaFactory,
-      transport: options.mediaTransport,
-    });
-    this.media = communityMedia(
-      this.mediaResolver,
-      (kind) => this.state$.value.metadata?.[kind],
-      () => !this.lifecycle.disposed && !this.cleanupCoordinator.blocked(this.communityId),
-    );
+    const mediaFactory = options.mediaFactory ?? createMemoryMediaStoreFactory();
     this.signer = options.signer;
     this.pubkey = options.pubkey;
     const decryptions = options[rekeyDecryptionCache] ??
@@ -743,7 +724,7 @@ export class ConcordCommunity {
       account: this.pubkey,
       storage: this.storage,
       envelopeDatabaseFactory: envelopeFactory,
-      mediaFactory: this.mediaFactory,
+      mediaFactory,
       resolvePrepared: async (intent, rollback) => {
         if (intent.communityId !== options.material.community_id) return "unresolved";
         if (intent.channelId !== undefined) {
@@ -900,13 +881,11 @@ export class ConcordCommunity {
         storageEffects: {
           opened: (_id, partition) => this.channelLeases.set(partition.lease.partition, partition),
           pendingOpen: (id) => this.authorityPartitions.get(`channel:${id}`),
-          fence: (id) => {
-            this.retireChannelReads(id);
-            this.mediaResolver.retire({ kind: "private-channel", channelId: id });
-          },
+          // Late-bound: media access is built next, over this host's private-era retention.
+          fence: (id) => this.mediaAccess.fence(id),
           removed: (id) => {
             this.writers.removePrivateCapabilities(id);
-            this.mediaAccess.delete(id);
+            this.mediaAccess.forget(id);
             this.channelLeases.delete(`channel:${id}`);
             this.authorityPartitions.delete(`channel:${id}`);
           },
@@ -918,7 +897,17 @@ export class ConcordCommunity {
         },
       });
       this.privateChannelStatus$ = this.privateChannelHost.status$.pipe(takeUntil(this.disposed$));
-      this.view$.pipe(takeUntil(this.disposed$)).subscribe(() => this.reconcileMediaAccess());
+      this.mediaAccess = new CommunityMediaAccess({
+        communityId: options.material.community_id,
+        factory: mediaFactory,
+        transport: options.mediaTransport,
+        restoredPrivateChannels: options.material.channels.map((channel) => channel.id),
+        runtime: this.runtime,
+        cleanup: this.cleanupCoordinator,
+        privateEras: privateChannelHost,
+        lifecycle: this.lifecycle,
+      });
+      this.media = this.mediaAccess.community;
       this.connected$ = this.relays$.pipe(
         switchMap((relays) => connectedRelays$(this.pool, relays)),
         takeUntil(this.disposed$),
@@ -1590,50 +1579,7 @@ export class ConcordCommunity {
 
   /** @internal Builds the stable handle's media facade over current folded access. */
   channelMedia(channelId: string): ConcordChannelMedia {
-    return channelMedia(this.mediaResolver, () => {
-      const channel = this.state$.value.channels.find((c) => c.channel_id === channelId);
-      if (
-        this.lifecycle.disposed || !channel || channel.deleted ||
-        this.cleanupCoordinator.blocked(this.communityId, channel.private ? channelId : undefined) ||
-        (channel.private && !hasChannelKey(this.material, channelId))
-      ) return undefined;
-      let token = this.mediaTokens.get(channelId);
-      if (!token) this.mediaTokens.set(channelId, token = new AbortController());
-      return {
-        partition: channel.private ? { kind: "private-channel", channelId } : { kind: "community" },
-        token,
-        signal: token.signal,
-      };
-    });
-  }
-
-  private reconcileMediaAccess(state: CommunityState = this.state$.value): void {
-    if (this.currentSync.authorityPending) return;
-    const current = new Map<string, boolean>();
-    for (const channel of state.channels) {
-      const id = channel.channel_id;
-      const previouslyPrivate = this.mediaAccess.get(id) === true || this.restoredPrivateChannels.has(id);
-      if (
-        !channel.private && !channel.deleted && state.everyone && previouslyPrivate && hasChannelKey(this.material, id)
-      ) {
-        this.privateChannelHost.retainPrivateEra(id, state);
-      }
-      if (channel.private || this.authorityPhase() === "live") this.restoredPrivateChannels.delete(id);
-      if (channel.deleted || (channel.private && !hasChannelKey(this.material, channel.channel_id))) continue;
-      current.set(id, channel.private);
-    }
-    for (const [id, wasPrivate] of this.mediaAccess) {
-      const next = current.get(id);
-      if (next === wasPrivate) continue;
-      this.retireChannelReads(id);
-    }
-    this.mediaAccess.clear();
-    for (const [id, privateChannel] of current) this.mediaAccess.set(id, privateChannel);
-  }
-
-  private retireChannelReads(channelId: string): void {
-    this.mediaTokens.get(channelId)?.abort();
-    this.mediaTokens.set(channelId, new AbortController());
+    return this.mediaAccess.channel(channelId);
   }
 
   /** The community's stable id — unchanged by Refoundings, unlike the root key and epoch. */
@@ -1913,7 +1859,7 @@ export class ConcordCommunity {
     if (this.authorityStorageReady && sameMaterialCoordinate(this.state$.value.material, this.material)) {
       this.settleControlVerification(this.controlVerification);
     }
-    this.reconcileMediaAccess();
+    this.mediaAccess.reconcile();
     this.duties.reevaluate();
     this.expiry.live();
     this.reconcileLive(this.state$.value.channels);
@@ -2118,7 +2064,6 @@ export class ConcordCommunity {
       seal: () => this.ownedRekeyDecryptions?.dispose(),
       dispose: () => this.ownedRekeyDecryptions?.dispose(),
     });
-    own("media", { dispose: () => this.mediaResolver.dispose() });
     own("disposed", {
       dispose: () => {
         this.disposedSignal.next();
