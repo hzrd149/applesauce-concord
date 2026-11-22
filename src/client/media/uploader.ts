@@ -1,6 +1,6 @@
 // Media upload seam: the app supplies encryption + Blossom (or other) upload.
 
-import type { MediaAttachment } from "../../../helpers/imeta.ts";
+import type { MediaAttachment } from "../../helpers/imeta.ts";
 
 /** Progress for a batch of attachments sent with a chat message. */
 export interface ConcordUploadProgress {

@@ -34,7 +34,7 @@ export type { ConcordEnvelopeDatabase, ConcordEnvelopeDatabaseFactory } from "./
 export type { ConcordEnvelopePartition } from "./storage/envelopes/store.ts";
 export type { ConcordCommunityView } from "./state/authority.ts";
 export type { ConcordStorage } from "./storage/key-value/storage.ts";
-export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "./storage/media/uploader.ts";
+export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "./media/uploader.ts";
 export type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "./storage/media/store.ts";
 export type { ConcordChannelMedia, ConcordCommunityMedia } from "./media/services.ts";
 export type {

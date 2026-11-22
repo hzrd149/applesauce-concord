@@ -60,7 +60,7 @@ import type { EnvelopeQuery } from "../src/client/storage/envelopes/database.ts"
 import { envelopeFromDecoded, sourceKey } from "../src/client/storage/envelopes/evidence.ts";
 import type { WrapTarget } from "../src/helpers/keys.ts";
 import { createUserAuthHandler } from "../src/client/runtime/auth.ts";
-import type { ConcordUploader } from "../src/client/storage/media/uploader.ts";
+import type { ConcordUploader } from "../src/client/media/uploader.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { PendingRefoundingStore } from "../src/client/administration/pending-refounding-store.ts";
 import {
