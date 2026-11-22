@@ -81,6 +81,7 @@ import { decodeWrap } from "../src/helpers/gift-wrap.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
+import type { ConcordInviteLink } from "../src/client/invites/invite-manager.ts";
 import { deferred } from "../src/client/__tests__/test-utils.ts";
 import { channelRumors, liveFixture, signedPlaneFixture, testEnvelopes } from "./envelope-fixtures.ts";
 import type { ConcordChannelMessage } from "../src/client/channels/messages.ts";
@@ -93,10 +94,10 @@ class ConcordCommunity extends Community {
   readonly #deliver: (event: NostrEvent) => void;
   readonly #envelopes: ReturnType<typeof testEnvelopes>;
 
-  constructor(options: ConcordCommunityOptions) {
+  constructor(options: ConcordCommunityOptions, host?: ConstructorParameters<typeof Community>[1]) {
     const envelopes = testEnvelopes();
     const deliver = liveFixture(options.pool);
-    super({ envelopeDatabaseFactory: envelopes.factory, ...options });
+    super({ envelopeDatabaseFactory: envelopes.factory, ...options }, host);
     this.#envelopes = envelopes;
     this.#signer = options.signer;
     this.#deliver = deliver;
@@ -1190,6 +1191,72 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     community.dispose();
     store.dispose();
+  });
+
+  it("re-posts the owner's live invite bundles itself after adopting a Refounding, skipping revoked links", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
+    const rekey = deriveConcordKeys(genesis.material, []).nextBaseRekey.key.pk;
+    const published: NostrEvent[] = [];
+    const returned: NostrEvent[] = [];
+    const pool = readablePool(returned);
+    const deliver = liveFixture(pool);
+    (pool as unknown as { publish: unknown }).publish = async (relays: string[], event: NostrEvent) => {
+      published.push(event);
+      if (event.pubkey !== rekey) returned.push(event);
+      return okAll(relays);
+    };
+    const links: ConcordInviteLink[] = [];
+    const asked: string[] = [];
+    const store = new EventStore();
+    const community = new ConcordCommunity({
+      storage: memoryStorage(),
+      material: genesis.material,
+      signer,
+      pubkey,
+      pool,
+      eventStore: store,
+      relays: ["wss://fake"],
+    }, {
+      inviteLinks: (cid) => {
+        asked.push(cid);
+        return links;
+      },
+    });
+    try {
+      await community.start();
+      for (const rumor of genesis.controlRumors) {
+        await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
+      }
+      for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
+      await settle();
+      const secret = await community.admin.createChannel("secret", { private: true });
+      await waitAuthority(community, "initial invite authority");
+      const live = await community.admin.createInvite({ base: "https://x.io", label: "Live", channels: [secret] });
+      await waitAuthority(community, "second invite authority");
+      const revoked = await community.admin.createInvite({ base: "https://x.io", label: "Gone" });
+      links.push(live, { ...revoked, revoked: true });
+      expect(asked).toEqual([]);
+
+      const beforeRefound = published.length;
+      await community.admin.refound({ keep: [pubkey] });
+      expect(asked).toEqual([community.communityId]);
+      const successorControl = deriveConcordKeys(community.material, []).control.pk;
+      for (const wrap of published.filter(({ pubkey }) => pubkey === successorControl)) deliver(wrap);
+      const bundles = () =>
+        published.slice(beforeRefound).filter((e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === live.signerPubkey);
+      await waitFor(() => bundles().length > 0);
+      const bundle = getInviteBundle(bundles().at(-1)!, hexToBytes(live.token));
+      expect(bundle?.community_root).toBe(community.material.community_root);
+      expect(bundle?.label).toBe("Live");
+      expect(
+        published.slice(beforeRefound).some((e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === revoked.signerPubkey),
+      ).toBe(false);
+    } finally {
+      community.dispose();
+      store.dispose();
+    }
   });
 
   it("refreshInviteBundles skips a link that can't rebuild and still refreshes the rest (INVITE-03/D-11)", async () => {

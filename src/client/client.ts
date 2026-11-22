@@ -1035,11 +1035,11 @@ export class ConcordClient {
       onMaterialChange: (changed, context) => this.persistMaterialChange(changed, community, context),
       onInviteCreated: (invite) => this.invites.record(invite),
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
-      onRefounded: (cid) => this.refreshInvitesFor(cid),
     }, {
       cleanup: this.accountStorage.coordinator,
       environment: this.environment,
       removalCleanup: "owner",
+      inviteLinks: (cid) => this.invites.forCommunity(cid),
       rekeyDecryptions: this.rekeyDecryptions,
       materialInstalled: () => {
         const pending = this.document.provisional;
@@ -1444,21 +1444,6 @@ export class ConcordClient {
         this.diagnostics.report({ stage: "mirror-write", communityId: cid, error });
       }
     }
-  }
-
-  /** Re-post a community's live invite bundles after a Refounding (CORD-05 §2). The
-   *  Invite List holds the per-link signer secrets, so the refresh is driven here
-   *  and handed to the community engine, which rebuilds each bundle from the fresh
-   *  material. Revoked links are skipped — their coordinate is already a tombstone. */
-  private refreshInvitesFor(cid: string): void {
-    const community = this.communities.get(cid);
-    if (!community) return;
-    const links = this.invites.forCommunity(cid).filter((link) => !link.revoked);
-    if (links.length === 0) return;
-    this.publishLog("refreshing %d invite bundle(s) community=%s", links.length, cid.slice(0, 8));
-    void community.refreshInviteBundles(links).catch((error) => {
-      this.diagnostics.report({ stage: "invite-refresh", communityId: cid, error });
-    });
   }
 
   /** Subscribe to the exposed list casts: auto-unlock when configured, and (for the Community

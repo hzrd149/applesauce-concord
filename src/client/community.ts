@@ -227,8 +227,8 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   /** Called after a public invite link has been revoked so the owning client can
    *  persist the terminal tombstone into the user's private Invite List (13303). */
   onInviteRevoked?: (invite: ConcordInviteLink) => void | Promise<void>;
-  /** Called after a Refounding rolls the community_root so the owning client can
-   *  refresh every live invite bundle behind its unchanged URL (CORD-05 §2). */
+  /** Called after this engine adopts a Refounding that rolled the community_root (CORD-05 §2); pass the links to
+   *  {@link ConcordCommunity.refreshInviteBundles} to keep their URLs working. */
   onRefounded?: (communityId: string) => void;
   /** Receives every {@link ConcordDiagnostic} this engine reports, including any reported after `diagnostics$`
    *  completed.
@@ -292,6 +292,8 @@ export class ConcordCommunity {
   readonly removed$: Observable<void> = this.removedSignal.asObservable();
   /** Who deletes local data after a removal: this engine, or the owning client inside its membership commit. */
   private readonly removalCleanup: "automatic" | "owner";
+  /** The owning client's invite links, read to refresh their bundles after a Refounding. */
+  private readonly inviteLinks?: CommunityHost["inviteLinks"];
   private readonly channelHandles = new Map<string, ConcordChannel>();
   /** The logged-in user's signer, used for sealing, publishing and NIP-42 auth. */
   readonly signer: ISigner;
@@ -527,6 +529,7 @@ export class ConcordCommunity {
   ) {
     this.lifecycle = host.lifecycle ?? new CommunityLifecycle();
     this.removalCleanup = host.removalCleanup ?? "automatic";
+    this.inviteLinks = host.inviteLinks;
     const environment = host.environment ?? (this.ownedEnvironment = resolveCommunityEnvironment(options));
     this.log = options.logger ?? logger;
     this.syncLog = this.log.extend("sync");
@@ -3012,7 +3015,10 @@ export class ConcordCommunity {
     this.currentSync.refresh();
     this.history.start();
     this.privateChannelHost.refreshForCommunityEpoch();
-    if (notify) this.onRefounded?.(this.communityId);
+    if (notify) {
+      this.refreshOwnInviteBundles();
+      this.onRefounded?.(this.communityId);
+    }
     this.foldLog("refounding adopted epoch=%d", this.material.root_epoch);
   }
 
@@ -3057,6 +3063,17 @@ export class ConcordCommunity {
   /** @internal Publish the signed Leave before the account owner fences this community. */
   async publishLeave(): Promise<void> {
     await this.publishToPlane({ plane: "guestbook" }, await JoinLeaveFactory.create("leave"), {});
+  }
+
+  /** Re-post the owner-held live invite links' bundles after a Refounding (CORD-05 §2). Revoked links are skipped:
+   *  their coordinate is already a tombstone. */
+  private refreshOwnInviteBundles(): void {
+    const links = this.inviteLinks?.(this.communityId).filter((link) => !link.revoked) ?? [];
+    if (links.length === 0) return;
+    this.publishLog("refreshing %d invite bundle(s) community=%s", links.length, this.communityId.slice(0, 8));
+    void this.diagnostics.hold(
+      this.refreshInviteBundles(links).catch((error) => this.diagnostics.report({ stage: "invite-refresh", error })),
+    );
   }
 
   /** Refresh existing member invite bundles with the current community material. */

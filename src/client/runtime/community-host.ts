@@ -2,6 +2,7 @@
 // any barrel; a standalone community omits it.
 
 import type { JoinMaterial } from "../../types.ts";
+import type { ConcordInviteLink } from "../invites/invite-manager.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import type { CommunityLifecycle } from "./community-lifecycle.ts";
 import type { CommunityEnvironment } from "./environment.ts";
@@ -20,6 +21,9 @@ export interface CommunityHost {
   /** `"owner"`: after a removal the community leaves its local data to the owner, which deletes it inside its
    *  membership commit. Defaults to `"automatic"`. */
   removalCleanup?: "automatic" | "owner";
+  /** The user's invite links for a community, signer secrets included; after adopting a Refounding the community
+   *  re-posts the live ones' bundles from the fresh material (CORD-05 §2). */
+  inviteLinks?: (communityId: string) => readonly ConcordInviteLink[];
   /** A test may pass the lifecycle to observe teardown. */
   lifecycle?: CommunityLifecycle;
 }
