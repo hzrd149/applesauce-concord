@@ -236,11 +236,6 @@ export class Publisher {
     this.preparing.clear();
   }
 
-  /** Resolves once every accepted publication, including its failure report, has settled; never rejects. */
-  async settled(): Promise<void> {
-    while (this.pending.size) await Promise.allSettled(this.pending.values());
-  }
-
   /** Drain by an absolute deadline, reporting operations not known to have settled. */
   async drain(deadlineMs: number): Promise<{ kind: "settled" } | { kind: "incomplete"; operations: string[] }> {
     if (!this.pending.size) return { kind: "settled" };

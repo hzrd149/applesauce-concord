@@ -1269,9 +1269,11 @@ export class ConcordClient {
                 ...this.document.entries.filter(({ community_id }) => community_id !== intent.communityId),
                 original,
               ],
-              tombstones: this.document.tombstones.filter(({ community_id }) => community_id !== intent.communityId),
+              tombstones: [
+                ...this.document.tombstones.filter(({ community_id }) => community_id !== intent.communityId),
+                ...(rollback.priorTombstone ? [rollback.priorTombstone] : []),
+              ],
             });
-            if (rollback.priorTombstone) this.document.tombstones.push(rollback.priorTombstone);
           }
         } else {
           if (

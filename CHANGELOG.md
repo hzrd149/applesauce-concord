@@ -67,14 +67,16 @@
   through `signers.onAuthRequired`, making their `onAuthRequired` field optional and deprecated.
 - `syncAuthors`, `syncEpoch`, `syncEpochs` and `syncChannelEpochs` take cancellation as an `AbortSignal` in the
   context's new `signal` field, deprecating `alive` and `onCancel` (still honoured).
-- Community `diagnostics$` completes after `dispose()` only once a leave's or removal's local-data cleanup and the
-  publications already sent have settled, so their failures still arrive there, and the `onDiagnostic` option is
-  deprecated in favour of subscribing to it.
+- Community `diagnostics$` completes after `dispose()` only once a leave's or removal's local-data cleanup and the work
+  it already accepted (publications, writer deliveries, hydration; at most about 10 seconds) have settled, so their
+  failures still arrive there, and the `onDiagnostic` option is deprecated in favour of subscribing to it.
 - `ConcordClient` subscribes to its `extraRelays` source once and shares it with its invite manager and every community
   it runs, so a community joined after an emission starts from the latest extras instead of waiting for the next one.
 
 ### Fixed
 
+- Communities no longer report `storage-cleanup` diagnostics for membership-history reads cut short by their own
+  disposal.
 - Automatic Pin List upkeep no longer drops or rewrites a pin from channel evidence whose source a newly accepted
   rotation cutoff has retired, including an upkeep edition that was already being signed.
 - Owner-authorized root rotations can advance from one decryptable delivery chunk while removal still requires a

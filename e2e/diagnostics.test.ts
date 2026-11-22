@@ -106,7 +106,7 @@ describe("DiagnosticsSink (FND-04, D-07)", () => {
   });
 });
 
-import { settle } from "../src/client/__tests__/settle.ts";
+import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 
 /**
  * Serializes everything a diagnostic carries, so a secret anywhere in it shows up: every own property (enumerable or
@@ -456,10 +456,9 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
       client.diagnostics$.subscribe({ complete: () => (clientCompleted = true) });
       community.diagnostics$.subscribe({ complete: () => (communityCompleted = true) });
       client.stop();
-      // A community completes once its publications already sent have settled.
-      await settle();
+      // A community completes once the work it already accepted has settled.
+      await waitFor(() => communityCompleted);
       expect(clientCompleted).toBe(false);
-      expect(communityCompleted).toBe(true);
       client.dispose();
       expect(clientCompleted).toBe(true);
     } finally {
@@ -483,11 +482,73 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
       client.stop();
       expect(completed).toBe(false);
       fail(new Error("late refusal"));
-      await settle();
+      await waitFor(() => completed);
       expect(seen.map((d) => d.stage)).toEqual(["plane-publish"]);
-      expect(completed).toBe(true);
       expect(diagnostics.some((d) => d.stage === "plane-publish" && d.communityId === community.communityId)).toBe(
         true,
+      );
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("a channel grant delivery rejected after stop() still reaches client diagnostics$", async () => {
+    const { client, fake, diagnostics, teardown } = await running();
+    try {
+      const community = await client.createNewCommunity("Late grant", "", ["wss://fake"]);
+      const channelId = await community.admin.createChannel("granted", { private: true });
+      await settle();
+      const failures: ((error: Error) => void)[] = [];
+      const publish = fake.pool.publish;
+      fake.pool.publish = ((relays: string[], event: NostrEvent, options?: unknown) =>
+        event.kind === 1059
+          ? new Promise((_resolve, reject) =>
+            failures.push(reject)
+          )
+          : publish(relays, event, options as never)) as typeof publish;
+      const granted = community.admin.grantChannelAccess(channelId, getPublicKey(generateSecretKey()));
+      void granted.catch(() => {});
+      await waitFor(() => failures.length > 0);
+      client.stop();
+      fake.pool.publish = publish;
+      for (const fail of failures) fail(new Error("late grant refusal"));
+      await settle();
+      expect(diagnostics.some((d) => d.stage === "channel-grant-publish" && d.communityId === community.communityId))
+        .toBe(true);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("a writer delivery rejected after stop() reports, a few hops later, on client diagnostics$", async () => {
+    const { client, diagnostics, teardown } = await running();
+    try {
+      const community = await client.createNewCommunity("Late writer", "", ["wss://fake"]);
+      await settle();
+      // Writer deliveries run as tracked writer work whose failure is reported several await-hops after the work
+      // itself rejects (publishDelivery -> run -> attempt().catch(onError)); park one such job.
+      const writers = community as unknown as {
+        writers: { track<T>(work: Promise<T>): Promise<T> };
+        diagnostics: { report(diagnostic: ConcordDiagnostic): void };
+      };
+      let fail!: (error: Error) => void;
+      const delivery = new Promise<void>((_resolve, reject) => (fail = reject));
+      const run = async () => {
+        await delivery;
+      };
+      const attempt = async () => {
+        await run();
+      };
+      void writers.writers.track(delivery.catch(() => {}));
+      void attempt().catch((error) =>
+        writers.diagnostics.report({ stage: "channel-grant-publish", key: "channel", error })
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50)); // publications of the create have settled
+      client.stop();
+      await new Promise((resolve) => setTimeout(resolve, 50)); // the refusal arrives well after disposal
+      fail(new Error("late writer delivery refusal"));
+      await waitFor(() =>
+        diagnostics.some((d) => d.stage === "channel-grant-publish" && d.communityId === community.communityId)
       );
     } finally {
       await teardown();

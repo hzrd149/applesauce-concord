@@ -8,6 +8,7 @@ import {
   filter,
   firstValueFrom,
   map,
+  type Observable,
   ReplaySubject,
   skip,
   Subject,
@@ -126,6 +127,9 @@ interface DataRequest {
 
 /** Owns accepted-current transport, the startup barrier and the finite data generation. */
 export class CurrentSync {
+  readonly #coverageSettled = new Subject<void>();
+  /** Emits after {@link coverage$} records a finished (not in-progress) read while this sync is not cancelled. */
+  readonly coverageSettled$: Observable<void> = this.#coverageSettled.asObservable();
   readonly coverage$: BehaviorSubject<ReadonlyMap<string, ConcordPlaneSyncCoverage>> = new BehaviorSubject<
     ReadonlyMap<string, ConcordPlaneSyncCoverage>
   >(
@@ -443,6 +447,7 @@ export class CurrentSync {
     });
     this.#trimCoverage(next);
     this.coverage$.next(next);
+    if (!inProgress && !this.#cancel.signal.aborted) this.#coverageSettled.next();
   }
 
   /** Pause transport on a failed current attempt; the owner may call start again. */
@@ -486,6 +491,7 @@ export class CurrentSync {
     this.seal();
     this.#sealedRequests = undefined;
     this.coverage$.complete();
+    this.#coverageSettled.complete();
   }
 
   /** Promise-based transports are still observed until their accepted writes finish. */

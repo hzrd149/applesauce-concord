@@ -250,6 +250,11 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
 /** Outstanding work after an absolute drain deadline is not cancelled or known durable. */
 export type ConcordCommunityDrain = { status: "settled" } | { status: "incomplete"; operationIds: string[] };
 
+/** Let promise chains that report a few await-hops after their work settled run first (no timer). */
+async function trailingHops(): Promise<void> {
+  for (let hop = 0; hop < 32; hop++) await Promise.resolve();
+}
+
 /** Content equality for the member/ban sets, which are rebuilt on every fold. */
 function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a === b) return true;
@@ -784,7 +789,7 @@ export class ConcordCommunity {
           coverage: this.syncCoverage$,
         },
         trackGuestbook: (name, work) => this.trackGuestbookWork(name, work),
-        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
+        report: (error) => this.reportHydration(error),
         log: this.syncLog,
       });
       if (this.floors.restoring) {
@@ -1347,7 +1352,8 @@ export class ConcordCommunity {
       });
       this.bindAuthority(host.materialInstalled);
       // Membership coverage is recomputed whenever an input it reads changes: sync coverage, hydration, membership.
-      merge(this.syncCoverage$.pipe(skip(1)), this.membershipHydrator.coverage$, this.authority.membership$).pipe(
+      // In-progress records are skipped: a re-read must not withdraw caught-up coverage until it finishes.
+      merge(this.currentSync.coverageSettled$, this.membershipHydrator.coverage$, this.authority.membership$).pipe(
         filter(() => this.lifecycle.active),
         takeUntil(this.disposed$),
       ).subscribe(() => this.publishCoverage());
@@ -1375,7 +1381,7 @@ export class ConcordCommunity {
           takeUntil(this.disposed$),
         ).subscribe(() => this.guestbookRetention.refresh());
         await this.membershipHydrator.start();
-      }).catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error }));
+      }).catch((error) => this.reportHydration(error));
       void this.terminalReady.catch((cause) => this.failRotation(cause));
       this.transportSub = this.relays$.subscribe(() => {
         if (this.lifecycle.active) {
@@ -1891,8 +1897,10 @@ export class ConcordCommunity {
     own("rotation-diagnostics", { dispose: () => this.rotationDiagnostics.complete() });
     own("diagnostics", {
       dispose: () => {
-        // Publications already sent may still report a failure; the stream completes after they settle.
-        this.diagnostics.hold(this.publisher.settled());
+        // Work already accepted (publications, writer deliveries, private channels, hydration) may still report a
+        // failure: the stream completes once it settles, bounded like drain(), and after the report chains that land
+        // a few await-hops later have run.
+        this.diagnostics.hold(this.settleOutstanding(Date.now() + 10_000).then(trailingHops));
         this.diagnostics.complete();
       },
     });
@@ -1905,6 +1913,29 @@ export class ConcordCommunity {
   /** Wait for accepted work to settle by an absolute Unix-ms deadline. */
   async drain(deadlineMs: number = Date.now() + 10_000): Promise<ConcordCommunityDrain> {
     if (!Number.isFinite(deadlineMs)) throw new RangeError("invalid community drain deadline");
+    const operationIds = await this.settleOutstanding(deadlineMs);
+    if (operationIds.length) return { status: "incomplete", operationIds };
+    if (!this.lifecycle.disposed) return { status: "settled" };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), Math.max(0, deadlineMs - Date.now()));
+    });
+    try {
+      const closed = await Promise.race([this.envelopeDatabase.close().then(() => true), deadline]);
+      return closed ? { status: "settled" } : { status: "incomplete", operationIds: ["envelope-database-close"] };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Report a membership-hydration storage failure; a read cut off by this engine's own disposal is only logged. */
+  private reportHydration(error: unknown): void {
+    if (this.lifecycle.disposed) this.syncLog("membership hydration stopped by disposal: %O", error);
+    else this.diagnostics.report({ stage: "storage-cleanup", error });
+  }
+
+  /** Wait, by an absolute deadline, for accepted work and background jobs; returns the ids still outstanding. */
+  private async settleOutstanding(deadlineMs: number): Promise<string[]> {
     const untracked = new Set<string>();
     const track = (id: string, work: Promise<unknown>) => {
       untracked.add(id);
@@ -1942,20 +1973,12 @@ export class ConcordCommunity {
         this.envelopes.drain(deadlineMs),
         Promise.race([Promise.all(background), deadline]),
       ]);
-      const operationIds = [
+      return [
         ...(material.kind === "incomplete" ? material.operationIds : []),
         ...(publishes.kind === "incomplete" ? publishes.operations : []),
         ...(envelopes.status === "incomplete" ? envelopes.outstanding : []),
         ...untracked,
       ];
-      if (operationIds.length) return { status: "incomplete", operationIds };
-      if (
-        this.lifecycle.disposed &&
-        !await Promise.race([this.envelopeDatabase.close().then(() => true), deadline.then(() => false)])
-      ) {
-        return { status: "incomplete", operationIds: ["envelope-database-close"] };
-      }
-      return { status: "settled" };
     } finally {
       clearTimeout(timer);
     }
