@@ -17,6 +17,9 @@ export interface CommunityHost {
   rekeyDecryptions?: RekeyDecryptionCache;
   /** Expose accepted account material after the ledger revalidates the save. */
   materialInstalled?: (material: JoinMaterial) => void;
+  /** `"owner"`: after a removal the community leaves its local data to the owner, which deletes it inside its
+   *  membership commit. Defaults to `"automatic"`. */
+  removalCleanup?: "automatic" | "owner";
   /** A test may pass the lifecycle to observe teardown. */
   lifecycle?: CommunityLifecycle;
 }

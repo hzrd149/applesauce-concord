@@ -87,7 +87,10 @@ describe("ConcordCommunity teardown", () => {
       expect(lifecycle.unregistered()).toEqual([]);
       let disposedBeforeAbort: boolean | undefined;
       community.disposed$.subscribe(() => disposedBeforeAbort = !lifecycle.signal.aborted);
+      const removed: string[] = [];
+      community.removed$.subscribe({ next: () => removed.push("removed"), complete: () => removed.push("complete") });
       community.dispose();
+      expect(removed).toEqual(["complete"]); // an ordinary disposal is not a removal
       community.dispose();
       expect(trace.dispose).toEqual(DISPOSE);
       expect(trace.seal).toEqual([]);

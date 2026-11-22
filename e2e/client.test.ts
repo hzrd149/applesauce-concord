@@ -3337,14 +3337,14 @@ describe("ConcordClient saveCommunityList — CORD plaintext ceiling", () => {
 });
 
 // ── Gap closure (WR4-01, 12.3-14): a behavioral test that ConcordClient.handleRemoved's
-// prune fires, at that position, on the real onRemoved wiring, rather than being pinned
+// prune fires, at that position, on the real removed$ wiring, rather than being pinned
 // only by grep/adjacent coverage (12.3-13-SUMMARY.md's WR-08 note). Reachability
 // confirmed by reading the source directly before writing this test: client.ts wires
-// `onRemoved: (removed) => this.handleRemoved(removed)` into ConcordCommunity's option
-// bag (addCommunity); ConcordCommunity.handleRemoved() is what invokes that callback;
+// `community.removed$` to `this.handleRemoved(...)` in addCommunity (owner cleanup mode);
+// ConcordCommunity.handleRemoved() is what emits removed$;
 // and both real exclusion paths — start()'s `walk.removed` branch and the live rekey
 // fold's "removed" outcome — call that same method. Everything downstream of the
-// synthetic trigger below (phase$, dispose(), onRemoved, ConcordClient.handleRemoved,
+// synthetic trigger below (phase$, dispose(), removed$, ConcordClient.handleRemoved,
 // pruneDeadEntries, saveMirror) is therefore the unmodified production path.
 describe("ConcordClient handleRemoved — an involuntary removal prunes the dead entry's bytes (WR4-01, 12.3-14)", () => {
   it("an engine's own removal handler drives the client's prune: the dead entry's BYTES leave the mirror and the published document, while the surviving membership is untouched", async () => {

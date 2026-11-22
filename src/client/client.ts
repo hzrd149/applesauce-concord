@@ -1033,13 +1033,13 @@ export class ConcordClient {
       userOnAuthRequired: this.userOnAuthRequired,
       logger: this.log.extend("community").extend(material.community_id.slice(0, 8)),
       onMaterialChange: (changed, context) => this.persistMaterialChange(changed, community, context),
-      onRemoved: (removed) => this.handleRemoved(removed, community),
       onInviteCreated: (invite) => this.invites.record(invite),
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
       onRefounded: (cid) => this.refreshInvitesFor(cid),
     }, {
       cleanup: this.accountStorage.coordinator,
       environment: this.environment,
+      removalCleanup: "owner",
       rekeyDecryptions: this.rekeyDecryptions,
       materialInstalled: () => {
         const pending = this.document.provisional;
@@ -1051,6 +1051,11 @@ export class ConcordClient {
     if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);
     // The engine logged each failure already. Its stream completes only after disposal's cleanup settles.
     community.diagnostics$.subscribe((diagnostic) => this.diagnostics.emit(diagnostic));
+    community.removed$.subscribe(() => {
+      void this.handleRemoved(material.community_id, community).catch((error) =>
+        this.diagnostics.report({ stage: "storage-cleanup", communityId: material.community_id, error })
+      );
+    });
     this.setEngine(material.community_id, community);
     // Direct Invites that arrived before this community was joined apply now.
     this.inbox.applyPending();
@@ -1420,7 +1425,7 @@ export class ConcordClient {
    *  removed by Refounding has no engine afterward, so `leave()`'s own prune
    *  could never reach it either). Keeps its existing flag-dirty-rather-than-
    *  publish behavior unchanged — the prune itself never publishes. */
-  private async handleRemoved(cid: string, source: ConcordCommunity): Promise<boolean> {
+  private async handleRemoved(cid: string, source: ConcordCommunity): Promise<void> {
     const lifecycle = this.listLifecycle;
     const removed = source.material;
     // CORD-02 §8: a historical engine cannot remove a newer private-device membership.
@@ -1439,7 +1444,6 @@ export class ConcordClient {
         this.diagnostics.report({ stage: "mirror-write", communityId: cid, error });
       }
     }
-    return false; // the manager owns cleanup; never run the facade fallback
   }
 
   /** Re-post a community's live invite bundles after a Refounding (CORD-05 §2). The

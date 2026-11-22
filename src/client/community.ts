@@ -213,10 +213,10 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
     material: JoinMaterial,
     context?: MaterialWriteContext,
   ) => void | MaterialWriteOutcome | Promise<void | MaterialWriteOutcome>;
-  /** Called when a Refounding excludes us (CORD-06): the manager tombstones the
-   *  membership and drops the community. Return false to suppress automatic
-   *  persistence cleanup; managers may coordinate `cleanup` with their membership
-   *  commit instead. Other successful callback results retain automatic cleanup. */
+  /** Called when a Refounding excludes us (CORD-06), after the engine disposed itself. Return false to suppress
+   *  automatic persistence cleanup and call `cleanup` yourself; other successful results retain automatic cleanup.
+   *  @deprecated Watch {@link ConcordCommunity.removed$} for the removal; returning false to keep local data is still
+   *  honoured. */
   onRemoved?: (
     communityId: string,
     cleanup: () => Promise<void>,
@@ -285,6 +285,13 @@ export class ConcordCommunity {
   private readonly disposedSignal = new ReplaySubject<void>(1);
   /** Completes channel-owned observations when the community is disposed. */
   readonly disposed$: Observable<void> = this.disposedSignal.asObservable();
+  private readonly removedSignal = new ReplaySubject<void>(1);
+  /** Emits once, after the engine disposed itself because a Refounding excluded the user (CORD-06), then completes;
+   *  completes without emitting when the engine is disposed for any other reason. Replays to late subscribers. A
+   *  standalone engine then deletes its local data in the background, reporting failures on {@link diagnostics$}. */
+  readonly removed$: Observable<void> = this.removedSignal.asObservable();
+  /** Who deletes local data after a removal: this engine, or the owning client inside its membership commit. */
+  private readonly removalCleanup: "automatic" | "owner";
   private readonly channelHandles = new Map<string, ConcordChannel>();
   /** The logged-in user's signer, used for sealing, publishing and NIP-42 auth. */
   readonly signer: ISigner;
@@ -519,6 +526,7 @@ export class ConcordCommunity {
     host: CommunityHost = {},
   ) {
     this.lifecycle = host.lifecycle ?? new CommunityLifecycle();
+    this.removalCleanup = host.removalCleanup ?? "automatic";
     const environment = host.environment ?? (this.ownedEnvironment = resolveCommunityEnvironment(options));
     this.log = options.logger ?? logger;
     this.syncLog = this.log.extend("sync");
@@ -1849,6 +1857,8 @@ export class ConcordCommunity {
       dispose: () => {
         this.disposedSignal.next();
         this.disposedSignal.complete();
+        // A removal announces itself after disposal (see handleRemoved); any other disposal ends the stream here.
+        if (!this.removed.value) this.removedSignal.complete();
       },
     });
     own("channel-handles", {
@@ -3013,12 +3023,16 @@ export class ConcordCommunity {
     this.log("community removed cid=%s", cid.slice(0, 8));
     this.removed.next(true);
     const cleanup = () => this.dropPersistence();
-    // A client may serialize cleanup with its membership commit and suppress
-    // this fallback. Standalone communities and void callbacks retain cleanup.
-    // Held before disposal, so diagnostics$ completes only after this reports.
+    // An owning client serializes cleanup with its membership commit. Standalone communities, and legacy callbacks
+    // that do not return exactly false, clean up here. Held before disposal, so diagnostics$ completes only after
+    // this reports.
     void this.diagnostics.hold(
-      Promise.resolve().then(() => this.onRemoved?.(cid, cleanup)).then(async (automatic) => {
-        if (automatic !== false) await cleanup();
+      Promise.resolve().then(() => {
+        this.removedSignal.next();
+        this.removedSignal.complete();
+        return this.onRemoved?.(cid, cleanup);
+      }).then(async (automatic) => {
+        if (this.removalCleanup === "automatic" && automatic !== false) await cleanup();
       }).catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error })),
     );
     this.dispose();

@@ -602,10 +602,14 @@ it("standalone removal keeps default cleanup and accepts legacy callbacks with i
       relays: [RELAY],
       onRemoved: callback,
     });
+    const announced: string[] = [];
+    community.removed$.subscribe({ next: () => announced.push("removed"), complete: () => announced.push("complete") });
     try {
       await community.start();
       for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
       await waitFor(() => community.phase$.value === "removed");
+      await waitFor(() => announced.length === 2);
+      expect(announced).toEqual(["removed", "complete"]); // announced once, after the engine disposed itself
       if (callback === callbacks[3]) {
         await settle();
         expect(f.drops).toEqual([]); // only exact false suppresses automatic cleanup
