@@ -153,7 +153,7 @@ import {
 import { CommunityMessaging, moderationAuthority } from "./channels/messaging.ts";
 export { MissingChannelKeyError } from "./channels/capability-error.ts";
 import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
-import type { ConcordUploader } from "./storage/media/uploader.ts";
+import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
 import { ConcordMediaResolver } from "./media/resolver.ts";
