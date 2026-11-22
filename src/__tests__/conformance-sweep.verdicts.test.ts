@@ -59,10 +59,10 @@ const SUPPLEMENTAL_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-01.every-folded-channel",
     verdict: "killed",
     mutation: "exp-purge-opened-stores-only",
-    digest: "e40a05cefa326e32a01fa33b39696af62cdbeb19fde142d77685baa55ac63724",
+    digest: "ec4fcb448ce2a755ca5a89dce2d8b5fac3e99c17c5b1ee1f70b759d3298ca031",
     failing:
       "community envelope expiry (CORD-08 §§2–3) > purge sweeps a persistent channel store never opened this session",
-    sweptAt: "f9c5bb7e4d03bb7ef465afb499739c2200db6e77",
+    sweptAt: "b02c8b25072d0a50e2b8bf6e5886c149a1c0dbe4",
   },
   {
     row: "EXP-01.private-and-held-epochs",
@@ -943,9 +943,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-03.opt-in-owned",
     verdict: "killed",
     mutation: "exp-schedule-default-on",
-    digest: "c4f0cbfa24809f3508d8f5ef5d8e5f84f5085efb00c205912531583e18e8791a",
+    digest: "e736bbee14bc261ceae52ad5f1b3bf5787829d6a4adc2c1ac144788427eb9d54",
     failing: "community.schedulePurge (EXP-03, D-09..D-12) > no purge is scheduled by default",
-    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
+    sweptAt: "b02c8b25072d0a50e2b8bf6e5886c149a1c0dbe4",
   },
   {
     row: "EXP-03.options-type-only",
@@ -1368,10 +1368,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "DEC-04.writer-replaces-reverted-head",
     verdict: "killed",
     mutation: "ban-writer-chains-over-rejected-edition",
-    digest: "272f17ee6f8ad44a9d0cb19b0b1370abe034f65b2de407e295f4f7a2ef8d14ac",
+    digest: "89ea2f79b122733db38af78176a0b3cfb56e71b54534f474614aad7845258e1a",
     failing:
       "banned pinners (DEC-04, D-16) > the next authorized writer replaces a reverted Pin List head after a pinner is banned (D-16)",
-    sweptAt: "c0f4bdccab421a6df22e97d89aa2505db93e4781",
+    sweptAt: "b02c8b25072d0a50e2b8bf6e5886c149a1c0dbe4",
   },
   {
     row: "REL-01.ban-derived-coordinate",
