@@ -19,6 +19,7 @@ import {
   firstValueFrom,
   from,
   map,
+  NEVER,
   type Observable,
   type Subscription,
   switchMap,
@@ -702,23 +703,40 @@ describe("ConcordChannel setPins bootstrap", () => {
   });
 
   it("setPins rejects with PinListNotReadyError not-synced before the community sync is live", async () => {
-    const { community, net, store, generalId } = await ownerCommunity();
+    const storage = memoryStorage();
+    const envelopeDatabaseFactory = createMemoryEnvelopeDatabaseFactory();
+    const first = await ownerCommunity((s) => s, { storage, envelopeDatabaseFactory });
+    first.community.dispose();
+    // The same account reopens the community over relays that never answer: the channel is known from verified,
+    // stored Control while the fresh sync attempt is still syncing.
+    const net = fakeRelayPool();
+    net.setRequest(() => NEVER);
+    const store = new EventStore();
+    const community = new ConcordCommunity({
+      storage,
+      material: first.community.material,
+      signer: first.signer,
+      pubkey: first.pubkey,
+      pool: net.pool,
+      eventStore: store,
+      relays: ["wss://fake"],
+      envelopeDatabaseFactory,
+    });
     try {
-      const channel = community.getChannel(generalId)!;
-      // A channel already known from verified Control can be listed before a sync attempt reaches live: fail the
-      // engine, then retry it so a fresh startup is syncing when the call is made.
-      (community as unknown as { currentSync: { fail(): void } }).currentSync.fail();
       const restart = community.start();
+      await waitFor(() => community.getChannel(first.generalId) !== undefined);
+      const channel = community.getChannel(first.generalId)!;
       expect(community.phase$.value).toBe("syncing");
-      const before = net.published.length;
       const error = await rejection(channel.setPins([]));
-      await restart;
       expect(error).toBeInstanceOf(PinListNotReadyError);
       expect((error as PinListNotReadyError).reason).toBe("not-synced");
-      expect((error as PinListNotReadyError).channelId).toBe(generalId);
-      expect(net.published).toHaveLength(before);
+      expect((error as PinListNotReadyError).channelId).toBe(first.generalId);
+      expect(net.published).toHaveLength(0);
+      community.dispose();
+      await restart;
     } finally {
       await finish(community, store);
+      first.store.dispose();
     }
   });
 
