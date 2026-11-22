@@ -360,6 +360,8 @@ export class ConcordPrivateChannel {
   private rotation!: RotationCoordinator<ChannelKey>;
   private started = false;
   private disposed = false;
+  /** Aborted once, on dispose; unlike {@link cancellation} it is never renewed. */
+  private readonly lifetime = new AbortController();
   private cancellation = new AbortController();
   private readonly jobs = new Set<Promise<unknown>>();
   private liveReceiver!: LiveReceive;
@@ -471,7 +473,7 @@ export class ConcordPrivateChannel {
         this.opts.eventStore,
         (author) => this.receivePlane(author),
         (info, decoded, wrap) => this.route(info, decoded, wrap),
-        () => !this.disposed,
+        this.lifetime.signal,
         (cause, authority) => {
           if (this.partition && authority === false) this.backgroundFailed(cause);
           else this.failRotation(cause);
@@ -768,6 +770,7 @@ export class ConcordPrivateChannel {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.lifetime.abort();
     this.cancellation.abort();
     this.writerTransport?.abort();
     if (this.plainTimer !== undefined) clearTimeout(this.plainTimer);

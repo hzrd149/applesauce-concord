@@ -55,7 +55,8 @@ export class LiveReceive {
     private readonly eventStore: EventStore,
     private readonly resolve: (author: string) => PlaneInfo | undefined,
     private readonly route: (info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent) => Promise<void>,
-    private readonly alive: () => boolean,
+    /** Aborts when the owning engine stops; no arrival is admitted after it. */
+    private readonly signal: AbortSignal,
     private readonly onError: (error: unknown, authority?: boolean) => void,
     private readonly onAdmission?: (info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent) => void,
     private readonly onDataGap?: (author: string, recoverable: boolean, cause: LiveReceiveError) => void,
@@ -165,7 +166,7 @@ export class LiveReceive {
   }
 
   private active(): boolean {
-    return !this.cancelled && this.alive();
+    return !this.cancelled && !this.signal.aborted;
   }
 
   private lane(info: PlaneInfo): Lane {

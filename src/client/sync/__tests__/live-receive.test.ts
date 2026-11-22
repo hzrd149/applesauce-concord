@@ -62,7 +62,7 @@ it("bounds ephemeral Chat admission, reports the unrecoverable gap, and never sp
       }
       saved.push(event.rumor.content);
     },
-    () => true,
+    new AbortController().signal,
     (error) => errors.push(error),
     undefined,
     (_author, recoverable) => gaps.push(recoverable),
@@ -107,7 +107,7 @@ it("authority is not starved by a data lane blocked on retention", async () => {
         await release.promise;
       }
     },
-    () => true,
+    new AbortController().signal,
     (error) => errors.push(error),
   );
   try {
@@ -138,7 +138,7 @@ it("routes new Chat relay provenance but deduplicates exact sightings without th
       expect(decoded.wrapId).toBe(wraps[0].id);
       observations.push([...getSeenRelays(wire) ?? []]);
     },
-    () => true,
+    new AbortController().signal,
     () => {},
   );
   try {
@@ -175,7 +175,7 @@ it("retains a new relay observation that arrives while the same Control wrap is 
         await release.promise;
       }
     },
-    () => true,
+    new AbortController().signal,
     (cause) => {
       throw cause;
     },
@@ -212,7 +212,7 @@ it("cancel rejects new admissions and drain waits for the started write before c
       await release.promise;
       writes++;
     },
-    () => true,
+    new AbortController().signal,
     () => {},
   );
   try {
@@ -249,7 +249,7 @@ it("re-resolves cutoffs and dropped keys before starting queued writes", async (
       await release.promise;
       saved.push(event.rumor.content);
     },
-    () => true,
+    new AbortController().signal,
     () => {},
   );
   try {
@@ -289,7 +289,7 @@ it("reports a recoverable Chat gap under pressure without caching past-outer-tag
       await release.promise;
       saved.push(event.rumor.content);
     },
-    () => true,
+    new AbortController().signal,
     (error) => errors.push(error),
     undefined,
     (_author, recoverable) => gaps.push(recoverable),
@@ -327,7 +327,7 @@ it("authenticates Chat before routing without canonical insertion", async () => 
     async () => {
       writes++;
     },
-    () => true,
+    new AbortController().signal,
     () => {},
   );
   try {
@@ -351,13 +351,16 @@ it("does not strand an arrival between worker exhaustion and worker cleanup", as
   let scheduled = false;
   const live = new LiveReceive(store, (author) => planes.get(author), async (_info, event) => {
     saved.push(event.rumor.content);
-  }, () => {
-    if (saved.length === 1 && !scheduled) {
-      scheduled = true;
-      queueMicrotask(() => live.ingest(wraps[1]));
-    }
-    return true;
-  }, () => {});
+  }, {
+    // The liveness read is the hook: schedule the next arrival exactly when the worker re-checks it.
+    get aborted() {
+      if (saved.length === 1 && !scheduled) {
+        scheduled = true;
+        queueMicrotask(() => live.ingest(wraps[1]));
+      }
+      return false;
+    },
+  } as AbortSignal, () => {});
   try {
     live.ingest(wraps[0]);
     await live.drain();
@@ -380,7 +383,7 @@ it("reports failed retention without suppressing a later verified delivery", asy
     async () => {
       if (++attempts === 1) throw failure;
     },
-    () => true,
+    new AbortController().signal,
     (error) => errors.push(error),
   );
   try {

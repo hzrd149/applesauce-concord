@@ -589,7 +589,7 @@ export class ConcordCommunity {
     this.pubkey = options.pubkey;
     const decryptions = options[rekeyDecryptionCache] ??
       (this.ownedRekeyDecryptions = new RekeyDecryptionCache(this.signer, this.pubkey));
-    this.rekeySigner = decryptions.reader(() => this.lifecycle.active);
+    this.rekeySigner = decryptions.reader(this.lifecycle.signal);
     this.pool = options.pool;
     // Phase 17 RESID-01 supersedes Phase 15 WR-02's clear-on-recovery reading:
     // per-relay AUTH failures stay on the operation and structured `:auth`
@@ -719,7 +719,7 @@ export class ConcordCommunity {
         info.type === "control" && decoded.wrapAuthor !== this.keys.control.pk
           ? Promise.resolve()
           : this.route(info, decoded, undefined, true, wire),
-      () => this.lifecycle.active,
+      this.lifecycle.signal,
       (cause) => this.diagnostics.report({ stage: "storage-cleanup", error: cause }),
       undefined,
       (author, recoverable, cause) => this.currentSync.observeDataGap(author, recoverable, cause),
