@@ -1040,12 +1040,6 @@ export class ConcordCommunity {
         authorityMaterial: () => this.privateChannelHost.authorityMaterial(),
         scheduler: sharedSyncScheduler(this.eventStore),
       });
-      const writerLifecycle = () => ({
-        disposed: this.lifecycle.disposed,
-        sealed: this.lifecycle.sealed,
-        hydrated: this.authorityStorageReady,
-        terminalProved: this.terminalProved,
-      });
       this.writers = new CommunityWriters({
         pubkey: this.pubkey,
         signer: this.signer,
@@ -1055,7 +1049,6 @@ export class ConcordCommunity {
         syncLog: this.syncLog,
         signers: this.signers,
         publisher: this.publisher,
-        authority: this.authority,
         ledger: this.ledger,
         membership: this.membership,
         history: () => this.history,
@@ -1071,31 +1064,13 @@ export class ConcordCommunity {
           urls: () => this.transport(),
           sync: this.syncTransport,
           material$: this.material$,
-          coverage: () => this.syncCoverage$.value,
+          coverage: this.syncCoverage$,
           retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
           route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
           echo: (wrap, relays) => this.onWrap(wrap, relays, true),
         },
-        lifecycle: {
-          changes$: combineLatest([this.phase$, this.authoritative$, this.syncCoverage$]),
-          get disposed() {
-            return writerLifecycle().disposed;
-          },
-          get sealed() {
-            return writerLifecycle().sealed;
-          },
-          get hydrated() {
-            return writerLifecycle().hydrated;
-          },
-          get terminalProved() {
-            return writerLifecycle().terminalProved;
-          },
-          phase: () => this.authorityPhase(),
-          ready: () => this.terminalReady,
-          assertActive: () => this.assertActive(),
-          assertAuthorityEffect: () => this.assertAuthorityEffect(),
-          waitForAuthorityView: (material) => this.waitForAuthorityView(material),
-        },
+        runtime: this.runtime,
+        waitForAuthorityView: (material) => this.waitForAuthorityView(material),
       });
       this.inviteService = new InviteService({
         actor: this.pubkey,

@@ -1,4 +1,6 @@
 import { expect } from "@std/expect";
+import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
+import { testRuntime } from "../../__tests__/test-utils.ts";
 import { it } from "@std/testing/bdd";
 import { EventStore } from "applesauce-core";
 import { PrivateKeySigner } from "applesauce-signers";
@@ -45,7 +47,7 @@ async function fixture() {
     channelOverwrites: new Map(),
     channelSync: new Map(),
   };
-  let sealed = false;
+  const lifecycle = new CommunityLifecycle();
   let selfDelete = false;
   const keys = deriveConcordKeys(material, channels);
   const eventStore = new EventStore();
@@ -85,12 +87,6 @@ async function fixture() {
     syncLog: logger,
     signers: { register: neverExpected },
     publisher: { sendUnchanged: neverExpected },
-    authority: {
-      view$: valueStream(currentView, EMPTY),
-      get current() {
-        return currentView();
-      },
-    },
     ledger,
     membership,
     history: () => ({
@@ -119,27 +115,26 @@ async function fixture() {
           return of(material);
         }),
       ),
-      coverage: () => new Map(),
+      coverage: valueStream(() => new Map(), of(new Map())),
       retainAccess: neverExpected,
       route: neverExpected,
       echo: neverExpected,
     },
-    lifecycle: {
-      changes$: of(undefined),
-      disposed: false,
-      get sealed() {
-        return sealed;
+    runtime: {
+      ...testRuntime(valueStream(() => state, EMPTY)),
+      lifecycle,
+      authority: {
+        state$: valueStream(() => state, EMPTY),
+        view$: valueStream(currentView, EMPTY),
+        get current() {
+          return currentView();
+        },
+        hydrated: true,
+        authority$: of(true),
       },
-      hydrated: true,
-      terminalProved: true,
-      phase: () => "live",
-      ready: () => Promise.resolve(),
-      assertActive: () => {
-        if (sealed) throw new Error("community dissolved");
-      },
-      assertAuthorityEffect: () => {},
-      waitForAuthorityView: () => Promise.resolve(),
+      assertActive: () => lifecycle.assertActive(),
     },
+    waitForAuthorityView: () => Promise.resolve(),
   });
   return {
     writers,
@@ -148,7 +143,7 @@ async function fixture() {
     rolloverWait,
     suspend: () => state = { ...state, suspendedChannelPolicy: new Set([channelId]) },
     dissolve: () => {
-      sealed = true;
+      lifecycle.seal();
       writers.dispose();
     },
     proveSelfDelete: () => selfDelete = true,

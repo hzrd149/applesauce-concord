@@ -5,7 +5,17 @@ import type { ISigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { utf8ToBytes } from "@noble/hashes/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { filter, firstValueFrom, fromEvent, map, merge, type Observable, takeUntil, timeout } from "rxjs";
+import {
+  combineLatest,
+  filter,
+  firstValueFrom,
+  fromEvent,
+  map,
+  merge,
+  type Observable,
+  takeUntil,
+  timeout,
+} from "rxjs";
 import { type ChannelDelivery, channelDeliveryBlobs } from "../../helpers/channel-access.ts";
 import { channelRestrictionRequired } from "../../helpers/channel-permissions.ts";
 import { hasChannelKey } from "../../helpers/community.ts";
@@ -59,11 +69,11 @@ import type { ChannelAdministration } from "../administration/channel-administra
 import { requirePublishAck } from "../invites/revocation.ts";
 import type { CommunityPins } from "../pins/pins.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
+import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { PlaneDraft, Publisher } from "../runtime/publisher.ts";
-import type { Authority } from "../state/authority.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import type { Envelope, EnvelopeRelay, EnvelopeSource, StoredEnvelope } from "../storage/envelopes/database.ts";
@@ -106,7 +116,7 @@ interface WriterTransport {
   sync: SyncRead;
   /** The installed material; work planned at one root coordinate stops when it changes. */
   material$: ValueStream<JoinMaterial>;
-  coverage(): ReadonlyMap<string, ConcordPlaneSyncCoverage>;
+  coverage: ValueStream<ReadonlyMap<string, ConcordPlaneSyncCoverage>>;
   retainAccess(wrap: NostrEvent, info: PlaneInfo): Promise<boolean>;
   route(
     info: PlaneInfo,
@@ -126,7 +136,6 @@ interface CommunityWritersOptions {
   syncLog: Debugger;
   signers: Pick<StreamSigners, "register">;
   publisher: Pick<Publisher, "sendUnchanged">;
-  authority: Pick<Authority, "current" | "view$">;
   ledger: Pick<MaterialLedger<PrivateChannelMaterialStage>, "current">;
   membership: Pick<MembershipProjections, "current" | "view$">;
   history(): Pick<HistorySync, "retiredPublicRoots" | "historicalRoots" | "channelCutoffs" | "siblingPending">;
@@ -140,18 +149,19 @@ interface CommunityWritersOptions {
   keys(): ConcordKeys;
   partition(name: string): Promise<ConcordEnvelopePartition>;
   transport: WriterTransport;
-  lifecycle: {
-    readonly changes$: Observable<unknown>;
-    readonly disposed: boolean;
-    readonly sealed: boolean;
-    readonly hydrated: boolean;
-    readonly terminalProved: boolean;
-    phase(): ConcordSyncPhase;
-    ready(): Promise<void>;
-    assertActive(): void;
-    assertAuthorityEffect(): void;
-    waitForAuthorityView(material: JoinMaterial): Promise<void>;
-  };
+  runtime: Pick<
+    CommunityRuntime,
+    | "authority"
+    | "lifecycle"
+    | "phase"
+    | "authorityPhase"
+    | "terminalProved"
+    | "ready"
+    | "assertActive"
+    | "assertEffect"
+  >;
+  /** Resolves once the accepted authority view matches `material`. */
+  waitForAuthorityView(material: JoinMaterial): Promise<void>;
 }
 
 /** Owns the writer ledger effects, accepted per-epoch delivery capabilities, bootstrap, and write publication policy. */
@@ -171,6 +181,8 @@ export class CommunityWriters {
   private readonly writerEligibilitySince = new Map<string, number>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly cancelled = new AbortController();
+  /** Sync phase, authority readiness or data coverage moved. */
+  private readonly changes$: Observable<unknown>;
   private readonly decodeHeld = createReceiveDecoder(4096);
   private cachedV2Planes?: {
     state: ControlVerification | undefined;
@@ -179,6 +191,11 @@ export class CommunityWriters {
   };
 
   constructor(private readonly options: CommunityWritersOptions) {
+    this.changes$ = combineLatest([
+      options.runtime.phase,
+      options.runtime.authority.authority$,
+      options.transport.coverage,
+    ]);
     this.writerLedgerEffects = new WriterLedgerEffects({
       communityId: this.communityId,
       actor: this.pubkey,
@@ -190,7 +207,7 @@ export class CommunityWriters {
             nip44: this.signer.nip44,
           }
           : undefined,
-      ready: () => options.lifecycle.ready(),
+      ready: () => options.runtime.ready(),
       snapshot: (id) => this.writerLedgerSnapshot(id),
       heldPostTimes: (id, now, signal) => this.heldPostTimes(id, now, signal),
       confirm: async (id, expected, signal) => {
@@ -246,7 +263,7 @@ export class CommunityWriters {
   }
 
   private get state(): CommunityState {
-    return this.options.authority.current.state;
+    return this.options.runtime.authority.current.state;
   }
 
   private get communityId(): string {
@@ -278,11 +295,11 @@ export class CommunityWriters {
   }
 
   private get disposed(): boolean {
-    return this.cancelled.signal.aborted || this.options.lifecycle.disposed;
+    return this.cancelled.signal.aborted || this.options.runtime.lifecycle.disposed;
   }
 
   private get sealed(): boolean {
-    return this.options.lifecycle.sealed;
+    return this.options.runtime.lifecycle.sealed;
   }
 
   private channelFenced(id: string): boolean {
@@ -300,15 +317,15 @@ export class CommunityWriters {
   }
 
   private get authorityStorageReady(): boolean {
-    return this.options.lifecycle.hydrated;
+    return this.options.runtime.authority.hydrated;
   }
 
   private get terminalProved(): boolean {
-    return this.options.lifecycle.terminalProved;
+    return this.options.runtime.terminalProved.value;
   }
 
   private authorityPhase(): ConcordSyncPhase {
-    return this.options.lifecycle.phase();
+    return this.options.runtime.authorityPhase.value;
   }
 
   private transport(): string[] {
@@ -316,7 +333,7 @@ export class CommunityWriters {
   }
 
   private assertAuthorityEffect(): void {
-    this.options.lifecycle.assertAuthorityEffect();
+    this.options.runtime.assertEffect();
   }
 
   private channelPermissions(channelId: string, member = this.pubkey): bigint | undefined {
@@ -470,7 +487,7 @@ export class CommunityWriters {
       this.material.root_epoch,
     );
     const hasCurrentCoverage = (author: string) => {
-      const coverage = this.options.transport.coverage().get(author);
+      const coverage = this.options.transport.coverage.value.get(author);
       return coverage?.state === "complete" && coverage.lane === "current" &&
         coverage.epoch === this.material.root_epoch;
     };
@@ -557,7 +574,7 @@ export class CommunityWriters {
       const current = () => alive() && !jobSignal.aborted;
       // The authority phase is not signal-backed: leaving live stops the read, as the cooperative check did.
       const scope = new AbortController();
-      const phase = this.options.lifecycle.changes$.subscribe(() => {
+      const phase = this.changes$.subscribe(() => {
         if (!alive()) scope.abort();
       });
       if (!alive()) scope.abort();
@@ -597,7 +614,7 @@ export class CommunityWriters {
     }, signal);
     const batch = await result;
     if (!batch.complete || batch.unclassified > 0 || !alive()) return;
-    await this.options.lifecycle.waitForAuthorityView(initial);
+    await this.options.waitForAuthorityView(initial);
     return alive() ? this.writerBackstopSnapshot(channelId, true) : undefined;
   }
 
@@ -708,7 +725,7 @@ export class CommunityWriters {
     channelId: string,
     rumor: PlaneDraft,
   ): Promise<{ route?: RoutedChannelChat; assertCurrent: () => void }> {
-    const lifecycle = this.options.lifecycle;
+    const { lifecycle } = this.options.runtime;
     const read = rumor.kind === 5 ? this.keys.channels.get(channelId) : undefined;
     // CORD-02 §9: proven self-scrub is the only Chat publication allowed after Dissolution.
     const selfDelete = !!read && await this.options.pins().isHistoricalSelfDelete({
@@ -718,7 +735,7 @@ export class CommunityWriters {
       readAddress: read.pk,
       convKey: read.convKey,
     }, { ...rumor, pubkey: this.pubkey });
-    if (!selfDelete) lifecycle.assertActive();
+    if (!selfDelete) this.options.runtime.assertActive();
     const material = this.material;
     if (!selfDelete && this.state.everyone) {
       this.assertAuthorityEffect();
@@ -736,7 +753,7 @@ export class CommunityWriters {
         if (lifecycle.disposed) throw new Error("community disposed during publication");
         if (this.sealed && !selfDelete) throw new Error("community dissolved");
         if (!selfDelete) {
-          lifecycle.assertActive();
+          this.options.runtime.assertActive();
           if (this.state.everyone) this.assertAuthorityEffect();
         }
         if (this.state.channels.find((channel) => channel.channel_id === channelId)?.private !== false) {
@@ -848,9 +865,9 @@ export class CommunityWriters {
         signal.throwIfAborted();
         const settled = await firstValueFrom(
           merge(
-            this.options.authority.view$,
+            this.options.runtime.authority.view$,
             this.options.membership.view$,
-            this.options.lifecycle.changes$,
+            this.changes$,
           ).pipe(
             map(() => ready()),
             filter(Boolean),
@@ -902,7 +919,7 @@ export class CommunityWriters {
 
   async reconcileChannelAccess(before: CommunityState): Promise<void> {
     if (this.disposed || this.sealed) return;
-    await this.options.lifecycle.waitForAuthorityView(before.material);
+    await this.options.waitForAuthorityView(before.material);
     const state = this.state;
     if (
       !state.everyone || this.disposed || this.sealed || !sameMaterialCoordinate(before.material, this.material)
@@ -1502,7 +1519,7 @@ export class CommunityWriters {
   visibilityPolicy(channelId: string): ChannelVisibilityPolicy | undefined {
     const state = this.state;
     // CORD-02 §9: sealing stops effects, not projection of retained reads or a proven self-scrub.
-    if (this.options.lifecycle.disposed || this.options.cleanup.blocked(this.communityId)) return;
+    if (this.options.runtime.lifecycle.disposed || this.options.cleanup.blocked(this.communityId)) return;
     const legacy = !state.everyone;
     const policy = this.writerPolicy(channelId);
     const judgment: ChannelChatJudgment = policy?.judgment ?? {
