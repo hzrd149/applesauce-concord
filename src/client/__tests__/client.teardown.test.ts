@@ -134,6 +134,12 @@ describe("ConcordClient teardown", () => {
       await settle();
       expect(ids(emissions.at(-1)!)).toEqual([second.communityId]);
       expect(coherent.every(Boolean)).toBe(true);
+      // Deriving from engines$ drops the duplicate snapshot an add used to emit (its state subscription replayed).
+      for (let i = 1; i < emissions.length; i++) {
+        const same = emissions[i].length === emissions[i - 1].length &&
+          emissions[i].every((state, index) => state === emissions[i - 1][index]);
+        expect({ index: i, same }).toEqual({ index: i, same: false });
+      }
 
       client.stop();
       expect(emissions.at(-1)).toEqual([]);

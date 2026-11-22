@@ -447,13 +447,15 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
         added_at,
       }));
       (client as unknown as { list: typeof entries }).list = entries;
-      const engines = (client as unknown as { communities: Map<string, ConcordCommunity> }).communities;
+      const engines = new Map<string, ConcordCommunity>();
+      const internals = client as unknown as { setEngine(cid: string, community: ConcordCommunity): void };
       for (const material of [first, second]) {
         engines.set(
           material.community_id,
           new ConcordCommunity({ material, signer, pubkey, pool: fakeRelayPool().pool, eventStore: store }),
         );
       }
+      for (const [cid, engine] of engines) internals.setEngine(cid, engine);
       const persist = (client as unknown as {
         persistMaterialChange(changed: JoinMaterial, source: ConcordCommunity): Promise<void>;
       }).persistMaterialChange(

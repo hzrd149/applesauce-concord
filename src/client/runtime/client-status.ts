@@ -2,28 +2,50 @@
 // ceiling. Internal: not exported from any barrel.
 import { combineLatest, distinctUntilChanged, map, type Observable, of, shareReplay, switchMap } from "rxjs";
 
-import type { ConcordClientStatus, ConcordCommunityStatus } from "../../types.ts";
+import type { CommunityState, ConcordClientStatus, ConcordCommunityStatus } from "../../types.ts";
+import { type ValueStream, valueStream } from "./value-stream.ts";
+
+/**
+ * Every running engine's current folded state, in the order the engines were added: emits when the engine set changes
+ * and when any engine's state changes.
+ *
+ * @param engines$ The running engines by community id.
+ * @returns The engines' states as one value stream.
+ */
+export function communityStates$(
+  engines$: ValueStream<ReadonlyMap<string, { state$: ValueStream<CommunityState> }>>,
+): ValueStream<CommunityState[]> {
+  const read = (): CommunityState[] => [...engines$.value.values()].map((engine) => engine.state$.value);
+  const changes$ = engines$.pipe(
+    switchMap((engines) =>
+      engines.size === 0
+        ? of([] as CommunityState[])
+        : combineLatest([...engines.values()].map((engine) => engine.state$))
+    ),
+    shareReplay({ bufferSize: 1, refCount: true }),
+  );
+  return valueStream(read, changes$);
+}
 
 /**
  * Fold every community's `status$` into a single client snapshot.
  *
  * @param phase$ The client lifecycle phase.
- * @param communities$ Emits when the community set changes; its values are ignored.
- * @param engines The current communities by id, read each time the set changes.
+ * @param engines$ The running engines by community id.
  */
 export function clientStatus$(
   phase$: Observable<ConcordClientStatus["phase"]>,
-  communities$: Observable<unknown>,
-  engines: () => ReadonlyMap<string, { status$: Observable<ConcordCommunityStatus> }>,
+  engines$: Observable<ReadonlyMap<string, { status$: Observable<ConcordCommunityStatus> }>>,
 ): Observable<ConcordClientStatus> {
   // Aggregate status: fold every community's status$ into a single client snapshot.
   // Rebuild the fan-in only when the membership set changes (not on every state fold),
   // so a phase/connection change on a child propagates through the inner combineLatest.
-  const childStatuses$ = communities$.pipe(
-    map(() => [...engines().keys()].sort().join(",")),
-    distinctUntilChanged(),
-    switchMap(() => {
-      const current = [...engines().values()];
+  const childStatuses$ = engines$.pipe(
+    distinctUntilChanged((previous, next) =>
+      [...previous.keys()].sort().join(",") === [...next.keys()].sort().join(",")
+    ),
+    switchMap((engines) => {
+      const current = [...engines.values()];
       if (current.length === 0) return of([] as ConcordCommunityStatus[]);
       return combineLatest(current.map((c) => c.status$));
     }),

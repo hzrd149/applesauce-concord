@@ -126,7 +126,7 @@ import type {
 } from "../types.ts";
 import { ConcordCommunity } from "./community.ts";
 import { isAtCoordinate, newestAtCoordinate } from "./invites/invite-coordinate.ts";
-import { clientStatus$ } from "./runtime/client-status.ts";
+import { clientStatus$, communityStates$ } from "./runtime/client-status.ts";
 import type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 import { type ConcordPurgeScheduleOptions, PurgeSchedules } from "./channels/expiration-purge.ts";
 import { DutyScope } from "./runtime/lifecycle.ts";
@@ -257,9 +257,11 @@ export class ConcordClient {
    *  in the constructor and reused at every community-list publish trace/
    *  dual-emit site — never re-`.extend()`d per call. */
   private readonly publishLog: Debugger;
-  private readonly communitiesState = new BehaviorSubject<CommunityState[]>([]);
+  private readonly enginesState = new BehaviorSubject<ReadonlyMap<string, ConcordCommunity>>(new Map());
+  /** The running community engines by id, in the order they were added; replaced on every add and removal. */
+  private readonly engines$: ValueStream<ReadonlyMap<string, ConcordCommunity>> = asValueStream(this.enginesState);
   /** Every joined community's current folded state. */
-  readonly communities$: ValueStream<CommunityState[]> = asValueStream(this.communitiesState);
+  readonly communities$: ValueStream<CommunityState[]> = communityStates$(this.engines$);
   private readonly phaseState = new BehaviorSubject<ConcordClientStatus["phase"]>("idle");
   /** `"idle"` before `start()`, `"starting"` during startup, `"ready"` afterward. */
   readonly phase$: ValueStream<ConcordClientStatus["phase"]> = asValueStream(this.phaseState);
@@ -342,13 +344,10 @@ export class ConcordClient {
    *  pubkey; the exposed getters switch onto it reactively, so they never throw pre-start. */
   private readonly user$ = new BehaviorSubject<User | undefined>(undefined);
 
-  private readonly communities = new Map<string, ConcordCommunity>();
-  /** Ongoing deletion outlives stop/start; only this community's reopening waits for it. */
   /** Each community's Join/Leave calls, in call order (D-34) and bound to the lifecycle they were called in (D-30). */
   private readonly motions = new CommunityMotions((lifecycle) => this.assertLifecycle(lifecycle));
   /** The opt-in client-wide purge schedule, attached to every engine this client builds. */
   private readonly purgeSchedules: PurgeSchedules = new PurgeSchedules();
-  private readonly stateSubs = new Map<string, Subscription>();
   /** The authoritative membership union (CORD-02 §8): two merged, never-clobbered arrays. Both the
    *  local mirror and the relay copy are merged into these through the same primitives, and the
    *  running engine set is derived from them — so a leave on another device reaps the engine here
@@ -526,7 +525,7 @@ export class ConcordClient {
       logger: this.inviteLog,
     });
 
-    this.status$ = clientStatus$(this.phase$, this.communities$, () => this.communities);
+    this.status$ = clientStatus$(this.phase$, this.engines$);
   }
 
   /** Merges `base` (defaulting to {@link defaultRelays}) with the current extras snapshot
@@ -536,6 +535,16 @@ export class ConcordClient {
    *  target set only: it must never be written into signed or published content. */
   private transport(base?: string[]): string[] {
     return this.extras.merge(base ?? this.defaultRelays);
+  }
+
+  /** The running engines by community id. */
+  private get communities(): ReadonlyMap<string, ConcordCommunity> {
+    return this.enginesState.value;
+  }
+
+  /** Register `community` as the engine for `cid`, after any engine it replaces. */
+  private setEngine(cid: string, community: ConcordCommunity): void {
+    this.enginesState.next(new Map(this.communities).set(cid, community));
   }
 
   /** The logged-in user's hex pubkey. Available after {@link start}. */
@@ -735,12 +744,9 @@ export class ConcordClient {
     this.autoSaveSub?.unsubscribe();
     this.autoSaveSub = undefined;
     this.invites.stop();
-    for (const sub of this.stateSubs.values()) sub.unsubscribe();
-    this.stateSubs.clear();
     this.purgeSchedules.detachAll();
     for (const community of this.communities.values()) this.retireStorage(community);
-    this.communities.clear();
-    this.communitiesState.next([]);
+    this.enginesState.next(new Map());
     this.listDirtyState.next(false);
     this.phaseState.next("idle");
   }
@@ -1255,8 +1261,7 @@ export class ConcordClient {
     if (failure) throw failure.error;
   }
 
-  /** Builds, registers and starts one community engine, subscribing to its state so the
-   *  aggregate `communities$` stays current. */
+  /** Builds, registers and starts one community engine; `communities$` and `status$` follow it through `engines$`. */
   private addCommunity(material: JoinMaterial): ConcordCommunity {
     const community: ConcordCommunity = new ConcordCommunity({
       material,
@@ -1293,16 +1298,11 @@ export class ConcordClient {
     // Construction can reject malformed private snapshots. Keep the current
     // engine until its replacement has been constructed successfully.
     if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);
-    this.communities.set(material.community_id, community);
-    this.stateSubs.set(
-      material.community_id,
-      community.state$.subscribe(() => this.emitCommunities()),
-    );
+    this.setEngine(material.community_id, community);
     // Direct Invites that arrived before this community was joined apply now.
     for (const invite of this.directInvites$.value.invites) this.onDirectInvite(invite);
     void community.start();
     this.purgeSchedules.attach(community);
-    this.emitCommunities();
     return community;
   }
 
@@ -1465,15 +1465,13 @@ export class ConcordClient {
 
   /** Disposes one community engine and drops it from the aggregate. */
   private removeCommunity(cid: string): void {
-    this.stateSubs.get(cid)?.unsubscribe();
-    this.stateSubs.delete(cid);
     const community = this.communities.get(cid);
-    if (community) {
-      this.purgeSchedules.detach(community);
-      this.retireStorage(community);
-    }
-    this.communities.delete(cid);
-    this.emitCommunities();
+    if (!community) return;
+    this.purgeSchedules.detach(community);
+    this.retireStorage(community);
+    const engines = new Map(this.communities);
+    engines.delete(cid);
+    this.enginesState.next(engines);
   }
 
   /** Preserve earlier owners across stop/restore and replacement so a later erase cannot outpace their KV writers. */
@@ -1811,11 +1809,6 @@ export class ConcordClient {
     // partially-rebuilt array fed back into it would give a wrong answer mid-filter.
     const snapshot = this.list;
     this.list = snapshot.filter((e) => isCommunityLive(snapshot, this.tombstones, e.community_id));
-  }
-
-  /** Re-emits the aggregate community snapshot from each engine's current state. */
-  private emitCommunities(): void {
-    this.communitiesState.next([...this.communities.values()].map((c) => c.state$.value));
   }
 
   /** Re-post a community's live invite bundles after a Refounding (CORD-05 §2). The

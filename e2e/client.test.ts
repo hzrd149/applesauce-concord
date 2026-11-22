@@ -249,7 +249,8 @@ describe("ConcordClient community list (DI, no network)", () => {
         added_at,
       }));
       (client as unknown as { list: CommunityListCommunity[] }).list = entries;
-      const engines = (client as unknown as { communities: Map<string, ConcordCommunity> }).communities;
+      const engines = new Map<string, ConcordCommunity>();
+      const internals = client as unknown as { setEngine(cid: string, community: ConcordCommunity): void };
       for (const material of [first, second]) {
         engines.set(
           material.community_id,
@@ -262,6 +263,7 @@ describe("ConcordClient community list (DI, no network)", () => {
           }),
         );
       }
+      for (const [cid, engine] of engines) internals.setEngine(cid, engine);
       const persist = (changed: JoinMaterial) =>
         (client as unknown as { persistMaterialChange(changed: JoinMaterial, source: ConcordCommunity): Promise<void> })
           .persistMaterialChange(
