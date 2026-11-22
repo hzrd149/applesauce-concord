@@ -23,6 +23,8 @@
   `ENVELOPE_SCHEMA_VERSION`) instead of all of `ConcordEnvelopeDatabase`.
 - `ConcordChannel.ephemeral$` receives verified typing and voice signals without retaining them in history.
 - `ConcordPrivateChannelOptions.rotationDiagnostics` accepts any object with `next`, not only a `Subject`.
+- `ConcordCommunity.removed$` emits once when a Refounding excluded the user and the engine shut itself down, replacing
+  the now-deprecated `onRemoved` option (whose `false` result still keeps local data).
 
 ### Breaking Changes
 
@@ -65,6 +67,9 @@
   through `signers.onAuthRequired`, making their `onAuthRequired` field optional and deprecated.
 - `syncAuthors`, `syncEpoch`, `syncEpochs` and `syncChannelEpochs` take cancellation as an `AbortSignal` in the
   context's new `signal` field, deprecating `alive` and `onCancel` (still honoured).
+- Community `diagnostics$` completes after `dispose()` only once a leave's or removal's local-data cleanup and the
+  publications already sent have settled, so their failures still arrive there, and the `onDiagnostic` option is
+  deprecated in favour of subscribing to it.
 - `ConcordClient` subscribes to its `extraRelays` source once and shares it with its invite manager and every community
   it runs, so a community joined after an emission starts from the latest extras instead of waiting for the next one.
 

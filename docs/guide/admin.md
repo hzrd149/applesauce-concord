@@ -257,7 +257,8 @@ Good to know:
 - If the stored operation can no longer finish (for example community state changed since), `refound()` keeps rejecting.
   Remove it with `community.admin.discardPendingRefounding()`, which resolves `true` when it discarded something, then
   start a new Refounding.
-- When another admin refounds, your client follows automatically.
+- When another admin refounds, your client follows automatically. If the Refounding leaves you out, the community's
+  `removed$` emits once and the client drops the membership.
 - `rotationDiagnostics$` reports root or channel rotations that were seen but not adopted.
 
 ```ts
