@@ -6,7 +6,6 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 import { deferred, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
-import { materialInstalled } from "../src/client/storage/cleanup-coordinator.ts";
 import type { MaterialWriteContext } from "../src/client/runtime/material-ledger.ts";
 import type { ConcordCommunityView } from "../src/client/state/authority.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
@@ -157,8 +156,7 @@ it("publishes no stale opened private metadata after the same-coordinate key is 
     eventStore: events,
     storage: memoryStorage(),
     historySync: "off",
-    [materialInstalled]: (accepted) => installed.push({ material: accepted, state: community.state$.value }),
-  });
+  }, { materialInstalled: (accepted) => installed.push({ material: accepted, state: community.state$.value }) });
   const views: ConcordCommunityView[] = [];
   const subscription = community.view$.subscribe((view) => views.push(view));
   try {

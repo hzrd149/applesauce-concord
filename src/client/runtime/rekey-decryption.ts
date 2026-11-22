@@ -1,8 +1,5 @@
 import type { ISigner } from "applesauce-signers";
 
-/** Internal injection from the account client into its community engines. */
-export const rekeyDecryptionCache: unique symbol = Symbol("rekeyDecryptionCache");
-
 const DEFAULT_CAPACITY = 128;
 // CORD-06 §1 base rekeys are small fixed-width records. Do not retain oversized
 // inputs/outputs even if a signer accepts them: relay-provided ciphertext is untrusted.

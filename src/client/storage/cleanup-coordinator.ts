@@ -5,9 +5,6 @@ import { CleanupRollbackJournal } from "./cleanup-rollback.ts";
 import { accountCleanupJournalKey, communityKeyValueKeys } from "./key-value/keys.ts";
 import { type ConcordStorage, normalizeStorage } from "./key-value/storage.ts";
 
-/** Internal notice that a persisted material candidate passed synchronous post-save proof checks. */
-export const materialInstalled: unique symbol = Symbol("concord.materialInstalled");
-
 /** Exact durable-state fingerprints only. Never put secret key material in the journal. */
 export interface CleanupTransition {
   readonly before: string;

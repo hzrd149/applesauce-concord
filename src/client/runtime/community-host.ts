@@ -1,0 +1,22 @@
+// What a managing client lends each community engine it builds, beside the public options. Internal: not exported from
+// any barrel; a standalone community omits it.
+
+import type { JoinMaterial } from "../../types.ts";
+import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
+import type { CommunityLifecycle } from "./community-lifecycle.ts";
+import type { CommunityEnvironment } from "./environment.ts";
+import type { RekeyDecryptionCache } from "./rekey-decryption.ts";
+
+/** The internal second constructor parameter of `ConcordCommunity`. */
+export interface CommunityHost {
+  /** The account's shared cleanup owner; omitted, the community builds its own with the same policy. */
+  cleanup?: AccountCleanupCoordinator;
+  /** The resolved environment, read instead of the matching options and never released by the community. */
+  environment?: CommunityEnvironment;
+  /** Base-rekey decryptions shared for the owning client's current session. */
+  rekeyDecryptions?: RekeyDecryptionCache;
+  /** Expose accepted account material after the ledger revalidates the save. */
+  materialInstalled?: (material: JoinMaterial) => void;
+  /** A test may pass the lifecycle to observe teardown. */
+  lifecycle?: CommunityLifecycle;
+}

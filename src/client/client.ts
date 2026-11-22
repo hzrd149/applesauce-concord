@@ -39,12 +39,7 @@ import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
 import { type OwnedCommunityEnvironment, resolveCommunityEnvironment } from "./runtime/environment.ts";
-import {
-  type CleanupDecision,
-  type CleanupIntent,
-  CleanupPendingError,
-  materialInstalled,
-} from "./storage/cleanup-coordinator.ts";
+import { type CleanupDecision, type CleanupIntent, CleanupPendingError } from "./storage/cleanup-coordinator.ts";
 import type { CleanupRollbackJournal } from "./storage/cleanup-rollback.ts";
 import { AccountStorageLifecycle } from "./storage/account-storage.ts";
 import { materialCleanupFingerprint, privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
@@ -100,7 +95,7 @@ import type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 import { type ConcordPurgeScheduleOptions, PurgeSchedules } from "./channels/expiration-purge.ts";
 import { valueStream } from "./runtime/value-stream.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
-import { RekeyDecryptionCache, rekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
+import { RekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import type { MaterialWriteContext, MaterialWriteOutcome } from "./runtime/material-ledger.ts";
 
 function cleanupHandoff<T>(): { promise: Promise<T>; resolve(value: T): void; reject(error: unknown): void } {
@@ -1031,13 +1026,8 @@ export class ConcordClient {
       material,
       signer: this.signer,
       pubkey: this.pubkey,
-      [rekeyDecryptionCache]: this.rekeyDecryptions,
       pool: this.pool,
       eventStore: this.eventStore,
-      [materialInstalled]: () => {
-        const pending = this.document.provisional;
-        if (pending?.source === community) pending.install();
-      },
       // Threaded through so the one NIP-59 Direct-Invite grant publish (D-16/D-17
       // exception) has a handler — see ConcordCommunityOptions.userOnAuthRequired.
       userOnAuthRequired: this.userOnAuthRequired,
@@ -1048,7 +1038,15 @@ export class ConcordClient {
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
       onRefounded: (cid) => this.refreshInvitesFor(cid),
       onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
-    }, { cleanup: this.accountStorage.coordinator, environment: this.environment });
+    }, {
+      cleanup: this.accountStorage.coordinator,
+      environment: this.environment,
+      rekeyDecryptions: this.rekeyDecryptions,
+      materialInstalled: () => {
+        const pending = this.document.provisional;
+        if (pending?.source === community) pending.install();
+      },
+    });
     // Construction can reject malformed private snapshots. Keep the current
     // engine until its replacement has been constructed successfully.
     if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);

@@ -34,17 +34,13 @@ import { logger } from "../logger.ts";
 import { DutyScope } from "./runtime/lifecycle.ts";
 import { CommunityLifecycle } from "./runtime/community-lifecycle.ts";
 import type { CommunityRuntime } from "./runtime/community-runtime.ts";
-import { RekeyDecryptionCache, rekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
+import { RekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import { metadataRelays } from "./state/metadata-relays.ts";
 import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
 import { CommunityExpiration, type ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";
 import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "./sync/receive.ts";
 import { type ExtraRelays, type ExtraRelaysOption, sameRelaySet } from "../helpers/relays.ts";
-import {
-  type CommunityEnvironment,
-  type OwnedCommunityEnvironment,
-  resolveCommunityEnvironment,
-} from "./runtime/environment.ts";
+import { type OwnedCommunityEnvironment, resolveCommunityEnvironment } from "./runtime/environment.ts";
 import {
   channelEpochOf,
   type ConcordKeys,
@@ -164,11 +160,8 @@ import type {
 import { type ConcordEnvelopePartition, ConcordEnvelopeStore } from "./storage/envelopes/store.ts";
 import { decodedFromEnvelope, preferredEnvelope } from "./storage/envelopes/evidence.ts";
 import { GuestbookRetention } from "./storage/guestbook-retention.ts";
-import {
-  type AccountCleanupCoordinator,
-  createAccountCleanup,
-  materialInstalled,
-} from "./storage/cleanup-coordinator.ts";
+import { type AccountCleanupCoordinator, createAccountCleanup } from "./storage/cleanup-coordinator.ts";
+import type { CommunityHost } from "./runtime/community-host.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordInviteLink } from "./invites/invite-manager.ts";
 import { reportUnacknowledgedPublish } from "./invites/revocation.ts";
@@ -179,8 +172,6 @@ export type { ConcordSendMessageOptions } from "./channels/messaging.ts";
 export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   /** Opens the account-and-community-scoped envelope database. Defaults to memory. */
   envelopeDatabaseFactory?: ConcordEnvelopeDatabaseFactory;
-  /** @internal Expose accepted account material after the ledger revalidates the save. */
-  [materialInstalled]?: (material: JoinMaterial) => void;
   /** Automatically backfill older held epochs; defaults to `"background"`. `"off"` preserves local history
    * but disables proactive backward reads, not evidence required to validate a forward transition. */
   historySync?: "background" | "off";
@@ -191,8 +182,6 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   material: JoinMaterial;
   /** The logged-in user's signer (NIP-44 required to follow Refoundings). */
   signer: ISigner;
-  /** @internal Share base-rekey decryptions for the owning client's current session. */
-  [rekeyDecryptionCache]?: RekeyDecryptionCache;
   /** The logged-in user's hex pubkey. */
   pubkey: string;
   /** The applesauce RelayPool used for all subscriptions/publishes. */
@@ -515,15 +504,15 @@ export class ConcordCommunity {
    *  until {@link start}. Self-cleaning: a throw anywhere in the tail releases the extras
    *  subscription rather than leaving it attached to the app's source.
    *
-   * @param host @internal A managing client passes the account's shared cleanup owner and lends its resolved
-   *   environment (storage, media, envelope persistence, relays, the shared extras holder, history mode), which this
-   *   engine then reads instead of the matching options and never releases. A standalone community omits it, resolves
-   *   its own environment from `options` and builds its own cleanup owner with the same policy. A test may pass the
-   *   lifecycle to observe teardown. */
+   * @param host @internal A managing client passes the account's shared cleanup owner, its session's rekey
+   *   decryptions and the material-install notice, and lends its resolved environment (storage, media, envelope
+   *   persistence, relays, the shared extras holder, history mode), which this engine then reads instead of the
+   *   matching options and never releases. A standalone community omits it, resolves its own environment from
+   *   `options` and builds its own cleanup owner with the same policy. A test may pass the lifecycle to observe
+   *   teardown. */
   constructor(
     options: ConcordCommunityOptions,
-    host: { cleanup?: AccountCleanupCoordinator; lifecycle?: CommunityLifecycle; environment?: CommunityEnvironment } =
-      {},
+    host: CommunityHost = {},
   ) {
     this.lifecycle = host.lifecycle ?? new CommunityLifecycle();
     const environment = host.environment ?? (this.ownedEnvironment = resolveCommunityEnvironment(options));
@@ -539,7 +528,7 @@ export class ConcordCommunity {
     const mediaFactory = environment.mediaFactory;
     this.signer = options.signer;
     this.pubkey = options.pubkey;
-    const decryptions = options[rekeyDecryptionCache] ??
+    const decryptions = host.rekeyDecryptions ??
       (this.ownedRekeyDecryptions = new RekeyDecryptionCache(this.signer, this.pubkey));
     this.rekeySigner = decryptions.reader(this.lifecycle.signal);
     this.pool = options.pool;
@@ -1343,7 +1332,7 @@ export class ConcordCommunity {
           }),
         log: this.decodeLog,
       });
-      this.bindAuthority(options[materialInstalled]);
+      this.bindAuthority(host.materialInstalled);
       void this.cleanupCoordinator.recover().catch((error) =>
         this.diagnostics.report({ stage: "storage-cleanup", error })
       );
