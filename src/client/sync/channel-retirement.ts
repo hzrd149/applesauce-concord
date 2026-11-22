@@ -1,7 +1,12 @@
 import { type Observable, Subject } from "rxjs";
 import type { PlaneInfo } from "../../helpers/keys.ts";
+import type { JoinMaterial } from "../../types.ts";
+import type { CommunityLifecycle } from "../runtime/community-lifecycle.ts";
+import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import { EnvelopeConflictError } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
+import type { HistorySync } from "./history-sync.ts";
+import { sameMaterialCoordinate } from "./root-coordinate.ts";
 
 /**
  * Retire public wraps using only accepted exact-source cutoffs (CORD-06 §3).
@@ -124,5 +129,108 @@ export class ChannelSourceRetirements {
     this.#disposed = true;
     this.#cutoffs.clear();
     this.#retired$.complete();
+  }
+}
+
+/** What {@link ChannelCutoffs} reads and drives. */
+export interface ChannelCutoffsOptions {
+  /** Announces new or tightened cutoffs; owned (and disposed) by the cutoffs from here on. */
+  retirements: ChannelSourceRetirements;
+  /** Registers the retirements' teardown. */
+  lifecycle: Pick<CommunityLifecycle, "own">;
+  /** The accepted Control state (for channel ids), committed material, and whether the community is still active. */
+  runtime: Pick<CommunityRuntime, "current" | "material" | "lifecycle">;
+  /** The accepted exact-source cutoffs and the retired public roots they come from. */
+  history: Pick<HistorySync, "channelCutoffRevision" | "channelCutoffs" | "retiredPublicRoots">;
+  /** Opens the public channel partition the retirement sweep reads. */
+  partition(name: "channels"): Promise<ConcordEnvelopePartition>;
+  /** Re-reads the cutoff-filtered channel inputs; runs on every install, after retirements are announced. */
+  refresh(): void;
+  /** Holds each sweep while it runs, so the community's drain waits for it. */
+  pending: Pick<Set<Promise<unknown>>, "add" | "delete">;
+  /** Reports a sweep that failed while still current. */
+  report(error: unknown): void;
+}
+
+/**
+ * Installs accepted per-channel source cutoffs (CORD-06 §3): announces new or tightened ones through
+ * {@link ChannelSourceRetirements}, refreshes the cutoff-filtered channel inputs, and sweeps locally retained public
+ * wraps a changed cutoff revision no longer admits. One sweep runs at a time; a newer revision aborts the running read
+ * and is swept once it settles.
+ */
+export class ChannelCutoffs {
+  readonly #options: ChannelCutoffsOptions;
+  #revision?: string;
+  #read?: AbortController;
+  #work?: Promise<undefined>;
+  #requested = false;
+
+  /** @param options The accepted cutoff inputs and the sweep's storage and drain ports. */
+  constructor(options: ChannelCutoffsOptions) {
+    this.#options = options;
+    options.lifecycle.own("source-retirements", { dispose: () => options.retirements.dispose() });
+  }
+
+  /** Install the current accepted cutoffs, then sweep if their revision changed. */
+  install(): void {
+    const { runtime, history, retirements } = this.#options;
+    const lifecycle = runtime.lifecycle;
+    if (lifecycle.active) {
+      // Fence work planned from a newly retired source before the refresh below re-reads cutoff-filtered inputs.
+      retirements.install(
+        history.channelCutoffRevision(),
+        runtime.current().channels.map(({ channel_id }) => channel_id),
+        (id) => history.channelCutoffs(id),
+      );
+    }
+    this.#options.refresh();
+    if (!lifecycle.active) return;
+    const revision = history.channelCutoffRevision();
+    if (this.#revision === revision) return;
+    this.#revision = revision;
+    this.#requested = true;
+    this.#read?.abort();
+    if (this.#work) return;
+    const work = Promise.resolve().then(() => this.#sweep());
+    this.#work = work;
+    this.#options.pending.add(work);
+    const settled = () => {
+      this.#options.pending.delete(work);
+      this.#work = undefined;
+      if (this.#requested && lifecycle.active) {
+        this.#revision = undefined;
+        this.install();
+      }
+    };
+    void work.then(settled, settled);
+  }
+
+  async #sweep(): Promise<undefined> {
+    const { runtime, history } = this.#options;
+    const lifecycle = runtime.lifecycle;
+    while (this.#requested && lifecycle.active) {
+      this.#requested = false;
+      const material: JoinMaterial = runtime.material.value;
+      const revision = this.#revision;
+      const minMs = Math.min(...history.retiredPublicRoots(material).map((root) => (root.retired_at! + 1) * 1000));
+      if (!Number.isSafeInteger(minMs)) continue;
+      const controller = this.#read = new AbortController();
+      const signal = AbortSignal.any([controller.signal, lifecycle.signal]);
+      const current = () => {
+        const now = runtime.material.value;
+        return lifecycle.active && this.#revision === revision && sameMaterialCoordinate(now, material) &&
+          (now.held_roots === material.held_roots || history.channelCutoffRevision(now) === revision);
+      };
+      try {
+        const partition = await this.#options.partition("channels");
+        if (!current()) continue;
+        await retirePublicChannelWraps(partition, minMs, (id) => history.channelCutoffs(id, material), current, signal);
+      } catch (error) {
+        if (current() && !signal.aborted) this.#options.report(error);
+      } finally {
+        this.#read = undefined;
+      }
+    }
+    return undefined;
   }
 }

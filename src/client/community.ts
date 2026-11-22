@@ -57,7 +57,7 @@ import { asValueStream, type ValueStream, valueStream } from "./runtime/value-st
 import { acceptedControlSources, controlRecords } from "./state/authority-evidence.ts";
 import { type CurrentRoutes, CurrentSync } from "./sync/current-sync.ts";
 import { HistorySync } from "./sync/history-sync.ts";
-import { ChannelSourceRetirements, retirePublicChannelWraps } from "./sync/channel-retirement.ts";
+import { ChannelCutoffs, ChannelSourceRetirements } from "./sync/channel-retirement.ts";
 import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource, readEnvelopeSource } from "./sync/history-evidence.ts";
 import { historicalSigner, type HistoryProofEvidence } from "./sync/history-proof.ts";
 import { RootRotation, type RootRotationProof, sameMaterialCoordinate } from "./sync/root-rotation.ts";
@@ -365,11 +365,8 @@ export class ConcordCommunity {
   private readonly dataSync: DataSync;
   private readonly liveReceive: LiveReceive;
   private readonly pendingRouteWrites = new Set<Promise<StreamRouteOutcome | undefined>>();
-  private cutoffRevision?: string;
-  private readonly sourceRetirements = new ChannelSourceRetirements();
-  private cutoffRead?: AbortController;
-  private cutoffWork?: Promise<undefined>;
-  private cutoffRequested = false;
+  /** Accepted per-channel source cutoffs and the retained-wrap sweep they drive (CORD-06 §3). */
+  private readonly channelCutoffs: ChannelCutoffs;
   private readonly guestbookWork = new Map<string, Set<Promise<unknown>>>();
   private readonly privateChannelHost: PrivateChannelHost;
   private readonly writers: CommunityWriters;
@@ -1106,13 +1103,14 @@ export class ConcordCommunity {
       });
       this.guestbookActions = new GuestbookActions(this.authority, editions, this.publisher);
 
+      const sourceRetirements = new ChannelSourceRetirements();
       const pinning = this.pinning = new CommunityPins({
         authority: this.authority,
         channels: { forChannel: (id) => this.channelProjection(id) },
         editions,
         phase: this.runtime.authorityGate,
         privateWrites: privateChannelHost,
-        sourceRetirements$: this.sourceRetirements.retired$,
+        sourceRetirements$: sourceRetirements.retired$,
         duties: this.duties,
         diagnostics: this.diagnostics,
         upkeep: options.pinUpkeep !== false,
@@ -1141,6 +1139,16 @@ export class ConcordCommunity {
         },
         data: (authors, planes) => this.readHistory(authors, planes),
         log: this.syncLog,
+      });
+      this.channelCutoffs = new ChannelCutoffs({
+        retirements: sourceRetirements,
+        lifecycle: this.lifecycle,
+        runtime: this.runtime,
+        history,
+        partition: (name) => this.partition(name),
+        refresh: () => this.refreshWriterTakeBack(),
+        pending: this.pendingRouteWrites,
+        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
       });
       const channelAdministration = new ChannelAdministration({
         actor: this.pubkey,
@@ -1282,7 +1290,7 @@ export class ConcordCommunity {
         diagnostics: this.diagnostics,
         forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),
       });
-      this.installChannelCutoffs();
+      this.channelCutoffs.install();
       this.rotation = new RootRotation({
         runtime: this.runtime,
         keys: () => this.keys,
@@ -1956,70 +1964,6 @@ export class ConcordCommunity {
     }
   }
 
-  private installChannelCutoffs(): void {
-    if (this.lifecycle.active) {
-      // Fence work planned from a newly retired source before the refresh below re-reads cutoff-filtered inputs.
-      this.sourceRetirements.install(
-        this.history.channelCutoffRevision(),
-        this.authority.current.state.channels.map(({ channel_id }) => channel_id),
-        (id) => this.history.channelCutoffs(id),
-      );
-    }
-    this.refreshWriterTakeBack();
-    if (!this.lifecycle.active) return;
-    const revision = this.history.channelCutoffRevision();
-    if (this.cutoffRevision === revision) return;
-    this.cutoffRevision = revision;
-    this.cutoffRequested = true;
-    this.cutoffRead?.abort();
-    if (this.cutoffWork) return;
-    const work = Promise.resolve().then(async () => {
-      while (this.cutoffRequested && this.lifecycle.active) {
-        this.cutoffRequested = false;
-        const material = this.material;
-        const revision = this.cutoffRevision;
-        const minMs = Math.min(
-          ...this.history.retiredPublicRoots(material).map((root) => (root.retired_at! + 1) * 1000),
-        );
-        if (!Number.isSafeInteger(minMs)) continue;
-        const controller = this.cutoffRead = new AbortController();
-        const signal = AbortSignal.any([controller.signal, this.lifecycle.signal]);
-        const current = () =>
-          this.lifecycle.active && this.cutoffRevision === revision &&
-          sameMaterialCoordinate(this.material, material) &&
-          (this.material.held_roots === material.held_roots ||
-            this.history.channelCutoffRevision(this.material) === revision);
-        try {
-          const partition = await this.partition("channels");
-          if (!current()) continue;
-          await retirePublicChannelWraps(
-            partition,
-            minMs,
-            (id) => this.history.channelCutoffs(id, material),
-            current,
-            signal,
-          );
-        } catch (error) {
-          if (current() && !signal.aborted) this.diagnostics.report({ stage: "storage-cleanup", error });
-        } finally {
-          this.cutoffRead = undefined;
-        }
-      }
-      return undefined;
-    });
-    this.cutoffWork = work;
-    this.pendingRouteWrites.add(work);
-    const settled = () => {
-      this.pendingRouteWrites.delete(work);
-      this.cutoffWork = undefined;
-      if (this.cutoffRequested && this.lifecycle.active) {
-        this.cutoffRevision = undefined;
-        this.installChannelCutoffs();
-      }
-    };
-    void work.then(settled, settled);
-  }
-
   /** Acquire only explicitly requested old editions; historical acquisition never installs its own state. */
   private async resolveControlDependencies(
     material: JoinMaterial,
@@ -2193,7 +2137,6 @@ export class ConcordCommunity {
     own("data-sync", { seal: () => this.dataSync.cancel(), dispose: () => this.dataSync.cancel() });
     own("live-receive", { seal: () => this.liveReceive.cancel(), dispose: () => this.liveReceive.cancel() });
     own("pins", { dispose: () => this.pinning.dispose() });
-    own("source-retirements", { dispose: () => this.sourceRetirements.dispose() });
     own("banlist", { dispose: () => this.banlist.dispose() });
     own("duties", {
       seal: () => this.duties.suspend("dissolved"),
@@ -2487,7 +2430,7 @@ export class ConcordCommunity {
       takeUntil(this.disposed$),
     ).subscribe(({ revision, material, baseKeys }) => {
       if (!active()) return;
-      this.installChannelCutoffs();
+      this.channelCutoffs.install();
       if (revision === 0) return;
       const gainedSigning = !previousSigning && Boolean(baseKeys.control.signing);
       previousSigning = Boolean(baseKeys.control.signing);
@@ -2672,7 +2615,8 @@ export class ConcordCommunity {
   }
 
   private refreshWriterTakeBack(): void {
-    for (const channel of this.state$.value.channels) {
+    // The accepted Control state, the same projection the cutoffs read their channel ids from.
+    for (const channel of this.runtime.current().channels) {
       this.refreshChannelRetention(channel.channel_id);
       this.privateChannelHost.get(channel.channel_id)?.refreshWriterChat();
     }
