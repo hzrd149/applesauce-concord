@@ -54,6 +54,7 @@ import { Ingress } from "./runtime/ingress.ts";
 import { Authority, type AuthorityStateStream, type ConcordCommunityView } from "./state/authority.ts";
 import { KeysCache } from "./state/keys-cache.ts";
 import { ControlFloorTracker } from "./state/control-floors.ts";
+import { acceptedGuestbook, membershipActivityPartitions, MembershipHydrator } from "./state/membership-hydrator.ts";
 import { asValueStream, type ValueStream, valueStream } from "./runtime/value-stream.ts";
 import { acceptedControlSources, controlRecords } from "./state/authority-evidence.ts";
 import { type CurrentRoutes, CurrentSync } from "./sync/current-sync.ts";
@@ -133,12 +134,10 @@ import { CommunityWriters } from "./channels/community-writers.ts";
 import { ChannelAccess } from "./channels/channel-access.ts";
 import { type ChannelTimelineSource, EnvelopeChannelTimeline } from "./channels/envelope-timeline.ts";
 import {
-  type AcceptedGuestbook,
   authorizesMembershipKick,
   membershipActivityEligibility,
   type MembershipAuthority,
   MembershipProjections,
-  type SnapshotIdentity,
 } from "./state/membership-projections.ts";
 import { CommunityMessaging, moderationAuthority } from "./channels/messaging.ts";
 export { MissingChannelKeyError } from "./channels/capability-error.ts";
@@ -419,12 +418,8 @@ export class ConcordCommunity {
   private readonly guestbookRetention: GuestbookRetention;
   private readonly channelAccess: ChannelAccess;
   private readonly membership: MembershipProjections;
-  private snapshotBase?: { rootId: string; identity: SnapshotIdentity };
-  private readonly membershipReplays = new Map<string, Promise<void>>();
-  private readonly dirtyMembershipActivity = new Set<string>();
-  private readonly membershipBaseWork = new Set<Promise<void>>();
-  private readonly membershipArchiveReads = new Map<string, Promise<void>>();
-  private readonly attemptedMembershipArchives = new Set<string>();
+  /** Local activity, snapshot-base and predecessor Guestbook hydration of {@link membership}. */
+  private readonly membershipHydrator: MembershipHydrator;
   private readonly channelProjections = new Map<string, EnvelopeChannelTimeline>();
   private readonly channelLeases = new Map<string, ConcordEnvelopePartition>();
   /** The `:fold` sub-logger (D-03), derived ONCE in the constructor — light
@@ -768,6 +763,20 @@ export class ConcordCommunity {
         authority: this.authority,
         log: this.syncLog,
       });
+      this.membershipHydrator = new MembershipHydrator({
+        runtime: this.runtime,
+        membership: this.membership,
+        partition: (name) => this.partition(name),
+        relays: () => this.transport(),
+        history: {
+          mode: this.historySync,
+          read: (authors, planes) => this.readHistory(authors, planes),
+          coverage: this.syncCoverage$,
+        },
+        trackGuestbook: (name, work) => this.trackGuestbookWork(name, work),
+        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
+        log: this.syncLog,
+      });
       if (this.floors.restoring) {
         const sources = [
           this.keys,
@@ -1025,20 +1034,8 @@ export class ConcordCommunity {
               if (!current()) throw new Error("snapshot material changed during local retention");
             }
           },
-          snapshotBasePublished: (material, identity) => {
-            if (!sameMaterialCoordinate(material, this.material)) return;
-            const rootId = controlPairScope(material);
-            const stage = this.partition(`guestbook@${material.root_epoch}`).then(async (partition) => {
-              if (!sameMaterialCoordinate(material, this.material) || !this.lifecycle.active) return;
-              await partition.setCheckpoint(`snapshot-base:${rootId}`, identity);
-              if (!sameMaterialCoordinate(material, this.material) || !this.lifecycle.active) return;
-              this.snapshotBase = { rootId, identity };
-              this.notifyCoverage();
-            });
-            this.membershipBaseWork.add(stage);
-            void stage.catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error }))
-              .finally(() => this.membershipBaseWork.delete(stage));
-          },
+          snapshotBasePublished: (material, identity) =>
+            this.membershipHydrator.publishSnapshotBase(material, identity),
         },
       });
       this.banlist = new CommunityBanlist({
@@ -1317,10 +1314,10 @@ export class ConcordCommunity {
           (change.type === "removed" || change.type === "reset" ||
             (change.type === "updated" && change.evidenceChanged === false))
         ) {
-          this.membership.invalidate(change.partition, "activity");
-          this.refreshMembershipActivity(change.partition);
+          this.membershipHydrator.invalidateActivity(change.partition);
         }
       });
+      this.membershipHydrator.coverage$.pipe(takeUntil(this.disposed$)).subscribe(() => this.notifyCoverage());
       this.history.changes$.pipe(takeUntil(this.disposed$)).subscribe(() => {
         this.rotation.notify();
         this.refreshWriterTakeBack();
@@ -1363,17 +1360,14 @@ export class ConcordCommunity {
           distinctUntilChanged(),
           takeUntil(this.disposed$),
         ).subscribe(() => this.guestbookRetention.refresh());
-        const work = this.restoreSnapshotBase().then(() => this.notifyCoverage());
-        this.membershipBaseWork.add(work);
-        await work.finally(() => this.membershipBaseWork.delete(work));
-        for (const name of this.membershipActivityPartitions(this.material)) this.refreshMembershipActivity(name);
+        await this.membershipHydrator.start();
       }).catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error }));
       void this.terminalReady.catch((cause) => this.failRotation(cause));
       this.transportSub = this.relays$.subscribe(() => {
         if (this.lifecycle.active) {
           this.currentSync.refresh();
           this.history.start();
-          this.refreshMembershipArchives();
+          this.membershipHydrator.refreshArchives();
         }
       });
       combineLatest([this.authority.view$, this.authority.hydration$, this.currentSync.authoritative$]).pipe(
@@ -1592,26 +1586,17 @@ export class ConcordCommunity {
     return this.authority.hydrated;
   }
 
-  private membershipBook(material: JoinMaterial): AcceptedGuestbook {
-    const keys = deriveBaseKeys(material);
-    return {
-      address: keys.guestbook.pk,
-      source: readEnvelopeSource("guestbook", material.root_epoch, keys.guestbook.pk, material.root_epoch),
-      refounder: material.refounder,
-    };
-  }
-
   private membershipAuthority(state: CommunityState): MembershipAuthority {
     const material = state.material;
-    const current = this.membershipBook(material);
+    const current = acceptedGuestbook(material);
     const ancestors = explicitAncestors(material);
     return {
       owner: material.owner,
       nowMs: Date.now(),
       clock: Date.now,
       currentGuestbook: current,
-      acceptedGuestbooks: [current, ...ancestors.map((ancestor) => this.membershipBook(ancestor))],
-      activityPartitions: this.membershipActivityPartitions(material),
+      acceptedGuestbooks: [current, ...ancestors.map((ancestor) => acceptedGuestbook(ancestor))],
+      activityPartitions: membershipActivityPartitions(material),
       isBanned: (member) => state.banlist.has(member),
       bannedAt: state.bannedAt,
       authorizesKick: authorizesMembershipKick(state),
@@ -1620,96 +1605,6 @@ export class ConcordCommunity {
         (row, source) => this.channelAccess.visible(row, source)?.status === "history",
       ),
     };
-  }
-
-  private membershipActivityPartitions(material: JoinMaterial): string[] {
-    return [
-      "channels",
-      ...new Set([
-        ...material.channels.map(({ id }) => `channel:${id}`),
-        ...(material.private_history ?? []).map(({ channel_id }) => `channel:${channel_id}`),
-      ]),
-    ];
-  }
-
-  private refreshMembershipActivity(name: string): void {
-    if (!this.lifecycle.active || this.dirtyMembershipActivity.size >= 512) return;
-    this.dirtyMembershipActivity.add(name);
-    this.pumpMembershipActivity();
-  }
-
-  private pumpMembershipActivity(): void {
-    if (!this.lifecycle.active) return;
-    const current = new Set(this.membershipActivityPartitions(this.material));
-    for (const name of this.dirtyMembershipActivity) {
-      if (this.membershipReplays.size >= 6) break;
-      if (this.membershipReplays.has(name)) continue;
-      this.dirtyMembershipActivity.delete(name);
-      if (!current.has(name)) continue;
-      const work = this.partition(name).then((partition) => this.membership.replay(partition, "activity"));
-      this.membershipReplays.set(name, work);
-      void work.catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error })).finally(() => {
-        this.membershipReplays.delete(name);
-        this.pumpMembershipActivity();
-      });
-    }
-  }
-
-  private async restoreSnapshotBase(): Promise<void> {
-    const material = this.material;
-    const rootId = controlPairScope(material);
-    const partition = await this.partition(`guestbook@${material.root_epoch}`);
-    const identity = await partition.checkpoint<SnapshotIdentity>(`snapshot-base:${rootId}`);
-    if (
-      !this.lifecycle.disposed && sameMaterialCoordinate(material, this.material) && identity &&
-      /^[0-9a-f]{64}$/.test(identity.id) && Number.isSafeInteger(identity.ms) &&
-      Number.isSafeInteger(identity.parts) && identity.parts > 0
-    ) this.snapshotBase = { rootId, identity };
-  }
-
-  private refreshMembershipArchives(): void {
-    if (!this.lifecycle.active || this.authorityPhase() !== "live") return;
-    const material = this.material;
-    const relays = this.transport().slice().sort();
-    for (const ancestor of explicitAncestors(material)) {
-      if (this.membershipArchiveReads.size >= 4) break;
-      const base = deriveBaseKeys(ancestor);
-      const author = base.guestbook.pk;
-      const coordinate = canonicalJson([controlPairScope(material), controlPairScope(ancestor), relays]);
-      if (this.membershipArchiveReads.has(coordinate) || this.attemptedMembershipArchives.has(coordinate)) continue;
-      const work = (async () => {
-        const partition = await this.partition(`guestbook@${ancestor.root_epoch}`);
-        const plane = base.planes.get(author)!;
-        if (!this.lifecycle.active || !sameMaterialCoordinate(material, this.material)) return;
-        // Held signed departures are useful independent of relay catch-up.
-        await this.membership.replay(partition, "guestbook");
-        if (!this.lifecycle.active || !sameMaterialCoordinate(material, this.material)) return;
-        if (this.historySync === "off") return;
-        const routes = new Map([[author, plane]]);
-        try {
-          await this.readHistory([author], routes);
-        } catch (error) {
-          if (this.syncCoverage$.value.get(author)?.state !== "error") throw error;
-        }
-        if (
-          this.lifecycle.active && sameMaterialCoordinate(material, this.material) &&
-          this.syncCoverage$.value.get(author)?.state === "error"
-        ) await this.readHistory([author], routes);
-        if (!this.lifecycle.active || !sameMaterialCoordinate(material, this.material)) return;
-        await this.membership.replay(partition, "guestbook");
-        this.notifyCoverage();
-      })();
-      this.membershipArchiveReads.set(coordinate, work);
-      this.trackGuestbookWork(`guestbook@${ancestor.root_epoch}`, work);
-      void work.catch((error) => this.syncLog("membership predecessor evidence incomplete: %O", error)).finally(() => {
-        this.membershipArchiveReads.delete(coordinate);
-        this.attemptedMembershipArchives.add(coordinate);
-        if (this.attemptedMembershipArchives.size > 512) {
-          this.attemptedMembershipArchives.delete(this.attemptedMembershipArchives.values().next().value!);
-        }
-        this.refreshMembershipArchives();
-      });
-    }
   }
 
   private async installStartupEpoch(
@@ -1754,7 +1649,7 @@ export class ConcordCommunity {
     }
     this.writers.replayHeldBootstraps();
     this.history.start();
-    this.refreshMembershipArchives();
+    this.membershipHydrator.refreshArchives();
     this.log("current authority ready tip_epoch=%d", this.material.root_epoch);
   }
 
@@ -2004,10 +1899,10 @@ export class ConcordCommunity {
       track("private-channel-host", this.privateChannelHost.drain()),
       track("route-writes", drainSet(this.pendingRouteWrites)),
       track("channel-access", this.channelAccess.drain()),
-      track("membership-replay", Promise.allSettled(this.membershipReplays.values())),
+      track("membership-replay", this.membershipHydrator.replaysSettled()),
       track("guestbook-retention", this.guestbookRetention.drain()),
-      track("membership-base-receipt", drainSet(this.membershipBaseWork)),
-      track("membership-ancestors", Promise.allSettled(this.membershipArchiveReads.values())),
+      track("membership-base-receipt", this.membershipHydrator.baseSettled()),
+      track("membership-ancestors", this.membershipHydrator.archivesSettled()),
     ];
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<void>((resolve) => {
@@ -2053,7 +1948,7 @@ export class ConcordCommunity {
   async resendStandingJoin(): Promise<boolean> {
     await this.terminalReady;
     const material = this.material;
-    const book = this.membershipBook(material);
+    const book = acceptedGuestbook(material);
     const partition = await this.partition(`guestbook@${material.root_epoch}`);
     const messages = await partition.page([{ kinds: [JOIN_LEAVE_KIND], authors: [this.pubkey] }], {
       limit: 1,
@@ -2080,7 +1975,7 @@ export class ConcordCommunity {
   async readGuestbookTimeline(filters: Filter[]): Promise<Rumor[]> {
     await this.terminalReady;
     const material = this.material;
-    const book = this.membershipBook(material);
+    const book = acceptedGuestbook(material);
     const partition = await this.partition(`guestbook@${material.root_epoch}`);
     const page = await partition.page(filters, { limit: 256 }, { source: book.source, order: "protocol" });
     if (!sameMaterialCoordinate(material, this.material) || this.lifecycle.disposed) return [];
@@ -2730,7 +2625,7 @@ export class ConcordCommunity {
     await work;
     if (
       info.type === "guestbook" && this.lifecycle.active &&
-      this.membershipBook(this.material).address !== wire.pubkey
+      acceptedGuestbook(this.material).address !== wire.pubkey
     ) this.membership.addGuestbook(input.envelope);
     return true;
   }
@@ -2873,19 +2768,11 @@ export class ConcordCommunity {
 
   private onRelayRecovered(): void {
     this.refreshWriterTakeBack();
-    this.attemptedMembershipArchives.clear();
-    this.refreshMembershipArchives();
+    this.membershipHydrator.retryArchives();
   }
 
   private notifyCoverage(): void {
-    for (const material of [this.material, ...explicitAncestors(this.material)]) {
-      const guestbook = this.membershipBook(material);
-      this.membership.setCoverage({
-        guestbook,
-        caughtUp: this.syncCoverage$.value.get(guestbook.address)?.state === "complete",
-        base: this.snapshotBase?.rootId === controlPairScope(material) ? this.snapshotBase.identity : undefined,
-      });
-    }
+    this.membershipHydrator.publishCoverage();
     if (this.state$.value.everyone) {
       for (const channel of this.state$.value.channels) this.writers.notifyWriterBackstop(channel.channel_id);
     }
