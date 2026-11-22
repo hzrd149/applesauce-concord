@@ -34,12 +34,11 @@ import type { ISigner } from "applesauce-signers";
 import { logger } from "../logger.ts";
 import { createUserAuthHandler } from "./runtime/auth.ts";
 import { asValueStream, type ValueStream } from "./runtime/value-stream.ts";
-import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
+import type { ConcordStorage } from "./storage/key-value/storage.ts";
 import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
-import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
-import { defaultStorage } from "./storage/key-value/local-storage.ts";
+import { type OwnedCommunityEnvironment, resolveCommunityEnvironment } from "./runtime/environment.ts";
 import {
   type CleanupDecision,
   type CleanupIntent,
@@ -50,7 +49,6 @@ import type { CleanupRollbackJournal } from "./storage/cleanup-rollback.ts";
 import { AccountStorageLifecycle } from "./storage/account-storage.ts";
 import { materialCleanupFingerprint, privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "./storage/envelopes/database.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "./storage/envelopes/memory/database.ts";
 // Side-effect import: registers the `User.concord*List$` getters used below (the named
 // imports are type-only, so without this bare import the registration would be elided).
 import "../casts/index.ts";
@@ -76,10 +74,9 @@ import {
   isSafeInviteRelayURL,
   isValidInviteBundle,
   parseInviteLink,
-  STOCK_RELAYS,
   validateInviteBundle,
 } from "../helpers/invite-bundle.ts";
-import { ExtraRelays, type ExtraRelaysOption } from "../helpers/relays.ts";
+import type { ExtraRelaysOption } from "../helpers/relays.ts";
 import { joinCommunity, leaveCommunity, refreshCommunity } from "../operations/community-list.ts";
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import type { GiftWrapReceiver } from "applesauce-extra/gift-wrap";
@@ -161,8 +158,8 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
    * and deduplicated. An extra relay can keep `connected$` true while protocol relays are down.
    *
    * Accepts a static array or live observable, initially treated as empty.
-   * Each engine subscribes independently; use a hot/shared source to share updates.
-   * Call {@link ConcordClient.dispose} to release all subscriptions; `stop()` only pauses.
+   * The client subscribes once and shares the latest value with every community it runs, including ones joined later.
+   * Call {@link ConcordClient.dispose} to release the subscription; `stop()` only pauses.
    */
   extraRelays?: ExtraRelaysOption;
   /** Shared envelope persistence keyed by account and community; defaults to an in-memory database. */
@@ -265,26 +262,11 @@ export class ConcordClient {
    *  answers its own reads' refusals itself (D-09) rather than sharing this one. */
   private readonly userOnAuthRequired: RelayAuthHandler;
   private readonly eventStore: EventStore;
-  private readonly storage: NormalizedConcordStorage;
+  /** Storage, media and envelope persistence, default and extra relays and the history mode, resolved once and lent
+   *  to the invite manager, the Direct Invite inbox and every community engine; released by {@link dispose}. */
+  private readonly environment: OwnedCommunityEnvironment;
   /** The durable record of the authenticated Community List fragments, restored first by every start (LIST-03). */
   private readonly fragmentStore: CommunityListFragmentStore;
-  private readonly uploader?: ConcordUploader;
-  private readonly mediaFactory: ConcordMediaStoreFactory;
-  private readonly mediaTransport?: ConcordMediaTransport;
-  private readonly draftStore?: ConcordDraftStore;
-  private readonly defaultRelays: string[];
-  /** The RAW `extraRelays` option, kept unresolved so every sub-engine (invite manager, invite
-   *  watcher, every community) constructs its own reactive holder from the SAME live source
-   *  (D-11/D-13) — never a resolved snapshot, which would freeze sub-engine reactivity. */
-  private readonly extraRelaysOption?: ExtraRelaysOption;
-  /** Automatic pin upkeep for every community; `false` turns it off. */
-  private readonly pinUpkeep?: boolean;
-  private readonly historySync: NonNullable<ConcordClientOptions["historySync"]>;
-  /** The client's own per-operation transport-only extras holder (D-04) — the sole merge
-   *  point for this class's own pool calls, via {@link transport}. Never merged into signed
-   *  or published content. */
-  private readonly extras: ExtraRelays;
-  private readonly envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory;
   /** The account's cleanup owner, rollback journal and retired engines; built at account startup, outlives stop. */
   private readonly accountStorage: AccountStorageLifecycle;
   private readonly autoUnlock: boolean;
@@ -360,38 +342,29 @@ export class ConcordClient {
     if (options.giftWrapReceiver && options.giftWrapReceiver.eventStore !== this.eventStore) {
       throw new Error("giftWrapReceiver must use the client's eventStore");
     }
-    this.storage = options.storage ? normalizeStorage(options.storage) : defaultStorage();
+    const environment = this.environment = resolveCommunityEnvironment(options);
     this.document = new CommunityListDocument({
-      storage: this.storage,
+      storage: environment.storage,
       sync: this.listSync,
       diagnostics: this.diagnostics,
     });
     this.communityListDirty$ = this.document.dirty$;
-    this.fragmentStore = new CommunityListFragmentStore(this.storage, {
+    this.fragmentStore = new CommunityListFragmentStore(environment.storage, {
       report: (error) => this.diagnostics.report({ stage: "fragment-persist", error }),
       schedule: (ms, run) => this.document.duties.clock.schedule(ms, run), // the storage-wait bound (IN-02)
     });
-    this.uploader = options.uploader;
-    this.mediaFactory = options.mediaFactory ?? createMemoryMediaStoreFactory();
-    this.mediaTransport = options.mediaTransport;
-    this.draftStore = options.draftStore;
-    this.defaultRelays = options.relays?.length ? options.relays : STOCK_RELAYS;
-    this.extraRelaysOption = options.extraRelays;
-    this.pinUpkeep = options.pinUpkeep;
-    this.historySync = options.historySync ?? "background";
-    this.extras = new ExtraRelays(options.extraRelays);
+    const extras = environment.extras;
     if (!options.eventStore) {
       this.eventLoader = createEventLoaderForStore(this.eventStore, this.pool, {
-        extraRelays: this.extras.relays$.pipe(map(() => this.transport())),
-        lookupRelays: this.defaultRelays,
+        extraRelays: extras.relays$.pipe(map(() => this.transport())),
+        lookupRelays: environment.defaultRelays,
       });
     }
     this.log("extras configured=%s", options.extraRelays !== undefined);
-    this.envelopeDatabaseFactory = options.envelopeDatabaseFactory ?? createMemoryEnvelopeDatabaseFactory();
     this.accountStorage = new AccountStorageLifecycle({
-      storage: this.storage,
-      envelopeDatabaseFactory: this.envelopeDatabaseFactory,
-      mediaFactory: this.mediaFactory,
+      storage: environment.storage,
+      envelopeDatabaseFactory: environment.envelopeDatabaseFactory,
+      mediaFactory: environment.mediaFactory,
       resolvePrepared: (intent, rollback) => this.resolvePreparedCleanup(intent, rollback),
       report: (error, intent) =>
         this.diagnostics.report({
@@ -408,9 +381,9 @@ export class ConcordClient {
       signer: this.signer,
       pool: this.pool,
       eventStore: this.eventStore,
-      storage: this.storage,
-      relays: this.defaultRelays,
-      extraRelays$: this.extras.relays$,
+      storage: environment.storage,
+      relays: environment.defaultRelays,
+      extraRelays$: extras.relays$,
       autoUnlock: this.autoUnlock,
       watch: options.watchDirectInvites ?? true,
       receiver: options.giftWrapReceiver,
@@ -427,26 +400,25 @@ export class ConcordClient {
       signer: this.signer,
       pool: this.pool,
       eventStore: this.eventStore,
-      relays: this.defaultRelays,
-      extraRelays: this.extraRelaysOption,
+      relays: environment.defaultRelays,
       autoUnlock: this.autoUnlock,
       userOnAuthRequired: this.userOnAuthRequired,
       decryptionCache: options.decryptionCache,
       getCommunity: (communityId) => this.getCommunity(communityId),
       onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
       logger: this.inviteLog,
-    });
+    }, { extras });
 
     this.status$ = clientStatus$(this.phase$, this.engines$);
   }
 
   /** Merges `base` (defaulting to {@link defaultRelays}) with the current extras snapshot
    *  (D-04) — the ONLY merge point for this class's own transport calls. Every call site here
-   *  is one-shot, so the synchronous {@link ExtraRelays.current} snapshot is the correct
+   *  is one-shot, so the shared holder's synchronous `current` snapshot is the correct
    *  consumption shape (D-11) — never a first-value-only resolver. The result is a transport
    *  target set only: it must never be written into signed or published content. */
   private transport(base?: string[]): string[] {
-    return this.extras.merge(base ?? this.defaultRelays);
+    return this.environment.extras.merge(base ?? this.environment.defaultRelays);
   }
 
   /** The running engines by community id. */
@@ -597,7 +569,7 @@ export class ConcordClient {
       pool: this.pool,
       eventStore: this.eventStore,
       pubkey: this.pubkey,
-      relays: valueStream(() => this.transport(), this.extras.relays$.pipe(map(() => this.transport()))),
+      relays: valueStream(() => this.transport(), this.environment.extras.relays$.pipe(map(() => this.transport()))),
       onAuthRequired: this.userOnAuthRequired,
       store: this.fragmentStore,
     }));
@@ -629,9 +601,9 @@ export class ConcordClient {
   }
 
   /** Pause: tears down the running community engines and stops the client's own Direct Invite
-   *  receiver, restartable via {@link start}. This client's and the invite manager's extras
-   *  holders stay subscribed to the app-supplied `extraRelays` source; {@link dispose} releases
-   *  the rest. A shared `giftWrapReceiver` is never stopped. */
+   *  receiver, restartable via {@link start}. The shared extras holder stays subscribed to the
+   *  app-supplied `extraRelays` source; {@link dispose} releases the rest. A shared
+   *  `giftWrapReceiver` is never stopped. */
   stop(): void {
     this.rekeyDecryptions?.dispose();
     this.rekeyDecryptions = undefined;
@@ -657,8 +629,8 @@ export class ConcordClient {
     this.phaseState.next("idle");
   }
 
-  /** Releases every engine's subscription to the app-supplied `extraRelays`
-   *  source (WR-05): this client's own holder and the invite manager's.
+  /** Releases the one subscription to the app-supplied `extraRelays` source
+   *  (WR-05) that this client, its invite manager and its communities share.
    *  Unlike {@link stop}, the client is NOT restartable: `start()`, membership
    *  changes and `unlockCommunityListFragments()` then reject with
    *  {@link ConcordClientDisposedError}. Also stops the automatically created event loader and closes a client-owned
@@ -669,8 +641,8 @@ export class ConcordClient {
     this.purgeSchedules.clear();
     this.document.duties.dispose();
     this.inbox.dispose();
-    this.extras.dispose();
     this.invites.dispose();
+    this.environment.dispose();
     this.eventLoader?.stop();
     if (this.ownsPool) this.pool.close();
     this.diagnostics.complete();
@@ -767,12 +739,12 @@ export class ConcordClient {
     // whose premise is that community content is end-to-end encrypted. The
     // community id is traced below once `createCommunity` resolves, and that is
     // the stable handle to correlate on.
-    this.log("creating community relays=%d", (relays.length ? relays : this.defaultRelays).length);
+    this.log("creating community relays=%d", (relays.length ? relays : this.environment.defaultRelays).length);
     const genesis = await createCommunity({
       ownerPubkey: this.pubkey,
       name,
       description,
-      relays: relays.length ? relays : this.defaultRelays,
+      relays: relays.length ? relays : this.environment.defaultRelays,
     });
     await this.accountStorage.openCommunity(this.pubkey, genesis.material.community_id);
     const community = await this.document.mutate(async () => {
@@ -808,10 +780,10 @@ export class ConcordClient {
     // one genuinely untrusted producer of a relay set on this path (an
     // attacker-controlled invite link fragment), so the untrusted-relay
     // predicate belongs here, not on the app's own configured relays below.
-    // Filtering down to nothing falls through to `this.defaultRelays`, exactly
+    // Filtering down to nothing falls through to `this.environment.defaultRelays`, exactly
     // like an absent bootstrap set does today.
     const safeBootstrapRelays = parsed.bootstrapRelays.filter(isSafeInviteRelayURL);
-    const relays = safeBootstrapRelays.length ? safeBootstrapRelays : this.defaultRelays;
+    const relays = safeBootstrapRelays.length ? safeBootstrapRelays : this.environment.defaultRelays;
     // D-05 (second leak surface in this file, mirroring plan 04's createInvite protocol/
     // transport split): `relays` above stays the unmerged bootstrap-or-default selection and
     // flows on, UNCHANGED, into `joinFromBundle` below — it becomes the joined community's
@@ -885,7 +857,7 @@ export class ConcordClient {
     this.assertStarted();
     const validated = validateInviteBundle(bundle);
     if (!validated) throw new Error("invite failed validation");
-    return this.joinFromBundle(validated, this.defaultRelays, this.listLifecycle);
+    return this.joinFromBundle(validated, this.environment.defaultRelays, this.listLifecycle);
   }
 
   /** The shared tail of {@link joinByLink} / {@link joinByBundle}: turn an already-validated §1 bundle into a joined
@@ -1062,16 +1034,6 @@ export class ConcordClient {
       [rekeyDecryptionCache]: this.rekeyDecryptions,
       pool: this.pool,
       eventStore: this.eventStore,
-      uploader: this.uploader,
-      mediaFactory: this.mediaFactory,
-      mediaTransport: this.mediaTransport,
-      draftStore: this.draftStore,
-      relays: this.defaultRelays,
-      extraRelays: this.extraRelaysOption,
-      pinUpkeep: this.pinUpkeep,
-      historySync: typeof this.historySync === "function" ? this.historySync(material) : this.historySync,
-      storage: this.storage,
-      envelopeDatabaseFactory: this.envelopeDatabaseFactory,
       [materialInstalled]: () => {
         const pending = this.document.provisional;
         if (pending?.source === community) pending.install();
@@ -1086,7 +1048,7 @@ export class ConcordClient {
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
       onRefounded: (cid) => this.refreshInvitesFor(cid),
       onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
-    }, { cleanup: this.accountStorage.coordinator });
+    }, { cleanup: this.accountStorage.coordinator, environment: this.environment });
     // Construction can reject malformed private snapshots. Keep the current
     // engine until its replacement has been constructed successfully.
     if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);
@@ -1245,7 +1207,7 @@ export class ConcordClient {
     // Serialize recovery with the mirror; a concurrent merge must not be overwritten by compensation.
     return this.document.mutate(
       async () => {
-        const mirror = await readMirrorDocument(this.storage, intent.account);
+        const mirror = await readMirrorDocument(this.environment.storage, intent.account);
         if (!mirror) return "unresolved";
         const entry = liveCommunities(mirror.entries, mirror.tombstones).find(({ community_id }) =>
           community_id === intent.communityId

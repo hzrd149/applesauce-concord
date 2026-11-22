@@ -65,6 +65,8 @@
   through `signers.onAuthRequired`, making their `onAuthRequired` field optional and deprecated.
 - `syncAuthors`, `syncEpoch`, `syncEpochs` and `syncChannelEpochs` take cancellation as an `AbortSignal` in the
   context's new `signal` field, deprecating `alive` and `onCancel` (still honoured).
+- `ConcordClient` subscribes to its `extraRelays` source once and shares it with its invite manager and every community
+  it runs, so a community joined after an emission starts from the latest extras instead of waiting for the next one.
 
 ### Fixed
 

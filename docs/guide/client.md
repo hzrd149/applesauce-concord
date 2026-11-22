@@ -41,7 +41,7 @@ The constructor does no network or storage I/O. Only `signer` is required.
   [Drafts](./messaging#drafts).
 - `relays` (default: built-in relays): fallback relays for communities that define none and for the user's lists.
 - `extraRelays` (default: none): extra relays added to every request and publish, never written into community state.
-  Pass an array or a hot observable such as a `BehaviorSubject`.
+  Pass an array or an observable; the client subscribes once and shares it with every community it runs.
 - `historySync` (default `"background"`): backfill messages from older held epochs without delaying current readiness.
   Set `"off"` to skip automatic backward message reads; cached history stays readable and required authority reads still
   run. A client can instead pass a selector that returns either policy for each community's material.

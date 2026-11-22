@@ -198,6 +198,8 @@ export class ConcordInviteManager {
   /** The per-engine transport-only extras holder (D-04) — merges into every
    *  network target this manager dials; `this.relays` itself is never touched. */
   private readonly extras: ExtraRelays;
+  /** Whether {@link extras} is this manager's own, released by {@link dispose}, rather than lent by its client. */
+  private readonly ownsExtras: boolean;
   /** The user's own auth handler, threaded through from `ConcordClient` (D-08). */
   private readonly userOnAuthRequired?: RelayAuthHandler;
   /** This manager's own scope: holds the invite-LINK signer keys for the links this
@@ -238,8 +240,11 @@ export class ConcordInviteManager {
   private readonly diagnosed = new Set<string>();
 
   /** Wires up state and this manager's own signer scope but performs no I/O — nothing is
-   *  read or published until {@link start}. */
-  constructor(options: ConcordInviteManagerOptions) {
+   *  read or published until {@link start}.
+   *
+   * @param host @internal A managing client lends its shared extras holder, which this manager then never releases;
+   *   `options.extraRelays` is ignored. Omitted, the manager subscribes to `options.extraRelays` itself. */
+  constructor(options: ConcordInviteManagerOptions, host: { extras?: ExtraRelays } = {}) {
     this.diagnostics$ = this.diagnostics.asObservable();
     this.log = options.logger ?? logger.extend("invite");
     this.backgroundFailures = new DiagnosticsSink(this.log, options.onDiagnostic);
@@ -258,7 +263,8 @@ export class ConcordInviteManager {
     this.autoUnlock = options.autoUnlock ?? false;
     this.decryptionCache = options.decryptionCache;
     this.getCommunity = options.getCommunity;
-    this.extras = new ExtraRelays(options.extraRelays);
+    this.ownsExtras = !host.extras;
+    this.extras = host.extras ?? new ExtraRelays(options.extraRelays);
     this.userOnAuthRequired = options.userOnAuthRequired;
   }
 
@@ -311,12 +317,12 @@ export class ConcordInviteManager {
     this.dirty$.next(false);
   }
 
-  /** Releases this manager's subscription to the app-supplied `extraRelays`
-   *  source (WR-05) — unlike {@link stop} (pause-only, restartable), the
+  /** Releases this manager's own subscription to the app-supplied `extraRelays`
+   *  source (WR-05; a holder lent by a client stays the client's) — unlike {@link stop} (pause-only, restartable), the
    *  manager is NOT restartable after `dispose()`. */
   dispose(): void {
     this.stop();
-    this.extras.dispose();
+    if (this.ownsExtras) this.extras.dispose();
     this.diagnostics.complete();
     this.backgroundFailures.complete();
   }

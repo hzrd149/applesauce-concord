@@ -39,7 +39,12 @@ import { metadataRelays } from "./state/metadata-relays.ts";
 import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
 import { CommunityExpiration, type ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";
 import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "./sync/receive.ts";
-import { ExtraRelays, type ExtraRelaysOption, sameRelaySet } from "../helpers/relays.ts";
+import { type ExtraRelays, type ExtraRelaysOption, sameRelaySet } from "../helpers/relays.ts";
+import {
+  type CommunityEnvironment,
+  type OwnedCommunityEnvironment,
+  resolveCommunityEnvironment,
+} from "./runtime/environment.ts";
 import {
   channelEpochOf,
   type ConcordKeys,
@@ -90,7 +95,6 @@ import { GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
 import { communityChannelPermissions, refoundAuthority, type Standing } from "../helpers/permissions.ts";
 import { bindOpenedChannelChat, type RoutedChannelChat } from "./channels/writer-chat.ts";
 import { ChannelEphemerals } from "./channels/ephemerals.ts";
-import { STOCK_RELAYS } from "../helpers/invite-bundle.ts";
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import { JOIN_LEAVE_KIND, JOIN_VERB } from "../helpers/guestbook.ts";
 import { activeMemberTimeout } from "../helpers/guestbook-policy.ts";
@@ -141,14 +145,12 @@ import {
 } from "./state/membership-projections.ts";
 import { CommunityMessaging, moderationAuthority } from "./channels/messaging.ts";
 export { MissingChannelKeyError } from "./channels/capability-error.ts";
-import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
+import type { ConcordStorage, NormalizedConcordStorage } from "./storage/key-value/storage.ts";
 import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
-import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
 import { CommunityMediaAccess } from "./media/access.ts";
 import type { ConcordChannelMedia, ConcordCommunityMedia } from "./media/services.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
-import { defaultStorage } from "./storage/key-value/local-storage.ts";
 import { PendingRefoundingStore } from "./administration/pending-refounding-store.ts";
 import { createRefoundingProofPort, RefoundingInitiator } from "./administration/refounding-initiator.ts";
 import { ChannelAdministration } from "./administration/channel-administration.ts";
@@ -159,7 +161,6 @@ import type {
   EnvelopeRelay,
   EnvelopeSource,
 } from "./storage/envelopes/database.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "./storage/envelopes/memory/database.ts";
 import { type ConcordEnvelopePartition, ConcordEnvelopeStore } from "./storage/envelopes/store.ts";
 import { decodedFromEnvelope, preferredEnvelope } from "./storage/envelopes/evidence.ts";
 import { GuestbookRetention } from "./storage/guestbook-retention.ts";
@@ -450,10 +451,11 @@ export class ConcordCommunity {
   private readonly onRemoved?: ConcordCommunityOptions["onRemoved"];
   private readonly inviteService: InviteService<{ install: (material: JoinMaterial) => void }>;
   private readonly onRefounded?: (communityId: string) => void;
-  /** The per-engine transport-only extras holder (D-04) — merges into every
-   *  network target this engine dials via {@link transport}; `relays()` itself
-   *  is never touched. */
+  /** The transport-only extras holder (D-04) — merges into every network target this engine dials via
+   *  {@link transport}; `relays()` itself is never touched. Shared with the owning client's other engines. */
   private readonly extras: ExtraRelays;
+  /** The environment this engine resolved for itself when no client lent one; released with the engine. */
+  private ownedEnvironment?: OwnedCommunityEnvironment;
 
   /** The single writer of the composed key view; see {@link KeysCache} for its deliberately lagging update points. */
   private readonly keyCache: KeysCache;
@@ -513,13 +515,18 @@ export class ConcordCommunity {
    *  until {@link start}. Self-cleaning: a throw anywhere in the tail releases the extras
    *  subscription rather than leaving it attached to the app's source.
    *
-   * @param host @internal A managing client passes the account's shared cleanup owner. A standalone community
-   *   omits it and builds its own with the same policy. A test may pass the lifecycle to observe teardown. */
+   * @param host @internal A managing client passes the account's shared cleanup owner and lends its resolved
+   *   environment (storage, media, envelope persistence, relays, the shared extras holder, history mode), which this
+   *   engine then reads instead of the matching options and never releases. A standalone community omits it, resolves
+   *   its own environment from `options` and builds its own cleanup owner with the same policy. A test may pass the
+   *   lifecycle to observe teardown. */
   constructor(
     options: ConcordCommunityOptions,
-    host: { cleanup?: AccountCleanupCoordinator; lifecycle?: CommunityLifecycle } = {},
+    host: { cleanup?: AccountCleanupCoordinator; lifecycle?: CommunityLifecycle; environment?: CommunityEnvironment } =
+      {},
   ) {
     this.lifecycle = host.lifecycle ?? new CommunityLifecycle();
+    const environment = host.environment ?? (this.ownedEnvironment = resolveCommunityEnvironment(options));
     this.log = options.logger ?? logger;
     this.syncLog = this.log.extend("sync");
     this.decodeLog = this.syncLog.extend("decode");
@@ -529,7 +536,7 @@ export class ConcordCommunity {
       communityId: options.material.community_id,
     });
     this.diagnostics$ = this.diagnostics.diagnostics$;
-    const mediaFactory = options.mediaFactory ?? createMemoryMediaStoreFactory();
+    const mediaFactory = environment.mediaFactory;
     this.signer = options.signer;
     this.pubkey = options.pubkey;
     const decryptions = options[rekeyDecryptionCache] ??
@@ -558,7 +565,7 @@ export class ConcordCommunity {
     });
     this.userOnAuthRequired = options.userOnAuthRequired;
     this.eventStore = options.eventStore ?? new EventStore();
-    this.historySync = options.historySync ?? "background";
+    this.historySync = environment.historySync(options.material);
     const relays = () => this.transport();
     this.syncTransport = {
       pool: this.pool,
@@ -672,16 +679,16 @@ export class ConcordCommunity {
       undefined,
       (author, recoverable, cause) => this.currentSync.observeDataGap(author, recoverable, cause),
     );
-    this.uploader = options.uploader;
-    this.draftStore = options.draftStore;
-    this.defaultRelays = options.relays?.length ? options.relays : STOCK_RELAYS;
-    const envelopeFactory = options.envelopeDatabaseFactory ?? createMemoryEnvelopeDatabaseFactory();
+    this.uploader = environment.uploader;
+    this.draftStore = environment.draftStore;
+    this.defaultRelays = environment.defaultRelays;
+    const envelopeFactory = environment.envelopeDatabaseFactory;
     this.envelopeDatabase = envelopeFactory(
       this.pubkey,
       options.material.community_id,
     );
     this.envelopes = new ConcordEnvelopeStore(this.envelopeDatabase);
-    this.storage = options.storage ? normalizeStorage(options.storage) : defaultStorage();
+    this.storage = environment.storage;
     this.cleanupCoordinator = host.cleanup ?? createAccountCleanup({
       account: this.pubkey,
       storage: this.storage,
@@ -729,7 +736,7 @@ export class ConcordCommunity {
     this.onRefounded = options.onRefounded;
     // Seed extras before deriving status observables. If construction fails,
     // release this subscription only: the rest of the instance may be uninitialized.
-    this.extras = new ExtraRelays(options.extraRelays);
+    this.extras = environment.extras;
     try {
       this.keyCache = new KeysCache(options.material);
       this.authority = new Authority(this.ledger.current);
@@ -883,7 +890,7 @@ export class ConcordCommunity {
       this.mediaAccess = new CommunityMediaAccess({
         communityId: options.material.community_id,
         factory: mediaFactory,
-        transport: options.mediaTransport,
+        transport: environment.mediaTransport,
         restoredPrivateChannels: options.material.channels.map((channel) => channel.id),
         runtime: this.runtime,
         cleanup: this.cleanupCoordinator,
@@ -1073,7 +1080,7 @@ export class ConcordCommunity {
         sourceRetirements$: sourceRetirements.retired$,
         duties: this.duties,
         diagnostics: this.diagnostics,
-        upkeep: options.pinUpkeep !== false,
+        upkeep: environment.pinUpkeep,
       });
 
       const history = this.history = new HistorySync({
@@ -1381,7 +1388,7 @@ export class ConcordCommunity {
       ).subscribe((relays) => this.currentSync.adoptMetadataRelays(relays));
       this.ownTeardown();
     } catch (err) {
-      this.extras.dispose();
+      this.ownedEnvironment?.dispose();
       throw err;
     }
   }
@@ -1865,7 +1872,7 @@ export class ConcordCommunity {
     });
     own("current-sync", { seal: () => this.currentSync.seal(), dispose: () => this.currentSync.dispose() });
     own("transport", { dispose: () => this.transportSub.unsubscribe() });
-    own("extras", { dispose: () => this.extras.dispose() });
+    own("extras", { dispose: () => this.ownedEnvironment?.dispose() });
     own("rotation", { seal: () => this.rotation?.dispose(), dispose: () => this.rotation.dispose() });
     own("rotation-diagnostics", { dispose: () => this.rotationDiagnostics.complete() });
     own("diagnostics", { dispose: () => this.diagnostics.complete() });

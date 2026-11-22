@@ -2496,16 +2496,15 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
     }
     try {
       await client.start();
-      // Baseline: the client itself + its always-constructed invite manager each
-      // hold their own subscription to the same app-supplied source.
-      const baseline = count();
+      // The client, its invite manager and every community engine share one subscription to the app's source.
+      expect(count()).toBe(1);
 
       await publishListAt(1);
       expect(client.getCommunity(legitMaterial.community_id)).toBeDefined();
       expect(client.getCommunity(malformedMaterial.community_id)).toBeUndefined();
-      // One legitimate community engine constructed → +1 over baseline.
+      // A constructed community engine borrows the shared holder rather than subscribing again.
       const afterFirst = count();
-      expect(afterFirst).toBe(baseline + 1);
+      expect(afterFirst).toBe(1);
 
       // Non-vacuity: pre-fix, EVERY emission below re-attempts
       // `this.addCommunity(malformedMaterial)`, and `ConcordCommunity`'s
