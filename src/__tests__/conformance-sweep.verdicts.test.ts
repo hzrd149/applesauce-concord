@@ -90,10 +90,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-01.dirty-reflects-relay-copy",
     verdict: "killed",
     mutation: "list-dirty-flag-not-cleared",
-    digest: "9a92e930c62c7f407c4eb2ec92fafa6c551f97f1b5e7b3c56bfa9e17d1dc9659",
+    digest: "daca150d073d758a16946729e56b3ff1d13e3b3ed61bb07b35a8e6856482115c",
     failing:
       "Community List lane regressions (D-31, REVIEW-FOCUSED-2) > communityListDirty$ returns to false after a held save across three fragments is released",
-    sweptAt: "a559a8d488bcbe506dfd906e470354f7004c19d0",
+    sweptAt: "ad692710e8a3ff8d3ccdeca755dffa064f072299",
   },
   {
     row: "LIST-01.held-write-release",
@@ -367,10 +367,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-07.legacy-read-only",
     verdict: "killed",
     mutation: "list-legacy-import-skipped",
-    digest: "b1f413c69d33bdb523d657435c56d4774512538fdcf77198eee3d0833ec2c1de",
+    digest: "e35d01d06b41cedeb169494d0626ba2958311082836f2d4838bb28c71baab832",
     failing:
       "legacy Community List surfaces (D-14, D-15) > a legacy kind-13302 list is still read and imported through communityList$ (D-15)",
-    sweptAt: "6e5c400e4e45c393c826407b000f967e1a878c72",
+    sweptAt: "ad692710e8a3ff8d3ccdeca755dffa064f072299",
   },
   {
     row: "LIST-07.memberships-api",
@@ -934,10 +934,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-03.client-fan-out",
     verdict: "killed",
     mutation: "exp-client-schedule-misses-later-joined",
-    digest: "fd685609761219048943f37753b9df8045b65a1db728f8e17343c72d731106b7",
+    digest: "a2aa9c7488e8eaa567938833c2986ce519c43ddee694c2f7bffd7f73be92c028",
     failing:
       "client.schedulePurge (EXP-03, D-09, D-20) > client.schedulePurge reaches current and later-joined communities and survives stop and start",
-    sweptAt: "5f3b586e195d3214ac176b96a71557f5a7dfe3e6",
+    sweptAt: "ad692710e8a3ff8d3ccdeca755dffa064f072299",
   },
   {
     row: "EXP-03.opt-in-owned",
