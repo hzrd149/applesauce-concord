@@ -33,6 +33,7 @@ import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
 import { logger } from "../logger.ts";
 import { DutyScope } from "./runtime/lifecycle.ts";
 import { CommunityLifecycle } from "./runtime/community-lifecycle.ts";
+import type { CommunityRuntime } from "./runtime/community-runtime.ts";
 import { RekeyDecryptionCache, rekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import { metadataRelays } from "./state/metadata-relays.ts";
 import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
@@ -532,6 +533,8 @@ export class ConcordCommunity {
   private materialFailureReported = false;
   /** Active/sealed/disposed state, the abort signal every sync job runs under, and every service's teardown. */
   private readonly lifecycle: CommunityLifecycle;
+  /** The community-wide facts services read; each takes the `Pick` it needs. */
+  private readonly runtime: CommunityRuntime;
   private promotionQueued = false;
   private promotionAttempt?: string;
   private readonly v2PromotionAttempts = new Set<string>();
@@ -686,7 +689,10 @@ export class ConcordCommunity {
     const currentSync = this.currentSync;
     this.phase$ = valueStream(
       () => phase(this.removed.value, currentSync.phase$.value),
-      combineLatest([this.removed, currentSync.phase$]).pipe(map(([removed, sync]) => phase(removed, sync))),
+      combineLatest([this.removed, currentSync.phase$]).pipe(
+        map(([removed, sync]) => phase(removed, sync)),
+        distinctUntilChanged(),
+      ),
     );
     this.authorityPhase$ = valueStream(
       () => phase(this.removed.value, currentSync.authorityPhase$.value),
@@ -816,6 +822,25 @@ export class ConcordCommunity {
       this.membership = new MembershipProjections(this.membershipAuthority(this.state$.value));
       this.view$ = this.authority.view$;
       this.authoritative$ = this.authority.authority$;
+      this.runtime = {
+        self: this.pubkey,
+        lifecycle: this.lifecycle,
+        phase: this.phase$,
+        authorityPhase: this.authorityPhase$,
+        // Banlist and pin duties also re-check their authority-dependent gates whenever authority itself moves.
+        authorityGate: valueStream(
+          () => this.authorityPhase(),
+          merge(this.authorityPhase$, this.authoritative$).pipe(map(() => this.authorityPhase())),
+        ),
+        material: this.material$,
+        authority: this.authority,
+        terminalProved: asValueStream(this.terminalProof),
+        authorityPending: () => this.currentSync.authorityPending,
+        ready: () => this.terminalReady,
+        current: () => this.authority.current.state,
+        assertActive: () => this.assertActive(),
+        assertEffect: () => this.assertAuthorityEffect(),
+      };
       if (this.restoredBranchVerification) {
         const sources = [
           this.keys,
@@ -875,12 +900,6 @@ export class ConcordCommunity {
         takeUntil(this.disposed$),
         shareReplay({ bufferSize: 1, refCount: true }),
       );
-      const readPrivateState = () => this.state$.value;
-      const privateHostPresent = () => this.lifecycle.active;
-      const privateHostRotationReady = () =>
-        privateHostPresent() && this.authorityStorageReady && !this.currentSync.authorityPending;
-      const privateHostLive = () => this.authorityPhase() === "live";
-      const terminalProved = () => this.terminalProved;
       const privateChannelHost = this.privateChannelHost = new PrivateChannelHost({
         pubkey: this.pubkey,
         pool: this.pool,
@@ -893,27 +912,7 @@ export class ConcordCommunity {
         bans: this.banlist$,
         rotationDiagnostics: this.rotationDiagnosticSink,
         ledger: this.ledger,
-        authority: {
-          state$: this.state$,
-          changes$: combineLatest([this.state$, this.phase$, this.authoritative$]),
-          get current() {
-            return readPrivateState();
-          },
-          get present() {
-            return privateHostPresent();
-          },
-          get rotationReady() {
-            return privateHostRotationReady();
-          },
-          get live() {
-            return privateHostLive();
-          },
-          get removalReady() {
-            return privateHostRotationReady() && terminalProved();
-          },
-          ready: () => this.terminalReady,
-          assertActive: () => this.assertActive(),
-        },
+        runtime: this.runtime,
         store: this.envelopes,
         cleanup: this.cleanupCoordinator,
         storage: this.storage,
@@ -1013,18 +1012,12 @@ export class ConcordCommunity {
         reconcileAccess: (before) => this.writers.reconcileChannelAccess(before),
       });
 
-      const actionAuthority = {
-        ready: () => this.terminalReady,
-        current: () => this.authority.current.state,
-        assertActive: () => this.assertActive(),
-        assertEffect: () => this.assertAuthorityEffect(),
-      };
       this.channelAdministration = new ChannelAdministration({
         actor: this.pubkey,
         signer: this.signer,
         signers: this.signers,
         ledger: this.ledger,
-        authority: actionAuthority,
+        authority: this.runtime,
         editions: this.admin,
         publisher: this.publisher,
         diagnostics: this.diagnostics,
@@ -1109,7 +1102,7 @@ export class ConcordCommunity {
         signer: this.signer,
         signers: this.signers,
         ledger: this.ledger,
-        authority: actionAuthority,
+        authority: this.runtime,
         refreshReady$: this.authoritative$,
         refreshView$: this.authority.view$,
         registry: this.admin,
@@ -1219,14 +1212,9 @@ export class ConcordCommunity {
           },
         },
       });
-      // Banlist and pin duties also re-check their authority-dependent gates whenever authority itself moves.
-      const authorityPhase$ = valueStream(
-        () => this.authorityPhase(),
-        merge(this.authorityPhase$, this.authoritative$).pipe(map(() => this.authorityPhase())),
-      );
       this.banlist = new CommunityBanlist({
         authority: this.authority,
-        phase: authorityPhase$,
+        phase: this.runtime.authorityGate,
         duties: this.duties,
         evidence: banlistControlEvidence(this.authority),
         editions: this.admin,
@@ -1269,7 +1257,7 @@ export class ConcordCommunity {
         authority: this.authority,
         channels: { forChannel: (id) => this.channelProjection(id) },
         editions: this.admin,
-        phase: authorityPhase$,
+        phase: this.runtime.authorityGate,
         privateWrites: { assertPrivateWrite: (id) => this.privateChannelHost.assertPrivateWrite(id) },
         sourceRetirements$: this.sourceRetirements.retired$,
         duties: this.duties,

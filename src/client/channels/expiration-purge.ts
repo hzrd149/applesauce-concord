@@ -6,7 +6,7 @@ import { hasChannelKey } from "../../helpers/community.ts";
 import { PERM } from "../../types.ts";
 import type { ControlAdministration } from "../administration/admin.ts";
 import type { Authority, ConcordCommunityView } from "../state/authority.ts";
-import { sameActionCoordinate } from "../runtime/action-authority.ts";
+import { sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
 import { StalePartitionLeaseError } from "../storage/envelopes/database.ts";

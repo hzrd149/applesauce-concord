@@ -10,6 +10,11 @@ import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import type { ConcordStorage } from "../storage/key-value/storage.ts";
 import type { DutyClock } from "../runtime/lifecycle.ts";
+import { CommunityLifecycle } from "../runtime/community-lifecycle.ts";
+import type { CommunityRuntime } from "../runtime/community-runtime.ts";
+import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
+import type { ConcordCommunityView } from "../state/authority.ts";
+import type { CommunityState, ConcordSyncPhase } from "../../types.ts";
 
 /** A promise with its settle functions exposed. */
 export interface Deferred<T> {
@@ -328,5 +333,43 @@ export function asyncMemoryDatabase(mem: EventMemory<Rumor> = new EventMemory<Ru
       Promise.resolve(mem.getReplaceableHistory(kind, pubkey, identifier)),
     getByFilters: (filters) => Promise.resolve(mem.getByFilters(filters)),
     getTimeline: (filters) => Promise.resolve(mem.getTimeline(filters)),
+  };
+}
+
+/**
+ * A {@link CommunityRuntime} over one state stream: active, live, hydrated, authority settled and terminal evidence
+ * proved, unless `overrides` say otherwise. The view carries only `state` and `material`.
+ */
+export function testRuntime(
+  state: ValueStream<CommunityState>,
+  overrides: Partial<CommunityRuntime> = {},
+): CommunityRuntime {
+  const lifecycle = new CommunityLifecycle();
+  const live = valueStream((): ConcordSyncPhase => "live", new BehaviorSubject<ConcordSyncPhase>("live"));
+  const view = () => ({ revision: 0, material: state.value.material, state: state.value }) as ConcordCommunityView;
+  const proved = new BehaviorSubject(true);
+  return {
+    self: "",
+    lifecycle,
+    phase: live,
+    authorityPhase: live,
+    authorityGate: live,
+    material: valueStream(() => state.value.material, new BehaviorSubject(state.value.material)),
+    authority: {
+      state$: state,
+      view$: valueStream(view, new BehaviorSubject(view())),
+      get current() {
+        return view();
+      },
+      hydrated: true,
+      authority$: new BehaviorSubject(true),
+    },
+    terminalProved: valueStream(() => proved.value, proved),
+    authorityPending: () => false,
+    ready: () => Promise.resolve(),
+    current: () => state.value,
+    assertActive: () => lifecycle.assertActive(),
+    assertEffect: () => {},
+    ...overrides,
   };
 }

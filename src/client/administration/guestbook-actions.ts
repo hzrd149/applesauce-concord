@@ -7,7 +7,7 @@ import {
 } from "../../helpers/guestbook-policy.ts";
 import { refoundAuthority, vacVerifier } from "../../helpers/permissions.ts";
 import { PERM } from "../../types.ts";
-import { sameActionCoordinate } from "../runtime/action-authority.ts";
+import { sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import type { Authority, ConcordCommunityView } from "../state/authority.ts";
 import type { ControlAdministration } from "./admin.ts";

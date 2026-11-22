@@ -20,7 +20,7 @@ import {
 import { type CommunityState, PERM, type Rumor } from "../../types.ts";
 import type { ConcordUploader, ConcordUploadProgress } from "../media/uploader.ts";
 import type { PlanePublishOptions, Publisher } from "../runtime/publisher.ts";
-import { sameActionCoordinate } from "../runtime/action-authority.ts";
+import { sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { ControlAdministration } from "../administration/admin.ts";
 import type { Authority } from "../state/authority.ts";
 import type { ChannelEvidenceQueries } from "./envelope-timeline.ts";

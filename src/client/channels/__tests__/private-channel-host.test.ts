@@ -1,3 +1,4 @@
+import { testRuntime } from "../../__tests__/test-utils.ts";
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { EventStore } from "applesauce-core";
@@ -88,19 +89,7 @@ async function fixture(options: {
     bans: of(new Set<string>()),
     rotationDiagnostics: undefined,
     ledger,
-    authority: {
-      state$: state,
-      changes$: state,
-      get current() {
-        return state.value;
-      },
-      present: true,
-      rotationReady: true,
-      live: true,
-      removalReady: true,
-      ready: () => Promise.resolve(),
-      assertActive: () => {},
-    },
+    runtime: testRuntime(state),
     store: {
       partitionState: (partition) => store.partitionState(partition),
       partition: async (partition, reopen) => {

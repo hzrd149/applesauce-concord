@@ -20,6 +20,7 @@ import {
   type JoinMaterial,
   PERM,
 } from "../../types.ts";
+import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
 import type { Publisher } from "../runtime/publisher.ts";
@@ -51,17 +52,59 @@ export interface PrivateChannelMaterialStage {
   install(material: JoinMaterial): void;
 }
 
-/** Read-only view of accepted Control; readiness is separate from the first readable projection. */
-export interface PrivateChannelAuthorityView {
-  readonly state$: Observable<CommunityState>;
+/** The community facts private-channel hosting reads. */
+export type PrivateChannelRuntime = Pick<
+  CommunityRuntime,
+  | "authority"
+  | "phase"
+  | "authorityPhase"
+  | "lifecycle"
+  | "terminalProved"
+  | "authorityPending"
+  | "ready"
+  | "assertActive"
+>;
+
+/** Accepted Control as private channels read it; readiness is separate from the first readable projection. */
+class PrivateChannelAuthority {
+  /** Accepted Control, sync phase or authority readiness moved. */
   readonly changes$: Observable<unknown>;
-  readonly current: CommunityState;
-  readonly present: boolean;
-  readonly rotationReady: boolean;
-  readonly live: boolean;
-  readonly removalReady: boolean;
-  ready(): Promise<void>;
-  assertActive(): void;
+
+  constructor(private readonly runtime: PrivateChannelRuntime) {
+    this.changes$ = combineLatest([runtime.authority.state$, runtime.phase, runtime.authority.authority$]);
+  }
+
+  get state$(): Observable<CommunityState> {
+    return this.runtime.authority.state$;
+  }
+
+  get current(): CommunityState {
+    return this.runtime.authority.current.state;
+  }
+
+  get present(): boolean {
+    return this.runtime.lifecycle.active;
+  }
+
+  get rotationReady(): boolean {
+    return this.present && this.runtime.authority.hydrated && !this.runtime.authorityPending();
+  }
+
+  get live(): boolean {
+    return this.runtime.authorityPhase.value === "live";
+  }
+
+  get removalReady(): boolean {
+    return this.rotationReady && this.runtime.terminalProved.value;
+  }
+
+  ready(): Promise<void> {
+    return this.runtime.ready();
+  }
+
+  assertActive(): void {
+    this.runtime.assertActive();
+  }
 }
 
 interface PrivateChannelHostOptions {
@@ -76,7 +119,7 @@ interface PrivateChannelHostOptions {
   bans: Observable<Set<string>>;
   rotationDiagnostics: ConcordPrivateChannelOptions["rotationDiagnostics"];
   ledger: MaterialLedger<PrivateChannelMaterialStage>;
-  authority: PrivateChannelAuthorityView;
+  runtime: PrivateChannelRuntime;
   store: Pick<ConcordEnvelopeStore, "partition" | "partitionState">;
   cleanup: Pick<AccountCleanupCoordinator, "blocked" | "waitForCleanup" | "begin" | "handOff">;
   storage: NormalizedConcordStorage;
@@ -140,14 +183,18 @@ export class PrivateChannelHost {
     shareReplay({ bufferSize: 1, refCount: true }),
   );
 
-  constructor(private readonly options: PrivateChannelHostOptions) {}
+  readonly #authority: PrivateChannelAuthority;
+
+  constructor(private readonly options: PrivateChannelHostOptions) {
+    this.#authority = new PrivateChannelAuthority(options.runtime);
+  }
 
   #material(): JoinMaterial {
     return this.options.ledger.current.material;
   }
 
   #active(): boolean {
-    return !this.#closed && this.options.authority.present;
+    return !this.#closed && this.#authority.present;
   }
 
   get(id: string): ConcordPrivateChannel | undefined {
@@ -170,9 +217,9 @@ export class PrivateChannelHost {
   }
 
   /** Read-only startup may open capable channels but cannot retire or erase on a provisional Control view. */
-  reconcile(channels: CommunityState["channels"] = this.options.authority.current.channels, readOnly = false): void {
+  reconcile(channels: CommunityState["channels"] = this.#authority.current.channels, readOnly = false): void {
     if (!this.#active()) return;
-    const { authority } = this.options;
+    const authority = this.#authority;
     const material = this.#material();
     if (!readOnly && authority.removalReady) {
       const { controlVerification } = authority.current;
@@ -225,7 +272,7 @@ export class PrivateChannelHost {
     const name = `channel:${id}`;
     const communityId = this.#material().community_id;
     const currentCapability = () => {
-      const channel = this.options.authority.current.channels.find((row) => row.channel_id === id);
+      const channel = this.#authority.current.channels.find((row) => row.channel_id === id);
       return this.#active() && channel ? this.#capability(id, channel) : undefined;
     };
     const work = (async () => {
@@ -249,8 +296,8 @@ export class PrivateChannelHost {
   }
 
   #spawn(id: string, partition: ConcordEnvelopePartition, capability: ChannelKey | "historical"): void {
+    const authority = this.#authority;
     const {
-      authority,
       bans,
       eventStore,
       historySync,
@@ -413,9 +460,9 @@ export class PrivateChannelHost {
   /** CORD-05 §6: merge a Direct Invite or channel grant without replacing held current keys on redelivery. */
   async receive(keys: readonly ChannelKey[]): Promise<boolean> {
     if (!this.#active()) return false;
-    await this.options.authority.ready();
+    await this.#authority.ready();
     const allowed = (key: ChannelKey) => {
-      const state = this.options.authority.current;
+      const state = this.#authority.current;
       if (state.controlVerification?.removals.has(key.id) || this.#blocked(key.id)) return false;
       const expected = state.channels.find((row) => row.channel_id === key.id);
       return !expected || (expected.private && !expected.deleted &&
@@ -435,14 +482,15 @@ export class PrivateChannelHost {
     }, {
       validate: () => selected.every(allowed),
       install: () => {
-        if (this.options.authority.live) queueMicrotask(() => this.reconcile());
+        if (this.#authority.live) queueMicrotask(() => this.reconcile());
       },
     });
   }
 
   /** Publish Roles v2 channel genesis, then persist the first write capability under the same authority. */
   async mint(id: string, name: string, action: PrivateChannelGenesis): Promise<void> {
-    const { authority, pubkey, signer } = this.options;
+    const authority = this.#authority;
+    const { pubkey, signer } = this.options;
     await authority.ready();
     authority.assertActive();
     const initial = this.#material();
@@ -496,8 +544,8 @@ export class PrivateChannelHost {
   }
 
   /** CORD-03 §2: conversion retires posting authority without erasing permitted private-era history. */
-  retainPrivateEra(id: string, state: CommunityState = this.options.authority.current): void {
-    const { authority } = this.options;
+  retainPrivateEra(id: string, state: CommunityState = this.#authority.current): void {
+    const authority = this.#authority;
     const head = state.controlVerification?.heads.get(id);
     const initial = this.#material();
     const original = initial.channels.find((key) => key.id === id);
@@ -531,8 +579,8 @@ export class PrivateChannelHost {
 
   /** Commit a verified key transition only while its authority and original capability still hold. */
   async commitKeyChange(key: ChannelKey, guards: PrivateChannelKeyCommit): Promise<boolean> {
-    await this.options.authority.ready();
-    this.options.authority.assertActive();
+    await this.#authority.ready();
+    this.#authority.assertActive();
     if (!this.#active()) return false;
     const initial = this.#material();
     const original = initial.channels.find((channel) => channel.id === key.id);
@@ -567,7 +615,7 @@ export class PrivateChannelHost {
     }, {
       validate: (held) =>
         held === branch && !this.#blocked(key.id) &&
-        ((communityChannelPermissions(this.options.authority.current, key.id, this.options.pubkey) ?? 0n) &
+        ((communityChannelPermissions(this.#authority.current, key.id, this.options.pubkey) ?? 0n) &
             PERM.VIEW_CHANNEL) !== 0n,
       persistEvidence: proof?.persistEvidence,
       install: () => {

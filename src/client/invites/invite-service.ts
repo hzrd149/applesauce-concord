@@ -29,7 +29,7 @@ import {
 import { communityChannelPermissions } from "../../helpers/permissions.ts";
 import { DM_RELAYS_KIND, inboxRelaysFrom, inviteDeliveryRelays, RELAY_LIST_KIND } from "../../helpers/relays.ts";
 import { type ChannelKey, type JoinMaterial, PERM } from "../../types.ts";
-import { type ActionAuthority, sameActionCoordinate } from "../runtime/action-authority.ts";
+import { type ActionAuthority, sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";

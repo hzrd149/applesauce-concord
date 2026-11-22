@@ -36,7 +36,7 @@ import type { ControlAdministration, EditionGuard } from "../administration/admi
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
-import { sameActionCoordinate } from "../runtime/action-authority.ts";
+import { sameActionCoordinate } from "../runtime/community-runtime.ts";
 import { PinMaintainer } from "./pin-maintainer.ts";
 import type { ChannelEffects, ChannelEvidenceQueries } from "../channels/envelope-timeline.ts";
 import type { ChannelSourceRetirement } from "../sync/channel-retirement.ts";

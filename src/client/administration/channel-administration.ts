@@ -16,7 +16,7 @@ import {
 import { groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
 import { type ChannelKey, type CommunityState, type JoinMaterial, PERM, VSK } from "../../types.ts";
 import { reportUnacknowledgedPublish, requirePublishAck } from "../invites/revocation.ts";
-import { type ActionAuthority, sameActionCoordinate } from "../runtime/action-authority.ts";
+import { type ActionAuthority, sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";
