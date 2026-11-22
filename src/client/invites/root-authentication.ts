@@ -110,6 +110,8 @@ export async function authenticateCommunityRoot(
         relays: ctx.relays,
         logger: ctx.logger,
         decodeLogger: ctx.logger,
+        // A join's root authentication is not cancelled; the read ends on completion or the first anchor.
+        signal: new AbortController().signal,
       },
       [keys.control.pk],
       new Map([[keys.control.pk, info]]),

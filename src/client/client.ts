@@ -387,7 +387,8 @@ export class ConcordClient {
   /** Signals every change to the membership document (D-13); the trigger behind {@link memberships$}. */
   private readonly listChanged$: Subject<void> = new Subject<void>();
   private communityListRevision = 0;
-  private readonly listPublicationInvalidators = new Set<() => void>();
+  /** Aborted and replaced on each Community List invalidation, retiring the saves started under it. */
+  private listPublicationRetirement = new AbortController();
   /** The synchronous echo already represents our validated document. */
   private publishingCommunityListId?: string;
   /** Only completed document/engine reconciliation authorizes replacing a selected edition. */
@@ -439,10 +440,7 @@ export class ConcordClient {
     adopt: (remote) => this.adoptFragments(remote, this.listLifecycle),
     held: () => this.heldSaveDue(),
     ready: () => this.phase$.value === "ready" && this.mirrorOutcomeUnknown === undefined,
-    onRetire: (retire) => {
-      this.listPublicationInvalidators.add(retire);
-      return () => this.listPublicationInvalidators.delete(retire);
-    },
+    retirement: () => this.listPublicationRetirement.signal,
     retire: () => this.invalidateCommunityListPublication(),
     flagHeld: () => this.listDirtyState.value || this.listDirtyState.next(true),
   };
@@ -1455,7 +1453,9 @@ export class ConcordClient {
   /** Retire signer drafts immediately; their pending awaits may finish harmlessly later. */
   private invalidateCommunityListPublication(): void {
     this.communityListRevision++;
-    for (const invalidate of this.listPublicationInvalidators) invalidate();
+    const retired = this.listPublicationRetirement;
+    this.listPublicationRetirement = new AbortController();
+    retired.abort();
   }
 
   /** Compare canonical membership plaintext independently of randomized ciphertext. */

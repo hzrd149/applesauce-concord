@@ -75,8 +75,8 @@ export interface CommunityListHost {
   held(): boolean;
   /** Whether the client finished starting. */
   ready(): boolean;
-  /** Register a callback that retires an in-flight save; returns its unregistration. */
-  onRetire(retire: () => void): () => void;
+  /** Aborted by the next {@link retire}: an in-flight save started now is retired when it aborts. */
+  retirement(): AbortSignal;
   /** Retire every in-flight save (a newer fragment arrived). */
   retire(): void;
   /** D-24: flag the held write, setting `communityListDirty$` only on a false-to-true change. */
@@ -694,9 +694,11 @@ export class CommunityListLane {
     }
     if (host.deferred()) return;
     const revision = host.revision();
+    const retirement = host.retirement();
     let retire!: () => void;
     const retired = new Promise<"retired">((resolve) => (retire = () => resolve("retired")));
-    const unregister = host.onRetire(retire);
+    retirement.addEventListener("abort", retire, { once: true });
+    if (retirement.aborted) retire();
     let outcome: WriteOutcome;
     try {
       // A retired save releases the lane at once; its obsolete signer prompt may finish harmlessly later.
@@ -704,7 +706,7 @@ export class CommunityListLane {
       writing.catch(() => {});
       outcome = await Promise.race([writing, retired]);
     } finally {
-      unregister();
+      retirement.removeEventListener("abort", retire);
     }
     if (outcome === "retired") this.queueSave(); // behind the retirement's ingest steps (WR-01)
   }

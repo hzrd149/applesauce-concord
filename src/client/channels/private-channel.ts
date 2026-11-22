@@ -2111,11 +2111,8 @@ export class ConcordPrivateChannel {
         }
         return this.route(info, decoded, wrap);
       },
-      alive: () => !this.disposed && !signal.aborted,
-      onCancel: (cancel) => {
-        signal.addEventListener("abort", cancel, { once: true });
-        return () => signal.removeEventListener("abort", cancel);
-      },
+      // Dispose aborts the current cancellation, so this also stops a job scheduled under an older reset.
+      signal: AbortSignal.any([signal, this.cancellation.signal]),
       logger: this.syncLog,
       decodeLogger: this.decodeLog,
     };

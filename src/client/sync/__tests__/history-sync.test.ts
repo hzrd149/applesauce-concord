@@ -85,6 +85,7 @@ async function engine(
       relays: [],
       logger: logger.extend("history-test"),
       decodeLogger: logger.extend("history-test:decode"),
+      signal: new AbortController().signal,
     },
     ingress: {
       route: (_info, _event, _report, wire) => {

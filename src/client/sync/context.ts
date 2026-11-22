@@ -38,12 +38,15 @@ export interface SyncTransport {
   decodeLogger: Debugger;
 }
 
-/** Cooperative cancellation for one sync job. */
+/** Cancellation inputs a public sync call accepts. */
 export interface SyncCancellation {
-  /** Cooperative cancellation: return false to abort the walk between epochs. */
+  /** Aborts the job: in-flight relay reads stop and the walk ends at its next step. */
+  signal?: AbortSignal;
+  /** @deprecated Pass `signal`. Still honoured: returning false aborts the job. It is checked when the job starts,
+   *  between epochs, before each routed event and after each read; without `onCancel`, the public sync functions
+   *  also poll it every 50ms while the job runs, so a read in flight against a silent relay still stops. */
   alive?: () => boolean;
-  /** Registers immediate transport cancellation and returns listener cleanup.
-   * Manual contexts without this callback retain cooperative `alive` polling. */
+  /** @deprecated Pass `signal`. Still honoured: the registered callback aborts the job. */
   onCancel?: (cancel: () => void) => () => void;
 }
 
@@ -73,5 +76,59 @@ export interface EpochWalkInputs {
   self: string;
 }
 
-/** A finite read over a transport: what author-batch fetches need. */
-export type SyncRead = SyncTransport & SyncCancellation;
+/** A finite read over a transport, cancelled by its `signal`: what author-batch fetches need. */
+export interface SyncRead extends SyncTransport {
+  /** Aborts the read: in-flight relay reads stop and pending work is skipped. */
+  signal: AbortSignal;
+}
+
+/** A public context with its deprecated cancellation callbacks adapted to one `signal`. */
+export interface AdaptedSyncCancellation {
+  /** Aborted by the caller's `signal`, its `onCancel` registration, or a failed `alive()` poll. */
+  readonly signal: AbortSignal;
+  /** Consult the deprecated `alive()` poll, aborting {@link signal} when it reports false.
+   *  @returns Whether the job is cancelled. */
+  poll(): boolean;
+  /** Release the `onCancel` registration and stop any `alive()` polling. */
+  dispose(): void;
+}
+
+/**
+ * Adapt a public context's cancellation inputs to one signal at the API boundary.
+ * @param input The caller's `signal` and deprecated `alive`/`onCancel` callbacks.
+ * @returns The adapted signal, a poll for `alive`, and the registration release.
+ */
+export function adaptSyncCancellation(input: SyncCancellation): AdaptedSyncCancellation {
+  const { alive, onCancel } = input;
+  if (!alive && !onCancel) {
+    const signal = input.signal ?? new AbortController().signal;
+    return { signal, poll: () => signal.aborted, dispose: () => {} };
+  }
+  const controller = new AbortController();
+  const signal = input.signal ? AbortSignal.any([input.signal, controller.signal]) : controller.signal;
+  const poll = () => {
+    if (!signal.aborted && alive?.() === false) controller.abort();
+    return signal.aborted;
+  };
+  const release = onCancel?.(() => controller.abort());
+  poll();
+  // A bare `alive()` has no push notification: poll it at the boundary so in-flight reads still stop.
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const stopPolling = () => {
+    if (timer !== undefined) clearInterval(timer);
+    timer = undefined;
+    signal.removeEventListener("abort", stopPolling);
+  };
+  if (alive && !onCancel && !signal.aborted) {
+    timer = setInterval(poll, 50);
+    signal.addEventListener("abort", stopPolling, { once: true });
+  }
+  return {
+    signal,
+    poll,
+    dispose: () => {
+      stopPolling();
+      release?.();
+    },
+  };
+}

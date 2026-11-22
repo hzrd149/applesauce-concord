@@ -106,6 +106,7 @@ it("exposes healthy current data and follows owner proof while slow and silent p
       },
       logger: logger.extend("current-engine"),
       decodeLogger: logger.extend("current-engine:decode"),
+      signal: new AbortController().signal,
     },
     ingress: {
       route: (_info, event, confirm) => {

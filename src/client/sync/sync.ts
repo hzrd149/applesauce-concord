@@ -7,13 +7,14 @@ import type { ISigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { BehaviorSubject, filter, firstValueFrom, type Observable, take } from "rxjs";
 
-import type {
-  EpochWalkInputs,
-  PlaneIngress,
-  SyncCancellation,
-  SyncRead,
-  SyncSigners,
-  SyncTransport,
+import {
+  adaptSyncCancellation,
+  type EpochWalkInputs,
+  type PlaneIngress,
+  type SyncCancellation,
+  type SyncRead,
+  type SyncSigners,
+  type SyncTransport,
 } from "./context.ts";
 import {
   type ConcordKeys,
@@ -130,6 +131,41 @@ export interface SyncContext extends SyncTransport, SyncCancellation, PlaneIngre
 /** The internal epoch walk's context: transport, cancellation, ingress and authority inputs. */
 type EpochWalkContext = SyncRead & PlaneIngress & EpochWalkInputs;
 
+/** A public context adapted for the internal walk: one `signal`, and a poll for the deprecated `alive`. */
+export interface OpenedSyncContext<T> {
+  /** The context the internal walk reads; its `signal` carries every cancellation input. */
+  ctx: Omit<T, "alive" | "onCancel" | "signal"> & { signal: AbortSignal };
+  /** Consult the deprecated `alive()` poll. @returns Whether the job is cancelled. */
+  poll(): boolean;
+  /** Release the deprecated `onCancel` registration. */
+  dispose(): void;
+}
+
+/**
+ * Adapt a public sync context at the API boundary: apply its deprecated `onAuthRequired`, fold `signal`, `alive`
+ * and `onCancel` into one signal, and check a deprecated `alive()` before each routed event.
+ * @param input A public sync context.
+ * @returns The internal context, the `alive` poll, and the registration release.
+ */
+export function openSyncContext<
+  T extends SyncCancellation & { signers: SyncSigners; onAuthRequired?: SyncAuthHandler },
+>(input: T): OpenedSyncContext<T> {
+  const cancellation = adaptSyncCancellation(input);
+  const { alive, onCancel: _onCancel, signal: _signal, ...rest } = syncContextAuth(input);
+  const route = (rest as Partial<PlaneIngress>).route;
+  const ctx = {
+    ...rest,
+    signal: cancellation.signal,
+    ...(alive && route
+      ? {
+        route: ((...args: Parameters<PlaneIngress["route"]>) =>
+          cancellation.poll() ? undefined : route(...args)) as PlaneIngress["route"],
+      }
+      : {}),
+  };
+  return { ctx, poll: cancellation.poll, dispose: cancellation.dispose };
+}
+
 /**
  * Apply a public context's deprecated `onAuthRequired` override to its signers; internal
  * sync code answers AUTH only through `signers.onAuthRequired`.
@@ -174,7 +210,14 @@ export async function syncAuthors(
   authors: string[],
   planes?: ReadonlyMap<string, PlaneInfo>,
 ): Promise<NostrEvent[]> {
-  return (await syncAuthorBatch(syncContextAuth(ctx), authors, planes)).events;
+  const opened = openSyncContext(ctx);
+  try {
+    const { events } = await syncAuthorBatch(opened.ctx, authors, planes);
+    // Arrivals after cancellation are not this job's result.
+    return opened.poll() ? [] : events;
+  } finally {
+    opened.dispose();
+  }
 }
 
 /** Internal finite authority fetch; selection and routing belong to the caller, outside the budget. */
@@ -228,8 +271,13 @@ export async function syncEpoch(
   prior: ConcordKeys | undefined,
   chainHasNext: boolean,
 ): Promise<EpochResult> {
-  const walk = syncContextAuth(ctx);
-  return syncEpochWithAttempt(walk, epochMaterial, prior, chainHasNext, newAttempt(walk, epochMaterial));
+  const opened = openSyncContext(ctx);
+  try {
+    const walk = opened.ctx;
+    return await syncEpochWithAttempt(walk, epochMaterial, prior, chainHasNext, newAttempt(walk, epochMaterial));
+  } finally {
+    opened.dispose();
+  }
 }
 
 /** Scheduling hooks for an accepted epoch's authority read, separate from data completion. */
@@ -240,8 +288,8 @@ export interface AuthorityEpochOptions {
     route: StreamSyncContext["route"];
     usable: () => void;
     advancing?: (handoff: () => void) => void;
-    alive?: () => boolean;
-    onCoordinateLost?: SyncCancellation["onCancel"];
+    /** Aborts when this read's accepted coordinate is lost: the walk stops using its evidence. */
+    signal?: AbortSignal;
     liveRekeys?: Observable<DecodedEvent>;
   };
   /** Budget only individual relay acquisitions, not routing, dependency resolution or successor selection. */
@@ -396,7 +444,7 @@ async function incomingOwnerSuccessor(
   if (!ctx.signer.nip44 || !candidates.length) return;
   const state = foldControl([...control.values()], material, verification);
   const outcome = await readIncomingOwnerSuccessor(keys, candidates, ctx.self, ctx.signer, state.channels);
-  if (ctx.alive?.() === false || !evidenceCurrent() || outcome.kind !== "adopt") return;
+  if (ctx.signal.aborted || !evidenceCurrent() || outcome.kind !== "adopt") return;
   return {
     epoch: material.root_epoch,
     keys,
@@ -428,22 +476,12 @@ export function incomingCore(
 ): { settled: Promise<void>; handoff: () => void; retire: () => void } {
   const controller = new AbortController();
   const retire = () => controller.abort();
-  const cleanup = ctx.onCancel?.(retire);
+  const signal = AbortSignal.any([ctx.signal, controller.signal]);
   let handoff!: () => void;
   const detached = new Promise<void>((resolve) => handoff = resolve);
   const run = async () => {
-    const signal = controller.signal;
     const batch = await streamAuthorBatch(
-      {
-        ...ctx,
-        alive: () => !signal.aborted && ctx.alive?.() !== false,
-        onCancel: (cancel) => {
-          signal.addEventListener("abort", cancel, { once: true });
-          if (signal.aborted) cancel();
-          return () => signal.removeEventListener("abort", cancel);
-        },
-        route,
-      },
+      { ...ctx, signal, route },
       authors,
       keys.planes,
       {
@@ -454,7 +492,7 @@ export function incomingCore(
       { onCleanRelay, onAdmitted, onReplayDrained },
     );
     if (
-      !batch.cancelled && ctx.alive?.() !== false &&
+      !batch.cancelled && !ctx.signal.aborted &&
       !Object.values(batch.relays).some((relay) => relay.state === "complete")
     ) throw new Error("Incoming authority synchronization incomplete: no relay completed");
   };
@@ -466,13 +504,13 @@ export function incomingCore(
         signal.addEventListener("abort", retire, { once: true });
         work = run();
         return Promise.race([work, detached]).finally(() => signal.removeEventListener("abort", retire));
-      }, controller.signal);
+      }, signal);
       await scheduled.result;
       await work;
     } catch (err) {
-      if (!controller.signal.aborted) throw err;
+      if (!signal.aborted) throw err;
     }
-  })().finally(cleanup);
+  })();
   track(settled, retire);
   return { settled, handoff, retire };
 }
@@ -507,19 +545,14 @@ export async function streamControlDependencies(
   let satisfied = false;
   let proofBytes = 0;
   const retire = () => controller.abort();
-  const detach = ctx.onCancel?.(retire);
+  const signal = AbortSignal.any([ctx.signal, controller.signal]);
   const run = () =>
     streamAuthorBatch(
       {
         ...ctx,
-        alive: () => !controller.signal.aborted && ctx.alive?.() !== false,
-        onCancel: (stop) => {
-          controller.signal.addEventListener("abort", stop, { once: true });
-          if (controller.signal.aborted) stop();
-          return () => controller.signal.removeEventListener("abort", stop);
-        },
+        signal,
         route: async (info, event, report, wire) => {
-          if (!wire || (controller.signal.aborted && !satisfied) || ctx.alive?.() === false) return;
+          if (!wire || (controller.signal.aborted && !satisfied) || ctx.signal.aborted) return;
           // Each decoded proof contains the signed seal and the parsed rumor.
           // Charge both using a UTF-8 upper bound before sharing them with the fold.
           proofBytes += 3 * (JSON.stringify(event.rumor).length + JSON.stringify(event.seal ?? null).length);
@@ -561,17 +594,13 @@ export async function streamControlDependencies(
         },
       },
     );
-  try {
-    return scheduler
-      ? await (await scheduler.schedule("authority", (signal) => {
-        signal.addEventListener("abort", retire, { once: true });
-        if (signal.aborted) retire();
-        return run().finally(() => signal.removeEventListener("abort", retire));
-      }, controller.signal)).result
-      : await run();
-  } finally {
-    detach?.();
-  }
+  return scheduler
+    ? await (await scheduler.schedule("authority", (job) => {
+      job.addEventListener("abort", retire, { once: true });
+      if (job.aborted) retire();
+      return run().finally(() => job.removeEventListener("abort", retire));
+    }, signal)).result
+    : await run();
 }
 
 /**
@@ -606,8 +635,11 @@ async function syncEpochWithAttempt(
   authority?: AuthorityEpochOptions,
 ): Promise<EpochResult> {
   let rumors = 0;
+  // The walk's own cancellation, plus an incoming read's lost coordinate.
+  const incomingSignal = authority?.incoming?.signal;
+  const walkSignal = incomingSignal ? AbortSignal.any([ctx.signal, incomingSignal]) : ctx.signal;
   const emit = async (info: PlaneInfo, d: DecodedEvent, wrap?: NostrEvent) => {
-    if (authority?.incoming?.alive?.() === false) return;
+    if (authority?.incoming?.signal?.aborted) return;
     let outcome: StreamRouteOutcome | undefined;
     await ctx.route(info, d, (reported) => outcome = reported, wrap);
     rumors++;
@@ -737,9 +769,9 @@ async function syncEpochWithAttempt(
     void terminal.catch(() => {});
     try {
       let checked = -1;
-      while (!settled && !tombstone && ctx.alive?.() !== false && incoming.alive?.() !== false) {
+      while (!settled && !tombstone && !walkSignal.aborted) {
         const routed = await firstValueFrom(changes.pipe(filter((value) => value > checked)));
-        if (settled || tombstone || ctx.alive?.() === false || incoming.alive?.() === false) break;
+        if (settled || tombstone || walkSignal.aborted) break;
         checked = routed;
         if (evidenceOverflow) {
           run.retire();
@@ -748,20 +780,16 @@ async function syncEpochWithAttempt(
         if (replayDrained && pendingRekeys === 0 && routed === revision) {
           const scope = new AbortController();
           const changed = changes.pipe(filter((value) => value > routed), take(1)).subscribe(() => scope.abort());
-          const detach = ctx.onCancel?.(() => scope.abort());
           const early = await incomingOwnerSuccessor(
-            { ...ctx, signer: observeRotationSigner(ctx.signer, scope.signal) },
+            { ...ctx, signer: observeRotationSigner(ctx.signer, AbortSignal.any([ctx.signal, scope.signal])) },
             keys,
             rekey,
             attempt.history,
             attempt.verification,
             () =>
-              !tombstone && !evidenceOverflow && incoming.alive?.() !== false && pendingRekeys === 0 &&
+              !tombstone && !evidenceOverflow && !incoming.signal?.aborted && pendingRekeys === 0 &&
               routed === revision,
-          ).finally(() => {
-            detach?.();
-            changed.unsubscribe();
-          });
+          ).finally(() => changed.unsubscribe());
           if (early) {
             incoming.advancing?.(run.handoff);
             return { ...early, rumors };
@@ -769,10 +797,10 @@ async function syncEpochWithAttempt(
         }
       }
       await terminal;
-      if (evidenceOverflow && !tombstone && ctx.alive?.() !== false && incoming.alive?.() !== false) {
+      if (evidenceOverflow && !tombstone && !walkSignal.aborted) {
         throw new Error("Current authority evidence budget exceeded; no absence decision");
       }
-      if (tombstone || ctx.alive?.() === false || incoming.alive?.() === false) {
+      if (tombstone || walkSignal.aborted) {
         return { epoch: epochMaterial.root_epoch, keys, transition: "dissolved", rumors };
       }
     } finally {
@@ -807,7 +835,7 @@ async function syncEpochWithAttempt(
     // + skipped — otherwise `fetched=10 decoded=0 dropped=0` reads as "all fine".
     let coreSkipped = coreBatch.skipped;
     for (const ev of coreFetched) {
-      if (ctx.alive?.() === false) break;
+      if (ctx.signal.aborted) break;
       const info = keys.planes.get(ev.pubkey);
       if (!info) {
         coreSkipped++;
@@ -848,7 +876,7 @@ async function syncEpochWithAttempt(
   //    (ConcordPrivateChannel), lifted out of the community walk entirely.
   let state0 = foldControl([...attempt.history.values()], epochMaterial, attempt.verification);
   const initialDescriptors = authority ? canonicalJson(state0.channels) : undefined;
-  if (authority && ctx.alive?.() !== false) {
+  if (authority && !ctx.signal.aborted) {
     keys = deriveConcordKeys(epochMaterial, state0.channels, prior);
     ctx.signers.register(
       [...keys.channels.entries()]
@@ -915,26 +943,14 @@ async function syncEpochWithAttempt(
     }
   }
   let dependencyCoverage: StreamBatch | undefined;
-  if (authority && needed.size && ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
+  if (authority && needed.size && !walkSignal.aborted) {
     const binding = editionBinding(hexToBytes(epochMaterial.community_id));
     const unresolved = requests.filter((pending) =>
       ![...attempt.history.values()].some((event) => matchesControlEvidence(event, pending, binding))
     );
     if (unresolved.length) {
-      const alive = () => ctx.alive?.() !== false && authority.incoming?.alive?.() !== false;
       dependencyCoverage = await streamControlDependencies(
-        {
-          ...ctx,
-          alive,
-          onCancel: (stop) => {
-            const detach = ctx.onCancel?.(stop);
-            const detachCoordinate = authority.incoming?.onCoordinateLost?.(stop);
-            return () => {
-              detach?.();
-              detachCoordinate?.();
-            };
-          },
-        },
+        { ...ctx, signal: walkSignal },
         epochMaterial,
         [...needed],
         attempt.held,
@@ -946,7 +962,9 @@ async function syncEpochWithAttempt(
             throw new Error("Current Control evidence budget exceeded; no absence decision");
           }
           const outcome = await emit(info, event, wrap);
-          if (!alive() || (outcome !== "retained" && (authority.incoming || outcome !== undefined))) return false;
+          if (walkSignal.aborted || (outcome !== "retained" && (authority.incoming || outcome !== undefined))) {
+            return false;
+          }
           if (!known) {
             retainControl(attempt, event, keys.control.pk);
             control.push(event);
@@ -956,7 +974,7 @@ async function syncEpochWithAttempt(
         authority.transportScheduler,
       );
     }
-  } else if (needed.size && ctx.alive?.() !== false) {
+  } else if (needed.size && !ctx.signal.aborted) {
     // Outer wraps contain no eid/ev/hash tags. Author filters are hints;
     // verify every returned signature and bind it to this exact held plane.
     const batch = await syncAuthorBatch(
@@ -966,7 +984,7 @@ async function syncEpochWithAttempt(
       undefined,
     );
     for (const event of batch.events) {
-      if (ctx.alive?.() === false) break;
+      if (ctx.signal.aborted) break;
       const info = needed.has(event.pubkey) ? attempt.held.get(event.pubkey) : undefined;
       if (!info) continue;
       const decoded = batch.decode(event, info);
@@ -978,7 +996,7 @@ async function syncEpochWithAttempt(
       await emit(info, decoded, event);
     }
   }
-  if (authority?.resolveControlEvidence && ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
+  if (authority?.resolveControlEvidence && !walkSignal.aborted) {
     const binding = editionBinding(hexToBytes(epochMaterial.community_id));
     const unresolved = requests.filter((pending) =>
       ![...attempt.history.values()].some((event) => matchesControlEvidence(event, pending, binding))
@@ -987,7 +1005,7 @@ async function syncEpochWithAttempt(
       const evidence = await authority.resolveControlEvidence(unresolved);
       const info = keys.planes.get(keys.control.pk)!;
       for (const event of evidence) {
-        if (ctx.alive?.() === false) break;
+        if (ctx.signal.aborted) break;
         if (!unresolved.some((pending) => matchesControlEvidence(event, pending, binding))) continue;
         const id = event.author + ":" + event.rumor.id;
         if (attempt.history.has(id)) continue;
@@ -1002,7 +1020,7 @@ async function syncEpochWithAttempt(
   }
   if (
     dependencyCoverage && !dependencyCoverage.cancelled && !dependencyCoverage.complete &&
-    ctx.alive?.() !== false && authority?.incoming?.alive?.() !== false
+    !walkSignal.aborted
   ) {
     const binding = editionBinding(hexToBytes(epochMaterial.community_id));
     if (
@@ -1026,7 +1044,7 @@ async function syncEpochWithAttempt(
   ctx.signers.register(publicKeys);
   const channelDecoded: DecodedEvent[] = [];
   if (authority) {
-    if (ctx.alive?.() !== false && canonicalJson(state0.channels) !== initialDescriptors) authority.onReady?.(keys);
+    if (!ctx.signal.aborted && canonicalJson(state0.channels) !== initialDescriptors) authority.onReady?.(keys);
   } else {
     const channelBatch = await syncAuthorBatch(
       ctx,
@@ -1039,7 +1057,7 @@ async function syncEpochWithAttempt(
     let channelDropped = channelBatch.dropped;
     let channelSkipped = channelBatch.skipped; // never reached the decode boundary (see coreSkipped)
     for (const ev of channelFetched) {
-      if (ctx.alive?.() === false) break;
+      if (ctx.signal.aborted) break;
       const info = keys.planes.get(ev.pubkey);
       if (!info || info.type !== "channel") {
         channelSkipped++;
@@ -1158,7 +1176,7 @@ async function syncEpochWithAttempt(
     }
   } else if (!ctx.signer.nip44) {
     transition = "cannot-follow";
-  } else if (!authority || ctx.alive?.() !== false && authority.incoming?.alive?.() !== false) {
+  } else if (!authority || !walkSignal.aborted) {
     const outcome = await readRekey(
       keys,
       candidateRekeys,
@@ -1210,7 +1228,19 @@ async function syncEpochWithAttempt(
  * there (and nowhere else).
  */
 export async function syncEpochs(context: SyncContext, material: JoinMaterial): Promise<EpochWalkResult> {
-  const ctx: EpochWalkContext = syncContextAuth(context);
+  const opened = openSyncContext(context);
+  try {
+    return await walkEpochs(opened.ctx, material, opened.poll);
+  } finally {
+    opened.dispose();
+  }
+}
+
+async function walkEpochs(
+  ctx: EpochWalkContext,
+  material: JoinMaterial,
+  poll: () => boolean,
+): Promise<EpochWalkResult> {
   const epochs: EpochResult[] = [];
   let prior: ConcordKeys | undefined;
   let chain = buildChain(material);
@@ -1220,9 +1250,9 @@ export async function syncEpochs(context: SyncContext, material: JoinMaterial): 
   const attempt = newAttempt(ctx, material);
 
   for (let i = 0; i < chain.length; i++) {
-    if (ctx.alive && !ctx.alive()) break;
+    if (poll()) break;
     const result = await syncEpochWithAttempt(ctx, chain[i], prior, i + 1 < chain.length, attempt, chain[i + 1]);
-    if (ctx.alive?.() === false) break;
+    if (poll()) break;
     if (result.transition === "dissolved") {
       epochs.push(result);
       return { epochs, removed: false, dissolved: true, controlHistory: [...attempt.history.values()] };
@@ -1291,14 +1321,14 @@ export async function syncEpochs(context: SyncContext, material: JoinMaterial): 
     break;
   }
 
-  if (tipKeys && ctx.alive?.() !== false) {
+  if (tipKeys && !poll()) {
     // CORD-06 §3: retained fork messages are reads only. Do not fold losing
     // control/Guestbook heads into authority or follow their rekey addresses.
     const visited = new Set(epochs.flatMap((epoch) => [...epoch.keys.channels.values()].map((key) => key.pk)));
     const historical = [...tipKeys.planes].filter(([pk, info]) => info.type === "channel" && !visited.has(pk));
     const batch = await syncAuthorBatch(ctx, historical.map(([pk]) => pk), tipKeys.planes, tipKeys.material.root_epoch);
     for (const event of batch.events) {
-      if (ctx.alive?.() === false) break;
+      if (poll()) break;
       const info = tipKeys.planes.get(event.pubkey)!;
       const decoded = batch.decode(event, info);
       if (decoded) await ctx.route(info, decoded, undefined, event);

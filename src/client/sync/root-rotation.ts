@@ -659,16 +659,11 @@ export class RootRotation {
     const { context, authors, planes } = recovery;
     const scheduler = sharedSyncScheduler(context.eventStore);
     const { result } = await scheduler.schedule("authority", async (job) => {
-      const signal = AbortSignal.any([scope, job, this.#abort.signal]);
+      const signal = AbortSignal.any([scope, job, this.#abort.signal, context.signal]);
       await streamAuthorBatch(
         {
           ...context,
-          alive: () => !signal.aborted && context.alive?.() !== false,
-          onCancel: (stop) => {
-            signal.addEventListener("abort", stop, { once: true });
-            if (signal.aborted) stop();
-            return () => signal.removeEventListener("abort", stop);
-          },
+          signal,
           route: async (info, event, report, wrap) => {
             if (signal.aborted) return;
             await context.route(info, event, (outcome) => {

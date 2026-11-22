@@ -17,10 +17,12 @@ import { bindToChannel } from "../../../operations/channel.ts";
 import { type DecodedEvent, type JoinMaterial, PERM, VSK } from "../../../types.ts";
 import { settle } from "../../__tests__/settle.ts";
 import { deferred, fakeRelayPool, Gate, gatedSigner } from "../../__tests__/test-utils.ts";
+import { type TrackedAbort, trackedAbort } from "../../__tests__/abort-tracking.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import { decodeReceivedWrap } from "../receive.ts";
 import { type ScheduledSyncTask, type SyncPriority, SyncScheduler } from "../scheduler.ts";
 import { syncAuthorityAuthors, syncAuthorityEpoch, syncAuthors, type SyncContext, syncEpoch } from "../sync.ts";
+import type { SyncRead } from "../context.ts";
 
 // With no admitted queue, an authority job can only be admitted if it has a
 // transport slot. Capture admission so a regression fails without waiting for a
@@ -79,7 +81,8 @@ async function fixture() {
   });
   const store = new EventStore();
   const routed: string[] = [];
-  const ctx: SyncContext = {
+  const ctx: SyncContext & SyncRead = {
+    signal: new AbortController().signal,
     pool: net.pool,
     signers: new StreamSigners(),
     eventStore: store,
@@ -655,16 +658,10 @@ describe("syncAuthorityEpoch — accepted current authority without chat replay"
     const releaseBulk = deferred();
     const subscribed = deferred();
     let unsubscribed = false;
-    const stopActive = new Subject<void>();
-    const stopQueued = new Subject<void>();
-    function cancellable(ctx: SyncContext, stop: Subject<void>): SyncContext {
-      return {
-        ...ctx,
-        onCancel: (cancel) => {
-          const sub = stop.subscribe(cancel);
-          return () => sub.unsubscribe();
-        },
-      };
+    const stopActive = trackedAbort();
+    const stopQueued = trackedAbort();
+    function cancellable(ctx: SyncContext & SyncRead, stop: TrackedAbort): SyncContext & SyncRead {
+      return { ...ctx, signal: stop.signal };
     }
     let running: Promise<NostrEvent[]> | undefined;
     let waiting: Promise<NostrEvent[]> | undefined;
@@ -691,18 +688,16 @@ describe("syncAuthorityEpoch — accepted current authority without chat replay"
         [queued.keys.control.pk],
         queued.keys.planes,
       );
-      stopQueued.next();
+      stopQueued.controller.abort();
       expect(await waiting).toEqual([]);
       expect(queued.requests).toEqual([]);
-      stopActive.next();
+      stopActive.controller.abort();
       expect(await running).toEqual([]);
       expect(unsubscribed).toBe(true);
-      expect(stopActive.observed).toBe(false);
-      expect(stopQueued.observed).toBe(false);
+      expect(stopActive.listeners()).toBe(0);
+      expect(stopQueued.listeners()).toBe(0);
     } finally {
       releaseBulk.resolve();
-      stopActive.complete();
-      stopQueued.complete();
       await Promise.allSettled([running, waiting, scheduler.dispose()]);
       active.store.dispose();
       queued.store.dispose();
