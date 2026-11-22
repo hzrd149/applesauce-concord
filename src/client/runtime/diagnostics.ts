@@ -124,7 +124,11 @@ export class ReportedDutyFailure extends Error {
 export class DiagnosticsSink {
   private readonly subject: Subject<ConcordDiagnostic> = new Subject<ConcordDiagnostic>();
   private completed = false;
-  /** Every diagnostic reported or forwarded through this sink. Completes with {@link complete}. */
+  private closing = false;
+  /** Background work whose failures may still be reported here; completion waits for it. */
+  private readonly held = new Set<Promise<void>>();
+  /** Every diagnostic reported or forwarded through this sink. Completes once {@link complete} was called and all
+   *  {@link hold held} work settled. */
   readonly diagnostics$: Observable<ConcordDiagnostic> = this.subject.asObservable();
 
   private readonly log: Debugger;
@@ -172,8 +176,33 @@ export class DiagnosticsSink {
     }
   }
 
-  /** Completes {@link diagnostics$}; later reports are logged and forwarded but no longer emitted. */
+  /**
+   * Keep {@link diagnostics$} open until `work` settles, so failures it reports after {@link complete} still reach
+   * subscribers. Hold work before calling {@link complete}, or from work already held; once the stream has completed
+   * this does nothing.
+   *
+   * @param work Background work that may report here.
+   * @returns `work`, unchanged.
+   */
+  hold<T>(work: Promise<T>): Promise<T> {
+    if (this.completed) return work;
+    const settled: Promise<void> = work.then(() => {}, () => {}).then(() => {
+      this.held.delete(settled);
+      if (this.closing && this.held.size === 0) this.finish();
+    });
+    this.held.add(settled);
+    return work;
+  }
+
+  /** Completes {@link diagnostics$} once every {@link hold held} work has settled (at once when none is); later reports
+   *  are logged and forwarded but no longer emitted. */
   complete(): void {
+    if (this.closing) return;
+    this.closing = true;
+    if (this.held.size === 0) this.finish();
+  }
+
+  private finish(): void {
     if (this.completed) return;
     this.completed = true;
     this.subject.complete();

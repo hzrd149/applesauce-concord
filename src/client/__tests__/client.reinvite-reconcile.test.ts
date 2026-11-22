@@ -642,11 +642,19 @@ it("standalone removal reports synchronous throws and rejected legacy callbacks 
         return Promise.reject(failure);
       },
     });
+    // The removal disposes the engine before its cleanup reports: diagnostics$ must stay open for that report.
+    const streamed: string[] = [];
+    community.diagnostics$.subscribe({
+      next: (diagnostic) => streamed.push(diagnostic.stage),
+      complete: () => streamed.push("complete"),
+    });
     try {
       await community.start();
       for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
       await waitFor(() => diagnostics.some((diagnostic) => diagnostic.stage === "storage-cleanup"));
       expect(diagnostics.find((diagnostic) => diagnostic.stage === "storage-cleanup")?.error).toBe(failure);
+      await waitFor(() => streamed.includes("complete"));
+      expect(streamed.slice(-2)).toEqual(["storage-cleanup", "complete"]);
       expect(community.phase$.value).toBe("removed");
       expect(f.drops).toEqual([]);
     } finally {

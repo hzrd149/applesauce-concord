@@ -230,7 +230,10 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   /** Called after a Refounding rolls the community_root so the owning client can
    *  refresh every live invite bundle behind its unchanged URL (CORD-05 §2). */
   onRefounded?: (communityId: string) => void;
-  /** Receives every {@link ConcordDiagnostic} this engine reports; the owning client forwards them to its `diagnostics$`. */
+  /** Receives every {@link ConcordDiagnostic} this engine reports, including any reported after `diagnostics$`
+   *  completed.
+   *  @deprecated Subscribe to {@link ConcordCommunity.diagnostics$}, which stays open until disposal's background
+   *  cleanup and sent publications settle. */
   onDiagnostic?: (diagnostic: ConcordDiagnostic) => void;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
   logger?: Debugger;
@@ -481,7 +484,8 @@ export class ConcordCommunity {
   /** Owns this community's background timers and retries; suspended on dissolution, disposed with the engine. */
   private readonly duties: DutyScope = new DutyScope({ report: (report) => this.diagnostics.reportDuty(report) });
   /** Typed background failures of this engine (failed fire-and-forget publishes, skipped invite refreshes), distinct
-   *  from {@link rotationDiagnostics$}. Completes on {@link dispose}. */
+   *  from {@link rotationDiagnostics$}. Completes after {@link dispose}, once the local-data cleanup of a leave or
+   *  removal and the publications already sent have settled, so their failures still arrive here. */
   readonly diagnostics$: Observable<ConcordDiagnostic>;
   private readonly rotation: RootRotation;
   private materialFailureReported = false;
@@ -1517,7 +1521,12 @@ export class ConcordCommunity {
     });
   }
 
-  private async dropPersistence(): Promise<void> {
+  /** Delete the community's local data; failures it reports keep {@link diagnostics$} open until it settles. */
+  private dropPersistence(): Promise<void> {
+    return this.diagnostics.hold(this.erase());
+  }
+
+  private async erase(): Promise<void> {
     const account = this.pubkey;
     const communityId = this.communityId;
     const generation = (await this.envelopeDatabase.communityState()).generation;
@@ -1864,7 +1873,13 @@ export class ConcordCommunity {
     own("extras", { dispose: () => this.ownedEnvironment?.dispose() });
     own("rotation", { seal: () => this.rotation?.dispose(), dispose: () => this.rotation.dispose() });
     own("rotation-diagnostics", { dispose: () => this.rotationDiagnostics.complete() });
-    own("diagnostics", { dispose: () => this.diagnostics.complete() });
+    own("diagnostics", {
+      dispose: () => {
+        // Publications already sent may still report a failure; the stream completes after they settle.
+        this.diagnostics.hold(this.publisher.settled());
+        this.diagnostics.complete();
+      },
+    });
     own("private-channels", {
       seal: () => this.privateChannelHost.seal(),
       dispose: () => this.privateChannelHost.dispose(),
@@ -2997,13 +3012,16 @@ export class ConcordCommunity {
     const cid = this.communityId;
     this.log("community removed cid=%s", cid.slice(0, 8));
     this.removed.next(true);
-    this.dispose();
     const cleanup = () => this.dropPersistence();
     // A client may serialize cleanup with its membership commit and suppress
     // this fallback. Standalone communities and void callbacks retain cleanup.
-    void Promise.resolve().then(() => this.onRemoved?.(cid, cleanup)).then(async (automatic) => {
-      if (automatic !== false) await cleanup();
-    }).catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error }));
+    // Held before disposal, so diagnostics$ completes only after this reports.
+    void this.diagnostics.hold(
+      Promise.resolve().then(() => this.onRemoved?.(cid, cleanup)).then(async (automatic) => {
+        if (automatic !== false) await cleanup();
+      }).catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error })),
+    );
+    this.dispose();
   }
 
   /** The epoch a channel's outgoing messages bind to — its own for a private channel, the

@@ -1037,7 +1037,6 @@ export class ConcordClient {
       onInviteCreated: (invite) => this.invites.record(invite),
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
       onRefounded: (cid) => this.refreshInvitesFor(cid),
-      onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
     }, {
       cleanup: this.accountStorage.coordinator,
       environment: this.environment,
@@ -1050,6 +1049,8 @@ export class ConcordClient {
     // Construction can reject malformed private snapshots. Keep the current
     // engine until its replacement has been constructed successfully.
     if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);
+    // The engine logged each failure already. Its stream completes only after disposal's cleanup settles.
+    community.diagnostics$.subscribe((diagnostic) => this.diagnostics.emit(diagnostic));
     this.setEngine(material.community_id, community);
     // Direct Invites that arrived before this community was joined apply now.
     this.inbox.applyPending();

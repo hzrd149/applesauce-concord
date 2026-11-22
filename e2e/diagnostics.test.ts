@@ -85,6 +85,25 @@ describe("DiagnosticsSink (FND-04, D-07)", () => {
     expect(() => sink.report({ stage: "mirror-read", error: new Error("late") })).not.toThrow();
     expect(() => sink.emit({ stage: "mirror-read", error: new Error("late") })).not.toThrow();
   });
+
+  it("complete waits for held work, so a failure it reports after complete is still emitted", async () => {
+    const { log } = fakeLogger();
+    const sink = new DiagnosticsSink(log);
+    const seen: string[] = [];
+    sink.diagnostics$.subscribe({ next: (d) => seen.push(d.stage), complete: () => seen.push("complete") });
+    let fail!: (error: unknown) => void;
+    const work = new Promise<void>((_resolve, reject) => (fail = reject));
+    const held = sink.hold(work.catch((error) => sink.report({ stage: "storage-cleanup", error })));
+    sink.complete();
+    expect(seen).toEqual([]);
+    fail(new Error("cleanup failed"));
+    await held;
+    await Promise.resolve();
+    expect(seen).toEqual(["storage-cleanup", "complete"]);
+    // Work held after completion changes nothing.
+    await sink.hold(Promise.reject(new Error("too late"))).catch(() => {});
+    expect(seen).toEqual(["storage-cleanup", "complete"]);
+  });
 });
 
 import { settle } from "../src/client/__tests__/settle.ts";
@@ -437,10 +456,39 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
       client.diagnostics$.subscribe({ complete: () => (clientCompleted = true) });
       community.diagnostics$.subscribe({ complete: () => (communityCompleted = true) });
       client.stop();
+      // A community completes once its publications already sent have settled.
+      await settle();
       expect(clientCompleted).toBe(false);
       expect(communityCompleted).toBe(true);
       client.dispose();
       expect(clientCompleted).toBe(true);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("a community publication failing after stop() still reaches client and community diagnostics$", async () => {
+    const { client, fake, diagnostics, teardown } = await running();
+    try {
+      const community = await client.createNewCommunity("Late", "", ["wss://fake"]);
+      await settle();
+      const seen: ConcordDiagnostic[] = [];
+      let completed = false;
+      community.diagnostics$.subscribe({ next: (d) => seen.push(d), complete: () => (completed = true) });
+      let fail!: (error: Error) => void;
+      const publish = fake.pool.publish;
+      fake.pool.publish = (() => new Promise((_resolve, reject) => (fail = reject))) as typeof publish;
+      await community.publishToPlane({ plane: "control" }, controlRumor, { plaintext: true });
+      fake.pool.publish = publish;
+      client.stop();
+      expect(completed).toBe(false);
+      fail(new Error("late refusal"));
+      await settle();
+      expect(seen.map((d) => d.stage)).toEqual(["plane-publish"]);
+      expect(completed).toBe(true);
+      expect(diagnostics.some((d) => d.stage === "plane-publish" && d.communityId === community.communityId)).toBe(
+        true,
+      );
     } finally {
       await teardown();
     }
