@@ -161,9 +161,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["LIST-01.restart-safe-pending"],
     sites: [
       {
-        file: "client/client.ts",
-        find: "        this.list = mergeCommunities(this.list, mirror.entries);",
-        replace: "        this.list = this.list;",
+        file: "client/community-list/community-list-document.ts",
+        find: "        this.entries = mergeCommunities(this.entries, mirror.entries);",
+        replace: "        this.entries = this.entries;",
       },
     ],
     note:
@@ -266,9 +266,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["LIST-01.dirty-reflects-relay-copy"],
     sites: [
       {
-        file: "client/client.ts",
-        find: "      this.publishedListFingerprint = fingerprint;\n      this.listDirtyState.next(false);",
-        replace: "      this.publishedListFingerprint = fingerprint;",
+        file: "client/community-list/community-list-document.ts",
+        find: "    this.published = fingerprint;\n    this.dirty.next(false);",
+        replace: "    this.published = fingerprint;",
       },
     ],
     note:
@@ -922,8 +922,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/client.ts",
-        find: "          const staged = mergeCommunities(this.list, communities, true);",
-        replace: "          const staged = this.list;",
+        find: "            const staged = mergeCommunities(this.document.entries, communities, true);",
+        replace: "            const staged = this.document.entries;",
       },
     ],
     note:
@@ -2602,8 +2602,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/client.ts",
-        find: "    this.purgeSchedules.attach(community);\n    this.emitCommunities();",
-        replace: "    this.emitCommunities();",
+        find: "    this.purgeSchedules.attach(community);\n    return community;",
+        replace: "    return community;",
       },
     ],
     note:
