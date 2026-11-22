@@ -1105,8 +1105,9 @@ export class ConcordCommunity {
         store: this.pendingRefounding,
         diagnostics: this.diagnostics,
         authority: {
-          ready: () => this.terminalReady,
-          assertActive: () => this.assertActive(),
+          ready: this.runtime.ready,
+          assertActive: this.runtime.assertActive,
+          material: this.runtime.material,
           waitHydrated: async (signal) => {
             signal.throwIfAborted();
             this.assertActive();
@@ -1132,7 +1133,6 @@ export class ConcordCommunity {
           current: () => ({ keys: this.keys, state: this.state$.value }),
           vacFor: (actor) => this.admin.vacFor(actor),
           assertPrivateWrite: (id) => this.assertPrivateWrite(id),
-          material$: this.material$,
           restoreControl: (keys, predecessor, signal) => this.restoreRefoundingControl(keys, predecessor, signal),
         },
         publisher: {

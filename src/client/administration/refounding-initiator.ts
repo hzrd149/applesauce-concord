@@ -38,7 +38,7 @@ import { parseWritersEdition } from "../../helpers/writers.ts";
 import { type CommunityState, type JoinMaterial, PERM } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { readMembershipSnapshotChunk, type SnapshotIdentity } from "../state/membership-projections.ts";
-import type { ValueStream } from "../runtime/value-stream.ts";
+import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import { acceptedPredecessor } from "../sync/capabilities.ts";
 import { coordinateSignal } from "../sync/coordinate-signal.ts";
 import { explicitAncestors } from "../sync/historical.ts";
@@ -85,25 +85,28 @@ export interface RefoundingProposal {
   readonly assertCurrent: () => void;
 }
 
+/** What Refounding reads of the community beyond the runtime's gates; `material` is optional for tests. */
+export type RefoundingAuthority =
+  & Pick<CommunityRuntime, "ready" | "assertActive">
+  & Partial<Pick<CommunityRuntime, "material">>
+  & {
+    waitHydrated?(signal: AbortSignal): Promise<void>;
+    current(): RefoundingView;
+    /** Verify/cache just these two Control coordinates and route authenticated Dissolution first. `signal` aborts
+     *  with the proof's reason, or with a coordinate-change reason once the preparation no longer matches. */
+    restoreControl(current: ConcordKeys, prior: ConcordKeys, signal: AbortSignal): Promise<void>;
+    vacFor(actor: string): Promise<Vac | undefined>;
+    assertPrivateWrite(channelId: string): void;
+  };
+
 /** Inputs to the internal Refounding owner; network, authority and material have separate owners. */
 export interface RefoundingInitiatorOptions {
   readonly actor: string;
   readonly signer: ISigner;
   readonly rekeySigner: ISigner;
   readonly store: Pick<PendingRefoundingStore, "load" | "save" | "updateStage" | "remove" | "archive">;
-  readonly authority: {
-    ready(): Promise<void>;
-    assertActive(): void;
-    waitHydrated?(signal: AbortSignal): Promise<void>;
-    current(): RefoundingView;
-    /** Verify/cache just these two Control coordinates and route authenticated Dissolution first. `signal` aborts
-     *  with the proof's reason, or with a coordinate-change reason once the preparation no longer matches. */
-    restoreControl(current: ConcordKeys, prior: ConcordKeys, signal: AbortSignal): Promise<void>;
-    /** The installed material; a restore stops when it no longer matches the prepared successor. */
-    material$?: ValueStream<JoinMaterial>;
-    vacFor(actor: string): Promise<Vac | undefined>;
-    assertPrivateWrite(channelId: string): void;
-  };
+  /** The community runtime's gates and installed material, plus the Refounding-specific authority reads. */
+  readonly authority: RefoundingAuthority;
   readonly publisher: {
     protocolRelays(): string[];
     transportRelays(): string[];
@@ -436,7 +439,7 @@ export class RefoundingInitiator {
     };
     proof.assertCurrent();
     proof.suspendControl();
-    const material$ = this.options.authority.material$;
+    const material$ = this.options.authority.material;
     const restoring = new AbortController();
     try {
       const restore = material$
