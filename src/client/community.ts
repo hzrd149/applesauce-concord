@@ -59,6 +59,7 @@ import { ChannelSourceRetirements, retirePublicChannelWraps } from "./sync/chann
 import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource, readEnvelopeSource } from "./sync/history-evidence.ts";
 import { historicalSigner, type HistoryProofEvidence } from "./sync/history-proof.ts";
 import { RootRotation, type RootRotationProof, sameMaterialCoordinate } from "./sync/root-rotation.ts";
+import { CoordinateChangedError, coordinateSignal } from "./sync/coordinate-signal.ts";
 import type { EpochResult } from "./sync/sync.ts";
 import {
   type MaterialCapabilityChange,
@@ -528,7 +529,8 @@ export class ConcordCommunity {
   readonly diagnostics$: Observable<ConcordDiagnostic>;
   private readonly rotation: RootRotation;
   private materialFailureReported = false;
-  private readonly syncCancelled = new Subject<void>();
+  /** Aborted once, on seal or dispose: every sync job this community runs is cancelled by it. */
+  private readonly syncLifecycle = new AbortController();
   private promotionQueued = false;
   private promotionAttempt?: string;
   private readonly v2PromotionAttempts = new Set<string>();
@@ -619,11 +621,7 @@ export class ConcordCommunity {
       },
       logger: this.syncLog,
       decodeLogger: this.decodeLog,
-      alive: () => !this.disposed && !this.sealed,
-      onCancel: (cancel) => {
-        const subscription = this.syncCancelled.subscribe(cancel);
-        return () => subscription.unsubscribe();
-      },
+      signal: this.syncLifecycle.signal,
     };
     this.planeIngress = { route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire) };
     this.currentSync = new CurrentSync({
@@ -1076,7 +1074,7 @@ export class ConcordCommunity {
         transport: {
           urls: () => this.transport(),
           sync: this.syncTransport,
-          onCoordinateLost: (material, cancel) => this.onAuthorityCoordinateLost(material, cancel),
+          material$: this.material$,
           coverage: () => this.syncCoverage$.value,
           retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
           route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
@@ -1163,8 +1161,8 @@ export class ConcordCommunity {
           current: () => ({ keys: this.keys, state: this.state$.value }),
           vacFor: (actor) => this.admin.vacFor(actor),
           assertPrivateWrite: (id) => this.assertPrivateWrite(id),
-          restoreControl: (keys, predecessor, alive, signal) =>
-            this.restoreRefoundingControl(keys, predecessor, alive, signal),
+          material$: this.material$,
+          restoreControl: (keys, predecessor, signal) => this.restoreRefoundingControl(keys, predecessor, signal),
         },
         publisher: {
           protocolRelays: () => this.relays(),
@@ -1928,19 +1926,6 @@ export class ConcordCommunity {
     this.log("current authority ready tip_epoch=%d", this.material.root_epoch);
   }
 
-  private onAuthorityCoordinateLost(material: JoinMaterial, cancel: () => void): () => void {
-    // The explicit check below covers the current value; react only to later installs.
-    const changed = this.material$.pipe(skip(1)).subscribe(() => {
-      if (!sameMaterialCoordinate(material, this.material)) cancel();
-    });
-    const disposed = this.syncCancelled.subscribe(cancel);
-    if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) cancel();
-    return () => {
-      changed.unsubscribe();
-      disposed.unsubscribe();
-    };
-  }
-
   private readHistory(authors: string[], planes: ReadonlyMap<string, PlaneInfo>): Promise<void> {
     const current = new Set(this.currentRoutes().data.keys());
     const readable = authors.filter((author) => !current.has(author));
@@ -2001,7 +1986,7 @@ export class ConcordCommunity {
         );
         if (!Number.isSafeInteger(minMs)) continue;
         const controller = this.cutoffRead = new AbortController();
-        const cancel = this.syncCancelled.subscribe(() => controller.abort());
+        const signal = AbortSignal.any([controller.signal, this.syncLifecycle.signal]);
         const current = () =>
           !this.disposed && !this.sealed && this.cutoffRevision === revision &&
           sameMaterialCoordinate(this.material, material) &&
@@ -2015,12 +2000,11 @@ export class ConcordCommunity {
             minMs,
             (id) => this.history.channelCutoffs(id, material),
             current,
-            controller.signal,
+            signal,
           );
         } catch (error) {
-          if (current() && !controller.signal.aborted) this.diagnostics.report({ stage: "storage-cleanup", error });
+          if (current() && !signal.aborted) this.diagnostics.report({ stage: "storage-cleanup", error });
         } finally {
-          cancel.unsubscribe();
           this.cutoffRead = undefined;
         }
       }
@@ -2056,6 +2040,8 @@ export class ConcordCommunity {
           other.epoch === held.epoch && other.key === held.key && other.control_pk !== held.control_pk
         )
       ) continue;
+      // Ends this dependency read's coordinate watch with the read.
+      const read = new AbortController();
       try {
         const keys = deriveConcordKeys({
           ...base,
@@ -2070,8 +2056,7 @@ export class ConcordCommunity {
         const context = {
           ...this.syncTransport,
           signers,
-          alive: () => !this.disposed && !this.sealed && sameMaterialCoordinate(material, this.material),
-          onCancel: (cancel: () => void) => this.onAuthorityCoordinateLost(material, cancel),
+          signal: coordinateSignal(this.material$, material, AbortSignal.any([this.syncLifecycle.signal, read.signal])),
         };
         await streamControlDependencies(
           context,
@@ -2090,6 +2075,8 @@ export class ConcordCommunity {
         );
       } catch (cause) {
         this.syncLog("required control dependency unavailable epoch=%d: %O", held.epoch, cause);
+      } finally {
+        read.abort();
       }
     }
     return [...evidence.values()];
@@ -2169,7 +2156,7 @@ export class ConcordCommunity {
     this.ownedRekeyDecryptions?.dispose();
     this.duties.suspend("dissolved");
     this.currentSync.seal();
-    this.syncCancelled.next();
+    this.syncLifecycle.abort();
     this.history.dispose();
     this.dataSync.cancel();
     this.liveReceive.cancel();
@@ -2209,8 +2196,7 @@ export class ConcordCommunity {
     this.sourceRetirements.dispose();
     this.banlist.dispose();
     this.duties.dispose();
-    this.syncCancelled.next();
-    this.syncCancelled.complete();
+    this.syncLifecycle.abort();
     this.currentSync.dispose();
     this.transportSub.unsubscribe();
     this.extras.dispose();
@@ -3460,9 +3446,10 @@ export class ConcordCommunity {
   private async restoreRefoundingControl(
     keys: ConcordKeys,
     predecessor: ConcordKeys,
-    alive: () => boolean,
-    signal: AbortSignal,
+    preparation: AbortSignal,
   ): Promise<void> {
+    const signal = AbortSignal.any([preparation, this.syncLifecycle.signal]);
+    const changed = () => new Error("refounding preparation changed; operation blocked");
     const current = keys.material;
     const signers = new StreamSigners();
     signers.register([
@@ -3475,28 +3462,23 @@ export class ConcordCommunity {
       {
         ...this.syncTransport,
         signers,
-        alive,
-        onCancel: (cancel) => {
-          if (signal.aborted) cancel();
-          else signal.addEventListener("abort", cancel, { once: true });
-          return () => signal.removeEventListener("abort", cancel);
-        },
+        signal,
       },
       sharedSyncScheduler(this.eventStore),
       [keys.control.pk, predecessor.control.pk, keys.dissolved.pk],
       new Map([...predecessor.planes, ...keys.planes]),
     );
-    if (!alive()) throw new Error("refounding preparation changed; operation blocked");
+    if (signal.aborted) throw changed();
     for (const wrap of wires) {
-      if (!alive()) throw new Error("refounding preparation changed; operation blocked");
+      if (signal.aborted) throw changed();
       if (wrap.pubkey !== keys.dissolved.pk) continue;
       const event = decodeReceivedWrap(wrap, dissolved);
       if (event && isDissolution(event.rumor, current)) await this.route(dissolved, event, undefined, false, wrap);
     }
     this.assertActive();
     for (const wrap of wires) {
-      signal.throwIfAborted();
-      if (!alive()) throw new Error("refounding preparation changed; operation blocked");
+      if (preparation.aborted && !(preparation.reason instanceof CoordinateChangedError)) throw preparation.reason;
+      if (signal.aborted) throw changed();
       for (const route of [keys, predecessor]) {
         if (wrap.pubkey !== route.control.pk) continue;
         const info = route.planes.get(route.control.pk)!;

@@ -604,12 +604,7 @@ export class HistorySync {
           ...base,
           eventStore,
           signers,
-          alive: () => this.#active() && !signal.aborted,
-          onCancel: (stop) => {
-            signal.addEventListener("abort", stop, { once: true });
-            if (signal.aborted) stop();
-            return () => signal.removeEventListener("abort", stop);
-          },
+          signal: AbortSignal.any([signal, base.signal]),
           route: (plane, event, report, wrap) => {
             if (signal.aborted || !this.#active()) return;
             if (plane.type === "dissolved") return this.#routeTerminal(plane, event, wrap);

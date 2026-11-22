@@ -10,7 +10,7 @@ import { BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND } from "../../helpers/gift-wra
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { DecodedEvent } from "../../types.ts";
 import { addWrap, createReceiveDecoder } from "./receive.ts";
-import type { PlaneIngress, SyncCancellation, SyncRouteOutcome, SyncTransport } from "./context.ts";
+import type { PlaneIngress, SyncRead, SyncRouteOutcome } from "./context.ts";
 import { MAX_PROOF_WIRE_BYTES, proofWireSize, signedWire } from "./wire-bounds.ts";
 
 export { proofWireSize } from "./wire-bounds.ts";
@@ -20,7 +20,7 @@ export type StreamRouteOutcome = SyncRouteOutcome;
 
 /** A finite incremental read: transport, cancellation and ingress, plus internal reporting hooks.
  *  Legacy route callbacks can ignore the third argument. */
-export interface StreamSyncContext extends SyncTransport, SyncCancellation, PlaneIngress {
+export interface StreamSyncContext extends SyncRead, PlaneIngress {
   /** Synchronous proof fence for a verified input accepted by the bounded route queue. */
   onRouteAdmission?: (info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent) => void;
   /** Reports a partial copy of finite coverage without waiting for other relay sources. */
@@ -160,8 +160,8 @@ export async function streamAuthorBatch(
     relays: {},
     complete: false,
   };
-  if (authors.length === 0 || ctx.alive?.() === false) {
-    result.cancelled = ctx.alive?.() === false;
+  if (authors.length === 0 || ctx.signal.aborted) {
+    result.cancelled = ctx.signal.aborted;
     return result;
   }
   const requested = new Set(authors);
@@ -203,12 +203,7 @@ export async function streamAuthorBatch(
     result.cancelled = true;
     stop();
   };
-  const cleanup = ctx.onCancel?.(cancel);
-  const timer = !ctx.onCancel && ctx.alive
-    ? setInterval(() => {
-      if (ctx.alive?.() === false) cancel();
-    }, 50)
-    : undefined;
+  ctx.signal.addEventListener("abort", cancel, { once: true });
   const authenticate = (event: NostrEvent) => {
     const info = planes.get(event.pubkey);
     if (
@@ -220,7 +215,7 @@ export async function streamAuthorBatch(
   };
   const admit = (event: NostrEvent, local: boolean): NostrEvent | null => {
     if (stopped) return null;
-    if (ctx.alive?.() === false) {
+    if (ctx.signal.aborted) {
       cancel();
       return null;
     }
@@ -363,7 +358,7 @@ export async function streamAuthorBatch(
       admit(event, true);
       await tail;
     }
-    if (ctx.alive?.() === false) cancel();
+    if (ctx.signal.aborted) cancel();
     if (!stopped) {
       authority?.onReplayDrained?.();
       const guarded:
@@ -475,8 +470,7 @@ export async function streamAuthorBatch(
   } finally {
     stop();
     await tail;
-    cleanup?.();
-    if (timer !== undefined) clearInterval(timer);
+    ctx.signal.removeEventListener("abort", cancel);
     stop$.complete();
   }
   if (transportError || writeError) {

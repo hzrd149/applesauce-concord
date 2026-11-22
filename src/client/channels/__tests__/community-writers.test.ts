@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { EventStore } from "applesauce-core";
 import { PrivateKeySigner } from "applesauce-signers";
-import { EMPTY, of } from "rxjs";
+import { defer, EMPTY, of } from "rxjs";
 import { createCommunity } from "../../../helpers/community.ts";
 import { deriveChannelPlanes, deriveConcordKeys } from "../../../helpers/keys.ts";
 import { giftWrap } from "../../../operations/gift-wrap.ts";
@@ -112,10 +112,13 @@ async function fixture() {
       get sync(): never {
         return neverExpected();
       },
-      onCoordinateLost: () => {
-        rolloverEntered();
-        return () => {};
-      },
+      material$: valueStream(
+        () => material,
+        defer(() => {
+          rolloverEntered();
+          return of(material);
+        }),
+      ),
       coverage: () => new Map(),
       retainAccess: neverExpected,
       route: neverExpected,

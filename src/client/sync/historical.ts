@@ -268,11 +268,7 @@ export async function readHistoricalPlanes(
         ...context,
         signers,
         onAuthRequired: signers.onAuthRequired,
-        alive: () => !transportSignal.aborted && context.alive?.() !== false,
-        onCancel: (cancel) => {
-          transportSignal.addEventListener("abort", cancel, { once: true });
-          return () => transportSignal.removeEventListener("abort", cancel);
-        },
+        signal: context.signal ? AbortSignal.any([transportSignal, context.signal]) : transportSignal,
       },
       authors,
       keys.planes,

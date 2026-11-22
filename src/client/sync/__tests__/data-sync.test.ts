@@ -15,8 +15,8 @@ import { bindToChannel } from "../../../operations/channel.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import { DataSync } from "../data-sync.ts";
 import { SyncScheduler } from "../scheduler.ts";
-import { type StreamBatch, SyncIngressOverflow, SyncStreamError } from "../sync-stream.ts";
-import type { SyncContext } from "../sync.ts";
+import type { EpochWalkInputs } from "../context.ts";
+import { type StreamBatch, type StreamSyncContext, SyncIngressOverflow, SyncStreamError } from "../sync-stream.ts";
 
 function gate() {
   let resolve!: () => void;
@@ -26,7 +26,7 @@ function gate() {
 
 function fixture(request: (filters: Filter[]) => Observable<NostrEvent> = () => EMPTY) {
   const eventStore = new EventStore();
-  const ctx: SyncContext = {
+  const ctx: StreamSyncContext & EpochWalkInputs = {
     pool: {
       relay: () => ({
         url: "wss://fake",
@@ -43,6 +43,7 @@ function fixture(request: (filters: Filter[]) => Observable<NostrEvent> = () => 
     route: () => {},
     logger: logger.extend("data-test"),
     decodeLogger: logger.extend("data-test:decode"),
+    signal: new AbortController().signal,
   };
   const authors = ["01", "02", "03", "04"].map((prefix) => prefix.repeat(32));
   const planes = new Map<string, PlaneInfo>(authors.map((author, index) => [
@@ -164,12 +165,8 @@ it("context cancellation closes admission but drain waits for the already-admitt
   const { ctx, author, planes } = await retainedFixture();
   const entered = gate();
   const release = gate();
-  let contextCancel!: () => void;
-  let cleaned = 0;
-  ctx.onCancel = (listener) => {
-    contextCancel = listener;
-    return () => cleaned++;
-  };
+  const context = new AbortController();
+  ctx.signal = context.signal;
   ctx.route = async () => {
     entered.resolve();
     await release.promise;
@@ -180,7 +177,7 @@ it("context cancellation closes admission but drain waits for the already-admitt
   try {
     const run = sync.enqueue([author], planes, "current").catch((error) => error);
     await entered.promise;
-    contextCancel();
+    context.abort();
     let drained = false;
     const drain = sync.drain().then(() => drained = true);
     await (await scheduler.schedule("authority", async () => {})).result;
@@ -190,7 +187,6 @@ it("context cancellation closes admission but drain waits for the already-admitt
     await drain;
     expect(coverage?.cancelled).toBe(true);
     expect(coverage?.retained).toBe(1);
-    expect(cleaned).toBe(1);
   } finally {
     release.resolve();
     sync.cancel();

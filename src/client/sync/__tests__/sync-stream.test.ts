@@ -13,7 +13,8 @@ import { foldControl } from "../../../helpers/control.ts";
 import { channelEpochOf, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
 import { bindToChannel } from "../../../operations/channel.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
-import type { SyncContext } from "../sync.ts";
+import { trackedAbort } from "../../__tests__/abort-tracking.ts";
+import type { EpochWalkInputs } from "../context.ts";
 import { streamAuthorBatch, type StreamSyncContext, SyncIngressOverflow, SyncStreamError } from "../sync-stream.ts";
 
 function gate<T = void>() {
@@ -52,7 +53,8 @@ async function fixture(count = 3) {
   );
   const author = wraps[0].pubkey;
   const store = new EventStore();
-  const ctx: SyncContext = {
+  const ctx: StreamSyncContext & EpochWalkInputs = {
+    signal: new AbortController().signal,
     pool: pool(() => EMPTY),
     signers: new StreamSigners(),
     eventStore: store,
@@ -499,13 +501,9 @@ it("cancellation closes transport immediately but waits for admitted persistence
   const { ctx, store, wraps, author, planes } = await fixture();
   const entered = gate();
   const release = gate();
-  let cancel!: () => void;
+  const cancellation = trackedAbort();
   let closed = 0;
-  let cleaned = 0;
-  ctx.onCancel = (callback) => {
-    cancel = callback;
-    return () => cleaned++;
-  };
+  ctx.signal = cancellation.signal;
   ctx.pool = pool(() =>
     new Observable((subscriber) => {
       subscriber.next(wraps[0]);
@@ -523,7 +521,7 @@ it("cancellation closes transport immediately but waits for admitted persistence
       return result;
     });
     await entered.promise;
-    cancel();
+    cancellation.controller.abort();
     expect(closed).toBe(2);
     expect(settled).toBe(false);
     release.resolve();
@@ -532,7 +530,7 @@ it("cancellation closes transport immediately but waits for admitted persistence
     expect(result.complete).toBe(false);
     expect(result.retained).toBe(2);
     expect(result.duplicate).toBe(0); // The same wire has two independently observed sources.
-    expect(cleaned).toBe(1);
+    expect(cancellation.listeners()).toBe(0);
   } finally {
     release.resolve();
     store.dispose();

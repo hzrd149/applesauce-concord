@@ -152,6 +152,7 @@ async function fixture(privateChannel: boolean) {
       relays: [relay],
       logger: log,
       decodeLogger: log,
+      signal: new AbortController().signal,
     },
     authorityMaterial: () => ledger.current.material,
     scheduler,

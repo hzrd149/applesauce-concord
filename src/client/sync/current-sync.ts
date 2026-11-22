@@ -28,6 +28,7 @@ import { lookupRelayStatus, StreamSigners } from "../runtime/auth.ts";
 import { asValueStream, type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import { sharedSyncScheduler } from "./budget.ts";
 import { DataSync } from "./data-sync.ts";
+import { coordinateSignal } from "./coordinate-signal.ts";
 import { sameMaterialCoordinate } from "./root-coordinate.ts";
 import { type EpochResult, syncAuthorityEpoch } from "./sync.ts";
 import type { StreamBatch, StreamSyncContext } from "./sync-stream.ts";
@@ -651,7 +652,8 @@ export class CurrentSync {
         () => ({
           ...base,
           relays,
-          alive: () => current() && base.alive?.() !== false,
+          // Selection changes cancel this lane, and the lane's descriptor guard re-checks `current()`.
+          signal: AbortSignal.any([base.signal, this.#cancel.signal]),
           progress: (batch) => {
             if (current()) this.recordCoverage(author, "current", batch, undefined, info.epoch, true);
           },
@@ -673,19 +675,6 @@ export class CurrentSync {
       };
       void work.then(release, release);
     }
-  }
-
-  #onCoordinateLost(initial: JoinMaterial, stop: () => void): () => void {
-    const check = () => {
-      if (!sameMaterialCoordinate(initial, this.options.material$.value) || this.#cancel.signal.aborted) stop();
-    };
-    const subscription = this.options.material$.pipe(skip(1)).subscribe(check);
-    this.#cancel.signal.addEventListener("abort", stop, { once: true });
-    check();
-    return () => {
-      subscription.unsubscribe();
-      this.#cancel.signal.removeEventListener("abort", stop);
-    };
   }
 
   #scopeKey(relays: string[]): string {
@@ -733,27 +722,25 @@ export class CurrentSync {
         const changed = options.material$.pipe(skip(1)).subscribe(() => {
           if (!sameMaterialCoordinate(initial, options.material$.value)) wave.cancel();
         });
-        const onCancel = (stop: () => void) => {
-          signal.addEventListener("abort", stop, { once: true });
-          scope.signal.addEventListener("abort", stop, { once: true });
-          if (signal.aborted || scope.signal.aborted) stop();
-          return () => {
-            signal.removeEventListener("abort", stop);
-            scope.signal.removeEventListener("abort", stop);
-          };
-        };
+        const readSignal = AbortSignal.any([base.signal, signal, scope.signal]);
         const context = {
           ...base,
           signer: options.startupSigner(AbortSignal.any([signal, scope.signal])),
           signers,
-          alive: () => !signal.aborted && !scope.signal.aborted && base.alive?.() !== false,
-          onCancel,
+          signal: readSignal,
         };
+        // Bounds the walk's coordinate watch to the read itself; the incoming transport may outlive it.
+        const reading = new AbortController();
+        const incomingSignal = coordinateSignal(
+          options.material$,
+          initial,
+          AbortSignal.any([readSignal, reading.signal]),
+        );
         let provisional = false;
         let handoff: (() => void) | undefined;
         let retireCurrent: (() => void) | undefined;
         let settleCurrent: Promise<unknown> | undefined;
-        const current = () => context.alive() && sameMaterialCoordinate(initial, options.material$.value);
+        const current = () => !readSignal.aborted && sameMaterialCoordinate(initial, options.material$.value);
         const read = syncAuthorityEpoch(context, initial, undefined, {
           transportScheduler: sharedSyncScheduler(base.eventStore),
           resolveControlEvidence: (pending) => options.resolveControl(initial, pending),
@@ -763,15 +750,7 @@ export class CurrentSync {
               provisional = true;
               handoff = detach;
             },
-            alive: current,
-            onCoordinateLost: (stop) => {
-              const detach = this.#onCoordinateLost(initial, stop);
-              const cancel = onCancel(stop);
-              return () => {
-                detach();
-                cancel();
-              };
-            },
+            signal: incomingSignal,
             usable: () => {
               if (!current()) return;
               provisional = true;
@@ -808,6 +787,7 @@ export class CurrentSync {
           if (scope.signal.aborted) cancelWait();
         });
         const epoch = await Promise.race([read, superseded]).finally(() => {
+          reading.abort();
           scope.signal.removeEventListener("abort", cancelWait);
           changed.unsubscribe();
           if (this.#wave === wave) this.#wave = undefined;

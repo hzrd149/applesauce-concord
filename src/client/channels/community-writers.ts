@@ -59,6 +59,7 @@ import type { ChannelAdministration } from "../administration/channel-administra
 import { requirePublishAck } from "../invites/revocation.ts";
 import type { CommunityPins } from "../pins/pins.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { PlaneDraft, Publisher } from "../runtime/publisher.ts";
@@ -73,6 +74,7 @@ import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import type { HistorySync } from "../sync/history-sync.ts";
 import { controlPairScope, explicitAncestors } from "../sync/historical.ts";
 import { createReceiveDecoder } from "../sync/receive.ts";
+import { coordinateSignal } from "../sync/coordinate-signal.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { SyncRead } from "../sync/context.ts";
 import { streamAuthorBatch, type StreamRouteOutcome } from "../sync/sync-stream.ts";
@@ -102,7 +104,8 @@ interface WriterTransport {
   urls(): string[];
   /** The held community sync transport. */
   sync: SyncRead;
-  onCoordinateLost(material: JoinMaterial, cancel: () => void): () => void;
+  /** The installed material; work planned at one root coordinate stops when it changes. */
+  material$: ValueStream<JoinMaterial>;
   coverage(): ReadonlyMap<string, ConcordPlaneSyncCoverage>;
   retainAccess(wrap: NostrEvent, info: PlaneInfo): Promise<boolean>;
   route(
@@ -340,14 +343,14 @@ export class CommunityWriters {
     return work;
   }
 
-  private onCoordinateLost(material: JoinMaterial, cancel: () => void): () => void {
-    const retire = this.options.transport.onCoordinateLost(material, cancel);
-    this.cancelled.signal.addEventListener("abort", cancel, { once: true });
-    if (this.disposed) cancel();
-    return () => {
-      retire();
-      this.cancelled.signal.removeEventListener("abort", cancel);
-    };
+  /** Aborted when `material`'s root coordinate is lost, on dispose (the community disposes writers when it seals),
+   *  or with `scope`, which ends the watch. */
+  private coordinateSignal(material: JoinMaterial, scope: AbortSignal): AbortSignal {
+    return coordinateSignal(
+      this.options.transport.material$,
+      material,
+      AbortSignal.any([scope, this.cancelled.signal]),
+    );
   }
 
   dispose(): void {
@@ -552,19 +555,16 @@ export class CommunityWriters {
     if (!alive()) return;
     const { result } = await sharedSyncScheduler(this.eventStore).schedule("authority", (jobSignal) => {
       const current = () => alive() && !jobSignal.aborted;
+      // The authority phase is not signal-backed: leaving live stops the read, as the cooperative check did.
+      const scope = new AbortController();
+      const phase = this.options.lifecycle.changes$.subscribe(() => {
+        if (!alive()) scope.abort();
+      });
+      if (!alive()) scope.abort();
       return streamAuthorBatch(
         {
           ...this.options.transport.sync,
-          alive: current,
-          onCancel: (cancel) => {
-            const retire = this.onCoordinateLost(initial, cancel);
-            jobSignal.addEventListener("abort", cancel, { once: true });
-            if (!current()) cancel();
-            return () => {
-              retire();
-              jobSignal.removeEventListener("abort", cancel);
-            };
-          },
+          signal: this.coordinateSignal(initial, AbortSignal.any([jobSignal, scope.signal])),
           route: async (info, decoded, report, wire) => {
             if (!current()) {
               report?.("unclassified");
@@ -590,7 +590,10 @@ export class CommunityWriters {
         planes,
         {},
         { onCleanRelay: () => {} },
-      );
+      ).finally(() => {
+        phase.unsubscribe();
+        scope.abort();
+      });
     }, signal);
     const batch = await result;
     if (!batch.complete || batch.unclassified > 0 || !alive()) return;
@@ -839,10 +842,10 @@ export class CommunityWriters {
       return snapshot?.manages && snapshot.membershipComplete;
     };
     if (!ready()) {
-      const controller = new AbortController();
-      const retire = this.onCoordinateLost(initial, () => controller.abort());
+      const scope = new AbortController();
+      const signal = this.coordinateSignal(initial, scope.signal);
       try {
-        controller.signal.throwIfAborted();
+        signal.throwIfAborted();
         const settled = await firstValueFrom(
           merge(
             this.options.authority.view$,
@@ -851,7 +854,7 @@ export class CommunityWriters {
           ).pipe(
             map(() => ready()),
             filter(Boolean),
-            takeUntil(fromEvent(controller.signal, "abort")),
+            takeUntil(fromEvent(signal, "abort")),
             timeout({
               first: 5_000,
               with: () => {
@@ -865,7 +868,7 @@ export class CommunityWriters {
         );
         if (!settled) throw new Error("Writer rollover authority was cancelled");
       } finally {
-        retire();
+        scope.abort();
       }
     }
     stored = await (await this.writerCheckpoint(channelId)).checkpoint<string>(`writer-mint:${channelId}`);
@@ -1199,8 +1202,8 @@ export class CommunityWriters {
       this.priorWriterEvidence.set(id, writers);
     }
     const material = this.material;
-    const controller = new AbortController();
-    const retire = this.onCoordinateLost(material, () => controller.abort());
+    const scope = new AbortController();
+    const signal = this.coordinateSignal(material, scope.signal);
     const current = () => !this.disposed && !this.sealed && material === this.material && !this.channelFenced(id);
     const adopted = await this.options.channelAccess.collectDelivery(
       received,
@@ -1261,10 +1264,10 @@ export class CommunityWriters {
         };
       },
       current,
-      controller.signal,
+      signal,
     ).catch((error) => {
-      if (!controller.signal.aborted) throw error;
-    }).finally(retire);
+      if (!signal.aborted) throw error;
+    }).finally(() => scope.abort());
     if (!adopted || !current()) return;
     const { material: capability, delivery, certificate } = adopted;
     if (capability.kind === "read") {

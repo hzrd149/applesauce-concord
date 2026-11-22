@@ -6,7 +6,7 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
 import type { DecodedEvent } from "../../types.ts";
 import { createSyncLoader } from "applesauce-loaders/loaders";
-import { filter, firstValueFrom, forkJoin, fromEvent, merge, Observable, Subject, takeUntil, tap, toArray } from "rxjs";
+import { filter, firstValueFrom, forkJoin, fromEvent, merge, of, Subject, takeUntil, tap, toArray } from "rxjs";
 
 import { BACKFILL_KINDS } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
@@ -25,21 +25,6 @@ export interface SyncBatch {
   decode: (event: NostrEvent, info: PlaneInfo) => DecodedEvent | null;
 }
 
-function cancellation(ctx: SyncRead): Observable<void> {
-  return new Observable<void>((subscriber) => {
-    if (ctx.alive?.() === false) {
-      subscriber.next();
-      return;
-    }
-    if (ctx.onCancel) return ctx.onCancel(() => subscriber.next());
-    if (!ctx.alive) return;
-    const timer = setInterval(() => {
-      if (ctx.alive?.() === false) subscriber.next();
-    }, 50);
-    return () => clearInterval(timer);
-  });
-}
-
 async function acquire<T>(
   ctx: SyncRead,
   scheduler: SyncScheduler | undefined,
@@ -48,21 +33,18 @@ async function acquire<T>(
   if (!scheduler) return await drain();
   // Observe cancellation before admission as well as during transport, and do
   // not release a running slot until the loader has actually unsubscribed.
-  const controller = new AbortController();
-  const subscription = cancellation(ctx).subscribe(() => controller.abort());
+  const cancelled = ctx.signal;
   try {
     const { result } = await scheduler.schedule("authority", async (signal) => {
       const outcome = await drain(signal);
       signal.throwIfAborted();
       return outcome;
-    }, controller.signal);
+    }, cancelled);
     const outcome = await result;
-    return controller.signal.aborted ? undefined : outcome;
+    return cancelled.aborted ? undefined : outcome;
   } catch (error) {
-    if (!controller.signal.aborted) throw error;
+    if (!cancelled.aborted) throw error;
     return undefined;
-  } finally {
-    subscription.unsubscribe();
   }
 }
 
@@ -89,7 +71,7 @@ export async function syncAuthorBatch(
   // Scoped to this batch and released with it, so it may hold every accepted wrap's decode.
   const decode = createReceiveDecoder(Infinity);
   const batch: SyncBatch = { events: [], dropped: 0, skipped: 0, decode };
-  if (authors.length === 0 || ctx.alive?.() === false) return batch;
+  if (authors.length === 0 || ctx.signal.aborted) return batch;
   const requested = new Set(authors);
   const { until } = options;
   const arrived: NostrEvent[] = [];
@@ -97,7 +79,7 @@ export async function syncAuthorBatch(
   const satisfied$ = new Subject<void>();
   let satisfied = false;
   const accepts = (event: NostrEvent): boolean => {
-    if (ctx.alive?.() === false) return false;
+    if (ctx.signal.aborted) return false;
     if (!BACKFILL_KINDS.includes(event.kind) || !requested.has(event.pubkey)) {
       return false;
     }
@@ -160,7 +142,8 @@ export async function syncAuthorBatch(
     // Observe final status in the same shared run: all-relay failure must not
     // masquerade as successful empty history.
     signal?.throwIfAborted();
-    const cancelled$ = signal ? fromEvent(signal, "abort") : cancellation(ctx);
+    const stop = signal ?? ctx.signal;
+    const cancelled$ = stop.aborted ? of(undefined) : fromEvent(stop, "abort");
     const accepted$ = events$.pipe(
       filter(accepts),
       tap((event) => {
@@ -178,7 +161,7 @@ export async function syncAuthorBatch(
       { defaultValue: undefined },
     );
   });
-  if (ctx.alive?.() === false) return batch;
+  if (ctx.signal.aborted) return batch;
   if (satisfied) {
     // Settled by one-way evidence before every relay finished: keep what arrived, and say the read is incomplete.
     batch.events = [...new Map(arrived.map((event) => [event.id, event])).values()];

@@ -436,6 +436,7 @@ it("streams a recovered recipient chunk into selection before a silent relay set
         signers,
         logger: logger.extend("root-recovery"),
         decodeLogger: logger.extend("root-recovery:decode"),
+        signal: new AbortController().signal,
         relays: ["wss://healthy.test/", "wss://silent.test/"],
         route: (_info, event, report) => {
           report?.("retained");

@@ -27,7 +27,7 @@ import { bindToChannel } from "../../../operations/channel.ts";
 import { giftWrap } from "../../../operations/gift-wrap.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../../types.ts";
 import { ConcordPrivateChannel, type PrivateChannelRemoval } from "../private-channel.ts";
-import { type ChannelSyncContext, syncChannelHistory, syncChannelMessages } from "../../sync/channel-sync.ts";
+import { type ChannelSyncRead, syncChannelHistory, syncChannelMessages } from "../../sync/channel-sync.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import { SyncStreamError } from "../../sync/sync-stream.ts";
 import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
@@ -1086,7 +1086,8 @@ it("does not claim coverage when a hostile relay ignores bounded request limits"
   const requests: string[][] = [];
   const eventStore = new EventStore();
   const retained = new Set<string>();
-  const ctx: ChannelSyncContext = {
+  const ctx: ChannelSyncRead = {
+    signal: new AbortController().signal,
     pool: pool(wraps, requests),
     material: f.material,
     eventStore,
@@ -1129,7 +1130,8 @@ it("continues to older held capabilities after a newer history failure and repor
   const requests: string[][] = [];
   const eventStore = new EventStore();
   const retained: string[] = [];
-  const ctx: ChannelSyncContext = {
+  const ctx: ChannelSyncRead = {
+    signal: new AbortController().signal,
     pool: pool([await f.wrap(old, "old")], requests, (authors) => {
       if (!authors.includes(newerAuthor)) return;
       return new Observable((subscriber) => subscriber.error(new Error("history unavailable")));
@@ -1177,7 +1179,8 @@ it("historical private reads preserve the inclusive committed cutoff when recons
   );
   const eventStore = new EventStore();
   const retained: number[] = [];
-  const ctx: ChannelSyncContext = {
+  const ctx: ChannelSyncRead = {
+    signal: new AbortController().signal,
     pool: pool(events, []),
     material: f.material,
     eventStore,

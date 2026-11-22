@@ -219,11 +219,13 @@ export class DataSync {
     const cancel = () => controller.abort(cancelled());
     const signal = this.controller.signal;
     signal.addEventListener("abort", cancel, { once: true });
-    let cleanup: (() => void) | undefined;
+    let transport: AbortSignal | undefined;
     try {
       this.check(author, info);
       const base = this.context();
-      cleanup = base.onCancel?.(cancel);
+      transport = base.signal;
+      transport.addEventListener("abort", cancel, { once: true });
+      if (transport.aborted) cancel();
       for (let attempt = 0;; attempt++) {
         reported = false;
         this.check(author, info);
@@ -233,30 +235,22 @@ export class DataSync {
           jobSignal.throwIfAborted();
           const ctx: StreamSyncContext = {
             ...base,
-            alive: () =>
-              !jobSignal.aborted && !controller.signal.aborted &&
-              base.alive?.() !== false,
-            onCancel: (listener) => {
-              const stop = () => listener();
-              jobSignal.addEventListener("abort", stop, { once: true });
-              if (jobSignal.aborted) stop();
-              return () => jobSignal.removeEventListener("abort", stop);
-            },
+            signal: AbortSignal.any([jobSignal, controller.signal, base.signal]),
             route: async (plane, decoded, report, wire) => {
               this.check(author, info);
               controller.signal.throwIfAborted();
-              if (base.alive?.() === false) throw cancelled();
+              if (base.signal.aborted) throw cancelled();
               let outcome: StreamRouteOutcome = "unclassified";
               await base.route(plane, decoded, (reported) => outcome = reported, wire);
               // A physical write can finish after the community has sealed or
               // disposed. Do not acknowledge it as active retained coverage.
-              report?.(base.alive?.() === false ? "unclassified" : outcome);
+              report?.(base.signal.aborted || this.controller.signal.aborted ? "unclassified" : outcome);
             },
           };
           const batch = await streamAuthorBatch(ctx, [author], new Map([[author, info]]), {
             requireAcknowledgment: true,
           });
-          if (!ctx.alive!() || !this.isCurrent(author, info)) {
+          if (ctx.signal.aborted || !this.isCurrent(author, info)) {
             batch.complete = false;
             batch.cancelled = true;
           }
@@ -290,7 +284,7 @@ export class DataSync {
     } finally {
       // Failed/cancelled admission must not strand its producer.
       admit();
-      cleanup?.();
+      transport?.removeEventListener("abort", cancel);
       signal.removeEventListener("abort", cancel);
     }
   }

@@ -371,10 +371,9 @@ it("A cold installed successor reloads scoped Control before retrying signed com
     store: f.openStore(),
     authority: {
       ...f.options.authority,
-      restoreControl: (tip, prior, alive, signal) => {
+      restoreControl: (tip, prior, signal) => {
         expect(tip.control.pk).toBe(saved.plan.next.control.pk);
         expect(prior.control.pk).toBe(keys.control.pk);
-        expect(alive()).toBe(true);
         expect(signal.aborted).toBe(false);
         restored++;
         return Promise.resolve();

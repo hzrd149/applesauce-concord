@@ -38,7 +38,9 @@ import { parseWritersEdition } from "../../helpers/writers.ts";
 import { type CommunityState, type JoinMaterial, PERM } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { readMembershipSnapshotChunk, type SnapshotIdentity } from "../state/membership-projections.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 import { acceptedPredecessor } from "../sync/capabilities.ts";
+import { coordinateSignal } from "../sync/coordinate-signal.ts";
 import { explicitAncestors } from "../sync/historical.ts";
 import { decodeReceivedWrap } from "../sync/receive.ts";
 import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
@@ -94,8 +96,11 @@ export interface RefoundingInitiatorOptions {
     assertActive(): void;
     waitHydrated?(signal: AbortSignal): Promise<void>;
     current(): RefoundingView;
-    /** Verify/cache just these two Control coordinates and route authenticated Dissolution first. */
-    restoreControl(current: ConcordKeys, prior: ConcordKeys, alive: () => boolean, signal: AbortSignal): Promise<void>;
+    /** Verify/cache just these two Control coordinates and route authenticated Dissolution first. `signal` aborts
+     *  with the proof's reason, or with a coordinate-change reason once the preparation no longer matches. */
+    restoreControl(current: ConcordKeys, prior: ConcordKeys, signal: AbortSignal): Promise<void>;
+    /** The installed material; a restore stops when it no longer matches the prepared successor. */
+    material$?: ValueStream<JoinMaterial>;
     vacFor(actor: string): Promise<Vac | undefined>;
     assertPrivateWrite(channelId: string): void;
   };
@@ -431,7 +436,21 @@ export class RefoundingInitiator {
     };
     proof.assertCurrent();
     proof.suspendControl();
-    await this.wait(this.options.authority.restoreControl(keys, predecessor, alive, signal), signal);
+    const material$ = this.options.authority.material$;
+    const restoring = new AbortController();
+    try {
+      const restore = material$
+        ? coordinateSignal(
+          material$,
+          this.material,
+          AbortSignal.any([signal, restoring.signal]),
+          (_initial, next) => isPreparedSuccessor(stored, next),
+        )
+        : signal;
+      await this.wait(this.options.authority.restoreControl(keys, predecessor, restore), signal);
+    } finally {
+      restoring.abort();
+    }
     if (!alive()) throw preparationChanged();
     const evidence = await this.wait(
       proof.restoreControl(keys, predecessor, new Set(stored.plan.compactionWraps.map(({ id }) => id))),
