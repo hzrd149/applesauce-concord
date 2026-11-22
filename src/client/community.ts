@@ -609,7 +609,6 @@ export class ConcordCommunity {
       onStartupError: (cause) => this.error.next(cause instanceof Error ? cause.message : String(cause)),
       onRelayRecovered: () => this.onRelayRecovered(),
       onReadError: (cause) => this.syncLog("current data incomplete: %O", cause),
-      onCoverage: () => this.notifyCoverage(),
       forwardHistory: (author, info) => {
         if (this.dataPlane(author)?.type === info.type) {
           void this.readHistory([author], new Map([[author, info]])).catch((cause) =>
@@ -1328,7 +1327,6 @@ export class ConcordCommunity {
           this.membershipHydrator.invalidateActivity(change.partition);
         }
       });
-      this.membershipHydrator.coverage$.pipe(takeUntil(this.disposed$)).subscribe(() => this.notifyCoverage());
       this.history.changes$.pipe(takeUntil(this.disposed$)).subscribe(() => {
         this.rotation.notify();
         this.refreshWriterTakeBack();
@@ -1348,6 +1346,11 @@ export class ConcordCommunity {
         log: this.decodeLog,
       });
       this.bindAuthority(host.materialInstalled);
+      // Membership coverage is recomputed whenever an input it reads changes: sync coverage, hydration, membership.
+      merge(this.syncCoverage$.pipe(skip(1)), this.membershipHydrator.coverage$, this.authority.membership$).pipe(
+        filter(() => this.lifecycle.active),
+        takeUntil(this.disposed$),
+      ).subscribe(() => this.publishCoverage());
       void this.cleanupCoordinator.recover().catch((error) =>
         this.diagnostics.report({ stage: "storage-cleanup", error })
       );
@@ -2155,10 +2158,7 @@ export class ConcordCommunity {
       this.floors.observe(verification);
     });
     this.authority.membership$.subscribe(() => {
-      if (active() && this.authority.current.state.everyone) {
-        this.refreshWriterTakeBack();
-        this.notifyCoverage();
-      }
+      if (active() && this.authority.current.state.everyone) this.refreshWriterTakeBack();
     });
     settledEvidence$.subscribe(() => {
       if (!this.currentSync.authorityPending) this.floors.settleCurrent();
@@ -2795,7 +2795,8 @@ export class ConcordCommunity {
     this.membershipHydrator.retryArchives();
   }
 
-  private notifyCoverage(): void {
+  /** Publish membership coverage and, in an everyone-may-post community, re-check each channel's writer backstop. */
+  private publishCoverage(): void {
     this.membershipHydrator.publishCoverage();
     if (this.state$.value.everyone) {
       for (const channel of this.state$.value.channels) this.writers.notifyWriterBackstop(channel.channel_id);

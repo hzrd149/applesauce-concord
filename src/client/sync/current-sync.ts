@@ -71,7 +71,6 @@ export interface CurrentSyncOptions {
   onStartupError: (cause: unknown) => void;
   onRelayRecovered: () => void;
   onReadError: (cause: unknown) => void;
-  onCoverage?: () => void;
   /** A still-readable current job superseded by a new coordinate can continue in the history engine. */
   forwardHistory?: (author: string, info: PlaneInfo) => void;
   migration?: CurrentRelayMigration;
@@ -444,7 +443,6 @@ export class CurrentSync {
     });
     this.#trimCoverage(next);
     this.coverage$.next(next);
-    if (!inProgress && !this.#cancel.signal.aborted) this.options.onCoverage?.();
   }
 
   /** Pause transport on a failed current attempt; the owner may call start again. */
