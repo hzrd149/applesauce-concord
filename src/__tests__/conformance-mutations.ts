@@ -162,8 +162,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community-list/community-list-document.ts",
-        find: "        this.entries = mergeCommunities(this.entries, mirror.entries);",
-        replace: "        this.entries = this.entries;",
+        find: "          entries: mergeCommunities(this.entries, mirror.entries),",
+        replace: "          entries: this.entries,",
       },
     ],
     note:

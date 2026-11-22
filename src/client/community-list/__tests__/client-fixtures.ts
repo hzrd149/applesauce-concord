@@ -14,7 +14,7 @@ import type { CommunityListCommunity } from "../../../types.ts";
 import type { ConcordStorage } from "../../storage/key-value/storage.ts";
 import { memoryStorage } from "../../storage/key-value/memory.ts";
 import type { ManualClock } from "../../__tests__/test-utils.ts";
-import { type DutyReport, DutyScope } from "../../runtime/lifecycle.ts";
+import type { DutyReport, DutyScope } from "../../runtime/lifecycle.ts";
 import { anchoredLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
 import { communityListMirrorKey } from "../../storage/key-value/keys.ts";
 
@@ -182,15 +182,14 @@ export const dTag = (event: NostrEvent): string | undefined => event.tags.find((
 
 /** The client internals a test swaps to drive the read duty by hand. */
 export interface DutyInternals {
-  document: { duties: DutyScope };
+  document: { readonly duties: DutyScope; useClock(clock: ManualClock): DutyScope };
   diagnostics: { reportDuty(report: DutyReport): void };
 }
 
 /** Replace the constructor-created scope with a ManualClock-driven one before `start()` (the real-time hydration wait is unaffected). */
 export function injectClock(client: ConcordClient, clock: ManualClock): DutyInternals {
   const internals = client as unknown as DutyInternals;
-  internals.document.duties.dispose();
-  internals.document.duties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
+  internals.document.useClock(clock);
   return internals;
 }
 

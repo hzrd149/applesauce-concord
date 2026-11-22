@@ -22,7 +22,7 @@ import { EMPTY_DIRECT_INVITES } from "../src/client/invites/direct-invites.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
 import type { ConcordStorage } from "../src/client/storage/key-value/storage.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
-import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
+import type { DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { COMMUNITY_LIST_KIND } from "../src/helpers/community-list.ts";
 import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
@@ -43,15 +43,14 @@ import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
 
 interface ClientDuties {
-  document: { duties: DutyScope };
+  document: { readonly duties: DutyScope; useClock(clock: ManualClock): DutyScope };
   diagnostics: { reportDuty(report: DutyReport): void };
 }
 
 /** Swap the constructor-created scope for a ManualClock-driven one before `start()`. */
 function injectClock(client: ConcordClient, clock: ManualClock): ClientDuties {
   const internals = client as unknown as ClientDuties;
-  internals.document.duties.dispose();
-  internals.document.duties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
+  internals.document.useClock(clock);
   return internals;
 }
 
@@ -446,7 +445,9 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
         current: material,
         added_at,
       }));
-      (client as unknown as { document: { entries: typeof entries } }).document.entries = entries;
+      (client as unknown as { document: { replace(next: { entries: typeof entries }): void } }).document.replace({
+        entries,
+      });
       const engines = new Map<string, ConcordCommunity>();
       const internals = client as unknown as { setEngine(cid: string, community: ConcordCommunity): void };
       for (const material of [first, second]) {

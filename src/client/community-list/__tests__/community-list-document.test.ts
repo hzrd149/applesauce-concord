@@ -50,7 +50,7 @@ describe("CommunityListDocument", () => {
     const first = document.mutate(async () => {
       await Promise.resolve();
       order.push("first");
-      document.entries = [entry("a")];
+      document.replace({ entries: [entry("a")] });
     });
     const second = document.mutate(() => void order.push("second"));
     expect(retirement.aborted).toBe(true);
@@ -61,7 +61,7 @@ describe("CommunityListDocument", () => {
     document.markPublished(document.fingerprint());
     expect(document.dirty$.value).toBe(false);
     // An untracked mutation never marks the list dirty.
-    await document.mutate(() => void (document.entries = [entry("a"), entry("b")]), false);
+    await document.mutate(() => document.replace({ entries: [entry("a"), entry("b")] }), false);
     expect(document.dirty$.value).toBe(false);
   });
 
@@ -82,7 +82,7 @@ describe("CommunityListDocument", () => {
     });
     try {
       expect(seen.at(-1)?.entries).toEqual([]);
-      await document.mutate(() => void (document.entries = [entry("a")]));
+      await document.mutate(() => document.replace({ entries: [entry("a")] }));
       expect(seen.at(-1)?.entries.map((e) => e.community_id)).toEqual(["a"]);
       expect(document.memberships$.value.entries.map((e) => e.community_id)).toEqual(["a"]);
       // Values are copies: changing them never changes the document.
@@ -103,7 +103,7 @@ describe("CommunityListDocument", () => {
     expect(document.deferSave("edition", 1)).toBe(true);
     expect(document.deferredSaveLifecycle).toBe(1);
     expect(document.dirty$.value).toBe(true);
-    document.reconciled = { id: "edition", lifecycle: 1 };
+    document.markReconciled("edition", 1);
     expect(document.deferSave("edition", 1)).toBe(false);
     let read = 0;
     document.carryReconciled(0, () => (read++, "edition"), 2);
@@ -114,8 +114,7 @@ describe("CommunityListDocument", () => {
 
   it("round-trips the mirror with its extra document fields", async () => {
     const { document, storage } = fixture();
-    document.entries = [entry("a")];
-    document.extras = { extra: true };
+    document.replace({ entries: [entry("a")], extras: { extra: true } });
     await document.saveMirror("account");
     const restored = fixture();
     await restored.storage.setItem(

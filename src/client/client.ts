@@ -551,7 +551,7 @@ export class ConcordClient {
     // A stop() or dispose() during any await below retires this start: it then wires, reads and publishes nothing.
     const live = (): boolean => this.started && lifecycle === this.listLifecycle;
     this.document.retire();
-    this.document.observedId = undefined;
+    this.document.observe(undefined);
     this.phaseState.next("starting");
     this.log("start requested");
     const pubkey = await this.signer.getPublicKey();
@@ -1032,7 +1032,9 @@ export class ConcordClient {
       added_at: addedAt,
     };
     const community = this.addCommunity(material);
-    this.document.entries = joinCommunity(prospective)(this.document.entries, this.document.tombstones).communities;
+    this.document.replace({
+      entries: joinCommunity(prospective)(this.document.entries, this.document.tombstones).communities,
+    });
     return community;
   }
 
@@ -1182,7 +1184,7 @@ export class ConcordClient {
         return;
       }
       if (!context) {
-        if (ownsMembership()) this.document.entries = staged;
+        if (ownsMembership()) this.document.replace({ entries: staged });
         else await restore();
         persisted.resolve();
         return;
@@ -1192,7 +1194,7 @@ export class ConcordClient {
         operationId: context.operationId,
         source,
         install: () => {
-          this.document.entries = staged;
+          this.document.replace({ entries: staged });
           settled.resolve();
         },
         restore: async () => {
@@ -1296,13 +1298,13 @@ export class ConcordClient {
             membershipCleanupFingerprint(intent.communityId, this.document.entries, this.document.tombstones) ===
               intent.transition.after
           ) {
-            this.document.entries = [
-              ...this.document.entries.filter(({ community_id }) => community_id !== intent.communityId),
-              original,
-            ];
-            this.document.tombstones = this.document.tombstones.filter(({ community_id }) =>
-              community_id !== intent.communityId
-            );
+            this.document.replace({
+              entries: [
+                ...this.document.entries.filter(({ community_id }) => community_id !== intent.communityId),
+                original,
+              ],
+              tombstones: this.document.tombstones.filter(({ community_id }) => community_id !== intent.communityId),
+            });
             if (rollback.priorTombstone) this.document.tombstones.push(rollback.priorTombstone);
           }
         } else {
@@ -1314,11 +1316,13 @@ export class ConcordClient {
             candidate.community_id === intent.communityId ? original : candidate
           );
           await this.document.persist(intent.account, entries, mirror.tombstones, mirror);
-          this.document.entries = this.document.entries.map((candidate) =>
-            candidate.community_id === intent.communityId && materialCleanupFingerprint(candidate) === rollback.after
-              ? original
-              : candidate
-          );
+          this.document.replace({
+            entries: this.document.entries.map((candidate) =>
+              candidate.community_id === intent.communityId && materialCleanupFingerprint(candidate) === rollback.after
+                ? original
+                : candidate
+            ),
+          });
         }
         if (this.document.mirrorOutcomeUnknown === intent.id) this.document.mirrorOutcomeUnknown = undefined;
         return "restored";
@@ -1372,8 +1376,7 @@ export class ConcordClient {
             committed.resolve();
             return "restored";
           }
-          this.document.tombstones = tombstones;
-          this.document.entries = entries;
+          this.document.replace({ entries, tombstones });
           accepted = true;
           this.removeCommunity(cid);
           committed.resolve();
@@ -1439,9 +1442,7 @@ export class ConcordClient {
         result = "restored";
         return false;
       }
-      this.document.entries = entries;
-      this.document.tombstones = tombstones;
-      this.document.extras = extras;
+      this.document.replace({ entries, tombstones, extras });
       for (const { community_id } of removals) this.removeCommunity(community_id);
       result = "committed";
       return true;
@@ -1507,10 +1508,7 @@ export class ConcordClient {
         )
         .subscribe((cast) => {
           if (!cast) return;
-          if (cast.event.id !== this.document.observedId) {
-            this.document.observedId = cast.event.id;
-            this.document.retire();
-          }
+          this.document.observe(cast.event.id);
           if (this.autoUnlock && !cast.unlocked) {
             this.autoUnlockCast(cast);
             return; // unlock → notifyEventUpdate re-emits us with the decrypted communities
@@ -1536,8 +1534,6 @@ export class ConcordClient {
               if (!await this.commitMergedDocument(staged, tombstones, extras, live)) return;
             }
             if (!live()) return;
-            this.document.entries = staged;
-            this.document.tombstones = tombstones;
             // Snapshot the document's top-level keys (WIRE-09/D-23), INCLUDING its own `entries`/
             // `tombstones` as of this read — {@link saveCommunityList}/{@link saveMirror} always
             // assign this client's own merged arrays AFTER spreading this snapshot, so a stale
@@ -1546,7 +1542,7 @@ export class ConcordClient {
             // parsed document off the cast's own event via the helper instead. Existing-first-
             // then-new spread order: a key read earlier this session survives an emission that
             // happens not to carry it, while the freshest read for any given key wins.
-            this.document.extras = extras;
+            this.document.replace({ entries: staged, tombstones, extras });
             // Seed the fingerprint from the REMOTE-only content (not the merged `this.document.entries`) so a
             // genuine local-only addition can still publish, but a save that would reproduce exactly
             // what the relay already holds is skipped. A self-published event echoing back here
@@ -1564,7 +1560,7 @@ export class ConcordClient {
             ) return;
             // CORD-02 §8: only after engine adoption and its mirror writes finish
             // can this selected private edition be the baseline of a newer save.
-            this.document.reconciled = { id: cast.id, lifecycle };
+            this.document.markReconciled(cast.id, lifecycle);
             if (this.document.deferredSaveLifecycle === lifecycle) {
               this.document.deferredSaveLifecycle = undefined;
               await this.listLane?.save();

@@ -11,7 +11,7 @@ import {
 } from "../../helpers/community-list.ts";
 import type { CommunityListCommunity, CommunityTombstone } from "../../types.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
-import { DutyScope } from "../runtime/lifecycle.ts";
+import { type DutyClock, DutyScope } from "../runtime/lifecycle.ts";
 import { asValueStream, type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import { CleanupPendingError } from "../storage/cleanup-coordinator.ts";
 import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
@@ -54,15 +54,12 @@ export interface CommunityListDocumentOptions {
  * change to {@link entries} or {@link tombstones} happens inside {@link mutate}.
  */
 export class CommunityListDocument {
-  /** The merged memberships. */
-  entries: CommunityListCommunity[] = [];
-  /** The merged leave records. */
-  tombstones: CommunityTombstone[] = [];
-  /** Last-read document, retained to round-trip unknown fields (CORD-02 §6).
-   *  Spread before assigning merged `entries`/`tombstones` so stale arrays cannot win.
-   *  Excluded from the dirty fingerprint: these fields already exist on the relay
-   *  and should travel on the next save without triggering a publish themselves. */
-  extras: Record<string, unknown> = {};
+  /** The merged memberships, leave records and round-tripped document fields; replaced only through {@link replace}. */
+  private current: {
+    entries: CommunityListCommunity[];
+    tombstones: CommunityTombstone[];
+    extras: Record<string, unknown>;
+  } = { entries: [], tombstones: [], extras: {} };
   /** Canonical fingerprint of the list content believed to be on the relay. When a save would
    *  produce identical content we skip the encrypt/sign/publish — a spurious republish (new nonce,
    *  new signature, new created_at) can clobber a newer copy from another device. NIP-44's random
@@ -74,14 +71,11 @@ export class CommunityListDocument {
   mirrorOutcomeUnknown?: string;
   /** The material change saved but not yet installed, if any. */
   provisional?: ProvisionalMaterial;
-  /** The id of the last kind-13302 edition observed. */
-  observedId?: string;
-  /** Only completed document/engine reconciliation authorizes replacing a selected edition. */
-  reconciled?: { id: string; lifecycle: number };
+  private observedEdition?: string;
+  private reconciledEdition?: { id: string; lifecycle: number };
   /** An explicit or opted-in save deferred by unread remote material, scoped to its lifecycle. */
   deferredSaveLifecycle?: number;
-  /** Owns the Community List read retry; cancelled by the client's stop, disposed with the client. */
-  duties: DutyScope;
+  private dutyScope: DutyScope;
   /** True when the in-memory document has diverged from the copy last saved to nostr. */
   readonly dirty$: ValueStream<boolean>;
   /** The live memberships with the sync's knowledge, lock and pending state; completes on {@link dispose}. */
@@ -105,10 +99,76 @@ export class CommunityListDocument {
 
   /** An empty document; nothing is read until the client restores the mirror. */
   constructor(private readonly options: CommunityListDocumentOptions) {
-    this.duties = new DutyScope({ report: (report) => options.diagnostics.reportDuty(report) });
+    this.dutyScope = new DutyScope({ report: (report) => options.diagnostics.reportDuty(report) });
     this.dirty$ = asValueStream(this.dirty);
     const read = () => membershipsSnapshot(this.entries, this.tombstones, options.sync);
     this.memberships$ = valueStream(read, membershipsStream(this.changed$, options.sync, read));
+  }
+
+  /** The merged memberships. */
+  get entries(): CommunityListCommunity[] {
+    return this.current.entries;
+  }
+
+  /** The merged leave records. */
+  get tombstones(): CommunityTombstone[] {
+    return this.current.tombstones;
+  }
+
+  /** Last-read document, retained to round-trip unknown fields (CORD-02 §6).
+   *  Spread before assigning merged `entries`/`tombstones` so stale arrays cannot win.
+   *  Excluded from the dirty fingerprint: these fields already exist on the relay
+   *  and should travel on the next save without triggering a publish themselves. */
+  get extras(): Record<string, unknown> {
+    return this.current.extras;
+  }
+
+  /** Replace the given parts of the document. Every change to {@link entries} or {@link tombstones} happens inside
+   *  {@link mutate}. */
+  replace(next: {
+    entries?: CommunityListCommunity[];
+    tombstones?: CommunityTombstone[];
+    extras?: Record<string, unknown>;
+  }): void {
+    this.current = { ...this.current, ...next };
+  }
+
+  /** Owns the Community List read retry; cancelled by the client's stop, disposed with the client. */
+  get duties(): DutyScope {
+    return this.dutyScope;
+  }
+
+  /** Test seam: dispose the constructor-created duty scope and drive a fresh one from `clock`, before `start()`. */
+  useClock(clock: DutyClock): DutyScope {
+    this.dutyScope.dispose();
+    this.dutyScope = new DutyScope({ clock, report: (report) => this.options.diagnostics.reportDuty(report) });
+    return this.dutyScope;
+  }
+
+  /** The id of the last kind-13302 edition observed. */
+  get observedId(): string | undefined {
+    return this.observedEdition;
+  }
+
+  /**
+   * Record `id` as the observed kind-13302 edition, retiring in-flight saves when it differs from the last one.
+   *
+   * @param id The edition id, or `undefined` to forget the observed edition at a new start.
+   */
+  observe(id: string | undefined): void {
+    if (id === this.observedEdition) return;
+    this.observedEdition = id;
+    if (id !== undefined) this.retire();
+  }
+
+  /** Only completed document/engine reconciliation authorizes replacing a selected edition. */
+  get reconciled(): { id: string; lifecycle: number } | undefined {
+    return this.reconciledEdition;
+  }
+
+  /** Record that edition `id` completed reconciliation in `lifecycle`. */
+  markReconciled(id: string, lifecycle: number): void {
+    this.reconciledEdition = { id, lifecycle };
   }
 
   /** Canonical local memberships. Secret-bearing: never put it in a key, a log line or a diagnostic. */
@@ -214,7 +274,7 @@ export class CommunityListDocument {
     // maxes added_at across every duplicate community_id in the WHOLE array, so a
     // partially-rebuilt array fed back into it would give a wrong answer mid-filter.
     const snapshot = this.entries;
-    this.entries = snapshot.filter((e) => isCommunityLive(snapshot, this.tombstones, e.community_id));
+    this.replace({ entries: snapshot.filter((e) => isCommunityLive(snapshot, this.tombstones, e.community_id)) });
   }
 
   /**
@@ -255,10 +315,12 @@ export class CommunityListDocument {
         // A restart must read after any accepted obsolete save is compensated.
         const mirror = await readMirrorDocument(this.options.storage, account);
         if (!mirror) return;
-        this.entries = mergeCommunities(this.entries, mirror.entries);
-        this.tombstones = mergeCommunityTombstones(this.tombstones, mirror.tombstones);
-        // Carry the mirror's document snapshot forward too (D-25), existing-first-then-new like the cast reconcile.
-        this.extras = { ...this.extras, ...mirror };
+        this.replace({
+          entries: mergeCommunities(this.entries, mirror.entries),
+          tombstones: mergeCommunityTombstones(this.tombstones, mirror.tombstones),
+          // Carry the mirror's document snapshot forward too (D-25), existing-first-then-new like the cast reconcile.
+          extras: { ...this.extras, ...mirror },
+        });
       }, false);
     } catch (error) {
       this.options.diagnostics.report({ stage: "mirror-read", error });
@@ -291,8 +353,9 @@ export class CommunityListDocument {
    * @param next The lifecycle that follows.
    */
   carryReconciled(previous: number, selected: () => string | undefined, next: number): void {
-    if (this.reconciled?.lifecycle === previous && selected() === this.reconciled.id) {
-      this.reconciled = { ...this.reconciled, lifecycle: next };
+    const reconciled = this.reconciledEdition;
+    if (reconciled?.lifecycle === previous && selected() === reconciled.id) {
+      this.reconciledEdition = { ...reconciled, lifecycle: next };
     }
   }
 

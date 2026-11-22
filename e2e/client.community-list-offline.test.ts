@@ -26,7 +26,7 @@ import type { JoinMaterial } from "../src/types.ts";
 import type { ConcordStorage } from "../src/client/storage/key-value/storage.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "../src/client/__tests__/test-utils.ts";
-import { type DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
+import type { DutyReport, DutyScope } from "../src/client/runtime/lifecycle.ts";
 import { anchoredLegacyCommunity, createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
@@ -401,15 +401,14 @@ describe("Community List offline-write gate (LIST-01, LIST-02)", () => {
 });
 
 interface DutyInternals {
-  document: { duties: DutyScope };
+  document: { readonly duties: DutyScope; useClock(clock: ManualClock): DutyScope };
   diagnostics: { reportDuty(report: DutyReport): void };
 }
 
 /** Replace the constructor-created scope with a ManualClock-driven one before `start()` (the real-time hydration wait is unaffected). */
 function injectClock(client: ConcordClient, clock: ManualClock): DutyInternals {
   const internals = client as unknown as DutyInternals;
-  internals.document.duties.dispose();
-  internals.document.duties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
+  internals.document.useClock(clock);
   return internals;
 }
 
