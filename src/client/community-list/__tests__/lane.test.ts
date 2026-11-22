@@ -86,7 +86,7 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
     held: false,
   };
   const calls: string[] = [];
-  const retirers = new Set<() => void>();
+  let retirement = new AbortController();
   const host: CommunityListHost = {
     document: () => ({ entries: state.entries, tombstones: state.tombstones, extras: {} }),
     fingerprint: () => canonicalJson({ entries: state.entries, tombstones: state.tombstones }),
@@ -101,14 +101,13 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
     adopt: async () => void calls.push("adopt"),
     held: () => state.held,
     ready: () => true,
-    onRetire: (retire) => {
-      retirers.add(retire);
-      return () => void retirers.delete(retire);
-    },
+    retirement: () => retirement.signal,
     retire: () => {
       calls.push("retire");
       state.revision++;
-      for (const retire of [...retirers]) retire();
+      const retired = retirement;
+      retirement = new AbortController();
+      retired.abort();
     },
     flagHeld: () => void calls.push("flagHeld"),
   };
