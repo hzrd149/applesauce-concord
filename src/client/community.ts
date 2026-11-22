@@ -24,7 +24,7 @@ import {
   timeout,
 } from "rxjs";
 import { type Debugger, EventStore } from "applesauce-core";
-import { getEventHash, type NostrEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent } from "applesauce-core/helpers/event";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
@@ -53,6 +53,7 @@ import { type PlaneDraft, type PlanePublishOptions, Publisher } from "./runtime/
 import { Ingress } from "./runtime/ingress.ts";
 import { Authority, type AuthorityStateStream, type ConcordCommunityView } from "./state/authority.ts";
 import { KeysCache } from "./state/keys-cache.ts";
+import { ControlFloorTracker } from "./state/control-floors.ts";
 import { asValueStream, type ValueStream, valueStream } from "./runtime/value-stream.ts";
 import { acceptedControlSources, controlRecords } from "./state/authority-evidence.ts";
 import { type CurrentRoutes, CurrentSync } from "./sync/current-sync.ts";
@@ -85,7 +86,6 @@ import { hasChannelKey } from "../helpers/community.ts";
 import { canonicalJson, mergeCommunities } from "../helpers/community-list.ts";
 import { isDissolution } from "../helpers/control.ts";
 import { GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
-import { resolveEditionPin } from "../helpers/editions.ts";
 import { communityChannelPermissions, refoundAuthority, type Standing } from "../helpers/permissions.ts";
 import { bindOpenedChannelChat, type RoutedChannelChat } from "./channels/writer-chat.ts";
 import { ChannelEphemerals } from "./channels/ephemerals.ts";
@@ -114,15 +114,7 @@ import {
 } from "../types.ts";
 import { type ChannelView, channelViews, sameChannelViews } from "./channels/channel-view.ts";
 import { streamControlDependencies, syncAuthorityAuthors } from "./sync/sync.ts";
-import {
-  continuingControlVerification,
-  controlBranchScope,
-  controlDependencyRoots,
-  controlFloors,
-  controlPairScope,
-  explicitAncestors,
-  mergeControlVerification,
-} from "./sync/historical.ts";
+import { controlDependencyRoots, controlPairScope, explicitAncestors } from "./sync/historical.ts";
 import { proofWireSize, type StreamRouteOutcome, type StreamSyncContext } from "./sync/sync-stream.ts";
 import type { EpochWalkInputs, PlaneIngress, SyncRead } from "./sync/context.ts";
 import { sharedSyncScheduler } from "./sync/budget.ts";
@@ -357,11 +349,8 @@ export class ConcordCommunity {
   private readonly guestbookWork = new Map<string, Set<Promise<unknown>>>();
   private readonly privateChannelHost: PrivateChannelHost;
   private readonly writers: CommunityWriters;
-  private restoredBranchVerification?: ControlVerification;
-  private qualifiedRestoredVerification?: ControlVerification;
-  private readonly provenRestoredFloors = new Set<string>();
-  private unresolvedRestoredFloors = new Map<string, ControlPendingEvidence>();
-  private restoreBranchWork?: Promise<void>;
+  /** The working and settled Control verification, and any floors restored from a saved split-branch one. */
+  private readonly floors: ControlFloorTracker;
   private readonly epoch: BehaviorSubject<number>;
   /** The community's current root epoch (bumps on each adopted Refounding). */
   readonly epoch$: ValueStream<number>;
@@ -403,13 +392,6 @@ export class ConcordCommunity {
   /** The community's debug logger — `options.logger` when threaded from the client,
    *  otherwise the `applesauce:concord` module base (D-01/D-02). */
   private readonly log: Debugger;
-  private controlVerification?: ControlVerification;
-  // Current read projections may fold before the root authority barrier settles.
-  // Only this separate snapshot can require continuity on a later root fork.
-  private settledControlVerification?: ControlVerification;
-  private settledControlInput?: ControlVerification;
-  private settledControlIdentity = "";
-  private settledControlRevision = 0;
   /** The `:sync` sub-logger, derived ONCE in the constructor and held by the
    *  sync transport, so no sync job `.extend()`s it again. */
   private readonly syncLog: Debugger;
@@ -543,14 +525,6 @@ export class ConcordCommunity {
     host: { cleanup?: AccountCleanupCoordinator; lifecycle?: CommunityLifecycle } = {},
   ) {
     this.lifecycle = host.lifecycle ?? new CommunityLifecycle();
-    const restored = options.controlVerification?.communityId === options.material.community_id
-      ? options.controlVerification
-      : undefined;
-    if (restored && controlBranchScope(options.material)) this.restoredBranchVerification = restored;
-    else {
-      this.controlVerification = restored;
-      this.settleControlVerification(restored);
-    }
     this.log = options.logger ?? logger;
     this.syncLog = this.log.extend("sync");
     this.decodeLog = this.syncLog.extend("decode");
@@ -613,7 +587,7 @@ export class ConcordCommunity {
       startupSigner: (signal) => historicalSigner(this.rekeySigner, signal),
       prepare: () => {
         this.error.next(null);
-        this.restoreScopedControlFloors();
+        this.floors.restoreScoped();
       },
       opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
       onKeys: (keys) => {
@@ -642,7 +616,7 @@ export class ConcordCommunity {
         metadataVersion: () => this.state$.value.metadata,
         adopt: (initial, relays, current, installed) =>
           this.proposeMaterial(initial, (held) => sameRelaySet(relays, held.relays) ? undefined : { ...held, relays }, {
-            validate: () => current() && this.authorityStorageReady && !this.unresolvedRestoredFloors.size,
+            validate: () => current() && this.authorityStorageReady && !this.floors.unresolved,
             install: () => installed(),
           }),
         controlEvidence: () => this.controlRecords(),
@@ -787,12 +761,19 @@ export class ConcordCommunity {
         assertActive: () => this.assertActive(),
         assertEffect: () => this.assertAuthorityEffect(),
       };
-      if (this.restoredBranchVerification) {
+      this.floors = new ControlFloorTracker({
+        restored: options.controlVerification,
+        runtime: this.runtime,
+        envelopes: this.envelopes,
+        authority: this.authority,
+        log: this.syncLog,
+      });
+      if (this.floors.restoring) {
         const sources = [
           this.keys,
           ...explicitAncestors(options.material).map((material) => deriveConcordKeys(material, [])),
         ];
-        this.qualifyRestoredFloors(
+        this.floors.qualify(
           sources.flatMap((keys) =>
             (this.retainedControl(keys, this.evidenceBudget.maxRows) ?? []).map((event) => event.rumor.id)
           ),
@@ -1110,9 +1091,9 @@ export class ConcordCommunity {
         self: this.pubkey,
         runtime: this.runtime,
         floors: () => ({
-          settled: this.settledControlVerification,
-          floorRevision: this.settledControlRevision,
-          unresolved: this.unresolvedRestoredFloors.size > 0,
+          settled: this.floors.settled,
+          floorRevision: this.floors.settledRevision,
+          unresolved: this.floors.unresolved,
         }),
         commit: async (next, initial, stage) => {
           const accepted = await this.commitMaterial(next, initial, { stage, current: stage.proofCurrent }, true);
@@ -1594,108 +1575,6 @@ export class ConcordCommunity {
     return this.keys.material.community_id;
   }
 
-  /** Only exact, already-authenticated evidence may supply a restored branch's floor. */
-  private qualifyRestoredFloors(rumorIds: Iterable<string>): boolean {
-    const original = this.restoredBranchVerification;
-    if (!original) return false;
-    const trackedIds = new Set(
-      controlFloors(original).filter((head) => {
-        try {
-          const { edition } = head;
-          return getEventHash(edition.rumor) === edition.rumor.id && edition.author === edition.rumor.pubkey &&
-            resolveEditionPin([edition], [head.eid, String(head.version), head.hash]).kind === "matched";
-        } catch {
-          return false;
-        }
-      }).map((head) => head.edition.rumor.id),
-    );
-    let changed = this.qualifiedRestoredVerification === undefined;
-    for (const id of rumorIds) {
-      if (!trackedIds.has(id) || this.provenRestoredFloors.has(id)) continue;
-      this.provenRestoredFloors.add(id);
-      changed = true;
-    }
-    if (!changed) return false;
-    const { verification, unresolved } = continuingControlVerification(original, this.provenRestoredFloors);
-    this.qualifiedRestoredVerification = verification;
-    this.unresolvedRestoredFloors = new Map(unresolved.map((head) => [head.edition.rumor.id, {
-      eid: head.eid,
-      version: head.version,
-      hash: head.hash,
-      actor: head.edition.author,
-      reason: "missing-pin",
-    }]));
-    this.controlVerification = mergeControlVerification(this.controlVerification, verification);
-    this.settleControlVerification(mergeControlVerification(this.settledControlVerification, verification));
-    return true;
-  }
-
-  /** CORD-04 §§1,5: tracking floors come from committed authority, not a painted successor fold. */
-  private settleControlVerification(verification?: ControlVerification): void {
-    if (this.settledControlInput === verification) return;
-    this.settledControlInput = verification;
-    const identity = verification
-      ? canonicalJson(
-        controlFloors(verification).map((head) =>
-          canonicalJson([head.eid, head.hash, head.edition.rumor.id, head.edition.wrapAuthor])
-        ).sort(),
-      )
-      : "";
-    if (identity === this.settledControlIdentity) return;
-    this.settledControlIdentity = identity;
-    this.settledControlVerification = verification && {
-      ...verification,
-      heads: new Map(verification.heads),
-      grantHistory: new Map([...verification.grantHistory].map(([eid, history]) => [eid, history.slice()])),
-      removals: new Map(verification.removals),
-      suspended: new Set(verification.suspended),
-      pending: verification.pending.slice(),
-      compactionSupport: verification.compactionSupport?.slice(),
-      writerLedgers: undefined, // windows rebuild from their authenticated origins
-    };
-    this.settledControlRevision++;
-  }
-
-  /** Restore floors only from signed evidence associated with the exact accepted lineage (CORD-04 §1). */
-  private restoreScopedControlFloors(): void {
-    if (!this.restoredBranchVerification || !this.unresolvedRestoredFloors.size || this.restoreBranchWork) return;
-    const material = this.material;
-    const ids = [...this.unresolvedRestoredFloors.keys()].slice(0, 128);
-    this.restoreBranchWork = (async () => {
-      const sources = acceptedControlSources(material);
-      const proven: string[] = [];
-      for (const id of ids) {
-        for (const partition of ["control", CORRECTION_CONTROL_PARTITION]) {
-          const result = await this.envelopes.envelopes({ rumorId: id }, { partition, sources }, { limit: 1 });
-          if (!this.lifecycle.active || this.material !== material) return;
-          if (result.rows.length) {
-            proven.push(id);
-            break;
-          }
-        }
-      }
-      if (this.qualifyRestoredFloors(proven)) this.authority.refresh();
-    })().catch((error) => {
-      if (this.lifecycle.active) this.syncLog("scoped Control floor restoration unavailable: %O", error);
-    });
-  }
-
-  /** Unknown branch provenance cannot grant authority, but it does not stop accepted current data reads. */
-  private parkUnresolvedControl(state: CommunityState): CommunityState {
-    const control = state.controlVerification;
-    if (!this.unresolvedRestoredFloors.size || !control) return state;
-    const pending = [...this.unresolvedRestoredFloors.values()];
-    const suspended = new Set([...control.suspended, ...pending.map((entry) => entry.eid)]);
-    // Unknown Grant, role or removal provenance can affect strict target rank,
-    // so conservatively park the roster's dependent non-owner authority.
-    for (const [id, head] of control.heads) if (head.vsk === VSK.GRANT) suspended.add(id);
-    return {
-      ...state,
-      grants: new Map(),
-      controlVerification: { ...control, suspended, pending: [...control.pending, ...pending] },
-    };
-  }
-
   /** Start at accepted current material and follow authority forward independently of message backfill.
    * Resolves with current reads established, while other relays may still be reconciling.
    * Inspect syncCoverage$ for finite data coverage, and can$ for authority-dependent actions. */
@@ -1840,31 +1719,26 @@ export class ConcordCommunity {
   ): Promise<"adopted" | "settled" | "retry" | "stop"> {
     await this.terminalReady;
     if (!this.lifecycle.active || epoch.transition === "dissolved") return "stop";
-    this.controlVerification = mergeControlVerification(
-      epoch.controlVerification ?? this.controlVerification,
-      this.qualifiedRestoredVerification,
-    );
+    this.floors.observe(epoch.controlVerification ?? this.floors.verification);
     if (epoch.transition === "removed") {
       if (await this.rotation.removeIfCurrent(epoch.keys, initial)) return "stop";
-      if (!this.unresolvedRestoredFloors.size) return "retry";
+      if (!this.floors.unresolved) return "retry";
     }
     if (
       epoch.transition === "adopt" && epoch.adoptedMaterial &&
-      (!this.unresolvedRestoredFloors.size || epoch.selectedTransition?.rotator === initial.owner)
+      (!this.floors.unresolved || epoch.selectedTransition?.rotator === initial.owner)
     ) {
       const next = deriveConcordKeys(epoch.adoptedMaterial, this.state$.value.channels, epoch.keys);
       const proof = epoch.selectedTransition && this.rotation.startupProof(epoch.selectedTransition, fastOwner);
       return await this.commitMaterial(next, initial, proof) ? "adopted" : "retry";
     }
-    const accepted = this.unresolvedRestoredFloors.size
-      ? deriveConcordKeys(this.material, this.state$.value.channels)
-      : epoch.keys;
+    const accepted = this.floors.unresolved ? deriveConcordKeys(this.material, this.state$.value.channels) : epoch.keys;
     return await this.commitMaterial(accepted, initial) ? "settled" : "retry";
   }
 
   private finishStartup(): void {
     if (this.authorityStorageReady && sameMaterialCoordinate(this.state$.value.material, this.material)) {
-      this.settleControlVerification(this.controlVerification);
+      this.floors.settleCurrent();
     }
     this.mediaAccess.reconcile();
     this.duties.reevaluate();
@@ -2123,7 +1997,7 @@ export class ConcordCommunity {
       track("history-sync", this.history.drain()),
       track("refounding", this.refounding.idle()),
       track("terminal-marker", this.terminalWrite),
-      track("restored-control", Promise.resolve(this.restoreBranchWork)),
+      track("restored-control", Promise.resolve(this.floors.work)),
       track("data-sync", this.dataSync.drain()),
       track("receive", this.liveReceive.drain()),
       track("community-writers", this.writers.drain()),
@@ -2359,7 +2233,7 @@ export class ConcordCommunity {
     const evidence$ = this.authority.evidence$.pipe(filter(active));
     const settledEvidence$ = evidence$.pipe(filter(() => this.authority.hydrated));
     this.authority.verification$.subscribe((verification) => {
-      this.controlVerification = mergeControlVerification(verification, this.qualifiedRestoredVerification);
+      this.floors.observe(verification);
     });
     this.authority.membership$.subscribe(() => {
       if (active() && this.authority.current.state.everyone) {
@@ -2368,7 +2242,7 @@ export class ConcordCommunity {
       }
     });
     settledEvidence$.subscribe(() => {
-      if (!this.currentSync.authorityPending) this.settleControlVerification(this.controlVerification);
+      if (!this.currentSync.authorityPending) this.floors.settleCurrent();
     });
     settledEvidence$.subscribe(() => {
       this.refreshWriterTakeBack();
@@ -2423,10 +2297,9 @@ export class ConcordCommunity {
       evidenceBudget: this.evidenceBudget,
       membership: this.membership,
       membershipAuthority: (state) => this.membershipAuthority(state),
-      qualifyControl: (rows) =>
-        this.unresolvedRestoredFloors.size > 0 && this.qualifyRestoredFloors(rows.map(({ rumorId }) => rumorId)),
-      settledVerification: () => this.settledControlVerification,
-      projectState: (state) => this.parkUnresolvedControl(state),
+      qualifyControl: (rows) => this.floors.unresolved && this.floors.qualify(rows.map(({ rumorId }) => rumorId)),
+      settledVerification: () => this.floors.settled,
+      projectState: (state) => this.floors.park(state),
       stagedState: (snapshot) => snapshot.staged?.correctionState,
       priorKeys: () => this.keys,
       operational$: combineLatest([this.currentSync.authoritative$, this.terminalProof]).pipe(
@@ -2893,7 +2766,7 @@ export class ConcordCommunity {
    *  authority walks call it. */
   private epochWalkInputs(): EpochWalkInputs {
     return {
-      controlVerification: this.controlVerification,
+      controlVerification: this.floors.verification,
       controlHistory: this.controlRecords(),
       signer: this.rekeySigner,
       self: this.pubkey,
@@ -3170,8 +3043,7 @@ export class ConcordCommunity {
       install: (next) => {
         const material = next.material;
         if (correction) {
-          this.controlVerification = correction.verification;
-          this.settleControlVerification(correction.verification);
+          this.floors.replace(correction.verification);
         }
         if (replaceLatch) {
           this.rotation?.replaceLatch(material.root_epoch, hexToBytes(material.community_root));
