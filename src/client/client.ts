@@ -60,14 +60,13 @@ import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
 import { defaultStorage } from "./storage/key-value/local-storage.ts";
 import {
-  type AccountCleanupCoordinator,
   type CleanupDecision,
   type CleanupIntent,
   CleanupPendingError,
-  createAccountCleanup,
   materialInstalled,
 } from "./storage/cleanup-coordinator.ts";
-import { CleanupRollbackJournal } from "./storage/cleanup-rollback.ts";
+import type { CleanupRollbackJournal } from "./storage/cleanup-rollback.ts";
+import { AccountStorageLifecycle } from "./storage/account-storage.ts";
 import { materialCleanupFingerprint, privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "./storage/envelopes/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "./storage/envelopes/memory/database.ts";
@@ -317,9 +316,8 @@ export class ConcordClient {
    *  or published content. */
   private readonly extras: ExtraRelays;
   private readonly envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory;
-  private cleanup?: AccountCleanupCoordinator;
-  /** Temporary removal rollback records, shared with the cleanup owner; built with it at account startup. */
-  private rollback?: CleanupRollbackJournal;
+  /** The account's cleanup owner, rollback journal and retired engines; built at account startup, outlives stop. */
+  private readonly accountStorage: AccountStorageLifecycle;
   private provisionalMaterial?: {
     operationId: string;
     source: ConcordCommunity;
@@ -327,7 +325,6 @@ export class ConcordClient {
     restore(): Promise<void>;
   };
   private mirrorOutcomeUnknown?: string;
-  private readonly cleanupPredecessors = new Map<string, Map<ConcordCommunity, Promise<void> | undefined>>();
   private readonly autoUnlock: boolean;
   private readonly autoSaveCommunityList: boolean;
   private readonly watchDirectInvites: boolean;
@@ -501,6 +498,20 @@ export class ConcordClient {
     }
     this.log("extras configured=%s", options.extraRelays !== undefined);
     this.envelopeDatabaseFactory = options.envelopeDatabaseFactory ?? createMemoryEnvelopeDatabaseFactory();
+    this.accountStorage = new AccountStorageLifecycle({
+      storage: this.storage,
+      envelopeDatabaseFactory: this.envelopeDatabaseFactory,
+      mediaFactory: this.mediaFactory,
+      resolvePrepared: (intent, rollback) => this.resolvePreparedCleanup(intent, rollback),
+      report: (error, intent) =>
+        this.diagnostics.report({
+          stage: "storage-cleanup",
+          communityId: intent?.communityId,
+          key: intent?.channelId,
+          error,
+        }),
+      onSettled: (intent) => this.onCleanupSettled(intent),
+    });
     this.autoUnlock = options.autoUnlock ?? false;
     this.autoSaveCommunityList = options.autoSaveCommunityList ?? false;
     this.watchDirectInvites = options.watchDirectInvites ?? true;
@@ -652,7 +663,7 @@ export class ConcordClient {
     if (this.receiver && this.receiver.pubkey !== this.pubkey) {
       throw new Error("giftWrapReceiver belongs to another account");
     }
-    const cleanup = this.cleanup ??= this.createCleanup(pubkey);
+    const cleanup = this.accountStorage.open(pubkey);
     await cleanup.load();
     if (!live()) return;
     // The journal is a startup barrier, not an all-community wait on erasure or media.
@@ -745,7 +756,7 @@ export class ConcordClient {
     this.autoSaveSub = undefined;
     this.invites.stop();
     this.purgeSchedules.detachAll();
-    for (const community of this.communities.values()) this.retireStorage(community);
+    for (const community of this.communities.values()) this.accountStorage.retire(community);
     this.enginesState.next(new Map());
     this.listDirtyState.next(false);
     this.phaseState.next("idle");
@@ -958,7 +969,7 @@ export class ConcordClient {
 
   /** Retry every queued local deletion, even after disposal; failed scopes stay closed to rejoin. */
   async retryStorageCleanup(): Promise<void> {
-    await this.cleanup?.recover();
+    await this.accountStorage.recover();
     if (!this.disposed && this.started) {
       this.failedConstructionFingerprint.clear();
       await this.reconcileCommunities();
@@ -984,7 +995,7 @@ export class ConcordClient {
       description,
       relays: relays.length ? relays : this.defaultRelays,
     });
-    await this.openCommunityStorage(genesis.material.community_id);
+    await this.accountStorage.openCommunity(this.pubkey, genesis.material.community_id);
     const community = await this.mutateCommunityList(async () => {
       this.assertLifecycle(lifecycle); // a stop() or a restart during the awaits above
       const recorded = this.recordJoin(genesis.material);
@@ -1137,7 +1148,7 @@ export class ConcordClient {
 
     const invite = bundle.creator_npub ? { creator: bundle.creator_npub, label: bundle.label } : undefined;
     return this.motions.run(material.community_id, lifecycle, async (assertLive) => {
-      await this.waitForCommunityCleanup(material.community_id);
+      await this.accountStorage.waitForCleanup(material.community_id);
       assertLive();
       // CORD-05 §1: a bundle for a Community already held may only fill gaps, so check it before anything else; a new
       // Community's root must open its genesis anchor before the join is persisted.
@@ -1156,13 +1167,13 @@ export class ConcordClient {
       // One lane step decides, so concurrent joins of one community build one engine (D-34).
       let joined: { community: ConcordCommunity; added: boolean } | undefined;
       while (!joined) {
-        await this.openCommunityStorage(material.community_id);
+        await this.accountStorage.openCommunity(this.pubkey, material.community_id);
         assertLive();
         joined = await this.mutateCommunityList(async () => {
           assertLive();
           // Removal can commit while this join waits for the document lane.
           // Never await host deletion inside that lane: it may call this client.
-          if (this.cleanup?.blocked(material.community_id)) return undefined;
+          if (this.accountStorage.blocked(material.community_id)) return undefined;
           const existing = this.communities.get(material.community_id);
           if (existing) {
             assertBundleMatchesHeld(existing.material, material);
@@ -1210,7 +1221,7 @@ export class ConcordClient {
   /** {@link leave}'s body, run in call order with this community's other Join/Leave calls and refused by `assertLive`
    *  after each await once its lifecycle ended. */
   private async leaveInOrder(cid: string, assertLive: () => void): Promise<void> {
-    await this.waitForCommunityCleanup(cid);
+    await this.accountStorage.waitForCleanup(cid);
     assertLive();
     const known = this.communities.has(cid) || this.list.some((e) => e.community_id === cid);
     if (!known) return;
@@ -1294,7 +1305,7 @@ export class ConcordClient {
       onInviteRevoked: (invite) => this.invites.tombstone(invite),
       onRefounded: (cid) => this.refreshInvitesFor(cid),
       onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
-    }, { cleanup: this.cleanup });
+    }, { cleanup: this.accountStorage.coordinator });
     // Construction can reject malformed private snapshots. Keep the current
     // engine until its replacement has been constructed successfully.
     if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);
@@ -1368,7 +1379,7 @@ export class ConcordClient {
         });
         if (rollbackId !== undefined) {
           // Bind compensation to the complete saved entry so unrelated later updates are not overwritten.
-          await this.rollback!.write(rollbackId, {
+          await this.accountStorage.rollback.write(rollbackId, {
             before: previous,
             after: materialCleanupFingerprint(staged.find((entry) => entry.community_id === changed.community_id)),
           });
@@ -1468,92 +1479,22 @@ export class ConcordClient {
     const community = this.communities.get(cid);
     if (!community) return;
     this.purgeSchedules.detach(community);
-    this.retireStorage(community);
+    this.accountStorage.retire(community);
     const engines = new Map(this.communities);
     engines.delete(cid);
     this.enginesState.next(engines);
   }
 
-  /** Preserve earlier owners across stop/restore and replacement so a later erase cannot outpace their KV writers. */
-  private retireStorage(community: ConcordCommunity): void {
-    const cid = community.communityId;
-    let predecessors = this.cleanupPredecessors.get(cid);
-    if (!predecessors) this.cleanupPredecessors.set(cid, predecessors = new Map());
-    community.dispose();
-    const pending = Promise.resolve().then(() => this.drainRetiredStorage(community));
-    predecessors.set(community, pending);
-    void pending.then(() => {
-      predecessors.delete(community);
-      if (!predecessors.size && this.cleanupPredecessors.get(cid) === predecessors) {
-        this.cleanupPredecessors.delete(cid);
-      }
-    }, () => {
-      // Observation timeout or failure does not prove all local owners settled. Retain it for a targeted retry.
-      predecessors.set(community, undefined);
-    });
-  }
-
-  private async drainRetiredStorage(community: ConcordCommunity): Promise<void> {
-    const result = await community.drain(Date.now() + 10_000);
-    if (result.status === "incomplete") {
-      throw new Error(`Retired community storage still has ${result.operationIds.length} outstanding operations`);
+  /** A settled cleanup reopens the community's engine or channel while it is still a live membership. */
+  private onCleanupSettled({ communityId, channelId }: CleanupIntent): void {
+    if (!this.started || this.disposed || !isCommunityLive(this.list, this.tombstones, communityId)) return;
+    if (channelId !== undefined) {
+      this.communities.get(communityId)?.resumeAfterStorageCleanup();
+      return;
     }
-  }
-
-  /** A deletion must settle before its community can acquire replacement partitions. */
-  private async waitForCommunityCleanup(cid: string): Promise<void> {
-    await this.cleanup?.waitForCleanup(cid);
-  }
-
-  /** The new generation may be acquired only after account-store recovery confirmed every surface. */
-  private async openCommunityStorage(cid: string): Promise<void> {
-    await this.waitForCommunityCleanup(cid);
-    const db = this.envelopeDatabaseFactory(this.pubkey, cid);
-    try {
-      const current = await db.communityState();
-      if (this.cleanup?.blocked(cid) || current.state === "closing") throw new CleanupPendingError();
-      if (current.state === "erased") await db.reopenCommunity(current.generation);
-    } finally {
-      await db.close();
-    }
-  }
-
-  /** Account startup builds one owner; durable recovery never depends on an engine being open. */
-  private createCleanup(account: string): AccountCleanupCoordinator {
-    const rollback = this.rollback = new CleanupRollbackJournal(this.storage, account);
-    return createAccountCleanup({
-      account,
-      storage: this.storage,
-      rollback,
-      envelopeDatabaseFactory: this.envelopeDatabaseFactory,
-      mediaFactory: this.mediaFactory,
-      afterErase: async (intent) => {
-        if (intent.channelId !== undefined) return;
-        const predecessors = this.cleanupPredecessors.get(intent.communityId);
-        if (predecessors) {
-          await Promise.all([...predecessors].map(([source, pending]) => pending ?? this.drainRetiredStorage(source)));
-        }
-        this.cleanupPredecessors.delete(intent.communityId);
-      },
-      resolvePrepared: (intent, rollback) => this.resolvePreparedCleanup(intent, rollback),
-      report: (error, intent) =>
-        this.diagnostics.report({
-          stage: "storage-cleanup",
-          communityId: intent?.communityId,
-          key: intent?.channelId,
-          error,
-        }),
-      onSettled: ({ communityId, channelId }) => {
-        if (!this.started || this.disposed || !isCommunityLive(this.list, this.tombstones, communityId)) return;
-        if (channelId !== undefined) {
-          this.communities.get(communityId)?.resumeAfterStorageCleanup();
-          return;
-        }
-        void this.reconcileCommunities().catch((error) =>
-          this.diagnostics.report({ stage: "community-list-restore", communityId, error })
-        );
-      },
-    });
+    void this.reconcileCommunities().catch((error) =>
+      this.diagnostics.report({ stage: "community-list-restore", communityId, error })
+    );
   }
 
   private resolvePreparedCleanup(intent: CleanupIntent, journal: CleanupRollbackJournal): Promise<CleanupDecision> {
@@ -1639,22 +1580,13 @@ export class ConcordClient {
     );
   }
 
-  private async cleanupGeneration(cid: string): Promise<string> {
-    const db = this.envelopeDatabaseFactory(this.pubkey, cid);
-    try {
-      return (await db.communityState()).generation;
-    } finally {
-      await db.close();
-    }
-  }
-
   /** Persist a removal intent, then recheck ownership and commit its mirror before erasure starts. */
   private async removeMembership(
     cid: string,
     reason: "leave" | "revocation",
     ownsMembership: () => boolean,
   ): Promise<void> {
-    const generation = await this.cleanupGeneration(cid);
+    const generation = await this.accountStorage.generation(this.pubkey, cid);
     let cleanup: Promise<CleanupDecision> | undefined;
     let accepted = false;
     await this.mutateCommunityList(async () => {
@@ -1662,7 +1594,7 @@ export class ConcordClient {
       const tombstones = leaveCommunity(cid, Date.now())(this.list, this.tombstones).tombstones;
       const entries = this.list.filter((entry) => isCommunityLive(this.list, tombstones, entry.community_id));
       const committed = cleanupHandoff<void>();
-      cleanup = this.cleanup!.remove({
+      cleanup = this.accountStorage.remove({
         communityId: cid,
         reason,
         generation,
@@ -1681,7 +1613,7 @@ export class ConcordClient {
               community_id === cid
             );
             const priorTombstone = this.tombstones.find(({ community_id }) => community_id === cid);
-            await this.rollback!.write(intent.id, { before: previous, priorTombstone });
+            await this.accountStorage.rollback.write(intent.id, { before: previous, priorTombstone });
           }
           await writeMirrorDocument(this.storage, this.pubkey, this.documentExtras, entries, tombstones);
           if (reason === "revocation" && !ownsMembership()) {
@@ -1731,10 +1663,10 @@ export class ConcordClient {
     const verdict = cleanupHandoff<CleanupDecision>();
     try {
       for (const { community_id: cid } of removals) {
-        const generation = await this.cleanupGeneration(cid);
+        const generation = await this.accountStorage.generation(this.pubkey, cid);
         if (!live()) return false;
         const prepared = cleanupHandoff<void>();
-        const operation = this.cleanup!.remove({
+        const operation = this.accountStorage.remove({
           communityId: cid,
           reason: "leave",
           generation,
@@ -2035,7 +1967,7 @@ export class ConcordClient {
     for (const [cid] of live) {
       if (!this.started || lifecycle !== this.listLifecycle) return;
       // A failed or stalled cleanup must not hold up unrelated memberships at account startup.
-      if (this.cleanup?.blocked(cid)) continue;
+      if (this.accountStorage.blocked(cid)) continue;
       if (!this.started || lifecycle !== this.listLifecycle) return;
       if (!isCommunityLive(this.list, this.tombstones, cid)) continue;
       // A previous engine's awaited restoration may have yielded to another
@@ -2062,9 +1994,9 @@ export class ConcordClient {
       const fingerprint = canonicalJson(community.current);
       if (this.failedConstructionFingerprint.get(cid) === fingerprint) continue;
       try {
-        await this.openCommunityStorage(cid);
+        await this.accountStorage.openCommunity(this.pubkey, cid);
         if (!this.started || lifecycle !== this.listLifecycle) return;
-        if (this.cleanup?.blocked(cid) || !isCommunityLive(this.list, this.tombstones, cid)) continue;
+        if (this.accountStorage.blocked(cid) || !isCommunityLive(this.list, this.tombstones, cid)) continue;
         const selected = this.list.find((entry) => entry.community_id === cid);
         if (selected?.current !== community.current) continue;
         this.addCommunity(community.current);
