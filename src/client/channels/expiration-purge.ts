@@ -5,6 +5,7 @@ import { isRumorExpired, messageExpiration, TIMER_NOTICE_KIND } from "../../help
 import { hasChannelKey } from "../../helpers/community.ts";
 import { PERM } from "../../types.ts";
 import type { ControlAdministration } from "../administration/admin.ts";
+import type { ControlEditionWriter } from "../administration/edition-writer.ts";
 import type { Authority, ConcordCommunityView } from "../state/authority.ts";
 import { sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
@@ -19,7 +20,7 @@ const sweepBatch = 64;
 export interface CommunityExpirationOptions {
   readonly authority: Pick<Authority, "current">;
   readonly store: Pick<ConcordEnvelopeStore, "partitionState" | "envelopes" | "remove">;
-  readonly editions: Pick<ControlAdministration, "editMetadata" | "canDo">;
+  readonly editions: Pick<ControlAdministration, "editMetadata"> & Pick<ControlEditionWriter, "canDo">;
   readonly messaging: Pick<CommunityMessaging, "sendEvent">;
   /** Forget bounded local proof caches even when their corresponding durable row is already absent. */
   forgetExpiredProofs?(now: number): void;

@@ -494,13 +494,15 @@ describe("acknowledged and rank-safe Banlist writes (D-13, D-19, D-20)", () => {
   // other failures by matching its message.
   it("a head that changes again after one re-plan rejects with BanlistHeadChangedError and publishes nothing", async () => {
     const owner = await ownerEngine();
+    // The selected Banlist service publishes through the public admin, so its edition writes can be intercepted there.
+    useDutyClock(owner.community);
     const moving = stub(
       owner.community.admin,
       "publishEdition",
       (_vsk, _eid, _content, _required, guard) => Promise.reject(guard?.headChanged?.() ?? new Error("no guard")),
     );
     try {
-      const error = await rejection(owner.community.admin.ban(randomMember()));
+      const error = await rejection(banlistActions(owner.community).ban(randomMember()));
       expect(error).toBeInstanceOf(BanlistHeadChangedError);
       expect(moving.calls).toHaveLength(2);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);

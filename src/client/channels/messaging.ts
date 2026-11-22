@@ -21,7 +21,7 @@ import { type CommunityState, PERM, type Rumor } from "../../types.ts";
 import type { ConcordUploader, ConcordUploadProgress } from "../media/uploader.ts";
 import type { PlanePublishOptions, Publisher } from "../runtime/publisher.ts";
 import { sameActionCoordinate } from "../runtime/community-runtime.ts";
-import type { ControlAdministration } from "../administration/admin.ts";
+import type { ControlEditionWriter } from "../administration/edition-writer.ts";
 import type { Authority } from "../state/authority.ts";
 import type { ChannelEvidenceQueries } from "./envelope-timeline.ts";
 import { MissingChannelKeyError } from "./capability-error.ts";
@@ -46,7 +46,7 @@ interface CommunityMessagingOptions {
   readonly channels: ChannelEvidenceQueries;
   readonly privateWrites: { assertPrivateWrite(channelId: string): void };
   readonly publisher: Pick<Publisher, "publish">;
-  readonly editions: Pick<ControlAdministration, "pubkey" | "vacFor">;
+  readonly editions: Pick<ControlEditionWriter, "pubkey" | "vacFor">;
   readonly uploader?: ConcordUploader;
 }
 

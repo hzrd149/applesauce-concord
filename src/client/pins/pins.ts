@@ -32,7 +32,7 @@ import {
 import { rumorMs } from "../../helpers/stream.ts";
 import { observePins, type PinDisplayOptions } from "./observe.ts";
 import { type CommunityState, type ConcordSyncPhase, type DecodedEvent, PERM, VSK } from "../../types.ts";
-import type { ControlAdministration, EditionGuard } from "../administration/admin.ts";
+import type { ControlEditionWriter, EditionGuard } from "../administration/edition-writer.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
@@ -152,7 +152,7 @@ export function hasRetainedEdition(history: Iterable<DecodedEvent>, eid: string,
 interface CommunityPinsOptions {
   readonly authority: Pick<Authority, "current" | "view$" | "controlRows" | "controlEvidenceReady">;
   readonly channels: ChannelEvidenceQueries;
-  readonly editions: Pick<ControlAdministration, "publishEdition" | "canDo" | "pubkey">;
+  readonly editions: Pick<ControlEditionWriter, "publishEdition" | "canDo" | "pubkey">;
   /** The community's authority-gated sync phase. */
   readonly phase: ValueStream<ConcordSyncPhase>;
   readonly privateWrites: { assertPrivateWrite(channelId: string): void };

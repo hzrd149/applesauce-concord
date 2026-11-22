@@ -26,7 +26,7 @@ import { editionAdditions, type EditionRef } from "../../helpers/edition-lineage
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import { type CommunityState, type DecodedEvent, PERM, VSK } from "../../types.ts";
 import { offsetEditionVersion } from "../../helpers/edition-version.ts";
-import type { EditionGuard, EditionHead } from "./admin.ts";
+import type { EditionGuard, EditionHead } from "./edition-writer.ts";
 import { BanlistReHealError } from "./banlist-reheal.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import type { RefoundingResult } from "./refounding.ts";

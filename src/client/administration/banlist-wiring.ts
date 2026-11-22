@@ -6,6 +6,7 @@ import { map } from "rxjs";
 import { assertBaseRotationSupported } from "../../helpers/keys.ts";
 import { type ConcordSyncPhase, type DecodedEvent, PERM } from "../../types.ts";
 import type { ControlAdministration } from "./admin.ts";
+import type { ControlEditionWriter } from "./edition-writer.ts";
 import type { RefoundingInitiator } from "./refounding-initiator.ts";
 import type { Authority } from "../state/authority.ts";
 import { controlRecords } from "../state/authority-evidence.ts";
@@ -47,7 +48,9 @@ interface CommunityBanlistOptions {
   phase: ValueStream<ConcordSyncPhase>;
   duties: DutyScope;
   evidence: BanlistControlEvidence;
-  editions: Pick<ControlAdministration, "pubkey" | "canDo" | "latestEdition" | "publishEdition" | "grantRoles">;
+  editions: Pick<ControlEditionWriter, "pubkey" | "canDo" | "latestEdition" | "publishEdition">;
+  /** Strips a banned member's roles through the Grant operation. */
+  roles: Pick<ControlAdministration, "grantRoles">;
   signer: ISigner;
   assertActive(): void;
   pending: Pick<PendingRefoundingStore, "load">;
@@ -77,7 +80,7 @@ export class CommunityBanlist {
       latestEdition: (eid) => editions.latestEdition(eid),
       publishEdition: (vsk, eid, content, required, guard) =>
         editions.publishEdition(vsk, eid, content, required, guard),
-      stripRoles: (member) => editions.grantRoles(member, []),
+      stripRoles: (member) => host.roles.grantRoles(member, []),
       assertRefoundReady: () => {
         host.assertActive();
         assertBaseRotationSupported(authority.current.material);

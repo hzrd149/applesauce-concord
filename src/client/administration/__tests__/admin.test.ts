@@ -3,7 +3,8 @@ import { expect } from "@std/expect";
 import { assertSpyCalls, spy, stub } from "@std/testing/mock";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 
-import { ConcordCommunityAdmin } from "../admin.ts";
+import { composeCommunityAdmin, type ConcordCommunityAdminOptions, ControlAdministration } from "../admin.ts";
+import { ControlEditionWriter } from "../edition-writer.ts";
 import { foldControl } from "../../../helpers/control.ts";
 import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
 import type { RumorTemplate } from "../../../types.ts";
@@ -16,16 +17,19 @@ async function adminWithRegistry(registry: string | undefined) {
   const state = foldControl([], genesis.material);
   const publish = spy(async (_rumor: RumorTemplate): Promise<string> => "id");
   const publishRequired = spy(async (_rumor: RumorTemplate): Promise<string> => "id");
-  const admin = new ConcordCommunityAdmin({
+  const options: ConcordCommunityAdminOptions = {
     ...unusedAdminEffects(),
     state: () => state,
     pubkey: owner,
     publish,
     publishRequired,
     mintChannelKey: () => {},
-  });
+  };
+  // The registry operations read the head through the shared edition writer, so the stub goes on the writer.
+  const editions = new ControlEditionWriter(options);
+  const admin = composeCommunityAdmin({ editions, control: new ControlAdministration(editions, options) }, options);
   const head = stub(
-    admin,
+    editions,
     "latestEdition",
     () =>
       Promise.resolve(registry === undefined ? undefined : { version: 1, hash: "00".repeat(32), content: registry }),

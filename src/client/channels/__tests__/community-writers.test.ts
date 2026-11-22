@@ -89,18 +89,18 @@ async function fixture() {
     publisher: { sendUnchanged: neverExpected },
     ledger,
     membership,
-    history: () => ({
+    history: {
       retiredPublicRoots: () => [],
       historicalRoots: () => [],
       channelCutoffs: () => new Map(),
       siblingPending: false,
-    }),
+    },
     cleanup: { blocked: () => false },
     channelAccess,
-    admin: neverExpected,
-    channelAdministration: neverExpected,
+    editions: { publishEdition: neverExpected },
+    channelAdministration: { rotateChannel: neverExpected },
     privateChannels: neverExpected,
-    pins: () => ({ isHistoricalSelfDelete: () => Promise.resolve(selfDelete) }),
+    pins: { isHistoricalSelfDelete: () => Promise.resolve(selfDelete) },
     keys: () => keys,
     partition: (name) => store.partition(name),
     transport: {

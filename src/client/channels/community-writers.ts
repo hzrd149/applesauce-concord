@@ -64,7 +64,7 @@ import {
   PERM,
   VSK,
 } from "../../types.ts";
-import type { ConcordCommunityAdmin } from "../administration/admin.ts";
+import type { ControlEditionWriter } from "../administration/edition-writer.ts";
 import type { ChannelAdministration } from "../administration/channel-administration.ts";
 import { requirePublishAck } from "../invites/revocation.ts";
 import type { CommunityPins } from "../pins/pins.ts";
@@ -138,14 +138,18 @@ interface CommunityWritersOptions {
   publisher: Pick<Publisher, "sendUnchanged">;
   ledger: Pick<MaterialLedger<PrivateChannelMaterialStage>, "current">;
   membership: Pick<MembershipProjections, "current" | "view$">;
-  history(): Pick<HistorySync, "retiredPublicRoots" | "historicalRoots" | "channelCutoffs" | "siblingPending">;
+  history: Pick<HistorySync, "retiredPublicRoots" | "historicalRoots" | "channelCutoffs" | "siblingPending">;
   cleanup: Pick<AccountCleanupCoordinator, "blocked">;
   channelAccess: ChannelAccess;
-  // The services reference one another in effects, after the wiring constructor has returned.
+  /**
+   * Late-bound: the private channel host and these writers reference each other (the host resolves writer capabilities
+   * through `forPrivateChannel`), so one side is read after the wiring constructor has returned. Only called from
+   * effects, never during construction.
+   */
   privateChannels(): Pick<PrivateChannelHost, "get" | "adoptDeliveredKey" | "assertPrivateWrite" | "fenced">;
-  admin(): Pick<ConcordCommunityAdmin, "publishEdition">;
-  channelAdministration(): Pick<ChannelAdministration<PrivateChannelMaterialStage>, "rotateChannel">;
-  pins(): Pick<CommunityPins, "isHistoricalSelfDelete">;
+  editions: Pick<ControlEditionWriter, "publishEdition">;
+  channelAdministration: Pick<ChannelAdministration<PrivateChannelMaterialStage>, "rotateChannel">;
+  pins: Pick<CommunityPins, "isHistoricalSelfDelete">;
   keys(): ConcordKeys;
   partition(name: string): Promise<ConcordEnvelopePartition>;
   transport: WriterTransport;
@@ -232,7 +236,7 @@ export class CommunityWriters {
         check();
       },
       publishEdition: (id, content, stage, expectedHead, check) =>
-        options.admin().publishEdition(VSK.WRITERS, writersLocator(hexToBytes(this.communityId), id), content, stage, {
+        options.editions.publishEdition(VSK.WRITERS, writersLocator(hexToBytes(this.communityId), id), content, stage, {
           expectedHead,
           check,
         }),
@@ -409,7 +413,7 @@ export class CommunityWriters {
         nowMs,
         rootEpoch: this.material.root_epoch,
         rootCutoverMs: (epoch) => {
-          const retired = this.options.history().retiredPublicRoots().find((root) => root.epoch === epoch)?.retired_at;
+          const retired = this.options.history.retiredPublicRoots().find((root) => root.epoch === epoch)?.retired_at;
           return retired === undefined ? undefined : (retired + 1) * 1000;
         },
         ledger,
@@ -728,7 +732,7 @@ export class CommunityWriters {
     const { lifecycle } = this.options.runtime;
     const read = rumor.kind === 5 ? this.keys.channels.get(channelId) : undefined;
     // CORD-02 §9: proven self-scrub is the only Chat publication allowed after Dissolution.
-    const selfDelete = !!read && await this.options.pins().isHistoricalSelfDelete({
+    const selfDelete = !!read && await this.options.pins.isHistoricalSelfDelete({
       type: "channel",
       channelId,
       epoch: channelEpochOf(this.keys, channelId),
@@ -951,7 +955,7 @@ export class CommunityWriters {
             (removed.length || (needsFresh && before.channels.some((prior) => prior.channel_id === id))) &&
             manages && canRead.includes(this.pubkey)
           ) {
-            await this.options.channelAdministration().rotateChannel(id, { keep: canRead, exclude: removed });
+            await this.options.channelAdministration.rotateChannel(id, { keep: canRead, exclude: removed });
           } else if (added.length) await this.deliverChannelRead(id, current, added);
         }
       }
@@ -1412,7 +1416,7 @@ export class CommunityWriters {
         if (window.root === undefined) {
           const held = [
             { key: this.material.community_root, epoch: this.material.root_epoch, retired_at: undefined },
-            ...this.options.history().historicalRoots(),
+            ...this.options.history.historicalRoots(),
           ];
           const writerReads = held.slice(0, 65).flatMap((root) => {
             try {
@@ -1442,7 +1446,7 @@ export class CommunityWriters {
         if (window.root > this.material.root_epoch) continue;
         const retained = window.root === this.material.root_epoch
           ? { key: this.material.community_root, epoch: this.material.root_epoch, retired_at: undefined }
-          : this.options.history().retiredPublicRoots().find((root) => root.epoch === window.root);
+          : this.options.history.retiredPublicRoots().find((root) => root.epoch === window.root);
         if (!retained) continue;
         const read = channelGroupKey(hexToBytes(retained.key), hexToBytes(id), retained.epoch);
         result.set(window.writer, {
@@ -1467,7 +1471,7 @@ export class CommunityWriters {
       this.state.controlVerification?.incomplete ||
       !sameMaterialCoordinate(this.state.material, material)
     ) return;
-    if (this.options.history().siblingPending) return;
+    if (this.options.history.siblingPending) return;
     return controlPairScope(material);
   }
 
@@ -1505,7 +1509,7 @@ export class CommunityWriters {
     if (epoch !== material.root_epoch) return;
     const key = channelGroupKey(hexToBytes(material.community_root), hexToBytes(envelope.plane.channelId), epoch);
     if (key.pk !== address) return;
-    const cutoff = this.options.history().channelCutoffs(envelope.plane.channelId).get(address)?.retiredAt;
+    const cutoff = this.options.history.channelCutoffs(envelope.plane.channelId).get(address)?.retiredAt;
     const publicUntil = this.state.channels.find(({ channel_id }) => channel_id === envelope.plane.channelId)
       ?.public_until;
     const beforeMs = Math.min(

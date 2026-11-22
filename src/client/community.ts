@@ -137,7 +137,13 @@ import {
   selectPromotionCandidate,
   selectPromotionCandidates,
 } from "./administration/promotion.ts";
-import { ConcordCommunityAdmin } from "./administration/admin.ts";
+import {
+  composeCommunityAdmin,
+  type ConcordCommunityAdmin,
+  ControlAdministration,
+  type ControlOperationPorts,
+} from "./administration/admin.ts";
+import { ControlEditionWriter, type ControlEditionWriterOptions } from "./administration/edition-writer.ts";
 import { banlistControlEvidence, CommunityBanlist } from "./administration/banlist-wiring.ts";
 import { RefoundingActivity } from "./administration/refounding-activity.ts";
 import { PrivateChannelHost } from "./channels/private-channel-host.ts";
@@ -407,6 +413,8 @@ export class ConcordCommunity {
    *  community-management API; prefer it over the flat aliases the community keeps
    *  for convenience. Nothing in it names a protocol plane. */
   readonly admin: ConcordCommunityAdmin;
+  /** The Control edition writer every Control-writing service and the admin facade share. */
+  private readonly editions: ControlEditionWriter;
   /** Channel send methods (chat, titled posts, replies, reactions, edits, deletes). */
   /** Publishing actions for chat, threads, edits and reactions. */
   readonly messaging: CommunityMessaging;
@@ -485,7 +493,6 @@ export class ConcordCommunity {
   }>;
   private readonly onRemoved?: ConcordCommunityOptions["onRemoved"];
   private readonly inviteService: InviteService<{ install: (material: JoinMaterial) => void }>;
-  private readonly channelAdministration: ChannelAdministration<{ install: (material: JoinMaterial) => void }>;
   private readonly onRefounded?: (communityId: string) => void;
   /** The per-engine transport-only extras holder (D-04) — merges into every
    *  network target this engine dials via {@link transport}; `relays()` itself
@@ -764,33 +771,6 @@ export class ConcordCommunity {
         }),
       onSettled: () => this.resumeAfterStorageCleanup(),
     });
-    this.channelAccess = new ChannelAccess({
-      database: this.envelopeDatabase,
-      viewer: this.pubkey,
-      proveRetainedPinScrub: (row, source) => {
-        const read = this.writers.channelReadCapability(row, source);
-        return read && row.plane.channelId
-          ? this.pinning.isHistoricalSelfDelete({
-            type: "channel",
-            channelId: row.plane.channelId,
-            readAddress: read.address,
-            epoch: read.epoch,
-            convKey: read.convKey,
-            beforeMs: read.beforeMs,
-          }, row.rumor)
-          : Promise.resolve(false);
-      },
-      policy: (channel) => this.writers.visibilityPolicy(channel),
-      readKey: (row, source) => this.writers.channelReadCapability(row, source),
-      relayUrls: () => this.transport(),
-      reread: (relay, filter) =>
-        this.pool.relay(relay).subscription(filter, {
-          waitForAuth: true,
-          onAuthRequired: this.signers.onAuthRequired,
-        }),
-      evictionLeases: () => [...this.channelLeases.values()].map(({ lease }) => lease),
-      report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
-    });
     this.pendingRefounding = new PendingRefoundingStore(
       this.storage,
       this.signer,
@@ -918,6 +898,8 @@ export class ConcordCommunity {
         storage: this.storage,
         diagnostics: this.diagnostics,
         signals: this.signals,
+        // Late-bound (genuine cycle until T11's WriterCapabilityStore): the writers read private engines back through
+        // this host. Like `storageEffects.removed` below, only reached once channels open after construction.
         writers: { forPrivateChannel: (id) => this.writers.forPrivateChannel(id) },
         installMaterial: (material, install) => {
           this.keyCache.advance(material, this.state$.value.channels);
@@ -938,6 +920,7 @@ export class ConcordCommunity {
           },
         },
         admissionEffects: {
+          // Late-bound (genuine cycle): Pins asserts private writes through this host. T11 reconsiders this feed.
           pinInput: (info, decoded) => this.pinning.noteChannelInput(info, decoded),
           activity: (row) => this.membership.addActivity(row),
         },
@@ -966,28 +949,13 @@ export class ConcordCommunity {
         shareReplay(1),
       );
 
-      this.admin = new ConcordCommunityAdmin({
-        actions: {
-          setChannelPrivacy: (id, makePrivate) => this.channelAdministration.setChannelPrivacy(id, makePrivate),
-          rotateChannel: (id, opts) => this.channelAdministration.rotateChannel(id, opts),
-          banMembers: (members, opts) => this.banlist.banMembers(members, opts),
-          ban: (member) => this.banlist.ban(member),
-          unban: (member) => this.banlist.unban(member),
-          createInvite: (opts) => this.inviteService.createInvite(opts),
-          revokeInvite: (invite) => this.inviteService.revokeInvite(invite),
-          grantChannelAccess: (ids, member) => this.inviteService.grantChannelAccess(ids, member),
-          refound: (opts) => this.refoundingActivity.run(() => this.refounding.refound(opts)),
-          discardPendingRefounding: () => this.refounding.discardPendingRefounding(),
-        },
-        publishGuestbook: async (rumor) => void await this.publishToPlane({ plane: "guestbook" }, rumor),
-        publishDissolution: async (rumor) =>
-          void await this.publishToPlane({ plane: "dissolved" }, rumor, { plaintext: true }),
+      // Control editions are written first: every service that writes Control documents takes this writer, and the
+      // public admin facade composed last only delegates to it.
+      const editionOptions: ControlEditionWriterOptions = {
         assertActive: () => this.assertActive(),
         state: () => this.state$.value,
         material: () => this.material,
         pubkey: this.pubkey,
-        prepareControlWrap: (recipient) => this.prepareControlWrap(recipient),
-        uploader: this.uploader,
         publish: (rumor, assertCurrent) => {
           this.trustedControlDrafts.add(rumor);
           return this.publishToPlane({ plane: "control" }, rumor, { plaintext: true, assertCurrent });
@@ -1000,103 +968,32 @@ export class ConcordCommunity {
             requiredAckStage: stage ?? "invite registry unregister",
           });
         },
+        // Late-bound (genuine cycle): a policy write reconciles channel access through the writers, and the writers
+        // publish their ledgers through this edition writer. Awaited after publication, never during construction.
+        reconcileAccess: (before) => this.writers.reconcileChannelAccess(before),
+      };
+      const editions = this.editions = new ControlEditionWriter(editionOptions);
+      const controlPorts: ControlOperationPorts = {
+        publishGuestbook: async (rumor) => void await this.publishToPlane({ plane: "guestbook" }, rumor),
+        publishDissolution: async (rumor) =>
+          void await this.publishToPlane({ plane: "dissolved" }, rumor, { plaintext: true }),
+        prepareControlWrap: (recipient) => this.prepareControlWrap(recipient),
+        uploader: this.uploader,
         mintChannelKey: (channelId, name) =>
-          this.privateChannelHost.mint(channelId, name, {
+          privateChannelHost.mint(channelId, name, {
             assertAuthorityEffect: () => this.assertAuthorityEffect(),
-            vacFor: (actor) => this.admin.vacFor(actor),
+            vacFor: (actor) => editions.vacFor(actor),
             transport: () => this.transport(),
             signers: this.signers,
             publisher: this.publisher,
           }),
+        // Late-bound to keep subscription order: Pins subscribes to view$ and the authority gate in its constructor and
+        // must keep doing so after the Banlist re-healer, which needs these operations (role strips). Only createChannel
+        // calls it, after construction.
         seedChannelPins: (id, isPrivate) => this.pinning.seedChannel(id, isPrivate),
-        reconcileAccess: (before) => this.writers.reconcileChannelAccess(before),
-      });
+      };
+      const control = new ControlAdministration(editions, controlPorts);
 
-      this.channelAdministration = new ChannelAdministration({
-        actor: this.pubkey,
-        signer: this.signer,
-        signers: this.signers,
-        ledger: this.ledger,
-        authority: this.runtime,
-        editions: this.admin,
-        publisher: this.publisher,
-        diagnostics: this.diagnostics,
-        transport: () => this.transport(),
-        disposed$: this.disposed$,
-        channelKeys: {
-          assertPrivateWrite: (id) => this.assertPrivateWrite(id),
-          adoptRotation: async (key, wraps, check) => {
-            check();
-            this.pinning.noteRotation(key.id);
-            const engine = this.privateChannelHost.get(key.id);
-            if (engine) {
-              for (const wrap of wraps) engine.ingest(wrap);
-            } else await this.privateChannelHost.persistChannelKey(key, check);
-          },
-          prepareConversionEvidence: (material, key) => this.privateChannelHost.prepareWriteEvidence(material, key),
-        },
-        proposeMaterial: (initial, reconcile, proof) => this.proposeMaterial(initial, reconcile, proof),
-        syncTransport: this.syncTransport,
-        authorityMaterial: () => this.privateChannelHost.authorityMaterial(),
-        scheduler: sharedSyncScheduler(this.eventStore),
-      });
-      this.writers = new CommunityWriters({
-        pubkey: this.pubkey,
-        signer: this.signer,
-        eventStore: this.eventStore,
-        storage: this.storage,
-        diagnostics: this.diagnostics,
-        syncLog: this.syncLog,
-        signers: this.signers,
-        publisher: this.publisher,
-        ledger: this.ledger,
-        membership: this.membership,
-        history: () => this.history,
-        cleanup: this.cleanupCoordinator,
-        channelAccess: this.channelAccess,
-        privateChannels: () => this.privateChannelHost,
-        admin: () => this.admin,
-        channelAdministration: () => this.channelAdministration,
-        pins: () => this.pinning,
-        keys: () => this.keys,
-        partition: (name) => this.partition(name),
-        transport: {
-          urls: () => this.transport(),
-          sync: this.syncTransport,
-          material$: this.material$,
-          coverage: this.syncCoverage$,
-          retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
-          route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
-          echo: (wrap, relays) => this.onWrap(wrap, relays, true),
-        },
-        runtime: this.runtime,
-        waitForAuthorityView: (material) => this.waitForAuthorityView(material),
-      });
-      this.inviteService = new InviteService({
-        actor: this.pubkey,
-        signer: this.signer,
-        signers: this.signers,
-        ledger: this.ledger,
-        authority: this.runtime,
-        refreshReady$: this.authoritative$,
-        refreshView$: this.authority.view$,
-        registry: this.admin,
-        channels: {
-          assertPrivateWrite: (id) => this.assertPrivateWrite(id),
-          rotateChannel: (id, opts) => this.channelAdministration.rotateChannel(id, opts),
-          deliverRead: (id, key, members, check) => this.writers.deliverChannelRead(id, key, members, check),
-        },
-        publisher: this.publisher,
-        relay: this.pool,
-        transport: () => this.transport(),
-        protocolRelays: () => this.relays(),
-        userOnAuthRequired: this.userOnAuthRequired,
-        disposed$: this.disposed$,
-        store: this.eventStore,
-        diagnostics: this.diagnostics,
-        onCreated: options.onInviteCreated,
-        onRevoked: options.onInviteRevoked,
-      });
       this.refounding = new RefoundingInitiator({
         proofs: createRefoundingProofPort(this.envelopes),
         actor: this.pubkey,
@@ -1131,7 +1028,7 @@ export class ConcordCommunity {
             if (!ready) throw new Error("community authority is still synchronizing");
           },
           current: () => ({ keys: this.keys, state: this.state$.value }),
-          vacFor: (actor) => this.admin.vacFor(actor),
+          vacFor: (actor) => editions.vacFor(actor),
           assertPrivateWrite: (id) => this.assertPrivateWrite(id),
           restoreControl: (keys, predecessor, signal) => this.restoreRefoundingControl(keys, predecessor, signal),
         },
@@ -1156,6 +1053,8 @@ export class ConcordCommunity {
           },
         },
         hooks: {
+          // Late-bound to keep subscription order: the Banlist (built next) needs this initiator and must subscribe
+          // before Pins, which the writers need. Only a running Refounding calls it.
           finishWriter: (channel, assertCurrent) => this.writers.finishRootWriter(channel, assertCurrent),
           ingestRepair: (id, wrap) => this.privateChannelHost.get(id)?.ingest(wrap),
           retainSnapshot: async (material, wraps) => {
@@ -1192,7 +1091,8 @@ export class ConcordCommunity {
         phase: this.runtime.authorityGate,
         duties: this.duties,
         evidence: banlistControlEvidence(this.authority),
-        editions: this.admin,
+        editions,
+        roles: control,
         signer: this.signer,
         assertActive: () => this.assertActive(),
         pending: this.pendingRefounding,
@@ -1204,43 +1104,26 @@ export class ConcordCommunity {
       this.messaging = new CommunityMessaging({
         authority: this.authority,
         channels: { forChannel: (id) => this.channelProjection(id) },
-        privateWrites: { assertPrivateWrite: (id) => this.privateChannelHost.assertPrivateWrite(id) },
+        privateWrites: privateChannelHost,
         publisher: this.publisher,
-        editions: this.admin,
+        editions,
         uploader: this.uploader,
       });
-      this.guestbookActions = new GuestbookActions(this.authority, this.admin, this.publisher);
+      this.guestbookActions = new GuestbookActions(this.authority, editions, this.publisher);
 
-      this.expiry = new CommunityExpiration({
-        authority: this.authority,
-        store: this.envelopes,
-        editions: this.admin,
-        messaging: this.messaging,
-        canPublishNotice: (id, draft) => {
-          try {
-            return this.writers.resolveWriteRoute(id, draft) !== undefined;
-          } catch {
-            return false;
-          }
-        },
-        duties: this.duties,
-        diagnostics: this.diagnostics,
-        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),
-      });
-
-      this.pinning = new CommunityPins({
+      const pinning = this.pinning = new CommunityPins({
         authority: this.authority,
         channels: { forChannel: (id) => this.channelProjection(id) },
-        editions: this.admin,
+        editions,
         phase: this.runtime.authorityGate,
-        privateWrites: { assertPrivateWrite: (id) => this.privateChannelHost.assertPrivateWrite(id) },
+        privateWrites: privateChannelHost,
         sourceRetirements$: this.sourceRetirements.retired$,
         duties: this.duties,
         diagnostics: this.diagnostics,
         upkeep: options.pinUpkeep !== false,
       });
 
-      this.history = new HistorySync({
+      const history = this.history = new HistorySync({
         mode: this.historySync,
         eventStore: this.eventStore,
         envelopes: this.envelopes,
@@ -1263,6 +1146,147 @@ export class ConcordCommunity {
         },
         data: (authors, planes) => this.readHistory(authors, planes),
         log: this.syncLog,
+      });
+      const channelAdministration = new ChannelAdministration({
+        actor: this.pubkey,
+        signer: this.signer,
+        signers: this.signers,
+        ledger: this.ledger,
+        authority: this.runtime,
+        editions,
+        publisher: this.publisher,
+        diagnostics: this.diagnostics,
+        transport: () => this.transport(),
+        disposed$: this.disposed$,
+        channelKeys: {
+          assertPrivateWrite: (id) => this.assertPrivateWrite(id),
+          adoptRotation: async (key, wraps, check) => {
+            check();
+            pinning.noteRotation(key.id);
+            const engine = privateChannelHost.get(key.id);
+            if (engine) {
+              for (const wrap of wraps) engine.ingest(wrap);
+            } else await privateChannelHost.persistChannelKey(key, check);
+          },
+          prepareConversionEvidence: (material, key) => privateChannelHost.prepareWriteEvidence(material, key),
+        },
+        proposeMaterial: (initial, reconcile, proof) => this.proposeMaterial(initial, reconcile, proof),
+        syncTransport: this.syncTransport,
+        authorityMaterial: () => privateChannelHost.authorityMaterial(),
+        scheduler: sharedSyncScheduler(this.eventStore),
+      });
+      // The writers own the read capabilities and visibility policy channel access judges by, and take this access
+      // service in turn (genuine cycle until T11 extracts ChannelAccessIngest): these callbacks read `this.writers`
+      // late, only once admission runs after construction.
+      const channelAccess = this.channelAccess = new ChannelAccess({
+        database: this.envelopeDatabase,
+        viewer: this.pubkey,
+        proveRetainedPinScrub: (row, source) => {
+          const read = this.writers.channelReadCapability(row, source);
+          return read && row.plane.channelId
+            ? pinning.isHistoricalSelfDelete({
+              type: "channel",
+              channelId: row.plane.channelId,
+              readAddress: read.address,
+              epoch: read.epoch,
+              convKey: read.convKey,
+              beforeMs: read.beforeMs,
+            }, row.rumor)
+            : Promise.resolve(false);
+        },
+        policy: (channel) => this.writers.visibilityPolicy(channel),
+        readKey: (row, source) => this.writers.channelReadCapability(row, source),
+        relayUrls: () => this.transport(),
+        reread: (relay, filter) =>
+          this.pool.relay(relay).subscription(filter, {
+            waitForAuth: true,
+            onAuthRequired: this.signers.onAuthRequired,
+          }),
+        evictionLeases: () => [...this.channelLeases.values()].map(({ lease }) => lease),
+        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
+      });
+      const writers = this.writers = new CommunityWriters({
+        pubkey: this.pubkey,
+        signer: this.signer,
+        eventStore: this.eventStore,
+        storage: this.storage,
+        diagnostics: this.diagnostics,
+        syncLog: this.syncLog,
+        signers: this.signers,
+        publisher: this.publisher,
+        ledger: this.ledger,
+        membership: this.membership,
+        history,
+        cleanup: this.cleanupCoordinator,
+        channelAccess,
+        // Late-bound (genuine cycle): the host resolves writer capabilities through `forPrivateChannel`; T11's
+        // WriterCapabilityStore breaks it.
+        privateChannels: () => this.privateChannelHost,
+        editions,
+        channelAdministration,
+        pins: pinning,
+        keys: () => this.keys,
+        partition: (name) => this.partition(name),
+        transport: {
+          urls: () => this.transport(),
+          sync: this.syncTransport,
+          material$: this.material$,
+          coverage: this.syncCoverage$,
+          retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
+          route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
+          echo: (wrap, relays) => this.onWrap(wrap, relays, true),
+        },
+        runtime: this.runtime,
+        waitForAuthorityView: (material) => this.waitForAuthorityView(material),
+      });
+      this.inviteService = new InviteService({
+        actor: this.pubkey,
+        signer: this.signer,
+        signers: this.signers,
+        ledger: this.ledger,
+        authority: this.runtime,
+        refreshReady$: this.authoritative$,
+        refreshView$: this.authority.view$,
+        registry: {
+          canDo: (permission) => editions.canDo(permission),
+          registerInviteLink: (link) => control.registerInviteLink(link),
+          unregisterInviteLink: (link) => control.unregisterInviteLink(link),
+        },
+        channels: {
+          assertPrivateWrite: (id) => this.assertPrivateWrite(id),
+          rotateChannel: (id, opts) => channelAdministration.rotateChannel(id, opts),
+          deliverRead: (id, key, members, check) => writers.deliverChannelRead(id, key, members, check),
+        },
+        publisher: this.publisher,
+        relay: this.pool,
+        transport: () => this.transport(),
+        protocolRelays: () => this.relays(),
+        userOnAuthRequired: this.userOnAuthRequired,
+        disposed$: this.disposed$,
+        store: this.eventStore,
+        diagnostics: this.diagnostics,
+        onCreated: options.onInviteCreated,
+        onRevoked: options.onInviteRevoked,
+      });
+
+      this.expiry = new CommunityExpiration({
+        authority: this.authority,
+        store: this.envelopes,
+        editions: {
+          editMetadata: (patch) => control.editMetadata(patch),
+          canDo: (permission) => editions.canDo(permission),
+        },
+        messaging: this.messaging,
+        canPublishNotice: (id, draft) => {
+          try {
+            return writers.resolveWriteRoute(id, draft) !== undefined;
+          } catch {
+            return false;
+          }
+        },
+        duties: this.duties,
+        diagnostics: this.diagnostics,
+        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),
       });
       this.installChannelCutoffs();
       this.rotation = new RootRotation({
@@ -1301,6 +1325,23 @@ export class ConcordCommunity {
           };
         },
         onFailure: (cause) => this.failMaterialTransition(cause),
+      });
+      // The public facade is composed last, over the writer, the operations and the feature services built above.
+      this.admin = composeCommunityAdmin({ editions, control }, {
+        ...editionOptions,
+        ...controlPorts,
+        actions: {
+          setChannelPrivacy: (id, makePrivate) => channelAdministration.setChannelPrivacy(id, makePrivate),
+          rotateChannel: (id, opts) => channelAdministration.rotateChannel(id, opts),
+          banMembers: (members, opts) => this.banlist.banMembers(members, opts),
+          ban: (member) => this.banlist.ban(member),
+          unban: (member) => this.banlist.unban(member),
+          createInvite: (opts) => this.inviteService.createInvite(opts),
+          revokeInvite: (invite) => this.inviteService.revokeInvite(invite),
+          grantChannelAccess: (ids, member) => this.inviteService.grantChannelAccess(ids, member),
+          refound: (opts) => this.refoundingActivity.run(() => this.refounding.refound(opts)),
+          discardPendingRefounding: () => this.refounding.discardPendingRefounding(),
+        },
       });
       this.rotation.latch(this.material.root_epoch, hexToBytes(this.material.community_root));
       this.envelopes.changes$.pipe(takeUntil(this.disposed$)).subscribe((change) => {
@@ -3525,7 +3566,7 @@ export class ConcordCommunity {
 
   /** A member's resolved authority — snapshot. */
   standingOf(member: string): Standing {
-    return this.admin.standingOf(member);
+    return this.editions.standingOf(member);
   }
 
   /** A member's resolved authority, re-emitted whenever roles or grants move. */
@@ -3539,7 +3580,7 @@ export class ConcordCommunity {
   /** Whether the logged-in user holds `perm` (and outranks `targetPosition`) — snapshot. */
   canDo(perm: bigint, targetPosition: number | string = 0xffffffff): boolean {
     return this.lifecycle.active && !this.currentSync.authorityPending &&
-      this.admin.canDo(perm, targetPosition);
+      this.editions.canDo(perm, targetPosition);
   }
 
   /** Reactive {@link canDo} — prefer this in a render path. */

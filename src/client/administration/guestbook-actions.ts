@@ -10,13 +10,13 @@ import { PERM } from "../../types.ts";
 import { sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import type { Authority, ConcordCommunityView } from "../state/authority.ts";
-import type { ControlAdministration } from "./admin.ts";
+import type { ControlEditionWriter } from "./edition-writer.ts";
 
 /** Guestbook mutations use one authority coordinate; rank and standing are rechecked at publication. */
 export class GuestbookActions {
   constructor(
     private readonly authority: Pick<Authority, "current">,
-    private readonly control: Pick<ControlAdministration, "pubkey" | "vacFor">,
+    private readonly control: Pick<ControlEditionWriter, "pubkey" | "vacFor">,
     private readonly publisher: Pick<Publisher, "publish">,
     private readonly clock: { now(): number } = Date,
   ) {}

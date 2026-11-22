@@ -2457,9 +2457,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),\n      });",
+        find: "        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),\n      });",
         replace:
-          "        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),\n      });\n      this.expiry.schedule();",
+          "        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),\n      });\n      this.expiry.schedule();",
       },
     ],
     note:
@@ -3171,9 +3171,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),",
+        find: "        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),",
         replace:
-          "        forgetExpiredProofs: (now) => this.pinning.forgetExpiredInputs(now),\n        openedThisSession: (name: string) => this.channelLeases.has(name),",
+          "        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),\n        openedThisSession: (name: string) => this.channelLeases.has(name),",
       },
       {
         file: "client/channels/expiration-purge.ts",
@@ -4486,7 +4486,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         replace: "      chainOver: rejectedChainBase(history(), eid, state),",
       },
       {
-        file: "client/administration/admin.ts",
+        file: "client/administration/edition-writer.ts",
         find: "    const prior = latest ?? guard.chainOver;",
         replace: "    const prior = guard.chainOver ?? latest;",
       },

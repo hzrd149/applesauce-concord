@@ -428,6 +428,7 @@ export function useDutyClock(community: ConcordCommunity): { clock: ManualClock;
       current: (record) => record.wrapAuthor === keysOf(community).control.pk,
     },
     editions: community.admin,
+    roles: community.admin,
     signer: fixture.signer,
     assertActive: () => {
       if (closed || community.state$.value.dissolved) throw new Error("community is no longer active");
