@@ -401,24 +401,24 @@ describe("Community List offline-write gate (LIST-01, LIST-02)", () => {
 });
 
 interface DutyInternals {
-  listDuties: DutyScope;
+  document: { duties: DutyScope };
   diagnostics: { reportDuty(report: DutyReport): void };
 }
 
 /** Replace the constructor-created scope with a ManualClock-driven one before `start()` (the real-time hydration wait is unaffected). */
 function injectClock(client: ConcordClient, clock: ManualClock): DutyInternals {
   const internals = client as unknown as DutyInternals;
-  internals.listDuties.dispose();
-  internals.listDuties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
+  internals.document.duties.dispose();
+  internals.document.duties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
   return internals;
 }
 
 /** Advance the manual clock, then let the released duty attempt and the loader's real timers finish. */
 async function advance(internals: DutyInternals, clock: ManualClock, ms: number): Promise<void> {
   clock.tick(ms);
-  await internals.listDuties.idle();
+  await internals.document.duties.idle();
   await settle();
-  await internals.listDuties.idle();
+  await internals.document.duties.idle();
 }
 
 const idsOf = (doc: { entries: Array<{ community_id: string }> }) => doc.entries.map((e) => e.community_id);
@@ -495,7 +495,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       await settle();
       expect(listPublishes(net.published)).toHaveLength(0);
       expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       net.setOnline(true);
       await advance(internals, clock, 6_000);
@@ -530,7 +530,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       const diagnostics: ConcordDiagnostic[] = [];
       client.diagnostics$.subscribe((d) => diagnostics.push(d));
       await client.start();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       // First fire about 5.5 s, then backoffs of about 5.5 s and 10.5 s (ManualClock random 0.5).
       await advance(internals, clock, 6_000);
@@ -540,7 +540,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       const exhausted = diagnostics.filter((d) => d.stage === "duty-exhausted");
       expect(exhausted).toHaveLength(1);
       expect(exhausted[0].stage === "duty-exhausted" && exhausted[0].duty).toBe("community-list-read");
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
 
       const readsAtExhaustion = listReads;
       await advance(internals, clock, 120_000);
@@ -568,12 +568,12 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       await advance(internals, clock, 6_000);
       await advance(internals, clock, 6_000);
       await advance(internals, clock, 11_000);
-      expect(internals.listDuties.pending).toBe(0); // exhausted
+      expect(internals.document.duties.pending).toBe(0); // exhausted
 
       const created = await client.createNewCommunity("B", "joined after the retry went quiet", ["wss://fake"]);
       await settle();
       expect(listPublishes(net.published)).toHaveLength(0);
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       net.setRequest();
       await advance(internals, clock, 6_000);
@@ -599,7 +599,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       await client.start();
       const created = await client.createNewCommunity("B", "joined while offline", ["wss://fake"]);
       await settle();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       net.setOnline(true);
       let refusals = 0;
@@ -612,7 +612,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       client.diagnostics$.subscribe((d) => diagnostics.push(d));
       await advance(internals, clock, 6_000);
       expect(listPublishes(net.published)).toHaveLength(0);
-      expect(internals.listDuties.pending).toBe(1); // the failed release is retried, not settled
+      expect(internals.document.duties.pending).toBe(1); // the failed release is retried, not settled
       // WR-03: a publish failure is a save failure, reported once under its own stage, never as a read failure.
       expect(diagnostics.map((d) => d.stage)).toEqual(["community-list-save"]);
 
@@ -650,7 +650,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       await client.start();
       await client.createNewCommunity("B", "joined while offline", ["wss://fake"]);
       await settle();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       decline = true;
       net.setOnline(true);
@@ -659,7 +659,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       await advance(internals, clock, 6_000);
       expect(encrypts).toBe(1);
       expect(diagnostics.map((d) => d.stage)).toEqual(["community-list-save"]);
-      expect(internals.listDuties.pending).toBe(0); // settled: a declined prompt is not retried
+      expect(internals.document.duties.pending).toBe(0); // settled: a declined prompt is not retried
 
       await advance(internals, clock, 60_000);
       expect(encrypts).toBe(1);
@@ -692,7 +692,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
         await client.start();
         await client.createNewCommunity("B", "joined while offline", ["wss://fake"]);
         await settle();
-        expect(internals.listDuties.pending).toBe(1);
+        expect(internals.document.duties.pending).toBe(1);
 
         let attempts = 0;
         net.setPublishOutcome((event) => {
@@ -706,7 +706,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
         await advance(internals, clock, 6_000);
         expect(attempts).toBe(1);
         expect(diagnostics.map((d) => d.stage)).toEqual(["community-list-save"]);
-        expect(internals.listDuties.pending).toBe(0); // settled: a permanent refusal is not retried
+        expect(internals.document.duties.pending).toBe(0); // settled: a permanent refusal is not retried
 
         await advance(internals, clock, 60_000);
         expect(attempts).toBe(1);
@@ -728,11 +728,11 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       await client.start();
       const b = await client.createNewCommunity("B", "joined while offline", ["wss://fake"]);
       await settle();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
       // A second offline change coalesces into the already armed retry.
       const c = await client.createNewCommunity("C", "also joined while offline", ["wss://fake"]);
       await settle();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
       expect(listPublishes(net.published)).toHaveLength(0);
 
       // A newer remote fragment 0 lands before the retry fires.
@@ -801,7 +801,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       expect(listPublishes(net.published)).toHaveLength(0);
       expect(seen).not.toContain("confirmed-empty");
       expect(diagnostics.some((d) => d.stage === "community-list-read")).toBe(true);
-      expect(internals.listDuties.pending).toBe(1); // the read is retried, not settled
+      expect(internals.document.duties.pending).toBe(1); // the read is retried, not settled
 
       await advance(internals, clock, 6_000);
       sub.unsubscribe();
@@ -875,7 +875,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       expect(failures).toBeGreaterThanOrEqual(2);
       expect(listPublishes(net.published)).toHaveLength(0);
       expect((await statusOf(client)).knowledge).toBe("unknown"); // fragments held from lifecycle 1 are not evidence
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       await advance(internals, clock, 6_000);
       await client.unlockCommunityListFragments();
@@ -912,7 +912,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       await settle();
       expect(listPublishes(net.published)).toHaveLength(0);
       expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       // Another device adds B to fragment 0 while this one is offline.
       const b = await membership(pubkey, "B");
@@ -982,11 +982,11 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       expect(listPublishes(net.published)).toHaveLength(0);
       expect((await statusOf(client)).knowledge).toBe("unknown");
       expect(diagnostics.some((d) => d.stage === "community-list-read")).toBe(true);
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
       clock.tick(6_000);
       await until(() => reads.length === 2);
       reads[1].complete();
-      await internals.listDuties.idle();
+      await internals.document.duties.idle();
       await settleFlush();
       const lists = listPublishes(net.published);
       expect(lists).toHaveLength(1);
@@ -1067,7 +1067,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       net.setPublishOutcome(() => undefined);
       expect(listPublishes(net.published)).toHaveLength(1);
       expect((await statusOf(client)).knowledge).toBe("unknown");
-      expect(internals.listDuties.pending).toBe(1); // a re-read is armed instead of waiting for a restart
+      expect(internals.document.duties.pending).toBe(1); // a re-read is armed instead of waiting for a restart
 
       net.setEvents([...listPublishes(net.published)]);
       await advance(internals, clock, 6_000);
@@ -1099,7 +1099,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       const internals = injectClock(second, clock);
       await second.start();
       expect(listPublishes(net.published)).toHaveLength(0);
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       net.setOnline(true);
       await advance(internals, clock, 6_000);
@@ -1250,7 +1250,7 @@ describe("Community List mutations require a started client (D-30)", () => {
 
       // A late held-write or hydration failure from the stopped lifecycle asks for a read: nothing may be armed.
       stopped.requestRead(true);
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
 
       // Another device's newer fragment 0 is locked after the restart, so start()'s release holds.
       const newer = await fragment(signer, 0, { frags: 1, entries: entriesOf([material]), tombstones: [] }, old + 10);
@@ -1260,7 +1260,7 @@ describe("Community List mutations require a started client (D-30)", () => {
       expect(listPublishes(net.published)).toHaveLength(0);
       expect((await statusOf(client)).knowledge).toBe("partial");
       stopped.requestRead(true); // a superseded lifecycle still arms nothing
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
 
       await client.unlockCommunityListFragments();
       await settleFlush();
@@ -1408,7 +1408,7 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
       for (const id of [material.community_id, b.community_id, d.communityId]) expect(report.key).not.toContain(id);
       expect(listReads).toBe(readsAtExhaustion);
       expect(keyCalls).toBe(callsAtExhaustion);
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
       expect(listPublishes(net.published)).toHaveLength(0);
     } finally {
       await h.teardown();
@@ -1430,12 +1430,12 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
       const c = await client.createNewCommunity("C", "held over the locked list", ["wss://fake"]);
       await settle();
       expect(await statusOf(client)).toEqual({ knowledge: "partial", pending: true });
-      expect(internals.listDuties.pending).toBe(0); // an unlock, not a read, resolves a locked list
+      expect(internals.document.duties.pending).toBe(0); // an unlock, not a read, resolves a locked list
 
       failNext(1);
       await expect(client.unlockCommunityListFragments()).rejects.toThrow("bunker reconnecting");
       expect((await statusOf(client)).knowledge).toBe("unknown");
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
       await client.unlockCommunityListFragments();
       await settle();
 
@@ -1476,7 +1476,7 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
       const joining = client.joinByBundle(buildInviteBundle(c, { name: "C" }));
       await settle();
       clock.tick(6_000);
-      await internals.listDuties.idle();
+      await internals.document.duties.idle();
       await settle();
       expect(reads).toHaveLength(1);
       expect(listPublishes(net.published)).toHaveLength(0);
@@ -1575,12 +1575,12 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
       await advance(internals, clock, 6_000);
       await advance(internals, clock, 6_000);
       await advance(internals, clock, 11_000);
-      expect(internals.listDuties.pending).toBe(0); // exhausted
+      expect(internals.document.duties.pending).toBe(0); // exhausted
       expect(listPublishes(net.published)).toHaveLength(0);
 
       net.setRequest();
       await client.saveCommunityList();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
       await advance(internals, clock, 6_000);
       const lists = listPublishes(net.published);
       expect(lists).toHaveLength(1);
@@ -1604,7 +1604,7 @@ async function exhaust(internals: DutyInternals, clock: ManualClock): Promise<vo
   await advance(internals, clock, 6_000);
   await advance(internals, clock, 6_000);
   await advance(internals, clock, 11_000);
-  expect(internals.listDuties.pending).toBe(0);
+  expect(internals.document.duties.pending).toBe(0);
 }
 
 describe("Community List model-found regressions (D-31)", () => {
@@ -1630,7 +1630,7 @@ describe("Community List model-found regressions (D-31)", () => {
       const published = listPublishes(net.published).length;
       await client.saveCommunityList();
       expect(listPublishes(net.published)).toHaveLength(published);
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
       await advance(internals, clock, 6_000);
       expect((await statusOf(client)).knowledge).toBe("complete");
     } finally {
@@ -1657,7 +1657,7 @@ describe("Community List model-found regressions (D-31)", () => {
         else if (call === "start") await client.start();
         else if (call === "unlock") await client.unlockCommunityListFragments();
         else await client.leave("0".repeat(64));
-        expect({ call, pending: internals.listDuties.pending }).toEqual({ call, pending: 1 });
+        expect({ call, pending: internals.document.duties.pending }).toEqual({ call, pending: 1 });
         await advance(internals, clock, 6_000);
         expect({ call, status: await statusOf(client) }).toEqual({
           call,
@@ -1686,7 +1686,7 @@ describe("Community List model-found regressions (D-31)", () => {
       net.setRequest();
       store.add(await fragment(signer, 0, { frags: 2, entries: entriesOf([material, b]), tombstones: [] }, old + 10));
       await settle();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
       await advance(internals, clock, 6_000);
       expect((await statusOf(client)).knowledge).not.toBe("unknown");
     } finally {
@@ -1864,7 +1864,7 @@ describe("Community List gap regressions (01-REVIEW-GAPS)", () => {
       expect(lists[0].created_at).toBeGreaterThan(e1.created_at);
       expect(await statusOf(client)).toEqual({ knowledge: "complete", pending: false });
       expect(client.communityListDirty$.value).toBe(false);
-      expect((client as unknown as DutyInternals).listDuties.pending).toBe(0);
+      expect((client as unknown as DutyInternals).document.duties.pending).toBe(0);
       expect((client as unknown as { heldSaveDue(): boolean }).heldSaveDue()).toBe(false);
       expect(diagnostics.filter((d) => d.stage === "community-list-save")).toHaveLength(0);
     } finally {
@@ -1964,7 +1964,13 @@ describe("Resumable joins (D-34)", () => {
     tombstones: { community_id: string }[];
     communities: Map<string, unknown>;
   };
-  const internals = (client: ConcordClient) => client as unknown as Internals;
+  const internals = (client: ConcordClient): Internals => {
+    const view = client as unknown as {
+      document: { entries: Internals["list"]; tombstones: Internals["tombstones"] };
+      communities: Internals["communities"];
+    };
+    return { list: view.document.entries, tombstones: view.document.tombstones, communities: view.communities };
+  };
   const mirrorIds = async (storage: ConcordStorage, pubkey: string) =>
     parseCommunityList((await storage.getItem(communityListMirrorKey(pubkey))) ?? undefined).entries.map((e) =>
       e.community_id

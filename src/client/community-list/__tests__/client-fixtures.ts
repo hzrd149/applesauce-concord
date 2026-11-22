@@ -182,24 +182,24 @@ export const dTag = (event: NostrEvent): string | undefined => event.tags.find((
 
 /** The client internals a test swaps to drive the read duty by hand. */
 export interface DutyInternals {
-  listDuties: DutyScope;
+  document: { duties: DutyScope };
   diagnostics: { reportDuty(report: DutyReport): void };
 }
 
 /** Replace the constructor-created scope with a ManualClock-driven one before `start()` (the real-time hydration wait is unaffected). */
 export function injectClock(client: ConcordClient, clock: ManualClock): DutyInternals {
   const internals = client as unknown as DutyInternals;
-  internals.listDuties.dispose();
-  internals.listDuties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
+  internals.document.duties.dispose();
+  internals.document.duties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
   return internals;
 }
 
 /** Advance the manual clock, then let the released duty attempt and the loader's real timers finish. */
 export async function advance(internals: DutyInternals, clock: ManualClock, ms: number): Promise<void> {
   clock.tick(ms);
-  await internals.listDuties.idle();
+  await internals.document.duties.idle();
   await settle();
-  await internals.listDuties.idle();
+  await internals.document.duties.idle();
 }
 
 /** The community ids of a document's entries. */

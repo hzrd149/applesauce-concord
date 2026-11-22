@@ -589,7 +589,7 @@ describe("interrupted repack recovery across restarts (LIST-04, LIST-05, LIST-08
         1,
       );
       expect(listPublishes(net.published)).toHaveLength(0);
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
     } finally {
       await h.teardown();
     }
@@ -616,7 +616,7 @@ describe("interrupted repack recovery across restarts (LIST-04, LIST-05, LIST-08
       const parked = await gate.next();
       client.stop();
       await settle();
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
 
       void (async () => { // every later prompt is answered
         for (;;) (await gate.next()).release();
@@ -738,7 +738,7 @@ describe("interrupted repack recovery across restarts (LIST-04, LIST-05, LIST-08
       expect(exhausted).toHaveLength(0);
       expect(persist).toHaveLength(1);
       expect(listPublishes(net.published)).toHaveLength(0);
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
     } finally {
       await h.teardown();
     }

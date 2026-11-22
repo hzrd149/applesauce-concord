@@ -248,7 +248,7 @@ describe("ConcordClient community list (DI, no network)", () => {
         current: material,
         added_at,
       }));
-      (client as unknown as { list: CommunityListCommunity[] }).list = entries;
+      (client as unknown as { document: { entries: CommunityListCommunity[] } }).document.entries = entries;
       const engines = new Map<string, ConcordCommunity>();
       const internals = client as unknown as { setEngine(cid: string, community: ConcordCommunity): void };
       for (const material of [first, second]) {

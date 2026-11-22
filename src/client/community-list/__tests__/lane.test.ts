@@ -20,7 +20,7 @@ import {
 } from "../../../helpers/community-list-wire.ts";
 import type { CommunityListCommunity, CommunityTombstone } from "../../../types.ts";
 import { createUserAuthHandler } from "../../runtime/auth.ts";
-import { type CommunityListHost, CommunityListLane, laneRoutedSync } from "../lane.ts";
+import { type CommunityListHost, CommunityListLane, type CommunityListLaneDocument, laneRoutedSync } from "../lane.ts";
 import { COMMUNITY_LIST_READ_RETRY, COMMUNITY_LIST_REPAIR_RETRY, ListRelayPublishError } from "../read.ts";
 import { ConcordCommunityListSync } from "../sync.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnostics.ts";
@@ -87,20 +87,26 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
   };
   const calls: string[] = [];
   let retirement = new AbortController();
-  const host: CommunityListHost = {
-    document: () => ({ entries: state.entries, tombstones: state.tombstones, extras: {} }),
+  const document: CommunityListLaneDocument = {
+    get entries() {
+      return state.entries;
+    },
+    get tombstones() {
+      return state.tombstones;
+    },
+    extras: {},
     fingerprint: () => canonicalJson({ entries: state.entries, tombstones: state.tombstones }),
-    revision: () => state.revision,
-    published: () => state.published,
+    get revision() {
+      return state.revision;
+    },
+    get published() {
+      return state.published;
+    },
     markPublished: (fingerprint) => {
       calls.push("markPublished");
       state.published = fingerprint;
     },
     settled: () => Promise.resolve(),
-    deferred: () => false,
-    adopt: async () => void calls.push("adopt"),
-    held: () => state.held,
-    ready: () => true,
     retirement: () => retirement.signal,
     retire: () => {
       calls.push("retire");
@@ -111,12 +117,19 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
     },
     flagHeld: () => void calls.push("flagHeld"),
   };
+  const host: CommunityListHost = {
+    deferred: () => false,
+    adopt: async () => void calls.push("adopt"),
+    held: () => state.held,
+    ready: () => true,
+  };
   const lanes: CommunityListLane[] = [];
   const lane = (): CommunityListLane => {
     const built = new CommunityListLane({
       lifecycle: 1,
       sync,
       duties,
+      document,
       host,
       diagnostics: sink,
       log,
@@ -161,6 +174,7 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
     duties,
     state,
     calls,
+    document,
     host,
     lane,
     fragment,
@@ -379,7 +393,7 @@ describe("CommunityListLane (D-31)", () => {
       const saving = lane.save();
       const parked = await signEvent.next();
       f.state.entries = [entry(1), entry(2)];
-      f.host.retire(); // what the client does on every document mutation
+      f.document.retire(); // what the client does on every document mutation
       await saving; // released by the retirement while its signer prompt is still parked
       parked.release();
       await settle();

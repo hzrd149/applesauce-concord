@@ -704,7 +704,7 @@ export async function runModel(run: ModelRun, env: ModelEnv): Promise<ModelTrace
     const snapshot: ProbeSnapshot = {
       started: model.state === "started",
       disposed: model.state === "disposed",
-      pendingDuties: (client as unknown as { listDuties: { pending: number } }).listDuties.pending,
+      pendingDuties: (client as unknown as { document: { duties: { pending: number } } }).document.duties.pending,
       knowledge: status.knowledge as ModelKnowledge,
       pending: status.pending,
       dirty: client.communityListDirty$.value,

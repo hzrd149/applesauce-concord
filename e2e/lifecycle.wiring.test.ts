@@ -43,15 +43,15 @@ import { settle, waitFor } from "../src/client/__tests__/settle.ts";
 const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
 
 interface ClientDuties {
-  listDuties: DutyScope;
+  document: { duties: DutyScope };
   diagnostics: { reportDuty(report: DutyReport): void };
 }
 
 /** Swap the constructor-created scope for a ManualClock-driven one before `start()`. */
 function injectClock(client: ConcordClient, clock: ManualClock): ClientDuties {
   const internals = client as unknown as ClientDuties;
-  internals.listDuties.dispose();
-  internals.listDuties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
+  internals.document.duties.dispose();
+  internals.document.duties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
   return internals;
 }
 
@@ -232,15 +232,15 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
     const internals = injectClock(client, clock);
     try {
       await client.start();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       client.stop();
-      expect(internals.listDuties.pending).toBe(0);
-      expect(internals.listDuties.disposed).toBe(false);
+      expect(internals.document.duties.pending).toBe(0);
+      expect(internals.document.duties.disposed).toBe(false);
 
       client.dispose();
-      expect(internals.listDuties.disposed).toBe(true);
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.disposed).toBe(true);
+      expect(internals.document.duties.pending).toBe(0);
 
       // D-32: dispose is terminal, so start() rejects and nothing is armed, read or retried afterwards.
       const readsAfterDispose = listReads;
@@ -248,10 +248,10 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       expect(client.phase$.value).toBe("idle");
       await settle();
       clock.tick(120_000);
-      await internals.listDuties.idle();
+      await internals.document.duties.idle();
       await settle();
       expect(listReads).toBe(readsAfterDispose);
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
     } finally {
       client.stop();
       await settle();
@@ -271,7 +271,7 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       await client.start();
       await client.createNewCommunity("B", "joined while offline", ["wss://fake"]);
       await settle();
-      expect(internals.listDuties.pending).toBe(1);
+      expect(internals.document.duties.pending).toBe(1);
 
       const hanging = new Subject<NostrEvent>();
       net.setOnline(true);
@@ -293,12 +293,12 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       });
       hanging.next(fragment);
       hanging.complete();
-      await internals.listDuties.idle();
+      await internals.document.duties.idle();
       await settle();
 
       expect(listPublishes(net.published)).toHaveLength(0);
       expect(client.communityListSync.status.knowledge).toBe("unknown");
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
     } finally {
       client.stop();
       client.dispose();
@@ -382,7 +382,7 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       expect(legacyReads).toBe(1);
       expect(fragmentReads).toBe(1);
       expect(diagnostics.filter((d) => d.stage === "community-list-read")).toHaveLength(0);
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
       expect(client.communityListSync.status.knowledge).toBe("unknown");
     } finally {
       client.stop();
@@ -405,7 +405,7 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       const cid = client.communities$.value[0].material.community_id;
 
       // The sync serializes writes, so the retired first signature must finish before the second one is requested.
-      const revision = () => (client as unknown as { communityListRevision: number }).communityListRevision;
+      const revision = () => (client as unknown as { document: { revision: number } }).document.revision;
       const before = revision();
       const leaving = client.leave(cid);
       for (let i = 0; i < 200 && revision() === before; i++) await new Promise((r) => setTimeout(r, 10));
@@ -446,7 +446,7 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
         current: material,
         added_at,
       }));
-      (client as unknown as { list: typeof entries }).list = entries;
+      (client as unknown as { document: { entries: typeof entries } }).document.entries = entries;
       const engines = new Map<string, ConcordCommunity>();
       const internals = client as unknown as { setEngine(cid: string, community: ConcordCommunity): void };
       for (const material of [first, second]) {
@@ -565,7 +565,7 @@ describe("ConcordClient after dispose() (D-32, 01-REVIEW-GAPS WR-03)", () => {
       expect(client.directInvites$.value).toEqual(EMPTY_DIRECT_INVITES);
       expect(requests).toBe(requestsBefore);
       expect(net.published).toHaveLength(publishedBefore);
-      expect(internals.listDuties.pending).toBe(0);
+      expect(internals.document.duties.pending).toBe(0);
       expect(client.phase$.value).toBe("idle");
 
       // Completeness: a public member added to client.ts without a row here fails loudly.

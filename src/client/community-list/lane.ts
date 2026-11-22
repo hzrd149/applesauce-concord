@@ -35,7 +35,6 @@ import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../../helpers/community-list-wire.ts";
 import { COMMUNITY_LIST_KIND, type ParsedCommunityList } from "../../helpers/community-list.ts";
-import type { CommunityListCommunity, CommunityTombstone } from "../../types.ts";
 import { changedCommunityIds, describeCommunityListSize } from "./document.ts";
 import {
   authenticCommunityListFragment,
@@ -49,24 +48,29 @@ import {
 } from "./read.ts";
 import { CommunityListUnknownError, ConcordClientNotStartedError, type ConcordCommunityListSync } from "./sync.ts";
 import type { CommunityListFragmentStore } from "./store.ts";
+import type { CommunityListDocument } from "./community-list-document.ts";
 import { type DiagnosticsSink, ReportedDutyFailure } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyContext, type DutyScope } from "../runtime/lifecycle.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
 
-/** The client's local Community List document and publication bookkeeping, as the lane sees it. */
+/** The Community List document state a lane plans and publishes saves from. */
+export type CommunityListLaneDocument = Pick<
+  CommunityListDocument,
+  | "entries"
+  | "tombstones"
+  | "extras"
+  | "fingerprint"
+  | "revision"
+  | "published"
+  | "markPublished"
+  | "settled"
+  | "retirement"
+  | "retire"
+  | "flagHeld"
+>;
+
+/** The client decisions a lane asks for: each reads client state beyond the document. */
 export interface CommunityListHost {
-  /** The local memberships and the extra document fields to carry on the next save. */
-  document(): { entries: CommunityListCommunity[]; tombstones: CommunityTombstone[]; extras: Record<string, unknown> };
-  /** Canonical local memberships. Secret-bearing: never put it in a key, a log line or a diagnostic. */
-  fingerprint(): string;
-  /** The client's document revision; any change retires an in-flight save. */
-  revision(): number;
-  /** The fingerprint believed to be on the relay, if any. */
-  published(): string | null;
-  /** Record `fingerprint` as published and clear `communityListDirty$`. */
-  markPublished(fingerprint: string): void;
-  /** Resolves once the client's document mutation lane is idle. */
-  settled(): Promise<void>;
   /** True, recording a deferral, while a selected kind-13302 edition is not reconciled yet. */
   deferred(): boolean;
   /** Merge a decrypted fragment document into the local document and mirror, then reconcile the engines. */
@@ -75,12 +79,6 @@ export interface CommunityListHost {
   held(): boolean;
   /** Whether the client finished starting. */
   ready(): boolean;
-  /** Aborted by the next {@link retire}: an in-flight save started now is retired when it aborts. */
-  retirement(): AbortSignal;
-  /** Retire every in-flight save (a newer fragment arrived). */
-  retire(): void;
-  /** D-24: flag the held write, setting `communityListDirty$` only on a false-to-true change. */
-  flagHeld(): void;
 }
 
 /** Everything one {@link CommunityListLane} needs; the lane owns none of it except its own subscriptions. */
@@ -91,7 +89,9 @@ export interface CommunityListLaneOptions {
   sync: ConcordCommunityListSync;
   /** The client's duty scope that owns the read retry. */
   duties: DutyScope;
-  /** The client's document. */
+  /** The client's document, which the lane reads and records publications on. */
+  document: CommunityListLaneDocument;
+  /** The client decisions beyond the document. */
   host: CommunityListHost;
   /** Receives background failures. */
   diagnostics: DiagnosticsSink;
@@ -300,7 +300,7 @@ export class CommunityListLane {
       ran = true;
       // Bounded: every repeat needs a fragment that reached the store after the previous attempt began, a finite input.
       for (;;) {
-        // An app write never reads the client's document, so unlike saveStep it needs no host.settled().
+        // An app write never reads the client's document, so unlike saveStep it needs no document.settled().
         for (;;) {
           const ingested = await this.ingestStored();
           if (this.isClosed) throw new ConcordClientNotStartedError();
@@ -480,9 +480,9 @@ export class CommunityListLane {
         if (this.isClosed) return;
         // WR-01: the adoption marks the document dirty against the pre-repair fingerprint, but the relays now hold
         // exactly what was adopted. When no membership differs from them, record it as published, as a save would.
-        const { entries, tombstones } = host.document();
+        const { entries, tombstones } = this.options.document;
         if (changedCommunityIds(entries, tombstones, sync.fragments.document).length === 0) {
-          host.markPublished(host.fingerprint());
+          this.options.document.markPublished(this.options.document.fingerprint());
         }
       });
     } catch (error) {
@@ -513,7 +513,7 @@ export class CommunityListLane {
 
   /** What would renew a quiet episode: the fragments that failed to ingest and the local memberships. */
   private input(): string {
-    return `${[...this.failing].sort().join(",")}|${this.options.host.fingerprint()}`;
+    return `${[...this.failing].sort().join(",")}|${this.options.document.fingerprint()}`;
   }
 
   private get filter() {
@@ -561,7 +561,7 @@ export class CommunityListLane {
         if (!this.isClosed && this.options.autoUnlock && this.hydrating === 0) await this.unlockBody(true);
       }).then(() => (this.renew(), this.considerRepair(false)), (error) => this.ingestFailed(event, error));
     }
-    if (queued) this.options.host.retire();
+    if (queued) this.options.document.retire();
   }
 
   /** A failed ingest is retried by a later read; it never touches `communityListDirty$` (CR-02). */
@@ -682,19 +682,19 @@ export class CommunityListLane {
    * (D-31): it plans only once every stored fragment is ingested, and a retired save is re-queued, never dropped.
    */
   private async saveStep(mode: SaveMode): Promise<void> {
-    const { host, signer } = this.options;
+    const { document, host, signer } = this.options;
     if (mode.explicit) this.renew(); // even when there is nothing to publish
     if (!signer.nip44) return;
     // Each extra pass needs a new arrival, so this ends. A failed ingest withdrew the read evidence, so the write holds.
     for (;;) {
       const ingested = await this.ingestStored();
-      await host.settled();
+      await document.settled();
       if (this.isClosed) return;
       if (!ingested || this.viewCurrent()) break;
     }
     if (host.deferred()) return;
-    const revision = host.revision();
-    const retirement = host.retirement();
+    const revision = document.revision;
+    const retirement = document.retirement();
     let retire!: () => void;
     const retired = new Promise<"retired">((resolve) => (retire = () => resolve("retired")));
     retirement.addEventListener("abort", retire, { once: true });
@@ -712,22 +712,23 @@ export class CommunityListLane {
   }
 
   private async write(revision: number, mode: SaveMode): Promise<WriteOutcome> {
-    const { sync, host, log, diagnostics, relays } = this.options;
+    const { sync, document, log, diagnostics, relays } = this.options;
     const wasPending = sync.status.pending;
-    const { entries, tombstones, extras } = host.document();
-    const fingerprint = host.fingerprint();
-    const current = (): boolean => !this.isClosed && revision === host.revision() && fingerprint === host.fingerprint();
+    const { entries, tombstones, extras } = document;
+    const fingerprint = document.fingerprint();
+    const current = (): boolean =>
+      !this.isClosed && revision === document.revision && fingerprint === document.fingerprint();
     try {
       if (!current()) return "retired";
       // Fragments are replaceable: never re-sign content the relay already holds (NIP-44 nonces defeat ciphertext
       // comparison, so compare canonical plaintext).
       if (
-        fingerprint === host.published() &&
+        fingerprint === document.published &&
         ((sync.status.knowledge === "complete" && !sync.locked && sync.fragments.get(0)) ||
           (!entries.length && !tombstones.length))
       ) {
         sync.clearPending();
-        host.markPublished(fingerprint);
+        document.markPublished(fingerprint);
         return "unchanged";
       }
       log("community list size trace: %s", describeCommunityListSize(entries, tombstones));
@@ -744,7 +745,7 @@ export class CommunityListLane {
         if (!current() || !this.viewCurrent()) throw new ListPublicationRetiredError();
       });
       if (!current()) return "retired";
-      host.markPublished(fingerprint);
+      document.markPublished(fingerprint);
       return "published";
     } catch (error) {
       if (this.isClosed) return "closed";
@@ -754,16 +755,16 @@ export class CommunityListLane {
       // failure of the retired attempt, such as "Community List changed during signing".
       if (!current() || error instanceof ListPublicationRetiredError) return "retired";
       if (error instanceof CommunityListUnknownError) {
-        host.flagHeld();
+        document.flagHeld();
         log("community list write held until a relay completes the read");
         if (!wasPending) diagnostics.report({ stage: "community-list-write-blocked", error }); // once per episode
         return "held";
       }
       // An attempted save remains visibly owed if validation, signing or publication fails.
-      host.flagHeld();
+      document.flagHeld();
       diagnostics.report({ stage: "community-list-save", error });
       // The read duty retries only a transient failure; a deterministic or declined one settles with this report.
-      if (mode.strict && !this.isClosed && revision === host.revision() && retriesListSave(error)) {
+      if (mode.strict && !this.isClosed && revision === document.revision && retriesListSave(error)) {
         throw new ReportedDutyFailure(error);
       }
       return "failed";
