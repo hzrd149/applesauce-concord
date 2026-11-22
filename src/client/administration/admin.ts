@@ -94,7 +94,8 @@ export interface ControlOperationPorts {
 export class ControlAdministration {
   /** The acting user's hex pubkey — the authority every write here is checked against. */
   readonly pubkey: string;
-  private readonly editions: ControlEditionWriter;
+  /** The edition writer every Control write goes through. */
+  readonly editions: ControlEditionWriter;
   private readonly opts: ControlOperationPorts;
 
   /**
@@ -705,28 +706,20 @@ type FeatureAdministration = Pick<
 /** Options wired by {@link ConcordCommunity}. */
 export interface ConcordCommunityAdminOptions extends ControlAdministrationOptions {
   actions: FeatureAdministration;
+  /**
+   * @internal The already wired services to delegate to, so the community's services and its facade share one edition
+   * writer. Both must act as {@link ControlEditionWriterOptions.pubkey}, and `control` must write through `editions`.
+   * When omitted, the facade builds its own over these options.
+   */
+  parts?: ConcordCommunityAdminParts;
 }
 
-/** The services a composed facade delegates to, keyed by the `actions` object it is constructed with. */
+/** The services a composed facade delegates to. */
 export interface ConcordCommunityAdminParts {
   /** The edition writer the community's Control-writing services share. */
   editions: ControlEditionWriter;
   /** The Control operations composed over that writer. */
   control: ControlAdministration;
-}
-
-const composedParts = new WeakMap<FeatureAdministration, ConcordCommunityAdminParts>();
-
-/**
- * Build the public admin facade over an already wired edition writer and Control administration, so the community's
- * services and its facade share one writer. `options` must be the options those parts were built from.
- */
-export function composeCommunityAdmin(
-  parts: ConcordCommunityAdminParts,
-  options: ConcordCommunityAdminOptions,
-): ConcordCommunityAdmin {
-  composedParts.set(options.actions, parts);
-  return new ConcordCommunityAdmin(options);
 }
 
 // A facade: Control editions go through its ControlEditionWriter, Control operations through ControlAdministration,
@@ -741,9 +734,12 @@ export class ConcordCommunityAdmin {
   readonly #control: ControlAdministration;
   readonly #actions: FeatureAdministration;
 
-  constructor({ actions, ...control }: ConcordCommunityAdminOptions) {
-    const parts = composedParts.get(actions);
-    composedParts.delete(actions);
+  constructor({ actions, parts, ...control }: ConcordCommunityAdminOptions) {
+    if (parts) {
+      if (parts.editions.pubkey !== control.pubkey || parts.control.editions !== parts.editions) {
+        throw new Error("admin parts do not match the admin options");
+      }
+    }
     this.#editions = parts?.editions ?? new ControlEditionWriter(control);
     this.#control = parts?.control ?? new ControlAdministration(this.#editions, control);
     this.#actions = actions;

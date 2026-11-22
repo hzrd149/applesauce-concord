@@ -141,12 +141,8 @@ interface CommunityWritersOptions {
   history: Pick<HistorySync, "retiredPublicRoots" | "historicalRoots" | "channelCutoffs" | "siblingPending">;
   cleanup: Pick<AccountCleanupCoordinator, "blocked">;
   channelAccess: ChannelAccess;
-  /**
-   * Late-bound: the private channel host and these writers reference each other (the host resolves writer capabilities
-   * through `forPrivateChannel`), so one side is read after the wiring constructor has returned. Only called from
-   * effects, never during construction.
-   */
-  privateChannels(): Pick<PrivateChannelHost, "get" | "adoptDeliveredKey" | "assertPrivateWrite" | "fenced">;
+  /** The private channel host, built first; it reaches these writers back only late-bound, through `forPrivateChannel`. */
+  privateChannels: Pick<PrivateChannelHost, "get" | "adoptDeliveredKey" | "assertPrivateWrite" | "fenced">;
   editions: Pick<ControlEditionWriter, "publishEdition">;
   channelAdministration: Pick<ChannelAdministration<PrivateChannelMaterialStage>, "rotateChannel">;
   pins: Pick<CommunityPins, "isHistoricalSelfDelete">;
@@ -307,7 +303,7 @@ export class CommunityWriters {
   }
 
   private channelFenced(id: string): boolean {
-    return this.options.privateChannels().fenced(id) || this.options.cleanup.blocked(this.communityId, id);
+    return this.options.privateChannels.fenced(id) || this.options.cleanup.blocked(this.communityId, id);
   }
 
   /** Forget plaintext delivery capability on a committed removal, without deleting shared Access evidence. */
@@ -497,7 +493,7 @@ export class CommunityWriters {
     };
     const closeStops = ledger
       ? writerClosingStops(ledger, policy.judgment.departures, [
-        ...(this.options.privateChannels().get(channelId)?.knownWriterPosts() ?? []),
+        ...(this.options.privateChannels.get(channelId)?.knownWriterPosts() ?? []),
       ])
       : undefined;
     if (members.get(this.pubkey)?.poster && members.get(this.pubkey)?.present) {
@@ -700,7 +696,7 @@ export class CommunityWriters {
     if (!policy) return;
     const channel = this.state.channels.find(({ channel_id }) => channel_id === channelId);
     if (!channel) throw new Error("unknown channel");
-    const privateEngine = channel.private && this.options.privateChannels().get(channelId);
+    const privateEngine = channel.private && this.options.privateChannels.get(channelId);
     if (privateEngine) {
       const route = privateEngine.routeWriterChat(draft);
       if (!route) throw new Error("private channel posting authority or writer key is unavailable");
@@ -761,7 +757,7 @@ export class CommunityWriters {
           if (this.state.everyone) this.assertAuthorityEffect();
         }
         if (this.state.channels.find((channel) => channel.channel_id === channelId)?.private !== false) {
-          this.options.privateChannels().assertPrivateWrite(channelId);
+          this.options.privateChannels.assertPrivateWrite(channelId);
         }
         if (route) {
           const latest = this.resolveWriteRoute(channelId, draft());
@@ -1294,7 +1290,7 @@ export class CommunityWriters {
     if (capability.kind === "read") {
       const current = this.material.channels.find((channel) => channel.id === id);
       if (current && current.epoch >= delivery.epoch) return;
-      await this.options.privateChannels().adoptDeliveredKey(
+      await this.options.privateChannels.adoptDeliveredKey(
         { id, key: bytesToHex(capability.secret), epoch: delivery.epoch, name: "" },
         material,
       );
@@ -1311,7 +1307,7 @@ export class CommunityWriters {
       held.set(delivery.epoch, capability.secret);
       this.writerCertifiers.set(id, held);
     }
-    this.options.privateChannels().get(id)?.refreshWriterChat();
+    this.options.privateChannels.get(id)?.refreshWriterChat();
     this.notifyWriterBackstop(id);
   }
 
@@ -1380,7 +1376,7 @@ export class CommunityWriters {
     }
     const key = keys.sort()[0];
     if (key && authority()) {
-      await this.options.privateChannels().adoptDeliveredKey({ id, epoch: expectedEpoch, key, name: "" }, initial);
+      await this.options.privateChannels.adoptDeliveredKey({ id, epoch: expectedEpoch, key, name: "" }, initial);
     }
   }
 
@@ -1493,7 +1489,7 @@ export class CommunityWriters {
     });
     if (!material) return;
     if (envelope.partition.startsWith("channel:")) {
-      const resolved = this.options.privateChannels().get(envelope.plane.channelId)?.readCapability(source);
+      const resolved = this.options.privateChannels.get(envelope.plane.channelId)?.readCapability(source);
       if (resolved) return resolved;
       const archived = privateHistoryPlanes(this.material).get(address);
       if (archived?.epoch === epoch && archived.channelId === envelope.plane.channelId) {
@@ -1556,7 +1552,7 @@ export class CommunityWriters {
       departures,
       acceptsSource: (row, source) => {
         if (
-          row.partition.startsWith("channel:") && (this.options.privateChannels().fenced(channelId) ||
+          row.partition.startsWith("channel:") && (this.options.privateChannels.fenced(channelId) ||
             this.options.cleanup.blocked(this.communityId, channelId))
         ) return false;
         const channel = state.channels.find(({ channel_id }) => channel_id === channelId);

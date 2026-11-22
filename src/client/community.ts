@@ -137,12 +137,7 @@ import {
   selectPromotionCandidate,
   selectPromotionCandidates,
 } from "./administration/promotion.ts";
-import {
-  composeCommunityAdmin,
-  type ConcordCommunityAdmin,
-  ControlAdministration,
-  type ControlOperationPorts,
-} from "./administration/admin.ts";
+import { ConcordCommunityAdmin, ControlAdministration, type ControlOperationPorts } from "./administration/admin.ts";
 import { ControlEditionWriter, type ControlEditionWriterOptions } from "./administration/edition-writer.ts";
 import { banlistControlEvidence, CommunityBanlist } from "./administration/banlist-wiring.ts";
 import { RefoundingActivity } from "./administration/refounding-activity.ts";
@@ -1219,9 +1214,8 @@ export class ConcordCommunity {
         history,
         cleanup: this.cleanupCoordinator,
         channelAccess,
-        // Late-bound (genuine cycle): the host resolves writer capabilities through `forPrivateChannel`; T11's
-        // WriterCapabilityStore breaks it.
-        privateChannels: () => this.privateChannelHost,
+        // Built above; only the host -> writers direction (`forPrivateChannel`) stays late-bound.
+        privateChannels: this.privateChannelHost,
         editions,
         channelAdministration,
         pins: pinning,
@@ -1327,9 +1321,10 @@ export class ConcordCommunity {
         onFailure: (cause) => this.failMaterialTransition(cause),
       });
       // The public facade is composed last, over the writer, the operations and the feature services built above.
-      this.admin = composeCommunityAdmin({ editions, control }, {
+      this.admin = new ConcordCommunityAdmin({
         ...editionOptions,
         ...controlPorts,
+        parts: { editions, control },
         actions: {
           setChannelPrivacy: (id, makePrivate) => channelAdministration.setChannelPrivacy(id, makePrivate),
           rotateChannel: (id, opts) => channelAdministration.rotateChannel(id, opts),

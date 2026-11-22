@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { assertSpyCalls, spy, stub } from "@std/testing/mock";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 
-import { composeCommunityAdmin, type ConcordCommunityAdminOptions, ControlAdministration } from "../admin.ts";
+import { ConcordCommunityAdmin, type ConcordCommunityAdminOptions, ControlAdministration } from "../admin.ts";
 import { ControlEditionWriter } from "../edition-writer.ts";
 import { foldControl } from "../../../helpers/control.ts";
 import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
@@ -27,7 +27,10 @@ async function adminWithRegistry(registry: string | undefined) {
   };
   // The registry operations read the head through the shared edition writer, so the stub goes on the writer.
   const editions = new ControlEditionWriter(options);
-  const admin = composeCommunityAdmin({ editions, control: new ControlAdministration(editions, options) }, options);
+  const admin = new ConcordCommunityAdmin({
+    ...options,
+    parts: { editions, control: new ControlAdministration(editions, options) },
+  });
   const head = stub(
     editions,
     "latestEdition",
@@ -84,4 +87,38 @@ describe("invite registry edits", () => {
       }
     });
   }
+});
+
+describe("admin facade composition", () => {
+  it("rejects parts that do not match its options", async () => {
+    const owner = getPublicKey(generateSecretKey());
+    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
+    const state = foldControl([], genesis.material);
+    const options: ConcordCommunityAdminOptions = {
+      ...unusedAdminEffects(),
+      state: () => state,
+      pubkey: owner,
+      publish: () => Promise.resolve("id"),
+      mintChannelKey: () => {},
+    };
+    const editions = new ControlEditionWriter(options);
+    const other = new ControlEditionWriter(options);
+    expect(() =>
+      new ConcordCommunityAdmin({ ...options, parts: { editions, control: new ControlAdministration(other, options) } })
+    )
+      .toThrow("admin parts do not match");
+    const stranger = getPublicKey(generateSecretKey());
+    expect(() =>
+      new ConcordCommunityAdmin({
+        ...options,
+        pubkey: stranger,
+        parts: { editions, control: new ControlAdministration(editions, options) },
+      })
+    ).toThrow("admin parts do not match");
+    const admin = new ConcordCommunityAdmin({
+      ...options,
+      parts: { editions, control: new ControlAdministration(editions, options) },
+    });
+    expect(admin.pubkey).toBe(owner);
+  });
 });

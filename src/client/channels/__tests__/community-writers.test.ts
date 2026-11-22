@@ -99,7 +99,12 @@ async function fixture() {
     channelAccess,
     editions: { publishEdition: neverExpected },
     channelAdministration: { rotateChannel: neverExpected },
-    privateChannels: neverExpected,
+    privateChannels: {
+      get: neverExpected,
+      adoptDeliveredKey: neverExpected,
+      assertPrivateWrite: neverExpected,
+      fenced: neverExpected,
+    },
     pins: { isHistoricalSelfDelete: () => Promise.resolve(selfDelete) },
     keys: () => keys,
     partition: (name) => store.partition(name),
