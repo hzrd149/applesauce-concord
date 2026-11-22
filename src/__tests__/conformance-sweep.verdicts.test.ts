@@ -773,10 +773,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-08.dissolved-self-scrub-only",
     verdict: "killed",
     mutation: "pin-dissolved-self-scrub-not-retained",
-    digest: "6e0e722519168a9e241b3b7c07bd08c7287b875ecb73e42f4ee2a654be711d80",
+    digest: "7823a5139cb6112a8c5481e8d061080fa90e980a56663dfcb61d80dd7324c219",
     failing:
       "ConcordCommunity pins after dissolution > after dissolution a self-deletion of a stored pinned message hides the pin and publishes no Pin List edition",
-    sweptAt: "98f43c16971f08b3e02cb32335ef1c8dec92139c",
+    sweptAt: "b1ebc9eba63d31480761a87650bc1a29b541e556",
   },
   {
     row: "PIN-08.stops-on-authority-loss",
@@ -831,10 +831,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-10.post-dissolution",
     verdict: "killed",
     mutation: "pin-dissolved-self-scrub-not-retained",
-    digest: "6e0e722519168a9e241b3b7c07bd08c7287b875ecb73e42f4ee2a654be711d80",
+    digest: "7823a5139cb6112a8c5481e8d061080fa90e980a56663dfcb61d80dd7324c219",
     failing:
       "ConcordCommunity pins after dissolution > after dissolution a self-deletion of a stored pinned message hides the pin and publishes no Pin List edition",
-    sweptAt: "98f43c16971f08b3e02cb32335ef1c8dec92139c",
+    sweptAt: "b1ebc9eba63d31480761a87650bc1a29b541e556",
   },
   {
     row: "PIN-10.replayed-heads",
