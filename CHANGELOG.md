@@ -29,8 +29,8 @@
 - Client `communities$`, `phase$`, `directInvites$` and `communityListDirty$` and community `phase$`, `epoch$`, `error$`
   and `syncCoverage$` are now read-only `ValueStream`s (an `Observable` with `.value`) instead of writable
   `BehaviorSubject`s, so code that called `.next()` on them must stop; subscribing and `.value` work as before.
-- The exported `SyncRead` type now requires a `signal: AbortSignal` instead of the `alive` and `onCancel` callbacks,
-  and `SyncCancellation` gains an optional `signal` beside its now-deprecated callbacks.
+- The exported `SyncRead` type now requires a `signal: AbortSignal` instead of the `alive` and `onCancel` callbacks, and
+  `SyncCancellation` gains an optional `signal` beside its now-deprecated callbacks.
 - Community `phase$` no longer emits `"live"` a second time when authority settles after reads are already live; watch
   `authoritative$` or `can$()` for that moment.
 - Control edition APIs now use `EditionVersion`: safe counters remain numbers and larger counters are exact decimal

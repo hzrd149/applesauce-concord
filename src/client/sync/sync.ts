@@ -212,7 +212,9 @@ export async function syncAuthors(
 ): Promise<NostrEvent[]> {
   const opened = openSyncContext(ctx);
   try {
-    return (await syncAuthorBatch(opened.ctx, authors, planes)).events;
+    const { events } = await syncAuthorBatch(opened.ctx, authors, planes);
+    // Arrivals after cancellation are not this job's result.
+    return opened.poll() ? [] : events;
   } finally {
     opened.dispose();
   }

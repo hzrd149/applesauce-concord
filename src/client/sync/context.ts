@@ -42,8 +42,9 @@ export interface SyncTransport {
 export interface SyncCancellation {
   /** Aborts the job: in-flight relay reads stop and the walk ends at its next step. */
   signal?: AbortSignal;
-  /** @deprecated Pass `signal`. Still honoured: returning false aborts the job, checked when the job starts,
-   *  between epochs and before each routed event. */
+  /** @deprecated Pass `signal`. Still honoured: returning false aborts the job. It is checked when the job starts,
+   *  between epochs, before each routed event and after each read; without `onCancel`, the public sync functions
+   *  also poll it every 50ms while the job runs, so a read in flight against a silent relay still stops. */
   alive?: () => boolean;
   /** @deprecated Pass `signal`. Still honoured: the registered callback aborts the job. */
   onCancel?: (cancel: () => void) => () => void;
@@ -88,7 +89,7 @@ export interface AdaptedSyncCancellation {
   /** Consult the deprecated `alive()` poll, aborting {@link signal} when it reports false.
    *  @returns Whether the job is cancelled. */
   poll(): boolean;
-  /** Release the `onCancel` registration. */
+  /** Release the `onCancel` registration and stop any `alive()` polling. */
   dispose(): void;
 }
 
@@ -111,5 +112,23 @@ export function adaptSyncCancellation(input: SyncCancellation): AdaptedSyncCance
   };
   const release = onCancel?.(() => controller.abort());
   poll();
-  return { signal, poll, dispose: () => release?.() };
+  // A bare `alive()` has no push notification: poll it at the boundary so in-flight reads still stop.
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const stopPolling = () => {
+    if (timer !== undefined) clearInterval(timer);
+    timer = undefined;
+    signal.removeEventListener("abort", stopPolling);
+  };
+  if (alive && !onCancel && !signal.aborted) {
+    timer = setInterval(poll, 50);
+    signal.addEventListener("abort", stopPolling, { once: true });
+  }
+  return {
+    signal,
+    poll,
+    dispose: () => {
+      stopPolling();
+      release?.();
+    },
+  };
 }

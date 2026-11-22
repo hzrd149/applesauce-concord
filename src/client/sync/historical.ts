@@ -13,6 +13,7 @@ import type {
 import { StreamSigners } from "../runtime/auth.ts";
 import { decodeReceivedWrap } from "./receive.ts";
 import type { SyncScheduler } from "./scheduler.ts";
+import type { SyncRead } from "./context.ts";
 import { syncAuthors, type SyncContext } from "./sync.ts";
 
 type HeldRoot = NonNullable<JoinMaterial["held_roots"]>[number];
@@ -250,7 +251,7 @@ export function archiveChannelPlane(keys: ConcordKeys, author: string, retiredAt
 
 /** Read a finite set of exact planes in the shared history lane; keep decoded evidence separate from live stores. */
 export async function readHistoricalPlanes(
-  context: SyncContext,
+  context: SyncContext & SyncRead,
   scheduler: SyncScheduler,
   keys: ConcordKeys,
   authors: string[],
@@ -268,7 +269,7 @@ export async function readHistoricalPlanes(
         ...context,
         signers,
         onAuthRequired: signers.onAuthRequired,
-        signal: context.signal ? AbortSignal.any([transportSignal, context.signal]) : transportSignal,
+        signal: AbortSignal.any([transportSignal, context.signal]),
       },
       authors,
       keys.planes,
