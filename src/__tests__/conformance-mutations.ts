@@ -1898,9 +1898,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: '    if (this.sealed && !await proveSelfScrub()) return "rejected";',
+        find: '    if (this.lifecycle.sealed && !await proveSelfScrub()) return "rejected";',
         replace:
-          '    if (this.sealed && !await proveSelfScrub()) return "rejected";\n    if (this.sealed) return "retained";',
+          '    if (this.lifecycle.sealed && !await proveSelfScrub()) return "rejected";\n    if (this.lifecycle.sealed) return "retained";',
       },
     ],
     note:
@@ -4226,7 +4226,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: '    this.duties.suspend("dissolved");\n',
+        find: '      seal: () => this.duties.suspend("dissolved"),\n',
         replace: "",
       },
       {
@@ -4250,7 +4250,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "    this.duties.dispose();\n",
+        find: "      dispose: () => this.duties.dispose(),\n",
         replace: "",
       },
       {

@@ -32,6 +32,7 @@ import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
 
 import { logger } from "../logger.ts";
 import { DutyScope } from "./runtime/lifecycle.ts";
+import { CommunityLifecycle } from "./runtime/community-lifecycle.ts";
 import { RekeyDecryptionCache, rekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import { metadataRelays } from "./state/metadata-relays.ts";
 import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
@@ -529,14 +530,12 @@ export class ConcordCommunity {
   readonly diagnostics$: Observable<ConcordDiagnostic>;
   private readonly rotation: RootRotation;
   private materialFailureReported = false;
-  /** Aborted once, on seal or dispose: every sync job this community runs is cancelled by it. */
-  private readonly syncLifecycle = new AbortController();
+  /** Active/sealed/disposed state, the abort signal every sync job runs under, and every service's teardown. */
+  private readonly lifecycle: CommunityLifecycle;
   private promotionQueued = false;
   private promotionAttempt?: string;
   private readonly v2PromotionAttempts = new Set<string>();
   private promotionBusy = false;
-  private disposed = false;
-  private sealed = false;
   private readonly storage: NormalizedConcordStorage;
   private startupReady: Promise<void> = Promise.resolve();
   private readonly terminalProof = new BehaviorSubject(false);
@@ -551,8 +550,12 @@ export class ConcordCommunity {
    *  subscription rather than leaving it attached to the app's source.
    *
    * @param host @internal A managing client passes the account's shared cleanup owner. A standalone community
-   *   omits it and builds its own with the same policy. */
-  constructor(options: ConcordCommunityOptions, host: { cleanup?: AccountCleanupCoordinator } = {}) {
+   *   omits it and builds its own with the same policy. A test may pass the lifecycle to observe teardown. */
+  constructor(
+    options: ConcordCommunityOptions,
+    host: { cleanup?: AccountCleanupCoordinator; lifecycle?: CommunityLifecycle } = {},
+  ) {
+    this.lifecycle = host.lifecycle ?? new CommunityLifecycle();
     const restored = options.controlVerification?.communityId === options.material.community_id
       ? options.controlVerification
       : undefined;
@@ -580,13 +583,13 @@ export class ConcordCommunity {
     this.media = communityMedia(
       this.mediaResolver,
       (kind) => this.state$.value.metadata?.[kind],
-      () => !this.disposed && !this.cleanupCoordinator.blocked(this.communityId),
+      () => !this.lifecycle.disposed && !this.cleanupCoordinator.blocked(this.communityId),
     );
     this.signer = options.signer;
     this.pubkey = options.pubkey;
     const decryptions = options[rekeyDecryptionCache] ??
       (this.ownedRekeyDecryptions = new RekeyDecryptionCache(this.signer, this.pubkey));
-    this.rekeySigner = decryptions.reader(() => !this.disposed && !this.sealed);
+    this.rekeySigner = decryptions.reader(() => this.lifecycle.active);
     this.pool = options.pool;
     // Phase 17 RESID-01 supersedes Phase 15 WR-02's clear-on-recovery reading:
     // per-relay AUTH failures stay on the operation and structured `:auth`
@@ -621,7 +624,7 @@ export class ConcordCommunity {
       },
       logger: this.syncLog,
       decodeLogger: this.decodeLog,
-      signal: this.syncLifecycle.signal,
+      signal: this.lifecycle.signal,
     };
     this.planeIngress = { route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire) };
     this.currentSync = new CurrentSync({
@@ -670,7 +673,7 @@ export class ConcordCommunity {
         publish: async (decoded, relays) => {
           const wire = this.authority.controlRows.find(({ wrapId }) => wrapId === decoded.wrapId)?.wrap ??
             this.eventStore.getEvent(decoded.wrapId);
-          if (!wire || this.disposed || this.sealed) return;
+          if (!wire || !this.lifecycle.active) return;
           await reportUnacknowledgedPublish(
             "relay-migration",
             this.publisher.sendUnchanged(relays, wire),
@@ -698,12 +701,12 @@ export class ConcordCommunity {
       sharedSyncScheduler(this.eventStore),
       () => this.ingressContext(),
       (author, batch, error) => {
-        if (this.disposed) return;
+        if (this.lifecycle.disposed) return;
         this.currentSync.recordCoverage(author, "history", batch, error, this.dataPlane(author)?.epoch);
       },
       (author, info) => {
         const current = this.dataPlane(author);
-        return !this.disposed && !this.sealed && current?.type === info.type &&
+        return this.lifecycle.active && current?.type === info.type &&
           current.channelId === info.channelId && current.epoch === info.epoch &&
           current.retiredAt === info.retiredAt && current.beforeMs === info.beforeMs &&
           current.writerEpoch === info.writerEpoch && current.readAddress === info.readAddress;
@@ -716,7 +719,7 @@ export class ConcordCommunity {
         info.type === "control" && decoded.wrapAuthor !== this.keys.control.pk
           ? Promise.resolve()
           : this.route(info, decoded, undefined, true, wire),
-      () => !this.disposed && !this.sealed,
+      () => this.lifecycle.active,
       (cause) => this.diagnostics.report({ stage: "storage-cleanup", error: cause }),
       undefined,
       (author, recoverable, cause) => this.currentSync.observeDataGap(author, recoverable, cause),
@@ -873,7 +876,7 @@ export class ConcordCommunity {
         shareReplay({ bufferSize: 1, refCount: true }),
       );
       const readPrivateState = () => this.state$.value;
-      const privateHostPresent = () => !this.disposed && !this.sealed;
+      const privateHostPresent = () => this.lifecycle.active;
       const privateHostRotationReady = () =>
         privateHostPresent() && this.authorityStorageReady && !this.currentSync.authorityPending;
       const privateHostLive = () => this.authorityPhase() === "live";
@@ -1045,8 +1048,8 @@ export class ConcordCommunity {
         scheduler: sharedSyncScheduler(this.eventStore),
       });
       const writerLifecycle = () => ({
-        disposed: this.disposed,
-        sealed: this.sealed,
+        disposed: this.lifecycle.disposed,
+        sealed: this.lifecycle.sealed,
         hydrated: this.authorityStorageReady,
         terminalProved: this.terminalProved,
       });
@@ -1188,7 +1191,7 @@ export class ConcordCommunity {
           finishWriter: (channel, assertCurrent) => this.writers.finishRootWriter(channel, assertCurrent),
           ingestRepair: (id, wrap) => this.privateChannelHost.get(id)?.ingest(wrap),
           retainSnapshot: async (material, wraps) => {
-            const current = () => !this.disposed && !this.sealed && sameMaterialCoordinate(material, this.material);
+            const current = () => this.lifecycle.active && sameMaterialCoordinate(material, this.material);
             const keys = deriveBaseKeys(material);
             const info = keys.planes.get(keys.guestbook.pk)!;
             for (const wrap of wraps) {
@@ -1204,9 +1207,9 @@ export class ConcordCommunity {
             if (!sameMaterialCoordinate(material, this.material)) return;
             const rootId = controlPairScope(material);
             const stage = this.partition(`guestbook@${material.root_epoch}`).then(async (partition) => {
-              if (!sameMaterialCoordinate(material, this.material) || this.disposed || this.sealed) return;
+              if (!sameMaterialCoordinate(material, this.material) || !this.lifecycle.active) return;
               await partition.setCheckpoint(`snapshot-base:${rootId}`, identity);
-              if (!sameMaterialCoordinate(material, this.material) || this.disposed || this.sealed) return;
+              if (!sameMaterialCoordinate(material, this.material) || !this.lifecycle.active) return;
               this.snapshotBase = { rootId, identity };
               this.notifyCoverage();
             });
@@ -1288,7 +1291,7 @@ export class ConcordCommunity {
           material: this.material,
           state: this.authority.current.state,
           live: this.authorityPhase() === "live",
-          active: !this.disposed && !this.sealed,
+          active: this.lifecycle.active,
           settled: this.settledControlVerification,
           floorRevision: this.settledControlRevision,
           unresolved: this.unresolvedRestoredFloors.size > 0,
@@ -1306,7 +1309,7 @@ export class ConcordCommunity {
         snapshot: () => ({
           keys: this.keys,
           state: this.authority.current.state,
-          live: this.phase$.value === "live" && this.terminalProved && !this.disposed && !this.sealed,
+          live: this.phase$.value === "live" && this.terminalProved && this.lifecycle.active,
           pending: this.currentSync.authorityPending,
           predecessors: this.currentSync.predecessors,
         }),
@@ -1365,13 +1368,14 @@ export class ConcordCommunity {
       );
       const cleanup = this.cleanupCoordinator;
       this.startupReady = cleanup.waitForCleanup(this.communityId);
+      const lifecycle = this.lifecycle;
       this.terminalReady = (async () => {
         await this.startupReady;
         await Promise.all([this.restoreDissolution(), privateChannelHost.restoreWriteProofs()]);
-        if (!this.disposed && !this.sealed) this.terminalProof.next(true);
+        if (lifecycle.active) this.terminalProof.next(true);
       })();
       void this.startupReady.then(async () => {
-        if (this.disposed) return;
+        if (this.lifecycle.disposed) return;
         this.ledger.committed$.pipe(
           map(({ material }) =>
             canonicalJson([
@@ -1389,7 +1393,7 @@ export class ConcordCommunity {
       }).catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error }));
       void this.terminalReady.catch((cause) => this.failRotation(cause));
       this.transportSub = this.relays$.subscribe(() => {
-        if (!this.disposed && !this.sealed) {
+        if (this.lifecycle.active) {
           this.currentSync.refresh();
           this.history.start();
           this.refreshMembershipArchives();
@@ -1404,6 +1408,7 @@ export class ConcordCommunity {
         filter((relays): relays is string[] => relays !== undefined),
         takeUntil(this.disposed$),
       ).subscribe((relays) => this.currentSync.adoptMetadataRelays(relays));
+      this.ownTeardown();
     } catch (err) {
       this.extras.dispose();
       throw err;
@@ -1438,7 +1443,7 @@ export class ConcordCommunity {
     const result = await this.ledger.propose({
       initial,
       validate: ({ material }: MaterialSnapshot<{ install: (material: JoinMaterial) => void }>) =>
-        !this.disposed && !this.sealed && (options.validate?.(material) ?? true),
+        this.lifecycle.active && (options.validate?.(material) ?? true),
       reconcile: ({ material: held }) => {
         const material = reconcile(held);
         if (!material) return undefined;
@@ -1493,7 +1498,7 @@ export class ConcordCommunity {
     const material = fields.map((field) => current[field]);
     const check = () => {
       this.assertAuthorityEffect();
-      if (this.disposed || this.sealed || fields.some((field, index) => this.material[field] !== material[index])) {
+      if (!this.lifecycle.active || fields.some((field, index) => this.material[field] !== material[index])) {
         throw new Error("control root delivery material changed during preparation");
       }
     };
@@ -1571,7 +1576,7 @@ export class ConcordCommunity {
 
   /** @internal Refresh observations after the owning client's shared cleanup attempt. */
   resumeAfterStorageCleanup(): void {
-    if (!this.disposed) {
+    if (!this.lifecycle.disposed) {
       this.privateChannelHost.resumeAfterCleanup();
     }
   }
@@ -1588,7 +1593,7 @@ export class ConcordCommunity {
     return channelMedia(this.mediaResolver, () => {
       const channel = this.state$.value.channels.find((c) => c.channel_id === channelId);
       if (
-        this.disposed || !channel || channel.deleted ||
+        this.lifecycle.disposed || !channel || channel.deleted ||
         this.cleanupCoordinator.blocked(this.communityId, channel.private ? channelId : undefined) ||
         (channel.private && !hasChannelKey(this.material, channelId))
       ) return undefined;
@@ -1709,7 +1714,7 @@ export class ConcordCommunity {
       for (const id of ids) {
         for (const partition of ["control", CORRECTION_CONTROL_PARTITION]) {
           const result = await this.envelopes.envelopes({ rumorId: id }, { partition, sources }, { limit: 1 });
-          if (this.disposed || this.sealed || this.material !== material) return;
+          if (!this.lifecycle.active || this.material !== material) return;
           if (result.rows.length) {
             proven.push(id);
             break;
@@ -1718,7 +1723,7 @@ export class ConcordCommunity {
       }
       if (this.qualifyRestoredFloors(proven)) this.authority.refresh();
     })().catch((error) => {
-      if (!this.disposed && !this.sealed) this.syncLog("scoped Control floor restoration unavailable: %O", error);
+      if (this.lifecycle.active) this.syncLog("scoped Control floor restoration unavailable: %O", error);
     });
   }
 
@@ -1742,7 +1747,7 @@ export class ConcordCommunity {
    * Resolves with current reads established, while other relays may still be reconciling.
    * Inspect syncCoverage$ for finite data coverage, and can$ for authority-dependent actions. */
   async start(): Promise<void> {
-    if (this.disposed || this.sealed) return;
+    if (!this.lifecycle.active) return;
     await this.currentSync.start();
   }
 
@@ -1796,13 +1801,13 @@ export class ConcordCommunity {
   }
 
   private refreshMembershipActivity(name: string): void {
-    if (this.disposed || this.sealed || this.dirtyMembershipActivity.size >= 512) return;
+    if (!this.lifecycle.active || this.dirtyMembershipActivity.size >= 512) return;
     this.dirtyMembershipActivity.add(name);
     this.pumpMembershipActivity();
   }
 
   private pumpMembershipActivity(): void {
-    if (this.disposed || this.sealed) return;
+    if (!this.lifecycle.active) return;
     const current = new Set(this.membershipActivityPartitions(this.material));
     for (const name of this.dirtyMembershipActivity) {
       if (this.membershipReplays.size >= 6) break;
@@ -1824,14 +1829,14 @@ export class ConcordCommunity {
     const partition = await this.partition(`guestbook@${material.root_epoch}`);
     const identity = await partition.checkpoint<SnapshotIdentity>(`snapshot-base:${rootId}`);
     if (
-      !this.disposed && sameMaterialCoordinate(material, this.material) && identity &&
+      !this.lifecycle.disposed && sameMaterialCoordinate(material, this.material) && identity &&
       /^[0-9a-f]{64}$/.test(identity.id) && Number.isSafeInteger(identity.ms) &&
       Number.isSafeInteger(identity.parts) && identity.parts > 0
     ) this.snapshotBase = { rootId, identity };
   }
 
   private refreshMembershipArchives(): void {
-    if (this.disposed || this.sealed || this.authorityPhase() !== "live") return;
+    if (!this.lifecycle.active || this.authorityPhase() !== "live") return;
     const material = this.material;
     const relays = this.transport().slice().sort();
     for (const ancestor of explicitAncestors(material)) {
@@ -1843,10 +1848,10 @@ export class ConcordCommunity {
       const work = (async () => {
         const partition = await this.partition(`guestbook@${ancestor.root_epoch}`);
         const plane = base.planes.get(author)!;
-        if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) return;
+        if (!this.lifecycle.active || !sameMaterialCoordinate(material, this.material)) return;
         // Held signed departures are useful independent of relay catch-up.
         await this.membership.replay(partition, "guestbook");
-        if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) return;
+        if (!this.lifecycle.active || !sameMaterialCoordinate(material, this.material)) return;
         if (this.historySync === "off") return;
         const routes = new Map([[author, plane]]);
         try {
@@ -1855,10 +1860,10 @@ export class ConcordCommunity {
           if (this.syncCoverage$.value.get(author)?.state !== "error") throw error;
         }
         if (
-          !this.disposed && !this.sealed && sameMaterialCoordinate(material, this.material) &&
+          this.lifecycle.active && sameMaterialCoordinate(material, this.material) &&
           this.syncCoverage$.value.get(author)?.state === "error"
         ) await this.readHistory([author], routes);
-        if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) return;
+        if (!this.lifecycle.active || !sameMaterialCoordinate(material, this.material)) return;
         await this.membership.replay(partition, "guestbook");
         this.notifyCoverage();
       })();
@@ -1881,7 +1886,7 @@ export class ConcordCommunity {
     fastOwner: boolean,
   ): Promise<"adopted" | "settled" | "retry" | "stop"> {
     await this.terminalReady;
-    if (this.disposed || this.sealed || epoch.transition === "dissolved") return "stop";
+    if (!this.lifecycle.active || epoch.transition === "dissolved") return "stop";
     this.controlVerification = mergeControlVerification(
       epoch.controlVerification ?? this.controlVerification,
       this.qualifiedRestoredVerification,
@@ -1952,7 +1957,7 @@ export class ConcordCommunity {
   }
 
   private refreshChannelRetention(channelId: string): void {
-    if (this.disposed || this.sealed) return;
+    if (!this.lifecycle.active) return;
     for (const name of ["channels", `channel:${channelId}`]) {
       const handle = this.channelLeases.get(name);
       if (handle) this.channelAccess.refresh(channelId, handle.lease);
@@ -1960,7 +1965,7 @@ export class ConcordCommunity {
   }
 
   private installChannelCutoffs(): void {
-    if (!this.disposed && !this.sealed) {
+    if (this.lifecycle.active) {
       // Fence work planned from a newly retired source before the refresh below re-reads cutoff-filtered inputs.
       this.sourceRetirements.install(
         this.history.channelCutoffRevision(),
@@ -1969,7 +1974,7 @@ export class ConcordCommunity {
       );
     }
     this.refreshWriterTakeBack();
-    if (this.disposed || this.sealed) return;
+    if (!this.lifecycle.active) return;
     const revision = this.history.channelCutoffRevision();
     if (this.cutoffRevision === revision) return;
     this.cutoffRevision = revision;
@@ -1977,7 +1982,7 @@ export class ConcordCommunity {
     this.cutoffRead?.abort();
     if (this.cutoffWork) return;
     const work = Promise.resolve().then(async () => {
-      while (this.cutoffRequested && !this.disposed && !this.sealed) {
+      while (this.cutoffRequested && this.lifecycle.active) {
         this.cutoffRequested = false;
         const material = this.material;
         const revision = this.cutoffRevision;
@@ -1986,9 +1991,9 @@ export class ConcordCommunity {
         );
         if (!Number.isSafeInteger(minMs)) continue;
         const controller = this.cutoffRead = new AbortController();
-        const signal = AbortSignal.any([controller.signal, this.syncLifecycle.signal]);
+        const signal = AbortSignal.any([controller.signal, this.lifecycle.signal]);
         const current = () =>
-          !this.disposed && !this.sealed && this.cutoffRevision === revision &&
+          this.lifecycle.active && this.cutoffRevision === revision &&
           sameMaterialCoordinate(this.material, material) &&
           (this.material.held_roots === material.held_roots ||
             this.history.channelCutoffRevision(this.material) === revision);
@@ -2015,7 +2020,7 @@ export class ConcordCommunity {
     const settled = () => {
       this.pendingRouteWrites.delete(work);
       this.cutoffWork = undefined;
-      if (this.cutoffRequested && !this.disposed && !this.sealed) {
+      if (this.cutoffRequested && this.lifecycle.active) {
         this.cutoffRevision = undefined;
         this.installChannelCutoffs();
       }
@@ -2034,7 +2039,7 @@ export class ConcordCommunity {
     // A finite dependency attempt is not an implicit unbounded historical walk.
     // Unresolved evidence remains parked and cannot authorize a transition.
     for (const held of roots.slice(0, 32)) {
-      if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) break;
+      if (!this.lifecycle.active || !sameMaterialCoordinate(material, this.material)) break;
       if (
         roots.some((other) =>
           other.epoch === held.epoch && other.key === held.key && other.control_pk !== held.control_pk
@@ -2056,7 +2061,7 @@ export class ConcordCommunity {
         const context = {
           ...this.syncTransport,
           signers,
-          signal: coordinateSignal(this.material$, material, AbortSignal.any([this.syncLifecycle.signal, read.signal])),
+          signal: coordinateSignal(this.material$, material, AbortSignal.any([this.lifecycle.signal, read.signal])),
         };
         await streamControlDependencies(
           context,
@@ -2083,7 +2088,7 @@ export class ConcordCommunity {
   }
 
   private assertActive(allowWhileReading = false): void {
-    if (this.disposed || this.sealed) throw new Error(this.sealed ? "community dissolved" : "community disposed");
+    this.lifecycle.assertActive();
     if (
       this.currentSync.authorityPending && (this.currentSync.projection || this.state$.value.everyone) &&
       !allowWhileReading
@@ -2110,7 +2115,7 @@ export class ConcordCommunity {
     const partition = await this.partition("dissolved");
     const plane = this.keys.planes.get(this.keys.dissolved.pk)!;
     let cursor: string | undefined;
-    for (let page = 0; page < 8 && !this.disposed; page++) {
+    for (let page = 0; page < 8 && !this.lifecycle.disposed; page++) {
       const result = await partition.envelopes({ wrapAddress: this.keys.dissolved.pk }, { limit: 16, cursor });
       for (const row of result.rows) {
         const decoded = decodeReceivedWrap(row.wrap, plane);
@@ -2122,7 +2127,9 @@ export class ConcordCommunity {
       cursor = result.cursor;
       if (!cursor) return;
     }
-    if (cursor && !this.disposed) throw new Error("stored dissolution verification exceeded its replay budget");
+    if (cursor && !this.lifecycle.disposed) {
+      throw new Error("stored dissolution verification exceeded its replay budget");
+    }
   }
 
   /** Correction proofs supply their exact opening material; never relabel them against the held tip. */
@@ -2148,62 +2155,68 @@ export class ConcordCommunity {
 
   /** CORD-02 §9: keep held stores readable while stopping every active transport. */
   private sealCommunity(): void {
-    if (this.sealed) return;
-    this.sealed = true;
-    this.signals.dispose();
-    this.writers.dispose();
-    this.refounding.dispose();
-    this.ownedRekeyDecryptions?.dispose();
-    this.duties.suspend("dissolved");
-    this.currentSync.seal();
-    this.syncLifecycle.abort();
-    this.history.dispose();
-    this.dataSync.cancel();
-    this.liveReceive.cancel();
-    this.rotation?.dispose();
-    this.privateChannelHost.seal();
-    this.authority.seal();
+    this.lifecycle.seal();
   }
 
   /** Tears the community down: subscriptions, private-channel sub-engines and plane stores.
    *  Not restartable — the client builds a fresh engine on rejoin. */
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.guestbookRetention.dispose();
-    this.publisher.dispose();
-    this.ledger.dispose();
-    this.ingress.dispose();
-    this.signals.dispose();
-    this.writers.dispose();
-    this.authority.dispose();
-    this.terminalProof.complete();
-    this.envelopes.dispose();
-    this.channelAccess.dispose();
-    this.membership.dispose();
-    this.ownedRekeyDecryptions?.dispose();
-    this.mediaResolver.dispose();
-    this.disposedSignal.next();
-    this.disposedSignal.complete();
-    for (const channel of this.channelHandles.values()) channel.dispose();
-    this.channelHandles.clear();
-    this.channelProjections.clear();
-    this.refounding.dispose();
-    this.history.dispose();
-    this.dataSync.cancel();
-    this.liveReceive.cancel();
-    this.pinning.dispose();
-    this.sourceRetirements.dispose();
-    this.banlist.dispose();
-    this.duties.dispose();
-    this.syncLifecycle.abort();
-    this.currentSync.dispose();
-    this.transportSub.unsubscribe();
-    this.extras.dispose();
-    this.rotation.dispose();
-    this.rotationDiagnostics.complete();
-    this.diagnostics.complete();
-    this.privateChannelHost.dispose();
+    this.lifecycle.dispose();
+  }
+
+  /** Every service registers its seal and dispose teardown once; {@link CommunityLifecycle} fixes the order. */
+  private ownTeardown(): void {
+    const own = this.lifecycle.own.bind(this.lifecycle);
+    own("guestbook-retention", { dispose: () => this.guestbookRetention.dispose() });
+    own("publisher", { dispose: () => this.publisher.dispose() });
+    own("ledger", { dispose: () => this.ledger.dispose() });
+    own("ingress", { dispose: () => this.ingress.dispose() });
+    own("signals", { seal: () => this.signals.dispose(), dispose: () => this.signals.dispose() });
+    own("writers", { seal: () => this.writers.dispose(), dispose: () => this.writers.dispose() });
+    own("authority", { seal: () => this.authority.seal(), dispose: () => this.authority.dispose() });
+    own("terminal-proof", { dispose: () => this.terminalProof.complete() });
+    own("envelopes", { dispose: () => this.envelopes.dispose() });
+    own("channel-access", { dispose: () => this.channelAccess.dispose() });
+    own("membership", { dispose: () => this.membership.dispose() });
+    own("rekey-decryptions", {
+      seal: () => this.ownedRekeyDecryptions?.dispose(),
+      dispose: () => this.ownedRekeyDecryptions?.dispose(),
+    });
+    own("media", { dispose: () => this.mediaResolver.dispose() });
+    own("disposed", {
+      dispose: () => {
+        this.disposedSignal.next();
+        this.disposedSignal.complete();
+      },
+    });
+    own("channel-handles", {
+      dispose: () => {
+        for (const channel of this.channelHandles.values()) channel.dispose();
+        this.channelHandles.clear();
+        this.channelProjections.clear();
+      },
+    });
+    own("refounding", { seal: () => this.refounding.dispose(), dispose: () => this.refounding.dispose() });
+    own("history", { seal: () => this.history.dispose(), dispose: () => this.history.dispose() });
+    own("data-sync", { seal: () => this.dataSync.cancel(), dispose: () => this.dataSync.cancel() });
+    own("live-receive", { seal: () => this.liveReceive.cancel(), dispose: () => this.liveReceive.cancel() });
+    own("pins", { dispose: () => this.pinning.dispose() });
+    own("source-retirements", { dispose: () => this.sourceRetirements.dispose() });
+    own("banlist", { dispose: () => this.banlist.dispose() });
+    own("duties", {
+      seal: () => this.duties.suspend("dissolved"),
+      dispose: () => this.duties.dispose(),
+    });
+    own("current-sync", { seal: () => this.currentSync.seal(), dispose: () => this.currentSync.dispose() });
+    own("transport", { dispose: () => this.transportSub.unsubscribe() });
+    own("extras", { dispose: () => this.extras.dispose() });
+    own("rotation", { seal: () => this.rotation?.dispose(), dispose: () => this.rotation.dispose() });
+    own("rotation-diagnostics", { dispose: () => this.rotationDiagnostics.complete() });
+    own("diagnostics", { dispose: () => this.diagnostics.complete() });
+    own("private-channels", {
+      seal: () => this.privateChannelHost.seal(),
+      dispose: () => this.privateChannelHost.dispose(),
+    });
   }
 
   /** Wait for accepted work to settle by an absolute Unix-ms deadline. */
@@ -2254,7 +2267,7 @@ export class ConcordCommunity {
       ];
       if (operationIds.length) return { status: "incomplete", operationIds };
       if (
-        this.disposed &&
+        this.lifecycle.disposed &&
         !await Promise.race([this.envelopeDatabase.close().then(() => true), deadline.then(() => false)])
       ) {
         return { status: "incomplete", operationIds: ["envelope-database-close"] };
@@ -2309,13 +2322,13 @@ export class ConcordCommunity {
     const book = this.membershipBook(material);
     const partition = await this.partition(`guestbook@${material.root_epoch}`);
     const page = await partition.page(filters, { limit: 256 }, { source: book.source, order: "protocol" });
-    if (!sameMaterialCoordinate(material, this.material) || this.disposed) return [];
+    if (!sameMaterialCoordinate(material, this.material) || this.lifecycle.disposed) return [];
     return page.rows;
   }
 
   /** Obtain the stable handle for a currently listed channel, without starting network work. */
   getChannel(channelId: string): ConcordChannel | undefined {
-    if (this.disposed || !this.state$.value.channels.some((channel) => channel.channel_id === channelId)) {
+    if (this.lifecycle.disposed || !this.state$.value.channels.some((channel) => channel.channel_id === channelId)) {
       return undefined;
     }
     let channel = this.channelHandles.get(channelId);
@@ -2454,7 +2467,7 @@ export class ConcordCommunity {
 
   /** Subscribe engines to their projection or proof boundary, not to material installation callbacks. */
   private bindAuthority(onMaterialInstalled?: (material: JoinMaterial) => void): void {
-    const active = () => !this.disposed && !this.sealed;
+    const active = () => this.lifecycle.active;
     const projection$ = this.state$.pipe(filter(active), takeUntil(this.disposed$));
     const evidence$ = this.authority.evidence$.pipe(filter(active));
     const settledEvidence$ = evidence$.pipe(filter(() => this.authority.hydrated));
@@ -2538,7 +2551,7 @@ export class ConcordCommunity {
   /** CORD-04 §3: only the selected authenticated own Grant is used; see {@link selectPromotionCandidate}. */
   private promotionCandidate(): PromotionCandidate | undefined {
     if (
-      this.disposed || this.sealed || this.authorityPhase() !== "live" || this.keys.control.signing ||
+      !this.lifecycle.active || this.authorityPhase() !== "live" || this.keys.control.signing ||
       !this.signer.nip44
     ) return;
     if (this.state$.value.everyone) {
@@ -2551,11 +2564,11 @@ export class ConcordCommunity {
   /** Coalesce synchronous fold notifications and isolate untrusted deliveries
    * from fatal sync/rotation state. An eligible edition is attempted once. */
   private schedulePromotion(): void {
-    if (this.disposed || this.sealed || this.authorityPhase() !== "live" || this.promotionQueued) return;
+    if (!this.lifecycle.active || this.authorityPhase() !== "live" || this.promotionQueued) return;
     this.promotionQueued = true;
     queueMicrotask(() => {
       this.promotionQueued = false;
-      if (this.disposed) return;
+      if (this.lifecycle.disposed) return;
       const candidate = this.promotionCandidate();
       if (!candidate) {
         this.promotionAttempt = undefined;
@@ -2693,7 +2706,7 @@ export class ConcordCommunity {
     const rejectEcho = (reason: string) => {
       if (local) throw new Error(`local publication could not be retained: ${reason}`);
     };
-    if (this.disposed) return rejectEcho("community disposed");
+    if (this.lifecycle.disposed) return rejectEcho("community disposed");
     const decode = createReceiveDecoder();
     const info = this.readablePlane(event.pubkey);
     if (!info) return rejectEcho("read capability unavailable");
@@ -2708,13 +2721,13 @@ export class ConcordCommunity {
       this.decodeLog("dropped wrap=%s plane=%s epoch=%d", wire.id.slice(0, 8), info.type, epoch);
       return rejectEcho("envelope verification rejected");
     }
-    if (this.sealed && info.type !== "channel" && info.type !== "dissolved") {
+    if (this.lifecycle.sealed && info.type !== "channel" && info.type !== "dissolved") {
       return rejectEcho("community dissolved");
     }
     // CORD-01 / CORD-04 §1: authenticate the held plane and inner control
     // binding before retaining either layer, even with stale SDK caches.
     const canonical = info.type === "channel" ? wire : addWrap(this.eventStore, wire, info);
-    if (this.disposed) return rejectEcho("community disposed");
+    if (this.lifecycle.disposed) return rejectEcho("community disposed");
     if (!canonical || canonical.pubkey !== wire.pubkey) return rejectEcho("signed wire was rejected");
     const latest = this.readablePlane(wire.pubkey);
     const retained = latest && decode(canonical, latest);
@@ -2738,7 +2751,10 @@ export class ConcordCommunity {
     relays?: EnvelopeRelay[],
     local = false,
   ): Promise<void> {
-    if (this.pendingRouteWrites.size >= 256 || this.disposed || this.cleanupCoordinator.blocked(this.communityId)) {
+    if (
+      this.pendingRouteWrites.size >= 256 || this.lifecycle.disposed ||
+      this.cleanupCoordinator.blocked(this.communityId)
+    ) {
       report?.("unclassified");
       if (local) throw new Error("local publication admission is closed or exhausted");
       return;
@@ -2747,7 +2763,7 @@ export class ConcordCommunity {
       if (!wire) return "rejected" as const;
       if (info.type === "channel") return await this.admitChannelEnvelope(wire, info, relays);
       if (!await this.retainAuthorityEnvelope(wire, info, relays)) return "rejected" as const;
-      if (this.disposed) return "unclassified" as const;
+      if (this.lifecycle.disposed) return "unclassified" as const;
       if (info.type === "channel-access") await this.writers.applyChannelAccess(info, wire);
       else if (info.type === "channel-bootstrap") await this.writers.applyChannelBootstrap(info, wire.pubkey);
       else if (info.type === "rekey") {
@@ -2807,7 +2823,7 @@ export class ConcordCommunity {
     );
     if (!input) return "rejected";
     if (input.kind === "ephemeral") {
-      if (this.disposed || this.sealed) return "rejected";
+      if (!this.lifecycle.active) return "rejected";
       const address = input.decoded.readSource?.address ?? info.readAddress ?? wire.pubkey;
       const epoch = input.decoded.readSource?.epoch ?? info.epoch;
       if (epoch === undefined) return "rejected";
@@ -2821,7 +2837,7 @@ export class ConcordCommunity {
         this.signals.offer(channelId, chat.event.rumor, () => {
           const channel = this.state$.value.channels.find((entry) => entry.channel_id === channelId);
           const current = this.keys.channels.get(channelId);
-          return !!channel && !channel.deleted && !this.disposed && !this.sealed &&
+          return !!channel && !channel.deleted && this.lifecycle.active &&
             current?.pk === address && this.channelEpoch(channelId) === epoch &&
             (!this.state$.value.everyone || ((this.channelPermissions(channelId) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n) &&
             this.channelAccess.allowsTransient(channelId, chat);
@@ -2840,16 +2856,16 @@ export class ConcordCommunity {
       beforeMs: read?.beforeMs ?? info.beforeMs,
     };
     const proveSelfScrub = () => this.pinning.isHistoricalSelfDelete(origin, input.decoded.rumor);
-    if (this.sealed && !await proveSelfScrub()) return "rejected";
+    if (this.lifecycle.sealed && !await proveSelfScrub()) return "rejected";
     const opened = await this.partition(partition);
-    if (this.disposed || (privateRead && this.privateChannelHost.fenced(channelId))) return "unclassified";
+    if (this.lifecycle.disposed || (privateRead && this.privateChannelHost.fenced(channelId))) return "unclassified";
     this.channelLeases.set(partition, opened);
     const result = await this.channelAccess.admit(
       input.envelope,
       opened.lease,
       undefined,
       input.decoded.rumor.kind === 5 &&
-        (this.sealed || this.state$.value.banlist.has(input.decoded.rumor.pubkey))
+        (this.lifecycle.sealed || this.state$.value.banlist.has(input.decoded.rumor.pubkey))
         ? proveSelfScrub
         : undefined,
     );
@@ -2980,7 +2996,7 @@ export class ConcordCommunity {
   }
 
   private async retainAuthorityEnvelope(wire: NostrEvent, info: PlaneInfo, relays?: EnvelopeRelay[]): Promise<boolean> {
-    if (this.sealed && info.type !== "dissolved") return false;
+    if (this.lifecycle.sealed && info.type !== "dissolved") return false;
     const name = info.type === "control"
       ? "control"
       : info.type === "guestbook"
@@ -3004,7 +3020,7 @@ export class ConcordCommunity {
         if (existing.has(wire.id)) target = CORRECTION_CONTROL_PARTITION;
       }
       const partition = await this.partition(target);
-      if (this.disposed) throw new Error("community disposed before authority evidence admission");
+      if (this.lifecycle.disposed) throw new Error("community disposed before authority evidence admission");
       const result = await partition.add(target === name ? input.envelope : { ...input.envelope, partition: target }, {
         priority: "authority",
       });
@@ -3019,7 +3035,7 @@ export class ConcordCommunity {
     }
     await work;
     if (
-      info.type === "guestbook" && !this.disposed && !this.sealed &&
+      info.type === "guestbook" && this.lifecycle.active &&
       this.membershipBook(this.material).address !== wire.pubkey
     ) this.membership.addGuestbook(input.envelope);
     return true;
@@ -3182,7 +3198,7 @@ export class ConcordCommunity {
   }
 
   private reconcileLive(channels: CommunityState["channels"]): void {
-    if (this.disposed || this.sealed || !this.currentSync.readReady) return;
+    if (!this.lifecycle.active || !this.currentSync.readReady) return;
     this.keyCache.advance(this.material, channels);
     this.reconcilePrivateChannels(channels, this.authorityPhase() !== "live");
     this.currentSync.refresh();
@@ -3235,7 +3251,7 @@ export class ConcordCommunity {
     let cursor: string | undefined;
     let bytes = 0;
     const records = new Map<string, DecodedEvent>();
-    for (let pages = 0; pages < 128 && !this.disposed && !this.sealed; pages++) {
+    for (let pages = 0; pages < 128 && this.lifecycle.active; pages++) {
       signal?.throwIfAborted();
       const result = await opened.envelopes({ wrapAddress: pk }, { limit: 128, cursor }, {
         planeType: "rekey",
@@ -3319,7 +3335,7 @@ export class ConcordCommunity {
     replaceLatch = false,
   ): Promise<boolean> {
     await this.terminalReady;
-    if (this.disposed || this.sealed || !sameMaterialCoordinate(initial, this.material)) return false;
+    if (!this.lifecycle.active || !sameMaterialCoordinate(initial, this.material)) return false;
     const correction = proof?.stage;
     if (proof?.preflight && !await proof.preflight()) return false;
     return await this.proposeMaterial(initial, (held) => this.reconcileMaterial(candidate.material, initial, held), {
@@ -3363,7 +3379,7 @@ export class ConcordCommunity {
   /** Moves the community into its terminal error state and stops listening. For fatal
    *  rotation failures only — routine per-candidate rejections go to `rotationDiagnostics$`. */
   private failRotation(cause: unknown): void {
-    if (this.disposed) return;
+    if (this.lifecycle.disposed) return;
     this.error.next(cause instanceof Error ? cause.message : String(cause));
     this.currentSync.fail();
   }
@@ -3371,7 +3387,7 @@ export class ConcordCommunity {
   /** Preserve committed reads and the original local failure while a candidate
    * remains retryable. Repeated failed notifications emit one bounded diagnostic. */
   private failMaterialTransition(cause: unknown): void {
-    if (this.disposed) return;
+    if (this.lifecycle.disposed) return;
     this.error.next("material transition failed");
     if (this.materialFailureReported) return;
     this.materialFailureReported = true;
@@ -3448,7 +3464,7 @@ export class ConcordCommunity {
     predecessor: ConcordKeys,
     preparation: AbortSignal,
   ): Promise<void> {
-    const signal = AbortSignal.any([preparation, this.syncLifecycle.signal]);
+    const signal = AbortSignal.any([preparation, this.lifecycle.signal]);
     const changed = () => new Error("refounding preparation changed; operation blocked");
     const current = keys.material;
     const signers = new StreamSigners();
@@ -3529,8 +3545,8 @@ export class ConcordCommunity {
     if (!standing) this.assertActive();
     const assertCurrent = () => {
       assertControl();
-      if (this.disposed) throw new Error("community disposed during publication");
-      if (this.sealed) throw new Error("community dissolved");
+      if (this.lifecycle.disposed) throw new Error("community disposed during publication");
+      if (this.lifecycle.sealed) throw new Error("community dissolved");
       // A join is self-authored and does not depend on a provisional Roster.
       if (!standing) {
         this.assertActive();
@@ -3566,7 +3582,7 @@ export class ConcordCommunity {
 
   /** Whether the logged-in user holds `perm` (and outranks `targetPosition`) — snapshot. */
   canDo(perm: bigint, targetPosition: number | string = 0xffffffff): boolean {
-    return !this.sealed && !this.disposed && !this.currentSync.authorityPending &&
+    return this.lifecycle.active && !this.currentSync.authorityPending &&
       this.admin.canDo(perm, targetPosition);
   }
 
@@ -3589,7 +3605,7 @@ export class ConcordCommunity {
   canModerate$(member: string, perm: bigint): Observable<boolean> {
     return combineLatest([this.state$, this.authorityPhase$]).pipe(
       map(([state]) =>
-        !this.currentSync.authorityPending && !this.sealed &&
+        !this.currentSync.authorityPending && !this.lifecycle.sealed &&
         member !== this.pubkey && refoundAuthority(state, perm, member)(this.pubkey)
       ),
       distinctUntilChanged(),
