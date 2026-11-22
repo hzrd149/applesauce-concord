@@ -75,7 +75,6 @@ import {
   channelGroupKey,
   channelRekeyGroupKey,
   controlKeyFor,
-  decodeControlRootDelivery,
   encodeControlRootDelivery,
   type GroupKey,
 } from "../helpers/crypto.ts";
@@ -132,11 +131,7 @@ import { LiveReceive } from "./sync/live-receive.ts";
 import type { ConcordPlaneSyncCoverage, ControlPendingEvidence } from "../types.ts";
 import type { RotationDiagnostic } from "./administration/rotation.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
-import {
-  type PromotionCandidate,
-  selectPromotionCandidate,
-  selectPromotionCandidates,
-} from "./administration/promotion.ts";
+import { PromotionScheduler } from "./administration/promotion-scheduler.ts";
 import { ConcordCommunityAdmin, ControlAdministration, type ControlOperationPorts } from "./administration/admin.ts";
 import { ControlEditionWriter, type ControlEditionWriterOptions } from "./administration/edition-writer.ts";
 import { banlistControlEvidence, CommunityBanlist } from "./administration/banlist-wiring.ts";
@@ -526,10 +521,8 @@ export class ConcordCommunity {
   private readonly lifecycle: CommunityLifecycle;
   /** The community-wide facts services read; each takes the `Pick` it needs. */
   private readonly runtime: CommunityRuntime;
-  private promotionQueued = false;
-  private promotionAttempt?: string;
-  private readonly v2PromotionAttempts = new Set<string>();
-  private promotionBusy = false;
+  /** Own-Grant promotion to the control signing key (CORD-04 §3). */
+  private readonly promotion: PromotionScheduler;
   private readonly storage: NormalizedConcordStorage;
   private startupReady: Promise<void> = Promise.resolve();
   private readonly terminalProof = new BehaviorSubject(false);
@@ -1351,6 +1344,20 @@ export class ConcordCommunity {
         this.rotation.notify();
         this.refreshWriterTakeBack();
       });
+      this.promotion = new PromotionScheduler({
+        runtime: this.runtime,
+        signer: this.signer,
+        holdsControlSigning: () => Boolean(this.keys.control.signing),
+        controlRecords: () => this.controlRecords(),
+        propose: (initial, reconcile, validate) =>
+          this.proposeMaterial(initial, reconcile, {
+            validate,
+            install: (next) => {
+              if (next.control.signing) this.signers.register([next.control.signing]);
+            },
+          }),
+        log: this.decodeLog,
+      });
       this.bindAuthority(options[materialInstalled]);
       void this.cleanupCoordinator.recover().catch((error) =>
         this.diagnostics.report({ stage: "storage-cleanup", error })
@@ -1864,7 +1871,7 @@ export class ConcordCommunity {
     this.expiry.live();
     this.reconcileLive(this.state$.value.channels);
     this.refreshWriterTakeBack();
-    this.schedulePromotion();
+    this.promotion.schedule();
     this.rotation.notify();
     void this.history.replayLocalPredecessor().catch((cause) => this.failMaterialTransition(cause));
     for (const { channel_id } of this.state$.value.channels) {
@@ -2402,7 +2409,7 @@ export class ConcordCommunity {
     // An own Grant can already be painted before its exact Control source becomes durable.
     // Hydration-only progress intentionally does not rebuild/re-emit the folded state.
     merge(projection$, evidence$.pipe(filter(() => this.authority.controlEvidenceReady)))
-      .subscribe(() => this.schedulePromotion());
+      .subscribe(() => this.promotion.schedule());
     projection$.pipe(filter(() => this.authorityPhase() === "live")).subscribe(() => {
       this.rotation.viewChanged();
       this.history.start();
@@ -2425,73 +2432,6 @@ export class ConcordCommunity {
       operational$: combineLatest([this.currentSync.authoritative$, this.terminalProof]).pipe(
         map(([sync, terminal]) => sync && terminal),
       ),
-    });
-  }
-
-  /** CORD-04 §3: only the selected authenticated own Grant is used; see {@link selectPromotionCandidate}. */
-  private promotionCandidate(): PromotionCandidate | undefined {
-    if (
-      !this.lifecycle.active || this.authorityPhase() !== "live" || this.keys.control.signing ||
-      !this.signer.nip44
-    ) return;
-    if (this.state$.value.everyone) {
-      return selectPromotionCandidates(this.material, this.pubkey, this.controlRecords())
-        .find((candidate) => !this.v2PromotionAttempts.has(candidate.identity));
-    }
-    return selectPromotionCandidate(this.state$.value, this.material, this.pubkey);
-  }
-
-  /** Coalesce synchronous fold notifications and isolate untrusted deliveries
-   * from fatal sync/rotation state. An eligible edition is attempted once. */
-  private schedulePromotion(): void {
-    if (!this.lifecycle.active || this.authorityPhase() !== "live" || this.promotionQueued) return;
-    this.promotionQueued = true;
-    queueMicrotask(() => {
-      this.promotionQueued = false;
-      if (this.lifecycle.disposed) return;
-      const candidate = this.promotionCandidate();
-      if (!candidate) {
-        this.promotionAttempt = undefined;
-        return;
-      }
-      if (candidate.identity === this.promotionAttempt || this.promotionBusy) return;
-      this.promotionAttempt = candidate.identity;
-      this.promotionBusy = true;
-      void this.adoptPromotion(candidate).catch(() => {
-        this.decodeLog(
-          "own Grant promotion rejected author=%s epoch=%d",
-          candidate.author.slice(0, 8),
-          candidate.material.root_epoch,
-        );
-      }).finally(() => {
-        if (this.state$.value.everyone) {
-          this.v2PromotionAttempts.add(candidate.identity);
-          if (this.v2PromotionAttempts.size > 512) {
-            this.v2PromotionAttempts.delete(this.v2PromotionAttempts.keys().next().value!);
-          }
-        }
-        this.promotionBusy = false;
-        this.schedulePromotion();
-      });
-    });
-  }
-
-  /** Validate pairwise material and commit it under the existing transition
-   * lane. Recheck current identity after every await, including durable save. */
-  private async adoptPromotion(candidate: PromotionCandidate): Promise<void> {
-    const plain = await this.signer.nip44!.decrypt(candidate.author, candidate.wrap);
-    if (this.promotionCandidate()?.identity !== candidate.identity) return;
-    const delivery = decodeControlRootDelivery(plain);
-    if (!delivery || delivery.epoch !== candidate.material.root_epoch) return;
-    // CORD-02 §5: validate the delivered root against the exact current pair.
-    await this.proposeMaterial(candidate.material, (held) => {
-      const next = { ...held, control_root: bytesToHex(delivery.controlRoot) };
-      return deriveConcordKeys(next, []).control.signing ? next : undefined;
-    }, {
-      validate: () => this.promotionCandidate()?.identity === candidate.identity,
-      install: (next) => {
-        if (next.control.signing) this.signers.register([next.control.signing]);
-      },
     });
   }
 
