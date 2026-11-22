@@ -1266,13 +1266,9 @@ export class ConcordCommunity {
       });
       this.installChannelCutoffs();
       this.rotation = new RootRotation({
-        snapshot: () => ({
-          keys: this.keys,
-          state: this.authority.current.state,
-          live: this.phase$.value === "live" && this.terminalProved && this.lifecycle.active,
-          pending: this.currentSync.authorityPending,
-          predecessors: this.currentSync.predecessors,
-        }),
+        runtime: this.runtime,
+        keys: () => this.keys,
+        predecessors: () => this.currentSync.predecessors,
         diagnostics: this.rotationDiagnosticSink,
         readEvidence: (keys, limit, signal) => this.durableRekeys(keys, limit, signal),
         admittedEvidence: (keys) => this.admittedRekeys(keys),

@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { rotationReads } from "../src/client/__tests__/test-utils.ts";
 import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { EventStore } from "applesauce-core";
@@ -227,7 +228,7 @@ for (const change of ["demotion", "keep evidence"] as const) {
     let pending: Promise<boolean> | undefined;
     let state = f.state;
     const rotation = new RootRotation({
-      snapshot: () => ({ keys: f.keys, state, live: true, pending: false, predecessors: new Set() }),
+      ...rotationReads(() => ({ keys: f.keys, state, live: true, pending: false, predecessors: new Set() })),
       readEvidence: async () => {
         if (++reads === 2) {
           entered.resolve();

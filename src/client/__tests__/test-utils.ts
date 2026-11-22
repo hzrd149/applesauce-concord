@@ -14,6 +14,7 @@ import { CommunityLifecycle } from "../runtime/community-lifecycle.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import type { ConcordCommunityView } from "../state/authority.ts";
+import type { RootRotationOptions, RootRotationView } from "../sync/root-rotation.ts";
 import type { CommunityState, ConcordSyncPhase } from "../../types.ts";
 
 /** A promise with its settle functions exposed. */
@@ -371,5 +372,28 @@ export function testRuntime(
     assertActive: () => lifecycle.assertActive(),
     assertEffect: () => {},
     ...overrides,
+  };
+}
+
+/** RootRotation's runtime reads backed by one view getter, so a test moves keys, state or liveness in place. */
+export function rotationReads(view: () => RootRotationView): Pick<
+  RootRotationOptions,
+  "runtime" | "keys" | "predecessors"
+> {
+  const phase = valueStream((): ConcordSyncPhase => view().live ? "live" : "syncing", NEVER);
+  return {
+    runtime: {
+      authority: {
+        get current() {
+          return { state: view().state };
+        },
+      } as unknown as RootRotationOptions["runtime"]["authority"],
+      phase,
+      terminalProved: valueStream(() => true, NEVER),
+      lifecycle: { active: true } as RootRotationOptions["runtime"]["lifecycle"],
+      authorityPending: () => view().pending,
+    },
+    keys: () => view().keys,
+    predecessors: () => view().predecessors,
   };
 }

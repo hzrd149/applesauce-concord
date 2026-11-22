@@ -22,6 +22,7 @@ import {
   PERM,
 } from "../../types.ts";
 import { type RotationDiagnostic, shouldAdoptRotation } from "../administration/rotation.ts";
+import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import { sharedSyncScheduler } from "./budget.ts";
 import { acceptedPredecessor } from "./capabilities.ts";
 import { type HistoryProofEvidence, sameHistoryAuthority } from "./history-proof.ts";
@@ -48,6 +49,13 @@ export interface RootRotationProof {
   stage?: RootCorrectionStage;
 }
 
+/** The community facts root rotation reads; each read composes one {@link RootRotationView}. */
+export type RootRotationRuntime = Pick<
+  CommunityRuntime,
+  "authority" | "phase" | "terminalProved" | "lifecycle" | "authorityPending"
+>;
+
+/** One coherent read of the accepted keys, Control and sync progress. */
 export interface RootRotationView {
   keys: ConcordKeys;
   state: CommunityState;
@@ -57,7 +65,11 @@ export interface RootRotationView {
 }
 
 export interface RootRotationOptions {
-  snapshot: () => RootRotationView;
+  runtime: RootRotationRuntime;
+  /** The composed key view. */
+  keys: () => ConcordKeys;
+  /** Predecessor sources the current sync attempt already acquired. */
+  predecessors: () => ReadonlySet<string>;
   changes$?: Observable<unknown>;
   /** One exact predecessor source; return up to limit (including overflow sentinel). */
   readEvidence: (
@@ -150,7 +162,18 @@ export class RootRotation {
     });
   }
 
-  keys(view: RootRotationView = this.options.snapshot()): ConcordKeys[] {
+  #snapshot(): RootRotationView {
+    const { runtime, keys, predecessors } = this.options;
+    return {
+      keys: keys(),
+      state: runtime.authority.current.state,
+      live: runtime.phase.value === "live" && runtime.terminalProved.value && runtime.lifecycle.active,
+      pending: runtime.authorityPending(),
+      predecessors: predecessors(),
+    };
+  }
+
+  keys(view: RootRotationView = this.#snapshot()): ConcordKeys[] {
     const { keys } = view;
     if (this.#predecessor?.material !== keys.material) {
       const predecessor = acceptedPredecessor(keys.material);
@@ -162,7 +185,7 @@ export class RootRotation {
   /** Subscribe this to state assertions; call notify directly for newly retained evidence or staged proof readiness. */
   viewChanged(): void {
     if (this.#abort.signal.aborted) return;
-    const view = this.options.snapshot();
+    const view = this.#snapshot();
     if (!view.live) return;
     const old = this.#lastView;
     if (
@@ -239,7 +262,7 @@ export class RootRotation {
 
   /** Give a selected startup transition the same proof checks used by the live lane. */
   startupProof(selection: Selection, fastOwner: boolean): RootRotationProof {
-    const view = this.options.snapshot();
+    const view = this.#snapshot();
     return this.#proof(view, selection, fastOwner);
   }
 
@@ -249,7 +272,7 @@ export class RootRotation {
     initial: JoinMaterial,
     signal: AbortSignal = this.#abort.signal,
   ): Promise<boolean> {
-    const view = this.options.snapshot();
+    const view = this.#snapshot();
     if (!sameMaterialCoordinate(initial, view.keys.material) || !sameMaterialCoordinate(keys.material, initial)) {
       return false;
     }
@@ -362,7 +385,7 @@ export class RootRotation {
     const admitted = this.#admittedIdentity(keys);
     return () => {
       if (!admitted || this.#abort.signal.aborted || generation !== this.#replacementRevision) return false;
-      const current = this.options.snapshot();
+      const current = this.#snapshot();
       return sameMaterialCoordinate(view.keys.material, current.keys.material) &&
         !current.state.dissolved && (ownerOnly || sameHistoryAuthority(view.state, current.state)) &&
         current.pending === view.pending &&
@@ -475,7 +498,7 @@ export class RootRotation {
   }
 
   async #evaluate(): Promise<void> {
-    const view = this.options.snapshot();
+    const view = this.#snapshot();
     if (!view.live || view.state.dissolved || !sameMaterialCoordinate(view.keys.material, view.state.material)) return;
     const candidates = this.keys(view);
     const current = this.#capture(view, candidates);
@@ -519,7 +542,7 @@ export class RootRotation {
         this.#recoverPriorControl(
           keys,
           events,
-          () => !this.#abort.signal.aborted && sameMaterialCoordinate(initial, this.options.snapshot().keys.material),
+          () => !this.#abort.signal.aborted && sameMaterialCoordinate(initial, this.#snapshot().keys.material),
         );
       }
       const outcome = ownerCorrection
@@ -645,7 +668,7 @@ export class RootRotation {
   }
 
   #recoveryKey(recovery: RootRecovery): string {
-    const material = this.options.snapshot().keys.material;
+    const material = this.#snapshot().keys.material;
     return canonicalJson([
       material.root_epoch,
       material.community_root,

@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { rotationReads } from "../../__tests__/test-utils.ts";
 import { it } from "@std/testing/bdd";
 import { PrivateKeySigner } from "applesauce-signers";
 
@@ -123,13 +124,13 @@ it("never stages an owner correction from wrong predecessor proof or a nonowner 
     let committed = 0;
     const exactRead = (keys: ConcordKeys) => keys.nextBaseRekey.key.pk === priorAuthor ? [high, rejected] : [];
     const engine = new RootRotation({
-      snapshot: () => ({
+      ...rotationReads(() => ({
         keys: accepted.next,
         state: foldControl([], accepted.next.material),
         live: true,
         pending: true,
         predecessors: new Set([priorAuthor]),
-      }),
+      })),
       readEvidence: exactRead,
       admittedEvidence: exactRead,
       controlEvidence: () => undefined, // predecessor Control remains stalled

@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { rotationReads } from "../../__tests__/test-utils.ts";
 import { it } from "@std/testing/bdd";
 import { EventStore, logger } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
@@ -50,13 +51,13 @@ it("cancels a bounded durable proof read on disposal without publishing or remov
   let cancelled = false;
   let proposed = false;
   const engine = new RootRotation({
-    snapshot: () => ({
+    ...rotationReads(() => ({
       keys,
       state: foldControl([], material),
       live: true,
       pending: false,
       predecessors: new Set(),
-    }),
+    })),
     maxEvidenceRecords: 2,
     readEvidence: (_keys, limit, signal) => {
       expect(limit).toBe(3); // One sentinel beyond the accepted record budget.
@@ -133,7 +134,7 @@ it("restores a saved root when lower signed evidence arrives mid-save, then adop
     },
   });
   const engine = new RootRotation({
-    snapshot: () => view,
+    ...rotationReads(() => view),
     readEvidence: () => records,
     admittedEvidence: () => records,
     controlEvidence: () => [],
@@ -195,7 +196,7 @@ it("coalesces ordinary membership emissions and cancels a staged adoption on dis
     predecessors: new Set(),
   };
   const engine = new RootRotation({
-    snapshot: () => view,
+    ...rotationReads(() => view),
     changes$: changes,
     readEvidence: () => {
       reads++;
@@ -254,7 +255,7 @@ it("does not rerun root selection when a durable fold rebuilds equivalent Contro
   };
   let reads = 0;
   const engine = new RootRotation({
-    snapshot: () => view,
+    ...rotationReads(() => view),
     changes$: changes,
     readEvidence: () => {
       reads++;
@@ -323,7 +324,7 @@ it("stops observing a stalled signer when exact predecessor evidence changes", a
   };
   const adopted = new Subject<string>();
   const engine = new RootRotation({
-    snapshot: () => view,
+    ...rotationReads(() => view),
     readEvidence: () => records,
     admittedEvidence: () => records,
     controlEvidence: () => [],
@@ -408,7 +409,7 @@ it("streams a recovered recipient chunk into selection before a silent relay set
   };
   const adopted = new Subject<string>();
   const engine = new RootRotation({
-    snapshot: () => view,
+    ...rotationReads(() => view),
     readEvidence: () => records,
     admittedEvidence: () => records,
     controlEvidence: () => [],
@@ -479,7 +480,7 @@ it("does not decide removal or adoption from an over-budget predecessor source",
   let removed = false;
   let commit = false;
   const engine = new RootRotation({
-    snapshot: () => view,
+    ...rotationReads(() => view),
     readEvidence: (_keys, limit) => {
       expect(limit).toBe(2);
       return [excluding, retaining]; // Exact-source bounded read returned its sentinel.
