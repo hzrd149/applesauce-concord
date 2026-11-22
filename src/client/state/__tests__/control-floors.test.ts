@@ -1,10 +1,14 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { BehaviorSubject } from "rxjs";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
+import { generateSecretKey } from "applesauce-core/helpers/keys";
+import { PrivateKeySigner } from "applesauce-signers";
+import { anchoredLegacyCommunity, createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
 import { foldControl } from "../../../helpers/control.ts";
+import { deriveConcordKeys } from "../../../helpers/keys.ts";
+import { decodeReceivedWrap } from "../../sync/receive.ts";
 import { logger } from "../../../logger.ts";
-import type { ControlVerification, JoinMaterial } from "../../../types.ts";
+import { type ControlVerification, type JoinMaterial, type VerifiedControlHead, VSK } from "../../../types.ts";
 import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
 import { asValueStream } from "../../runtime/value-stream.ts";
 import { ControlFloorTracker } from "../control-floors.ts";
@@ -100,4 +104,97 @@ describe("ControlFloorTracker", () => {
     expect(floors.unresolved).toBe(false);
     expect(counts()).toEqual({ refreshes: 0, reads: 0 });
   });
+
+  it("qualifies a restored split-branch floor only from exact, authentic evidence", async () => {
+    const f = await branchFixture();
+    const [pinned, forged, rehashed] = [...f.saved.heads.values()];
+    const restored = verification(f.saved.communityId, {
+      heads: new Map([
+        [pinned.eid, pinned],
+        // A floor whose pinned hash no longer matches its edition.
+        [forged.eid, { ...forged, hash: "00".repeat(32) }],
+        // A floor whose rumor id is not the hash of its rumor.
+        [rehashed.eid, {
+          ...rehashed,
+          edition: { ...rehashed.edition, rumor: { ...rehashed.edition.rumor, created_at: 1 } },
+        }],
+      ]),
+    });
+    const { floors } = await branchTracker(f.material, restored);
+    expect(floors.restoring).toBe(true);
+    expect(floors.verification).toBeUndefined();
+    expect(floors.qualify([forged.edition.rumor.id, rehashed.edition.rumor.id])).toBe(true);
+    expect(floors.unresolved).toBe(true);
+    expect([...floors.verification!.heads.keys()]).toEqual([]);
+    // Neither rejected floor can ever be proven; re-offering them changes nothing.
+    expect(floors.qualify([forged.edition.rumor.id, rehashed.edition.rumor.id])).toBe(false);
+    expect(floors.qualify([pinned.edition.rumor.id])).toBe(true);
+    expect([...floors.verification!.heads.keys()]).toEqual([pinned.eid]);
+    expect(floors.settled?.heads.get(pinned.eid)).toEqual(pinned);
+    expect(floors.qualify([pinned.edition.rumor.id])).toBe(false);
+    expect(floors.unresolved).toBe(true);
+  });
+
+  it("resolves every restored floor once each is proven", async () => {
+    const f = await branchFixture();
+    const { floors } = await branchTracker(f.material, f.saved);
+    expect(floors.qualify([...f.saved.heads.values()].map((head) => head.edition.rumor.id))).toBe(true);
+    expect(floors.unresolved).toBe(false);
+    expect(floors.verification!.heads).toEqual(f.saved.heads);
+  });
+
+  it("parks dependent authority while a restored floor is unresolved", async () => {
+    const f = await branchFixture();
+    const { floors } = await branchTracker(f.material, f.saved);
+    floors.qualify([]);
+    const fold = foldControl(f.decoded, f.material);
+    const [head] = fold.controlVerification!.heads.values();
+    const grant: VerifiedControlHead = { ...head, eid: "ee".repeat(32), vsk: VSK.GRANT };
+    const state = {
+      ...fold,
+      grants: new Map([["bb".repeat(32), ["role"]]]),
+      controlVerification: {
+        ...fold.controlVerification!,
+        heads: new Map([...fold.controlVerification!.heads, [grant.eid, grant]]),
+      },
+    };
+    const parked = floors.park(state);
+    expect(parked.grants).toEqual(new Map());
+    const floorEids = [...f.saved.heads.keys()];
+    expect(parked.controlVerification!.suspended).toEqual(new Set([...floorEids, grant.eid]));
+    expect(parked.controlVerification!.pending.map(({ eid, reason }) => [eid, reason])).toEqual(
+      floorEids.map((eid) => [eid, "missing-pin"]),
+    );
+    // Accepted current data is untouched.
+    expect(parked.channels).toBe(state.channels);
+    expect(parked.metadata).toBe(state.metadata);
+    floors.qualify([...f.saved.heads.values()].map((h) => h.edition.rumor.id));
+    expect(floors.park(state)).toBe(state);
+  });
 });
+
+/** Genesis Control evidence, its verification, and a material whose held root conflicts at the current epoch. */
+async function branchFixture() {
+  const owner = new PrivateKeySigner(generateSecretKey());
+  const genesis = await anchoredLegacyCommunity(owner, { name: "Branch", relays: [] });
+  const keys = deriveConcordKeys(genesis.material, []);
+  const decoded = genesis.anchor.map((wrap) => decodeReceivedWrap(wrap, keys.planes.get(wrap.pubkey)!)!);
+  const saved = foldControl(decoded, genesis.material).controlVerification!;
+  expect(saved.heads.size).toBe(3);
+  const material: JoinMaterial = {
+    ...genesis.material,
+    held_roots: [{ epoch: genesis.material.root_epoch, key: "ff".repeat(32) }],
+  };
+  return { material, decoded, saved };
+}
+
+function branchTracker(material: JoinMaterial, restored: ControlVerification) {
+  const floors = new ControlFloorTracker({
+    restored,
+    runtime: { material: asValueStream(new BehaviorSubject(material)), lifecycle: new CommunityLifecycle() },
+    envelopes: { envelopes: () => Promise.reject(new Error("unused")) },
+    authority: { refresh: () => {} },
+    log: logger,
+  });
+  return Promise.resolve({ floors });
+}

@@ -53,6 +53,8 @@ export class ControlFloorTracker {
   readonly #proven = new Set<string>();
   #unresolved = new Map<string, ControlPendingEvidence>();
   #work?: Promise<void>;
+  // Current read projections may fold before the root authority barrier settles.
+  // Only this separate snapshot can require continuity on a later root fork.
   #settled?: ControlVerification;
   #settledInput?: ControlVerification;
   #settledIdentity = "";

@@ -708,8 +708,9 @@ export interface ConcordCommunityAdminOptions extends ControlAdministrationOptio
   actions: FeatureAdministration;
   /**
    * @internal The already wired services to delegate to, so the community's services and its facade share one edition
-   * writer. Both must act as {@link ControlEditionWriterOptions.pubkey}, and `control` must write through `editions`.
-   * When omitted, the facade builds its own over these options.
+   * writer. Both must act as {@link ControlEditionWriterOptions.pubkey}, and `control` must write through `editions`;
+   * only those two are checked, so parts built from otherwise different options (state, material, publication ports)
+   * are not detected. When omitted, the facade builds its own over these options.
    */
   parts?: ConcordCommunityAdminParts;
 }
@@ -735,6 +736,8 @@ export class ConcordCommunityAdmin {
   readonly #actions: FeatureAdministration;
 
   constructor({ actions, parts, ...control }: ConcordCommunityAdminOptions) {
+    // Only the acting pubkey and the shared edition writer are validated; parts built from otherwise mismatched
+    // options (state, material, publication ports) are not detected.
     if (parts) {
       if (parts.editions.pubkey !== control.pubkey || parts.control.editions !== parts.editions) {
         throw new Error("admin parts do not match the admin options");
