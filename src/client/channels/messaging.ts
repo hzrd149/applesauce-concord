@@ -18,7 +18,7 @@ import {
   type MediaEncryption,
 } from "../../operations/channel.ts";
 import { type CommunityState, PERM, type Rumor } from "../../types.ts";
-import type { ConcordUploader, ConcordUploadProgress } from "../storage/media/uploader.ts";
+import type { ConcordUploader, ConcordUploadProgress } from "../media/uploader.ts";
 import type { PlanePublishOptions, Publisher } from "../runtime/publisher.ts";
 import { sameActionCoordinate } from "../runtime/action-authority.ts";
 import type { ControlAdministration } from "../administration/admin.ts";

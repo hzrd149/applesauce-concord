@@ -54,7 +54,7 @@ import { logger } from "../logger.ts";
 import { createUserAuthHandler } from "./runtime/auth.ts";
 import { asValueStream, type ValueStream } from "./runtime/value-stream.ts";
 import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } from "./storage/key-value/storage.ts";
-import type { ConcordUploader } from "./storage/media/uploader.ts";
+import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import { createMemoryMediaStoreFactory } from "./storage/media/memory.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
