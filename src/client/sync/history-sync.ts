@@ -12,6 +12,7 @@ import { type ConcordKeys, deriveChannelKeys, deriveConcordKeys, type PlaneInfo 
 import { parseRekeyResult, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
 import type { CommunityState, ControlVerification, DecodedEvent, JoinMaterial } from "../../types.ts";
 import { StreamSigners } from "../runtime/auth.ts";
+import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { EnvelopeChange } from "../storage/envelopes/database.ts";
 import { sourceKey } from "../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
@@ -57,7 +58,13 @@ const ADJACENT_PROOF_DEADLINE_MS = 8_000;
 const SIGNER_DEADLINE_MS = 30_000;
 const ARCHIVE_LIMIT = 64;
 
-/** A coherent view supplied by composition after the accepted material/Control install. */
+/** The community facts history reads; each read composes one coherent {@link HistoryView}. */
+export type HistoryRuntime = Pick<CommunityRuntime, "material" | "authority" | "authorityPhase" | "lifecycle">;
+
+/** The settled Control floor, owned by composition alongside the runtime. */
+export type HistoryFloors = Pick<HistoryView, "settled" | "floorRevision" | "unresolved">;
+
+/** A coherent view composed after the accepted material/Control install. */
 export interface HistoryView {
   material: JoinMaterial;
   state: CommunityState;
@@ -83,7 +90,9 @@ export interface HistorySyncOptions {
   predecessorAcquired?: (author: string) => boolean;
   signer: ISigner;
   self: string;
-  view(): HistoryView;
+  runtime: HistoryRuntime;
+  /** The settled Control floor the view pairs with. */
+  floors(): HistoryFloors;
   /** Submit staged data to the ledger with `stage.proofCurrent` as a synchronous validation predicate. */
   commit(next: ConcordKeys, initial: JoinMaterial, stage: HistoryCorrectionStage): Promise<boolean>;
   /** The current/data transport owns route admission and coverage; it must use the supplied exact descriptors. */
@@ -271,6 +280,17 @@ export class HistorySync {
     }
   }
 
+  #view(): HistoryView {
+    const { material, authority, authorityPhase, lifecycle } = this.#options.runtime;
+    return {
+      material: material.value,
+      state: authority.current.state,
+      live: authorityPhase.value === "live",
+      active: lifecycle.active,
+      ...this.#options.floors(),
+    };
+  }
+
   #durableChanged(change: EnvelopeChange): void {
     if (this.signal.aborted || change.evidenceChanged === false) return;
     const jobs = [this.#deep, this.#sibling];
@@ -327,7 +347,7 @@ export class HistorySync {
   /** Re-evaluate dependency selectors, not whole-state emissions or rolling membership. */
   start(): void {
     if (this.signal.aborted) return;
-    const view = this.#options.view();
+    const view = this.#view();
     if (!view.active) {
       cancel(this.#adjacent);
       cancel(this.#archive);
@@ -423,7 +443,7 @@ export class HistorySync {
 
   /** An observed delegated adjacent candidate may need exact predecessor Control (CORD-04 §5). */
   async recoverPredecessorControl(keys: ConcordKeys, signal: AbortSignal): Promise<boolean> {
-    const view = this.#options.view();
+    const view = this.#view();
     const prior = acceptedPredecessor(view.material);
     if (!prior || !sameHistoryPair(prior, keys.material) || !this.#active() || signal.aborted) return false;
     const job = attempt(controlPairScope(keys.material));
@@ -439,12 +459,12 @@ export class HistorySync {
 
   /** Held capabilities may support reads without constituting an accepted lineage. */
   historicalRoots(): HeldRoot[] {
-    return sortedRoots(this.#options.view().material);
+    return sortedRoots(this.#view().material);
   }
 
   /** Only this staging lane reads before the immediate predecessor. */
   deepRekeyKeys(): ConcordKeys[] {
-    const material = this.#options.view().material;
+    const material = this.#view().material;
     const input = this.#rootIdentity(material);
     if (input !== this.#capabilities?.input) {
       const keys = acceptedForkEdges(material).slice(1).map(({ parent }) => deriveConcordKeys(parent, []));
@@ -455,7 +475,7 @@ export class HistorySync {
 
   /** Exact adjacent rekey plane, never an arbitrary or tentative historical root. */
   predecessorPlane(author: string): PlaneInfo | undefined {
-    const prior = acceptedPredecessor(this.#options.view().material);
+    const prior = acceptedPredecessor(this.#view().material);
     if (!prior) return;
     try {
       const keys = deriveConcordKeys(prior, []);
@@ -468,7 +488,7 @@ export class HistorySync {
   /** A local correction remains possible when optional network backfill is disabled. */
   replayLocalPredecessor(): Promise<void> {
     if (this.#local || this.signal.aborted) return this.#local ?? Promise.resolve();
-    const material = this.#options.view().material;
+    const material = this.#view().material;
     const prior = acceptedPredecessor(material);
     if (!prior) return Promise.resolve();
     const keys = deriveConcordKeys(prior, []);
@@ -479,7 +499,7 @@ export class HistorySync {
       if (!rows) return;
       for (const { wrap, decoded } of rows) {
         const info = this.predecessorPlane(author);
-        if (!info || !sameHistoryPair(material, this.#options.view().material) || !this.#active()) return;
+        if (!info || !sameHistoryPair(material, this.#view().material) || !this.#active()) return;
         await route(info, decoded, undefined, wrap);
       }
     })().finally(() => this.#local = undefined);
@@ -492,7 +512,7 @@ export class HistorySync {
   }
 
   #active(): boolean {
-    return !this.signal.aborted && this.#options.view().active;
+    return !this.signal.aborted && this.#view().active;
   }
 
   #routeTerminal(info: PlaneInfo, event: DecodedEvent, wrap?: NostrEvent): Promise<void> {
@@ -728,7 +748,7 @@ export class HistorySync {
   }
 
   #current(captured: HistoryView, job: Attempt, requireLive: boolean, relays: string | undefined): boolean {
-    const current = this.#options.view();
+    const current = this.#view();
     return this.#active() && !job.controller.signal.aborted && (!requireLive || current.live) &&
       this.#rootIdentity(current.material) === this.#rootIdentity(captured.material) &&
       authorityInput(captured, current) && (relays === undefined || relays === this.#relayIdentity());
@@ -830,7 +850,7 @@ export class HistorySync {
     events: readonly DecodedEvent[],
     ownerCorrection = false,
   ): PreparedHistorySibling | undefined {
-    const view = this.#options.view();
+    const view = this.#view();
     if (
       !this.#active() || view.unresolved || (!view.live && !ownerCorrection) || !sameHistoryPair(view.material, initial)
     ) return;
@@ -980,13 +1000,13 @@ export class HistorySync {
       if (this.#active()) this.#options.log?.("historical data incomplete: %O", cause);
     }).finally(() => {
       this.#data = undefined;
-      if (this.#active() && this.#options.view().live) this.#enqueueData();
+      if (this.#active() && this.#view().live) this.#enqueueData();
     });
   }
 
   /** Read descriptors include the strictest accepted archival retirement and conversion bounds. */
   historicalChannelPlanes(register = false): Map<string, PlaneInfo> {
-    const { material, state: { channels } } = this.#options.view();
+    const { material, state: { channels } } = this.#view();
     const input = historyDigest([
       this.#rootIdentity(material),
       channels.map((c) => [c.channel_id, c.private, c.public_until]),
@@ -1040,7 +1060,7 @@ export class HistorySync {
   }
 
   /** An ambiguous or tentative Control pair cannot tighten a public plane's retirement bound. */
-  retiredPublicRoots(material: JoinMaterial = this.#options.view().material): HeldRoot[] {
+  retiredPublicRoots(material: JoinMaterial = this.#view().material): HeldRoot[] {
     const groups = new Map<string, HeldRoot[]>();
     for (const held of sortedRoots(material)) {
       if (held.candidate_id !== undefined) continue;
@@ -1060,7 +1080,7 @@ export class HistorySync {
   }
 
   /** Reconstruct historical cutoff descriptors even for channels deleted from today's Control. */
-  channelCutoffs(id: string, material: JoinMaterial = this.#options.view().material): Map<string, PlaneInfo> {
+  channelCutoffs(id: string, material: JoinMaterial = this.#view().material): Map<string, PlaneInfo> {
     const planes = new Map<string, PlaneInfo>();
     for (const held of this.retiredPublicRoots(material)) {
       try {
@@ -1083,7 +1103,7 @@ export class HistorySync {
   }
 
   /** Earliest valid bound for the existing scan/retention owner. */
-  earliestChannelCutoff(material: JoinMaterial = this.#options.view().material): number | undefined {
+  earliestChannelCutoff(material: JoinMaterial = this.#view().material): number | undefined {
     let earliest = Infinity;
     for (const held of [...this.retiredPublicRoots(material), ...material.channels.flatMap((key) => key.held ?? [])]) {
       if (Number.isSafeInteger(held.retired_at) && held.retired_at! >= 0) {
@@ -1094,7 +1114,7 @@ export class HistorySync {
   }
 
   /** Opaque selector identity, not a source of authority. */
-  channelCutoffRevision(material: JoinMaterial = this.#options.view().material): string {
+  channelCutoffRevision(material: JoinMaterial = this.#view().material): string {
     return historyDigest(
       [
         ...this.retiredPublicRoots(material).map(archiveInput),

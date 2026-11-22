@@ -1250,11 +1250,8 @@ export class ConcordCommunity {
         predecessorAcquired: (author) => this.currentSync.predecessors.has(author),
         signer: this.rekeySigner,
         self: this.pubkey,
-        view: () => ({
-          material: this.material,
-          state: this.authority.current.state,
-          live: this.authorityPhase() === "live",
-          active: this.lifecycle.active,
+        runtime: this.runtime,
+        floors: () => ({
           settled: this.settledControlVerification,
           floorRevision: this.settledControlRevision,
           unresolved: this.unresolvedRestoredFloors.size > 0,

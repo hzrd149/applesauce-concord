@@ -18,7 +18,9 @@ import { IndexedDBEnvelopeDatabase } from "../../storage/envelopes/indexeddb/dat
 import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
 import { historyEnvelopeSource, historyProofPartition } from "../history-evidence.ts";
 import type { HistoryCorrectionStage, HistoryProofEvidence } from "../history-proof.ts";
-import { HistorySync, type HistorySyncOptions, type HistoryView } from "../history-sync.ts";
+import { type HistoryRuntime, HistorySync, type HistorySyncOptions, type HistoryView } from "../history-sync.ts";
+import { valueStream } from "../../runtime/value-stream.ts";
+import type { ConcordSyncPhase } from "../../../types.ts";
 import { decodeReceivedWrap } from "../receive.ts";
 import { SyncScheduler } from "../scheduler.ts";
 
@@ -54,6 +56,24 @@ async function fixture() {
   return { ownerSigner, signer, self, genesis, anchor, hi, lo, accepted, winner, tip, rotate };
 }
 
+/** Runtime reads backed by one mutable view, so a test moves material, state, liveness or activity in place. */
+function viewRuntime(view: HistoryView): HistoryRuntime {
+  return {
+    material: valueStream(() => view.material, NEVER),
+    authority: {
+      get current() {
+        return { state: view.state };
+      },
+    } as unknown as HistoryRuntime["authority"],
+    authorityPhase: valueStream((): ConcordSyncPhase => view.live ? "live" : "syncing", NEVER),
+    lifecycle: {
+      get active() {
+        return view.active;
+      },
+    } as unknown as HistoryRuntime["lifecycle"],
+  };
+}
+
 async function engine(
   f: Awaited<ReturnType<typeof fixture>>,
   configure?: (options: HistorySyncOptions, view: HistoryView) => void,
@@ -77,7 +97,8 @@ async function engine(
     scheduler,
     signer: f.signer,
     self: f.self,
-    view: () => view,
+    runtime: viewRuntime(view),
+    floors: () => view,
     transport: {
       pool: net.pool,
       signers: new StreamSigners(),
