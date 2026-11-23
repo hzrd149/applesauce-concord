@@ -69,8 +69,8 @@ async function fixture() {
   const channelAccess = new ChannelAccess({
     database,
     viewer: pubkey,
-    policy: (channel) => writers.visibilityPolicy(channel),
-    readKey: (row, source) => writers.channelReadCapability(row, source),
+    policy: (channel) => writers.route.visibilityPolicy(channel),
+    readKey: (row, source) => writers.route.channelReadCapability(row, source),
     relayUrls: () => [],
     reread: () => EMPTY,
   });
@@ -114,7 +114,7 @@ async function fixture() {
       assertPrivateWrite: neverExpected,
       fenced: neverExpected,
     },
-    pins: { isHistoricalSelfDelete: () => Promise.resolve(selfDelete) },
+    selfDeleteProof: () => Promise.resolve(selfDelete),
     keys: () => keys,
     partition: (name) => store.partition(name),
     transport: {
@@ -180,7 +180,7 @@ async function fixture() {
 it("channel publication recomputes permissions after obtaining the initial write route", async () => {
   const f = await fixture();
   try {
-    const prepared = await f.writers.prepareWrite(channelId, {
+    const prepared = await f.writers.route.prepareWrite(channelId, {
       ...chat,
       tags: [["channel", channelId], ["epoch", String(f.keys.material.root_epoch)]],
     });
@@ -218,11 +218,14 @@ it("channel visibility accepts only the exact public read source of a retained s
     const decoded = decodeReceivedWrap(wrap, plane)!;
     const source = readEnvelopeSource("channel", epoch, read.pk, epoch);
     const row = envelopeFromDecoded("channels", wrap, decoded, plane, [source]);
-    expect(f.writers.visibilityPolicy(channelId)?.acceptsSource(row, source)).toBe(true);
-    expect(f.writers.visibilityPolicy(channelId)?.acceptsSource(row, { ...source, readEpoch: epoch + 1 })).toBe(false);
-    expect(f.writers.visibilityPolicy(channelId)?.acceptsSource(row, { ...source, rootId: "9a".repeat(32) })).toBe(
+    expect(f.writers.route.visibilityPolicy(channelId)?.acceptsSource(row, source)).toBe(true);
+    expect(f.writers.route.visibilityPolicy(channelId)?.acceptsSource(row, { ...source, readEpoch: epoch + 1 })).toBe(
       false,
     );
+    expect(f.writers.route.visibilityPolicy(channelId)?.acceptsSource(row, { ...source, rootId: "9a".repeat(32) }))
+      .toBe(
+        false,
+      );
   } finally {
     await f.close();
   }
@@ -233,10 +236,10 @@ it("channel publication allows only proven historical self-scrub after dissoluti
   const deletion = { ...chat, kind: 5 };
   try {
     f.dissolve();
-    expect(f.writers.visibilityPolicy(channelId)).toBeDefined();
-    await expect(f.writers.prepareWrite(channelId, deletion)).rejects.toThrow("community dissolved");
+    expect(f.writers.route.visibilityPolicy(channelId)).toBeDefined();
+    await expect(f.writers.route.prepareWrite(channelId, deletion)).rejects.toThrow("community dissolved");
     f.proveSelfDelete();
-    const prepared = await f.writers.prepareWrite(channelId, deletion);
+    const prepared = await f.writers.route.prepareWrite(channelId, deletion);
     expect(prepared.route).toBeUndefined();
     prepared.assertCurrent();
   } finally {

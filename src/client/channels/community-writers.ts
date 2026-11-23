@@ -1,9 +1,7 @@
 import type { Debugger, EventStore } from "applesauce-core";
-import type { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
-import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { utf8ToBytes } from "@noble/hashes/utils.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { hexToBytes } from "@noble/hashes/utils.js";
 import {
   combineLatest,
   filter,
@@ -17,16 +15,8 @@ import {
   timeout,
 } from "rxjs";
 import { hasChannelKey } from "../../helpers/community.ts";
-import { canonicalJson } from "../../helpers/community-list.ts";
-import { channelGroupKey, controlKeyFor, writersLocator } from "../../helpers/crypto.ts";
-import {
-  channelEpochOf,
-  type ConcordKeys,
-  deriveBaseKeys,
-  deriveChannelKeys,
-  type PlaneInfo,
-  privateHistoryPlanes,
-} from "../../helpers/keys.ts";
+import { writersLocator } from "../../helpers/crypto.ts";
+import { type ConcordKeys, type PlaneInfo } from "../../helpers/keys.ts";
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import {
   type CommunityState,
@@ -39,46 +29,39 @@ import {
 import type { ControlEditionWriter } from "../administration/edition-writer.ts";
 import type { ChannelAdministration } from "../administration/channel-administration.ts";
 import { requirePublishAck } from "../invites/revocation.ts";
-import type { CommunityPins } from "../pins/pins.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";
-import type { PlaneDraft, Publisher } from "../runtime/publisher.ts";
+import type { Publisher } from "../runtime/publisher.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
-import type { Envelope, EnvelopeRelay, EnvelopeSource } from "../storage/envelopes/database.ts";
+import type { EnvelopeRelay } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
 import { sharedSyncScheduler } from "../sync/budget.ts";
-import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import type { HistorySync } from "../sync/history-sync.ts";
-import { controlPairScope, explicitAncestors } from "../sync/historical.ts";
+import { controlPairScope } from "../sync/historical.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { SyncRead } from "../sync/context.ts";
 import type { StreamRouteOutcome } from "../sync/sync-stream.ts";
 import { WriterEvidenceReread } from "../sync/writer-evidence-reread.ts";
 import { openChannelAccess } from "./access-delivery.ts";
-import type { ChannelAccess, ChannelVisibilityPolicy } from "./channel-access.ts";
+import type { ChannelAccess } from "./channel-access.ts";
 import type { PrivateChannelHost, PrivateChannelMaterialStage } from "./private-channel-host.ts";
 import {
   type WriterBackstopAction,
   WriterBackstopCoordinator,
   type WriterBackstopSnapshot,
 } from "./writer-backstop.ts";
-import {
-  type ChannelChatJudgment,
-  type ChannelChatReadKey,
-  channelKindMoves,
-  type RoutedChannelChat,
-} from "./writer-chat.ts";
 import { WriterLedgerEffects, type WriterLedgerEffectSnapshot } from "./writer-ledger-effects.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import { ChannelAccessIngest } from "./channel-access-ingest.ts";
 import { ChannelAccessEvidence, channelAccessPlane, WriterSnapshots } from "./writer-snapshot.ts";
 import { WriterWork } from "./writer-work.ts";
 import { WriterDeliveryService } from "./writer-delivery-service.ts";
+import { type SelfDeleteProof, WriterWriteRoute } from "./writer-write-route.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
 
 interface WriterTransport {
@@ -120,7 +103,8 @@ interface CommunityWritersOptions {
   privateChannels: Pick<PrivateChannelHost, "get" | "adoptDeliveredKey" | "assertPrivateWrite" | "fenced">;
   editions: Pick<ControlEditionWriter, "publishEdition">;
   channelAdministration: Pick<ChannelAdministration<PrivateChannelMaterialStage>, "rotateChannel">;
-  pins: Pick<CommunityPins, "isHistoricalSelfDelete">;
+  /** Proves a deletion is a historical self-scrub, the only Chat publication allowed after Dissolution. */
+  selfDeleteProof: SelfDeleteProof;
   keys(): ConcordKeys;
   partition(name: string): Promise<ConcordEnvelopePartition>;
   transport: WriterTransport;
@@ -147,7 +131,6 @@ export class CommunityWriters {
   /** Sync phase, authority readiness or data coverage moved. */
   private readonly changes$: Observable<unknown>;
 
-  private readonly capabilities: WriterCapabilityStore;
   private readonly reread: WriterEvidenceReread<
     WriterBackstopSnapshot,
     NonNullable<ReturnType<typeof openChannelAccess>>
@@ -160,9 +143,10 @@ export class CommunityWriters {
   readonly ingest: ChannelAccessIngest;
   /** Access publication: reconciliation after policy writes, read delivery and writer re-service. */
   readonly delivery: WriterDeliveryService;
+  /** Write routing, retained read keys and the visibility policy channel access judges by. */
+  readonly route: WriterWriteRoute;
 
   constructor(private readonly options: CommunityWritersOptions) {
-    this.capabilities = options.capabilities;
     this.work = new WriterWork({ lifecycle: options.runtime.lifecycle, material$: options.transport.material$ });
     this.snapshots = new WriterSnapshots({
       pubkey: options.pubkey,
@@ -291,6 +275,28 @@ export class CommunityWriters {
       signers: options.signers,
       relays: () => options.transport.urls(),
       log: options.syncLog,
+    });
+    this.route = new WriterWriteRoute({
+      pubkey: options.pubkey,
+      keys: () => this.keys,
+      view: options.runtime.authority.view$,
+      ledger: options.ledger,
+      lifecycle: options.runtime.lifecycle,
+      work: this.work,
+      authorityPhase: options.runtime.authorityPhase,
+      terminalProved: options.runtime.terminalProved,
+      authority: options.runtime.authority,
+      assertActive: () => options.runtime.assertActive(),
+      assertEffect: () => options.runtime.assertEffect(),
+      policy: options.policy,
+      capabilities: options.capabilities,
+      delivery: this.delivery,
+      channelAccess: options.channelAccess,
+      privateChannels: options.privateChannels,
+      history: options.history,
+      membership: options.membership,
+      cleanup: options.cleanup,
+      selfDeleteProof: options.selfDeleteProof,
     });
     this.writerBackstop = new WriterBackstopCoordinator({
       snapshot: (id) =>
@@ -453,87 +459,6 @@ export class CommunityWriters {
     else await this.reopenChannelWriters(channelId);
   }
 
-  resolveWriteRoute(channelId: string, draft: EventTemplate): RoutedChannelChat | undefined {
-    const policy = this.writerPolicy(channelId);
-    if (!policy) return;
-    const channel = this.state.channels.find(({ channel_id }) => channel_id === channelId);
-    if (!channel) throw new Error("unknown channel");
-    const privateEngine = channel.private && this.options.privateChannels.get(channelId);
-    if (privateEngine) {
-      const route = privateEngine.routeWriterChat(draft);
-      if (!route) throw new Error("private channel posting authority or writer key is unavailable");
-      return route;
-    }
-    const read = this.keys.channels.get(channelId);
-    if (!read || channel.private) throw new Error("channel read key is unavailable");
-    const route = this.options.channelAccess.routeWrite(
-      channelId,
-      draft,
-      { address: read.pk, convKey: read.convKey, secret: read.sk, epoch: channelEpochOf(this.keys, channelId) },
-      (epoch) => this.capabilities.postingMaterial(channelId, epoch),
-    );
-    if (!route) {
-      throw new Error(
-        channelKindMoves(draft.kind)
-          ? "channel posting authority or writer key is unavailable"
-          : "channel permission does not allow this action",
-      );
-    }
-    return route;
-  }
-
-  /** Channel-only publication hook. The Publisher still owns sealing, AUTH and the final dispatch point. */
-  async prepareWrite(
-    channelId: string,
-    rumor: PlaneDraft,
-  ): Promise<{ route?: RoutedChannelChat; assertCurrent: () => void }> {
-    const { lifecycle } = this.options.runtime;
-    const read = rumor.kind === 5 ? this.keys.channels.get(channelId) : undefined;
-    // CORD-02 §9: proven self-scrub is the only Chat publication allowed after Dissolution.
-    const selfDelete = !!read && await this.options.pins.isHistoricalSelfDelete({
-      type: "channel",
-      channelId,
-      epoch: channelEpochOf(this.keys, channelId),
-      readAddress: read.pk,
-      convKey: read.convKey,
-    }, { ...rumor, pubkey: this.pubkey });
-    if (!selfDelete) this.options.runtime.assertActive();
-    const material = this.material;
-    if (!selfDelete && this.state.everyone) {
-      this.assertAuthorityEffect();
-      if (channelKindMoves(rumor.kind)) await this.delivery.replayHeldWriterDelivery(channelId);
-      this.assertAuthorityEffect();
-      if (!sameMaterialCoordinate(material, this.material)) {
-        throw new Error("channel write route changed during publication");
-      }
-    }
-    const draft = () => ({ ...rumor, created_at: rumor.created_at ?? Math.floor(Date.now() / 1000) });
-    const route = !selfDelete && this.state.everyone ? this.resolveWriteRoute(channelId, draft()) : undefined;
-    return {
-      route,
-      assertCurrent: () => {
-        if (lifecycle.disposed) throw new Error("community disposed during publication");
-        if (this.sealed && !selfDelete) throw new Error("community dissolved");
-        if (!selfDelete) {
-          this.options.runtime.assertActive();
-          if (this.state.everyone) this.assertAuthorityEffect();
-        }
-        if (this.state.channels.find((channel) => channel.channel_id === channelId)?.private !== false) {
-          this.options.privateChannels.assertPrivateWrite(channelId);
-        }
-        if (route) {
-          const latest = this.resolveWriteRoute(channelId, draft());
-          if (!latest || latest.address !== route.address || bytesToHex(latest.convKey) !== bytesToHex(route.convKey)) {
-            throw new Error("channel write route changed during publication");
-          }
-        }
-        if (!selfDelete && this.state.everyone && !route) {
-          throw new Error("Roles v2 activation changed the channel write route");
-        }
-      },
-    };
-  }
-
   mintChannelWriters(channelId: string): Promise<void> {
     return this.writerLedgerEffects.mint(channelId);
   }
@@ -651,113 +576,5 @@ export class CommunityWriters {
       if (cursor) throw new Error("held post-time evidence exceeds its bound");
     }
     return times;
-  }
-
-  private writerTakeBackScope(): string | undefined {
-    const material = this.material;
-    if (
-      this.disposed || this.sealed || this.authorityPhase() !== "live" ||
-      this.state.controlVerification?.incomplete ||
-      !sameMaterialCoordinate(this.state.material, material)
-    ) return;
-    if (this.options.history.siblingPending) return;
-    return controlPairScope(material);
-  }
-
-  channelReadCapability(envelope: Envelope, source: EnvelopeSource): ChannelChatReadKey | undefined {
-    const address = source.readAddress;
-    const epoch = source.readEpoch;
-    if (!address || epoch === undefined || !envelope.plane.channelId) return;
-    const possible = envelope.partition === "channels"
-      ? [this.material, ...deriveBaseKeys(this.material).archived.map(({ material }) => material)]
-      : [this.material, ...explicitAncestors(this.material)];
-    const material = possible.find((m) => {
-      if (m.root_epoch !== source.rootEpoch) return false;
-      if (envelope.partition === "channels" && source.controlAddress === undefined) {
-        return source.rootId === readEnvelopeSource("channel", m.root_epoch, address).rootId &&
-          channelGroupKey(hexToBytes(m.community_root), hexToBytes(envelope.plane.channelId!), m.root_epoch).pk ===
-            address;
-      }
-      return controlPairScope(m) === source.rootId && controlKeyFor(m).pk === source.controlAddress;
-    });
-    if (!material) return;
-    if (envelope.partition.startsWith("channel:")) {
-      const resolved = this.options.privateChannels.get(envelope.plane.channelId)?.readCapability(source);
-      if (resolved) return resolved;
-      const archived = privateHistoryPlanes(this.material).get(address);
-      if (archived?.epoch === epoch && archived.channelId === envelope.plane.channelId) {
-        return { address, epoch, convKey: archived.convKey, beforeMs: archived.beforeMs };
-      }
-      const own = this.material.channels.find(({ id }) => id === envelope.plane.channelId);
-      const current = own && deriveChannelKeys(this.material, own).planes.get(address);
-      if (current?.epoch === epoch && current.type === "channel") {
-        return { address, epoch, convKey: current.convKey, beforeMs: current.beforeMs };
-      }
-      return;
-    }
-    if (epoch !== material.root_epoch) return;
-    const key = channelGroupKey(hexToBytes(material.community_root), hexToBytes(envelope.plane.channelId), epoch);
-    if (key.pk !== address) return;
-    const cutoff = this.options.history.channelCutoffs(envelope.plane.channelId).get(address)?.retiredAt;
-    const publicUntil = this.state.channels.find(({ channel_id }) => channel_id === envelope.plane.channelId)
-      ?.public_until;
-    const beforeMs = Math.min(
-      source.beforeMs ?? Infinity,
-      cutoff === undefined ? Infinity : (cutoff + 1) * 1000,
-      typeof publicUntil === "number" ? publicUntil : Infinity,
-    );
-    return { address, epoch, convKey: key.convKey, beforeMs: Number.isFinite(beforeMs) ? beforeMs : undefined };
-  }
-
-  visibilityPolicy(channelId: string): ChannelVisibilityPolicy | undefined {
-    const state = this.state;
-    // CORD-02 §9: sealing stops effects, not projection of retained reads or a proven self-scrub.
-    if (this.options.runtime.lifecycle.disposed || this.options.cleanup.blocked(this.communityId)) return;
-    const legacy = !state.everyone;
-    const policy = this.writerPolicy(channelId);
-    const judgment: ChannelChatJudgment = policy?.judgment ?? {
-      communityId: this.communityId,
-      owner: this.material.owner,
-      nowMs: Date.now(),
-      rootEpoch: this.material.root_epoch,
-      ledger: undefined,
-      isBanned: (member) => state.banlist.has(member),
-      isMember: (member) => member === this.material.owner || state.members.has(member),
-      manages: (member) => refoundAuthority(state, PERM.MANAGE_CHANNELS)(member),
-      canSend: () => true,
-      departures: () => [],
-    };
-    const departures = this.options.membership.current.departures;
-    const root = controlPairScope(this.material);
-    const heads = state.controlVerification?.heads;
-    const revision = bytesToHex(sha256(utf8ToBytes(canonicalJson([
-      root,
-      [...heads ?? []].map(([id, head]) => [id, head.hash]).sort(),
-      [...state.banlist].sort(),
-      [...state.members].sort(),
-      [...departures].sort(([left], [right]) => left.localeCompare(right)),
-    ]))));
-    return {
-      revision,
-      settled: legacy || (!!this.writerTakeBackScope() && this.authorityStorageReady && this.terminalProved),
-      departureComplete: this.options.membership.current.departureComplete,
-      judgment,
-      departures,
-      acceptsSource: (row, source) => {
-        if (
-          row.partition.startsWith("channel:") && (this.options.privateChannels.fenced(channelId) ||
-            this.options.cleanup.blocked(this.communityId, channelId))
-        ) return false;
-        const channel = state.channels.find(({ channel_id }) => channel_id === channelId);
-        if (channel?.deleted) return false;
-        const read = this.channelReadCapability(row, source);
-        if (read) return row.ms < (read.beforeMs ?? Infinity);
-        // A lost read key is not itself revocation of a previously authenticated private source.
-        return row.partition === `channel:${channelId}` &&
-          [this.material, ...explicitAncestors(this.material)].some((m) =>
-            controlPairScope(m) === source.rootId && controlKeyFor(m).pk === source.controlAddress
-          );
-      },
-    };
   }
 }

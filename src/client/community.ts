@@ -873,7 +873,7 @@ export class ConcordCommunity {
         database: this.envelopeDatabase,
         viewer: this.pubkey,
         proveRetainedPinScrub: (row, source) => {
-          const read = this.writers.channelReadCapability(row, source);
+          const read = this.writers.route.channelReadCapability(row, source);
           return read && row.plane.channelId
             ? this.pinning.isHistoricalSelfDelete({
               type: "channel",
@@ -885,8 +885,8 @@ export class ConcordCommunity {
             }, row.rumor)
             : Promise.resolve(false);
         },
-        policy: (channel) => this.writers.visibilityPolicy(channel),
-        readKey: (row, source) => this.writers.channelReadCapability(row, source),
+        policy: (channel) => this.writers.route.visibilityPolicy(channel),
+        readKey: (row, source) => this.writers.route.channelReadCapability(row, source),
         relayUrls: () => this.transport(),
         reread: (relay, filter) =>
           this.pool.relay(relay).subscription(filter, {
@@ -1214,7 +1214,7 @@ export class ConcordCommunity {
         privateChannels: this.privateChannelHost,
         editions,
         channelAdministration,
-        pins: pinning,
+        selfDeleteProof: (info, rumor) => pinning.isHistoricalSelfDelete(info, rumor),
         keys: () => this.keys,
         partition: (name) => this.partition(name),
         transport: {
@@ -1269,7 +1269,7 @@ export class ConcordCommunity {
         messaging: this.messaging,
         canPublishNotice: (id, draft) => {
           try {
-            return writers.resolveWriteRoute(id, draft) !== undefined;
+            return writers.route.resolveWriteRoute(id, draft) !== undefined;
           } catch {
             return false;
           }
@@ -2123,7 +2123,7 @@ export class ConcordCommunity {
             read: (query, current) => this.channelAccess.readWindow(channelId, partition.lease, query, current),
             retained: (ids, origin) => this.retainedChannelTargets(channelId, partition, ids, origin),
             editProof: ({ envelope, source }) => {
-              const read = this.writers.channelReadCapability(envelope, source);
+              const read = this.writers.route.channelReadCapability(envelope, source);
               return read ? createPinProof(envelope.seal, read.convKey) : undefined;
             },
           };
@@ -2168,7 +2168,7 @@ export class ConcordCommunity {
       const page = await partition.envelopesOf(id, { limit: 32 });
       const accepted = page.rows.find((row) =>
         row.plane.channelId === channelId && row.sources.some((source) => {
-          const read = this.writers.channelReadCapability(row, source);
+          const read = this.writers.route.channelReadCapability(row, source);
           if (
             origin && (!read || read.epoch !== origin.epoch ||
               (origin.readAddress !== undefined && read.address !== origin.readAddress) ||
@@ -3207,7 +3207,7 @@ export class ConcordCommunity {
     rumor: PlaneDraft,
   ): Promise<{ route?: RoutedChannelChat; assertCurrent: () => void }> {
     await this.terminalReady;
-    if (target.plane === "channel") return await this.writers.prepareWrite(target.channelId, rumor);
+    if (target.plane === "channel") return await this.writers.route.prepareWrite(target.channelId, rumor);
     if (target.plane === "control") {
       // Provisional Roles v2 evidence must fail closed, not park the operation
       // behind an in-flight Control write. Legacy genesis can await hydration.
