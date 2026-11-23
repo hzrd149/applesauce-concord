@@ -991,7 +991,7 @@ export class ConcordCommunity {
         },
         // Late-bound (genuine cycle): a policy write reconciles channel access through the writers, and the writers
         // publish their ledgers through this edition writer. Awaited after publication, never during construction.
-        reconcileAccess: (before) => this.writers.reconcileChannelAccess(before),
+        reconcileAccess: (before) => this.writers.delivery.reconcileChannelAccess(before),
       };
       const editions = this.editions = new ControlEditionWriter(editionOptions);
       const controlPorts: ControlOperationPorts = {
@@ -1245,7 +1245,7 @@ export class ConcordCommunity {
         channels: {
           assertPrivateWrite: (id) => this.assertPrivateWrite(id),
           rotateChannel: (id, opts) => channelAdministration.rotateChannel(id, opts),
-          deliverRead: (id, key, members, check) => writers.deliverChannelRead(id, key, members, check),
+          deliverRead: (id, key, members, check) => writers.delivery.deliverChannelRead(id, key, members, check),
         },
         publisher: this.publisher,
         relay: this.pool,
@@ -1683,7 +1683,7 @@ export class ConcordCommunity {
     void this.history.replayLocalPredecessor().catch((cause) => this.failMaterialTransition(cause));
     for (const { channel_id } of this.state$.value.channels) {
       this.writers.notifyWriterBackstop(channel_id);
-      this.writers.replayHeldWriterDelivery(channel_id);
+      this.writers.delivery.replayHeldWriterDelivery(channel_id);
     }
     this.writers.ingest.replayHeldBootstraps();
     this.history.start();
@@ -2242,7 +2242,7 @@ export class ConcordCommunity {
       for (const channel of state.channels) {
         if (!channel.private) this.refreshChannelRetention(channel.channel_id);
         this.writers.notifyWriterBackstop(channel.channel_id);
-        if (live) this.writers.replayHeldWriterDelivery(channel.channel_id);
+        if (live) this.writers.delivery.replayHeldWriterDelivery(channel.channel_id);
       }
       if (live) this.writers.ingest.replayHeldBootstraps();
     });
