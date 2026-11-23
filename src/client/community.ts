@@ -871,7 +871,7 @@ export class ConcordCommunity {
         runtime: this.runtime,
         store: this.envelopes,
         cleanup: this.cleanupCoordinator,
-        writeProofs: new PrivateWriteProofIndex(this.storage, this.pubkey),
+        writeProofs: new PrivateWriteProofIndex(this.storage),
         diagnostics: this.diagnostics,
         signals: this.signals,
         // Late-bound (genuine cycle until T11's WriterCapabilityStore): the writers read private engines back through

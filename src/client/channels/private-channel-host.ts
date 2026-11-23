@@ -764,7 +764,7 @@ export class PrivateChannelHost {
     const material = this.#material();
     if (!controlBranchScope(material)) return;
     try {
-      const proofs = await this.options.writeProofs.load(material.community_id);
+      const proofs = await this.options.writeProofs.load(this.options.pubkey, material.community_id);
       if (!this.#active()) return;
       for (const proof of proofs) this.#proofs.add(proof);
     } catch (error) {
@@ -788,11 +788,11 @@ export class PrivateChannelHost {
   }
 
   async #saveProof(proof: string): Promise<void> {
-    const { cleanup, writeProofs } = this.options;
+    const { cleanup, writeProofs, pubkey } = this.options;
     const { community_id } = this.#material();
     if (cleanup.blocked(community_id)) throw new Error("community storage cleanup pending");
     if (this.#proofs.has(proof)) return;
-    const write = writeProofs.save(community_id, [...this.#proofs, proof]);
+    const write = writeProofs.save(pubkey, community_id, [...this.#proofs, proof]);
     this.#work.add(write);
     try {
       await write;

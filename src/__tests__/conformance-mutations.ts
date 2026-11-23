@@ -2983,6 +2983,20 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       "When the newest Edit is expired the whole pin is expired (D-11); looking only at the original lets the pin fall back to older text the author replaced.",
   },
   {
+    id: "exp-edit-proof-past-expiry",
+    group: "A4",
+    rows: ["EXP-06.purge-wins"],
+    sites: [
+      {
+        file: "client/channels/envelope-timeline.ts",
+        find: "            editProofs && envelope.rumor.kind === EDIT_KIND && !isRumorExpired(envelope.rumor) &&",
+        replace: "            editProofs && envelope.rumor.kind === EDIT_KIND &&",
+      },
+    ],
+    note:
+      "An Edit proof is never built from a row whose signed expiry passed, even before any purge removes it (CORD-08 \u00a73); dropping the check republishes expired Edit text.",
+  },
+  {
     id: "exp-timer-coerced",
     group: "A4",
     rows: ["REL-01.exp-malformed-timer-off"],

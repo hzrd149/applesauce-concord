@@ -100,7 +100,7 @@ async function fixture(options: {
       },
     },
     cleanup,
-    writeProofs: new PrivateWriteProofIndex(storage, pubkey),
+    writeProofs: new PrivateWriteProofIndex(storage),
     diagnostics: { report: ({ error }) => errors.push(error) },
     signals,
     writers: {

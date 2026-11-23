@@ -148,7 +148,6 @@ export function proofFor(
   throw new Error("no published wrap carries that message");
 }
 
-/** The newest retained rumor of a kind in a channel store. */
 /** Whether the channel's retained rows furnish an Edit proof for `editId` of the pinned message `targetId` now. */
 async function editProofHeld(
   community: ConcordCommunity,
@@ -162,6 +161,7 @@ async function editProofHeld(
   return (await projection.effects([targetId])).editProofs?.has(editId) === true;
 }
 
+/** The newest retained rumor of a kind in a channel store. */
 export async function newestOfKind(community: ConcordCommunity, channelId: string, kind: number): Promise<Rumor> {
   return await visibleRumor(community, channelId, kind);
 }
@@ -2338,6 +2338,9 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
       }
       time = new FakeTime(expiry * 1000);
       try {
+        // Non-vacuity: the row is still retained here, so only the proof builder's own expiry check withholds it.
+        expect(await durableChatRows(community, generalId, edit.id)).toHaveLength(1);
+        expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
         await community.purgeExpiredMessages();
         expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
         expect(await channelRows(community, generalId, [3302])).toEqual([]);
