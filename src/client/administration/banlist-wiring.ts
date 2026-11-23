@@ -4,7 +4,7 @@ import type { ISigner } from "applesauce-signers";
 import { map } from "rxjs";
 
 import { assertBaseRotationSupported } from "../../helpers/keys.ts";
-import { type ConcordSyncPhase, type DecodedEvent, PERM } from "../../types.ts";
+import { type ConcordSyncPhase, PERM } from "../../types.ts";
 import type { ControlAdministration } from "./admin.ts";
 import type { ControlEditionWriter } from "./edition-writer.ts";
 import type { RefoundingInitiator } from "./refounding-initiator.ts";
@@ -12,18 +12,18 @@ import type { Authority } from "../state/authority.ts";
 import { controlRecords } from "../state/authority-evidence.ts";
 import { controlPairScope } from "../sync/historical.ts";
 import { BanlistReHealer } from "./banlist-reheal.ts";
-import { BanlistWriter, type BanMembersOptions, type BanMembersResult } from "./banlist.ts";
+import {
+  type BanlistContext,
+  type BanlistControlEvidence,
+  BanlistWriter,
+  type BanMembersOptions,
+  type BanMembersResult,
+} from "./banlist.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
 import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
 import type { RefoundingActivity } from "./refounding-activity.ts";
-
-/** Root-scoped Control history and proof of exact current-source admission. */
-export interface BanlistControlEvidence {
-  retained(): Iterable<DecodedEvent>;
-  current(record: DecodedEvent): boolean;
-}
 
 /** Query only the accepted Control lineage, never the losing or archive-only candidate. */
 export function banlistControlEvidence(
@@ -67,16 +67,17 @@ export class CommunityBanlist {
 
   constructor(host: CommunityBanlistOptions) {
     const { authority, phase, duties, editions, evidence, refoundingActivity } = host;
-    const state = () => authority.current.state;
     const epoch = () => authority.current.material.root_epoch;
-    this.writer = new BanlistWriter({
+    const context: BanlistContext = {
       self: editions.pubkey,
-      state,
+      // Every projection revision, including a key-only one, re-plans: the epoch can change without a fold.
+      state: valueStream(() => authority.current.state, authority.view$.pipe(map(({ state }) => state))),
       epoch,
-      now: () => duties.clock.now(),
-      retained: () => evidence.retained(),
-      current: (record) => evidence.current(record),
+      evidence,
       diagnostics: host.diagnostics,
+    };
+    this.writer = new BanlistWriter(context, {
+      now: () => duties.clock.now(),
       latestEdition: (eid) => editions.latestEdition(eid),
       publishEdition: (vsk, eid, content, required, guard) =>
         editions.publishEdition(vsk, eid, content, required, guard),
@@ -98,20 +99,13 @@ export class CommunityBanlist {
       },
       refound: (options) => refoundingActivity.run(() => host.refounding.refound(options)),
     });
-    this.reHealer = new BanlistReHealer({
-      duties: () => duties,
-      diagnostics: host.diagnostics,
-      self: editions.pubkey,
-      // Every projection revision, including a key-only one, re-plans: the epoch can change without a fold.
-      state: valueStream(state, authority.view$.pipe(map(({ state }) => state))),
+    this.reHealer = new BanlistReHealer(context, {
+      duties,
       phase,
-      epoch,
       canWrite: () =>
         !duties.disposed && authority.controlEvidenceReady &&
         !!authority.current.baseKeys.control.signing && editions.canDo(PERM.BAN),
       refounding: refoundingActivity.busy$,
-      retained: () => evidence.retained(),
-      current: (record) => evidence.current(record),
       writer: this.writer,
     });
   }
