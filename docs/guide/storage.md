@@ -197,8 +197,11 @@ addressed only through the schema's key paths; a new `ENVELOPE_SCHEMA_VERSION` i
 ### Standalone private channels
 
 Give a standalone `ConcordPrivateChannel` a scoped handle from your own store. The handle limits the engine to one
-partition of one account and community, and stops working when that generation closes. Persist key changes before
-installing them; only install a removal once your durable cleanup intent and material update have been accepted.
+partition of one account and community, and stops working when that generation closes. Pass the community material and
+rotation permissions as one `authority` value stream (a `BehaviorSubject` works) and push a new snapshot whenever they
+change. In `commitKeyChange`, persist the new key, recheck the guards, then install it; only install a removal once your
+durable cleanup intent and material update have been accepted. Subscribe to `admission$` to see messages as they become
+stored history.
 
 For standalone channels, `bans` controls visibility and which new messages are kept. If you supply it, use `settledBans`
 to confirm when pending history can become visible and when already held messages from banned authors can be erased.
@@ -209,10 +212,18 @@ import { ConcordPrivateChannel, Envelopes } from "@applesauce/concord/client";
 
 const database = envelopeDatabaseFactory(pubkey, communityId);
 const store = new Envelopes.ConcordEnvelopeStore(database);
+const authority = new BehaviorSubject({ material, isAuthorized: (rotator: string) => rotator === owner });
 const channel = new ConcordPrivateChannel({
   ...channelOptions,
+  authority,
   channelKey,
   partition: await store.partition(`channel:${channelKey.id}`),
+  commitKeyChange: async (key, guards) => {
+    await saveChannelKey(key);
+    if (!guards.validate()) return false;
+    guards.install();
+    return true;
+  },
 });
 await channel.start();
 

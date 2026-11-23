@@ -79,11 +79,13 @@ export {
   type ChannelKeyChangeProof,
   ConcordPrivateChannel,
   type ConcordPrivateChannelOptions,
+  type PrivateChannelAuthority,
   type PrivateChannelDrain,
   type PrivateChannelKeyCommit,
   type PrivateChannelRemoval,
   type PrivateChannelWriterChat,
 } from "./channels/private-channel.ts";
+export type { ChannelAdmission } from "./channels/channel-admissions.ts";
 export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
 export type { ChannelWindow, ChannelWindowOptions } from "./channels/envelope-timeline.ts";
 export { ConcordChannelDraft, type ConcordDraftSender } from "./channels/drafts.ts";

@@ -52,6 +52,16 @@
 - `community.state$` is read-only; update community data through the administration, messaging and channel APIs.
 - Standalone `ConcordPrivateChannel` takes a scoped envelope partition and a durable removal callback instead of a raw
   rumor store.
+- `ConcordPrivateChannelOptions` takes community material and rotation, removal, vac, metadata and moderation authority
+  as one `authority` value stream (a `BehaviorSubject<PrivateChannelAuthority>` works) instead of the `material`,
+  `authorityMaterial`, `isAuthorized`, `canRemoveSelf`, `verifyVac`, `canManageMetadata`, `canModerate` and
+  `authorityChanges` options.
+- Private channels announce stored inputs on `admission$` instead of the removed `onChannelInput` and
+  `onDurableChannelEnvelope` options, and the unused `onRemoved` and `writerChat.onWriterVisibilityChanged` options are
+  gone (watch `phase$` for `"removed"`).
+- Private channels commit key changes only through `commitKeyChange`: `prepareKeyChange` is removed and `onKeyChange` is
+  deprecated, still honoured as a persist-then-install commit.
+- `ConcordPrivateChannel` `phase$` and `epoch$` are now read-only `ValueStream`s instead of writable `BehaviorSubject`s.
 
 ### Changed
 

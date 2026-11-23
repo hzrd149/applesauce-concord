@@ -3,6 +3,7 @@
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
+import type { Observable } from "rxjs";
 
 import * as root from "../index.ts";
 import * as helpers from "../helpers/index.ts";
@@ -11,9 +12,12 @@ import * as factories from "../factories/index.ts";
 import * as casts from "../casts/index.ts";
 import * as client from "../client/index.ts";
 import type {
+  ChannelAdmission,
   ConcordMemberships,
   ConcordPlaneSyncCoverage,
+  ConcordPrivateChannelOptions,
   ConcordPurgeScheduleOptions,
+  PrivateChannelAuthority,
   ValueStream,
 } from "../client/index.ts";
 import type { ConcordEnvelopeDatabaseFactory as RootEnvelopeDatabaseFactory } from "../index.ts";
@@ -34,6 +38,7 @@ describe("concord exports", () => {
   it("types public lifecycle state as read-only value streams", () => {
     type Community = InstanceType<typeof client.ConcordCommunity>;
     type Client = InstanceType<typeof client.ConcordClient>;
+    type PrivateChannel = InstanceType<typeof client.ConcordPrivateChannel>;
     type Exposed =
       | Community["phase$"]
       | Community["epoch$"]
@@ -42,12 +47,25 @@ describe("concord exports", () => {
       | Client["communities$"]
       | Client["phase$"]
       | Client["directInvites$"]
-      | Client["communityListDirty$"];
+      | Client["communityListDirty$"]
+      | PrivateChannel["phase$"]
+      | PrivateChannel["epoch$"];
     type Writable = Exposed extends { next(value: never): void } ? Exposed : never;
     const readOnly: [Writable] extends [never] ? true : false = true;
     const phase: ValueStream<string> | undefined = undefined as Community["phase$"] | undefined;
     expect(readOnly).toBe(true);
     expect(phase).toBeUndefined();
+  });
+  it("takes private channel authority as one value stream and announces admissions as a stream", () => {
+    type PrivateChannel = InstanceType<typeof client.ConcordPrivateChannel>;
+    const authority: ConcordPrivateChannelOptions["authority"] | undefined = undefined as
+      | ValueStream<PrivateChannelAuthority>
+      | undefined;
+    const admissions: PrivateChannel["admission$"] | undefined = undefined as
+      | Observable<ChannelAdmission>
+      | undefined;
+    expect(authority).toBeUndefined();
+    expect(admissions).toBeUndefined();
   });
   it("exposes finite plane coverage without exporting internal synchronization engines", () => {
     const coverage: ConcordPlaneSyncCoverage = {
