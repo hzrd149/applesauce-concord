@@ -312,6 +312,8 @@ export class ConcordPrivateChannel {
   private readonly epoch: BehaviorSubject<number>;
   private readonly admissions = new Subject<ChannelAdmission>();
   private readonly commitKeyChange: (channelKey: ChannelKey, guards: PrivateChannelKeyCommit) => Promise<boolean>;
+  /** The deprecated `onKeyChange` shim commits here; its recovered cutoffs re-run rotation like the legacy path did. */
+  private readonly legacyKeyCommit: boolean;
   private readonly id: string;
   /** The exact private data generation. */
   readonly partition: ConcordEnvelopePartition;
@@ -437,6 +439,7 @@ export class ConcordPrivateChannel {
     const { channelKey: _channelKey, ...opts } = options as ConcordPrivateChannelOptions & { channelKey?: ChannelKey };
     this.opts = opts;
     this.commitKeyChange = options.commitKeyChange ?? persistThenCommit(options.onKeyChange);
+    this.legacyKeyCommit = !options.commitKeyChange;
     this.phase$ = asValueStream(this.phase);
     this.admission$ = this.admissions.asObservable();
     this.bans = (options.bans ?? of<ReadonlySet<string>>(new Set<string>())).pipe(
@@ -1082,10 +1085,12 @@ export class ConcordPrivateChannel {
       ),
     };
     if (!current()) return;
-    await this.commitKeyChange(enriched, {
+    const installed = await this.commitKeyChange(enriched, {
       validate: current,
       install: () => this.installChannelKey(enriched, false),
     });
+    // Without an owner commit nothing else re-reads rotation after a recovered cutoff, so retry retained rekeys here.
+    if (installed && this.legacyKeyCommit && !this.disposed) this.rotation.notify();
   }
 
   /** Feed a wrap into the channel directly (an optimistic echo of a rekey the
