@@ -2985,7 +2985,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
   {
     id: "exp-edit-proof-past-expiry",
     group: "A4",
-    rows: ["EXP-06.purge-wins"],
+    rows: ["EXP-06.edit-proof-expiry"],
     sites: [
       {
         file: "client/channels/envelope-timeline.ts",

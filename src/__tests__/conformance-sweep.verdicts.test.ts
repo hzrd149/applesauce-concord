@@ -1022,8 +1022,6 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "EXP-06.purge-wins",
     verdict: "killed",
-    // One verdict per row: the newest clause (no Edit proof past its signed expiry) is recorded here; the earlier
-    // exp-purge-skips-edits kill (221e3bc) still stands for the purge clause.
     mutation: "exp-edit-proof-past-expiry",
     digest: "4619d2495e46684859e095985b9ab0c3e547cb3a139136481a8effc518e3d505",
     failing:
@@ -1574,8 +1572,8 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
       entry.status === "covered" && entry.level === "MUST" && sweepGroupOf(entry) === "A4"
     ).map((entry) => entry.id);
     // Non-vacuity: EXP-01 to EXP-06 and the CORD-08 spec-sweep rows each contribute rows, so an emptied group cannot
-    // pass.
-    expect(rows.length).toBeGreaterThanOrEqual(18);
+    // pass. (EXP-06.edit-proof-expiry split from EXP-06.purge-wins so each clause keeps its own kill.)
+    expect(rows.length).toBeGreaterThanOrEqual(19);
     const recorded = CONFORMANCE_VERDICTS.filter((verdict) => rows.includes(verdict.row));
     expect(recorded.map((verdict) => verdict.row).sort()).toEqual([...rows].sort());
     expect(await verdictProblems(recorded, GUARD_MUTATIONS, MUTATION_EXEMPTIONS, CONFORMANCE_LEDGER)).toEqual([]);
@@ -1611,7 +1609,7 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
     const minimum: Record<SweepGroup, number> = {
       "A3-offline": 19,
       "A3-recovery": 33,
-      A4: 18,
+      A4: 19,
       A5: 40,
       A8: 14,
       A9: 32,

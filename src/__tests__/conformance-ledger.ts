@@ -2543,19 +2543,29 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     requirement: "EXP-06",
     level: "MUST",
     rule:
-      "Purge removes an expired newest Edit even when a pin then shows older bundled text, a refreshed bundle keeps the pin hidden, and no Edit proof outlives its signed expiry or its durable envelope.",
+      "Purge removes an expired newest Edit even when a pin then shows older bundled text, and a refreshed bundle keeps the pin hidden.",
     phase: 4,
     status: "covered",
-    tests: [
-      ...refs(
-        PINS,
-        "purge removes an expired newest Edit even when a pin then shows older bundled text (D-19)",
-        "a pin whose bundled Edit was refreshed stays hidden after its expired Edit is purged (D-19)",
-        "an Edit proof never outlives its durable envelope or its signed expiry (CORD-08 §3)",
-        "an Edit already expired when retention judges it is never retained as a proof (CORD-08 §3)",
-        "keeps an Edit through its last half-second and purges its proof at exact expiry (CORD-08 §3)",
-      ),
-    ],
+    tests: refs(
+      PINS,
+      "purge removes an expired newest Edit even when a pin then shows older bundled text (D-19)",
+      "a pin whose bundled Edit was refreshed stays hidden after its expired Edit is purged (D-19)",
+    ),
+  },
+  {
+    id: "EXP-06.edit-proof-expiry",
+    requirement: "EXP-06",
+    level: "MUST",
+    rule:
+      "No Edit proof outlives its signed expiry or its durable envelope: a proof is withheld at exact expiry even before any purge runs.",
+    phase: 4,
+    status: "covered",
+    tests: refs(
+      PINS,
+      "an Edit proof never outlives its durable envelope or its signed expiry (CORD-08 §3)",
+      "an Edit already expired when retention judges it is never retained as a proof (CORD-08 §3)",
+      "keeps an Edit through its last half-second and purges its proof at exact expiry (CORD-08 §3)",
+    ),
   },
   {
     id: "EXP-01.host-swept",
