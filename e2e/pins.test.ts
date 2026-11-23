@@ -1094,6 +1094,8 @@ describe("ConcordCommunity pin omission upkeep", () => {
       const original = (await channelRows(community, generalId, [9]))
         .find((rumor) => rumor.id === doomed)!;
       await community.messaging.deleteMessage(generalId, original);
+      // Upkeep is armed only once the deletion reaches the watched pin effects; wait for that edition, not a timer.
+      await waitFor(() => pinEditions(community, net, generalId) > before.length);
       await dutiesSettled(community);
       expect(watching.seen.at(-1)?.map((pin) => pin.text)).toEqual(["keeper"]);
       const after = pinEditionRumors(community, net, generalId);
@@ -1146,6 +1148,8 @@ describe("ConcordCommunity pin edit refresh", () => {
       const watching = await watch(community, generalId);
       sub = watching.sub;
       await community.messaging.editMessage(generalId, id, "second draft");
+      // Refresh is armed only once the Edit reaches the watched pin effects; wait for that edition, not a timer.
+      await waitFor(() => pinEditions(community, net, generalId) > before.length);
       await dutiesSettled(community);
       const after = pinEditionRumors(community, net, generalId);
       expect(after).toHaveLength(before.length + 1);

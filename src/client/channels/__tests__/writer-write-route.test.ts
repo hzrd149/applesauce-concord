@@ -1,6 +1,8 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { EMPTY } from "rxjs";
+import type { JoinMaterial } from "../../../types.ts";
+import { valueStream } from "../../runtime/value-stream.ts";
 import { giftWrap } from "../../../operations/gift-wrap.ts";
 import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
 import { readEnvelopeSource } from "../../sync/history-evidence.ts";
@@ -9,8 +11,8 @@ import { ChannelAccess } from "../channel-access.ts";
 import { WriterWriteRoute } from "../writer-write-route.ts";
 import { channelId, chat, neverExpected, writerFixture } from "./writer-fixture.ts";
 
-async function fixture() {
-  const f = await writerFixture();
+async function fixture(material$?: Parameters<typeof writerFixture>[0]) {
+  const f = await writerFixture(material$);
   let selfDelete = false;
   const channelAccess = new ChannelAccess({
     database: f.database,
@@ -88,6 +90,49 @@ it("channel visibility accepts only the exact public read source of a retained s
       .toBe(
         false,
       );
+  } finally {
+    await f.close();
+  }
+});
+
+it("channel visibility derives an accepted material's source keys once, not per currency check or row", async () => {
+  // Channel access re-reads the policy on every currency check and judges every retained row; re-deriving the
+  // ECDH-backed Control scope and channel keys there starved startup reads under load.
+  let derivations = 0;
+  const f = await fixture((material) => {
+    const counted = new Proxy(material, {
+      get: (target, key, receiver) => {
+        // Only key derivation reads these; the cheap coordinate comparison does not.
+        if (key === "control_root" || key === "held_roots") derivations++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    return valueStream(() => counted as JoinMaterial, EMPTY);
+  });
+  try {
+    const read = f.keys.channels.get(channelId)!;
+    const epoch = f.keys.material.root_epoch;
+    const plane = f.keys.planes.get(read.pk)!;
+    const wrap = await giftWrap(read.sk, read.convKey, f.signer)({
+      ...chat,
+      tags: [["channel", channelId], ["epoch", String(epoch)], ["ms", "0"]],
+    });
+    const row = envelopeFromDecoded("channels", wrap, decodeReceivedWrap(wrap, plane)!, plane, [
+      readEnvelopeSource("channel", epoch, read.pk, epoch),
+    ]);
+    const source = readEnvelopeSource("channel", epoch, read.pk, epoch);
+    const first = f.route.visibilityPolicy(channelId)!;
+    expect(first.acceptsSource(row, source)).toBe(true);
+    expect(f.route.channelReadCapability(row, source)?.convKey).toEqual(read.convKey);
+    expect(derivations).toBeGreaterThan(0);
+    derivations = 0;
+    for (let i = 0; i < 20; i++) {
+      const policy = f.route.visibilityPolicy(channelId)!;
+      expect(policy.revision).toBe(first.revision);
+      expect(policy.acceptsSource(row, source)).toBe(true);
+      expect(policy.acceptsSource(row, { ...source, rootId: "9a".repeat(32) })).toBe(false);
+    }
+    expect(derivations).toBe(0);
   } finally {
     await f.close();
   }

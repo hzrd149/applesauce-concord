@@ -85,6 +85,8 @@
 
 ### Fixed
 
+- Channel timelines (`timelineWindow$`, `messages$`) show retained messages much sooner after a community starts or
+  catches up.
 - Communities no longer report `storage-cleanup` diagnostics for membership-history reads cut short by their own
   disposal.
 - Automatic Pin List upkeep no longer drops or rewrites a pin from channel evidence whose source a newly accepted

@@ -2,7 +2,7 @@ import type { EventTemplate, Rumor } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { canonicalJson } from "../../helpers/community-list.ts";
-import { channelGroupKey, controlKeyFor } from "../../helpers/crypto.ts";
+import { channelGroupKey, controlKeyFor, type GroupKey } from "../../helpers/crypto.ts";
 import {
   channelEpochOf,
   type ConcordKeys,
@@ -33,6 +33,60 @@ import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterDeliveryService } from "./writer-delivery-service.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
 import type { WriterRuntime, WriterWork } from "./writer-work.ts";
+
+/** A candidate epoch a retained row's recorded source may name, with its ECDH-backed coordinates derived once. */
+type SourceCandidate = {
+  readonly material: JoinMaterial;
+  scope(): string;
+  address(): string;
+  channel(channelId: string): GroupKey;
+};
+
+/** Coordinates derived from one accepted material object, which is replaced rather than mutated. */
+type MaterialCoordinates = {
+  readonly tip: SourceCandidate;
+  readonly publicCandidates: readonly SourceCandidate[];
+  readonly privateCandidates: readonly SourceCandidate[];
+};
+
+const coordinates = new WeakMap<JoinMaterial, MaterialCoordinates>();
+
+function candidate(material: JoinMaterial): SourceCandidate {
+  let scope: string | undefined;
+  let address: string | undefined;
+  const channels = new Map<string, GroupKey>();
+  return {
+    material,
+    scope: () => scope ??= controlPairScope(material),
+    address: () => address ??= controlKeyFor(material).pk,
+    channel: (channelId) => {
+      let key = channels.get(channelId);
+      if (!key) {
+        key = channelGroupKey(hexToBytes(material.community_root), hexToBytes(channelId), material.root_epoch);
+        channels.set(channelId, key);
+      }
+      return key;
+    },
+  };
+}
+
+/**
+ * Channel access re-reads the visibility policy on every currency check and judges every retained row's source, so
+ * derive each accepted material's Control pair scope, source candidates and public channel keys once.
+ */
+function materialCoordinates(material: JoinMaterial): MaterialCoordinates {
+  let cached = coordinates.get(material);
+  if (!cached) {
+    const tip = candidate(material);
+    cached = {
+      tip,
+      publicCandidates: [tip, ...deriveBaseKeys(material).archived.map(({ material }) => candidate(material))],
+      privateCandidates: [tip, ...explicitAncestors(material).map(candidate)],
+    };
+    coordinates.set(material, cached);
+  }
+  return cached;
+}
 
 /**
  * Proves a deletion is this member's scrub of its own historical Chat, the only Chat publication allowed after
@@ -249,7 +303,7 @@ export class WriterWriteRoute {
       !sameMaterialCoordinate(this.state.material, material)
     ) return;
     if (this.options.history.siblingPending) return;
-    return controlPairScope(material);
+    return materialCoordinates(material).tip.scope();
   }
 
   /**
@@ -263,19 +317,18 @@ export class WriterWriteRoute {
     const address = source.readAddress;
     const epoch = source.readEpoch;
     if (!address || epoch === undefined || !envelope.plane.channelId) return;
-    const possible = envelope.partition === "channels"
-      ? [this.material, ...deriveBaseKeys(this.material).archived.map(({ material }) => material)]
-      : [this.material, ...explicitAncestors(this.material)];
-    const material = possible.find((m) => {
-      if (m.root_epoch !== source.rootEpoch) return false;
+    const known = materialCoordinates(this.material);
+    const possible = envelope.partition === "channels" ? known.publicCandidates : known.privateCandidates;
+    const match = possible.find((m) => {
+      if (m.material.root_epoch !== source.rootEpoch) return false;
       if (envelope.partition === "channels" && source.controlAddress === undefined) {
-        return source.rootId === readEnvelopeSource("channel", m.root_epoch, address).rootId &&
-          channelGroupKey(hexToBytes(m.community_root), hexToBytes(envelope.plane.channelId!), m.root_epoch).pk ===
-            address;
+        return source.rootId === readEnvelopeSource("channel", m.material.root_epoch, address).rootId &&
+          m.channel(envelope.plane.channelId!).pk === address;
       }
-      return controlPairScope(m) === source.rootId && controlKeyFor(m).pk === source.controlAddress;
+      return m.scope() === source.rootId && m.address() === source.controlAddress;
     });
-    if (!material) return;
+    if (!match) return;
+    const material = match.material;
     if (envelope.partition.startsWith("channel:")) {
       const resolved = this.options.channels.get(envelope.plane.channelId)?.readCapability(source);
       if (resolved) return resolved;
@@ -291,7 +344,7 @@ export class WriterWriteRoute {
       return;
     }
     if (epoch !== material.root_epoch) return;
-    const key = channelGroupKey(hexToBytes(material.community_root), hexToBytes(envelope.plane.channelId), epoch);
+    const key = match.channel(envelope.plane.channelId);
     if (key.pk !== address) return;
     const cutoff = this.options.history.channelCutoffs(envelope.plane.channelId).get(address)?.retiredAt;
     const publicUntil = this.state.channels.find(({ channel_id }) => channel_id === envelope.plane.channelId)
@@ -329,7 +382,7 @@ export class WriterWriteRoute {
       departures: () => [],
     };
     const departures = this.options.membership.current.departures;
-    const root = controlPairScope(this.material);
+    const root = materialCoordinates(this.material).tip.scope();
     const heads = state.controlVerification?.heads;
     const revision = bytesToHex(sha256(utf8ToBytes(canonicalJson([
       root,
@@ -354,8 +407,8 @@ export class WriterWriteRoute {
         if (read) return row.ms < (read.beforeMs ?? Infinity);
         // A lost read key is not itself revocation of a previously authenticated private source.
         return row.partition === `channel:${channelId}` &&
-          [this.material, ...explicitAncestors(this.material)].some((m) =>
-            controlPairScope(m) === source.rootId && controlKeyFor(m).pk === source.controlAddress
+          materialCoordinates(this.material).privateCandidates.some((m) =>
+            m.scope() === source.rootId && m.address() === source.controlAddress
           );
       },
     };
