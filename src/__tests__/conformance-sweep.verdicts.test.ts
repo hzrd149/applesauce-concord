@@ -1287,10 +1287,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "BAN-05.devices",
     verdict: "killed",
     mutation: "ban-heal-not-keyed-to-head",
-    digest: "18ccac3224ea038cc0f7745b67d79763fe2f8064cc39ad60ef7e6e8e1caa4d73",
+    digest: "54ee137d598e54aad847ddec7d8687a42a6f1c03fec7a469085c96991f8828eb",
     failing:
       "ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-19, D-21) > two engines with one signer publish at most one heal between them",
-    sweptAt: "22d112afc3d86d000e2a7ab1caa2be73a60879b4",
+    sweptAt: "bcd2dbefe0c3c7dd79682a980507db890f3ef3f6",
   },
   {
     row: "BAN-05.mixed-rank-heal",
@@ -1359,10 +1359,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "DEC-04.fallback-no-republish",
     verdict: "killed",
     mutation: "ban-pinner-edition-kept-after-ban",
-    digest: "4529893c8840362bbc3e0c9fe9df1c54256bc8d5aeea4d7c37c8563d4475ba19",
+    digest: "9fdd2119c709fa1e37c6e70d1aaa9eba11c22b6982d76c353e521aa8792fc470",
     failing:
       "banned pinners (DEC-04, D-16) > banning a pinner who edited the Pin List falls back to the earlier list and publishes no Pin List edition (D-16)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "bcd2dbefe0c3c7dd79682a980507db890f3ef3f6",
   },
   {
     row: "DEC-04.writer-replaces-reverted-head",
