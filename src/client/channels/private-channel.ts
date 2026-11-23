@@ -30,7 +30,7 @@ import type { EventTemplate } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import type { ISigner } from "applesauce-signers";
 import type { RelayPool } from "applesauce-relay";
-import { getSeenRelays, mergeRelaySets } from "applesauce-core/helpers/relays";
+import { mergeRelaySets } from "applesauce-core/helpers/relays";
 
 import { logger } from "../../logger.ts";
 import { asValueStream, deriveValueStream, type ValueStream } from "../runtime/value-stream.ts";
@@ -46,8 +46,7 @@ import {
 } from "../../helpers/keys.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import { checkChatBinding } from "../../helpers/chat.ts";
-import { isRumorExpired, rumorExpiration } from "../../helpers/expiration.ts";
-import { channelAccessGroupKey, writerGroupKey } from "../../helpers/crypto.ts";
+import { isRumorExpired } from "../../helpers/expiration.ts";
 import type {
   ChannelKey,
   ConcordPrivateChannelStatus,
@@ -56,19 +55,15 @@ import type {
   JoinMaterial,
 } from "../../types.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
-import type { EnvelopeSource, StoredEnvelope } from "../storage/envelopes/database.ts";
-import { envelopeFromDecoded, sourceKey } from "../storage/envelopes/evidence.ts";
+import type { EnvelopeSource } from "../storage/envelopes/database.ts";
 import { valueBytes } from "../storage/envelopes/query.ts";
 import { type ChannelSyncContext, syncChannelRekeys } from "../sync/channel-sync.ts";
 import type { StreamSyncContext } from "../sync/sync-stream.ts";
-import type { SyncSigners } from "../sync/context.ts";
 import { LiveReceive } from "../sync/live-receive.ts";
-import { streamAuthorBatch } from "../sync/sync-stream.ts";
 import { RotationCoordinator, type RotationDiagnostic } from "../administration/rotation.ts";
-import { type ChannelAccessPlane, openChannelAccess, type ReceivedChannelDelivery } from "./access-delivery.ts";
+import type { ReceivedChannelDelivery } from "./access-delivery.ts";
 import type { ChannelAccess } from "./channel-access.ts";
 import type { ChannelVisibilityQuery, ChannelVisibilityWindow, ChannelVisibleRow } from "./channel-visibility.ts";
-import { projectSources, sourceAdmission } from "./channel-visibility.ts";
 import { EnvelopeChannelTimeline } from "./envelope-timeline.ts";
 import { PrivateChannelTeardown } from "./private/teardown.ts";
 import { PrivateChannelState } from "./private/state.ts";
@@ -78,22 +73,15 @@ import { PrivateChannelRetention } from "./private/retention.ts";
 import { PrivateKeyAdoption } from "./private/key-adoption.ts";
 import { PrivateHistoryActivity } from "./private/history-activity.ts";
 import { PrivateChannelSyncWorkers } from "./private/sync-workers.ts";
+import { archivedReadKeys, PrivateWriterReads } from "./private/writer-reads.ts";
 import { PrivateRekeyLedger } from "./private/rekey-ledger.ts";
 import type { SeenWriterPost } from "./writer-backstop.ts";
-import { readWriterCertificate, verifyWriterCertificate } from "../../helpers/writers.ts";
-import {
-  bindOpenedChannelChat,
-  type ChannelChatJudgment,
-  type ChannelChatReadKey,
-  type ChannelChatSource,
-  channelKindMoves,
-  type ChannelPostingLedger,
-  type OpenChannelChat,
-  openChannelChat,
-  routeChannelChat,
-  type RoutedChannelChat,
-  writerPostingAllowed,
-  type WriterPostingMaterial,
+import type {
+  ChannelChatJudgment,
+  ChannelChatReadKey,
+  ChannelPostingLedger,
+  RoutedChannelChat,
+  WriterPostingMaterial,
 } from "./writer-chat.ts";
 
 /** Account-scoped writer policy; the engine never treats a held secret as Roster authority. */
@@ -262,7 +250,6 @@ interface PrivateChannelOptions {
 
 const PRIVATE_TIMELINE_LIMIT = 100;
 const PRIVATE_ORIGIN_LIMIT = 128;
-const TIMED_CHAT = new Set([9, 11, 1111, 3302]);
 
 /**
  * The sub-community engine for one private channel. A private channel is keyed
@@ -355,23 +342,9 @@ export class ConcordPrivateChannel {
   private readonly adoption: PrivateKeyAdoption;
   private readonly activity: PrivateHistoryActivity;
   private readonly workers: PrivateChannelSyncWorkers;
+  private readonly writerReads: PrivateWriterReads;
   private liveReceiver!: LiveReceive;
   private walkRevision = 0;
-  private writerEvidenceCoordinate?: string;
-  private readonly writerPostEvidence = new Map<string, SeenWriterPost>();
-  private writerWork: Promise<void> = Promise.resolve();
-  private writerReads = new Set<string>();
-  private readonly writerSessionReadKeys = new Set<string>();
-  private readonly writerSessionWindows = new Set<number>();
-  private writerTransport?: AbortController;
-  private writerTransportKey = "";
-  private writerGapWork?: Promise<void>;
-  private readonly pendingWriterWraps = new Set<string>();
-  private pendingWriterBytes = 0;
-  private archivedRead?: Promise<void>;
-  private archiveCoordinate?: string;
-  private archiveController?: AbortController;
-  private archiveDirty = false;
 
   /** Derive keys and reactive projections without opening relay transport. */
   constructor(options: ConcordPrivateChannelOptions) {
@@ -435,6 +408,29 @@ export class ConcordPrivateChannel {
       settleRotation: () => this.rotation.idle(),
       failed: (cause) => this.backgroundFailed(cause),
     });
+    this.writerReads = new PrivateWriterReads({
+      channelId: this.id,
+      pubkey: options.pubkey,
+      writerChat: options.writerChat,
+      historySync: options.historySync,
+      authority: options.authority,
+      partition: options.partition,
+      eventStore: options.eventStore,
+      state: this.state,
+      ledger: this.ledger,
+      retention: this.retention,
+      jobs: this.jobs,
+      activity: this.activity,
+      reads: {
+        context: (signal, relays, material) => this.syncContext(signal, relays, material),
+        transport: () => this.transport(),
+        plane: (author) => this.receivePlane(author),
+      },
+      signers: () => this.signers,
+      admissions: this.admissions,
+      ephemeralInput: this.ephemeralInput,
+      failed: (cause) => this.backgroundFailed(cause),
+    });
     this.adoption = new PrivateKeyAdoption({
       channelId: this.id,
       generation: options.partition.lease.generation,
@@ -452,7 +448,7 @@ export class ConcordPrivateChannel {
               ...this.syncContext(jobSignal, this.transport(), material),
               route: route(jobSignal),
             }, key), signal),
-        persist: (info, decoded, wrap) => this.persistScoped(info, decoded, wrap),
+        persist: (info, decoded, wrap) => this.writerReads.persistScoped(info, decoded, wrap),
       },
       effects: {
         installed: (prior, next, announce) => {
@@ -494,7 +490,11 @@ export class ConcordPrivateChannel {
         this.state.keys = deriveChannelKeys(options.authority.value.material, options.channelKey);
       }
       this.epoch = new BehaviorSubject<number>(
-        options.channelKey?.epoch ?? this.archivedReadKeys().reduce((tip, { epoch }) => Math.max(tip, epoch), 0),
+        options.channelKey?.epoch ??
+          archivedReadKeys(this.id, options.authority.value.material).reduce(
+            (tip, { epoch }) => Math.max(tip, epoch),
+            0,
+          ),
       );
       this.epoch$ = asValueStream(this.epoch);
       this.rotation = new RotationCoordinator({
@@ -545,7 +545,7 @@ export class ConcordPrivateChannel {
 
       this.extrasSub = this.extras.relays$.subscribe(() => {
         if (!this.state.disposed && this.liveSub) this.openLive();
-        if (this.state.started) this.startArchiveRead();
+        if (this.state.started) this.writerReads.startArchiveRead();
       });
       this.authoritySub = options.authority.subscribe(() => {
         this.state.authorityRevision++;
@@ -658,7 +658,7 @@ export class ConcordPrivateChannel {
         if (!current() || !this.readable()) return;
         let matched = false;
         for (const envelope of origins.rows) {
-          const source = this.visibleReadOrigin(envelope);
+          const source = this.writerReads.visibleReadOrigin(envelope);
           if (!source) continue;
           const size = valueBytes(envelope);
           if (size > (query.maxBytes ?? 4 * 1024 * 1024) - bytes) {
@@ -677,14 +677,6 @@ export class ConcordPrivateChannel {
       }
     }
     return { rows, cursor: page.cursor, complete: !page.cursor && !originsIncomplete, takeBackPending: false };
-  }
-
-  private visibleReadOrigin(row: StoredEnvelope): EnvelopeSource | undefined {
-    if (row.plane.channelId !== this.channelId) return;
-    return row.sources.find((source) => {
-      const read = this.readCapability(source);
-      return sourceAdmission(row, source)?.disposition === "history" && read && row.ms < (read.beforeMs ?? Infinity);
-    });
   }
 
   private readable(): boolean {
@@ -713,7 +705,7 @@ export class ConcordPrivateChannel {
           if (!this.state.removalPending && !this.state.blocked()) {
             this.accessState$.next(this.state.historical ? "history" : "active");
             this.retention.refresh();
-            if (this.state.started) this.refreshScopedWriters();
+            if (this.state.started) this.writerReads.refreshScopedWriters();
           }
           return;
         } catch (error) {
@@ -735,7 +727,7 @@ export class ConcordPrivateChannel {
     await this.leaseCheck;
     if (this.state.started || !this.readable() || this.state.accessFenced) return;
     this.state.started = true;
-    this.refreshScopedWriters();
+    this.writerReads.refreshScopedWriters();
     this.retention.refresh();
     this.log("starting channel sync walk");
     await this.walk();
@@ -762,17 +754,16 @@ export class ConcordPrivateChannel {
     this.walkRevision++;
     this.liveSub?.unsubscribe();
     this.workers.abortAuthorityRead();
-    this.writerTransport?.abort();
-    this.writerTransportKey = "";
+    this.writerReads.stopTransport();
     this.jobs.reset();
     this.workers.reset();
     this.state.activeChannelKey = undefined;
     this.state.activeKeys = undefined;
     this.signers = new StreamSigners();
     this.accessState$.next("history");
-    this.refreshScopedWriters();
+    this.writerReads.refreshScopedWriters();
     if (this.state.started) {
-      this.startArchiveRead();
+      this.writerReads.startArchiveRead();
       this.phase.next("live");
     }
   }
@@ -827,9 +818,9 @@ export class ConcordPrivateChannel {
     teardown.own("disposed", () => this.state.disposed = true);
     teardown.own("lifetime", () => this.lifetime.abort());
     teardown.own("cancellation", () => this.jobs.abort());
-    teardown.own("writer-transport", () => this.writerTransport?.abort());
+    teardown.own("writer-transport", () => this.writerReads.abortTransport());
     teardown.own("retention-timer", () => this.retention.cancelTimer());
-    teardown.own("writer-evidence", () => this.writerPostEvidence.clear());
+    teardown.own("writer-evidence", () => this.writerReads.clearEvidence());
     teardown.own("live-receive", () => this.liveReceiver.cancel());
     teardown.own("sync-workers", () => this.workers.dispose());
     teardown.own("timeline", () => {
@@ -867,7 +858,7 @@ export class ConcordPrivateChannel {
     const revision = ++this.walkRevision;
     try {
       if (this.state.historical) {
-        this.startArchiveRead();
+        this.writerReads.startArchiveRead();
         this.phase.next("live");
         return;
       }
@@ -875,7 +866,7 @@ export class ConcordPrivateChannel {
       // message lane gates forward authority acquisition or key installation.
       this.openLive();
       this.workers.startMessageJobs();
-      this.startArchiveRead();
+      this.writerReads.startArchiveRead();
       const hydrated = this.ledger.restore();
       this.phase.next("live");
       void this.jobs.track(Promise.all([hydrated, this.workers.reconcileForward()])).catch((cause) => {
@@ -897,103 +888,32 @@ export class ConcordPrivateChannel {
       if (this.receivePlane(event.pubkey)?.type === "rekey") this.liveReceiver.ingest(event);
       return;
     }
-    if (!this.readable()) return;
-    const authority = this.accessPlane();
-    if (authority?.key.pk === event.pubkey) {
-      const opened = openChannelAccess(event, authority.plane);
-      if (opened && this.state.started) {
-        this.enqueueWriterWrap(event, async () => {
-          if (this.accessPlane()?.key.pk === opened.accessAddress) {
-            await this.opts.writerChat?.receiveDelivery?.(opened);
-          }
-        });
-      }
-      return;
-    }
-    const sources = this.extraChatSources(event.pubkey, true);
-    if (sources.length) {
-      for (const source of sources) {
-        const opened = openChannelChat(event, source);
-        if (!opened) continue;
-        this.enqueueWriterWrap(event, async () => {
-          const current = this.refreshChatSource(opened.source);
-          if (current) await this.acceptWriterInput(event, { ...opened, source: current });
-        });
-        break;
-      }
-      return;
-    }
+    if (!this.readable() || this.writerReads.ingest(event)) return;
     this.liveReceiver.ingest(event);
-  }
-
-  /** Resolve a private Chat draft with the held read key and the independent, current writer signing material. */
-  routeWriterChat(draft: EventTemplate): RoutedChannelChat | undefined {
-    if (!this.readable() || this.state.historical) return;
-    const policy = this.opts.writerChat?.policy();
-    if (!policy) return;
-    const material = this.ledger.material();
-    const committed = this.opts.authority.value.material;
-    // A verified rotation can commit in the parent before this observer catches
-    // up. Use the committed key so a send never returns to the retired plane.
-    const held = committed.channels.find(({ id }) => id === this.channelId);
-    if (!held) return;
-    const keys = deriveChannelKeys(committed, held);
-    const { ledger, judgment } = policy;
-    const self = this.opts.pubkey;
-    const permitted = self === judgment.owner ||
-      (!judgment.isBanned(self) && judgment.isMember(self) && judgment.canSend(self, draft.kind) &&
-        (!channelKindMoves(draft.kind) ||
-          writerPostingAllowed(ledger, self, judgment.nowMs, judgment.departures(self))));
-    const writer = ledger && ledger !== "unavailable" && ledger.activeWriter
-      ? this.opts.writerChat?.postingMaterial(ledger.activeWriter.epoch)
-      : undefined;
-    return routeChannelChat(
-      draft,
-      material.community_id,
-      this.channelId,
-      material.root_epoch,
-      self,
-      {
-        address: keys.current.pk,
-        epoch: keys.epoch,
-        convKey: keys.current.convKey,
-        secret: keys.current.sk,
-      },
-      ledger,
-      permitted,
-      writer,
-    );
   }
 
   /** Notify writer transport and admission after the ledger, Roster, memberlist or accepted keys change. */
   refreshWriterChat(): void {
     if (!this.state.started || this.state.disposed || !this.opts.writerChat) return;
     this.openLive();
-    this.startWriterReads();
-    if (this.state.historical) this.startArchiveRead();
-    this.refreshScopedWriters();
+    this.writerReads.startWriterReads();
+    if (this.state.historical) this.writerReads.startArchiveRead();
+    this.writerReads.refreshScopedWriters();
   }
 
-  private refreshScopedWriters(): void {
-    if (this.readable()) {
-      this.opts.writerChat?.scopedAccess.refresh(this.channelId, this.partition.lease);
-    }
+  /** Resolve a private Chat draft with the held read key and the independent, current writer signing material. */
+  routeWriterChat(draft: EventTemplate): RoutedChannelChat | undefined {
+    return this.writerReads.routeWriterChat(draft);
   }
 
   /** Resolve one exact, still-readable private source for a durable writer review. Does not return signing keys. */
   readCapability(source: EnvelopeSource): ChannelChatReadKey | undefined {
-    if (!this.readable()) return;
-    const read = this.writerReadKeys(true).find((key) =>
-      key.address === source.readAddress && key.epoch === source.readEpoch
-    );
-    if (!read) return;
-    const beforeMs = Math.min(read.beforeMs ?? Infinity, source.beforeMs ?? Infinity);
-    return {
-      address: read.address,
-      epoch: read.epoch,
-      convKey: read.convKey.slice(),
-      beforeMs: Number.isFinite(beforeMs) ? beforeMs : undefined,
-    };
+    return this.writerReads.readCapability(source);
+  }
+
+  /** Authenticated, current-epoch writer posts already seen by this device, for manager closing stops. */
+  knownWriterPosts(): readonly SeenWriterPost[] {
+    return this.writerReads.knownWriterPosts();
   }
 
   /** Observe bounded flagged writer posts for a manager, never mixed into ordinary history. */
@@ -1014,467 +934,8 @@ export class ConcordPrivateChannel {
     );
   }
 
-  /** Authenticated, current-epoch writer posts already seen by this device, for manager closing stops. */
-  knownWriterPosts(): readonly SeenWriterPost[] {
-    const ledger = this.opts.writerChat?.policy()?.ledger;
-    const active = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
-    return active && this.writerEvidenceCoordinate === `${active.epoch}:${active.writer}`
-      ? [...this.writerPostEvidence.values()]
-      : [];
-  }
-
-  private noteWriterPost(chat: OpenChannelChat, judgment: ChannelChatJudgment): void {
-    const ledger = judgment.ledger;
-    const active = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
-    const { source: { writer }, event: { rumor, author, ms } } = chat;
-    if (
-      !active || !writer || writer.writer !== active.writer || writer.epoch !== active.epoch ||
-      ![9, 11, 1111, 3302].includes(rumor.kind) || ms > judgment.nowMs + 3_600_000 ||
-      (active.certifier && !verifyWriterCertificate(
-        readWriterCertificate(rumor.tags),
-        judgment.communityId,
-        this.channelId,
-        active.epoch,
-        author,
-        active.certifier,
-      ))
-    ) return;
-    const coordinate = `${active.epoch}:${active.writer}`;
-    if (this.writerEvidenceCoordinate !== coordinate) {
-      this.writerEvidenceCoordinate = coordinate;
-      this.writerPostEvidence.clear();
-    }
-    if (ms > (this.writerPostEvidence.get(author)?.ms ?? -1)) {
-      this.writerPostEvidence.set(author, {
-        author,
-        ms,
-        writerAddress: active.writer,
-        writerEpoch: active.epoch,
-      });
-    }
-  }
-
-  private queueWriter(task: () => Promise<void>): Promise<void> {
-    const run = this.writerWork.then(async () => {
-      if (!this.state.disposed) await task();
-    });
-    this.writerWork = run.catch(() => {});
-    return this.jobs.track(run);
-  }
-
-  private enqueueWriterWrap(wrap: NostrEvent, task: () => Promise<void>): void {
-    if (this.pendingWriterWraps.has(wrap.id)) return;
-    const bytes = new TextEncoder().encode(JSON.stringify(wrap)).length;
-    if (this.pendingWriterWraps.size >= 64 || this.pendingWriterBytes + bytes > 4 * 1024 * 1024) {
-      this.backgroundFailed(new Error("Private writer ingress overflow; history reconciliation required"));
-      if (wrap.kind !== EPHEMERAL_GIFT_WRAP_KIND && !this.writerGapWork) {
-        const job = this.jobs.track(this.writerWork.then(() => {
-          if (!this.readable() || this.state.historical) return;
-          this.writerTransportKey = "";
-          this.writerReads.clear();
-          this.startWriterReads();
-        }));
-        this.writerGapWork = job;
-        void job.catch((error) => this.backgroundFailed(error)).finally(() => {
-          if (this.writerGapWork === job) this.writerGapWork = undefined;
-        });
-      }
-      return;
-    }
-    this.pendingWriterWraps.add(wrap.id);
-    this.pendingWriterBytes += bytes;
-    void this.queueWriter(task).catch((cause) => this.backgroundFailed(cause)).finally(() => {
-      this.pendingWriterWraps.delete(wrap.id);
-      this.pendingWriterBytes -= bytes;
-    });
-  }
-
-  private writerReadKeys(historical: boolean): ChannelChatReadKey[] {
-    if (this.state.historical) return historical ? this.archivedReadKeys() : [];
-    const keys = deriveChannelKeys(this.opts.authority.value.material, this.channelKey);
-    const result: ChannelChatReadKey[] = [{
-      address: keys.current.pk,
-      epoch: keys.epoch,
-      convKey: keys.current.convKey,
-    }];
-    if (!historical) return result;
-    for (const { key, epoch, retiredAt } of keys.held) {
-      result.push({
-        address: key.pk,
-        epoch,
-        convKey: key.convKey,
-        beforeMs: retiredAt === undefined ? undefined : (retiredAt + 1) * 1000,
-      });
-    }
-    for (const read of this.opts.writerChat?.readHistory?.() ?? []) {
-      if (!result.some((key) => key.address === read.address && key.epoch === read.epoch)) {
-        result.push({ ...read, secret: undefined });
-      }
-    }
-    for (const read of this.archivedReadKeys()) {
-      if (!result.some((key) => key.address === read.address && key.epoch === read.epoch)) result.push(read);
-    }
-    return result;
-  }
-
-  private archivedReadKeys(): ChannelChatReadKey[] {
-    return (this.opts.authority.value.material.private_history ?? []).flatMap((entry) => {
-      if (
-        entry.channel_id !== this.id || !/^[a-f0-9]{64}$/i.test(entry.address) ||
-        !/^[a-f0-9]{64}$/i.test(entry.conv_key) || !Number.isSafeInteger(entry.epoch) || entry.epoch < 0
-      ) return [];
-      const cutoff = Math.min(
-        entry.before_ms ?? Infinity,
-        entry.retired_at === undefined ? Infinity : (entry.retired_at + 1) * 1000,
-      );
-      if (Number.isNaN(cutoff) || cutoff < 0) return [];
-      return [{
-        address: entry.address,
-        epoch: entry.epoch,
-        convKey: hexToBytes(entry.conv_key),
-        beforeMs: Number.isFinite(cutoff) ? cutoff : undefined,
-      }];
-    });
-  }
-
-  private startArchiveRead(): void {
-    if (this.opts.historySync === "off" || this.state.disposed) return;
-    const reads = this.archivedReadKeys();
-    if (!reads.length) {
-      this.archiveController?.abort();
-      this.archiveCoordinate = undefined;
-      return;
-    }
-    const policy = this.opts.writerChat?.policy();
-    const ledger = policy?.ledger;
-    const writers = this.state.historical && ledger && ledger !== "unavailable" ? ledger.windows : [];
-    const coordinate = JSON.stringify([
-      this.state.historical,
-      reads.map(({ address, epoch, beforeMs, convKey }) => [address, epoch, beforeMs, bytesToHex(convKey)]),
-      writers.map(({ writer, epoch }) => [writer, epoch]),
-      this.transport(),
-    ]);
-    if (this.archiveCoordinate === coordinate) return;
-    if (this.archivedRead) {
-      this.archiveDirty = true;
-      this.archiveController?.abort();
-      return;
-    }
-    this.archiveCoordinate = coordinate;
-    const controller = new AbortController();
-    this.archiveController = controller;
-    this.activity.begin("archive");
-    const job = this.jobs.track((async () => {
-      for (const read of reads) {
-        const key = { channelId: this.channelId, read };
-        const sources: ChannelChatSource[] = [
-          key,
-          ...writers.map(({ writer, epoch }) => ({ ...key, writer: { writer, epoch } })),
-        ];
-        if (this.state.disposed || controller.signal.aborted) return;
-        const authors = [...new Set(sources.map((source) => source.writer?.writer ?? read.address))];
-        const info = this.sourceInfo(key);
-        const batch = await this.jobs.schedule("history", (signal) =>
-          streamAuthorBatch(
-            {
-              ...this.syncContext(signal),
-              // Holds no key, so these reads wait for and answer no AUTH.
-              signers: new StreamSigners(),
-              route: async (_info, decoded, _report, wrap) => {
-                if (signal.aborted || this.state.removalPending || !wrap) return;
-                for (const candidate of sources) {
-                  const source = this.refreshChatSource(candidate);
-                  const chat = source && bindOpenedChannelChat(decoded, source);
-                  if (!source || !chat || decoded.ms >= (source.read.beforeMs ?? Infinity)) continue;
-                  if (this.opts.writerChat) await this.acceptWriterInput(wrap, chat);
-                  else await this.retainChat(info, decoded, wrap, true);
-                  break;
-                }
-              },
-            },
-            authors,
-            new Map(authors.map((author) => [author, info])),
-          ), controller.signal);
-        if (batch.cancelled && this.archiveCoordinate === coordinate) this.archiveCoordinate = undefined;
-        if (!batch.cancelled && !batch.complete) {
-          this.backgroundFailed(new Error("Private archive coverage incomplete: not every relay completed"));
-          if (this.archiveCoordinate === coordinate) this.archiveCoordinate = undefined;
-        }
-      }
-    })());
-    this.archivedRead = job;
-    void job.catch((error) => {
-      if (this.archiveCoordinate === coordinate) this.archiveCoordinate = undefined;
-      this.backgroundFailed(error);
-    }).finally(() => {
-      this.archivedRead = undefined;
-      this.archiveController = undefined;
-      this.activity.end("archive");
-      if (this.archiveDirty) {
-        this.archiveDirty = false;
-        this.startArchiveRead();
-      }
-    });
-  }
-
-  private extraChatSources(address: string, historical: boolean): ChannelChatSource[] {
-    const policy = this.opts.writerChat?.policy();
-    if (!policy) return [];
-    const reads = this.writerReadKeys(historical);
-    const ledger = policy.ledger;
-    const windows = ledger && ledger !== "unavailable"
-      ? ledger.windows.filter((window) => window.writer === address)
-      : [];
-    if (windows.length) {
-      return windows.flatMap(({ writer, epoch }) =>
-        reads.map((read) => ({
-          channelId: this.channelId,
-          read,
-          writer: { writer, epoch },
-        }))
-      );
-    }
-    if (this.opts.writerChat?.readHistory?.().some((key) => key.address === address)) {
-      return reads.filter((key) => key.address === address).map((read) => ({ channelId: this.channelId, read }));
-    }
-    return [];
-  }
-
-  private accessPlane(): { plane: ChannelAccessPlane; key: ReturnType<typeof channelAccessGroupKey> } | undefined {
-    if (this.state.historical || this.state.disposed || this.state.removalPending) return;
-    if (!this.opts.writerChat?.receiveDelivery || !this.opts.writerChat.policy()) return;
-    const material = this.ledger.material();
-    const plane = {
-      channelId: this.channelId,
-      root: hexToBytes(material.community_root),
-      rootEpoch: material.root_epoch,
-    };
-    return { plane, key: channelAccessGroupKey(plane.root, hexToBytes(this.channelId), plane.rootEpoch) };
-  }
-
-  private writerAuthKey(address: string): ReturnType<typeof writerGroupKey> | undefined {
-    if (this.state.historical || this.state.disposed || this.state.removalPending) return;
-    const policy = this.opts.writerChat?.policy();
-    const ledger = policy?.ledger;
-    const active = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
-    if (!policy || !active || active.writer !== address || active.root !== this.ledger.material().root_epoch) return;
-    const self = this.opts.pubkey;
-    if (
-      self !== policy.judgment.owner &&
-      (policy.judgment.isBanned(self) || !policy.judgment.isMember(self))
-    ) return;
-    const material = this.opts.writerChat?.postingMaterial(active.epoch);
-    if (!material || material.secret.length !== 32) return;
-    const key = writerGroupKey(material.secret, hexToBytes(this.channelId), active.epoch);
-    return key.pk === address ? key : undefined;
-  }
-
-  private readonly onWriterAuthRequired: StreamSigners["onAuthRequired"] = (ctx) =>
-    this.signers.withTransientKey((pk) => this.writerAuthKey(pk), (address) => {
-      if (this.state.disposed || this.state.historical || !this.state.leaseOpen) return false;
-      // Conflicting authority can still overturn a prepared revoke; Chat/access AUTH cannot.
-      return this.state.removalPending ? this.receivePlane(address)?.type === "rekey" : this.readable();
-    })(ctx);
-
-  /** Sync jobs register into `signers` and answer AUTH with its transient writer capability too. */
-  private readonly syncSigners: SyncSigners = this.writerSyncSigners(() => this.signers);
-
-  /** A sync signer view over `held` whose AUTH answers include the active writer capability. */
-  private writerSyncSigners(held: () => StreamSigners): SyncSigners {
-    return {
-      get: (pubkey) => held().get(pubkey),
-      register: (keys) => held().register(keys),
-      onAuthRequired: this.onWriterAuthRequired,
-    };
-  }
-
-  private sourceInfo(source: ChannelChatSource): PlaneInfo {
-    return {
-      type: "channel",
-      channelId: this.channelId,
-      epoch: source.read.epoch,
-      convKey: source.read.convKey,
-      readAddress: source.read.address,
-      writerEpoch: source.writer?.epoch,
-      beforeMs: source.read.beforeMs,
-      ...(source.read.beforeMs === undefined ? {} : { retiredAt: Math.ceil(source.read.beforeMs / 1000) - 1 }),
-    };
-  }
-
   private envelopeSources(info: PlaneInfo, wrap: NostrEvent): EnvelopeSource[] {
     return planes.envelopeSources(this.channelId, this.opts.authority.value, info, wrap);
-  }
-
-  private scopedEnvelope(
-    info: PlaneInfo,
-    decoded: DecodedEvent,
-    wrap: NostrEvent,
-  ): ReturnType<typeof envelopeFromDecoded> | undefined {
-    const sources = this.envelopeSources(info, wrap);
-    if (!sources.length) return;
-    const expiration = info.type === "channel" ? rumorExpiration(decoded.rumor) : undefined;
-    return envelopeFromDecoded(
-      this.partition.lease.partition,
-      wrap,
-      decoded,
-      {
-        ...info,
-        channelId: this.channelId,
-        readAddress: info.type === "channel" ? info.readAddress ?? wrap.pubkey : undefined,
-      },
-      sources,
-      [...getSeenRelays(wrap) ?? []].map((url) => ({ url, type: "returned" as const })),
-      expiration === undefined ? undefined : { expiresAt: expiration },
-    );
-  }
-
-  private async persistScoped(
-    info: PlaneInfo,
-    decoded: DecodedEvent,
-    wrap: NostrEvent,
-    disposition?: "history" | "held",
-    silent = false,
-    validate: () => boolean = () => true,
-  ): Promise<"stored" | "duplicate" | false> {
-    const partition = this.partition;
-    const envelope = this.scopedEnvelope(info, decoded, wrap);
-    if (!envelope) return false;
-    if (!disposition) {
-      const result = await partition.add(envelope, { priority: "authority" });
-      if (result.status !== "durable") {
-        throw new Error(`Private channel envelope persistence ${result.status}: ${result.operationId}`);
-      }
-      return "stored";
-    }
-    const [prior] = (await partition.envelopes({ wrapIds: [wrap.id] }, { limit: 1 })).rows;
-    if (!this.readable() || !validate()) return false;
-    const bans = this.retention.bans;
-    const settledBans = this.retention.settledBans;
-    const hold = prior?.projection.disposition === "held" &&
-      ((this.retention.gated && !settledBans) || bans.has(decoded.author) || settledBans?.has(decoded.author));
-    const admitted = hold ? "held" : disposition;
-    const existing = new Set(prior?.sources.map(sourceKey));
-    const updates = envelope.sources.flatMap((source) => {
-      const old = prior && sourceAdmission(prior, source);
-      if (old?.disposition === "history" || old?.disposition === admitted) return [];
-      return [{
-        sourceKey: sourceKey(source),
-        disposition: admitted,
-        admittedHistory: admitted === "history" || old?.admittedHistory,
-        silent: admitted === "history" && (silent || !!prior),
-      }];
-    });
-    if (!updates.length) {
-      const result = await partition.add(envelope);
-      if (result.status !== "durable") {
-        throw new Error(`Private channel envelope persistence ${result.status}: ${result.operationId}`);
-      }
-      return "duplicate";
-    }
-    const projection = projectSources(prior, updates);
-    const expectedSourceRevision = prior
-      ? prior.sourceRevision + Number(envelope.sources.some((source) => !existing.has(sourceKey(source))))
-      : 0;
-    const result = await partition.transition({
-      put: [envelope],
-      mark: [{
-        wrapId: wrap.id,
-        expectedRevision: prior?.projection.judgmentRevision ?? 0,
-        expectedSourceRevision,
-        projection,
-      }],
-    }, {
-      stillCurrent: () =>
-        this.readable() && validate() &&
-        (prior?.projection.disposition !== "held" || admitted !== "history" ||
-          (this.retention.bans === bans && this.retention.settledBans === settledBans)),
-    });
-    if (result.status !== "applied" || result.evicted.some(({ wrapId }) => wrapId === wrap.id)) return false;
-    return prior || admitted === "held" ? "duplicate" : "stored";
-  }
-
-  private async retainChat(info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent, silent = false): Promise<boolean> {
-    if (!this.readable() || isRumorExpired(decoded.rumor) || decoded.ms > Date.now() + 3_600_000) return false;
-    const validate = () =>
-      this.writerReadKeys(true).some((read) =>
-        read.address === (info.readAddress ?? wrap.pubkey) && read.epoch === info.epoch &&
-        decoded.ms < (read.beforeMs ?? Infinity)
-      );
-    if (!validate()) return false;
-    if (wrap.kind === EPHEMERAL_GIFT_WRAP_KIND) {
-      if (this.retention.banned(decoded.author)) return false;
-      this.ephemeralInput.next({ info, decoded });
-      return true;
-    }
-    if (TIMED_CHAT.has(decoded.rumor.kind) && decoded.ms > Date.now()) {
-      const authorBanned = () => this.retention.banned(decoded.author);
-      if (authorBanned()) return false;
-      await this.persistScoped(
-        info,
-        decoded,
-        wrap,
-        "held",
-        false,
-        () => !authorBanned() && validate(),
-      );
-      return false;
-    }
-    const retained = await this.persistScoped(info, decoded, wrap, "history", silent, validate);
-    if (!retained || !this.readable() || !validate() || isRumorExpired(decoded.rumor)) return false;
-    if (retained !== "duplicate") {
-      if (!silent) this.notifyRetainedInput(info, decoded);
-      await this.notifyDurableInput(info, decoded, wrap.id);
-    }
-    return true;
-  }
-
-  private notifyRetainedInput(info: PlaneInfo, decoded: DecodedEvent): void {
-    this.admissions.next({ channelId: this.id, info, decoded });
-  }
-
-  private async notifyDurableInput(info: PlaneInfo, decoded: DecodedEvent, wrapId: string): Promise<void> {
-    if (!this.admissions.observed || !this.readable()) return;
-    try {
-      const [row] = (await this.partition.envelopes(
-        { wrapIds: [wrapId] },
-        { limit: 1 },
-        { planeType: "channel", disposition: "history" },
-      )).rows;
-      if (row && this.readable() && this.visibleReadOrigin(row)) {
-        this.admissions.next({ channelId: this.id, info, decoded, row });
-      }
-    } catch (error) {
-      if (this.readable()) this.backgroundFailed(error);
-    }
-  }
-
-  private async acceptWriterInput(wrap: NostrEvent | undefined, chat: OpenChannelChat): Promise<void> {
-    if (!this.readable() || !wrap || chat.event.ms >= (chat.source.read.beforeMs ?? Infinity)) return;
-    const policy = this.opts.writerChat?.policy();
-    const access = this.opts.writerChat?.scopedAccess;
-    if (!access) return;
-    const info = this.sourceInfo(chat.source);
-    if (policy) this.noteWriterPost(chat, { ...policy.judgment, ledger: policy.ledger });
-    if (wrap.kind === EPHEMERAL_GIFT_WRAP_KIND) {
-      if (access.allowsTransient(this.channelId, chat)) this.ephemeralInput.next({ info, decoded: chat.event });
-      return;
-    }
-    const envelope = this.scopedEnvelope(info, chat.event, wrap);
-    if (!envelope) return;
-    const outcome = await access.admit(envelope, this.partition.lease);
-    if (outcome === "retry") throw new Error("Private writer evidence admission incomplete; retry required");
-    if (outcome === "history" && this.readable()) this.notifyRetainedInput(info, chat.event);
-    if (outcome === "history" || outcome === "silent") await this.notifyDurableInput(info, chat.event, wrap.id);
-  }
-
-  private refreshChatSource(prior: ChannelChatSource): ChannelChatSource | undefined {
-    const read = this.writerReadKeys(true).find((candidate) =>
-      candidate.address === prior.read.address && candidate.epoch === prior.read.epoch &&
-      bytesToHex(candidate.convKey) === bytesToHex(prior.read.convKey)
-    );
-    if (!read) return;
-    const beforeMs = Math.min(prior.read.beforeMs ?? Infinity, read.beforeMs ?? Infinity);
-    return { ...prior, read: { ...read, beforeMs: Number.isFinite(beforeMs) ? beforeMs : undefined } };
   }
 
   /** Sends a decoded rumor to its destination: chat into the store after the CORD-03 §3
@@ -1501,26 +962,7 @@ export class ConcordPrivateChannel {
       if (decoded.rumor.tags.some(([name]) => name === "wepoch")) return;
       const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
       if (decoded.ms > Date.now() + 3_600_000) return; // CORD-02 §5 / CORD-03 §3.
-      if (this.opts.writerChat) {
-        const guard = currentInfo.retiredAt;
-        const source: ChannelChatSource = {
-          channelId: this.channelId,
-          read: {
-            address: decoded.wrapAuthor!,
-            epoch: currentInfo.epoch!,
-            convKey: currentInfo.convKey,
-            beforeMs: guard === undefined ? undefined : (guard + 1) * 1000,
-          },
-        };
-        const chat = bindOpenedChannelChat(decoded, source);
-        if (chat) {
-          await this.queueWriter(async () => {
-            const read = this.refreshChatSource(chat.source);
-            if (!read) return;
-            await this.acceptWriterInput(wrap, { ...chat, source: read });
-          });
-        }
-      } else if (wrap) await this.retainChat(currentInfo, decoded, wrap);
+      await this.writerReads.routeChat(currentInfo, decoded, wrap);
     } else if (info.type === "rekey") {
       if (this.state.historical || (incoming && incoming.kind !== GIFT_WRAP_KIND)) return;
       const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
@@ -1528,7 +970,7 @@ export class ConcordPrivateChannel {
       await this.ledger.admit(
         decoded,
         this.envelopeSources(currentInfo, wrap),
-        () => this.persistScoped(currentInfo, decoded, wrap),
+        () => this.writerReads.persistScoped(currentInfo, decoded, wrap),
         () =>
           !this.state.disposed && !this.state.historical && this.receivePlane(decoded.wrapAuthor!)?.type === "rekey",
       );
@@ -1560,7 +1002,7 @@ export class ConcordPrivateChannel {
     const { isAuthorized, canRemoveSelf, verifyVac } = this.opts.authority.value;
     return {
       pool: this.opts.pool,
-      signers: this.syncSigners,
+      signers: this.writerReads.syncSigners,
       eventStore: this.opts.eventStore,
       signer: this.opts.signer,
       self: this.opts.pubkey,
@@ -1602,7 +1044,7 @@ export class ConcordPrivateChannel {
     const active = ledger && ledger !== "unavailable" && ledger.activeWriter?.root === this.ledger.material().root_epoch
       ? ledger.activeWriter.writer
       : undefined;
-    const access = this.accessPlane()?.key;
+    const access = this.writerReads.accessPlane()?.key;
     const authors = [
       ...new Set([
         this.keys.current.pk,
@@ -1622,7 +1064,7 @@ export class ConcordPrivateChannel {
     // `ExtraRelays`) still can't tear down and reopen the live socket if
     // neither actually changed.
     const targets = this.transport();
-    const authenticates = active ? this.writerAuthKey(active) !== undefined : false;
+    const authenticates = active ? this.writerReads.writerAuthKey(active) !== undefined : false;
     const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}|${authenticates}`;
     if (sig === this.liveAuthors && this.liveSub && !this.liveSub.closed) return;
     this.liveAuthors = sig;
@@ -1631,7 +1073,7 @@ export class ConcordPrivateChannel {
     const subscription = this.opts.pool
       .subscription(targets, [{ kinds: [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], authors }], {
         waitForAuth: active && !authenticates ? authors.filter((author) => author !== active) : authors,
-        onAuthRequired: this.onWriterAuthRequired,
+        onAuthRequired: this.writerReads.onWriterAuthRequired,
       })
       .subscribe({
         next: (event) => this.ingest(event as NostrEvent),
@@ -1640,154 +1082,7 @@ export class ConcordPrivateChannel {
     this.liveSub = subscription;
     if (this.state.disposed || this.phase$.value === "error") subscription.unsubscribe();
     this.log("live subscription open targets=%d", targets.length);
-    this.startWriterReads();
-  }
-
-  /** Distinct read capability passes for writer (same address across independent private read epochs). */
-  private startWriterReads(): void {
-    if (
-      !this.state.started || this.state.disposed || this.state.historical || this.state.removalPending ||
-      !this.opts.writerChat
-    ) return;
-    const policy = this.opts.writerChat.policy();
-    const ledger = policy?.ledger;
-    const history = this.opts.historySync !== "off";
-    const currentRead = this.writerReadKeys(false)[0];
-    this.writerSessionReadKeys.add(currentRead.address);
-    const activeWriter = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
-    if (activeWriter?.root === this.ledger.material().root_epoch) this.writerSessionWindows.add(activeWriter.epoch);
-    const reads = this.writerReadKeys(true).filter(({ address }) => history || this.writerSessionReadKeys.has(address));
-    const windows = ledger && ledger !== "unavailable"
-      ? ledger.windows.filter(({ epoch }) => history || this.writerSessionWindows.has(epoch))
-      : [];
-    const access = this.accessPlane();
-    const relays = this.transport();
-    const auth = ledger && ledger !== "unavailable" && ledger.activeWriter
-      ? this.writerAuthKey(ledger.activeWriter.writer)
-      : undefined;
-    const signature = JSON.stringify([
-      windows.map(({ writer, epoch }) => [writer, epoch]),
-      reads.map(({ address, epoch }) => [address, epoch]),
-      access?.key.pk,
-      auth?.pk,
-      relays,
-    ]);
-    if (signature === this.writerTransportKey) return;
-    this.writerTransportKey = signature;
-    this.writerTransport?.abort();
-    const controller = new AbortController();
-    this.writerTransport = controller;
-    // Scoped signers are discarded with this exact source snapshot; no departed writer key stays in the registry.
-    const signers = new StreamSigners();
-    signers.register([...(auth ? [auth] : []), ...(access ? [access.key] : [])]);
-    const scoped = this.writerSyncSigners(() => signers);
-    const context = (signal: AbortSignal) => ({ ...this.syncContext(signal, relays), signers: scoped });
-    let complete = true;
-    const failed = (cause: unknown) => {
-      complete = false;
-      if (!controller.signal.aborted) this.backgroundFailed(cause);
-    };
-    const readAccess = async () => {
-      if (access) {
-        const info: PlaneInfo = { type: "rekey", convKey: access.key.convKey };
-        const batch = await this.jobs.schedule(
-          "authority",
-          (signal) =>
-            streamAuthorBatch(
-              {
-                ...context(signal),
-                route: async (_info, decoded, _report, incoming) => {
-                  if (signal.aborted || this.accessPlane()?.key.pk !== access.key.pk) return;
-                  const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
-                  const opened = wrap && openChannelAccess(wrap, access.plane);
-                  if (opened) await this.opts.writerChat?.receiveDelivery?.(opened);
-                },
-              },
-              [access.key.pk],
-              new Map([[access.key.pk, info]]),
-            ),
-          controller.signal,
-        );
-        complete &&= batch.complete;
-      }
-    };
-    const readChat = async () => {
-      const groups: { read: ChannelChatReadKey; selected: typeof windows; current: boolean }[] = [];
-      if (activeWriter?.root === this.ledger.material().root_epoch) {
-        groups.push({
-          read: currentRead,
-          selected: windows.filter(({ epoch }) => epoch === activeWriter.epoch),
-          current: true,
-        });
-      }
-      for (const read of reads) {
-        groups.push({
-          read,
-          selected: read.address === currentRead.address
-            ? windows.filter(({ epoch }) =>
-              epoch !== activeWriter?.epoch || activeWriter.root !== this.ledger.material().root_epoch
-            )
-            : windows,
-          current: false,
-        });
-      }
-      for (const { read, selected, current } of groups) {
-        if (controller.signal.aborted) break;
-        const sources = new Map<string, ChannelChatSource[]>();
-        for (const { writer, epoch } of selected) {
-          const candidates = sources.get(writer) ?? [];
-          candidates.push({ channelId: this.channelId, read, writer: { writer, epoch } });
-          sources.set(writer, candidates);
-        }
-        if (
-          !current && history && this.opts.writerChat?.readHistory?.().some(({ address }) => address === read.address)
-        ) {
-          sources.set(read.address, [...sources.get(read.address) ?? [], { channelId: this.channelId, read }]);
-        }
-        const authors = [...sources.keys()];
-        if (!authors.length) continue;
-        const key = JSON.stringify([authors, read.address, read.epoch, auth?.pk, relays]);
-        if (this.writerReads.has(key)) continue;
-        const info = this.sourceInfo({ read, channelId: this.channelId });
-        const batch = await this.jobs.schedule(
-          current ? "current" : "history",
-          (signal) =>
-            streamAuthorBatch(
-              {
-                ...context(signal),
-                route: async (_info, decoded, _report, incoming) => {
-                  if (signal.aborted) return;
-                  const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
-                  const expected = decoded.wrapAuthor ? sources.get(decoded.wrapAuthor) : undefined;
-                  if (!expected) return;
-                  await this.queueWriter(async () => {
-                    if (signal.aborted) return;
-                    for (const candidate of expected) {
-                      const source = this.refreshChatSource(candidate);
-                      const chat = source && bindOpenedChannelChat(decoded, source);
-                      if (!chat) continue;
-                      await this.acceptWriterInput(wrap, chat);
-                      break;
-                    }
-                  });
-                },
-              },
-              authors,
-              new Map(authors.map((author) => [author, info])),
-            ),
-          controller.signal,
-        ).catch((cause) => {
-          failed(cause);
-          return undefined;
-        });
-        if (batch?.complete) this.writerReads.add(key);
-        else complete = false;
-      }
-    };
-    // Current writer Chat progresses even when an access relay is waiting on AUTH.
-    void this.jobs.track(Promise.all([readAccess().catch(failed), readChat().catch(failed)])).finally(() => {
-      if (!complete && this.writerTransport === controller) this.writerTransportKey = "";
-    });
+    this.writerReads.startWriterReads();
   }
 
   /** Folds the retained rekey events into an adopt / removed / none decision. Total by
