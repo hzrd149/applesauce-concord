@@ -11,14 +11,7 @@ import { decodedFromEnvelope } from "../../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";
 import type { PrivateChannelAuthority } from "../private-channel.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
-import {
-  channelPlane,
-  envelopeSources,
-  rekeyAuthorityCoordinate,
-  rekeyMaterial,
-  rekeySources,
-  sameRekeySources,
-} from "./planes.ts";
+import { channelPlane, envelopeSources, rekeyAuthorityCoordinate, rekeyMaterial, rekeySources } from "./planes.ts";
 import type { PrivateChannelState } from "./state.ts";
 
 /** Resident retained Rekey evidence: at most this many wraps... */
@@ -307,11 +300,6 @@ export class PrivateRekeyLedger {
       }
     }).catch(() => {});
     return job;
-  }
-
-  /** Whether two Rekey address sets are equal. */
-  static sameSources(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-    return sameRekeySources(a, b);
   }
 
   private note(decoded: DecodedEvent, sources: readonly EnvelopeSource[]): void {

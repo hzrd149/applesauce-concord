@@ -33,11 +33,11 @@ import {
   type RoutedChannelChat,
   writerPostingAllowed,
 } from "../writer-chat.ts";
+import type { PrivateChannelBans } from "./bans.ts";
 import type { PrivateHistoryActivity } from "./history-activity.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
 import { envelopeSources } from "./planes.ts";
 import type { PrivateRekeyLedger } from "./rekey-ledger.ts";
-import type { PrivateChannelRetention } from "./retention.ts";
 import type { PrivateChannelState } from "./state.ts";
 import type { PrivateSyncReads } from "./sync-workers.ts";
 
@@ -69,7 +69,7 @@ export interface PrivateWriterReadsOptions {
   /** Rekey authority material: the root writer and access planes key on. */
   readonly ledger: Pick<PrivateRekeyLedger, "material">;
   /** Plain-channel ban snapshots holds and admissions are judged against. */
-  readonly retention: Pick<PrivateChannelRetention, "bans" | "settledBans" | "gated" | "banned">;
+  readonly bans: Pick<PrivateChannelBans, "bans" | "settledBans" | "gated" | "banned">;
   readonly jobs: Pick<PrivateChannelJobs, "track" | "schedule">;
   /** Keeps `historySyncing$` true while the archive read runs. */
   readonly activity: PrivateHistoryActivity;
@@ -97,7 +97,7 @@ export class PrivateWriterReads {
   private readonly partition: ConcordEnvelopePartition;
   private readonly state: PrivateWriterReadsOptions["state"];
   private readonly ledger: PrivateWriterReadsOptions["ledger"];
-  private readonly retention: PrivateWriterReadsOptions["retention"];
+  private readonly banSnapshots: PrivateWriterReadsOptions["bans"];
   private readonly jobs: PrivateWriterReadsOptions["jobs"];
   private readonly activity: PrivateHistoryActivity;
   private readonly reads: PrivateSyncReads;
@@ -128,7 +128,7 @@ export class PrivateWriterReads {
     this.partition = options.partition;
     this.state = options.state;
     this.ledger = options.ledger;
-    this.retention = options.retention;
+    this.banSnapshots = options.bans;
     this.jobs = options.jobs;
     this.activity = options.activity;
     this.reads = options.reads;
@@ -602,10 +602,10 @@ export class PrivateWriterReads {
     }
     const [prior] = (await partition.envelopes({ wrapIds: [wrap.id] }, { limit: 1 })).rows;
     if (!this.readable() || !validate()) return false;
-    const bans = this.retention.bans;
-    const settledBans = this.retention.settledBans;
+    const bans = this.banSnapshots.bans;
+    const settledBans = this.banSnapshots.settledBans;
     const hold = prior?.projection.disposition === "held" &&
-      ((this.retention.gated && !settledBans) || bans.has(decoded.author) || settledBans?.has(decoded.author));
+      ((this.banSnapshots.gated && !settledBans) || bans.has(decoded.author) || settledBans?.has(decoded.author));
     const admitted = hold ? "held" : disposition;
     const existing = new Set(prior?.sources.map(sourceKey));
     const updates = envelope.sources.flatMap((source) => {
@@ -641,7 +641,7 @@ export class PrivateWriterReads {
       stillCurrent: () =>
         this.readable() && validate() &&
         (prior?.projection.disposition !== "held" || admitted !== "history" ||
-          (this.retention.bans === bans && this.retention.settledBans === settledBans)),
+          (this.banSnapshots.bans === bans && this.banSnapshots.settledBans === settledBans)),
     });
     if (result.status !== "applied" || result.evicted.some(({ wrapId }) => wrapId === wrap.id)) return false;
     return prior || admitted === "held" ? "duplicate" : "stored";
@@ -656,12 +656,12 @@ export class PrivateWriterReads {
       );
     if (!validate()) return false;
     if (wrap.kind === EPHEMERAL_GIFT_WRAP_KIND) {
-      if (this.retention.banned(decoded.author)) return false;
+      if (this.banSnapshots.banned(decoded.author)) return false;
       this.ephemeralInput.next({ info, decoded });
       return true;
     }
     if (TIMED_CHAT.has(decoded.rumor.kind) && decoded.ms > Date.now()) {
-      const authorBanned = () => this.retention.banned(decoded.author);
+      const authorBanned = () => this.banSnapshots.banned(decoded.author);
       if (authorBanned()) return false;
       await this.persistScoped(
         info,

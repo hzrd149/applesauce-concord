@@ -21,7 +21,7 @@ import type {
 } from "../private-channel.ts";
 import { sameRekeySources } from "./planes.ts";
 import { PRIVATE_REKEY_BYTES, PRIVATE_REKEY_LIMIT, type PrivateRekeyLedger } from "./rekey-ledger.ts";
-import type { PrivateChannelState } from "./state.ts";
+import type { PrivateChannelKeyCell, PrivateChannelState } from "./state.ts";
 
 /** What the engine does around a key or removal commit; adoption owns the decision, the engine its projections. */
 export interface PrivateKeyAdoptionEffects {
@@ -76,8 +76,13 @@ export interface PrivateKeyAdoptionOptions {
   readonly identity: { readonly pubkey: string; readonly signer: ISigner };
   /** `"off"` skips retirement recovery. */
   readonly historySync?: "background" | "off";
-  /** The engine's lifecycle flags; adoption is the single writer of the key and of `removalPending`. */
-  readonly state: PrivateChannelState;
+  /** The engine's read-only lifecycle view. */
+  readonly state: Pick<
+    PrivateChannelState,
+    "disposed" | "historical" | "removalPending" | "leaseOpen" | "authorityRevision" | "channelKey" | "activeChannelKey"
+  >;
+  /** The accepted key and removal fence; adoption is the only part holding it writable. */
+  readonly key: PrivateChannelKeyCell;
   /** Retained Rekey evidence and the revision decisions are rechecked against. */
   readonly ledger: Pick<
     PrivateRekeyLedger,
@@ -105,6 +110,18 @@ export class PrivateKeyAdoption {
   constructor(private readonly options: PrivateKeyAdoptionOptions) {
     this.commitKeyChange = options.commit.commitKeyChange ?? persistThenCommit(options.commit.onKeyChange);
     this.legacyKeyCommit = !options.commit.commitKeyChange;
+  }
+
+  /** Re-derive the accepted key's planes from the current community material (the root may have moved). */
+  rederive(): void {
+    const key = this.options.state.channelKey;
+    this.options.key.activeKeys = deriveChannelKeys(this.options.authority.value.material, key);
+  }
+
+  /** Forward authority ended (conversion to history): drop the posting key; only archived reads remain. */
+  retire(): void {
+    this.options.key.activeChannelKey = undefined;
+    this.options.key.activeKeys = undefined;
   }
 
   /** Adopts a rolled-forward key, persisting before anything public moves: a key that
@@ -171,7 +188,7 @@ export class PrivateKeyAdoption {
       authority === ledger.coordinate() && sameRekeySources(sources, ledger.sources(key));
     const decision = await this.options.readRotation();
     if (decision.kind !== "removed" || !validate()) return;
-    state.removalPending = true;
+    this.options.key.removalPending = true;
     effects.removing(true);
     try {
       const committed = await this.options.commit.commitRemoval({
@@ -195,7 +212,7 @@ export class PrivateKeyAdoption {
       effects.fence();
       throw error;
     } finally {
-      state.removalPending = false;
+      this.options.key.removalPending = false;
       if (!state.disposed) effects.removing(false);
     }
   }
@@ -278,8 +295,8 @@ export class PrivateKeyAdoption {
     const { state, ledger, effects } = this.options;
     const prior = state.channelKey;
     const keys = deriveChannelKeys(this.options.authority.value.material, next);
-    state.channelKey = next;
-    state.keys = keys;
+    this.options.key.activeChannelKey = next;
+    this.options.key.activeKeys = keys;
     if (announce) void ledger.rebase(next).catch((error) => effects.fatal(error));
     effects.installed(prior, next, announce);
   }

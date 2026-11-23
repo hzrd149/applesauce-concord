@@ -66,7 +66,8 @@ import type { ChannelAccess } from "./channel-access.ts";
 import type { ChannelVisibilityQuery, ChannelVisibilityWindow, ChannelVisibleRow } from "./channel-visibility.ts";
 import { EnvelopeChannelTimeline } from "./envelope-timeline.ts";
 import { PrivateChannelTeardown } from "./private/teardown.ts";
-import { PrivateChannelState } from "./private/state.ts";
+import { PrivateChannelKeyCell, PrivateChannelLifecycle, PrivateChannelState } from "./private/state.ts";
+import { PrivateChannelBans } from "./private/bans.ts";
 import { PrivateChannelJobs } from "./private/jobs.ts";
 import * as planes from "./private/planes.ts";
 import { PrivateChannelRetention } from "./private/retention.ts";
@@ -335,7 +336,10 @@ export class ConcordPrivateChannel {
   /** Aborted once, on dispose; unlike the jobs' cancellation it is never renewed. */
   private readonly lifetime = new AbortController();
   private readonly teardown = new PrivateChannelTeardown();
+  /** The flags this facade alone writes; parts read them through {@link state}. */
+  private readonly lifecycle: PrivateChannelLifecycle;
   private readonly state: PrivateChannelState;
+  private readonly banSnapshots: PrivateChannelBans;
   private readonly jobs: PrivateChannelJobs;
   private readonly ledger: PrivateRekeyLedger;
   private readonly retention: PrivateChannelRetention;
@@ -369,7 +373,13 @@ export class ConcordPrivateChannel {
       throw new Error("Private channel writer policy requires durable ChannelAccess");
     }
     this.partition = options.partition;
-    this.state = new PrivateChannelState(options.historical === true, options.cleanupBlocked);
+    this.lifecycle = new PrivateChannelLifecycle(options.historical === true);
+    // Only key adoption keeps this cell writable; every other part reads it through the state view.
+    const key = new PrivateChannelKeyCell(
+      options.channelKey,
+      options.channelKey && deriveChannelKeys(options.authority.value.material, options.channelKey),
+    );
+    this.state = new PrivateChannelState(this.lifecycle, key, options.cleanupBlocked);
     this.jobs = new PrivateChannelJobs(options.eventStore);
     this.ledger = new PrivateRekeyLedger({
       channelId: this.id,
@@ -380,15 +390,7 @@ export class ConcordPrivateChannel {
       notify: () => this.rotation.notify(),
       failed: (cause) => this.backgroundFailed(cause),
     });
-    this.retention = new PrivateChannelRetention({
-      partition: options.partition,
-      state: this.state,
-      enabled: !options.writerChat,
-      gated: options.bans !== undefined,
-      readCapability: (source) => this.readCapability(source),
-      jobs: this.jobs,
-      failed: (cause) => this.backgroundFailed(cause),
-    });
+    this.banSnapshots = new PrivateChannelBans(!options.writerChat, options.bans !== undefined);
     this.activity = new PrivateHistoryActivity(this.historySyncing$);
     this.workers = new PrivateChannelSyncWorkers({
       channelId: this.id,
@@ -418,7 +420,7 @@ export class ConcordPrivateChannel {
       eventStore: options.eventStore,
       state: this.state,
       ledger: this.ledger,
-      retention: this.retention,
+      bans: this.banSnapshots,
       jobs: this.jobs,
       activity: this.activity,
       reads: {
@@ -431,6 +433,15 @@ export class ConcordPrivateChannel {
       ephemeralInput: this.ephemeralInput,
       failed: (cause) => this.backgroundFailed(cause),
     });
+    this.retention = new PrivateChannelRetention({
+      partition: options.partition,
+      state: this.state,
+      enabled: !options.writerChat,
+      bans: this.banSnapshots,
+      reads: this.writerReads,
+      jobs: this.jobs,
+      failed: (cause) => this.backgroundFailed(cause),
+    });
     this.adoption = new PrivateKeyAdoption({
       channelId: this.id,
       generation: options.partition.lease.generation,
@@ -438,6 +449,7 @@ export class ConcordPrivateChannel {
       identity: { pubkey: options.pubkey, signer: options.signer },
       historySync: options.historySync,
       state: this.state,
+      key,
       ledger: this.ledger,
       commit: options,
       readRotation: () => this.readRotation(),
@@ -485,10 +497,6 @@ export class ConcordPrivateChannel {
     // never enter fatal lifecycle UI state and therefore need no recovery latch.
     this.signers = new StreamSigners();
     try {
-      if (options.channelKey) {
-        this.state.channelKey = options.channelKey;
-        this.state.keys = deriveChannelKeys(options.authority.value.material, options.channelKey);
-      }
       this.epoch = new BehaviorSubject<number>(
         options.channelKey?.epoch ??
           archivedReadKeys(this.id, options.authority.value.material).reduce(
@@ -548,7 +556,7 @@ export class ConcordPrivateChannel {
         if (this.state.started) this.writerReads.startArchiveRead();
       });
       this.authoritySub = options.authority.subscribe(() => {
-        this.state.authorityRevision++;
+        this.lifecycle.authorityRevision++;
         if (this.state.disposed || this.phase$.value !== "live" || this.authorityNotificationQueued) return;
         this.authorityNotificationQueued = true;
         queueMicrotask(() => {
@@ -563,14 +571,14 @@ export class ConcordPrivateChannel {
         if (change.type === "reset") this.checkLease();
         else this.retention.refresh();
       });
-      this.retention.watch(this.bans, options.settledBans);
+      this.banSnapshots.watch(this.bans, options.settledBans, () => this.retention.refresh());
       this.ownTeardown();
       this.checkLease();
     } catch (err) {
       this.authoritySub?.unsubscribe();
       this.extrasSub?.unsubscribe();
       this.leaseSub?.unsubscribe();
-      this.retention.unsubscribe();
+      this.banSnapshots.unsubscribe();
       this.extras.dispose();
       throw err;
     }
@@ -685,8 +693,8 @@ export class ConcordPrivateChannel {
 
   private checkLease(): void {
     if (this.state.disposed) return;
-    this.state.leaseRevision++;
-    this.state.leaseOpen = false;
+    this.lifecycle.leaseRevision++;
+    this.lifecycle.leaseOpen = false;
     this.accessState$.next("fenced");
     if (this.leaseCheck) return;
     const partition = this.partition;
@@ -701,7 +709,7 @@ export class ConcordPrivateChannel {
             this.fenceAccess();
             return;
           }
-          this.state.leaseOpen = true;
+          this.lifecycle.leaseOpen = true;
           if (!this.state.removalPending && !this.state.blocked()) {
             this.accessState$.next(this.state.historical ? "history" : "active");
             this.retention.refresh();
@@ -726,7 +734,7 @@ export class ConcordPrivateChannel {
     if (!this.state.leaseOpen && !this.leaseCheck) this.checkLease();
     await this.leaseCheck;
     if (this.state.started || !this.readable() || this.state.accessFenced) return;
-    this.state.started = true;
+    this.lifecycle.started = true;
     this.writerReads.refreshScopedWriters();
     this.retention.refresh();
     this.log("starting channel sync walk");
@@ -748,8 +756,8 @@ export class ConcordPrivateChannel {
    */
   setHistorical(): void {
     if (this.state.disposed || this.state.historical || this.state.accessFenced) return;
-    this.state.historical = true;
-    this.state.authorityRevision++;
+    this.lifecycle.historical = true;
+    this.lifecycle.authorityRevision++;
     this.ledger.clear();
     this.walkRevision++;
     this.liveSub?.unsubscribe();
@@ -757,8 +765,7 @@ export class ConcordPrivateChannel {
     this.writerReads.stopTransport();
     this.jobs.reset();
     this.workers.reset();
-    this.state.activeChannelKey = undefined;
-    this.state.activeKeys = undefined;
+    this.adoption.retire();
     this.signers = new StreamSigners();
     this.accessState$.next("history");
     this.writerReads.refreshScopedWriters();
@@ -771,8 +778,8 @@ export class ConcordPrivateChannel {
   /** Immediately stop reads, writes and actions before explicit leave/revocation cleanup. Does not erase data. */
   fenceAccess(): void {
     if (this.state.accessFenced) return;
-    this.state.accessFenced = true;
-    this.state.authorityRevision++;
+    this.lifecycle.accessFenced = true;
+    this.lifecycle.authorityRevision++;
     this.accessState$.next("fenced");
     this.dispose();
   }
@@ -815,7 +822,7 @@ export class ConcordPrivateChannel {
   /** Register each part's release and settlement in the fixed teardown orders. */
   private ownTeardown(): void {
     const teardown = this.teardown;
-    teardown.own("disposed", () => this.state.disposed = true);
+    teardown.own("disposed", () => this.lifecycle.disposed = true);
     teardown.own("lifetime", () => this.lifetime.abort());
     teardown.own("cancellation", () => this.jobs.abort());
     teardown.own("writer-transport", () => this.writerReads.abortTransport());
@@ -834,7 +841,7 @@ export class ConcordPrivateChannel {
     teardown.own("extras-sub", () => this.extrasSub?.unsubscribe());
     teardown.own("authority-sub", () => this.authoritySub?.unsubscribe());
     teardown.own("lease-sub", () => this.leaseSub?.unsubscribe());
-    teardown.own("retention-bans", () => this.retention.unsubscribe());
+    teardown.own("retention-bans", () => this.banSnapshots.unsubscribe());
     teardown.own("extras", () => this.extras.dispose());
     teardown.own("rotation", () => this.rotation.dispose());
     teardown.drains("live-receive", () => this.liveReceiver.drain());
@@ -1035,7 +1042,7 @@ export class ConcordPrivateChannel {
    *  moved since the last call. */
   private openLive(): void {
     if (this.state.disposed || this.state.historical) return;
-    this.state.keys = deriveChannelKeys(this.opts.authority.value.material, this.channelKey);
+    this.adoption.rederive();
     const rekeys = deriveChannelKeys(this.ledger.material(), this.channelKey).nextRekey;
     const rekeyAuthors = new Set(rekeys.map(({ key }) => key.pk));
     this.ledger.retainIncoming(rekeyAuthors);
