@@ -123,7 +123,7 @@ import { sharedSyncScheduler } from "./sync/budget.ts";
 import { DataSync } from "./sync/data-sync.ts";
 import { LiveReceive } from "./sync/live-receive.ts";
 import type { ConcordPlaneSyncCoverage, ControlPendingEvidence } from "../types.ts";
-import type { RotationDiagnostic } from "./administration/rotation.ts";
+import type { RotationDiagnostic } from "./runtime/rotation-diagnostic.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
 import { PromotionScheduler } from "./administration/promotion-scheduler.ts";
 import { ConcordCommunityAdmin, ControlAdministration, type ControlOperationPorts } from "./administration/admin.ts";

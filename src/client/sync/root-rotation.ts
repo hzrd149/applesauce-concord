@@ -13,7 +13,7 @@ import {
   type RekeyOutcome,
 } from "../../helpers/keys.ts";
 import { refoundAuthority, vacVerifier } from "../../helpers/permissions.ts";
-import { parseRekeyResult, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
+import { parseRekeyResult, ROOT_SCOPE_HEX, shouldAdoptRotation } from "../../helpers/rekey.ts";
 import {
   type CommunityState,
   type ControlVerification,
@@ -21,7 +21,7 @@ import {
   type JoinMaterial,
   PERM,
 } from "../../types.ts";
-import { type RotationDiagnostic, shouldAdoptRotation } from "../administration/rotation.ts";
+import type { RotationDiagnostic } from "../runtime/rotation-diagnostic.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import { sharedSyncScheduler } from "./budget.ts";
 import { acceptedPredecessor } from "./capabilities.ts";

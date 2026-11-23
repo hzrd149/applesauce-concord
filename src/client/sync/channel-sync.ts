@@ -13,7 +13,7 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import { deriveChannelKeys, readChannelRekey } from "../../helpers/keys.ts";
 import { decodeReceivedWrap } from "./receive.ts";
-import { shouldAdoptRotation } from "../administration/rotation.ts";
+import { shouldAdoptRotation } from "../../helpers/rekey.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../types.ts";
 import type { SyncAuthHandler } from "applesauce-loaders/loaders";
 import type { EpochWalkInputs, SyncCancellation } from "./context.ts";

@@ -8,7 +8,7 @@ import type { GroupKey } from "../../helpers/crypto.ts";
 import { foldControl } from "../../helpers/control.ts";
 import { foldMembers, snapshotAuthorities } from "../../helpers/guestbook.ts";
 import { resolveStanding, vacVerifier } from "../../helpers/permissions.ts";
-import { shouldAdoptRotation } from "../administration/rotation.ts";
+import { shouldAdoptRotation } from "../../helpers/rekey.ts";
 import {
   type CommunityState,
   type ControlVerification,

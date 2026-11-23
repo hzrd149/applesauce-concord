@@ -21,6 +21,8 @@
 - `Envelopes.createEnvelopeDatabase(backend, identity)` builds a full message database on your own storage engine, which
   only implements the small `Backend`/`Transaction` table interface over the frozen `envelopeTableSchema` (versioned by
   `ENVELOPE_SCHEMA_VERSION`) instead of all of `ConcordEnvelopeDatabase`.
+- `shouldAdoptRotation(existing, candidate)` in `/helpers` reports whether a rekey latch should take a candidate key,
+  the same down-only rule the client applies to root and channel rotations.
 - `ConcordChannel.ephemeral$` receives verified typing and voice signals without retaining them in history.
 - `ConcordPrivateChannelOptions.rotationDiagnostics` accepts any object with `next`, not only a `Subject`.
 - `ConcordCommunity.removed$` emits once when a Refounding excluded the user and the engine shut itself down, replacing

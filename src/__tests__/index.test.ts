@@ -440,6 +440,7 @@ describe("concord exports", () => {
       "rumorMs",
       "sameRelaySet",
       "sha256Hex",
+      "shouldAdoptRotation",
       "signalLocator",
       "snapshotAuthorities",
       "snapshotRevision",

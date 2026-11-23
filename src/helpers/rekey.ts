@@ -537,6 +537,14 @@ export function isStrictlyLowerKey(existing: Uint8Array, candidate: Uint8Array):
   return lowerKeyWins(existing, candidate) === candidate && bytesToHex(existing) !== bytesToHex(candidate);
 }
 
+/**
+ * Whether a latch should take `candidate`: an unsettled epoch adopts any authorized candidate, a settled one only a
+ * {@link isStrictlyLowerKey strictly lower} key (CORD-06 §3), so live and historical rotation reads converge alike.
+ */
+export function shouldAdoptRotation(existing: Uint8Array | undefined, candidate: Uint8Array): boolean {
+  return existing === undefined || isStrictlyLowerKey(existing, candidate);
+}
+
 /** Compute a rotation locator from PUBLIC inputs only (bunker-friendly). */
 export function rekeyLocator(rotatorHex: string, recipientHex: string, scopeIdHex: string, newEpoch: bigint): string {
   return recipientLocator(rotatorHex, recipientHex, hexToBytes(scopeIdHex), Number(newEpoch));
