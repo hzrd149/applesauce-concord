@@ -16,6 +16,7 @@ import { StreamSigners } from "../../runtime/auth.ts";
 import { trackedAbort } from "../../__tests__/abort-tracking.ts";
 import type { EpochWalkInputs } from "../context.ts";
 import {
+  startOnSubscribe,
   streamAuthorBatch,
   streamAuthorIngress,
   type StreamSyncContext,
@@ -693,4 +694,32 @@ it("gates page issuance on persistence and streams a synchronous history larger 
     release.resolve();
     store.dispose();
   }
+});
+
+it("startOnSubscribe starts its run once, at the first subscription, and settles only after it", async () => {
+  let runs = 0;
+  let finish!: (value: string) => void;
+  const { events$, settled } = startOnSubscribe<string, number>((signals) => {
+    runs++;
+    signals.next(1);
+    return new Promise<string>((resolve) => finish = resolve);
+  });
+  let done = false;
+  void settled.then(() => done = true);
+  await Promise.resolve();
+  expect(runs).toBe(0);
+  expect(done).toBe(false);
+  const first: number[] = [];
+  const second: number[] = [];
+  const a = events$.subscribe((value) => first.push(value));
+  const b = events$.subscribe((value) => second.push(value));
+  // The first subscriber observes the run's synchronous prefix; the second joins the same run.
+  expect(runs).toBe(1);
+  expect(first).toEqual([1]);
+  expect(second).toEqual([]);
+  finish("ok");
+  expect(await settled).toBe("ok");
+  expect(runs).toBe(1);
+  a.unsubscribe();
+  b.unsubscribe();
 });

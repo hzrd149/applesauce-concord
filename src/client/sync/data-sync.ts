@@ -3,6 +3,7 @@ import { type Observable, Subject } from "rxjs";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { SyncScheduler } from "./scheduler.ts";
 import {
+  streamAuthorBatch,
   streamAuthorIngress,
   type StreamBatch,
   type StreamRouteOutcome,
@@ -259,13 +260,17 @@ export class DataSync {
               report?.(base.signal.aborted || this.controller.signal.aborted ? "unclassified" : outcome);
             },
           };
-          const ingress = streamAuthorIngress(ctx, [author], new Map([[author, info]]), {
-            requireAcknowledgment: true,
-          });
-          const progress = ingress.events$.subscribe((event) => {
-            if (event.type === "progress") this.progress.next({ author, batch: event.batch });
-          });
-          const batch = await ingress.settled.finally(() => progress.unsubscribe());
+          const planes = new Map([[author, info]]);
+          const limits = { requireAcknowledgment: true };
+          // Only a read whose progress is observed pays for the per-status coverage copy.
+          let batch: StreamBatch;
+          if (this.progress.observed) {
+            const ingress = streamAuthorIngress(ctx, [author], planes, limits);
+            const progress = ingress.events$.subscribe((event) => {
+              if (event.type === "progress") this.progress.next({ author, batch: event.batch });
+            });
+            batch = await ingress.settled.finally(() => progress.unsubscribe());
+          } else batch = await streamAuthorBatch(ctx, [author], planes, limits);
           if (ctx.signal.aborted || !this.isCurrent(author, info)) {
             batch.complete = false;
             batch.cancelled = true;

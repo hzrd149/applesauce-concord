@@ -278,13 +278,9 @@ async function runStream(
   let writeError: { cause: unknown } | undefined;
   let transportError: { cause: unknown } | undefined;
   let terminalPending = false;
-  const notify = (event: IngressSignal) => {
-    try {
-      signals?.next(event);
-    } catch {
-      // Notifications cannot interrupt transport or an already-admitted durable write.
-    }
-  };
+  // Subscribers own their handler errors (rxjs reports an uncaught one asynchronously); a notification never
+  // interrupts transport or an already-admitted durable write.
+  const notify = (event: IngressSignal) => signals?.next(event);
   const progress = () => {
     if (!signals?.observed) return;
     const relays = Object.fromEntries(Object.entries(result.relays).map(([url, value]) => [url, { ...value }]));

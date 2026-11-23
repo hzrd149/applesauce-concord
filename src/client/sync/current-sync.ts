@@ -198,7 +198,9 @@ export class CurrentSync {
   }
 
   #readError(cause: unknown): void {
-    this.#events.next({ type: "read-error", cause });
+    // A late failure after dispose (for example an exhausted transport capacity) has no listener left; keep it logged.
+    if (this.#disposed) this.options.transport.logger("current data incomplete after dispose: %O", cause);
+    else this.#events.next({ type: "read-error", cause });
   }
 
   #liveError(cause: unknown): void {

@@ -520,16 +520,27 @@ async function readIncomingCore(
     rekey.push(event);
     return true;
   };
+  // A handler or fold failure fails this read deterministically: rxjs would only report it asynchronously and leave
+  // the loop waiting for a revision that never comes. Recording it and advancing the revision wakes the loop.
+  let failure: { cause: unknown } | undefined;
+  const fail = (cause: unknown) => {
+    failure ??= { cause };
+    if (!state$.closed && !state$.isStopped) state$.next({ ...state$.value, revision: state$.value.revision + 1 });
+  };
   const folded = inputs.pipe(
     tap((event) => {
       if (event.type !== "clean-relay" || !event.pendingPeers) return;
       // A clean source has completed this acquisition's foreground work.
       // The owning community still bounds, observes and drains its tail.
-      run.handoff();
-      incoming.usable();
+      try {
+        run.handoff();
+        incoming.usable();
+      } catch (cause) {
+        failure ??= { cause };
+      }
     }),
     scan(foldIncomingRead, INITIAL_INCOMING_READ),
-  ).subscribe((state) => state$.next(state));
+  ).subscribe({ next: (state) => state$.next(state), error: fail });
   const live = incoming.liveRekeys?.subscribe((event) => {
     if (accepting && event.wrapAuthor === keys.nextBaseRekey.key.pk && rememberRekey(event)) {
       inputs.next({ type: "rekey-evidence" });
@@ -574,6 +585,10 @@ async function readIncomingCore(
     while (!state$.value.settled && !state$.value.tombstone && !walkSignal.aborted) {
       const { revision: routed } = await firstValueFrom(state$.pipe(filter((state) => state.revision > checked)));
       const latest = state$.value;
+      if (failure) {
+        run.retire();
+        break;
+      }
       if (latest.settled || latest.tombstone || walkSignal.aborted) break;
       checked = routed;
       if (latest.overflow) {
@@ -595,13 +610,14 @@ async function readIncomingCore(
               routed === state.revision;
           },
         ).finally(() => changed.unsubscribe());
-        if (early) {
+        if (early && !failure) {
           incoming.advancing?.(run.handoff);
           return { ...early, rumors: evidence.rumors };
         }
       }
     }
     await terminal;
+    if (failure) throw failure.cause;
     const { overflow, tombstone } = state$.value;
     if (overflow && !tombstone && !walkSignal.aborted) {
       throw new Error("Current authority evidence budget exceeded; no absence decision");
