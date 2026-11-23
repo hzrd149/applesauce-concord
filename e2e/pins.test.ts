@@ -1503,7 +1503,7 @@ describe("ConcordCommunity private channel rekey refresh", () => {
 describe("ConcordCommunity pin upkeep across source cutoffs", () => {
   interface PrivateEngine {
     ingest(wrap: NostrEvent): void;
-    installChannelKey(key: ChannelKey, announce: boolean): void;
+    adoption: { install(key: ChannelKey, announce: boolean): void };
   }
   interface PrivateHost {
     get(id: string): unknown;
@@ -1567,7 +1567,7 @@ describe("ConcordCommunity pin upkeep across source cutoffs", () => {
       expect(
         await host.commitKeyChange(tightened, {
           validate: () => true,
-          install: () => engine.installChannelKey(tightened, false),
+          install: () => engine.adoption.install(tightened, false),
         }),
       ).toBe(true);
       sealing.release();
