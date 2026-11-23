@@ -105,7 +105,7 @@ it("abandoned private preparation restores durable keys and releases the next ma
   await child.drain();
   const childSeam = child as unknown as {
     readRotation(): Promise<ChannelRekeyOutcome>;
-    adoptChannelKey(key: ChannelKey): Promise<boolean>;
+    adoption: { adopt(key: ChannelKey): Promise<boolean> };
   };
   using _rotation = stub(
     childSeam,
@@ -116,7 +116,7 @@ it("abandoned private preparation restores durable keys and releases the next ma
   let adoption: Promise<boolean> | undefined;
   let successor: Promise<boolean> | undefined;
   try {
-    adoption = childSeam.adoptChannelKey(next);
+    adoption = childSeam.adoption.adopt(next);
     await Promise.race([
       firstValueFrom(from(staged.promise).pipe(timeout(2000))),
       adoption.then(() => {

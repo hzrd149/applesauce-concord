@@ -48,7 +48,6 @@ import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wra
 import { checkChatBinding } from "../../helpers/chat.ts";
 import { isRumorExpired, rumorExpiration } from "../../helpers/expiration.ts";
 import { channelAccessGroupKey, writerGroupKey } from "../../helpers/crypto.ts";
-import { checkContinuity, parseRekeyResult } from "../../helpers/rekey.ts";
 import type {
   ChannelKey,
   ConcordPrivateChannelStatus,
@@ -60,7 +59,6 @@ import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import type { EnvelopeSource, StoredEnvelope } from "../storage/envelopes/database.ts";
 import { envelopeFromDecoded, sourceKey } from "../storage/envelopes/evidence.ts";
 import { valueBytes } from "../storage/envelopes/query.ts";
-import { controlPairScope } from "../sync/historical.ts";
 import { type ChannelSyncContext, syncChannelMessages, syncChannelRekeys } from "../sync/channel-sync.ts";
 import type { StreamSyncContext } from "../sync/sync-stream.ts";
 import type { SyncSigners } from "../sync/context.ts";
@@ -77,7 +75,8 @@ import { PrivateChannelState } from "./private/state.ts";
 import { PrivateChannelJobs } from "./private/jobs.ts";
 import * as planes from "./private/planes.ts";
 import { PrivateChannelRetention } from "./private/retention.ts";
-import { PRIVATE_REKEY_BYTES, PRIVATE_REKEY_LIMIT, PrivateRekeyLedger } from "./private/rekey-ledger.ts";
+import { PrivateKeyAdoption } from "./private/key-adoption.ts";
+import { PrivateRekeyLedger } from "./private/rekey-ledger.ts";
 import type { SeenWriterPost } from "./writer-backstop.ts";
 import { readWriterCertificate, verifyWriterCertificate } from "../../helpers/writers.ts";
 import {
@@ -314,9 +313,6 @@ export class ConcordPrivateChannel {
   private readonly phase = new BehaviorSubject<ConcordSyncPhase>("idle");
   private readonly epoch: BehaviorSubject<number>;
   private readonly admissions = new Subject<ChannelAdmission>();
-  private readonly commitKeyChange: (channelKey: ChannelKey, guards: PrivateChannelKeyCommit) => Promise<boolean>;
-  /** The deprecated `onKeyChange` shim commits here; its recovered cutoffs re-run rotation like the legacy path did. */
-  private readonly legacyKeyCommit: boolean;
   private readonly id: string;
   /** The exact private data generation. */
   readonly partition: ConcordEnvelopePartition;
@@ -354,6 +350,7 @@ export class ConcordPrivateChannel {
   private readonly jobs: PrivateChannelJobs;
   private readonly ledger: PrivateRekeyLedger;
   private readonly retention: PrivateChannelRetention;
+  private readonly adoption: PrivateKeyAdoption;
   private liveReceiver!: LiveReceive;
   private readonly messageGaps = new Map<string, ChannelKey>();
   private gapWorker?: Promise<void>;
@@ -432,12 +429,44 @@ export class ConcordPrivateChannel {
       jobs: this.jobs,
       failed: (cause) => this.backgroundFailed(cause),
     });
+    this.adoption = new PrivateKeyAdoption({
+      channelId: this.id,
+      generation: options.partition.lease.generation,
+      authority: options.authority,
+      identity: { pubkey: options.pubkey, signer: options.signer },
+      historySync: options.historySync,
+      state: this.state,
+      ledger: this.ledger,
+      commit: options,
+      readRotation: () => this.readRotation(),
+      history: {
+        read: (key, material, route, signal) =>
+          this.jobs.schedule("history", (jobSignal) =>
+            syncChannelRekeys({
+              ...this.syncContext(jobSignal, this.transport(), material),
+              route: route(jobSignal),
+            }, key), signal),
+        persist: (info, decoded, wrap) => this.persistScoped(info, decoded, wrap),
+      },
+      effects: {
+        installed: (prior, next, announce) => {
+          if (!announce && this.historySnapshot === prior) this.historySnapshot = next;
+          this.accessState$.next(this.state.historical ? "history" : "active");
+          this.retention.refresh();
+          if (announce) this.epoch.next(next.epoch);
+        },
+        removing: (pending) =>
+          this.accessState$.next(pending ? "fenced" : this.state.historical ? "history" : "active"),
+        removed: () => this.handleRemoved(),
+        fatal: (cause) => this.failRotation(cause),
+        fence: () => this.fenceAccess(),
+        notify: () => this.rotation.notify(),
+      },
+    });
     if (this.state.historical) this.accessState$.next("history");
     // Do not keep a second active signing-key reference inside options after conversion.
     const { channelKey: _channelKey, ...opts } = options as ConcordPrivateChannelOptions & { channelKey?: ChannelKey };
     this.opts = opts;
-    this.commitKeyChange = options.commitKeyChange ?? persistThenCommit(options.onKeyChange);
-    this.legacyKeyCommit = !options.commitKeyChange;
     this.phase$ = asValueStream(this.phase);
     this.admission$ = isolateConsumers(
       this.admissions,
@@ -468,13 +497,13 @@ export class ConcordPrivateChannel {
         read: () => this.readRotation(),
         keyOf: (next) => hexToBytes(next.key),
         adopt: async (next) => {
-          if (!await this.adoptChannelKey(next)) return false;
+          if (!await this.adoption.adopt(next)) return false;
           this.openLive();
           this.startMessageJobs();
           void this.reconcileForward().catch((cause) => this.failRotation(cause));
           return true;
         },
-        remove: () => this.commitVerifiedRemoval(),
+        remove: () => this.adoption.remove(),
         fetch: () => this.reconcileForward(mergeRelaySets(this.opts.relays)),
         onFatal: (cause) => this.failRotation(cause),
       });
@@ -857,185 +886,6 @@ export class ConcordPrivateChannel {
       this.error$.next(err instanceof Error ? err.message : String(err));
       this.phase.next("error");
     }
-  }
-
-  /** Adopts a rolled-forward key, persisting before anything public moves: a key that
-   *  reached `epoch$` but not storage would be lost on reload, leaving unreadable history. */
-  private async adoptChannelKey(next: ChannelKey): Promise<boolean> {
-    let validatedRevision = -1;
-    let validatedRekeyRevision = -1;
-    let validatedSources: ReadonlySet<string> = new Set();
-    let validatedAuthority = "";
-    let validatedKey: ChannelKey | undefined;
-    let validatedNext: ChannelKey | undefined;
-    let validatedProof: { rekeyAuthor: string; chunks: string } | undefined;
-    const valid = async () => {
-      if (this.state.disposed || this.state.historical || this.state.removalPending) return false;
-      const revision = this.state.authorityRevision;
-      const rekeyRevision = this.ledger.revision;
-      const key = this.channelKey;
-      const material = this.ledger.material();
-      const authority = this.ledger.coordinate(material);
-      const sources = this.ledger.sources(key, material);
-      const decision = await this.readRotation();
-      validatedRevision = revision;
-      validatedRekeyRevision = rekeyRevision;
-      validatedSources = sources;
-      validatedAuthority = authority;
-      validatedKey = key;
-      validatedNext = decision.kind === "adopt" ? decision.next : undefined;
-      validatedProof = decision.kind === "adopt" ? this.ledger.winningProof(key, decision) : undefined;
-      return !this.state.disposed && decision.kind === "adopt" &&
-        decision.next.epoch === next.epoch && decision.next.key === next.key;
-    };
-    const stillCurrent = () =>
-      !this.state.disposed && !this.state.historical && !this.state.removalPending &&
-      this.state.leaseOpen && !this.ledger.fenced() &&
-      validatedRevision === this.state.authorityRevision && validatedRekeyRevision === this.ledger.revision &&
-      validatedKey === this.channelKey && validatedAuthority === this.ledger.coordinate() &&
-      planes.sameRekeySources(validatedSources, this.ledger.sources(this.channelKey));
-    if (!await valid() || !stillCurrent()) return false;
-    const preparedNext = validatedNext!;
-    const preparedProof = validatedProof;
-    return await this.commitKeyChange(preparedNext, {
-      proof: preparedProof && { rekeyAuthor: preparedProof.rekeyAuthor },
-      validate: stillCurrent,
-      install: () => this.installChannelKey(preparedNext),
-    });
-  }
-
-  private installChannelKey(next: ChannelKey, announce = true): void {
-    const prior = this.channelKey;
-    const keys = deriveChannelKeys(this.opts.authority.value.material, next);
-    this.state.channelKey = next;
-    this.state.keys = keys;
-    if (announce) void this.ledger.rebase(next).catch((error) => this.failRotation(error));
-    if (!announce && this.historySnapshot === prior) this.historySnapshot = next;
-    this.accessState$.next(this.state.historical ? "history" : "active");
-    this.retention.refresh();
-    if (announce) this.epoch.next(next.epoch);
-  }
-
-  private async commitVerifiedRemoval(): Promise<void> {
-    if (this.state.disposed || this.state.historical || this.state.removalPending) return;
-    const revision = this.state.authorityRevision;
-    const rekeyRevision = this.ledger.revision;
-    const key = this.channelKey;
-    const material = this.ledger.material();
-    const scope = controlPairScope(material);
-    const authority = this.ledger.coordinate(material);
-    const sources = this.ledger.sources(key, material);
-    const validate = () =>
-      !this.state.disposed && !this.state.historical && revision === this.state.authorityRevision &&
-      this.state.leaseOpen && !this.ledger.fenced() &&
-      rekeyRevision === this.ledger.revision && key === this.channelKey &&
-      authority === this.ledger.coordinate() && planes.sameRekeySources(sources, this.ledger.sources(key));
-    const decision = await this.readRotation();
-    if (decision.kind !== "removed" || !validate()) return;
-    this.state.removalPending = true;
-    this.accessState$.next("fenced");
-    try {
-      const committed = await this.opts.commitRemoval({
-        channelId: this.channelId,
-        generation: this.partition.lease.generation,
-        evidence: {
-          authority: scope,
-          epoch: decision.epoch,
-          wrapIds: this.ledger.relevant(key, material)
-            .map(({ wrapId }) => wrapId).sort(),
-        },
-        validate,
-        install: () => this.handleRemoved(),
-      });
-      if (committed && !this.state.disposed) {
-        throw new Error("Private removal committed without installing its local fence");
-      }
-    } catch (error) {
-      // A failed coordinator call can leave an unknown durable outcome. Never expose the old generation behind it.
-      this.failRotation(error);
-      this.fenceAccess();
-      throw error;
-    } finally {
-      this.state.removalPending = false;
-      if (!this.state.disposed) this.accessState$.next(this.state.historical ? "history" : "active");
-    }
-  }
-
-  /** Recover only an unambiguous signed cutoff for a held edge with an already accepted adjacent successor. */
-  private async hydrateRetirement(key: ChannelKey, signal: AbortSignal): Promise<void> {
-    if (signal.aborted || this.opts.historySync === "off") return;
-    const snapshot = this.channelKey;
-    const records = snapshot.held?.filter((held) => held.epoch === key.epoch && held.key === key.key);
-    if (!records?.length || records.some((held) => held.retired_at !== undefined)) return;
-    const successors = [snapshot, ...snapshot.held ?? []].filter((held) => held.epoch === key.epoch + 1);
-    if (new Set(successors.map((held) => held.key)).size !== 1) return;
-    const successor = successors[0];
-    const generations = new Map<string, DecodedEvent[]>();
-    let bytes = 0;
-    const epoch = BigInt(key.epoch);
-    const heldKey = hexToBytes(key.key);
-    const seen = new Set<string>();
-    const material = this.ledger.material();
-    const scope = this.ledger.sources(key, material);
-    const coverage = await this.jobs.schedule("history", (jobSignal) =>
-      syncChannelRekeys({
-        ...this.syncContext(jobSignal, this.transport(), material),
-        route: async (info, decoded, _report, wire) => {
-          if (jobSignal.aborted || !decoded.wrapAuthor || !scope.has(decoded.wrapAuthor)) return;
-          const parsed = parseRekeyResult(decoded);
-          if (
-            parsed.kind !== "parsed" || parsed.value.scopeIdHex !== key.id.toLowerCase() ||
-            parsed.value.newEpoch !== epoch + 1n || !checkContinuity(parsed.value, epoch, heldKey).ok ||
-            seen.has(decoded.rumor.id)
-          ) return;
-          // Rekey resumption can restamp chunks. Never merge signed generations to infer a historical time.
-          const coordinate = `${decoded.author}:${decoded.ms}`;
-          const generation = generations.get(coordinate) ?? [];
-          bytes += valueBytes(decoded);
-          if (seen.size >= PRIVATE_REKEY_LIMIT || bytes > PRIVATE_REKEY_BYTES) {
-            throw new Error("Private retirement evidence limit reached");
-          }
-          if (wire?.kind !== GIFT_WRAP_KIND || !await this.persistScoped(info, decoded, wire)) return;
-          if (jobSignal.aborted || snapshot !== this.state.activeChannelKey) return;
-          seen.add(decoded.rumor.id);
-          generation.push(decoded);
-          generations.set(coordinate, generation);
-        },
-      }, key), signal);
-    if (coverage.cancelled || !coverage.complete || signal.aborted || snapshot !== this.channelKey) return;
-
-    const revision = this.state.authorityRevision;
-    const current = () =>
-      !this.state.disposed && !signal.aborted && snapshot === this.channelKey &&
-      revision === this.state.authorityRevision &&
-      planes.sameRekeySources(scope, this.ledger.sources(key));
-    const { isAuthorized, verifyVac } = this.opts.authority.value;
-    const { pubkey, signer } = this.opts;
-    let cutoff: number | undefined;
-    for (const generation of generations.values()) {
-      const outcome = await readChannelRekey(key, generation, isAuthorized, pubkey, signer, undefined, verifyVac);
-      if (!current() || outcome.diagnostics?.some((item) => item.status === "parked")) return;
-      if (outcome.kind !== "adopt" || outcome.next.epoch !== successor.epoch || outcome.next.key !== successor.key) {
-        continue;
-      }
-      const time = outcome.next.held?.[0]?.retired_at;
-      if (time === undefined || (cutoff !== undefined && cutoff !== time)) return;
-      cutoff = time;
-    }
-    if (cutoff === undefined || !current()) return;
-    const enriched = {
-      ...snapshot,
-      held: snapshot.held!.map((entry) =>
-        entry.epoch === key.epoch && entry.key === key.key ? { ...entry, retired_at: cutoff } : entry
-      ),
-    };
-    if (!current()) return;
-    const installed = await this.commitKeyChange(enriched, {
-      validate: current,
-      install: () => this.installChannelKey(enriched, false),
-    });
-    // Without an owner commit nothing else re-reads rotation after a recovered cutoff, so retry retained rekeys here.
-    if (installed && this.legacyKeyCommit && !this.state.disposed) this.rotation.notify();
   }
 
   /** Feed a wrap into the channel directly (an optimistic echo of a rekey the
@@ -2173,9 +2023,11 @@ export class ConcordPrivateChannel {
             continue;
           }
           if (!forward) {
-            await this.hydrateRetirement(key, AbortSignal.any([lifetime, controller.signal])).catch((cause) => {
-              if (!lifetime.aborted && !controller.signal.aborted) this.backgroundFailed(cause);
-            });
+            await this.adoption.hydrateRetirement(key, AbortSignal.any([lifetime, controller.signal])).catch(
+              (cause) => {
+                if (!lifetime.aborted && !controller.signal.aborted) this.backgroundFailed(cause);
+              },
+            );
           }
           if (lifetime.aborted || controller.signal.aborted) continue;
           const batch = await this.jobs.schedule(
@@ -2264,22 +2116,3 @@ export class ConcordPrivateChannel {
 
 /** Trusts no author: the display authority of a channel whose owner supplied none. */
 const trustNone = (): boolean => false;
-
-/** Adapt the deprecated persist-only `onKeyChange` to the guarded commit, serialized so a slow write never races a
- *  newer one. */
-function persistThenCommit(
-  persist?: (channelKey: ChannelKey) => void | Promise<void>,
-): (channelKey: ChannelKey, guards: PrivateChannelKeyCommit) => Promise<boolean> {
-  let queue: Promise<unknown> = Promise.resolve();
-  return (channelKey, guards) => {
-    const job = queue.then(async () => {
-      if (!guards.validate()) return false;
-      await persist?.(channelKey);
-      if (!guards.validate()) return false;
-      guards.install();
-      return true;
-    });
-    queue = job.catch(() => {});
-    return job;
-  };
-}
