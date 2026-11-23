@@ -132,6 +132,8 @@ import { RefoundingActivity } from "./administration/refounding-activity.ts";
 import { PrivateChannelHost } from "./channels/private-channel-host.ts";
 import { ChannelAdmissions } from "./channels/channel-admissions.ts";
 import { CommunityWriters } from "./channels/community-writers.ts";
+import { WriterCapabilityStore } from "./channels/writer-capabilities.ts";
+import { WriterPolicy } from "./channels/writer-policy.ts";
 import { ChannelAccess } from "./channels/channel-access.ts";
 import { type ChannelTimelineSource, EnvelopeChannelTimeline } from "./channels/envelope-timeline.ts";
 import {
@@ -358,6 +360,8 @@ export class ConcordCommunity {
   /** Public and private channel admissions on one synchronous stream; pins and membership subscribe to it. */
   private readonly channelAdmissions: ChannelAdmissions;
   private readonly writers: CommunityWriters;
+  /** Roles v2 posting judgment per channel, read by the writers, private engines and Chat moderation. */
+  private readonly postingPolicy: WriterPolicy;
   /** The working and settled Control verification, and any floors restored from a saved split-branch one. */
   private readonly floors: ControlFloorTracker;
   private readonly epoch: BehaviorSubject<number>;
@@ -854,6 +858,44 @@ export class ConcordCommunity {
         takeUntil(this.disposed$),
         shareReplay({ bufferSize: 1, refCount: true }),
       );
+      // Writer capabilities and posting policy come first: private engines read both, and channel access, the
+      // private engines and the community writers all share them.
+      const writerCapabilities = new WriterCapabilityStore();
+      const postingPolicy = this.postingPolicy = new WriterPolicy({
+        view: this.authority.view$,
+        material: this.material$,
+        membership: this.membership,
+      });
+      // Channel access judges rows by read capabilities and visibility the writers' write route resolves through the
+      // private engines, which admit through this access service in turn (genuine cycle): `this.writers` and
+      // `this.pinning` are read late, only once admission runs after construction.
+      const channelAccess = this.channelAccess = new ChannelAccess({
+        database: this.envelopeDatabase,
+        viewer: this.pubkey,
+        proveRetainedPinScrub: (row, source) => {
+          const read = this.writers.channelReadCapability(row, source);
+          return read && row.plane.channelId
+            ? this.pinning.isHistoricalSelfDelete({
+              type: "channel",
+              channelId: row.plane.channelId,
+              readAddress: read.address,
+              epoch: read.epoch,
+              convKey: read.convKey,
+              beforeMs: read.beforeMs,
+            }, row.rumor)
+            : Promise.resolve(false);
+        },
+        policy: (channel) => this.writers.visibilityPolicy(channel),
+        readKey: (row, source) => this.writers.channelReadCapability(row, source),
+        relayUrls: () => this.transport(),
+        reread: (relay, filter) =>
+          this.pool.relay(relay).subscription(filter, {
+            waitForAuth: true,
+            onAuthRequired: this.signers.onAuthRequired,
+          }),
+        evictionLeases: () => [...this.channelLeases.values()].map(({ lease }) => lease),
+        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
+      });
       const privateChannelHost = this.privateChannelHost = new PrivateChannelHost({
         pubkey: this.pubkey,
         pool: this.pool,
@@ -872,9 +914,7 @@ export class ConcordCommunity {
         storage: this.storage,
         diagnostics: this.diagnostics,
         signals: this.signals,
-        // Late-bound (genuine cycle until T11's WriterCapabilityStore): the writers read private engines back through
-        // this host. Like `storageEffects.removed` below, only reached once channels open after construction.
-        writers: { forPrivateChannel: (id) => this.writers.forPrivateChannel(id) },
+        writerChat: { policy: postingPolicy, capabilities: writerCapabilities, scopedAccess: channelAccess },
         installMaterial: (material, install) => {
           this.keyCache.advance(material, this.state$.value.channels);
           install();
@@ -885,7 +925,7 @@ export class ConcordCommunity {
           // Late-bound: media access is built next, over this host's private-era retention.
           fence: (id) => this.mediaAccess.fence(id),
           removed: (id) => {
-            this.writers.removePrivateCapabilities(id);
+            writerCapabilities.removePrivateCapabilities(id);
             this.mediaAccess.forget(id);
             this.channelLeases.delete(`channel:${id}`);
             this.authorityPartitions.delete(`channel:${id}`);
@@ -1155,36 +1195,6 @@ export class ConcordCommunity {
         authorityMaterial: () => privateChannelHost.authorityMaterial(),
         scheduler: sharedSyncScheduler(this.eventStore),
       });
-      // The writers own the read capabilities and visibility policy channel access judges by, and take this access
-      // service in turn (genuine cycle until T11 extracts ChannelAccessIngest): these callbacks read `this.writers`
-      // late, only once admission runs after construction.
-      const channelAccess = this.channelAccess = new ChannelAccess({
-        database: this.envelopeDatabase,
-        viewer: this.pubkey,
-        proveRetainedPinScrub: (row, source) => {
-          const read = this.writers.channelReadCapability(row, source);
-          return read && row.plane.channelId
-            ? pinning.isHistoricalSelfDelete({
-              type: "channel",
-              channelId: row.plane.channelId,
-              readAddress: read.address,
-              epoch: read.epoch,
-              convKey: read.convKey,
-              beforeMs: read.beforeMs,
-            }, row.rumor)
-            : Promise.resolve(false);
-        },
-        policy: (channel) => this.writers.visibilityPolicy(channel),
-        readKey: (row, source) => this.writers.channelReadCapability(row, source),
-        relayUrls: () => this.transport(),
-        reread: (relay, filter) =>
-          this.pool.relay(relay).subscription(filter, {
-            waitForAuth: true,
-            onAuthRequired: this.signers.onAuthRequired,
-          }),
-        evictionLeases: () => [...this.channelLeases.values()].map(({ lease }) => lease),
-        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
-      });
       const writers = this.writers = new CommunityWriters({
         pubkey: this.pubkey,
         signer: this.signer,
@@ -1199,7 +1209,8 @@ export class ConcordCommunity {
         history,
         cleanup: this.cleanupCoordinator,
         channelAccess,
-        // Built above; only the host -> writers direction (`forPrivateChannel`) stays late-bound.
+        capabilities: writerCapabilities,
+        policy: postingPolicy,
         privateChannels: this.privateChannelHost,
         editions,
         channelAdministration,
@@ -2303,7 +2314,7 @@ export class ConcordCommunity {
         time !== undefined && time >= active.from && time < active.until
       )
     ) return "timeout";
-    const ledger = this.writers.writerPolicy(channelId)?.ledger;
+    const ledger = this.postingPolicy.writerPolicy(channelId)?.ledger;
     if (
       ledger === undefined &&
       ((communityChannelPermissions(state, channelId, message.pubkey) ?? 0n) & PERM.SEND_MESSAGES) === 0n

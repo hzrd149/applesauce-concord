@@ -44,7 +44,8 @@ import type { PlaneIngress, SyncRead } from "./context.ts";
 import type { SyncScheduler } from "./scheduler.ts";
 import { proofWireSize, streamAuthorBatch, SyncIngressOverflow, SyncStreamError } from "./sync-stream.ts";
 
-type HeldRoot = NonNullable<JoinMaterial["held_roots"]>[number];
+/** A retained prior root of committed material. */
+export type HeldRoot = NonNullable<JoinMaterial["held_roots"]>[number];
 type Channels = CommunityState["channels"];
 
 const SOURCE_ROWS = 512;
@@ -149,6 +150,32 @@ function cancel(job?: Attempt): void {
 function sortedRoots(material: JoinMaterial): HeldRoot[] {
   return [...material.held_roots ?? []].filter((root) => root.epoch <= material.root_epoch)
     .sort((a, b) => b.epoch - a.epoch);
+}
+
+/**
+ * The retired public roots of `material` whose Control pair is unambiguous. An ambiguous or tentative Control pair
+ * cannot tighten a public plane's retirement bound.
+ *
+ * @param material The committed material.
+ * @returns Its retired roots with an unambiguous Control pair, newest first.
+ */
+export function retiredPublicRoots(material: JoinMaterial): HeldRoot[] {
+  const groups = new Map<string, HeldRoot[]>();
+  for (const held of sortedRoots(material)) {
+    if (held.candidate_id !== undefined) continue;
+    const id = canonicalJson([held.epoch, held.key]);
+    let group = groups.get(id);
+    if (!group) groups.set(id, group = []);
+    group.push(held);
+  }
+  const retired: HeldRoot[] = [];
+  for (const group of groups.values()) {
+    try {
+      const pairs = new Set(group.map((root) => controlKeyFor(archiveMaterial(material, root)).pk));
+      if (pairs.size === 1) retired.push(...group.filter((root) => Number.isSafeInteger(root.retired_at)));
+    } catch { /* A malformed/conflicting pair cannot tighten an irreversible fence. */ }
+  }
+  return retired;
 }
 
 function archiveInput(root: HeldRoot): unknown[] {
@@ -1061,22 +1088,7 @@ export class HistorySync {
 
   /** An ambiguous or tentative Control pair cannot tighten a public plane's retirement bound. */
   retiredPublicRoots(material: JoinMaterial = this.#view().material): HeldRoot[] {
-    const groups = new Map<string, HeldRoot[]>();
-    for (const held of sortedRoots(material)) {
-      if (held.candidate_id !== undefined) continue;
-      const id = canonicalJson([held.epoch, held.key]);
-      let group = groups.get(id);
-      if (!group) groups.set(id, group = []);
-      group.push(held);
-    }
-    const retired: HeldRoot[] = [];
-    for (const group of groups.values()) {
-      try {
-        const pairs = new Set(group.map((root) => controlKeyFor(archiveMaterial(material, root)).pk));
-        if (pairs.size === 1) retired.push(...group.filter((root) => Number.isSafeInteger(root.retired_at)));
-      } catch { /* A malformed/conflicting pair cannot tighten an irreversible fence. */ }
-    }
-    return retired;
+    return retiredPublicRoots(material);
   }
 
   /** Reconstruct historical cutoff descriptors even for channels deleted from today's Control. */

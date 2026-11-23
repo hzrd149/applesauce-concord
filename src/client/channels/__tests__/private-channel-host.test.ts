@@ -102,12 +102,10 @@ async function fixture(options: {
     storage,
     diagnostics: { report: ({ error }) => errors.push(error) },
     signals,
-    writers: {
-      forPrivateChannel: () => ({
-        policy: () => undefined,
-        postingMaterial: () => undefined,
-        scopedAccess: channelAccess,
-      }),
+    writerChat: {
+      policy: { writerPolicy: () => undefined },
+      capabilities: { postingMaterial: () => undefined, readHistory: () => [] },
+      scopedAccess: channelAccess,
     },
     installMaterial: (material, install) => {
       install();

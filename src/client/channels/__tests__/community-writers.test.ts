@@ -21,6 +21,8 @@ import { readEnvelopeSource } from "../../sync/history-evidence.ts";
 import { decodeReceivedWrap } from "../../sync/receive.ts";
 import { ChannelAccess } from "../channel-access.ts";
 import { CommunityWriters } from "../community-writers.ts";
+import { WriterCapabilityStore } from "../writer-capabilities.ts";
+import { WriterPolicy } from "../writer-policy.ts";
 import type { PrivateChannelMaterialStage } from "../private-channel-host.ts";
 
 const channelId = "12".repeat(32);
@@ -97,6 +99,12 @@ async function fixture() {
     },
     cleanup: { blocked: () => false },
     channelAccess,
+    capabilities: new WriterCapabilityStore(),
+    policy: new WriterPolicy({
+      view: valueStream(currentView, EMPTY),
+      material: valueStream(() => material, EMPTY),
+      membership,
+    }),
     editions: { publishEdition: neverExpected },
     channelAdministration: { rotateChannel: neverExpected },
     privateChannels: {

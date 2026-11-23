@@ -13,6 +13,7 @@ import {
   map,
   merge,
   type Observable,
+  type Subscription,
   takeUntil,
   timeout,
 } from "rxjs";
@@ -28,7 +29,6 @@ import {
   writerGroupKey,
   writersLocator,
 } from "../../helpers/crypto.ts";
-import { activeMemberTimeout } from "../../helpers/guestbook-policy.ts";
 import {
   channelEpochOf,
   type ConcordKeys,
@@ -91,7 +91,6 @@ import { streamAuthorBatch, type StreamRouteOutcome } from "../sync/sync-stream.
 import { buildChannelAccessWraps, openChannelAccess } from "./access-delivery.ts";
 import type { ChannelAccess, ChannelVisibilityPolicy } from "./channel-access.ts";
 import type { PrivateChannelHost, PrivateChannelMaterialStage } from "./private-channel-host.ts";
-import type { PrivateChannelWriterChat } from "./private-channel.ts";
 import {
   type WriterBackstopAction,
   WriterBackstopCoordinator,
@@ -103,12 +102,12 @@ import {
   type ChannelChatJudgment,
   type ChannelChatReadKey,
   channelKindMoves,
-  type ChannelPostingLedger,
   type RoutedChannelChat,
   writerPostingAllowed,
-  type WriterPostingMaterial,
 } from "./writer-chat.ts";
 import { WriterLedgerEffects, type WriterLedgerEffectSnapshot } from "./writer-ledger-effects.ts";
+import type { WriterCapabilityStore } from "./writer-capabilities.ts";
+import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
 
 interface WriterTransport {
   urls(): string[];
@@ -141,7 +140,11 @@ interface CommunityWritersOptions {
   history: Pick<HistorySync, "retiredPublicRoots" | "historicalRoots" | "channelCutoffs" | "siblingPending">;
   cleanup: Pick<AccountCleanupCoordinator, "blocked">;
   channelAccess: ChannelAccess;
-  /** The private channel host, built first; it reaches these writers back only late-bound, through `forPrivateChannel`. */
+  /** Delivered writer capabilities, shared with the private channel host. */
+  capabilities: WriterCapabilityStore;
+  /** Roles v2 posting judgment, shared with the private channel host. */
+  policy: Pick<WriterPolicy, "writerPolicy">;
+  /** The private channel host, built first; it reads capabilities and policy directly, never these writers. */
   privateChannels: Pick<PrivateChannelHost, "get" | "adoptDeliveredKey" | "assertPrivateWrite" | "fenced">;
   editions: Pick<ControlEditionWriter, "publishEdition">;
   channelAdministration: Pick<ChannelAdministration<PrivateChannelMaterialStage>, "rotateChannel">;
@@ -166,7 +169,6 @@ interface CommunityWritersOptions {
 
 /** Owns the writer ledger effects, accepted per-epoch delivery capabilities, bootstrap, and write publication policy. */
 export class CommunityWriters {
-  private readonly writerPosting = new Map<string, Map<number, WriterPostingMaterial>>();
   private readonly writerLedgerEffects: WriterLedgerEffects;
   private readonly writerBackstop: WriterBackstopCoordinator;
   private readonly writerBackstopNotice = new Map<string, string>();
@@ -174,11 +176,8 @@ export class CommunityWriters {
   private readonly bootstrapReplays = new Map<string, Promise<void>>();
   private readonly truncatedChannelAccess = new Set<string>();
   private readonly priorWriterEvidence = new Map<string, Set<string>>();
-  private readonly writerCertifiers = new Map<string, Map<number, Uint8Array>>();
   private readonly writerDeliveryReplays = new Map<string, Promise<void>>();
   private readonly writerDeliveryReplayProofs = new Map<string, string>();
-  private readonly channelReadHistory = new Map<string, Map<number, ChannelChatReadKey>>();
-  private readonly writerEligibilitySince = new Map<string, number>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly cancelled = new AbortController();
   /** Sync phase, authority readiness or data coverage moved. */
@@ -190,7 +189,16 @@ export class CommunityWriters {
     planes: Map<string, PlaneInfo>;
   };
 
+  private readonly capabilities: WriterCapabilityStore;
+  private readonly removals: Subscription;
+
   constructor(private readonly options: CommunityWritersOptions) {
+    this.capabilities = options.capabilities;
+    // A committed removal forgets the channel's capabilities; caches judged from them go with them.
+    this.removals = options.capabilities.removed$.subscribe((id) => {
+      this.writerDeliveryReplayProofs.delete(id);
+      this.writerBackstopNotice.delete(id);
+    });
     this.changes$ = combineLatest([
       options.runtime.phase,
       options.runtime.authority.authority$,
@@ -306,16 +314,6 @@ export class CommunityWriters {
     return this.options.privateChannels.fenced(id) || this.options.cleanup.blocked(this.communityId, id);
   }
 
-  /** Forget plaintext delivery capability on a committed removal, without deleting shared Access evidence. */
-  removePrivateCapabilities(id: string): void {
-    this.writerPosting.delete(id);
-    this.writerCertifiers.delete(id);
-    this.channelReadHistory.delete(id);
-    this.writerDeliveryReplayProofs.delete(id);
-    this.writerBackstopNotice.delete(id);
-    this.writerEligibilitySince.delete(id);
-  }
-
   private get authorityStorageReady(): boolean {
     return this.options.runtime.authority.hydrated;
   }
@@ -344,15 +342,6 @@ export class CommunityWriters {
     return this.options.partition(name);
   }
 
-  forPrivateChannel(id: string): PrivateChannelWriterChat {
-    return {
-      policy: () => this.writerPolicy(id),
-      postingMaterial: (epoch) => this.writerPosting.get(id)?.get(epoch),
-      readHistory: () => [...(this.channelReadHistory.get(id)?.values() ?? [])],
-      scopedAccess: this.options.channelAccess,
-    };
-  }
-
   private track<T>(work: Promise<T>): Promise<T> {
     this.pending.add(work);
     const finish = () => this.pending.delete(work);
@@ -372,6 +361,7 @@ export class CommunityWriters {
 
   dispose(): void {
     this.cancelled.abort();
+    this.removals.unsubscribe();
     this.writerLedgerEffects.dispose();
     this.writerBackstop.dispose();
   }
@@ -385,55 +375,8 @@ export class CommunityWriters {
     return { channelId, root: hexToBytes(this.material.community_root), rootEpoch: this.material.root_epoch };
   }
 
-  writerPolicy(channelId: string): { ledger: ChannelPostingLedger; judgment: ChannelChatJudgment } | undefined {
-    const state = this.state;
-    if (!state.everyone) return;
-    const scope = state.channelSync?.get(channelId) ?? channelId;
-    const needsWriter = state.suspendedChannelPolicy?.has(scope) || state.suspendedChannelPolicy?.has(channelId)
-      ? undefined
-      : channelRestrictionRequired(
-        BigInt(state.everyone.permissions),
-        scope,
-        state.channelOverwrites?.get(scope) ?? [],
-      );
-    const known = state.controlVerification?.writerLedgers?.get(channelId);
-    const ledger = needsWriter === undefined || (!known && needsWriter) ? "unavailable" : known;
-    const isBanned = (member: string) => state.banlist.has(member);
-    const nowMs = Date.now();
-    const departures = this.options.membership.current.departures;
-    return {
-      ledger,
-      judgment: {
-        communityId: this.communityId,
-        owner: this.material.owner,
-        nowMs,
-        rootEpoch: this.material.root_epoch,
-        rootCutoverMs: (epoch) => {
-          const retired = this.options.history.retiredPublicRoots().find((root) => root.epoch === epoch)?.retired_at;
-          return retired === undefined ? undefined : (retired + 1) * 1000;
-        },
-        ledger,
-        isBanned,
-        isMember: (member) =>
-          member === this.material.owner ||
-          this.options.membership.current.postingMembers.has(member),
-        manages: (member) => refoundAuthority(state, PERM.MANAGE_CHANNELS)(member),
-        canSend: (member, kind) => {
-          if (kind === 5) return !isBanned(member);
-          if (activeMemberTimeout(state, member, Math.floor(nowMs / 1000))) return false;
-          const permissions = communityChannelPermissions(state, channelId, member);
-          const bit = kind === 7
-            ? PERM.ADD_REACTIONS
-            : kind === 1111
-            ? PERM.SEND_IN_THREADS
-            : kind === 23313 || kind === 23314
-            ? PERM.CONNECT
-            : PERM.SEND_MESSAGES;
-          return permissions !== undefined && (permissions & (PERM.VIEW_CHANNEL | bit)) === (PERM.VIEW_CHANNEL | bit);
-        },
-        departures: (member) => departures.get(member) ?? [],
-      },
-    };
+  private writerPolicy(channelId: string): ChannelWriterPolicy | undefined {
+    return this.options.policy.writerPolicy(channelId);
   }
 
   private writerBackstopSnapshot(channelId: string, completeRead = false): WriterBackstopSnapshot | undefined {
@@ -496,9 +439,10 @@ export class CommunityWriters {
         ...(this.options.privateChannels.get(channelId)?.knownWriterPosts() ?? []),
       ])
       : undefined;
-    if (members.get(this.pubkey)?.poster && members.get(this.pubkey)?.present) {
-      if (!this.writerEligibilitySince.has(channelId)) this.writerEligibilitySince.set(channelId, Date.now());
-    } else this.writerEligibilitySince.delete(channelId);
+    this.capabilities.noteEligibility(
+      channelId,
+      !!(members.get(this.pubkey)?.poster && members.get(this.pubkey)?.present),
+    );
     return {
       communityId: this.communityId,
       channelId,
@@ -516,10 +460,10 @@ export class CommunityWriters {
           (completeRead || hasCurrentCoverage(access.pk)),
       },
       deliveries: [...(this.channelAccessEvidence.get(access.pk)?.values() ?? [])],
-      hasWriter: !!active && this.writerPosting.get(channelId)?.has(active.epoch) === true,
-      hasCertifier: !!active && this.writerCertifiers.get(channelId)?.has(active.epoch) === true,
+      hasWriter: !!active && this.capabilities.holdsPosting(channelId, active.epoch),
+      hasCertifier: !!active && this.capabilities.holdsCertifier(channelId, active.epoch),
       closeStops,
-      eligibleSinceMs: this.writerEligibilitySince.get(channelId),
+      eligibleSinceMs: this.capabilities.eligibleSince(channelId),
     };
   }
 
@@ -708,7 +652,7 @@ export class CommunityWriters {
       channelId,
       draft,
       { address: read.pk, convKey: read.convKey, secret: read.sk, epoch: channelEpochOf(this.keys, channelId) },
-      (epoch) => this.writerPosting.get(channelId)?.get(epoch),
+      (epoch) => this.capabilities.postingMaterial(channelId, epoch),
     );
     if (!route) {
       throw new Error(
@@ -786,12 +730,12 @@ export class CommunityWriters {
     const mayPost = policy.judgment.canSend(this.pubkey, 9) &&
       writerPostingAllowed(policy.ledger, this.pubkey, policy.judgment.nowMs, policy.judgment.departures(this.pubkey));
     const manages = policy.judgment.manages(this.pubkey);
-    const heldWriter = this.writerPosting.get(channelId)?.get(active.epoch);
+    const heldWriter = this.capabilities.postingMaterial(channelId, active.epoch);
     const posting =
       heldWriter && writerGroupKey(heldWriter.secret, hexToBytes(channelId), active.epoch).pk === active.writer
         ? heldWriter
         : undefined;
-    const certifier = this.writerCertifiers.get(channelId)?.get(active.epoch);
+    const certifier = this.capabilities.certifier(channelId, active.epoch);
     const needWriter = (mayPost && !posting?.certificate) || (manages && !posting);
     const needCertifier = manages && (!certifier || getPublicKey(certifier) !== active.certifier);
     if (!needWriter && !needCertifier) return;
@@ -993,7 +937,7 @@ export class CommunityWriters {
             window?.stops.has(member) ||
             (snapshot?.members.get(member)?.wasWriter && coverage?.mintComplete && !coverage.mintWriters.has(member))
           );
-          if (fresh || !this.writerCertifiers.get(id)?.has(active.epoch)) await this.mintChannelWriters(id);
+          if (fresh || !this.capabilities.holdsCertifier(id, active.epoch)) await this.mintChannelWriters(id);
           else await this.redeliverChannelWriters(id, added);
         }
       }
@@ -1078,8 +1022,8 @@ export class CommunityWriters {
     const ledger = this.state.controlVerification?.writerLedgers?.get(channelId);
     const active = ledger?.activeWriter;
     if (!active || active.root !== this.material.root_epoch || !this.signer.nip44) return;
-    const secret = this.writerPosting.get(channelId)?.get(active.epoch)?.secret;
-    const certifier = this.writerCertifiers.get(channelId)?.get(active.epoch);
+    const secret = this.capabilities.postingMaterial(channelId, active.epoch)?.secret;
+    const certifier = this.capabilities.certifier(channelId, active.epoch);
     if (!secret || !certifier) return;
     if (
       writerGroupKey(secret, hexToBytes(channelId), active.epoch).pk !== active.writer ||
@@ -1295,17 +1239,15 @@ export class CommunityWriters {
         material,
       );
     } else if (capability.kind === "history") {
-      const held = this.channelReadHistory.get(id) ?? new Map();
-      held.set(delivery.epoch, { address: capability.address, epoch: delivery.epoch, convKey: capability.convKey });
-      this.channelReadHistory.set(id, held);
+      this.capabilities.adoptReadHistory(id, {
+        address: capability.address,
+        epoch: delivery.epoch,
+        convKey: capability.convKey,
+      });
     } else if (capability.kind === "writer") {
-      const held = this.writerPosting.get(id) ?? new Map();
-      held.set(delivery.epoch, { secret: capability.secret, certificate });
-      this.writerPosting.set(id, held);
+      this.capabilities.adoptPosting(id, delivery.epoch, { secret: capability.secret, certificate });
     } else {
-      const held = this.writerCertifiers.get(id) ?? new Map();
-      held.set(delivery.epoch, capability.secret);
-      this.writerCertifiers.set(id, held);
+      this.capabilities.adoptCertifier(id, delivery.epoch, capability.secret);
     }
     this.options.privateChannels.get(id)?.refreshWriterChat();
     this.notifyWriterBackstop(id);
