@@ -892,6 +892,11 @@ export class ConcordPrivateChannel {
     this.liveReceiver.ingest(event);
   }
 
+  /** Resolve a private Chat draft with the held read key and the independent, current writer signing material. */
+  routeWriterChat(draft: EventTemplate): RoutedChannelChat | undefined {
+    return this.writerReads.routeWriterChat(draft);
+  }
+
   /** Notify writer transport and admission after the ledger, Roster, memberlist or accepted keys change. */
   refreshWriterChat(): void {
     if (!this.state.started || this.state.disposed || !this.opts.writerChat) return;
@@ -901,19 +906,9 @@ export class ConcordPrivateChannel {
     this.writerReads.refreshScopedWriters();
   }
 
-  /** Resolve a private Chat draft with the held read key and the independent, current writer signing material. */
-  routeWriterChat(draft: EventTemplate): RoutedChannelChat | undefined {
-    return this.writerReads.routeWriterChat(draft);
-  }
-
   /** Resolve one exact, still-readable private source for a durable writer review. Does not return signing keys. */
   readCapability(source: EnvelopeSource): ChannelChatReadKey | undefined {
     return this.writerReads.readCapability(source);
-  }
-
-  /** Authenticated, current-epoch writer posts already seen by this device, for manager closing stops. */
-  knownWriterPosts(): readonly SeenWriterPost[] {
-    return this.writerReads.knownWriterPosts();
   }
 
   /** Observe bounded flagged writer posts for a manager, never mixed into ordinary history. */
@@ -932,6 +927,11 @@ export class ConcordPrivateChannel {
       ),
       takeUntil(this.timelineDisposed$),
     );
+  }
+
+  /** Authenticated, current-epoch writer posts already seen by this device, for manager closing stops. */
+  knownWriterPosts(): readonly SeenWriterPost[] {
+    return this.writerReads.knownWriterPosts();
   }
 
   private envelopeSources(info: PlaneInfo, wrap: NostrEvent): EnvelopeSource[] {
