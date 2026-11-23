@@ -76,6 +76,7 @@ import { PrivateChannelTeardown } from "./private/teardown.ts";
 import { PrivateChannelState } from "./private/state.ts";
 import { PrivateChannelJobs } from "./private/jobs.ts";
 import * as planes from "./private/planes.ts";
+import { PrivateChannelRetention } from "./private/retention.ts";
 import { PRIVATE_REKEY_BYTES, PRIVATE_REKEY_LIMIT, PrivateRekeyLedger } from "./private/rekey-ledger.ts";
 import type { SeenWriterPost } from "./writer-backstop.ts";
 import { readWriterCertificate, verifyWriterCertificate } from "../../helpers/writers.ts";
@@ -321,19 +322,12 @@ export class ConcordPrivateChannel {
   readonly partition: ConcordEnvelopePartition;
   private leaseCheck?: Promise<void>;
   private leaseSub?: Subscription;
-  private plainEffects?: Promise<void>;
-  private plainDirty = false;
-  private plainTimer?: ReturnType<typeof setTimeout>;
   private readonly accessState$ = new BehaviorSubject<"active" | "history" | "fenced">("active");
   private readonly timelineDisposed$ = new ReplaySubject<void>(1);
   private readonly ephemeralInput = new Subject<{ info: PlaneInfo; decoded: DecodedEvent }>();
   /** Verified transient inputs; never replayed or written as history. */
   readonly ephemeral$: Observable<{ info: PlaneInfo; decoded: DecodedEvent }> = this.ephemeralInput.asObservable();
   private readonly bans: Observable<ReadonlySet<string>>;
-  private plainBans: ReadonlySet<string> = new Set();
-  private plainSettledBans?: ReadonlySet<string>;
-  private plainBanSub?: Subscription;
-  private plainSettledBanSub?: Subscription;
   private scopedProjection?: EnvelopeChannelTimeline;
   /** The per-engine transport-only extras holder (D-04) — merges into every
    *  network target this engine dials; `opts.relays` itself is never touched. */
@@ -359,6 +353,7 @@ export class ConcordPrivateChannel {
   private readonly state: PrivateChannelState;
   private readonly jobs: PrivateChannelJobs;
   private readonly ledger: PrivateRekeyLedger;
+  private readonly retention: PrivateChannelRetention;
   private liveReceiver!: LiveReceive;
   private readonly messageGaps = new Map<string, ChannelKey>();
   private gapWorker?: Promise<void>;
@@ -426,6 +421,15 @@ export class ConcordPrivateChannel {
       state: this.state,
       jobs: this.jobs,
       notify: () => this.rotation.notify(),
+      failed: (cause) => this.backgroundFailed(cause),
+    });
+    this.retention = new PrivateChannelRetention({
+      partition: options.partition,
+      state: this.state,
+      enabled: !options.writerChat,
+      gated: options.bans !== undefined,
+      readCapability: (source) => this.readCapability(source),
+      jobs: this.jobs,
       failed: (cause) => this.backgroundFailed(cause),
     });
     if (this.state.historical) this.accessState$.next("history");
@@ -522,26 +526,16 @@ export class ConcordPrivateChannel {
       });
       this.leaseSub = this.partition.changes$.subscribe((change) => {
         if (change.type === "reset") this.checkLease();
-        else this.refreshPlainRetention();
+        else this.retention.refresh();
       });
-      if (!options.writerChat) {
-        this.plainBanSub = this.bans.subscribe((bans) => {
-          this.plainBans = bans;
-          this.refreshPlainRetention();
-        });
-        this.plainSettledBanSub = options.settledBans?.subscribe((bans) => {
-          this.plainSettledBans = bans;
-          this.refreshPlainRetention();
-        });
-      }
+      this.retention.watch(this.bans, options.settledBans);
       this.ownTeardown();
       this.checkLease();
     } catch (err) {
       this.authoritySub?.unsubscribe();
       this.extrasSub?.unsubscribe();
       this.leaseSub?.unsubscribe();
-      this.plainBanSub?.unsubscribe();
-      this.plainSettledBanSub?.unsubscribe();
+      this.retention.unsubscribe();
       this.extras.dispose();
       throw err;
     }
@@ -683,7 +677,7 @@ export class ConcordPrivateChannel {
           this.state.leaseOpen = true;
           if (!this.state.removalPending && !this.state.blocked()) {
             this.accessState$.next(this.state.historical ? "history" : "active");
-            this.refreshPlainRetention();
+            this.retention.refresh();
             if (this.state.started) this.refreshScopedWriters();
           }
           return;
@@ -707,7 +701,7 @@ export class ConcordPrivateChannel {
     if (this.state.started || !this.readable() || this.state.accessFenced) return;
     this.state.started = true;
     this.refreshScopedWriters();
-    this.refreshPlainRetention();
+    this.retention.refresh();
     this.log("starting channel sync walk");
     await this.walk();
   }
@@ -801,9 +795,7 @@ export class ConcordPrivateChannel {
     teardown.own("lifetime", () => this.lifetime.abort());
     teardown.own("cancellation", () => this.jobs.abort());
     teardown.own("writer-transport", () => this.writerTransport?.abort());
-    teardown.own("retention-timer", () => {
-      if (this.plainTimer !== undefined) clearTimeout(this.plainTimer);
-    });
+    teardown.own("retention-timer", () => this.retention.cancelTimer());
     teardown.own("writer-evidence", () => this.writerPostEvidence.clear());
     teardown.own("live-receive", () => this.liveReceiver.cancel());
     teardown.own("sync-workers", () => {
@@ -822,10 +814,7 @@ export class ConcordPrivateChannel {
     teardown.own("extras-sub", () => this.extrasSub?.unsubscribe());
     teardown.own("authority-sub", () => this.authoritySub?.unsubscribe());
     teardown.own("lease-sub", () => this.leaseSub?.unsubscribe());
-    teardown.own("retention-bans", () => {
-      this.plainBanSub?.unsubscribe();
-      this.plainSettledBanSub?.unsubscribe();
-    });
+    teardown.own("retention-bans", () => this.retention.unsubscribe());
     teardown.own("extras", () => this.extras.dispose());
     teardown.own("rotation", () => this.rotation.dispose());
     teardown.drains("live-receive", () => this.liveReceiver.drain());
@@ -923,7 +912,7 @@ export class ConcordPrivateChannel {
     if (announce) void this.ledger.rebase(next).catch((error) => this.failRotation(error));
     if (!announce && this.historySnapshot === prior) this.historySnapshot = next;
     this.accessState$.next(this.state.historical ? "history" : "active");
-    this.refreshPlainRetention();
+    this.retention.refresh();
     if (announce) this.epoch.next(next.epoch);
   }
 
@@ -1509,10 +1498,10 @@ export class ConcordPrivateChannel {
     }
     const [prior] = (await partition.envelopes({ wrapIds: [wrap.id] }, { limit: 1 })).rows;
     if (!this.readable() || !validate()) return false;
-    const bans = this.plainBans;
-    const settledBans = this.plainSettledBans;
+    const bans = this.retention.bans;
+    const settledBans = this.retention.settledBans;
     const hold = prior?.projection.disposition === "held" &&
-      ((this.opts.bans && !settledBans) || bans.has(decoded.author) || settledBans?.has(decoded.author));
+      ((this.retention.gated && !settledBans) || bans.has(decoded.author) || settledBans?.has(decoded.author));
     const admitted = hold ? "held" : disposition;
     const existing = new Set(prior?.sources.map(sourceKey));
     const updates = envelope.sources.flatMap((source) => {
@@ -1548,111 +1537,10 @@ export class ConcordPrivateChannel {
       stillCurrent: () =>
         this.readable() && validate() &&
         (prior?.projection.disposition !== "held" || admitted !== "history" ||
-          (this.plainBans === bans && this.plainSettledBans === settledBans)),
+          (this.retention.bans === bans && this.retention.settledBans === settledBans)),
     });
     if (result.status !== "applied" || result.evicted.some(({ wrapId }) => wrapId === wrap.id)) return false;
     return prior || admitted === "held" ? "duplicate" : "stored";
-  }
-
-  /** Plain channels still need silent clock promotion and expiration of durable evidence. */
-  private refreshPlainRetention(): void {
-    const partition = this.partition;
-    if (!this.state.started || !this.readable() || this.opts.writerChat) return;
-    this.plainDirty = true;
-    if (this.plainEffects) return;
-    const job = this.jobs.track((async () => {
-      while (this.plainDirty && this.readable()) {
-        this.plainDirty = false;
-        let next = Infinity;
-        const now = Date.now();
-        const expired = await partition.envelopes(
-          { expiresBy: Math.floor(now / 1000) },
-          { limit: 64 },
-          { planeType: "channel" },
-          { priority: "history" },
-        );
-        if (!this.readable()) return;
-        if (expired.rows.length) {
-          await partition.remove(
-            expired.rows.filter(({ rumor }) => isRumorExpired(rumor, now / 1000)).map(({ wrapId }) => wrapId),
-            { priority: "history" },
-          );
-        }
-        const held = await partition.envelopes({}, { limit: 500 }, { planeType: "channel", disposition: "held" }, {
-          priority: "history",
-        });
-        if (!this.readable()) return;
-        const settledBans = this.plainSettledBans;
-        const promotionSettled = !this.opts.bans || settledBans !== undefined;
-        const bannedHolds = held.rows.filter(({ author }) => settledBans?.has(author)).slice(0, 64);
-        if (bannedHolds.length) {
-          await partition.transition({
-            remove: bannedHolds.map(({ wrapId }) => wrapId),
-            expectedPartitionRevision: held.revision,
-          }, {
-            priority: "history",
-            stillCurrent: () => this.readable() && this.plainSettledBans === settledBans,
-          });
-        }
-        const promote = held.rows.flatMap((row) => {
-          if (
-            !promotionSettled || this.plainBans.has(row.author) || settledBans?.has(row.author) ||
-            isRumorExpired(row.rumor, now / 1000)
-          ) {
-            return [];
-          }
-          const permitted = row.sources.filter((origin) => {
-            const read = this.readCapability(origin);
-            return read && row.ms < (read.beforeMs ?? Infinity);
-          });
-          if (!permitted.length) return [];
-          if (row.ms > now) {
-            next = Math.min(next, row.ms);
-            return [];
-          }
-          return [{
-            wrapId: row.wrapId,
-            expectedRevision: row.projection.judgmentRevision,
-            expectedSourceRevision: row.sourceRevision,
-            projection: projectSources(
-              row,
-              permitted.map((source) => ({
-                sourceKey: sourceKey(source),
-                disposition: "history",
-                admittedHistory: true,
-                silent: true,
-              })),
-            ),
-          }];
-        });
-        if (promote.length) {
-          const revision = this.state.leaseRevision;
-          const historical = this.state.historical;
-          const channel = this.state.activeChannelKey;
-          const bans = this.plainBans;
-          await partition.transition({ mark: promote.slice(0, 64) }, {
-            priority: "history",
-            stillCurrent: () =>
-              this.readable() && revision === this.state.leaseRevision && historical === this.state.historical &&
-              this.state.activeChannelKey === channel && this.plainBans === bans &&
-              this.plainSettledBans === settledBans,
-          });
-        }
-        if (this.plainTimer !== undefined) clearTimeout(this.plainTimer);
-        this.plainTimer = undefined;
-        if (this.readable() && Number.isFinite(next)) {
-          this.plainTimer = setTimeout(() => {
-            this.plainTimer = undefined;
-            this.refreshPlainRetention();
-          }, Math.max(1, next - Date.now()));
-        }
-      }
-    })());
-    this.plainEffects = job;
-    void job.catch((error) => this.backgroundFailed(error)).finally(() => {
-      this.plainEffects = undefined;
-      if (this.plainDirty) this.refreshPlainRetention();
-    });
   }
 
   private async retainChat(info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent, silent = false): Promise<boolean> {
@@ -1664,13 +1552,12 @@ export class ConcordPrivateChannel {
       );
     if (!validate()) return false;
     if (wrap.kind === EPHEMERAL_GIFT_WRAP_KIND) {
-      if (this.plainBans.has(decoded.author) || this.plainSettledBans?.has(decoded.author)) return false;
+      if (this.retention.banned(decoded.author)) return false;
       this.ephemeralInput.next({ info, decoded });
       return true;
     }
     if (TIMED_CHAT.has(decoded.rumor.kind) && decoded.ms > Date.now()) {
-      const authorBanned = () =>
-        this.plainBans.has(decoded.author) || this.plainSettledBans?.has(decoded.author) === true;
+      const authorBanned = () => this.retention.banned(decoded.author);
       if (authorBanned()) return false;
       await this.persistScoped(
         info,
