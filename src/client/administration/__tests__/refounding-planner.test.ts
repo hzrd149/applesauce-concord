@@ -1,0 +1,147 @@
+import { expect } from "@std/expect";
+import { describe, it } from "@std/testing/bdd";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import type { RefoundingPlan } from "../../../helpers/keys.ts";
+import { deriveConcordKeys } from "../../../helpers/keys.ts";
+import type { CommunityState, JoinMaterial } from "../../../types.ts";
+import { RefoundingPlanner, sameCoordinate, sameMaterial, stateIdentity } from "../refounding-planner.ts";
+
+const member = () => getPublicKey(generateSecretKey());
+
+function fixture() {
+  const owner = member();
+  const channel = { id: "ab".repeat(32), name: "private", key: bytesToHex(generateSecretKey()), epoch: 0 };
+  const material: JoinMaterial = {
+    owner,
+    community_id: member(),
+    owner_salt: member(),
+    community_root: bytesToHex(generateSecretKey()),
+    root_epoch: 0,
+    channels: [channel],
+    relays: [],
+    name: "Planner",
+  };
+  const alice = member();
+  const state: CommunityState = {
+    material,
+    channels: [{ channel_id: channel.id, name: channel.name, private: true }],
+    inviteLinks: new Set(),
+    grants: new Map(),
+    roles: [],
+    members: new Set([owner, alice]),
+    banlist: new Set(),
+    dissolved: false,
+  };
+  return { owner, alice, channel, material, state, planner: new RefoundingPlanner(owner) };
+}
+
+describe("RefoundingPlanner (CORD-06 §3)", () => {
+  it("admits the owner's request and refuses exclusions without strict rank", () => {
+    const { owner, alice, state, planner } = fixture();
+    const intent = planner.intent(state, { keep: [owner], exclude: [alice] }, [owner]);
+    expect([...intent.excluded]).toEqual([alice]);
+    expect(intent.requests).toEqual([]);
+
+    expect(() => planner.intent(state, { keep: [owner], exclude: [owner] }, [owner])).toThrow(
+      `cannot exclude ${owner} — you do not outrank them`,
+    );
+    expect(() => planner.intent(state, { keep: [] }, [alice])).toThrow("refounding recipients must include self");
+    expect(() => new RefoundingPlanner(alice).intent(state, { keep: [alice] }, [alice])).toThrow(
+      "need BAN or ownership to refound",
+    );
+  });
+
+  it("stops authorizing once the actor loses authority or a bundled recipient loses access", () => {
+    const { owner, alice, channel, state, planner } = fixture();
+    const intent = planner.intent(state, { keep: [owner], channelRekeys: [{ channelId: channel.id, keep: [owner] }] }, [
+      owner,
+    ]);
+    expect(planner.authorizes(state, intent, undefined)).toBe(true);
+    const transferred = { ...state, material: { ...state.material, owner: alice } };
+    expect(planner.authorizes(transferred, intent, undefined)).toBe(false);
+
+    const everyone = { ...state, everyone: { permissions: "0" } };
+    const shared = planner.intent(everyone, {
+      keep: [owner, alice],
+      channelRekeys: [{ channelId: channel.id, keep: [alice] }],
+    }, [owner, alice]);
+    // Under Roles v2 with no settled channel policy, no bundled recipient is entitled to the channel.
+    expect(planner.authorizes(everyone, shared, undefined)).toBe(false);
+  });
+
+  it("bundles each held private channel to the entitled recipients and rejects ineligible requests", () => {
+    const { owner, alice, channel, material, state, planner } = fixture();
+    const now = { keys: deriveConcordKeys(material, state.channels), state };
+    expect(planner.bundleChannelRekeys(now, { keep: [owner, alice] }, [owner, alice]).channelRekeys).toEqual([
+      { channelId: channel.id, keep: [owner] },
+    ]);
+    expect(() =>
+      planner.bundleChannelRekeys(
+        now,
+        { keep: [owner, alice], channelRekeys: [{ channelId: channel.id, keep: [alice] }] },
+        [owner, alice],
+      )
+    ).toThrow("bundled private channel rotation includes an ineligible recipient");
+    expect(() => new RefoundingPlanner(alice).bundleChannelRekeys(now, { keep: [alice] }, [alice])).toThrow(
+      "cannot safely rotate a held private channel without current access",
+    );
+  });
+
+  it("rotates only held channels, always to the actor and never to an excluded member", () => {
+    const { owner, alice, channel, material, planner } = fixture();
+    const bob = member();
+    const rekeys = planner.channelRekeys(material, {
+      recipients: [owner, alice],
+      excluded: new Set([bob]),
+      requests: [{ channelId: channel.id, keep: [alice, bob, alice] }, { channelId: "cd".repeat(32), keep: [alice] }],
+    });
+    expect(rekeys).toEqual([{ channel, recipients: [owner, alice] }]);
+  });
+
+  it("records a prepared Refounding with a canonical request and staff snapshot", () => {
+    const { owner, alice, material, state, planner } = fixture();
+    const plan = { rekeyWraps: [], compactionWraps: [], newEpoch: 1 } as unknown as RefoundingPlan;
+    const record = planner.preparedRecord(
+      material,
+      plan,
+      state,
+      { recipients: [owner, alice], excluded: new Set(), requests: [{ channelId: "x", keep: [owner, owner] }] },
+      ["x"],
+      ["wss://a.test/"],
+      "fingerprint",
+    );
+    expect(record).toMatchObject({
+      version: 1,
+      communityId: material.community_id,
+      priorEpoch: 0,
+      rotationId: "epoch-1",
+      stage: "prepared",
+      protocolRelays: ["wss://a.test/"],
+    });
+    expect(record.preparation).toEqual({
+      fingerprint: "fingerprint",
+      request: JSON.stringify({ recipients: [owner, alice].sort(), excluded: [], channels: [["x", [owner]]] }),
+      recipients: [{ pubkey: owner, staff: true }, { pubkey: alice, staff: false }],
+      excluded: [],
+      channelIds: ["x"],
+    });
+  });
+
+  it("refuses a stored Refounding with a message naming discardPendingRefounding", () => {
+    const { planner } = fixture();
+    expect(planner.refusalError("other-epoch").message).toBe(
+      "pending refounding epoch does not match current material; remove it with discardPendingRefounding()",
+    );
+  });
+
+  it("compares materials, coordinates and states by value", () => {
+    const { material, state } = fixture();
+    expect(sameMaterial(material, { ...material, held_roots: [] })).toBe(true);
+    expect(sameMaterial(material, { ...material, name: "renamed" })).toBe(false);
+    expect(sameCoordinate(material, { ...material, name: "renamed" })).toBe(true);
+    expect(sameCoordinate(material, { ...material, root_epoch: 1 })).toBe(false);
+    expect(stateIdentity(state)).toBe(stateIdentity({ ...state, members: new Set(state.members) }));
+    expect(stateIdentity(state)).not.toBe(stateIdentity({ ...state, members: new Set() }));
+  });
+});
