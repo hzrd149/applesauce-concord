@@ -799,9 +799,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-10.deleted-channels",
     verdict: "killed",
     mutation: "pin-duty-for-deleted-channel",
-    digest: "ecda61ad0391d35207d187a869ab74b1c59ec973eec71b6d2003531c1c712adc",
+    digest: "e551b44dc0d3dbfefc02c16ccab310f59fdb55ef70a79caf89724499a9c369a5",
     failing: "PinMaintainer upkeep > a channel deleted while armed is not maintained",
-    sweptAt: "d161ea992e47454a728482b2ce8dd4cd50b605ba",
+    sweptAt: "dc34a7f7e65a116f9848e7665eaf6c76ab9eb58d",
   },
   {
     row: "PIN-10.demotion",
@@ -867,10 +867,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.pin-violating-edition-empty-list",
     verdict: "killed",
     mutation: "pin-oversize-edition-unavailable",
-    digest: "9d1dd8fa163f1c642a8d140b973404c4a369c2f576cbff0af0ee7288141d3c0a",
+    digest: "3b4124d2c5173953cade95d740691fc893b2f2aa37387d9970a6bd954f703502",
     failing:
       "ConcordCommunity Pin List limits and form (CORD-04 §7) > an over-cap Pin List edition still folds and chains but reads as an empty list (CORD-04 §7 Limits)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "dc34a7f7e65a116f9848e7665eaf6c76ab9eb58d",
   },
   {
     row: "REL-01.pin-wrap-hint-untrusted",
