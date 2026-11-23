@@ -74,6 +74,7 @@ import type { ChannelAccess } from "./channel-access.ts";
 import type { ChannelVisibilityQuery, ChannelVisibilityWindow, ChannelVisibleRow } from "./channel-visibility.ts";
 import { projectSources, sourceAdmission } from "./channel-visibility.ts";
 import { EnvelopeChannelTimeline } from "./envelope-timeline.ts";
+import { PrivateChannelTeardown } from "./private/teardown.ts";
 import type { SeenWriterPost } from "./writer-backstop.ts";
 import { readWriterCertificate, verifyWriterCertificate } from "../../helpers/writers.ts";
 import {
@@ -370,6 +371,7 @@ export class ConcordPrivateChannel {
   private readonly lifetime = new AbortController();
   private cancellation = new AbortController();
   private readonly jobs = new Set<Promise<unknown>>();
+  private readonly teardown = new PrivateChannelTeardown();
   private liveReceiver!: LiveReceive;
   private readonly messageGaps = new Map<string, ChannelKey>();
   private gapWorker?: Promise<void>;
@@ -541,6 +543,7 @@ export class ConcordPrivateChannel {
           this.refreshPlainRetention();
         });
       }
+      this.ownTeardown();
       this.checkLease();
     } catch (err) {
       this.authoritySub?.unsubscribe();
@@ -784,29 +787,7 @@ export class ConcordPrivateChannel {
    *  community's store factory and deliberately outlives this engine. */
   dispose(): void {
     if (this.disposed) return;
-    this.disposed = true;
-    this.lifetime.abort();
-    this.cancellation.abort();
-    this.writerTransport?.abort();
-    if (this.plainTimer !== undefined) clearTimeout(this.plainTimer);
-    this.writerPostEvidence.clear();
-    this.liveReceiver.cancel();
-    this.messageGaps.clear();
-    this.pendingForward.clear();
-    this.historyRemaining = [];
-    this.timelineDisposed$.next();
-    this.timelineDisposed$.complete();
-    this.ephemeralInput.complete();
-    this.admissions.complete();
-    this.accessState$.complete();
-    this.liveSub?.unsubscribe();
-    this.extrasSub?.unsubscribe();
-    this.authoritySub?.unsubscribe();
-    this.leaseSub?.unsubscribe();
-    this.plainBanSub?.unsubscribe();
-    this.plainSettledBanSub?.unsubscribe();
-    this.extras.dispose();
-    this.rotation.dispose();
+    this.teardown.dispose();
     // The store is owned by the community's store factory — not disposed here.
   }
 
@@ -833,14 +814,47 @@ export class ConcordPrivateChannel {
     }
   }
 
-  private async drainWork(): Promise<void> {
-    do {
-      await this.liveReceiver.drain();
-      await this.rotation.idle();
-      await Promise.allSettled([...this.jobs]);
-      // A durable read may have queued another fold; a fold may in turn schedule a read.
-      await this.rotation.idle();
-    } while (this.jobs.size);
+  private drainWork(): Promise<void> {
+    return this.teardown.drain(() => this.jobs.size > 0);
+  }
+
+  /** Register each part's release and settlement in the fixed teardown orders. */
+  private ownTeardown(): void {
+    const teardown = this.teardown;
+    teardown.own("disposed", () => this.disposed = true);
+    teardown.own("lifetime", () => this.lifetime.abort());
+    teardown.own("cancellation", () => this.cancellation.abort());
+    teardown.own("writer-transport", () => this.writerTransport?.abort());
+    teardown.own("retention-timer", () => {
+      if (this.plainTimer !== undefined) clearTimeout(this.plainTimer);
+    });
+    teardown.own("writer-evidence", () => this.writerPostEvidence.clear());
+    teardown.own("live-receive", () => this.liveReceiver.cancel());
+    teardown.own("sync-workers", () => {
+      this.messageGaps.clear();
+      this.pendingForward.clear();
+      this.historyRemaining = [];
+    });
+    teardown.own("timeline", () => {
+      this.timelineDisposed$.next();
+      this.timelineDisposed$.complete();
+    });
+    teardown.own("ephemeral", () => this.ephemeralInput.complete());
+    teardown.own("admissions", () => this.admissions.complete());
+    teardown.own("access-state", () => this.accessState$.complete());
+    teardown.own("live", () => this.liveSub?.unsubscribe());
+    teardown.own("extras-sub", () => this.extrasSub?.unsubscribe());
+    teardown.own("authority-sub", () => this.authoritySub?.unsubscribe());
+    teardown.own("lease-sub", () => this.leaseSub?.unsubscribe());
+    teardown.own("retention-bans", () => {
+      this.plainBanSub?.unsubscribe();
+      this.plainSettledBanSub?.unsubscribe();
+    });
+    teardown.own("extras", () => this.extras.dispose());
+    teardown.own("rotation", () => this.rotation.dispose());
+    teardown.drains("live-receive", () => this.liveReceiver.drain());
+    teardown.drains("rotation", () => this.rotation.idle());
+    teardown.drains("jobs", () => Promise.allSettled([...this.jobs]));
   }
 
   /** Calls {@link dispose} so `using` declarations release this at scope exit. */
