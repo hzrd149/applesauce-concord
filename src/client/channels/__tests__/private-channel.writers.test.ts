@@ -18,7 +18,7 @@ import {
 } from "../../../helpers/writers.ts";
 import { giftWrap } from "../../../operations/gift-wrap.ts";
 import type { ChannelKey, JoinMaterial } from "../../../types.ts";
-import { deferred } from "../../__tests__/test-utils.ts";
+import { deferred, testAuthority } from "../../__tests__/test-utils.ts";
 import { waitFor } from "../../__tests__/settle.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "../../storage/envelopes/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
@@ -185,24 +185,28 @@ async function fixture(options: {
   });
   const engine: ConcordPrivateChannel = new ConcordPrivateChannel({
     channelKey: channel,
-    material: () => ({ ...material, root_epoch: 1, community_root: "12".repeat(32) }),
-    authorityMaterial: () => material,
+    authority: testAuthority(() => ({
+      material: { ...material, root_epoch: 1, community_root: "12".repeat(32) },
+      authorityMaterial: material,
+      isAuthorized: () => false,
+    })),
     signer: me,
     pubkey: myKey,
     relays,
     partition,
     eventStore,
     pool,
-    isAuthorized: () => false,
     commitRemoval: () => Promise.resolve(false),
     historySync: "off",
-    onChannelInput: (_info, decoded) => callbacks.push(decoded.rumor.content),
     writerChat: {
       policy: () => ({ ledger: judgment.ledger, judgment }),
       postingMaterial: () => postingMaterial,
       receiveDelivery: ({ rootEpoch }) => void deliveries.push(rootEpoch),
       scopedAccess: access,
     },
+  });
+  engine.admission$.subscribe(({ decoded, row }) => {
+    if (!row) callbacks.push(decoded.rumor.content);
   });
   return {
     owner,

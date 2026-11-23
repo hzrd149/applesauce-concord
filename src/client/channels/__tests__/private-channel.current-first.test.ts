@@ -37,6 +37,7 @@ import { projectSources } from "../channel-visibility.ts";
 import { controlPairScope } from "../../sync/historical.ts";
 import { controlKeyFor } from "../../../helpers/crypto.ts";
 import type { PlaneInfo } from "../../../helpers/keys.ts";
+import { testAuthority } from "../../__tests__/test-utils.ts";
 
 function gate() {
   let resolve!: () => void;
@@ -197,18 +198,19 @@ for (const scenario of ["matching", "different key", "conflicting times", "histo
     const preexisting = await store.seed(after, f.prior);
     const engine = new ConcordPrivateChannel({
       channelKey: f.channel,
-      material: () => f.material,
+      authority: testAuthority(() => ({ material: f.material, isAuthorized: (author) => author === f.pubkey })),
       signer: f.signer,
       pubkey: f.pubkey,
       eventStore,
       partition: store.partition,
       commitRemoval: store.remove,
-      onChannelInput: store.input,
       pool: pool([...evidence, before, after], requested),
       relays: ["wss://fake"],
-      isAuthorized: (author) => author === f.pubkey,
       historySync: scenario === "history off" ? "off" : "background",
       onKeyChange: (key) => void changes.push(key),
+    });
+    engine.admission$.subscribe(({ info, decoded, row }) => {
+      if (!row) store.input(info, decoded);
     });
     const epochs: number[] = [];
     const sub = engine.epoch$.subscribe((epoch) => epochs.push(epoch));
@@ -252,24 +254,31 @@ it("rolls back a delayed historical enrichment instead of overwriting an advance
   let aborted = 0;
   const engine = new ConcordPrivateChannel({
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     signer: f.signer,
     pubkey: f.pubkey,
     eventStore,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     pool: pool(await f.evidence(50), []),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
-    prepareKeyChange: async (key, proof) => {
+    commitKeyChange: async (key, guards) => {
       if (key.epoch === f.channel.epoch) {
-        expect(proof).toBeUndefined();
+        expect(guards.proof).toBeUndefined();
         entered.resolve();
         await release.promise;
       }
-      return Object.assign(() => void committed.push(key), { abort: () => void aborted++ });
+      if (!guards.validate()) {
+        aborted++;
+        return false;
+      }
+      committed.push(key);
+      guards.install();
+      return true;
     },
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   const sub = engine.epoch$.subscribe((epoch) => {
     if (epoch === forward.newEpoch) advanced.resolve();
@@ -320,19 +329,22 @@ for (const onlyHeldWinner of [false, true]) {
     const engine = new ConcordPrivateChannel({
       ...f,
       channelKey: f.channel,
-      material: () => material,
+      authority: testAuthority(() => ({ material, isAuthorized: () => true })),
       partition: store.partition,
       commitRemoval: store.remove,
-      onChannelInput: store.input,
       eventStore,
       pool: pool([], []),
       relays: ["wss://fake"],
-      isAuthorized: () => true,
       historySync: "off",
-      prepareKeyChange: (key, proof) => {
-        proofCalls.push({ key: key.key, author: proof?.rekeyAuthor });
-        return Promise.resolve(() => {});
+      commitKeyChange: (key, guards) => {
+        proofCalls.push({ key: key.key, author: guards.proof?.rekeyAuthor });
+        if (!guards.validate()) return Promise.resolve(false);
+        guards.install();
+        return Promise.resolve(true);
       },
+    });
+    engine.admission$.subscribe(({ info, decoded, row }) => {
+      if (!row) store.input(info, decoded);
     });
     try {
       // Cache both competitors so forward reconciliation verifies both while building the accepted fold.
@@ -354,7 +366,7 @@ for (const onlyHeldWinner of [false, true]) {
   });
 }
 
-it("abandons prepared current-root delivery proof when the root changes during persistence", async () => {
+it("abandons a current-root delivery proof when the root changes during persistence", async () => {
   const f = await fixture();
   const forward = await buildChannelRekey(f.material, f.channel, f.signer, {
     self: f.pubkey,
@@ -372,23 +384,29 @@ it("abandons prepared current-root delivery proof when the root changes during p
   const engine = new ConcordPrivateChannel({
     ...f,
     channelKey: f.channel,
-    material: () => material,
+    authority: testAuthority(() => ({ material, isAuthorized: () => true }), authorityChanges),
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     eventStore,
     pool: pool([], []),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
     historySync: "off",
-    authorityChanges,
-    prepareKeyChange: async (_, proof) => {
+    commitKeyChange: async (_, { proof, validate, install }) => {
       if (proof) {
         entered.resolve();
         await release.promise;
       }
-      return Object.assign(() => void committed.push(proof?.rekeyAuthor), { abort: () => void aborted++ });
+      if (!validate()) {
+        aborted++;
+        return false;
+      }
+      committed.push(proof?.rekeyAuthor);
+      install();
+      return true;
     },
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     await engine.start();
@@ -450,24 +468,27 @@ it("a fork policy rejects cached and late losing-root exclusions while accepting
   const engine = new ConcordPrivateChannel({
     ...f,
     channelKey: f.channel,
-    material: () => material,
-    authorityMaterial: () => authorityMaterial,
+    authority: testAuthority(() => ({
+      material,
+      authorityMaterial,
+      isAuthorized: (author) => author === f.pubkey,
+      canRemoveSelf: () => {
+        considered++;
+        return canRemove;
+      },
+    }), authorityChanges),
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     eventStore,
     pool: pool([], requested),
     relays: ["wss://fake"],
-    isAuthorized: (author) => author === f.pubkey,
-    canRemoveSelf: () => {
-      considered++;
-      return canRemove;
-    },
-    onRemoved: () => {
-      removed++;
-    },
-    authorityChanges,
     historySync: "off",
+  });
+  engine.phase$.subscribe((phase) => {
+    if (phase === "removed") removed++;
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     await engine.start();
@@ -519,11 +540,9 @@ it("restarts an in-flight forward read when its root becomes read-only", async (
   const engine = new ConcordPrivateChannel({
     ...f,
     channelKey: f.channel,
-    material: () => material,
-    authorityMaterial: () => authorityMaterial,
+    authority: testAuthority(() => ({ material, authorityMaterial, isAuthorized: () => true })),
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     eventStore,
     pool: pool(next.rekeyWraps, [], (authors) => {
       if (!authors.includes(losingSource)) return;
@@ -535,8 +554,10 @@ it("restarts an in-flight forward read when its root becomes read-only", async (
       });
     }),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
     historySync: "off",
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     const starting = engine.start();
@@ -567,13 +588,12 @@ it("installs restored cutoffs before standalone persistent history can be read, 
   const engine = new ConcordPrivateChannel({
     ...f,
     channelKey,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     eventStore,
     partition: storage.partition,
     commitRemoval: storage.remove,
     pool: pool([], requests),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
     historySync: "off",
   });
   try {
@@ -614,16 +634,17 @@ it("standalone timeline fences every cached row before a reentrant bans emission
   const engine = new ConcordPrivateChannel({
     ...f,
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     eventStore,
     pool: pool([], []),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
     historySync: "off",
     bans,
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   const sub = engine.timeline().subscribe((rows) => snapshots.push(rows.map((row) => row.content)));
   const epochs = engine.epoch$.subscribe((epoch) => {
@@ -674,18 +695,19 @@ it("reads an accepted sparse tip and advances while historical transport is bloc
   const engine = new ConcordPrivateChannel({
     ...f,
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: (author) => author === f.pubkey })),
     eventStore,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     pool: pool([current, ...forward.rekeyWraps], requests, (authors) => {
       if (!authors.includes(oldAuthor)) return;
       historyEntered.resolve();
       return historical;
     }),
     relays: ["wss://fake"],
-    isAuthorized: (author) => author === f.pubkey,
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     await engine.start();
@@ -722,11 +744,10 @@ it("continues settled, partial current coverage after rotation even with history
   const engine = new ConcordPrivateChannel({
     ...f,
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     eventStore,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     pool: {
       ...base,
       relay: (url: string) => ({
@@ -741,8 +762,10 @@ it("continues settled, partial current coverage after rotation even with history
       }),
     } as unknown as RelayPool,
     relays: ["wss://fake", "wss://partial"],
-    isAuthorized: () => true,
     historySync: "off",
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     await engine.start();
@@ -787,14 +810,15 @@ it("a transport restart does not lose the held coordinate from a cancelled histo
   const engine = new ConcordPrivateChannel({
     ...f,
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     eventStore,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     pool: { ...base, subscription: () => ++subscribes === 1 ? firstSubscription : NEVER } as unknown as RelayPool,
     relays: ["wss://fake"],
-    isAuthorized: () => true,
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     await engine.start();
@@ -829,16 +853,16 @@ it("history off does not request old message or removal evidence and keeps the n
     channelKey: f.channel,
     signer: f.signer,
     pubkey: f.pubkey,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true, canRemoveSelf: () => true })),
     eventStore,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     pool: pool(removal.rekeyWraps, requests),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
-    canRemoveSelf: () => true,
     historySync: "off",
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     await engine.start();
@@ -881,18 +905,19 @@ it("does not gate forward key installation on a blocked message write, and drain
   const eventStore = new EventStore();
   const engine = new ConcordPrivateChannel({
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     signer: f.signer,
     pubkey: f.pubkey,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     eventStore,
     pool: pool([current, await f.wrap(next.next, "successor"), ...next.rekeyWraps], []),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
     historySync: "off",
     onKeyChange: () => persisted.resolve(),
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     const started = engine.start();
@@ -950,12 +975,11 @@ it("finishes admitted predecessor pages with history off while the new current p
   });
   const engine = new ConcordPrivateChannel({
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     signer: f.signer,
     pubkey: f.pubkey,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     eventStore,
     pool: pool([successor], requests, (authors) => {
       if (!authors.includes(first.pubkey)) return;
@@ -967,8 +991,10 @@ it("finishes admitted predecessor pages with history off while the new current p
       return continuation;
     }),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
     historySync: "off",
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   try {
     const started = engine.start();
@@ -1004,17 +1030,18 @@ it("reports a bounded ephemeral gap without storing raw Chat or blocking later a
   const store = await testStorage(f);
   const engine = new ConcordPrivateChannel({
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     signer: f.signer,
     pubkey: f.pubkey,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     eventStore,
     pool: pool([], []),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
     historySync: "off",
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   const delivered = new Set<string>();
   const transient = engine.ephemeral$.subscribe(({ decoded }) => delivered.add(decoded.rumor.content));
@@ -1048,7 +1075,7 @@ it("coalesces regular live overflow into a finite reread without a shared Chat s
   const requests: string[][] = [];
   const engine = new ConcordPrivateChannel({
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     signer: f.signer,
     pubkey: f.pubkey,
     partition: store.partition,
@@ -1056,7 +1083,6 @@ it("coalesces regular live overflow into a finite reread without a shared Chat s
     eventStore,
     pool: pool(served, requests),
     relays: ["wss://fake"],
-    isAuthorized: () => true,
     historySync: "off",
   });
   try {
@@ -1205,7 +1231,7 @@ it("historical private reads preserve the inclusive committed cutoff when recons
 });
 
 for (const invalidation of ["demotion", "cancellation"] as const) {
-  it(`awaits prepared channel rollback exactly once after ${invalidation}, without exposing the epoch`, async () => {
+  it(`awaits the commit owner's rollback exactly once after ${invalidation}, without exposing the epoch`, async () => {
     const f = await fixture();
     const prepared = gate();
     const release = gate();
@@ -1224,31 +1250,32 @@ for (const invalidation of ["demotion", "cancellation"] as const) {
     const store = await testStorage(f);
     const engine = new ConcordPrivateChannel({
       channelKey: f.channel,
-      material: () => f.material,
+      authority: testAuthority(() => ({ material: f.material, isAuthorized: () => authorized }), authority),
       signer: f.signer,
       pubkey: f.pubkey,
       eventStore,
       partition: store.partition,
       commitRemoval: store.remove,
-      onChannelInput: store.input,
       pool: pool(forward.rekeyWraps, []),
       relays: ["wss://fake"],
       historySync: "off",
-      isAuthorized: () => authorized,
-      authorityChanges: authority,
-      prepareKeyChange: async () => {
+      commitKeyChange: async (_, guards) => {
         prepared.resolve();
         await release.promise;
-        return Object.assign(() => {
-          committed = true;
-        }, {
-          abort: async () => {
-            abortCalls++;
-            abortEntered.resolve();
-            await abortRelease.promise;
-          },
-        });
+        if (!guards.validate()) {
+          // The commit owner settles its own rollback before the engine's commit settles.
+          abortCalls++;
+          abortEntered.resolve();
+          await abortRelease.promise;
+          return false;
+        }
+        committed = true;
+        guards.install();
+        return true;
       },
+    });
+    engine.admission$.subscribe(({ info, decoded, row }) => {
+      if (!row) store.input(info, decoded);
     });
     try {
       let settled = false;
@@ -1296,17 +1323,18 @@ it("reports message persistence failure separately without terminating current a
   });
   const engine = new ConcordPrivateChannel({
     channelKey: f.channel,
-    material: () => f.material,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
     signer: f.signer,
     pubkey: f.pubkey,
     eventStore,
     partition: store.partition,
     commitRemoval: store.remove,
-    onChannelInput: store.input,
     pool: pool([await f.wrap(f.channel, "current")], []),
     relays: ["wss://fake"],
     historySync: "off",
-    isAuthorized: () => true,
+  });
+  engine.admission$.subscribe(({ info, decoded, row }) => {
+    if (!row) store.input(info, decoded);
   });
   const errorSub = engine.historyError$.subscribe((error) => {
     if (error) failed.resolve();

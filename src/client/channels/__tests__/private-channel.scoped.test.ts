@@ -17,6 +17,7 @@ import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
 import { ConcordPrivateChannel, type PrivateChannelRemoval } from "../private-channel.ts";
 import { ChannelAccess } from "../channel-access.ts";
 import type { ChannelChatJudgment } from "../writer-chat.ts";
+import { testAuthority } from "../../__tests__/test-utils.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -56,14 +57,16 @@ async function fixture() {
   } as unknown as RelayPool;
   const options = {
     partition,
-    material: () => material,
+    authority: testAuthority(() => ({
+      material: material,
+      isAuthorized: (author: string) => author === pubkey,
+      canRemoveSelf: () => true,
+    })),
     signer,
     pubkey,
     pool,
     eventStore,
     relays: material.relays,
-    isAuthorized: (author: string) => author === pubkey,
-    canRemoveSelf: () => true,
     commitRemoval: (_: PrivateChannelRemoval) => Promise.resolve(false),
     historySync: "off" as const,
   };
@@ -231,7 +234,9 @@ it("a due plain hold stays hidden until the ban snapshot settles, then promotes 
     channelKey: f.channelKey,
     bans,
     settledBans,
-    onChannelInput: (_info, decoded) => notifications.push(decoded.rumor.content),
+  });
+  engine.admission$.subscribe(({ decoded, row }) => {
+    if (!row) notifications.push(decoded.rumor.content);
   });
   try {
     await engine.start();
@@ -293,12 +298,14 @@ it("a scoped writer hold survives restart and joins ordinary history silently on
     const engine: ConcordPrivateChannel = new ConcordPrivateChannel({
       ...f.options,
       channelKey: f.channelKey,
-      onChannelInput: (_info, decoded) => notifications.push(decoded.rumor.content),
       writerChat: {
         policy: () => ({ ledger: current.ledger, judgment: current }),
         postingMaterial: () => undefined,
         scopedAccess: access,
       },
+    });
+    engine.admission$.subscribe(({ decoded, row }) => {
+      if (!row) notifications.push(decoded.rumor.content);
     });
     return { engine, access };
   };

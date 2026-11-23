@@ -33,6 +33,8 @@ import type { RelayPool } from "applesauce-relay";
 import { getSeenRelays, mergeRelaySets } from "applesauce-core/helpers/relays";
 
 import { logger } from "../../logger.ts";
+import { asValueStream, deriveValueStream, type ValueStream } from "../runtime/value-stream.ts";
+import type { ChannelAdmission } from "./channel-admissions.ts";
 import { connectedRelays$, StreamSigners } from "../runtime/auth.ts";
 import { ExtraRelays, type ExtraRelaysOption } from "../../helpers/relays.ts";
 import {
@@ -97,20 +99,12 @@ export interface PrivateChannelWriterChat {
   readonly readHistory?: () => readonly ChannelChatReadKey[];
   /** Omit when the owning community runs access-plane transport itself. */
   readonly receiveDelivery?: (received: ReceivedChannelDelivery) => void | Promise<void>;
-  /** Notify the owning timeline when cached rows become displayable or are fenced. */
-  readonly onWriterVisibilityChanged?: () => void;
   /** Durable writer admission and take-backs for a generation-scoped channel. */
   readonly scopedAccess: Pick<
     ChannelAccess,
     "admit" | "refresh" | "allowsTransient" | "observe" | "readWindow" | "invalidations"
   >;
 }
-
-/** Prepared durable channel change, with optional idempotent rollback for an abandoned commit. */
-export type PreparedChannelKeyChange = (() => void) & {
-  /** Restore prior durable material and release preparation resources; safe to call more than once. */
-  abort?: () => void | Promise<void>;
-};
 
 /** Verified delivery on the accepted root's forward rekey address. */
 export interface ChannelKeyChangeProof {
@@ -136,7 +130,7 @@ export type ConcordPrivateChannelOptions =
   } | {
     /** Start from durable read-only private history, never from old posting keys. */
     historical: true;
-    /** The channel whose `material().private_history` grants the archived read capability. */
+    /** The channel whose `authority.value.material.private_history` grants the archived read capability. */
     channelId: string;
     channelKey?: never;
   });
@@ -166,16 +160,45 @@ export interface PrivateChannelRemoval {
 /** Deadline-bounded shutdown status; expiration does not cancel admitted mutations. */
 export type PrivateChannelDrain = { status: "settled" } | { status: "incomplete" };
 
-interface PrivateChannelOptions {
-  /** Accessor for the community's CURRENT material — its root/held_roots move on a
-   *  Refounding and the channel-rekey address keys on them. */
-  material: () => JoinMaterial;
+/**
+ * The community authority a private channel reads: one coherent snapshot of the material it keys on and the
+ * predicates that gate rotation, removal and display. Read every field from the same snapshot so a decision's
+ * predicates stay coherent across asynchronous blob decryption.
+ */
+export interface PrivateChannelAuthority {
+  /** The community's CURRENT material; its root/held_roots move on a Refounding and the channel-rekey address keys on
+   *  them. */
+  readonly material: JoinMaterial;
   /**
    * Accepted root and proven canonical ancestors for private Rekey authority. A fork-scoped parent must omit
-   * displaced or unproven roots from `held_roots`, even when `material` keeps them for readable history.
-   * Standalone users without a fork policy default to `material`.
+   * displaced or unproven roots from `held_roots`, even when `material` keeps them for readable history. Defaults to
+   * `material`.
    */
-  authorityMaterial?: () => JoinMaterial;
+  readonly authorityMaterial?: JoinMaterial;
+  /** May `rotator` rotate this channel at all — holds `MANAGE_CHANNELS` (CORD-04). Gates adoption and validity.
+   *  Standalone predicates must check current bans, unsuspended permission support, strict removal rank and exact
+   *  historical Grant pins. */
+  readonly isAuthorized: (rotator: string) => boolean;
+  /** May `rotator` remove US from the channel — `MANAGE_CHANNELS` AND strictly outranks us (CORD-04). Gates only the
+   *  removal outcome. When omitted, any authorized rotator may remove us. */
+  readonly canRemoveSelf?: (rotator: string) => boolean;
+  /** vac verification against the folded Roster (CORD-04 D-08/D-12): a non-owner rotation must cite its Grant,
+   *  structurally resolving to `grantLocator` AND still holding `MANAGE_CHANNELS` in the CURRENT folded Roster; the
+   *  owner is exempt. Gates candidacy entirely, independent of `isAuthorized`. */
+  readonly verifyVac?: (rotator: string, vac: [string, string, string] | undefined) => boolean;
+  /** Current metadata authority for displaying timer notices; omitted means no notices are trusted. */
+  readonly canManageMetadata?: (author: string) => boolean;
+  /** Current authority for moderator deletions; omitted trusts no moderator deletions. */
+  readonly canModerate?: ModerationAuthority;
+}
+
+interface PrivateChannelOptions {
+  /**
+   * The community authority this channel reads. `.value` is read synchronously wherever a decision is made or
+   * rechecked; each emission marks an authority change, so retained rekeys are retried without a retransmission and
+   * in-flight decisions made against the earlier authority are discarded. A `BehaviorSubject` works.
+   */
+  authority: ValueStream<PrivateChannelAuthority>;
   /** The user's signer, used for NIP-42 auth and for opening channel rekey blobs. */
   signer: ISigner;
   /** The logged-in user's hex pubkey — the identity rekey removal checks are made against. */
@@ -192,10 +215,6 @@ interface PrivateChannelOptions {
    * for a settled policy with no bans, or the settled banned authors. Only this stream authorizes erasure.
    * With a live `bans` stream, pending history promotion also waits for a settled snapshot. */
   settledBans?: Observable<ReadonlySet<string> | undefined>;
-  /** Current metadata authority for displaying timer notices; omitted means no notices are trusted. */
-  canManageMetadata?: Observable<(author: string) => boolean>;
-  /** Current authority for moderator deletions. Omission trusts no moderator deletions. */
-  canModerate?: Observable<ModerationAuthority>;
   /** The channel's protocol relay set. Keeps its exact current meaning — never
    *  mutated, reassigned, or widened by `extraRelays` (D-14). */
   relays: string[];
@@ -212,43 +231,18 @@ interface PrivateChannelOptions {
   /** Parent-owned resolved transport, including relay migration overlap. When supplied,
    * overrides the standalone `relays`/`extraRelays` transport merge. */
   transportRelays?: Observable<string[]>;
-  /** May `rotator` rotate this channel at all — holds `MANAGE_CHANNELS` (CORD-04).
-   *  Gates adoption and validity. */
-  isAuthorized: (rotator: string) => boolean;
-  /** Current authority/evidence notifications retry retained rekeys without a
-   * retransmission. Standalone callbacks must check current bans, unsuspended
-   * permission support, strict removal rank and exact historical Grant pins.
-   * Return snapshot-bound callbacks (for example via getters) so a decision's
-   * callbacks remain coherent across asynchronous blob decryption. */
-  authorityChanges?: Observable<unknown>;
-  /** May `rotator` remove US from the channel — `MANAGE_CHANNELS` AND strictly
-   *  outranks us (CORD-04). Gates only the removal outcome, so an under-ranked
-   *  manager can't sever us. When omitted, any authorized rotator may remove us. */
-  canRemoveSelf?: (rotator: string) => boolean;
-  /** vac verification against the folded Roster (CORD-04 D-08/D-12): a
-   *  non-owner rotation must cite its Grant, structurally resolving to
-   *  `grantLocator` AND still holding `MANAGE_CHANNELS` in the CURRENT folded
-   *  Roster; the owner is exempt. Gates candidacy entirely (both adopt and
-   *  removed), independent of `isAuthorized`. */
-  verifyVac?: (rotator: string, vac: [string, string, string] | undefined) => boolean;
   /**
-   * Called after a new, authenticated channel input becomes durable history. Transient input and silent promotions
-   * do not invoke this hook. A callback failure does not roll back storage.
+   * Commit a verified channel key change: persist it, recheck `guards.validate()` and call `guards.install()`
+   * synchronously with the owner's own material install, resolving whether it installed. Runs without network or
+   * signer I/O inside the owner's ledger lane. Omit to keep key changes in memory only.
    */
-  onChannelInput?: (info: PlaneInfo, decoded: DecodedEvent) => void;
-  /** Notify the host of a durably admitted history envelope at its recorded disposition. */
-  onDurableChannelEnvelope?: (row: StoredEnvelope) => void;
-  /** Persist updated channel material after a Rekey or when history supplies a missing retirement cutoff. */
-  onKeyChange?: (channelKey: ChannelKey) => void | Promise<void>;
-  /** Internal two-phase parent boundary: persist first, then return the
-   * synchronous parent-state commit that accompanies the channel commit.
-   * An abandoned prepared change awaits its optional abort before settling.
-   * Proof is only provided for the selected forward Rekey on the current root's address, never for cutoff recovery. */
-  prepareKeyChange?: (channelKey: ChannelKey, proof?: ChannelKeyChangeProof) => Promise<PreparedChannelKeyChange>;
-  /** Commit with exact session evidence guards without network or signer I/O inside the ledger lane. */
   commitKeyChange?: (channelKey: ChannelKey, guards: PrivateChannelKeyCommit) => Promise<boolean>;
-  /** Called when a channel Rekey excludes us from the channel. */
-  onRemoved?: (channelId: string) => void;
+  /**
+   * Persist updated channel material after a Rekey or when history supplies a missing retirement cutoff.
+   * @deprecated Use {@link commitKeyChange}; this is adapted to it, serialized, and ignored when `commitKeyChange` is
+   * supplied.
+   */
+  onKeyChange?: (channelKey: ChannelKey) => void | Promise<void>;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
   logger?: Debugger;
   /** Receives every rotation decision, so a parent community can surface every channel's decisions on one stream
@@ -275,9 +269,14 @@ const TIMED_CHAT = new Set([9, 11, 1111, 3302]);
  */
 export class ConcordPrivateChannel {
   /** The channel's current epoch (bumps on each adopted Rekey). */
-  readonly epoch$: BehaviorSubject<number>;
+  readonly epoch$: ValueStream<number>;
   /** The channel's sync-lifecycle phase (idle → syncing → live; removed/error). */
-  readonly phase$: BehaviorSubject<ConcordSyncPhase> = new BehaviorSubject<ConcordSyncPhase>("idle");
+  readonly phase$: ValueStream<ConcordSyncPhase>;
+  /**
+   * Inputs that became durable history, emitted synchronously as each is retained and again with its stored row once
+   * that is read back. Transient input and silent promotions get no immediate notice. Hot and not replayed.
+   */
+  readonly admission$: Observable<ChannelAdmission>;
   /** The last sync error message, or null. */
   readonly error$: BehaviorSubject<string | null> = new BehaviorSubject<string | null>(null);
   /** Message/history failures, separate from fatal current authority failures. */
@@ -309,6 +308,10 @@ export class ConcordPrivateChannel {
     commitRemoval: (change: PrivateChannelRemoval) => Promise<boolean>;
     cleanupBlocked?: () => boolean;
   };
+  private readonly phase = new BehaviorSubject<ConcordSyncPhase>("idle");
+  private readonly epoch: BehaviorSubject<number>;
+  private readonly admissions = new Subject<ChannelAdmission>();
+  private readonly commitKeyChange: (channelKey: ChannelKey, guards: PrivateChannelKeyCommit) => Promise<boolean>;
   private readonly id: string;
   /** The exact private data generation. */
   readonly partition: ConcordEnvelopePartition;
@@ -378,7 +381,6 @@ export class ConcordPrivateChannel {
   private authorityRead?: { sources: ReadonlySet<string>; controller: AbortController };
   private currentAdmitted = false;
   private currentIncomplete = false;
-  private legacyWrite: Promise<void> = Promise.resolve();
   private readonly pendingForward = new Map<string, { key: ChannelKey; drained: Promise<void> }>();
   private historyWorker?: Promise<void>;
   private historyController?: AbortController;
@@ -417,7 +419,8 @@ export class ConcordPrivateChannel {
     }
     const identity = options.partition.identity;
     if (
-      !identity || identity.accountPubkey !== options.pubkey || identity.communityId !== options.material().community_id
+      !identity || identity.accountPubkey !== options.pubkey ||
+      identity.communityId !== options.authority.value.material.community_id
     ) {
       throw new Error("Private channel partition belongs to a different account or community");
     }
@@ -430,11 +433,12 @@ export class ConcordPrivateChannel {
     this.partition = options.partition;
     this.historical = options.historical === true;
     if (this.historical) this.accessState$.next("history");
-    const descriptors: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(options);
     // Do not keep a second active signing-key reference inside options after conversion.
-    // Copy descriptors rather than spreading: authority predicates may be live getters.
-    delete descriptors.channelKey;
-    this.opts = Object.defineProperties({}, descriptors) as typeof this.opts;
+    const { channelKey: _channelKey, ...opts } = options as ConcordPrivateChannelOptions & { channelKey?: ChannelKey };
+    this.opts = opts;
+    this.commitKeyChange = options.commitKeyChange ?? persistThenCommit(options.onKeyChange);
+    this.phase$ = asValueStream(this.phase);
+    this.admission$ = this.admissions.asObservable();
     this.bans = (options.bans ?? of<ReadonlySet<string>>(new Set<string>())).pipe(
       takeUntil(this.timelineDisposed$),
     );
@@ -448,18 +452,19 @@ export class ConcordPrivateChannel {
     try {
       if (options.channelKey) {
         this.channelKey = options.channelKey;
-        this.keys = deriveChannelKeys(options.material(), options.channelKey);
+        this.keys = deriveChannelKeys(options.authority.value.material, options.channelKey);
       }
-      this.epoch$ = new BehaviorSubject<number>(
+      this.epoch = new BehaviorSubject<number>(
         options.channelKey?.epoch ?? this.archivedReadKeys().reduce((tip, { epoch }) => Math.max(tip, epoch), 0),
       );
+      this.epoch$ = asValueStream(this.epoch);
       this.rotation = new RotationCoordinator({
         scopeId: this.id,
         diagnostics: options.rotationDiagnostics,
         read: () => this.readRotation(),
         keyOf: (next) => hexToBytes(next.key),
         adopt: async (next) => {
-          if (!await this.serializeLegacyWrite(() => this.adoptChannelKey(next))) return false;
+          if (!await this.adoptChannelKey(next)) return false;
           this.openLive();
           this.startMessageJobs();
           void this.reconcileForward().catch((cause) => this.failRotation(cause));
@@ -503,7 +508,7 @@ export class ConcordPrivateChannel {
         if (!this.disposed && this.liveSub) this.openLive();
         if (this.started) this.startArchiveRead();
       });
-      this.authoritySub = options.authorityChanges?.subscribe(() => {
+      this.authoritySub = options.authority.subscribe(() => {
         this.authorityRevision++;
         if (this.disposed || this.phase$.value !== "live" || this.authorityNotificationQueued) return;
         this.authorityNotificationQueued = true;
@@ -603,8 +608,11 @@ export class ConcordPrivateChannel {
         }];
       })),
       combineLatest({
-        canManageMetadata: this.opts.canManageMetadata ?? of(() => false),
-        canModerate: this.opts.canModerate ?? of(() => false),
+        canManageMetadata: deriveValueStream(
+          this.opts.authority,
+          (authority) => authority.canManageMetadata ?? trustNone,
+        ),
+        canModerate: deriveValueStream(this.opts.authority, (authority) => authority.canModerate ?? trustNone),
       }),
       this.timelineDisposed$,
     );
@@ -752,7 +760,7 @@ export class ConcordPrivateChannel {
     this.refreshScopedWriters();
     if (this.started) {
       this.startArchiveRead();
-      this.phase$.next("live");
+      this.phase.next("live");
     }
   }
 
@@ -782,6 +790,7 @@ export class ConcordPrivateChannel {
     this.timelineDisposed$.next();
     this.timelineDisposed$.complete();
     this.ephemeralInput.complete();
+    this.admissions.complete();
     this.accessState$.complete();
     this.liveSub?.unsubscribe();
     this.extrasSub?.unsubscribe();
@@ -838,13 +847,13 @@ export class ConcordPrivateChannel {
     // Reset at the top of the method so a refreshForCommunityEpoch() re-walk
     // starts clean and does not retain a prior fatal lifecycle/sync failure.
     this.error$.next(null);
-    this.phase$.next("syncing");
+    this.phase.next("syncing");
     if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
     const revision = ++this.walkRevision;
     try {
       if (this.historical) {
         this.startArchiveRead();
-        this.phase$.next("live");
+        this.phase.next("live");
         return;
       }
       // Subscribe before reconciliation to avoid a history/live gap. Neither
@@ -853,14 +862,14 @@ export class ConcordPrivateChannel {
       this.startMessageJobs();
       this.startArchiveRead();
       const hydrated = this.restoreRekeys();
-      this.phase$.next("live");
+      this.phase.next("live");
       void this.track(Promise.all([hydrated, this.reconcileForward()])).catch((cause) => {
         if (revision === this.walkRevision) this.failRotation(cause);
       });
     } catch (err) {
       if (this.disposed || revision !== this.walkRevision) return;
       this.error$.next(err instanceof Error ? err.message : String(err));
-      this.phase$.next("error");
+      this.phase.next("error");
     }
   }
 
@@ -889,9 +898,7 @@ export class ConcordPrivateChannel {
       validatedAuthority = authority;
       validatedKey = key;
       validatedNext = decision.kind === "adopt" ? decision.next : undefined;
-      validatedProof = decision.kind === "adopt" && (this.opts.prepareKeyChange || this.opts.commitKeyChange)
-        ? this.winningCurrentProof(key, decision)
-        : undefined;
+      validatedProof = decision.kind === "adopt" ? this.winningCurrentProof(key, decision) : undefined;
       return !this.disposed && decision.kind === "adopt" &&
         decision.next.epoch === next.epoch && decision.next.key === next.key;
     };
@@ -903,41 +910,18 @@ export class ConcordPrivateChannel {
       validatedKey === this.channelKey && validatedAuthority === this.rekeyAuthorityCoordinate() &&
       this.sameRekeySources(validatedSources, this.rekeySources(this.channelKey));
     if (!await valid() || !stillCurrent()) return false;
-    const preparedFrom = validatedKey;
     const preparedNext = validatedNext!;
     const preparedProof = validatedProof;
-    if (this.opts.commitKeyChange) {
-      return await this.opts.commitKeyChange(preparedNext, {
-        proof: preparedProof && { rekeyAuthor: preparedProof.rekeyAuthor },
-        validate: stillCurrent,
-        install: () => this.installChannelKey(preparedNext),
-      });
-    }
-    const commitParent = this.opts.prepareKeyChange
-      ? await this.opts.prepareKeyChange(preparedNext, preparedProof && { rekeyAuthor: preparedProof.rekeyAuthor })
-      : (await this.opts.onKeyChange?.(preparedNext), undefined);
-    let committed = false;
-    try {
-      if (
-        !await valid() || !stillCurrent() || validatedKey !== preparedFrom ||
-        validatedNext?.held?.[0]?.retired_at !== preparedNext.held?.[0]?.retired_at ||
-        validatedProof?.rekeyAuthor !== preparedProof?.rekeyAuthor || validatedProof?.chunks !== preparedProof?.chunks
-      ) return false;
-      // No public channel signal is emitted before the persistence barrier. The
-      // parent commit is synchronous, then the channel epoch is published from a
-      // key set derived against that same committed parent material.
-      commitParent?.();
-      committed = true;
-      this.installChannelKey(preparedNext);
-      return true;
-    } finally {
-      if (!committed) await commitParent?.abort?.();
-    }
+    return await this.commitKeyChange(preparedNext, {
+      proof: preparedProof && { rekeyAuthor: preparedProof.rekeyAuthor },
+      validate: stillCurrent,
+      install: () => this.installChannelKey(preparedNext),
+    });
   }
 
   private installChannelKey(next: ChannelKey, announce = true): void {
     const prior = this.channelKey;
-    const keys = deriveChannelKeys(this.opts.material(), next);
+    const keys = deriveChannelKeys(this.opts.authority.value.material, next);
     this.channelKey = next;
     this.keys = keys;
     if (announce) {
@@ -956,7 +940,7 @@ export class ConcordPrivateChannel {
     if (!announce && this.historySnapshot === prior) this.historySnapshot = next;
     this.accessState$.next(this.historical ? "history" : "active");
     this.refreshPlainRetention();
-    if (announce) this.epoch$.next(next.epoch);
+    if (announce) this.epoch.next(next.epoch);
   }
 
   private async commitVerifiedRemoval(): Promise<void> {
@@ -1030,14 +1014,6 @@ export class ConcordPrivateChannel {
     return { rekeyAuthor, chunks: chunks.join(",") };
   }
 
-  /** Legacy callbacks perform their write immediately, so never let a slow write race a newer one. */
-  private serializeLegacyWrite<T>(run: () => Promise<T>): Promise<T> {
-    if (this.opts.prepareKeyChange || this.opts.commitKeyChange) return run();
-    const job = this.legacyWrite.then(run);
-    this.legacyWrite = job.then(() => {}, () => {});
-    return job;
-  }
-
   /** Recover only an unambiguous signed cutoff for a held edge with an already accepted adjacent successor. */
   private async hydrateRetirement(key: ChannelKey, signal: AbortSignal): Promise<void> {
     if (signal.aborted || this.opts.historySync === "off") return;
@@ -1085,7 +1061,8 @@ export class ConcordPrivateChannel {
     const current = () =>
       !this.disposed && !signal.aborted && snapshot === this.channelKey && revision === this.authorityRevision &&
       this.sameRekeySources(scope, this.rekeySources(key));
-    const { isAuthorized, verifyVac, pubkey, signer } = this.opts;
+    const { isAuthorized, verifyVac } = this.opts.authority.value;
+    const { pubkey, signer } = this.opts;
     let cutoff: number | undefined;
     for (const generation of generations.values()) {
       const outcome = await readChannelRekey(key, generation, isAuthorized, pubkey, signer, undefined, verifyVac);
@@ -1104,28 +1081,10 @@ export class ConcordPrivateChannel {
         entry.epoch === key.epoch && entry.key === key.key ? { ...entry, retired_at: cutoff } : entry
       ),
     };
-    await this.serializeLegacyWrite(async () => {
-      if (!current()) return;
-      if (this.opts.commitKeyChange) {
-        await this.opts.commitKeyChange(enriched, {
-          validate: current,
-          install: () => this.installChannelKey(enriched, false),
-        });
-        return;
-      }
-      const commitParent = this.opts.prepareKeyChange
-        ? await this.opts.prepareKeyChange(enriched)
-        : (await this.opts.onKeyChange?.(enriched), undefined);
-      let committed = false;
-      try {
-        if (!current()) return;
-        commitParent?.();
-        committed = true;
-        this.installChannelKey(enriched, false);
-        this.rotation.notify();
-      } finally {
-        if (!committed) await commitParent?.abort?.();
-      }
+    if (!current()) return;
+    await this.commitKeyChange(enriched, {
+      validate: current,
+      install: () => this.installChannelKey(enriched, false),
     });
   }
 
@@ -1173,7 +1132,7 @@ export class ConcordPrivateChannel {
     const policy = this.opts.writerChat?.policy();
     if (!policy) return;
     const material = this.rekeyMaterial();
-    const committed = this.opts.material();
+    const committed = this.opts.authority.value.material;
     // A verified rotation can commit in the parent before this observer catches
     // up. Use the committed key so a send never returns to the retired plane.
     const held = committed.channels.find(({ id }) => id === this.channelId);
@@ -1213,7 +1172,6 @@ export class ConcordPrivateChannel {
     this.startWriterReads();
     if (this.historical) this.startArchiveRead();
     this.refreshScopedWriters();
-    this.notifyWriterVisibility();
   }
 
   private refreshScopedWriters(): void {
@@ -1296,14 +1254,6 @@ export class ConcordPrivateChannel {
     }
   }
 
-  private notifyWriterVisibility(): void {
-    try {
-      this.opts.writerChat?.onWriterVisibilityChanged?.();
-    } catch (error) {
-      this.log("onWriterVisibilityChanged threw: %O", error);
-    }
-  }
-
   private queueWriter(task: () => Promise<void>): Promise<void> {
     const run = this.writerWork.then(async () => {
       if (!this.disposed) await task();
@@ -1341,7 +1291,7 @@ export class ConcordPrivateChannel {
 
   private writerReadKeys(historical: boolean): ChannelChatReadKey[] {
     if (this.historical) return historical ? this.archivedReadKeys() : [];
-    const keys = deriveChannelKeys(this.opts.material(), this.channelKey);
+    const keys = deriveChannelKeys(this.opts.authority.value.material, this.channelKey);
     const result: ChannelChatReadKey[] = [{
       address: keys.current.pk,
       epoch: keys.epoch,
@@ -1368,7 +1318,7 @@ export class ConcordPrivateChannel {
   }
 
   private archivedReadKeys(): ChannelChatReadKey[] {
-    return (this.opts.material().private_history ?? []).flatMap((entry) => {
+    return (this.opts.authority.value.material.private_history ?? []).flatMap((entry) => {
       if (
         entry.channel_id !== this.id || !/^[a-f0-9]{64}$/i.test(entry.address) ||
         !/^[a-f0-9]{64}$/i.test(entry.conv_key) || !Number.isSafeInteger(entry.epoch) || entry.epoch < 0
@@ -1552,7 +1502,7 @@ export class ConcordPrivateChannel {
   }
 
   private envelopeSources(info: PlaneInfo, wrap: NostrEvent): EnvelopeSource[] {
-    const base = info.type === "rekey" ? this.rekeyMaterial() : this.opts.material();
+    const base = info.type === "rekey" ? this.rekeyMaterial() : this.opts.authority.value.material;
     const roots = info.type === "rekey"
       ? [base, ...(base.held_roots ?? []).map((root) => archiveMaterial(base, root))]
         .filter((root) =>
@@ -1796,28 +1746,26 @@ export class ConcordPrivateChannel {
     if (!retained || !this.readable() || !validate() || isRumorExpired(decoded.rumor)) return false;
     if (retained !== "duplicate") {
       if (!silent) this.notifyRetainedInput(info, decoded);
-      await this.notifyDurableInput(wrap.id);
+      await this.notifyDurableInput(info, decoded, wrap.id);
     }
     return true;
   }
 
   private notifyRetainedInput(info: PlaneInfo, decoded: DecodedEvent): void {
-    try {
-      this.opts.onChannelInput?.(info, decoded);
-    } catch (error) {
-      this.log("onChannelInput threw; the input is retained anyway: %O", error);
-    }
+    this.admissions.next({ channelId: this.id, info, decoded });
   }
 
-  private async notifyDurableInput(wrapId: string): Promise<void> {
-    if (!this.opts.onDurableChannelEnvelope || !this.readable()) return;
+  private async notifyDurableInput(info: PlaneInfo, decoded: DecodedEvent, wrapId: string): Promise<void> {
+    if (!this.admissions.observed || !this.readable()) return;
     try {
       const [row] = (await this.partition.envelopes(
         { wrapIds: [wrapId] },
         { limit: 1 },
         { planeType: "channel", disposition: "history" },
       )).rows;
-      if (row && this.readable() && this.visibleReadOrigin(row)) this.opts.onDurableChannelEnvelope(row);
+      if (row && this.readable() && this.visibleReadOrigin(row)) {
+        this.admissions.next({ channelId: this.id, info, decoded, row });
+      }
     } catch (error) {
       if (this.readable()) this.backgroundFailed(error);
     }
@@ -1839,7 +1787,7 @@ export class ConcordPrivateChannel {
     const outcome = await access.admit(envelope, this.partition.lease);
     if (outcome === "retry") throw new Error("Private writer evidence admission incomplete; retry required");
     if (outcome === "history" && this.readable()) this.notifyRetainedInput(info, chat.event);
-    if (outcome === "history" || outcome === "silent") await this.notifyDurableInput(wrap.id);
+    if (outcome === "history" || outcome === "silent") await this.notifyDurableInput(info, chat.event, wrap.id);
   }
 
   private refreshChatSource(prior: ChannelChatSource): ChannelChatSource | undefined {
@@ -2039,7 +1987,8 @@ export class ConcordPrivateChannel {
   }
 
   private rekeyMaterial(): JoinMaterial {
-    return this.opts.authorityMaterial?.() ?? this.opts.material();
+    const { material, authorityMaterial } = this.opts.authority.value;
+    return authorityMaterial ?? material;
   }
 
   private rekeyAuthorityCoordinate(material = this.rekeyMaterial()): string {
@@ -2073,7 +2022,7 @@ export class ConcordPrivateChannel {
   /** Read capability and authority are deliberately separate for an archived root. */
   private receivePlane(author: string): PlaneInfo | undefined {
     if (this.historical || this.disposed) return;
-    const readable = deriveChannelKeys(this.opts.material(), this.channelKey).planes.get(author);
+    const readable = deriveChannelKeys(this.opts.authority.value.material, this.channelKey).planes.get(author);
     if (readable?.type === "channel") return readable;
     const authority = deriveChannelKeys(this.rekeyMaterial(), this.channelKey).planes.get(author);
     return authority?.type === "rekey" ? authority : undefined;
@@ -2093,8 +2042,9 @@ export class ConcordPrivateChannel {
   private syncContext(
     signal = this.cancellation.signal,
     relays = this.transport(),
-    material = this.opts.material(),
+    material = this.opts.authority.value.material,
   ): ChannelSyncContext & StreamSyncContext {
+    const { isAuthorized, canRemoveSelf, verifyVac } = this.opts.authority.value;
     return {
       pool: this.opts.pool,
       signers: this.syncSigners,
@@ -2103,9 +2053,9 @@ export class ConcordPrivateChannel {
       self: this.opts.pubkey,
       relays,
       material,
-      isAuthorized: this.opts.isAuthorized,
-      canRemoveSelf: this.opts.canRemoveSelf,
-      verifyVac: this.opts.verifyVac,
+      isAuthorized,
+      canRemoveSelf,
+      verifyVac,
       onRouteAdmission: (info, decoded, wrap) => this.noteIncomingRekey(info, decoded, wrap),
       route: (info, decoded, _report, wrap) => {
         if (signal.aborted || this.disposed) {
@@ -2130,7 +2080,7 @@ export class ConcordPrivateChannel {
    *  moved since the last call. */
   private openLive(): void {
     if (this.disposed || this.historical) return;
-    this.keys = deriveChannelKeys(this.opts.material(), this.channelKey);
+    this.keys = deriveChannelKeys(this.opts.authority.value.material, this.channelKey);
     const rekeys = deriveChannelKeys(this.rekeyMaterial(), this.channelKey).nextRekey;
     const rekeyAuthors = new Set(rekeys.map(({ key }) => key.pk));
     for (const [id, author] of this.incomingRekeys) {
@@ -2344,14 +2294,15 @@ export class ConcordPrivateChannel {
     const material = this.rekeyMaterial();
     const authority = this.rekeyAuthorityCoordinate(material);
     const sources = this.rekeySources(key, material);
+    const { isAuthorized, canRemoveSelf, verifyVac } = this.opts.authority.value;
     const outcome = await readChannelRekey(
       key,
       this.relevantRekeys(key, material),
-      this.opts.isAuthorized,
+      isAuthorized,
       this.opts.pubkey,
       this.opts.signer,
-      this.opts.canRemoveSelf,
-      this.opts.verifyVac,
+      canRemoveSelf,
+      verifyVac,
     );
     if (this.disposed) return { kind: "none" };
     if (
@@ -2369,7 +2320,7 @@ export class ConcordPrivateChannel {
   private failRotation(cause: unknown): void {
     if (this.disposed) return;
     this.error$.next(cause instanceof Error ? cause.message : String(cause));
-    this.phase$.next("error");
+    this.phase.next("error");
     this.liveSub?.unsubscribe();
     this.cancellation.abort();
   }
@@ -2489,7 +2440,7 @@ export class ConcordPrivateChannel {
     const capability = keys.current.pk === author
       ? current
       : current.held?.find((entry) =>
-        deriveChannelKeys(this.opts.material(), { ...current, ...entry, held: [] }).current.pk === author
+        deriveChannelKeys(this.opts.authority.value.material, { ...current, ...entry, held: [] }).current.pk === author
       );
     if (!capability) return;
     if (!this.messageGaps.has(author) && this.messageGaps.size >= 16) return;
@@ -2662,8 +2613,29 @@ export class ConcordPrivateChannel {
   private handleRemoved(): void {
     const id = this.channelId;
     this.log("channel removed id=%s", id.slice(0, 8));
-    this.phase$.next("removed");
+    this.phase.next("removed");
     this.fenceAccess();
-    this.opts.onRemoved?.(id);
   }
+}
+
+/** Trusts no author: the display authority of a channel whose owner supplied none. */
+const trustNone = (): boolean => false;
+
+/** Adapt the deprecated persist-only `onKeyChange` to the guarded commit, serialized so a slow write never races a
+ *  newer one. */
+function persistThenCommit(
+  persist?: (channelKey: ChannelKey) => void | Promise<void>,
+): (channelKey: ChannelKey, guards: PrivateChannelKeyCommit) => Promise<boolean> {
+  let queue: Promise<unknown> = Promise.resolve();
+  return (channelKey, guards) => {
+    const job = queue.then(async () => {
+      if (!guards.validate()) return false;
+      await persist?.(channelKey);
+      if (!guards.validate()) return false;
+      guards.install();
+      return true;
+    });
+    queue = job.catch(() => {});
+    return job;
+  };
 }

@@ -2,7 +2,7 @@
 // completions are parked on gates so a test releases them in any order, and `ManualClock`
 // drives `DutyScope` timers without real or faked global time.
 
-import { BehaviorSubject, EMPTY, NEVER, Observable, Subject, throwError } from "rxjs";
+import { BehaviorSubject, EMPTY, map, merge, NEVER, Observable, of, Subject, throwError } from "rxjs";
 import type { PublishResponse, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { EventMemory, type IAsyncEventDatabase } from "applesauce-core";
@@ -16,6 +16,7 @@ import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import type { ConcordCommunityView } from "../state/authority.ts";
 import type { RootRotationOptions, RootRotationView } from "../sync/root-rotation.ts";
 import type { CommunityState, ConcordSyncPhase } from "../../types.ts";
+import type { PrivateChannelAuthority } from "../channels/private-channel.ts";
 
 /** A promise with its settle functions exposed. */
 export interface Deferred<T> {
@@ -396,4 +397,15 @@ export function rotationReads(view: () => RootRotationView): Pick<
     keys: () => view().keys,
     predecessors: () => view().predecessors,
   };
+}
+
+/**
+ * A private channel authority that reads `read()` live on every `.value`, like the getters standalone channels used to
+ * take, and announces an authority change on each `changes$` emission.
+ */
+export function testAuthority(
+  read: () => PrivateChannelAuthority,
+  changes$: Observable<unknown> = NEVER,
+): ValueStream<PrivateChannelAuthority> {
+  return valueStream(read, merge(of(undefined), changes$).pipe(map(read)));
 }

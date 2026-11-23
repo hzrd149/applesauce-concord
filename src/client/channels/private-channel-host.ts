@@ -4,7 +4,18 @@ import type { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { BehaviorSubject, combineLatest, map, type Observable, of, shareReplay, switchMap } from "rxjs";
+import {
+  BehaviorSubject,
+  combineLatest,
+  map,
+  merge,
+  type Observable,
+  of,
+  share,
+  shareReplay,
+  type Subscription,
+  switchMap,
+} from "rxjs";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { buildChannelRekey, deriveChannelKeys } from "../../helpers/keys.ts";
 import {
@@ -29,7 +40,6 @@ import type { MaterialCapabilityChange, MaterialLedger } from "../runtime/materi
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import { materialRemovalHooks, privateCapabilityCleanupFingerprint } from "../runtime/material-cleanup.ts";
 import type { ConcordEnvelopePartition, ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
-import type { StoredEnvelope } from "../storage/envelopes/database.ts";
 import { privateChannelWriteProofsKey } from "../storage/key-value/keys.ts";
 import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
 import { acceptedPredecessor } from "../sync/capabilities.ts";
@@ -39,13 +49,14 @@ import type { ChannelEphemerals } from "./ephemerals.ts";
 import {
   ConcordPrivateChannel,
   type ConcordPrivateChannelOptions,
+  type PrivateChannelAuthority,
   type PrivateChannelKeyCommit,
   type PrivateChannelRemoval,
   type PrivateChannelWriterChat,
 } from "./private-channel.ts";
 import { moderationAuthority } from "./messaging.ts";
-import type { PlaneInfo } from "../../helpers/keys.ts";
-import type { DecodedEvent } from "../../types.ts";
+import type { ChannelAdmission } from "./channel-admissions.ts";
+import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 
 /** A private capability commit couples the child effect to the owning ledger's synchronous install. */
 export interface PrivateChannelMaterialStage {
@@ -66,7 +77,7 @@ export type PrivateChannelRuntime = Pick<
 >;
 
 /** Accepted Control as private channels read it; readiness is separate from the first readable projection. */
-class PrivateChannelAuthority {
+class PrivateChannelAuthorityView {
   /** Accepted Control, sync phase or authority readiness moved. */
   readonly changes$: Observable<unknown>;
 
@@ -135,10 +146,6 @@ interface PrivateChannelHostOptions {
     /** An already admitted partition acquisition outside the private engine path. Never wait for cleanup itself. */
     pendingOpen?(id: string): Promise<ConcordEnvelopePartition> | undefined;
   };
-  admissionEffects: {
-    pinInput(info: PlaneInfo, decoded: DecodedEvent): void;
-    activity(row: StoredEnvelope): void;
-  };
 }
 
 interface CapabilityChange {
@@ -183,10 +190,17 @@ export class PrivateChannelHost {
     shareReplay({ bufferSize: 1, refCount: true }),
   );
 
-  readonly #authority: PrivateChannelAuthority;
+  /** Every open engine's admissions, merged; emitted synchronously from the admitting engine. */
+  readonly admission$: Observable<ChannelAdmission> = this.changes$.pipe(
+    switchMap(() => merge(...[...this.#engines.values()].map((engine) => engine.admission$))),
+    share(),
+  );
+
+  readonly #authority: PrivateChannelAuthorityView;
+  readonly #engineSubs = new Map<ConcordPrivateChannel, Subscription>();
 
   constructor(private readonly options: PrivateChannelHostOptions) {
-    this.#authority = new PrivateChannelAuthority(options.runtime);
+    this.#authority = new PrivateChannelAuthorityView(options.runtime);
   }
 
   #material(): JoinMaterial {
@@ -296,7 +310,6 @@ export class PrivateChannelHost {
   }
 
   #spawn(id: string, partition: ConcordEnvelopePartition, capability: ChannelKey | "historical"): void {
-    const authority = this.#authority;
     const {
       bans,
       eventStore,
@@ -324,21 +337,7 @@ export class PrivateChannelHost {
       get relays() {
         return protocolRelays();
       },
-      material: () => this.#material(),
-      authorityMaterial: () => this.authorityMaterial(),
-      authorityChanges: authority.changes$,
-      canManageMetadata: authority.state$.pipe(map((state) => refoundAuthority(state, PERM.MANAGE_METADATA))),
-      canModerate: authority.state$.pipe(map((state) => moderationAuthority(state, id))),
-      // CORD-04: even a permitted rotator must strictly outrank the member they remove.
-      get isAuthorized() {
-        return authority.rotationReady ? channelRotationAuthority(authority.current) : () => false;
-      },
-      get canRemoveSelf() {
-        return authority.rotationReady ? channelRotationAuthority(authority.current, pubkey) : () => false;
-      },
-      get verifyVac() {
-        return channelRotationVac(authority.current);
-      },
+      authority: this.#authorityFor(id),
       cleanupBlocked: () => this.#blocked(id),
       commitRemoval: (evidence) =>
         this.#engines.get(id) === engine && evidence.generation === partition.lease.generation
@@ -351,19 +350,81 @@ export class PrivateChannelHost {
           install: () => guards.install(),
         }),
       writerChat: this.options.writers.forPrivateChannel(id),
-      onChannelInput: (info, decoded) => this.options.admissionEffects.pinInput(info, decoded),
-      onDurableChannelEnvelope: (row) => this.options.admissionEffects.activity(row),
     });
     this.#engines.set(id, engine);
-    engine.ephemeral$.subscribe(({ decoded }) => {
-      this.options.signals.offer(
-        id,
-        decoded.rumor,
-        () => this.#active() && this.#engines.get(id) === engine && !this.#blocked(id),
-      );
-    });
+    this.#engineSubs.set(
+      engine,
+      engine.ephemeral$.subscribe(({ decoded }) => {
+        this.options.signals.offer(
+          id,
+          decoded.rumor,
+          () => this.#active() && this.#engines.get(id) === engine && !this.#blocked(id),
+        );
+      }),
+    );
     this.#changes.next();
     this.#reportWork(id, engine.start());
+  }
+
+  /**
+   * One engine's authority snapshot over the accepted Control view and held material. Emits whenever accepted Control,
+   * sync phase or authority readiness moves; `.value` always reads the current material. Predicates are rebuilt only
+   * when their inputs change, so a snapshot is stable between changes.
+   */
+  #authorityFor(id: string): ValueStream<PrivateChannelAuthority> {
+    const authority = this.#authority;
+    const { pubkey } = this.options;
+    const deny = () => false;
+    let display: {
+      state: CommunityState;
+      canManageMetadata: (author: string) => boolean;
+      canModerate: PrivateChannelAuthority["canModerate"];
+    } | undefined;
+    let rotation: {
+      state: CommunityState;
+      ready: boolean;
+      isAuthorized: (rotator: string) => boolean;
+      canRemoveSelf: (rotator: string) => boolean;
+    } | undefined;
+    let snapshot: PrivateChannelAuthority | undefined;
+    const read = (): PrivateChannelAuthority => {
+      const material = this.#material();
+      const authorityMaterial = this.authorityMaterial();
+      const state = authority.current;
+      const ready = authority.rotationReady;
+      if (display?.state !== state) {
+        display = {
+          state,
+          canManageMetadata: refoundAuthority(state, PERM.MANAGE_METADATA),
+          canModerate: moderationAuthority(state, id),
+        };
+      }
+      if (rotation?.state !== state || rotation.ready !== ready) {
+        // CORD-04: even a permitted rotator must strictly outrank the member they remove.
+        rotation = {
+          state,
+          ready,
+          isAuthorized: ready ? channelRotationAuthority(state) : deny,
+          canRemoveSelf: ready ? channelRotationAuthority(state, pubkey) : deny,
+        };
+      }
+      if (
+        snapshot?.material !== material || snapshot.authorityMaterial !== authorityMaterial ||
+        snapshot.isAuthorized !== rotation.isAuthorized || snapshot.canModerate !== display.canModerate
+      ) {
+        snapshot = {
+          material,
+          authorityMaterial,
+          isAuthorized: rotation.isAuthorized,
+          canRemoveSelf: rotation.canRemoveSelf,
+          verifyVac: channelRotationVac(state),
+          canManageMetadata: display.canManageMetadata,
+          canModerate: display.canModerate,
+        };
+      }
+      return snapshot;
+    };
+    return valueStream(read, authority.changes$.pipe(map(read)));
   }
 
   #reportWork(id: string, work: Promise<unknown>): void {
@@ -379,6 +440,8 @@ export class PrivateChannelHost {
     const engine = this.#engines.get(id);
     if (!engine) return;
     this.#engines.delete(id);
+    this.#engineSubs.get(engine)?.unsubscribe();
+    this.#engineSubs.delete(engine);
     engine.dispose();
     const work = engine.drain();
     this.#closing.add(work);

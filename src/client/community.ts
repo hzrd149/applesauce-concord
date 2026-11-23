@@ -130,6 +130,7 @@ import { ControlEditionWriter, type ControlEditionWriterOptions } from "./admini
 import { banlistControlEvidence, CommunityBanlist } from "./administration/banlist-wiring.ts";
 import { RefoundingActivity } from "./administration/refounding-activity.ts";
 import { PrivateChannelHost } from "./channels/private-channel-host.ts";
+import { ChannelAdmissions } from "./channels/channel-admissions.ts";
 import { CommunityWriters } from "./channels/community-writers.ts";
 import { ChannelAccess } from "./channels/channel-access.ts";
 import { type ChannelTimelineSource, EnvelopeChannelTimeline } from "./channels/envelope-timeline.ts";
@@ -354,6 +355,8 @@ export class ConcordCommunity {
   private readonly channelCutoffs: ChannelCutoffs;
   private readonly guestbookWork = new Map<string, Set<Promise<unknown>>>();
   private readonly privateChannelHost: PrivateChannelHost;
+  /** Public and private channel admissions on one synchronous stream; pins and membership subscribe to it. */
+  private readonly channelAdmissions: ChannelAdmissions;
   private readonly writers: CommunityWriters;
   /** The working and settled Control verification, and any floors restored from a saved split-branch one. */
   private readonly floors: ControlFloorTracker;
@@ -888,12 +891,8 @@ export class ConcordCommunity {
             this.authorityPartitions.delete(`channel:${id}`);
           },
         },
-        admissionEffects: {
-          // Late-bound (genuine cycle): Pins asserts private writes through this host. T11 reconsiders this feed.
-          pinInput: (info, decoded) => this.pinning.noteChannelInput(info, decoded),
-          activity: (row) => this.membership.addActivity(row),
-        },
       });
+      this.channelAdmissions = new ChannelAdmissions(privateChannelHost.admission$);
       this.privateChannelStatus$ = this.privateChannelHost.status$.pipe(takeUntil(this.disposed$));
       this.mediaAccess = new CommunityMediaAccess({
         communityId: options.material.community_id,
@@ -1908,6 +1907,23 @@ export class ConcordCommunity {
       seal: () => this.privateChannelHost.seal(),
       dispose: () => this.privateChannelHost.dispose(),
     });
+    // Pins note an input's seal before it can be planned on, and membership counts the stored row; both run
+    // synchronously inside the admitting call.
+    const admissions = this.channelAdmissions.admitted$;
+    const subscriptions = [
+      admissions.subscribe(({ info, decoded, row }) => {
+        if (!row) this.pinning.noteChannelInput(info, decoded);
+      }),
+      admissions.subscribe(({ row }) => {
+        if (row) this.membership.addActivity(row);
+      }),
+    ];
+    own("channel-admissions", {
+      dispose: () => {
+        for (const subscription of subscriptions) subscription.unsubscribe();
+        this.channelAdmissions.complete();
+      },
+    });
   }
 
   /** Wait for accepted work to settle by an absolute Unix-ms deadline. */
@@ -2508,9 +2524,10 @@ export class ConcordCommunity {
     if (result === "drop") return "rejected";
     if (result === "retry") return "unclassified";
     if (result === "history" || result === "silent") {
-      this.pinning.noteChannelInput(info, input.decoded, input.decoded.wrapAuthor);
+      const admission = { channelId, info, decoded: input.decoded };
+      this.channelAdmissions.admit(admission);
       const admitted = await opened.envelopes({ wrapIds: [wire.id] }, { limit: 1 });
-      for (const row of admitted.rows) this.membership.addActivity(row);
+      for (const row of admitted.rows) this.channelAdmissions.admit({ ...admission, row });
     }
     return "retained";
   }

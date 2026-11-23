@@ -59,6 +59,7 @@ const DISPOSE = [
   "rotation-diagnostics",
   "diagnostics",
   "private-channels",
+  "channel-admissions",
 ];
 
 async function owner() {

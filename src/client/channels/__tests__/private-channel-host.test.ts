@@ -118,7 +118,6 @@ async function fixture(options: {
       fence: () => {},
       removed: () => {},
     },
-    admissionEffects: { activity: () => {}, pinInput: () => {} },
   });
   return {
     host,

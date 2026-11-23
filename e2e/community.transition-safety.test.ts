@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import { rotationReads } from "../src/client/__tests__/test-utils.ts";
+import { rotationReads, testAuthority } from "../src/client/__tests__/test-utils.ts";
 import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { EventStore } from "applesauce-core";
@@ -87,7 +87,7 @@ it("abandoned private preparation restores durable keys and releases the next ma
   let authorized = true;
   const child = new ConcordPrivateChannel({
     channelKey: channel,
-    material: () => parent.material,
+    authority: testAuthority(() => ({ material: parent.material, isAuthorized: () => authorized })),
     signer,
     pubkey,
     pool,
@@ -95,7 +95,6 @@ it("abandoned private preparation restores durable keys and releases the next ma
     partition,
     commitRemoval: () => Promise.resolve(false),
     relays: [],
-    isAuthorized: () => authorized,
     commitKeyChange: (key, guards) =>
       host.commitKeyChange(key, {
         ...guards,

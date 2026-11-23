@@ -60,6 +60,7 @@ export const COMMUNITY_DISPOSE_ORDER = [
   "rotation-diagnostics",
   "diagnostics",
   "private-channels",
+  "channel-admissions",
 ] as const;
 
 /** A named service slot in {@link COMMUNITY_SEAL_ORDER} or {@link COMMUNITY_DISPOSE_ORDER}. */
