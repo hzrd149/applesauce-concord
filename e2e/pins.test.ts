@@ -148,6 +148,19 @@ export function proofFor(
   throw new Error("no published wrap carries that message");
 }
 
+/** Whether the channel's retained rows furnish an Edit proof for `editId` of the pinned message `targetId` now. */
+async function editProofHeld(
+  community: ConcordCommunity,
+  channelId: string,
+  targetId: string,
+  editId: string,
+): Promise<boolean> {
+  const projection = (community as unknown as {
+    channelProjection(id: string): { effects(ids: string[]): Promise<{ editProofs?: ReadonlyMap<string, unknown> }> };
+  }).channelProjection(channelId);
+  return (await projection.effects([targetId])).editProofs?.has(editId) === true;
+}
+
 /** The newest retained rumor of a kind in a channel store. */
 export async function newestOfKind(community: ConcordCommunity, channelId: string, kind: number): Promise<Rumor> {
   return await visibleRumor(community, channelId, kind);
@@ -1276,7 +1289,7 @@ describe("ConcordCommunity pin upkeep and deleted Edits", () => {
 });
 
 describe("ConcordCommunity pin edit refresh after restart and in private channels", () => {
-  it("after a restart streaming sync rebuilds the Edit seal index independently of live readiness", async () => {
+  it("after a restart streaming sync recovers Edit proofs independently of live readiness", async () => {
     // Engine A pins and edits with upkeep off, so the Pin List still carries the original proof only.
     const a = await ownerCommunity((s) => s, { pinUpkeep: false });
     let engine: ConcordCommunity | undefined;
@@ -1306,7 +1319,7 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
         ),
       );
       await dutiesSettled(engine);
-      // One refresh edition, built from a seal that engine B recovered itself while syncing.
+      // One refresh edition, built from an Edit proof that engine B recovered itself while syncing.
       const refreshed = pinEditionRumors(engine, netB, a.generalId);
       expect(refreshed).toHaveLength(1);
       const edit = await newestOfKind(engine, a.generalId, 3302);
@@ -2201,17 +2214,14 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
       const editions = pinEditions(community, net, generalId);
       const published = net.published.length;
       const expiry = rumorExpiration(edit)!;
-      const seals = (community as unknown as { pinning: { maintainer: { seals: { size(id: string): number } } } })
-        .pinning.maintainer.seals;
-      expect(seals.size(generalId)).toBe(1);
+      expect(await editProofHeld(community, generalId, id, edit.id)).toBe(true);
 
       await pastExpiry(expiry, async () => {
         expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
         expect(await community.purgeExpiredMessages()).toBeGreaterThanOrEqual(1);
         const edits = await channelRows(community, generalId, [3302]);
         expect(edits.some((rumor) => rumor.content === "short lived edit")).toBe(false);
-        // Non-vacuity: a purge that left the in-memory index alone keeps the expired Edit's seal, still decryptable.
-        expect(seals.size(generalId)).toBe(0);
+        expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
         expect(await community.getChannel(generalId)!.getPins()).toEqual([]);
         const shown = await community.getChannel(generalId)!.getPins({ showExpired: true });
         expect(shown.map((pin) => pin.text)).toEqual(["short lived edit"]);
@@ -2227,7 +2237,8 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
     }
   });
 
-  it("purge drops an expired Edit's cached seal even after the durable envelope was removed (CORD-08 §3)", async () => {
+  // Non-vacuity: an Edit proof cached outside the durable rows would outlive the evicted envelope and its expiry.
+  it("an Edit proof never outlives its durable envelope or its signed expiry (CORD-08 §3)", async () => {
     const { community, store, generalId } = await ownerCommunity();
     let time: FakeTime | undefined;
     try {
@@ -2241,24 +2252,22 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
       await editing;
       await time.tickAsync(200);
       const edit = await newestOfKind(community, generalId, 3302);
-      const seals = (community as unknown as { pinning: { maintainer: { seals: { size(id: string): number } } } })
-        .pinning.maintainer.seals;
-      expect(seals.size(generalId)).toBe(1);
+      expect(await editProofHeld(community, generalId, id, edit.id)).toBe(true);
 
       expect(await durableChatRows(community, generalId, edit.id)).toHaveLength(1);
       await evictLocal(community, generalId, edit.id);
       expect(await durableChatRows(community, generalId, edit.id)).toEqual([]);
+      expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
       await time.tickAsync(rumorExpiration(edit)! * 1000 - Date.now());
-      expect(seals.size(generalId)).toBe(1);
       await community.purgeExpiredMessages();
-      expect(seals.size(generalId)).toBe(0);
+      expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
     } finally {
       time?.restore();
       await finish(community, store);
     }
   });
 
-  /** A short-lived Edit as sent, its decoded wrap as route receives it, and the engine's route and seal index. */
+  /** A short-lived Edit as sent, the message it edits, and the engine's route for its decoded wrap. */
   async function decodedShortLivedEdit(community: ConcordCommunity, net: FakeRelayPool, generalId: string) {
     const id = await say(community, generalId, "original text");
     await community.setMessageExpiration(60);
@@ -2280,7 +2289,6 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
     }
     if (!decoded || !info || !originalWire) throw new Error("no published wrap carries the Edit");
     const internals = community as unknown as {
-      pinning: { maintainer: { seals: { size(id: string): number; clear(): void } } };
       route(
         info: PlaneInfo,
         decoded: NonNullable<ReturnType<typeof decodeReceivedWrap>>,
@@ -2290,24 +2298,23 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
       ): Promise<void>;
     };
     const route = () => internals.route(info!, decoded!, undefined, true, originalWire!);
-    return { edit, route, seals: internals.pinning.maintainer.seals };
+    return { id, edit, route };
   }
 
-  // Non-vacuity: route noted the seal before retention judged expiry again, so an Edit that expired between decode and
-  // retention kept its seal in memory with no stored row for any purge to reach.
-  it("an Edit already expired when retention judges it is never noted as a seal (CORD-08 §3)", async () => {
+  // Non-vacuity: an Edit that expired between decode and retention must not be stored, or it would furnish a proof.
+  it("an Edit already expired when retention judges it is never retained as a proof (CORD-08 §3)", async () => {
     const { community, net, store, generalId } = await ownerCommunity();
     try {
-      const { edit, route, seals } = await decodedShortLivedEdit(community, net, generalId);
+      const { id, edit, route } = await decodedShortLivedEdit(community, net, generalId);
 
       await pastExpiry(rumorExpiration(edit)!, async () => {
         await community.purgeExpiredMessages();
-        expect(seals.size(generalId)).toBe(0);
+        expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
         // The same Edit, decoded while live, reaches route only after its expiry passed.
         await route();
         const edits = await channelRows(community, generalId, [3302]);
         expect(edits.some((rumor) => rumor.content === "short lived edit")).toBe(false);
-        expect(seals.size(generalId)).toBe(0);
+        expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
       });
     } finally {
       await finish(community, store);
@@ -2317,23 +2324,25 @@ describe("ConcordCommunity pins and expiration purge (EXP-06)", () => {
   it("keeps an Edit through its last half-second and purges its proof at exact expiry (CORD-08 §3)", async () => {
     const { community, net, store, generalId } = await ownerCommunity();
     try {
-      const { edit, route, seals } = await decodedShortLivedEdit(community, net, generalId);
+      const { id, edit, route } = await decodedShortLivedEdit(community, net, generalId);
       const expiry = rumorExpiration(edit)!;
       await evictLocal(community, generalId, edit.id);
-      seals.clear();
 
       let time = new FakeTime(expiry * 1000 - 400);
       try {
         await route();
-        expect(seals.size(generalId)).toBe(1);
+        expect(await editProofHeld(community, generalId, id, edit.id)).toBe(true);
         expect((await channelRows(community, generalId, [3302])).map(({ id }) => id)).toContain(edit.id);
       } finally {
         time.restore();
       }
       time = new FakeTime(expiry * 1000);
       try {
+        // Non-vacuity: the row is still retained here, so only the proof builder's own expiry check withholds it.
+        expect(await durableChatRows(community, generalId, edit.id)).toHaveLength(1);
+        expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
         await community.purgeExpiredMessages();
-        expect(seals.size(generalId)).toBe(0);
+        expect(await editProofHeld(community, generalId, id, edit.id)).toBe(false);
         expect(await channelRows(community, generalId, [3302])).toEqual([]);
       } finally {
         time.restore();

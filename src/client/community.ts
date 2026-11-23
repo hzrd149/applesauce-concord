@@ -96,7 +96,7 @@ import { JOIN_LEAVE_KIND, JOIN_VERB } from "../helpers/guestbook.ts";
 import { activeMemberTimeout } from "../helpers/guestbook-policy.ts";
 import { GuestbookActions } from "./administration/guestbook-actions.ts";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { ConcordChannel } from "./channels/channel.ts";
+import { type ChannelHandleContext, ConcordChannel } from "./channels/channel.ts";
 import type { ConcordDraftStore } from "./storage/drafts/types.ts";
 import {
   type ChannelKey,
@@ -154,6 +154,8 @@ import {
 import { CommunityMessaging, moderationAuthority } from "./channels/messaging.ts";
 export { MissingChannelKeyError } from "./channels/capability-error.ts";
 import type { ConcordStorage, NormalizedConcordStorage } from "./storage/key-value/storage.ts";
+import { PrivateWriteProofIndex } from "./storage/key-value/private-write-proofs.ts";
+import { WriterBackstopAttempts } from "./storage/key-value/writer-backstop-attempts.ts";
 import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import { CommunityMediaAccess } from "./media/access.ts";
@@ -312,6 +314,7 @@ export class ConcordCommunity {
   /** The owning client's invite links, read to refresh their bundles after a Refounding. */
   private readonly inviteLinks?: CommunityHost["inviteLinks"];
   private readonly channelHandles = new Map<string, ConcordChannel>();
+  private channelHandleContext?: ChannelHandleContext;
   /** The logged-in user's signer, used for sealing, publishing and NIP-42 auth. */
   readonly signer: ISigner;
   private readonly ownedRekeyDecryptions?: RekeyDecryptionCache;
@@ -932,7 +935,7 @@ export class ConcordCommunity {
         runtime: this.runtime,
         store: this.envelopes,
         cleanup: this.cleanupCoordinator,
-        storage: this.storage,
+        writeProofs: new PrivateWriteProofIndex(this.storage),
         diagnostics: this.diagnostics,
         signals: this.signals,
         writerChat: { policy: postingPolicy, capabilities: writerCapabilities, scopedAccess: channelAccess },
@@ -1330,7 +1333,7 @@ export class ConcordCommunity {
         ledger: writerLedger,
         events: { adopted$: ingest.adopted$, removed$: writerCapabilities.removed$ },
         backstop: {
-          storage: this.storage,
+          attempts: new WriterBackstopAttempts(this.storage),
           onError: (key, error) => this.diagnostics.report({ stage: "channel-grant-publish", key, error }),
         },
       });
@@ -1386,7 +1389,6 @@ export class ConcordCommunity {
         },
         duties: this.duties,
         diagnostics: this.diagnostics,
-        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),
       });
       this.channelCutoffs.install();
       this.rotation = new RootRotation({
@@ -2031,20 +2033,13 @@ export class ConcordCommunity {
       seal: () => this.privateChannelHost.seal(),
       dispose: () => this.privateChannelHost.dispose(),
     });
-    // Pins note an input's seal before it can be planned on, and membership counts the stored row; both run
-    // synchronously inside the admitting call.
-    const admissions = this.channelAdmissions.admitted$;
-    const subscriptions = [
-      admissions.subscribe(({ info, decoded, row }) => {
-        if (!row) this.pinning.noteChannelInput(info, decoded);
-      }),
-      admissions.subscribe(({ row }) => {
-        if (row) this.membership.addActivity(row);
-      }),
-    ];
+    // Membership counts the stored row synchronously inside the admitting call.
+    const admissions = this.channelAdmissions.admitted$.subscribe(({ row }) => {
+      if (row) this.membership.addActivity(row);
+    });
     own("channel-admissions", {
       dispose: () => {
-        for (const subscription of subscriptions) subscription.unsubscribe();
+        admissions.unsubscribe();
         this.channelAdmissions.complete();
       },
     });
@@ -2179,10 +2174,36 @@ export class ConcordCommunity {
     }
     let channel = this.channelHandles.get(channelId);
     if (!channel) {
-      channel = new ConcordChannel(this, channelId, this.pinning, () => this.privateChannelHost.leave(channelId));
+      channel = new ConcordChannel(this.channelContext(), channelId);
       this.channelHandles.set(channelId, channel);
     }
     return channel;
+  }
+
+  /** The narrow surface every channel handle reads and acts through, built once. */
+  private channelContext(): ChannelHandleContext {
+    // deno-lint-ignore no-this-alias
+    const community = this;
+    return this.channelHandleContext ??= {
+      owner: this,
+      pubkey: this.pubkey,
+      get communityId() {
+        return community.communityId;
+      },
+      state$: this.state$,
+      views$: this.channelViews$,
+      disposed$: this.disposed$,
+      messaging: this.messaging,
+      admin: this.admin,
+      drafts: this.draftStore,
+      pins: this.pinning,
+      projection: (id) => this.channelProjection(id),
+      media: (id) => this.channelMedia(id),
+      ephemerals: (id) => this.channelEphemerals(id),
+      collapseReason: (id, message, edit) => this.messageCollapseReason(id, message, edit),
+      listed: (id) => this.getChannel(id) !== undefined,
+      leave: (id) => this.privateChannelHost.leave(id),
+    };
   }
 
   /** @internal Live-only ephemeral signals for a channel handle. */

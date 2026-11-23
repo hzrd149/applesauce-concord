@@ -14,6 +14,7 @@ import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "../../storag
 import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
 import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
 import { memoryStorage } from "../../storage/key-value/memory.ts";
+import { PrivateWriteProofIndex } from "../../storage/key-value/private-write-proofs.ts";
 import { ChannelAccess } from "../channel-access.ts";
 import { ChannelEphemerals } from "../ephemerals.ts";
 import { PrivateChannelHost, type PrivateChannelMaterialStage } from "../private-channel-host.ts";
@@ -99,7 +100,7 @@ async function fixture(options: {
       },
     },
     cleanup,
-    storage,
+    writeProofs: new PrivateWriteProofIndex(storage),
     diagnostics: { report: ({ error }) => errors.push(error) },
     signals,
     writerChat: {

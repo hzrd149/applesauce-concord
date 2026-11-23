@@ -1,8 +1,7 @@
 // CORD-03 §1: automatic writer serving and repairs react to authenticated changes, not polling.
 import { type ChannelDelivery, channelDeliveryBlobs, hasCompleteWriterMint } from "../../helpers/channel-access.ts";
 import { verifyWriterCertificate, type WritersLedgerState } from "../../helpers/writers.ts";
-import { writerBackstopAttemptsKey } from "../storage/key-value/keys.ts";
-import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
+import { WriterBackstopAttempts } from "../storage/key-value/writer-backstop-attempts.ts";
 import type { WriterDepartureSpan } from "./writer-chat.ts";
 
 const TEN_MINUTES = 600_000;
@@ -260,24 +259,25 @@ export interface WriterBackstopHost {
     checked: WriterBackstopSnapshot,
     signal: AbortSignal,
   ) => Promise<void>;
-  readonly storage?: NormalizedConcordStorage;
+  /** Where attempt records persist; kept in memory for the session when absent. */
+  readonly attempts?: Pick<WriterBackstopAttempts, "load" | "save">;
   readonly onError?: (channelId: string, error: unknown) => void;
   readonly now?: () => number;
   readonly random?: () => number;
 }
 
-type Attempts = { ledger?: number; self?: number; serve?: number; stop?: Record<string, number> };
-
 /** One coalescing timer and one recheck worker per Community; no periodic relay polling. */
 export class WriterBackstopCoordinator {
   private readonly pending = new Map<string, number>();
-  private readonly memory = new Map<string, Attempts>();
+  private readonly attempts: Pick<WriterBackstopAttempts, "load" | "save">;
   private readonly lifetime = new AbortController();
   private timer?: ReturnType<typeof setTimeout>;
   private worker?: Promise<void>;
   private current?: string;
 
-  constructor(private readonly host: WriterBackstopHost) {}
+  constructor(private readonly host: WriterBackstopHost) {
+    this.attempts = host.attempts ?? new WriterBackstopAttempts();
+  }
 
   /** React to a changed accepted policy, Guestbook, local key or access proof. */
   notify(channelId: string): void {
@@ -355,8 +355,7 @@ export class WriterBackstopCoordinator {
       return;
     }
     const { action } = plan;
-    const key = writerBackstopAttemptsKey(initial.actor, initial.communityId, channelId);
-    const attempts = await this.attempts(key);
+    const attempts = await this.attempts.load(initial.actor, initial.communityId, channelId);
     const at = this.now();
     const limit = action.kind === "stop"
       ? (attempts.stop?.[action.member] ?? -Infinity) + SIX_HOURS
@@ -392,8 +391,7 @@ export class WriterBackstopCoordinator {
       attempts.ledger = tried;
       if (action.kind === "mint" && action.reason === "self") attempts.self = tried;
     }
-    if (this.host.storage) await this.host.storage.setItem(key, JSON.stringify(attempts));
-    else this.memory.set(key, attempts);
+    await this.attempts.save(initial.actor, initial.communityId, channelId, attempts);
     const current = this.host.snapshot(channelId);
     if (
       !signal.aborted && this.current === channelId && current?.rootAddress === checked.rootAddress &&
@@ -404,31 +402,5 @@ export class WriterBackstopCoordinator {
         await this.host.execute(channelId, action, checked, signal);
       }
     }
-  }
-
-  private async attempts(key: string): Promise<Attempts> {
-    if (!this.host.storage) return this.memory.get(key) ?? {};
-    const raw = await this.host.storage.getItem(key);
-    if (raw === null) return {};
-    const stored: unknown = JSON.parse(raw);
-    if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
-      throw new Error("Invalid writer backstop attempts");
-    }
-    const data = stored as Record<string, unknown>;
-    const valid = (value: unknown): value is number =>
-      typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-    const stop = data.stop && typeof data.stop === "object" && !Array.isArray(data.stop)
-      ? Object.fromEntries(
-        Object.entries(data.stop).slice(-256).filter(([member, value]) =>
-          /^[0-9a-f]{64}$/.test(member) && valid(value)
-        ),
-      )
-      : undefined;
-    return {
-      ledger: valid(data.ledger) ? data.ledger : undefined,
-      self: valid(data.self) ? data.self : undefined,
-      serve: valid(data.serve) ? data.serve : undefined,
-      stop,
-    };
   }
 }

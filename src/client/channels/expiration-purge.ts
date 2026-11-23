@@ -22,8 +22,6 @@ export interface CommunityExpirationOptions {
   readonly store: Pick<ConcordEnvelopeStore, "partitionState" | "envelopes" | "remove">;
   readonly editions: Pick<ControlAdministration, "editMetadata"> & Pick<ControlEditionWriter, "canDo">;
   readonly messaging: Pick<CommunityMessaging, "sendEvent">;
-  /** Forget bounded local proof caches even when their corresponding durable row is already absent. */
-  forgetExpiredProofs?(now: number): void;
   /** Writer-route eligibility is supplied by the route owner, not inferred from successful decryption. */
   canPublishNotice?(channelId: string, draft: EventTemplate): boolean;
   readonly duties: DutyScope;
@@ -318,7 +316,6 @@ export class CommunityExpiration {
     } catch (error) {
       if (alive()) host.diagnostics.report({ stage: "expiration-purge", error });
     }
-    if (alive()) host.forgetExpiredProofs?.(now);
     return removed;
   }
 }

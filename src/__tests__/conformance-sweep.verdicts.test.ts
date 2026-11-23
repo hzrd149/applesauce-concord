@@ -59,10 +59,10 @@ const SUPPLEMENTAL_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-01.every-folded-channel",
     verdict: "killed",
     mutation: "exp-purge-opened-stores-only",
-    digest: "ec4fcb448ce2a755ca5a89dce2d8b5fac3e99c17c5b1ee1f70b759d3298ca031",
+    digest: "f6fc0e4c1f45026494c87b5e76c16204d08bde2812d383d1c0922315e5e33221",
     failing:
       "community envelope expiry (CORD-08 §§2–3) > purge sweeps a persistent channel store never opened this session",
-    sweptAt: "b02c8b25072d0a50e2b8bf6e5886c149a1c0dbe4",
+    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
   },
   {
     row: "EXP-01.private-and-held-epochs",
@@ -702,21 +702,13 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
-    row: "PIN-05.newest-seal-retained",
-    verdict: "killed",
-    mutation: "pin-edit-seals-evict-by-arrival",
-    digest: "e96f50060f3f3ccc5401ee6881137426d030dab27448a6f6c37dce6da3391bc0",
-    failing:
-      "PinEditSeals > keeps at most 512 Edit seals per channel, evicting by rumor order rather than arrival order",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
-  },
-  {
     row: "PIN-05.seal-from-retained-wraps",
     verdict: "killed",
-    mutation: "pin-edit-seals-trust-embedded-id",
-    digest: "0f2d21094a60ce18528f05ba338d9adf2aec2348dbd412dfc08f5636628afa8b",
-    failing: "PinEditSeals > keys Edit seals by recomputed rumor id, ignoring a forged embedded id",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    mutation: "pin-edit-proof-never-built",
+    digest: "181f4360d79996f6e8ff7f6468bbb53f927672ca437e90795dc5b5dbf5409dc5",
+    failing:
+      "ConcordCommunity pin edit refresh after restart and in private channels > after a restart streaming sync recovers Edit proofs independently of live readiness",
+    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
   },
   {
     row: "PIN-06.over-cap-terminal",
@@ -807,9 +799,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-10.deleted-channels",
     verdict: "killed",
     mutation: "pin-duty-for-deleted-channel",
-    digest: "ecda61ad0391d35207d187a869ab74b1c59ec973eec71b6d2003531c1c712adc",
+    digest: "e551b44dc0d3dbfefc02c16ccab310f59fdb55ef70a79caf89724499a9c369a5",
     failing: "PinMaintainer upkeep > a channel deleted while armed is not maintained",
-    sweptAt: "d161ea992e47454a728482b2ce8dd4cd50b605ba",
+    sweptAt: "dc34a7f7e65a116f9848e7665eaf6c76ab9eb58d",
   },
   {
     row: "PIN-10.demotion",
@@ -875,10 +867,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.pin-violating-edition-empty-list",
     verdict: "killed",
     mutation: "pin-oversize-edition-unavailable",
-    digest: "9d1dd8fa163f1c642a8d140b973404c4a369c2f576cbff0af0ee7288141d3c0a",
+    digest: "3b4124d2c5173953cade95d740691fc893b2f2aa37387d9970a6bd954f703502",
     failing:
       "ConcordCommunity Pin List limits and form (CORD-04 §7) > an over-cap Pin List edition still folds and chains but reads as an empty list (CORD-04 §7 Limits)",
-    sweptAt: "d86edbe4de516f50f777a11240b8e993d132572a",
+    sweptAt: "dc34a7f7e65a116f9848e7665eaf6c76ab9eb58d",
   },
   {
     row: "REL-01.pin-wrap-hint-untrusted",
@@ -943,9 +935,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-03.opt-in-owned",
     verdict: "killed",
     mutation: "exp-schedule-default-on",
-    digest: "e736bbee14bc261ceae52ad5f1b3bf5787829d6a4adc2c1ac144788427eb9d54",
+    digest: "25713355d0af0de47b5d386540aba2e409d1ebabcb7e248b1503b63d9ecef3e5",
     failing: "community.schedulePurge (EXP-03, D-09..D-12) > no purge is scheduled by default",
-    sweptAt: "b02c8b25072d0a50e2b8bf6e5886c149a1c0dbe4",
+    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
   },
   {
     row: "EXP-03.options-type-only",
@@ -1034,7 +1026,16 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     digest: "c725c825038e8b7a849d13a4da04f0a59c548518c2198ff5dcad57a7733c0fe0",
     failing:
       "ConcordCommunity pins and expiration purge (EXP-06) > purge removes an expired newest Edit even when a pin then shows older bundled text (D-19)",
-    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
+    sweptAt: "974cbdaa77f4484f9f9e766e3ecdbef6ab1f20db",
+  },
+  {
+    row: "EXP-06.edit-proof-expiry",
+    verdict: "killed",
+    mutation: "exp-edit-proof-past-expiry",
+    digest: "4619d2495e46684859e095985b9ab0c3e547cb3a139136481a8effc518e3d505",
+    failing:
+      "ConcordCommunity pins and expiration purge (EXP-06) > keeps an Edit through its last half-second and purges its proof at exact expiry (CORD-08 §3)",
+    sweptAt: "974cbdaa77f4484f9f9e766e3ecdbef6ab1f20db",
   },
   {
     row: "REL-01.exp-malformed-timer-off",
@@ -1568,8 +1569,8 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
       entry.status === "covered" && entry.level === "MUST" && sweepGroupOf(entry) === "A5"
     ).map((entry) => entry.id);
     // Non-vacuity: PIN-01 to PIN-11, DEC-01, DEC-02 and the CORD-04 §7 spec-sweep rows each contribute rows, so an
-    // emptied group cannot pass.
-    expect(rows.length).toBeGreaterThanOrEqual(41);
+    // emptied group cannot pass. (PIN-05.newest-seal-retained left with the in-memory Edit seal index.)
+    expect(rows.length).toBeGreaterThanOrEqual(40);
     const recorded = CONFORMANCE_VERDICTS.filter((verdict) => rows.includes(verdict.row));
     expect(recorded.map((verdict) => verdict.row).sort()).toEqual([...rows].sort());
     expect(await verdictProblems(recorded, GUARD_MUTATIONS, MUTATION_EXEMPTIONS, CONFORMANCE_LEDGER)).toEqual([]);
@@ -1580,8 +1581,8 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
       entry.status === "covered" && entry.level === "MUST" && sweepGroupOf(entry) === "A4"
     ).map((entry) => entry.id);
     // Non-vacuity: EXP-01 to EXP-06 and the CORD-08 spec-sweep rows each contribute rows, so an emptied group cannot
-    // pass.
-    expect(rows.length).toBeGreaterThanOrEqual(18);
+    // pass. (EXP-06.edit-proof-expiry split from EXP-06.purge-wins so each clause keeps its own kill.)
+    expect(rows.length).toBeGreaterThanOrEqual(19);
     const recorded = CONFORMANCE_VERDICTS.filter((verdict) => rows.includes(verdict.row));
     expect(recorded.map((verdict) => verdict.row).sort()).toEqual([...rows].sort());
     expect(await verdictProblems(recorded, GUARD_MUTATIONS, MUTATION_EXEMPTIONS, CONFORMANCE_LEDGER)).toEqual([]);
@@ -1617,8 +1618,8 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
     const minimum: Record<SweepGroup, number> = {
       "A3-offline": 19,
       "A3-recovery": 33,
-      A4: 18,
-      A5: 41,
+      A4: 19,
+      A5: 40,
       A8: 14,
       A9: 32,
     };

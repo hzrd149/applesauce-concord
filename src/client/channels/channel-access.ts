@@ -73,7 +73,8 @@ const MAX_WINDOW_BYTES = 8 * 1024 * 1024;
 
 /** Only the original accepted opening coordinate can resolve the key; the writer need not still be in the ledger. */
 export interface ChannelAccessOptions {
-  readonly database: ConcordEnvelopeDatabase;
+  /** Only the row reads, change feed and retention transitions this service performs. */
+  readonly database: Pick<ConcordEnvelopeDatabase, "changes$" | "envelopes" | "rumors" | "takeBack" | "transition">;
   readonly viewer: string;
   readonly policy: (channelId: string) => ChannelVisibilityPolicy | undefined;
   readonly readKey: (envelope: Envelope, source: EnvelopeSource) => ChannelChatReadKey | undefined;

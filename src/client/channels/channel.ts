@@ -15,15 +15,18 @@ import {
 } from "rxjs";
 import { type ConcordChannelMessage, sameChannelMessage, sameChannelMessages } from "./messages.ts";
 import type { PinEntry, PinListRead, VerifiedPin } from "../../helpers/pins.ts";
+import type { CommunityState } from "../../types.ts";
+import type { ConcordCommunityAdmin } from "../administration/admin.ts";
 import type { ConcordCommunity } from "../community.ts";
 import type { PinDisplayOptions } from "../pins/observe.ts";
 import type { CommunityPins } from "../pins/pins.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 import type { ChannelView } from "./channel-view.ts";
-import type { ConcordSendMessageOptions } from "./messaging.ts";
+import type { CommunityMessaging, ConcordSendMessageOptions } from "./messaging.ts";
 import { ConcordChannelDraft } from "./drafts.ts";
-import type { ConcordDraftAddress, ConcordMessageDraft } from "../storage/drafts/types.ts";
+import type { ConcordDraftAddress, ConcordDraftStore, ConcordMessageDraft } from "../storage/drafts/types.ts";
 import type { ConcordChannelMedia } from "../media/services.ts";
-import type { ChannelWindow, ChannelWindowOptions } from "./envelope-timeline.ts";
+import type { ChannelWindow, ChannelWindowOptions, EnvelopeChannelTimeline } from "./envelope-timeline.ts";
 
 export type { ConcordChannelMessage } from "./messages.ts";
 
@@ -37,6 +40,48 @@ export interface ConcordChannelSendOptions extends ConcordSendMessageOptions {
   files?: Blob[];
   /** Custom emoji used in the body. */
   emojis?: Emoji[];
+}
+
+/**
+ * What a channel handle reads from and acts through. The owning community supplies it; handles never reach into the
+ * community's other internals.
+ */
+export interface ChannelHandleContext {
+  /** The community that owns the handle, returned by {@link ConcordChannel.community}. */
+  readonly owner: ConcordCommunity;
+  /** The local account, which addresses composer drafts. */
+  readonly pubkey: string;
+  /** The community id, which addresses composer drafts. */
+  readonly communityId: string;
+  /** The folded community state; a handle reads only channel privacy and refolds collapsed messages on change. */
+  readonly state$: ValueStream<CommunityState>;
+  /** Current channel metadata and local key accessibility. */
+  readonly views$: Observable<ChannelView[]>;
+  /** Emits once the community is disposed; every handle stream completes then. */
+  readonly disposed$: Observable<void>;
+  /** Channel-scoped Chat publication. */
+  readonly messaging: Pick<
+    CommunityMessaging,
+    "sendMessage" | "sendEvent" | "replyToThread" | "react" | "editMessage" | "deleteMessage"
+  >;
+  /** The authority-checked channel administration a handle forwards to. */
+  readonly admin: Pick<ConcordCommunityAdmin, "deleteChannel" | "grantChannelAccess" | "rotateChannel">;
+  /** Where composer drafts persist; in memory for the session when absent. */
+  readonly drafts?: ConcordDraftStore;
+  /** The community's Pin List surface. */
+  readonly pins: Pick<CommunityPins, "pinList" | "pins" | "pins$" | "setPins">;
+  /** The bounded verified projection of a channel's retained inputs. */
+  projection(channelId: string): Pick<EnvelopeChannelTimeline, "timeline$" | "timelineWindow$" | "find" | "messages$">;
+  /** Verified attachment reads for a channel. */
+  media(channelId: string): ConcordChannelMedia;
+  /** Live-only typing and call signals for a channel. */
+  ephemerals(channelId: string): Observable<Rumor>;
+  /** Why a visible message is shown collapsed, when it is. */
+  collapseReason(channelId: string, message: Rumor, edit?: Rumor): "permission" | "timeout" | undefined;
+  /** Whether the channel is still listed in a live community. */
+  listed(channelId: string): boolean;
+  /** Drop this device's key for a private channel and erase its local history and media. */
+  leave(channelId: string): Promise<void>;
 }
 
 /**
@@ -65,24 +110,21 @@ export class ConcordChannel {
 
   /** @internal Creates a handle over the owner's existing stores and services without starting sync. */
   constructor(
-    /** Community owning this handle and its storage. */
-    readonly community: ConcordCommunity,
+    private readonly context: ChannelHandleContext,
     /** Stable channel identifier. */
     readonly id: string,
-    private readonly pinning: Pick<CommunityPins, "pinList" | "pins" | "pins$" | "setPins">,
-    private readonly leavePrivate: () => Promise<void>,
   ) {
-    this.media = community.channelMedia(id);
-    this.metadata$ = community.channelViews$.pipe(
+    this.media = context.media(id);
+    this.metadata$ = context.views$.pipe(
       map((channels) => channels.find((channel) => channel.channel_id === id)),
-      takeUntil(community.disposed$),
+      takeUntil(context.disposed$),
       shareReplay({ bufferSize: 1, refCount: true }),
     );
     this.accessible$ = this.metadata$.pipe(map((metadata) => metadata?.accessible ?? false), distinctUntilChanged());
     this.messages$ = this.messageWindow$().pipe(
       map(({ rows }) => rows),
       distinctUntilChanged(sameChannelMessages),
-      takeUntil(community.disposed$),
+      takeUntil(context.disposed$),
       // Drop the last projection on both ref-count teardown and community disposal.
       share({ connector: () => new ReplaySubject<ConcordChannelMessage[]>(1) }),
     );
@@ -91,44 +133,49 @@ export class ConcordChannel {
       distinctUntilChanged(sameChannelMessage),
     );
     this.pins$ = this.observePins();
-    this.ephemeral$ = defer(() => community.channelEphemerals(id)).pipe(takeUntil(community.disposed$));
+    this.ephemeral$ = defer(() => context.ephemerals(id)).pipe(takeUntil(context.disposed$));
     this.sending$ = this.sending.pipe(
       map((count) => count > 0),
       distinctUntilChanged(),
-      takeUntil(community.disposed$),
+      takeUntil(context.disposed$),
     );
+  }
+
+  /** Community owning this handle and its storage. */
+  get community(): ConcordCommunity {
+    return this.context.owner;
   }
 
   /** Ban-, moderation- and expiry-aware channel inputs, including edits, reactions and deletion requests. */
   timeline$(filters: Filter[] = [{}], limit?: number): Observable<Rumor[]> {
-    return this.community.channelProjection(this.id).timeline$(filters, limit).pipe(
-      takeUntil(this.community.disposed$),
+    return this.context.projection(this.id).timeline$(filters, limit).pipe(
+      takeUntil(this.context.disposed$),
     );
   }
 
   /** Observe bounded visible inputs with readiness and a continuation coordinate. */
   timelineWindow$(filters: Filter[] = [{}], options?: ChannelWindowOptions): Observable<ChannelWindow<Rumor>> {
-    return this.community.channelProjection(this.id).timelineWindow$(filters, options).pipe(
-      takeUntil(this.community.disposed$),
+    return this.context.projection(this.id).timelineWindow$(filters, options).pipe(
+      takeUntil(this.context.disposed$),
     );
   }
 
   /** Read an exact locally visible rumor without waiting for a new network arrival. */
   findRumor(id: string): Promise<Rumor | undefined> {
-    return this.community.channelProjection(this.id).find(id);
+    return this.context.projection(this.id).find(id);
   }
 
   /** Observe a bounded message page; use `next` as the next call's `before` coordinate. */
   messageWindow$(options: ChannelWindowOptions = {}): Observable<ChannelWindow<ConcordChannelMessage>> {
-    return combineLatest([this.community.channelProjection(this.id).messages$(options), this.community.state$]).pipe(
+    return combineLatest([this.context.projection(this.id).messages$(options), this.context.state$]).pipe(
       map(([window]) => ({
         ...window,
         rows: window.rows.map((message) => {
-          const collapsed = this.community.messageCollapseReason(this.id, message.rumor, message.edit);
+          const collapsed = this.context.collapseReason(this.id, message.rumor, message.edit);
           return collapsed ? { ...message, collapsed } : message;
         }),
       })),
-      takeUntil(this.community.disposed$),
+      takeUntil(this.context.disposed$),
     );
   }
 
@@ -137,7 +184,7 @@ export class ConcordChannel {
     this.assertAvailable();
     this.sending.next(this.sending.value + 1);
     try {
-      await this.community.messaging.sendMessage(
+      await this.context.messaging.sendMessage(
         this.id,
         options.text,
         options.replyTo,
@@ -160,8 +207,8 @@ export class ConcordChannel {
     let draft = this.drafts.get(scope);
     if (!draft) {
       const address: ConcordDraftAddress = {
-        account: this.community.pubkey,
-        communityId: this.community.communityId,
+        account: this.context.pubkey,
+        communityId: this.context.communityId,
         channelId: this.id,
         ...(threadId === undefined ? {} : { threadId }),
       };
@@ -174,7 +221,7 @@ export class ConcordChannel {
             ...options,
           })
         : (snapshot: Readonly<ConcordMessageDraft>) => this.sendThreadReply(threadId, snapshot);
-      draft = new ConcordChannelDraft(Object.freeze(address), sender, this.community.draftStore);
+      draft = new ConcordChannelDraft(Object.freeze(address), sender, this.context.drafts);
       this.drafts.set(scope, draft);
     }
     return draft;
@@ -198,42 +245,42 @@ export class ConcordChannel {
   /** Bind, seal and publish a custom rumor to this channel. */
   sendEvent(source: EventTemplate | PromiseLike<EventTemplate>): Promise<string> {
     this.assertAvailable();
-    return this.community.messaging.sendEvent(this.id, source);
+    return this.context.messaging.sendEvent(this.id, source);
   }
 
   /** Publish a threaded reply with optional custom emoji definitions. */
   async replyToThread(parent: Rumor | string, text: string, emojis?: Emoji[]): Promise<void> {
-    return this.community.messaging.replyToThread(this.id, await this.resolveTarget(parent), text, emojis);
+    return this.context.messaging.replyToThread(this.id, await this.resolveTarget(parent), text, emojis);
   }
 
   /** React to a message belonging to this channel. */
   async react(target: Rumor | string, reaction: string | Emoji): Promise<void> {
-    return this.community.messaging.react(this.id, await this.resolveTarget(target), reaction);
+    return this.context.messaging.react(this.id, await this.resolveTarget(target), reaction);
   }
 
   /** Replace the text and optional custom emoji definitions of a message belonging to this channel. */
   async editMessage(target: Rumor | string, text: string, emojis?: Emoji[]): Promise<void> {
-    return this.community.messaging.editMessage(this.id, await this.resolveTarget(target), text, emojis);
+    return this.context.messaging.editMessage(this.id, await this.resolveTarget(target), text, emojis);
   }
 
   /** Request an author deletion or an authorized moderator deletion. */
   async deleteMessage(target: Rumor | string): Promise<void> {
-    return this.community.messaging.deleteMessage(this.id, await this.resolveTarget(target));
+    return this.context.messaging.deleteMessage(this.id, await this.resolveTarget(target));
   }
 
   /** Open the verified Pin List, distinguishing an unavailable list from a readable empty list. */
   pinList(): PinListRead {
-    return this.pinning.pinList(this.id);
+    return this.context.pins.pinList(this.id);
   }
 
   /** Read the currently displayable pins, using the latest edits and hiding deleted, banned-author and expired pins by default. */
   getPins(options?: PinDisplayOptions): Promise<VerifiedPin[]> {
-    return this.pinning.pins(this.id, options);
+    return this.context.pins.pins(this.id, options);
   }
 
   /** Observe {@link getPins} with optional visibility overrides; completes when the community is disposed. */
   observePins(options?: PinDisplayOptions): Observable<VerifiedPin[]> {
-    return defer(() => this.pinning.pins$(this.id, options)).pipe(takeUntil(this.community.disposed$));
+    return defer(() => this.context.pins.pins$(this.id, options)).pipe(takeUntil(this.context.disposed$));
   }
 
   /**
@@ -242,36 +289,36 @@ export class ConcordChannel {
    */
   setPins(entries: PinEntry[]): Promise<void> {
     this.assertAvailable();
-    return this.pinning.setPins(this.id, entries);
+    return this.context.pins.setPins(this.id, entries);
   }
 
   /** Delete this channel through the community's authority-checked administration service. */
   delete(): Promise<void> {
     this.assertAvailable();
-    return this.community.admin.deleteChannel(this.id);
+    return this.context.admin.deleteChannel(this.id);
   }
 
   /** Deliver this private channel's current key to a member through the community's checked grant path. */
   grantAccess(member: string): Promise<void> {
     this.assertPrivate();
-    return this.community.admin.grantChannelAccess(this.id, member);
+    return this.context.admin.grantChannelAccess(this.id, member);
   }
 
   /** Rotate this private channel independently, preserving the listed recipients' access. */
   rotate(options: { keep: string[]; exclude?: string[] }): Promise<void> {
     this.assertPrivate();
-    return this.community.admin.rotateChannel(this.id, options);
+    return this.context.admin.rotateChannel(this.id, options);
   }
 
   /** Drop this device's key and erase local private history and media without affecting other members. */
   leave(): Promise<void> {
     this.assertPrivate();
-    return this.leavePrivate();
+    return this.context.leave(this.id);
   }
 
   private assertPrivate(): void {
     this.assertAvailable();
-    if (!this.community.state$.value.channels.find((channel) => channel.channel_id === this.id)?.private) {
+    if (!this.context.state$.value.channels.find((channel) => channel.channel_id === this.id)?.private) {
       throw new Error("This action requires a private channel");
     }
   }
@@ -292,6 +339,6 @@ export class ConcordChannel {
   }
 
   private assertAvailable(): void {
-    if (!this.community.getChannel(this.id)) throw new Error("Channel is no longer available");
+    if (!this.context.listed(this.id)) throw new Error("Channel is no longer available");
   }
 }

@@ -1711,65 +1711,18 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       "setPins publishes an entry whose bundled Edit its author deleted without that bundle (library rule D-31); publishing the entry as given republishes the retracted Edit.",
   },
   {
-    id: "pin-edit-seals-trust-embedded-id",
+    id: "pin-edit-proof-never-built",
     group: "A5",
     rows: ["PIN-05.seal-from-retained-wraps"],
     sites: [
       {
-        file: "client/pins/pin-edit-seals.ts",
-        find:
-          "      id = getEventHash(rumor);\n    } catch {\n      return; // Malformed relay input is skipped, never thrown.",
-        replace:
-          "      id = rumor.id;\n    } catch {\n      return; // Malformed relay input is skipped, never thrown.",
+        file: "client/channels/envelope-timeline.ts",
+        find: "              proof = source.editProof?.(row);",
+        replace: "              proof = undefined;",
       },
     ],
     note:
-      "Edit seals are indexed by the recomputed rumor id, never an embedded one (CORD-04 §7 proof bundle step 5); trusting the embedded id lets a forged id bind an Edit to the wrong seal.",
-  },
-  {
-    id: "pin-edit-seals-never-noted",
-    group: "A5",
-    rows: ["PIN-05.seal-from-retained-wraps", "PIN-04.refresh-newest-provable"],
-    sites: [
-      {
-        file: "client/pins/pin-maintainer.ts",
-        find: "    if (!this.disposed) this.seals.note(info, decoded, this.host.duties().clock.now() / 1000);",
-        replace:
-          "    if (false && !this.disposed) this.seals.note(info, decoded, this.host.duties().clock.now() / 1000);",
-      },
-    ],
-    note:
-      "The seal an Edit proof needs is recorded at the route funnel and rebuilt by sync after a restart (CORD-04 §7 Edits); never recording it leaves nothing to prove an Edit with.",
-  },
-  {
-    id: "pin-edit-seals-evict-by-arrival",
-    group: "A5",
-    rows: ["PIN-05.newest-seal-retained"],
-    sites: [
-      {
-        file: "client/pins/pin-edit-seals.ts",
-        find: "    if (victim) this.drop(channelId, victim.id);\n  }",
-        replace:
-          "    const first = records.keys().next().value;\n    if (victim && first !== undefined) this.drop(channelId, first);\n  }",
-      },
-    ],
-    note:
-      "Over the per-channel cap the oldest Edit by rumor order goes, not the first to arrive; evicting by arrival drops the newest provable Edit of a busy channel.",
-  },
-  {
-    id: "pin-edit-seals-evict-newest-of-original",
-    group: "A5",
-    rows: ["PIN-05.newest-seal-retained"],
-    sites: [
-      {
-        file: "client/pins/pin-edit-seals.ts",
-        find:
-          "if (!victim || (victimIsNewest && !isNewest) || (victimIsNewest === isNewest && isOlder(record, victim))) {",
-        replace: "if (!victim || (victimIsNewest === isNewest && isOlder(record, victim))) {",
-      },
-    ],
-    note:
-      "A superseded Edit is evicted before the newest Edit of its message, so the newest provable Edit survives; pure rumor-order eviction drops the oldest Edit even when it is the only one of its message.",
+      "An Edit proof is built from the retained row's seal with that row's own read capability (CORD-04 §7 Edits); building none leaves nothing to refresh a pinned entry with, after a restart or on a private channel.",
   },
   {
     id: "pin-missing-epoch-key-reads-empty",
@@ -1852,9 +1805,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pin-maintainer.ts",
-        find:
-          "        await this.host.publishPinList(channelId, content, headHash, rewrite.stage, () => context.assertAlive());",
-        replace: "        await this.host.publishPinList(channelId, content, headHash, rewrite.stage, () => {});",
+        find: "          check: () => context.assertAlive(),\n        });",
+        replace: "          check: () => {},\n        });",
       },
     ],
     note:
@@ -1867,15 +1819,15 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pin-maintainer.ts",
-        find: "        wanted.has(channelId) && watch.head === this.host.headHash(channelId) &&",
+        find: "        wanted.has(channelId) && watch.head === this.reader.headHash(channelId) &&",
         replace:
-          "        (wanted.has(channelId) || !this.host.view.value.state.channels.some((value) => value.channel_id === channelId)) &&\n        watch.head === this.host.headHash(channelId) &&",
+          "        (wanted.has(channelId) || !this.host.view.value.state.channels.some((value) => value.channel_id === channelId)) &&\n        watch.head === this.reader.headHash(channelId) &&",
       },
       {
         file: "client/pins/pin-maintainer.ts",
         find:
-          "      this.host.view.value.state.channels.some((value) => value.channel_id === channelId) &&\n      this.host.headHash(channelId) === headHash;",
-        replace: "      this.host.headHash(channelId) === headHash;",
+          "      this.host.view.value.state.channels.some((value) => value.channel_id === channelId) &&\n      this.reader.headHash(channelId) === headHash;",
+        replace: "      this.reader.headHash(channelId) === headHash;",
       },
       {
         file: "client/pins/pin-maintainer.ts",
@@ -2213,7 +2165,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.pin-violating-edition-empty-list"],
     sites: [
       {
-        file: "client/pins/pins.ts",
+        file: "client/pins/pin-list.ts",
         find:
           "    if (!head || verified?.suspended.has(eid) || head.vsk !== VSK.PINS) return { available: false };\n    return readPinList(",
         replace:
@@ -2457,9 +2409,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),\n      });",
+        find: "        diagnostics: this.diagnostics,\n      });\n      this.channelCutoffs.install();",
         replace:
-          "        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),\n      });\n      this.expiry.schedule();",
+          "        diagnostics: this.diagnostics,\n      });\n      this.expiry.schedule();\n      this.channelCutoffs.install();",
       },
     ],
     note:
@@ -3003,18 +2955,6 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       "Purge removes an expired newest Edit even when a pin then shows older bundled text (D-19); a purge that spares Edits keeps the expired text on disk.",
   },
   {
-    id: "exp-forget-expired-proof-cache-skipped",
-    group: "A4",
-    rows: ["EXP-06.purge-wins"],
-    sites: [{
-      file: "client/channels/expiration-purge.ts",
-      find: "    if (alive()) host.forgetExpiredProofs?.(now);",
-      replace: "    if (alive() && false) host.forgetExpiredProofs?.(now);",
-    }],
-    note:
-      "Purge clears expired Edit proofs in memory even when the durable envelope has already been removed (CORD-08 §3).",
-  },
-  {
     id: "exp-expired-edit-envelope-not-erased",
     group: "A4",
     rows: ["EXP-06.purge-wins"],
@@ -3029,20 +2969,6 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       "A purge erases the envelope carrying the expired Edit and its seal (CORD-08 §3); unlinking the rumor alone leaves decryptable text behind.",
   },
   {
-    id: "exp-seal-expiry-ignored",
-    group: "A4",
-    rows: ["EXP-06.purge-wins"],
-    sites: [
-      {
-        file: "client/pins/pin-edit-seals.ts",
-        find: "  return record.expiresAt !== undefined && record.expiresAt <= now;",
-        replace: "  return record.expiresAt !== undefined && record.expiresAt <= now && false;",
-      },
-    ],
-    note:
-      "A seal is judged by its signed Edit expiry at note, at proof and on forgetExpired (CORD-08 \u00a73); ignoring the expiry keeps expired Edit text in memory.",
-  },
-  {
     id: "exp-pin-ignores-expired-edit",
     group: "A4",
     rows: ["EXP-06.purge-wins"],
@@ -3055,6 +2981,20 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     ],
     note:
       "When the newest Edit is expired the whole pin is expired (D-11); looking only at the original lets the pin fall back to older text the author replaced.",
+  },
+  {
+    id: "exp-edit-proof-past-expiry",
+    group: "A4",
+    rows: ["EXP-06.edit-proof-expiry"],
+    sites: [
+      {
+        file: "client/channels/envelope-timeline.ts",
+        find: "            editProofs && envelope.rumor.kind === EDIT_KIND && !isRumorExpired(envelope.rumor) &&",
+        replace: "            editProofs && envelope.rumor.kind === EDIT_KIND &&",
+      },
+    ],
+    note:
+      "An Edit proof is never built from a row whose signed expiry passed, even before any purge removes it (CORD-08 \u00a73); dropping the check republishes expired Edit text.",
   },
   {
     id: "exp-timer-coerced",
@@ -3171,14 +3111,15 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/community.ts",
-        find: "        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),",
+        find: "        diagnostics: this.diagnostics,\n      });\n      this.channelCutoffs.install();",
         replace:
-          "        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),\n        openedThisSession: (name: string) => this.channelLeases.has(name),",
+          "        diagnostics: this.diagnostics,\n        openedThisSession: (name: string) => this.channelLeases.has(name),\n      });\n      this.channelCutoffs.install();",
       },
       {
         file: "client/channels/expiration-purge.ts",
-        find: "  forgetExpiredProofs?(now: number): void;",
-        replace: "  forgetExpiredProofs?(now: number): void;\n  openedThisSession?(name: string): boolean;",
+        find: "  canPublishNotice?(channelId: string, draft: EventTemplate): boolean;",
+        replace:
+          "  canPublishNotice?(channelId: string, draft: EventTemplate): boolean;\n  openedThisSession?(name: string): boolean;",
       },
       {
         file: "client/channels/expiration-purge.ts",
