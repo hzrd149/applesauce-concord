@@ -1,3 +1,4 @@
+import type { WriterWork } from "../src/client/channels/writer-work.ts";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
@@ -527,8 +528,9 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
       await settle();
       // Writer deliveries run as tracked writer work whose failure is reported several await-hops after the work
       // itself rejects (publishDelivery -> run -> attempt().catch(onError)); park one such job.
+      // The writer parts' shared WriterWork tracks and drains this job like any other writer work.
       const writers = community as unknown as {
-        writers: { track<T>(work: Promise<T>): Promise<T> };
+        writerWork: Pick<WriterWork, "track">;
         diagnostics: { report(diagnostic: ConcordDiagnostic): void };
       };
       let fail!: (error: Error) => void;
@@ -539,7 +541,7 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
       const attempt = async () => {
         await run();
       };
-      void writers.writers.track(delivery.catch(() => {}));
+      void writers.writerWork.track(delivery.catch(() => {}));
       void attempt().catch((error) =>
         writers.diagnostics.report({ stage: "channel-grant-publish", key: "channel", error })
       );
