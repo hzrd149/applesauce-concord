@@ -13,7 +13,7 @@ const admission = (channelId: string): ChannelAdmission => ({
 
 it("delivers public and private admissions synchronously, in order, to every consumer", () => {
   const privateAdmissions = new Subject<ChannelAdmission>();
-  const admissions = new ChannelAdmissions(privateAdmissions);
+  const admissions = new ChannelAdmissions(privateAdmissions, () => {});
   const pins: string[] = [];
   const membership: string[] = [];
   const subs = [
@@ -26,6 +26,28 @@ it("delivers public and private admissions synchronously, in order, to every con
   privateAdmissions.next(admission("private"));
   expect(pins).toEqual(["public", "private"]);
   expect(membership).toEqual(["public", "private"]);
+
+  for (const sub of subs) sub.unsubscribe();
+  admissions.complete();
+  privateAdmissions.complete();
+});
+
+it("reports a throwing consumer without stopping the producer or other consumers", () => {
+  const privateAdmissions = new Subject<ChannelAdmission>();
+  const errors: unknown[] = [];
+  const admissions = new ChannelAdmissions(privateAdmissions, (error) => errors.push(error));
+  const seen: string[] = [];
+  const subs = [
+    admissions.admitted$.subscribe(() => {
+      throw new Error("consumer bug");
+    }),
+    admissions.admitted$.subscribe(({ channelId }) => seen.push(channelId)),
+  ];
+
+  admissions.admit(admission("public"));
+  privateAdmissions.next(admission("private"));
+  expect(seen).toEqual(["public", "private"]);
+  expect(errors.map((error) => (error as Error).message)).toEqual(["consumer bug", "consumer bug"]);
 
   for (const sub of subs) sub.unsubscribe();
   admissions.complete();

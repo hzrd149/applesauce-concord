@@ -34,7 +34,7 @@ import { getSeenRelays, mergeRelaySets } from "applesauce-core/helpers/relays";
 
 import { logger } from "../../logger.ts";
 import { asValueStream, deriveValueStream, type ValueStream } from "../runtime/value-stream.ts";
-import type { ChannelAdmission } from "./channel-admissions.ts";
+import { type ChannelAdmission, isolateConsumers } from "./channel-admissions.ts";
 import { connectedRelays$, StreamSigners } from "../runtime/auth.ts";
 import { ExtraRelays, type ExtraRelaysOption } from "../../helpers/relays.ts";
 import {
@@ -274,7 +274,8 @@ export class ConcordPrivateChannel {
   readonly phase$: ValueStream<ConcordSyncPhase>;
   /**
    * Inputs that became durable history, emitted synchronously as each is retained and again with its stored row once
-   * that is read back. Transient input and silent promotions get no immediate notice. Hot and not replayed.
+   * that is read back. Transient input and silent promotions get no immediate notice. Hot and not replayed. A throwing
+   * subscriber is logged; retention and other subscribers continue.
    */
   readonly admission$: Observable<ChannelAdmission>;
   /** The last sync error message, or null. */
@@ -441,7 +442,10 @@ export class ConcordPrivateChannel {
     this.commitKeyChange = options.commitKeyChange ?? persistThenCommit(options.onKeyChange);
     this.legacyKeyCommit = !options.commitKeyChange;
     this.phase$ = asValueStream(this.phase);
-    this.admission$ = this.admissions.asObservable();
+    this.admission$ = isolateConsumers(
+      this.admissions,
+      (error) => this.log("admission$ consumer threw; the input is retained anyway: %O", error),
+    );
     this.bans = (options.bans ?? of<ReadonlySet<string>>(new Set<string>())).pipe(
       takeUntil(this.timelineDisposed$),
     );

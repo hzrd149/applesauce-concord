@@ -1,4 +1,4 @@
-import { merge, type Observable, share, Subject } from "rxjs";
+import { merge, Observable, type Observer, share, Subject, type Subscription } from "rxjs";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { DecodedEvent } from "../../types.ts";
 import type { StoredEnvelope } from "../storage/envelopes/database.ts";
@@ -18,6 +18,42 @@ export interface ChannelAdmission {
   readonly row?: StoredEnvelope;
 }
 
+/** Observable whose direct subscribers' callbacks are called inside a guard, so a throwing consumer is reported. */
+class IsolatedObservable<T> extends Observable<T> {
+  constructor(private readonly input: Observable<T>, private readonly onError: (error: unknown) => void) {
+    super();
+  }
+
+  override subscribe(observerOrNext?: Partial<Observer<T>> | ((value: T) => void) | null): Subscription {
+    const observer = typeof observerOrNext === "function" ? { next: observerOrNext } : observerOrNext ?? {};
+    const guard = (run: () => void) => {
+      try {
+        run();
+      } catch (error) {
+        this.onError(error);
+      }
+    };
+    return this.input.subscribe({
+      next: (value) => guard(() => observer.next?.(value)),
+      error: (error) => guard(() => observer.error ? observer.error(error) : this.onError(error)),
+      complete: () => guard(() => observer.complete?.()),
+    });
+  }
+}
+
+/**
+ * Deliver `source` with each subscriber's callbacks isolated: a consumer that throws is reported to `onError` instead of
+ * becoming an unhandled error, and neither the producer nor other consumers see it. Producers keep emitting
+ * synchronously.
+ *
+ * @param source The stream to deliver.
+ * @param onError Receives each consumer failure.
+ * @returns The isolated stream.
+ */
+export function isolateConsumers<T>(source: Observable<T>, onError: (error: unknown) => void): Observable<T> {
+  return new IsolatedObservable(source, onError);
+}
+
 /**
  * The community's one synchronous stream of channel admissions, fed by the public channel route and by every private
  * channel engine. Consumers that must observe an input before it can be acted on (pin edit seals) rely on each
@@ -28,9 +64,12 @@ export class ChannelAdmissions {
   /** Every admission in arrival order, public and private; hot and not replayed. */
   readonly admitted$: Observable<ChannelAdmission>;
 
-  /** @param privateAdmissions$ The merged admissions of the community's private channel engines. */
-  constructor(privateAdmissions$: Observable<ChannelAdmission>) {
-    this.admitted$ = merge(this.#public, privateAdmissions$).pipe(share());
+  /**
+   * @param privateAdmissions$ The merged admissions of the community's private channel engines.
+   * @param onError Receives a consumer's failure; the admission still reaches every other consumer.
+   */
+  constructor(privateAdmissions$: Observable<ChannelAdmission>, onError: (error: unknown) => void) {
+    this.admitted$ = isolateConsumers(merge(this.#public, privateAdmissions$).pipe(share()), onError);
   }
 
   /** Announce a public channel admission synchronously to every consumer. */

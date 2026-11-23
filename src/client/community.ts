@@ -892,7 +892,10 @@ export class ConcordCommunity {
           },
         },
       });
-      this.channelAdmissions = new ChannelAdmissions(privateChannelHost.admission$);
+      this.channelAdmissions = new ChannelAdmissions(
+        privateChannelHost.admission$,
+        (error) => this.log("channel admission consumer threw; the input is retained anyway: %O", error),
+      );
       this.privateChannelStatus$ = this.privateChannelHost.status$.pipe(takeUntil(this.disposed$));
       this.mediaAccess = new CommunityMediaAccess({
         communityId: options.material.community_id,

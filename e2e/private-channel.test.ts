@@ -609,7 +609,9 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     eventStore.dispose();
   });
 
-  it("admission$ announces each retained input, then its stored row", async () => {
+  // Non-vacuity: a throwing consumer once ran unguarded inside retention, rejecting the sync walk and the live route
+  // before the store write; an unisolated stream would instead surface it as an unhandled error failing this test.
+  it("admission$ announces each retained input, then its stored row, past a throwing consumer", async () => {
     const owner = new PrivateKeySigner(generateSecretKey());
     const ownerPub = await owner.getPublicKey();
     const me = new PrivateKeySigner(generateSecretKey());
@@ -639,6 +641,11 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       relays: ["wss://fake"],
       onKeyChange: () => {},
     });
+    let calls = 0;
+    sub.admission$.subscribe(() => {
+      calls++;
+      throw new Error("consumer bug");
+    });
     const notices: string[] = [];
     const rows: string[] = [];
     sub.admission$.subscribe(({ decoded, row }) => (row ? rows : notices).push(decoded.rumor.content));
@@ -655,6 +662,7 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
       expect(contents).toContain("through live receive");
       expect([...notices].sort()).toEqual(["through live receive", "through sync"]);
       expect([...rows].sort()).toEqual(["through live receive", "through sync"]);
+      expect(calls).toBe(4);
     } finally {
       sub.dispose();
       eventStore.dispose();
