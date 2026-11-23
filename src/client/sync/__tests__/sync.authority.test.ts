@@ -21,7 +21,9 @@ import { type TrackedAbort, trackedAbort } from "../../__tests__/abort-tracking.
 import { StreamSigners } from "../../runtime/auth.ts";
 import { decodeReceivedWrap } from "../receive.ts";
 import { type ScheduledSyncTask, type SyncPriority, SyncScheduler } from "../scheduler.ts";
-import { syncAuthorityAuthors, syncAuthorityEpoch, syncAuthors, type SyncContext, syncEpoch } from "../sync.ts";
+import { syncAuthorityAuthors, syncAuthors, type SyncContext } from "../sync.ts";
+import { syncAuthorityEpoch } from "../current-authority-read.ts";
+import { syncEpoch } from "../epoch-walk.ts";
 import type { SyncRead } from "../context.ts";
 
 // With no admitted queue, an authority job can only be admitted if it has a

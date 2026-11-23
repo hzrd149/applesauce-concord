@@ -31,7 +31,8 @@ import { sharedSyncScheduler } from "./budget.ts";
 import { DataSync } from "./data-sync.ts";
 import { coordinateSignal } from "./coordinate-signal.ts";
 import { sameMaterialCoordinate } from "./root-coordinate.ts";
-import { type EpochResult, syncAuthorityEpoch } from "./sync.ts";
+import type { EpochResult } from "./epoch-selection.ts";
+import { syncAuthorityEpoch } from "./current-authority-read.ts";
 import type { StreamBatch, StreamSyncContext } from "./sync-stream.ts";
 import type { EpochWalkInputs, PlaneIngress, SyncRead } from "./context.ts";
 

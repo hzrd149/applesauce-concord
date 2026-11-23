@@ -65,7 +65,7 @@ import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource, readEnvelopeSource
 import { historicalSigner, type HistoryProofEvidence } from "./sync/history-proof.ts";
 import { RootRotation, type RootRotationProof, sameMaterialCoordinate } from "./sync/root-rotation.ts";
 import { CoordinateChangedError, coordinateSignal } from "./sync/coordinate-signal.ts";
-import type { EpochResult } from "./sync/sync.ts";
+import type { EpochResult } from "./sync/epoch-selection.ts";
 import {
   type MaterialCapabilityChange,
   MaterialLedger,
@@ -114,7 +114,8 @@ import {
   VSK,
 } from "../types.ts";
 import { type ChannelView, channelViews, sameChannelViews } from "./channels/channel-view.ts";
-import { streamControlDependencies, syncAuthorityAuthors } from "./sync/sync.ts";
+import { syncAuthorityAuthors } from "./sync/sync.ts";
+import { streamControlDependencies } from "./sync/current-authority-read.ts";
 import { controlDependencyRoots, controlPairScope, explicitAncestors } from "./sync/historical.ts";
 import { proofWireSize, type StreamRouteOutcome, type StreamSyncContext } from "./sync/sync-stream.ts";
 import type { EpochWalkInputs, PlaneIngress, SyncRead } from "./sync/context.ts";
