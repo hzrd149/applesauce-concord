@@ -3,7 +3,7 @@ import type { EventTemplate } from "applesauce-core/helpers/event";
 import { getPublicKey } from "applesauce-core/helpers/keys";
 import type { ISigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import type { Observable, Subscription } from "rxjs";
+import type { Subscription } from "rxjs";
 import { type ChannelDelivery, channelDeliveryBlobs } from "../../helpers/channel-access.ts";
 import { channelRestrictionRequired } from "../../helpers/channel-permissions.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
@@ -14,11 +14,6 @@ import { signWriterCertificate } from "../../helpers/writers.ts";
 import { type ChannelKey, type CommunityState, type ConcordSyncPhase, type JoinMaterial, PERM } from "../../types.ts";
 import type { ChannelAdministration } from "../administration/channel-administration.ts";
 import { requirePublishAck } from "../invites/revocation.ts";
-import type { StreamSigners } from "../runtime/auth.ts";
-import type { MaterialLedger } from "../runtime/material-ledger.ts";
-import type { Publisher } from "../runtime/publisher.ts";
-import type { ValueStream } from "../runtime/value-stream.ts";
-import type { ConcordCommunityView } from "../state/authority.ts";
 import { controlPairScope } from "../sync/historical.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import { buildChannelAccessWraps, openChannelAccess } from "./access-delivery.ts";
@@ -27,44 +22,34 @@ import type { PrivateChannelMaterialStage } from "./private-channel-host.ts";
 import { writerDeliveryCoverage } from "./writer-backstop.ts";
 import { writerPostingAllowed } from "./writer-chat.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
-import type { WriterLedgerEffects } from "./writer-ledger-effects.ts";
+import type { WriterLedger } from "./writer-ledger.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
 import { channelAccessPlane, type WriterSnapshots } from "./writer-snapshot.ts";
-import type { WriterWork } from "./writer-work.ts";
+import type { WriterOutbox, WriterRuntime, WriterWork } from "./writer-work.ts";
 
-/** Inputs and ports a {@link WriterDeliveryService} reads live. */
+/**
+ * Inputs and ports a {@link WriterDeliveryService} reads live. Delivery judges recipients by policy, snapshot and held
+ * capabilities, re-admits retained evidence through the ingest, and edits the writer ledger or rotates a channel when
+ * a policy write requires it.
+ */
 export interface WriterDeliveryServiceOptions {
-  /** The acting account's pubkey. */
-  readonly pubkey: string;
-  /** Builds and signs Access deliveries; without NIP-44 nothing is delivered. */
-  readonly signer: ISigner;
-  /** The accepted authority view. */
-  readonly view: ValueStream<Pick<ConcordCommunityView, "state">>;
-  /** Committed material. */
-  readonly ledger: Pick<MaterialLedger<PrivateChannelMaterialStage>, "current">;
-  /** The authority phase; replays run only while it is live. */
-  readonly authorityPhase: ValueStream<ConcordSyncPhase>;
-  /** Throws unless a local authority effect may run now. */
-  assertEffect(): void;
+  /** Who acts, committed material, the accepted view, the authority phase (replays run only live) and the effect gate. */
+  readonly runtime: Pick<WriterRuntime, "self" | "material" | "authority" | "authorityPhase" | "assertEffect">;
   /** Resolves once the accepted authority view matches `material`. */
   waitForAuthorityView(material: JoinMaterial): Promise<void>;
   /** The writers' shared lifecycle and budget. */
   readonly work: Pick<WriterWork, "disposed" | "sealed" | "track">;
   readonly policy: Pick<WriterPolicy, "writerPolicy">;
-  /** Held posting material and certifiers; removals forget replay proofs. */
-  readonly capabilities: Pick<WriterCapabilityStore, "postingMaterial" | "certifier" | "holdsCertifier"> & {
-    readonly removed$: Observable<string>;
-  };
   readonly snapshots: Pick<WriterSnapshots, "writerBackstopSnapshot">;
+  /** Held posting material and certifiers; removals forget replay proofs. */
+  readonly capabilities: Pick<WriterCapabilityStore, "postingMaterial" | "certifier" | "holdsCertifier" | "removed$">;
   /** Retained Access evidence and its re-admission. */
   readonly ingest: Pick<ChannelAccessIngest, "readAccessEvidence" | "applyChannelAccess">;
   /** Writer ledger editions: mint, stop and reopen. */
-  readonly effects: Pick<WriterLedgerEffects, "mint" | "stop" | "reopen">;
+  readonly ledger: Pick<WriterLedger, "mint" | "stop" | "reopen">;
   readonly channelAdministration: Pick<ChannelAdministration<PrivateChannelMaterialStage>, "rotateChannel">;
-  readonly publisher: Pick<Publisher, "sendUnchanged">;
-  readonly signers: Pick<StreamSigners, "register">;
-  /** The community transport relays deliveries are published to. */
-  relays(): string[];
+  /** Signs and sends deliveries. */
+  readonly outbox: WriterOutbox;
   /** Logs background replay failures. */
   readonly log: Debugger;
 }
@@ -90,11 +75,11 @@ export class WriterDeliveryService {
   }
 
   private get material(): JoinMaterial {
-    return this.options.ledger.current.material;
+    return this.options.runtime.material.value;
   }
 
   private get state(): CommunityState {
-    return this.options.view.value.state;
+    return this.options.runtime.authority.view$.value.state;
   }
 
   private get communityId(): string {
@@ -102,19 +87,19 @@ export class WriterDeliveryService {
   }
 
   private get pubkey(): string {
-    return this.options.pubkey;
+    return this.options.runtime.self;
   }
 
   private get signer(): ISigner {
-    return this.options.signer;
+    return this.options.outbox.signer;
   }
 
-  private get publisher(): WriterDeliveryServiceOptions["publisher"] {
-    return this.options.publisher;
+  private get publisher(): WriterOutbox["publisher"] {
+    return this.options.outbox.publisher;
   }
 
-  private get signers(): WriterDeliveryServiceOptions["signers"] {
-    return this.options.signers;
+  private get signers(): WriterOutbox["signers"] {
+    return this.options.outbox.signers;
   }
 
   private get disposed(): boolean {
@@ -126,15 +111,15 @@ export class WriterDeliveryService {
   }
 
   private authorityPhase(): ConcordSyncPhase {
-    return this.options.authorityPhase.value;
+    return this.options.runtime.authorityPhase.value;
   }
 
   private transport(): string[] {
-    return this.options.relays();
+    return this.options.outbox.relays();
   }
 
   private assertAuthorityEffect(): void {
-    this.options.assertEffect();
+    this.options.runtime.assertEffect();
   }
 
   private channelPermissions(channelId: string, member = this.pubkey): bigint | undefined {
@@ -274,9 +259,9 @@ export class WriterDeliveryService {
           !refoundAuthority(state, PERM.MANAGE_CHANNELS)(member)
         )
         : [];
-      if (restricted && (!wasRestricted || lost.length > 1)) await this.options.effects.mint(id);
-      if (restricted && active && lost.length === 1) await this.options.effects.stop(id, lost[0]);
-      if (!restricted && wasRestricted && active) await this.options.effects.reopen(id);
+      if (restricted && (!wasRestricted || lost.length > 1)) await this.options.ledger.mint(id);
+      if (restricted && active && lost.length === 1) await this.options.ledger.stop(id, lost[0]);
+      if (!restricted && wasRestricted && active) await this.options.ledger.reopen(id);
       if (restricted && active && !lost.length && wasRestricted) {
         const added = [...known].filter((member) =>
           includes(state, id, member, PERM.VIEW_CHANNEL | PERM.SEND_MESSAGES) &&
@@ -290,7 +275,7 @@ export class WriterDeliveryService {
             window?.stops.has(member) ||
             (snapshot?.members.get(member)?.wasWriter && coverage?.mintComplete && !coverage.mintWriters.has(member))
           );
-          if (fresh || !this.options.capabilities.holdsCertifier(id, active.epoch)) await this.options.effects.mint(id);
+          if (fresh || !this.options.capabilities.holdsCertifier(id, active.epoch)) await this.options.ledger.mint(id);
           else await this.redeliverChannelWriters(id, added);
         }
       }

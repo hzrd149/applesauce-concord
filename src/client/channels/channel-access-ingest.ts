@@ -21,9 +21,6 @@ import {
   rekeyLocator,
 } from "../../helpers/rekey.ts";
 import { type ControlVerification, type JoinMaterial, PERM } from "../../types.ts";
-import type { ValueStream } from "../runtime/value-stream.ts";
-import type { ConcordCommunityView } from "../state/authority.ts";
-import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import type { StoredEnvelope } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
@@ -37,34 +34,38 @@ import { writerDeliveryCoverage } from "./writer-backstop.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterPolicy } from "./writer-policy.ts";
 import { type ChannelAccessEvidence, channelAccessPlane, type WriterSnapshots } from "./writer-snapshot.ts";
-import type { WriterWork } from "./writer-work.ts";
+import type { WriterRuntime, WriterWork } from "./writer-work.ts";
 
-/** Inputs and ports a {@link ChannelAccessIngest} reads live. */
+/** The private engines a delivery is adopted into, and whether a channel is fenced from adoption. */
+export type IngestChannels = Pick<PrivateChannelHost, "get" | "adoptDeliveredKey"> & {
+  /** Whether the channel's private engine is fenced or account cleanup blocks it. */
+  fenced(channelId: string): boolean;
+};
+
+/**
+ * Inputs and ports a {@link ChannelAccessIngest} reads live. Adoption is where inbound deliveries meet everything they
+ * are judged by and land in: the posting policy and backstop snapshot, the shared evidence and capability stores, the
+ * delivery collector and the private engines.
+ */
 export interface ChannelAccessIngestOptions {
-  /** The acting account's pubkey: the only delivery recipient this ingest adopts for. */
-  readonly pubkey: string;
+  /** Who acts (the only recipient adopted for), committed material and the accepted authority view. */
+  readonly runtime: Pick<WriterRuntime, "self" | "material" | "authority">;
   /** Opens deliveries and bootstrap blobs; without NIP-44 nothing is adopted. */
   readonly signer: ISigner;
-  /** The accepted authority view. */
-  readonly view: ValueStream<Pick<ConcordCommunityView, "state">>;
-  /** Committed material. */
-  readonly material: ValueStream<JoinMaterial>;
   /** The writers' shared lifecycle, budget and cancellation. */
   readonly work: Pick<WriterWork, "disposed" | "sealed" | "size" | "track" | "coordinateSignal">;
   readonly policy: Pick<WriterPolicy, "writerPolicy">;
+  readonly snapshots: Pick<WriterSnapshots, "writerBackstopSnapshot">;
   /** Where adopted posting, certifier and history capabilities are held. */
   readonly capabilities: Pick<WriterCapabilityStore, "adoptPosting" | "adoptCertifier" | "adoptReadHistory">;
   readonly evidence: Pick<ChannelAccessEvidence, "record" | "notePriorWriters">;
-  readonly snapshots: Pick<WriterSnapshots, "writerBackstopSnapshot">;
   /** Collects a delivery with bounded signer prompts and after-await authority checks. */
   readonly channelAccess: Pick<ChannelAccess, "collectDelivery">;
-  /** Private engines adopt delivered read keys and refresh their writer chat. */
-  readonly privateChannels: Pick<PrivateChannelHost, "get" | "adoptDeliveredKey" | "fenced">;
-  readonly cleanup: Pick<AccountCleanupCoordinator, "blocked">;
+  readonly channels: IngestChannels;
   /** Held and retired public roots, for the writer read planes of rootless and retired writer windows. */
   readonly history: Pick<HistorySync, "retiredPublicRoots" | "historicalRoots">;
-  /** Opens a storage partition. */
-  partition(name: string): Promise<ConcordEnvelopePartition>;
+  /** Opens the retained Access partition. */
+  accessPartition(): Promise<ConcordEnvelopePartition>;
   /** Logs background replay failures. */
   readonly log: Debugger;
 }
@@ -90,7 +91,7 @@ export class ChannelAccessIngest {
   constructor(private readonly options: ChannelAccessIngestOptions) {}
 
   private get material(): JoinMaterial {
-    return this.options.material.value;
+    return this.options.runtime.material.value;
   }
 
   private get communityId(): string {
@@ -106,11 +107,11 @@ export class ChannelAccessIngest {
   }
 
   private channelFenced(id: string): boolean {
-    return this.options.privateChannels.fenced(id) || this.options.cleanup.blocked(this.communityId, id);
+    return this.options.channels.fenced(id);
   }
 
-  private channelPermissions(channelId: string, member = this.options.pubkey): bigint | undefined {
-    return communityChannelPermissions(this.options.view.value.state, channelId, member);
+  private channelPermissions(channelId: string, member = this.options.runtime.self): bigint | undefined {
+    return communityChannelPermissions(this.options.runtime.authority.view$.value.state, channelId, member);
   }
 
   /**
@@ -126,7 +127,7 @@ export class ChannelAccessIngest {
     address: string,
     material: JoinMaterial,
   ): Promise<StoredEnvelope[]> {
-    const partition = await this.options.partition("access");
+    const partition = await this.options.accessPartition();
     const source = readEnvelopeSource(info.type, material.root_epoch, address, info.epoch);
     const rows: StoredEnvelope[] = [];
     let cursor: string | undefined;
@@ -158,7 +159,8 @@ export class ChannelAccessIngest {
   }
 
   private async applyChannelAccessInner(info: PlaneInfo, event: NostrEvent): Promise<void> {
-    const { pubkey, signer } = this.options;
+    const { signer } = this.options;
+    const pubkey = this.options.runtime.self;
     const id = info.channelId;
     if (!id || info.epoch !== this.material.root_epoch || !signer.nip44 || this.channelFenced(id)) return;
     const plane = channelAccessPlane(this.material, id);
@@ -182,7 +184,7 @@ export class ChannelAccessIngest {
         if (!current() || source.rootEpoch !== this.material.root_epoch) {
           return;
         }
-        const state = this.options.view.value.state;
+        const state = this.options.runtime.authority.view$.value.state;
         const channel = state.channels.find((entry) => entry.channel_id === id);
         if (!channel || !sameMaterialCoordinate(material, state.material)) return;
         const ledger = state.controlVerification?.writerLedgers?.get(id);
@@ -241,7 +243,7 @@ export class ChannelAccessIngest {
     if (capability.kind === "read") {
       const current = this.material.channels.find((channel) => channel.id === id);
       if (current && current.epoch >= delivery.epoch) return;
-      await this.options.privateChannels.adoptDeliveredKey(
+      await this.options.channels.adoptDeliveredKey(
         { id, key: bytesToHex(capability.secret), epoch: delivery.epoch, name: "" },
         material,
       );
@@ -256,7 +258,7 @@ export class ChannelAccessIngest {
     } else {
       this.options.capabilities.adoptCertifier(id, delivery.epoch, capability.secret);
     }
-    this.options.privateChannels.get(id)?.refreshWriterChat();
+    this.options.channels.get(id)?.refreshWriterChat();
     this.#adopted.next(id);
   }
 
@@ -287,7 +289,8 @@ export class ChannelAccessIngest {
   }
 
   private async applyChannelBootstrapInner(info: PlaneInfo, source: string): Promise<void> {
-    const { pubkey, signer } = this.options;
+    const { signer } = this.options;
+    const pubkey = this.options.runtime.self;
     const id = info.channelId;
     const expectedEpoch = info.epoch;
     if (
@@ -297,7 +300,9 @@ export class ChannelAccessIngest {
     const initial = this.material;
     const epoch = BigInt(expectedEpoch);
     const authority = () => {
-      const descriptor = this.options.view.value.state.channels.find((channel) => channel.channel_id === id);
+      const descriptor = this.options.runtime.authority.view$.value.state.channels.find((channel) =>
+        channel.channel_id === id
+      );
       return this.material === initial && !this.disposed && !this.sealed && !this.channelFenced(id) &&
         descriptor?.private &&
         descriptor.sealedEpoch === String(expectedEpoch) &&
@@ -315,7 +320,7 @@ export class ChannelAccessIngest {
         : [];
     });
     const verified = groupRotations(parsed).filter((candidate) => {
-      const state = this.options.view.value.state;
+      const state = this.options.runtime.authority.view$.value.state;
       if (!candidate.complete || !channelRotationVac(state)(candidate.rotator, candidate.vac)) return false;
       const conversion = checkContinuity(candidate, epoch - 1n, hexToBytes(initial.community_root)).ok;
       return conversion
@@ -328,7 +333,10 @@ export class ChannelAccessIngest {
       if (!match) continue;
       try {
         const clear = await signer.nip44.decrypt(candidate.rotator, match.wrapped);
-        if (!authority() || !channelRotationVac(this.options.view.value.state)(candidate.rotator, candidate.vac)) {
+        if (
+          !authority() ||
+          !channelRotationVac(this.options.runtime.authority.view$.value.state)(candidate.rotator, candidate.vac)
+        ) {
           return;
         }
         keys.push(bytesToHex(decodeWrappedKey(base64ToBytes(clear), hexToBytes(id), epoch)));
@@ -336,7 +344,7 @@ export class ChannelAccessIngest {
     }
     const key = keys.sort()[0];
     if (key && authority()) {
-      await this.options.privateChannels.adoptDeliveredKey({ id, epoch: expectedEpoch, key, name: "" }, initial);
+      await this.options.channels.adoptDeliveredKey({ id, epoch: expectedEpoch, key, name: "" }, initial);
     }
   }
 
@@ -347,7 +355,7 @@ export class ChannelAccessIngest {
    * @returns The planes by author address.
    */
   rolesV2Planes(): Map<string, PlaneInfo> {
-    const state = this.options.view.value.state;
+    const state = this.options.runtime.authority.view$.value.state;
     const previous = this.#cachedV2Planes;
     if (previous?.state === state.controlVerification && previous?.material === this.material) return previous.planes;
     const result = new Map<string, PlaneInfo>();

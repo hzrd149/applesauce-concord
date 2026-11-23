@@ -75,22 +75,21 @@ describe("ChannelAccessIngest", () => {
     };
     const lifecycle = new CommunityLifecycle();
     const material$ = valueStream(() => current, EMPTY);
-    const work = new WriterWork({ lifecycle, material$ });
+    const view$ = valueStream(() => ({ state }), EMPTY);
+    const runtime = { self: pubkey, lifecycle, material: material$, authority: { view$, hydrated: true } };
+    const work = new WriterWork(runtime);
     const ingest = new ChannelAccessIngest({
-      pubkey,
+      runtime,
       signer: nip44 ? signer : { getPublicKey: () => signer.getPublicKey(), signEvent: neverExpected },
-      view: valueStream(() => ({ state }), EMPTY),
-      material: material$,
       work,
       policy: { writerPolicy: neverExpected },
+      snapshots: { writerBackstopSnapshot: neverExpected },
       capabilities: { adoptPosting: neverExpected, adoptCertifier: neverExpected, adoptReadHistory: neverExpected },
       evidence: new ChannelAccessEvidence(),
-      snapshots: { writerBackstopSnapshot: neverExpected },
       channelAccess: { collectDelivery: neverExpected },
-      privateChannels: { get: neverExpected, adoptDeliveredKey: neverExpected, fenced: () => false },
-      cleanup: { blocked: () => false },
+      channels: { get: neverExpected, adoptDeliveredKey: neverExpected, fenced: () => false },
       history: { retiredPublicRoots: () => [], historicalRoots: () => [] },
-      partition: neverExpected,
+      accessPartition: neverExpected,
       log: logger,
     });
     return {

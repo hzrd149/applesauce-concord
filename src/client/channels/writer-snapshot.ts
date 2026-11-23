@@ -6,7 +6,6 @@ import type { ConcordKeys } from "../../helpers/keys.ts";
 import { resolveStanding } from "../../helpers/permissions.ts";
 import type { ConcordPlaneSyncCoverage, JoinMaterial } from "../../types.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
-import type { ConcordCommunityView } from "../state/authority.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
 import { controlPairScope } from "../sync/historical.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
@@ -15,7 +14,7 @@ import type { PrivateChannelHost } from "./private-channel-host.ts";
 import { type WriterBackstopSnapshot, writerClosingStops } from "./writer-backstop.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterPolicy } from "./writer-policy.ts";
-import type { WriterWork } from "./writer-work.ts";
+import type { WriterRuntime, WriterWork } from "./writer-work.ts";
 
 /**
  * @param material The committed material.
@@ -90,14 +89,14 @@ export class ChannelAccessEvidence {
   }
 }
 
-/** Inputs a {@link WriterSnapshots} reads live. */
+/**
+ * Inputs a {@link WriterSnapshots} reads live. The snapshot assembles every fact a backstop decision rests on, so it
+ * reads the accepted coordinate, keys and coverage, membership, the posting policy, held capabilities, Access evidence
+ * and the private engines' known writer posts.
+ */
 export interface WriterSnapshotsOptions {
-  /** The acting account's pubkey. */
-  readonly pubkey: string;
-  /** The accepted authority view. */
-  readonly view: ValueStream<Pick<ConcordCommunityView, "state">>;
-  /** Committed material. */
-  readonly material: ValueStream<JoinMaterial>;
+  /** Who acts, committed material and the accepted authority view. */
+  readonly runtime: Pick<WriterRuntime, "self" | "material" | "authority">;
   /** The current composed keys. */
   keys(): ConcordKeys;
   /** Per-author current-lane sync coverage. */
@@ -123,17 +122,19 @@ export class WriterSnapshots {
   constructor(private readonly options: WriterSnapshotsOptions) {}
 
   /**
-   * Project the channel's backstop evidence, recording this member's posting eligibility as it goes.
+   * Project the channel's backstop evidence. Not a pure read: as a pre-existing side effect it records this member's
+   * posting eligibility in the capability store (first eligible sighting, cleared once ineligible).
    *
    * @param channelId The channel id.
    * @param completeRead Whether a complete authority reread just settled, standing in for current coverage.
    * @returns The snapshot, or nothing while the channel's writer policy is not judgeable at the accepted coordinate.
    */
   writerBackstopSnapshot(channelId: string, completeRead = false): WriterBackstopSnapshot | undefined {
-    const { pubkey, capabilities, evidence } = this.options;
+    const { capabilities, evidence } = this.options;
+    const pubkey = this.options.runtime.self;
     if (this.options.work.disposed || this.options.work.sealed) return;
-    const state = this.options.view.value.state;
-    const material = () => this.options.material.value;
+    const state = this.options.runtime.authority.view$.value.state;
+    const material = () => this.options.runtime.material.value;
     if (!state.everyone || !sameMaterialCoordinate(state.material, material())) return;
     const verification = state.controlVerification;
     const channel = state.channels.find((entry) => entry.channel_id === channelId);
@@ -191,6 +192,7 @@ export class WriterSnapshots {
         ...(this.options.privateChannels.get(channelId)?.knownWriterPosts() ?? []),
       ])
       : undefined;
+    // Side effect inside this projection: eligibility is recorded whenever a snapshot is taken.
     capabilities.noteEligibility(channelId, !!(members.get(pubkey)?.poster && members.get(pubkey)?.present));
     return {
       communityId: material().community_id,

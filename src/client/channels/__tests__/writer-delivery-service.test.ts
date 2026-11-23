@@ -43,28 +43,31 @@ async function fixture(owner: boolean) {
   const ledger = new MaterialLedger<PrivateChannelMaterialStage>(material, { save: neverExpected });
   const lifecycle = new CommunityLifecycle();
   const material$ = valueStream(() => ledger.current.material, EMPTY);
-  const work = new WriterWork({ lifecycle, material$ });
+  const runtime = {
+    self: pubkey,
+    lifecycle,
+    material: material$,
+    authority: { view$: valueStream(() => ({ state }), EMPTY), hydrated: true },
+    authorityPhase: valueStream((): ConcordSyncPhase => "live", EMPTY),
+    assertEffect: () => {},
+  };
+  const work = new WriterWork(runtime);
   const minted: string[] = [];
   const removed$ = new Subject<string>();
   const delivery = new WriterDeliveryService({
-    pubkey,
-    signer,
-    view: valueStream(() => ({ state }), EMPTY),
-    ledger,
-    authorityPhase: valueStream((): ConcordSyncPhase => "live", EMPTY),
-    assertEffect: () => {},
+    runtime,
     waitForAuthorityView: () => Promise.resolve(),
     work,
     policy: { writerPolicy: neverExpected },
+    snapshots: { writerBackstopSnapshot: neverExpected },
     capabilities: {
       postingMaterial: neverExpected,
       certifier: neverExpected,
       holdsCertifier: neverExpected,
       removed$,
     },
-    snapshots: { writerBackstopSnapshot: neverExpected },
     ingest: { readAccessEvidence: neverExpected, applyChannelAccess: neverExpected },
-    effects: {
+    ledger: {
       mint: (id) => {
         minted.push(id);
         return Promise.resolve();
@@ -73,9 +76,12 @@ async function fixture(owner: boolean) {
       reopen: neverExpected,
     },
     channelAdministration: { rotateChannel: neverExpected },
-    publisher: { sendUnchanged: neverExpected },
-    signers: { register: neverExpected },
-    relays: () => [],
+    outbox: {
+      signer,
+      publisher: { sendUnchanged: neverExpected },
+      signers: { register: neverExpected },
+      relays: () => [],
+    },
     log: logger,
   });
   return {

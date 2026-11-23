@@ -13,11 +13,7 @@ import {
 } from "../../helpers/keys.ts";
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import { type CommunityState, type ConcordSyncPhase, type JoinMaterial, PERM } from "../../types.ts";
-import type { CommunityRuntime } from "../runtime/community-runtime.ts";
-import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { PlaneDraft } from "../runtime/publisher.ts";
-import type { ValueStream } from "../runtime/value-stream.ts";
-import type { ConcordCommunityView } from "../state/authority.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import type { Envelope, EnvelopeSource } from "../storage/envelopes/database.ts";
@@ -26,7 +22,7 @@ import type { HistorySync } from "../sync/history-sync.ts";
 import { controlPairScope, explicitAncestors } from "../sync/historical.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { ChannelAccess, ChannelVisibilityPolicy } from "./channel-access.ts";
-import type { PrivateChannelHost, PrivateChannelMaterialStage } from "./private-channel-host.ts";
+import type { PrivateChannelHost } from "./private-channel-host.ts";
 import {
   type ChannelChatJudgment,
   type ChannelChatReadKey,
@@ -36,7 +32,7 @@ import {
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterDeliveryService } from "./writer-delivery-service.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
-import type { WriterWork } from "./writer-work.ts";
+import type { WriterRuntime, WriterWork } from "./writer-work.ts";
 
 /**
  * Proves a deletion is this member's scrub of its own historical Chat, the only Chat publication allowed after
@@ -44,30 +40,38 @@ import type { WriterWork } from "./writer-work.ts";
  */
 export type SelfDeleteProof = (info: PlaneInfo, rumor: Pick<Rumor, "kind" | "tags" | "pubkey">) => Promise<boolean>;
 
-/** Inputs and ports a {@link WriterWriteRoute} reads live. */
+/** The private engines a write is routed through, and whether a channel is fenced from reads. */
+export type RouteChannels = Pick<PrivateChannelHost, "get" | "assertPrivateWrite"> & {
+  /** Whether the channel's private engine is fenced or account cleanup blocks it. */
+  fenced(channelId: string): boolean;
+};
+
+/**
+ * Inputs and ports a {@link WriterWriteRoute} reads live. Routing a write and judging a retained read both need the
+ * accepted coordinate and gates, the posting policy and held posting material, the public and private routers, and the
+ * retirement and departure facts that bound reads.
+ */
 export interface WriterWriteRouteOptions {
-  /** The acting account's pubkey. */
-  readonly pubkey: string;
+  /**
+   * Who acts, committed material, the accepted view and its durability, the authority phase, terminal proof and the
+   * gates. The community lifecycle is read directly, not through the writers' work: sealing disposes the writers but
+   * still allows a proven self-scrub and the projection of retained reads (CORD-02 §9).
+   */
+  readonly runtime: Pick<
+    WriterRuntime,
+    | "self"
+    | "lifecycle"
+    | "material"
+    | "authority"
+    | "authorityPhase"
+    | "terminalProved"
+    | "assertActive"
+    | "assertEffect"
+  >;
   /** The current composed keys. */
   keys(): ConcordKeys;
-  /** The accepted authority view. */
-  readonly view: ValueStream<Pick<ConcordCommunityView, "state">>;
-  /** Committed material. */
-  readonly ledger: Pick<MaterialLedger<PrivateChannelMaterialStage>, "current">;
-  /** The community lifecycle; a disposed community stops publication and visibility. */
-  readonly lifecycle: CommunityRuntime["lifecycle"];
   /** The writers' shared lifecycle. */
   readonly work: Pick<WriterWork, "disposed" | "sealed">;
-  /** The authority phase; take-backs settle only while it is live. */
-  readonly authorityPhase: ValueStream<ConcordSyncPhase>;
-  /** Whether the stored terminal evidence has been checked. */
-  readonly terminalProved: ValueStream<boolean>;
-  /** Whether accepted authority is locally durable. */
-  readonly authority: { readonly hydrated: boolean };
-  /** Throws once the community is dissolved or disposed, or while authority is still synchronizing. */
-  assertActive(): void;
-  /** Throws unless a local authority effect may run now. */
-  assertEffect(): void;
   readonly policy: Pick<WriterPolicy, "writerPolicy">;
   /** Held posting material for public writer routes. */
   readonly capabilities: Pick<WriterCapabilityStore, "postingMaterial">;
@@ -75,12 +79,12 @@ export interface WriterWriteRouteOptions {
   readonly delivery: Pick<WriterDeliveryService, "replayHeldWriterDelivery">;
   /** Routes a public Chat draft to its read or writer address. */
   readonly channelAccess: Pick<ChannelAccess, "routeWrite">;
-  /** Private engines route their own Chat and resolve their own read capabilities. */
-  readonly privateChannels: Pick<PrivateChannelHost, "get" | "assertPrivateWrite" | "fenced">;
+  readonly channels: RouteChannels;
   /** Public-plane retirement cutoffs and whether a sibling Control pair is still pending. */
   readonly history: Pick<HistorySync, "channelCutoffs" | "siblingPending">;
   /** Departures and their completeness from the Guestbook projection. */
   readonly membership: Pick<MembershipProjections, "current">;
+  /** Whether account cleanup blocks the whole community's reads. */
   readonly cleanup: Pick<AccountCleanupCoordinator, "blocked">;
   /** Proves a deletion is a historical self-scrub. */
   readonly selfDeleteProof: SelfDeleteProof;
@@ -95,11 +99,11 @@ export class WriterWriteRoute {
   constructor(private readonly options: WriterWriteRouteOptions) {}
 
   private get material(): JoinMaterial {
-    return this.options.ledger.current.material;
+    return this.options.runtime.material.value;
   }
 
   private get state(): CommunityState {
-    return this.options.view.value.state;
+    return this.options.runtime.authority.view$.value.state;
   }
 
   private get communityId(): string {
@@ -107,7 +111,7 @@ export class WriterWriteRoute {
   }
 
   private get pubkey(): string {
-    return this.options.pubkey;
+    return this.options.runtime.self;
   }
 
   private get keys(): ConcordKeys {
@@ -123,19 +127,19 @@ export class WriterWriteRoute {
   }
 
   private get authorityStorageReady(): boolean {
-    return this.options.authority.hydrated;
+    return this.options.runtime.authority.hydrated;
   }
 
   private get terminalProved(): boolean {
-    return this.options.terminalProved.value;
+    return this.options.runtime.terminalProved.value;
   }
 
   private authorityPhase(): ConcordSyncPhase {
-    return this.options.authorityPhase.value;
+    return this.options.runtime.authorityPhase.value;
   }
 
   private assertAuthorityEffect(): void {
-    this.options.assertEffect();
+    this.options.runtime.assertEffect();
   }
 
   private writerPolicy(channelId: string): ChannelWriterPolicy | undefined {
@@ -155,7 +159,7 @@ export class WriterWriteRoute {
     if (!policy) return;
     const channel = this.state.channels.find(({ channel_id }) => channel_id === channelId);
     if (!channel) throw new Error("unknown channel");
-    const privateEngine = channel.private && this.options.privateChannels.get(channelId);
+    const privateEngine = channel.private && this.options.channels.get(channelId);
     if (privateEngine) {
       const route = privateEngine.routeWriterChat(draft);
       if (!route) throw new Error("private channel posting authority or writer key is unavailable");
@@ -190,7 +194,7 @@ export class WriterWriteRoute {
     channelId: string,
     rumor: PlaneDraft,
   ): Promise<{ route?: RoutedChannelChat; assertCurrent: () => void }> {
-    const { lifecycle } = this.options;
+    const { lifecycle } = this.options.runtime;
     const read = rumor.kind === 5 ? this.keys.channels.get(channelId) : undefined;
     // CORD-02 §9: proven self-scrub is the only Chat publication allowed after Dissolution.
     const selfDelete = !!read && await this.options.selfDeleteProof({
@@ -200,7 +204,7 @@ export class WriterWriteRoute {
       readAddress: read.pk,
       convKey: read.convKey,
     }, { ...rumor, pubkey: this.pubkey });
-    if (!selfDelete) this.options.assertActive();
+    if (!selfDelete) this.options.runtime.assertActive();
     const material = this.material;
     if (!selfDelete && this.state.everyone) {
       this.assertAuthorityEffect();
@@ -218,11 +222,11 @@ export class WriterWriteRoute {
         if (lifecycle.disposed) throw new Error("community disposed during publication");
         if (this.sealed && !selfDelete) throw new Error("community dissolved");
         if (!selfDelete) {
-          this.options.assertActive();
+          this.options.runtime.assertActive();
           if (this.state.everyone) this.assertAuthorityEffect();
         }
         if (this.state.channels.find((channel) => channel.channel_id === channelId)?.private !== false) {
-          this.options.privateChannels.assertPrivateWrite(channelId);
+          this.options.channels.assertPrivateWrite(channelId);
         }
         if (route) {
           const latest = this.resolveWriteRoute(channelId, draft());
@@ -273,7 +277,7 @@ export class WriterWriteRoute {
     });
     if (!material) return;
     if (envelope.partition.startsWith("channel:")) {
-      const resolved = this.options.privateChannels.get(envelope.plane.channelId)?.readCapability(source);
+      const resolved = this.options.channels.get(envelope.plane.channelId)?.readCapability(source);
       if (resolved) return resolved;
       const archived = privateHistoryPlanes(this.material).get(address);
       if (archived?.epoch === epoch && archived.channelId === envelope.plane.channelId) {
@@ -309,7 +313,7 @@ export class WriterWriteRoute {
   visibilityPolicy(channelId: string): ChannelVisibilityPolicy | undefined {
     const state = this.state;
     // CORD-02 §9: sealing stops effects, not projection of retained reads or a proven self-scrub.
-    if (this.options.lifecycle.disposed || this.options.cleanup.blocked(this.communityId)) return;
+    if (this.options.runtime.lifecycle.disposed || this.options.cleanup.blocked(this.communityId)) return;
     const legacy = !state.everyone;
     const policy = this.writerPolicy(channelId);
     const judgment: ChannelChatJudgment = policy?.judgment ?? {
@@ -342,8 +346,7 @@ export class WriterWriteRoute {
       departures,
       acceptsSource: (row, source) => {
         if (
-          row.partition.startsWith("channel:") && (this.options.privateChannels.fenced(channelId) ||
-            this.options.cleanup.blocked(this.communityId, channelId))
+          row.partition.startsWith("channel:") && this.options.channels.fenced(channelId)
         ) return false;
         const channel = state.channels.find(({ channel_id }) => channel_id === channelId);
         if (channel?.deleted) return false;
