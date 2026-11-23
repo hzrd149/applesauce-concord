@@ -131,7 +131,17 @@ import { banlistControlEvidence, CommunityBanlist } from "./administration/banli
 import { RefoundingActivity } from "./administration/refounding-activity.ts";
 import { PrivateChannelHost } from "./channels/private-channel-host.ts";
 import { ChannelAdmissions } from "./channels/channel-admissions.ts";
-import { CommunityWriters } from "./channels/community-writers.ts";
+import { openChannelAccess } from "./channels/access-delivery.ts";
+import { ChannelAccessIngest } from "./channels/channel-access-ingest.ts";
+import { WriterBackstopService } from "./channels/writer-backstop-service.ts";
+import { WriterDeliveryService } from "./channels/writer-delivery-service.ts";
+import { WriterLedger, type WriterLedgerOutbox } from "./channels/writer-ledger.ts";
+import { ChannelAccessEvidence, channelAccessPlane, WriterSnapshots } from "./channels/writer-snapshot.ts";
+import { WriterWork } from "./channels/writer-work.ts";
+import { WriterWriteRoute } from "./channels/writer-write-route.ts";
+import { WriterEvidenceReread } from "./sync/writer-evidence-reread.ts";
+import { WriterCapabilityStore } from "./channels/writer-capabilities.ts";
+import { WriterPolicy } from "./channels/writer-policy.ts";
 import { ChannelAccess } from "./channels/channel-access.ts";
 import { type ChannelTimelineSource, EnvelopeChannelTimeline } from "./channels/envelope-timeline.ts";
 import {
@@ -359,7 +369,15 @@ export class ConcordCommunity {
   private readonly privateChannelHost: PrivateChannelHost;
   /** Public and private channel admissions on one synchronous stream; pins and membership subscribe to it. */
   private readonly channelAdmissions: ChannelAdmissions;
-  private readonly writers: CommunityWriters;
+  /** The writer parts' shared cancellation, in-flight budget, drain and teardown. */
+  private readonly writerWork: WriterWork;
+  private readonly writerIngest: ChannelAccessIngest;
+  private readonly writerDelivery: WriterDeliveryService;
+  private readonly writeRoute: WriterWriteRoute;
+  private readonly writerLedger: WriterLedger;
+  private readonly writerBackstop: WriterBackstopService;
+  /** Roles v2 posting judgment per channel, read by the writers, private engines and Chat moderation. */
+  private readonly postingPolicy: WriterPolicy;
   /** The working and settled Control verification, and any floors restored from a saved split-branch one. */
   private readonly floors: ControlFloorTracker;
   private readonly epoch: BehaviorSubject<number>;
@@ -856,6 +874,45 @@ export class ConcordCommunity {
         takeUntil(this.disposed$),
         shareReplay({ bufferSize: 1, refCount: true }),
       );
+      // Writer capabilities and posting policy come first: private engines read both, and channel access, the
+      // private engines and the community writers all share them.
+      const writerCapabilities = new WriterCapabilityStore();
+      const postingPolicy = this.postingPolicy = new WriterPolicy({
+        view: this.authority.view$,
+        material: this.material$,
+        membership: this.membership,
+      });
+      // Channel access judges rows by read capabilities and visibility the writers' write route resolves through the
+      // private engines, which admit through this access service in turn (genuine cycle): `this.writeRoute` and
+      // `this.pinning` are read late, only once admission runs after construction. Built before the host so the host
+      // takes it directly.
+      const channelAccess = this.channelAccess = new ChannelAccess({
+        database: this.envelopeDatabase,
+        viewer: this.pubkey,
+        proveRetainedPinScrub: (row, source) => {
+          const read = this.writeRoute.channelReadCapability(row, source);
+          return read && row.plane.channelId
+            ? this.pinning.isHistoricalSelfDelete({
+              type: "channel",
+              channelId: row.plane.channelId,
+              readAddress: read.address,
+              epoch: read.epoch,
+              convKey: read.convKey,
+              beforeMs: read.beforeMs,
+            }, row.rumor)
+            : Promise.resolve(false);
+        },
+        policy: (channel) => this.writeRoute.visibilityPolicy(channel),
+        readKey: (row, source) => this.writeRoute.channelReadCapability(row, source),
+        relayUrls: () => this.transport(),
+        reread: (relay, filter) =>
+          this.pool.relay(relay).subscription(filter, {
+            waitForAuth: true,
+            onAuthRequired: this.signers.onAuthRequired,
+          }),
+        evictionLeases: () => [...this.channelLeases.values()].map(({ lease }) => lease),
+        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
+      });
       const privateChannelHost = this.privateChannelHost = new PrivateChannelHost({
         pubkey: this.pubkey,
         pool: this.pool,
@@ -874,9 +931,7 @@ export class ConcordCommunity {
         writeProofs: new PrivateWriteProofIndex(this.storage),
         diagnostics: this.diagnostics,
         signals: this.signals,
-        // Late-bound (genuine cycle until T11's WriterCapabilityStore): the writers read private engines back through
-        // this host. Like `storageEffects.removed` below, only reached once channels open after construction.
-        writers: { forPrivateChannel: (id) => this.writers.forPrivateChannel(id) },
+        writerChat: { policy: postingPolicy, capabilities: writerCapabilities, scopedAccess: channelAccess },
         installMaterial: (material, install) => {
           this.keyCache.advance(material, this.state$.value.channels);
           install();
@@ -887,7 +942,7 @@ export class ConcordCommunity {
           // Late-bound: media access is built next, over this host's private-era retention.
           fence: (id) => this.mediaAccess.fence(id),
           removed: (id) => {
-            this.writers.removePrivateCapabilities(id);
+            writerCapabilities.removePrivateCapabilities(id);
             this.mediaAccess.forget(id);
             this.channelLeases.delete(`channel:${id}`);
             this.authorityPartitions.delete(`channel:${id}`);
@@ -951,9 +1006,10 @@ export class ConcordCommunity {
             requiredAckStage: stage ?? "invite registry unregister",
           });
         },
-        // Late-bound (genuine cycle): a policy write reconciles channel access through the writers, and the writers
-        // publish their ledgers through this edition writer. Awaited after publication, never during construction.
-        reconcileAccess: (before) => this.writers.reconcileChannelAccess(before),
+        // Late-bound (genuine cycle): a policy write reconciles channel access through the writers' delivery service,
+        // whose ledger effects publish through this edition writer. Awaited after publication, never during
+        // construction.
+        reconcileAccess: (before) => this.writerDelivery.reconcileChannelAccess(before),
       };
       const editions = this.editions = new ControlEditionWriter(editionOptions);
       const controlPorts: ControlOperationPorts = {
@@ -1038,7 +1094,7 @@ export class ConcordCommunity {
         hooks: {
           // Late-bound to keep subscription order: the Banlist (built next) needs this initiator and must subscribe
           // before Pins, which the writers need. Only a running Refounding calls it.
-          finishWriter: (channel, assertCurrent) => this.writers.finishRootWriter(channel, assertCurrent),
+          finishWriter: (channel, assertCurrent) => this.writerLedger.finishRootWriter(channel, assertCurrent),
           ingestRepair: (id, wrap) => this.privateChannelHost.get(id)?.ingest(wrap),
           retainSnapshot: async (material, wraps) => {
             const current = () => this.lifecycle.active && sameMaterialCoordinate(material, this.material);
@@ -1157,69 +1213,130 @@ export class ConcordCommunity {
         authorityMaterial: () => privateChannelHost.authorityMaterial(),
         scheduler: sharedSyncScheduler(this.eventStore),
       });
-      // The writers own the read capabilities and visibility policy channel access judges by, and take this access
-      // service in turn (genuine cycle until T11 extracts ChannelAccessIngest): these callbacks read `this.writers`
-      // late, only once admission runs after construction.
-      const channelAccess = this.channelAccess = new ChannelAccess({
-        database: this.envelopeDatabase,
-        viewer: this.pubkey,
-        proveRetainedPinScrub: (row, source) => {
-          const read = this.writers.channelReadCapability(row, source);
-          return read && row.plane.channelId
-            ? pinning.isHistoricalSelfDelete({
-              type: "channel",
-              channelId: row.plane.channelId,
-              readAddress: read.address,
-              epoch: read.epoch,
-              convKey: read.convKey,
-              beforeMs: read.beforeMs,
-            }, row.rumor)
-            : Promise.resolve(false);
-        },
-        policy: (channel) => this.writers.visibilityPolicy(channel),
-        readKey: (row, source) => this.writers.channelReadCapability(row, source),
-        relayUrls: () => this.transport(),
-        reread: (relay, filter) =>
-          this.pool.relay(relay).subscription(filter, {
-            waitForAuth: true,
-            onAuthRequired: this.signers.onAuthRequired,
-          }),
-        evictionLeases: () => [...this.channelLeases.values()].map(({ lease }) => lease),
-        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
-      });
-      const writers = this.writers = new CommunityWriters({
-        pubkey: this.pubkey,
+      // The writer parts share one WriterWork: its cancellation, in-flight budget and drain, and the teardown of each
+      // part it owns, in the order they are built below.
+      const writerWork = this.writerWork = new WriterWork(this.runtime);
+      const accessEvidence = new ChannelAccessEvidence();
+      const writerChannels = {
+        get: (id: string) => this.privateChannelHost.get(id),
+        fenced: (id: string) =>
+          this.privateChannelHost.fenced(id) || this.cleanupCoordinator.blocked(this.material.community_id, id),
+      };
+      const writerOutbox: WriterLedgerOutbox = {
         signer: this.signer,
-        eventStore: this.eventStore,
-        storage: this.storage,
-        diagnostics: this.diagnostics,
-        syncLog: this.syncLog,
-        signers: this.signers,
         publisher: this.publisher,
-        ledger: this.ledger,
-        membership: this.membership,
-        history,
-        cleanup: this.cleanupCoordinator,
-        channelAccess,
-        // Built above; only the host -> writers direction (`forPrivateChannel`) stays late-bound.
-        privateChannels: this.privateChannelHost,
-        editions,
-        channelAdministration,
-        pins: pinning,
+        signers: this.signers,
+        relays: () => this.transport(),
+        echo: (wrap, relays) => this.onWrap(wrap, relays, true),
+      };
+      // Sync phase, authority readiness or data coverage moved.
+      const writerChanges$ = combineLatest([this.phase$, this.authoritative$, this.syncCoverage$]);
+      const snapshots = new WriterSnapshots({
+        runtime: this.runtime,
         keys: () => this.keys,
-        partition: (name) => this.partition(name),
-        transport: {
-          urls: () => this.transport(),
-          sync: this.syncTransport,
-          material$: this.material$,
-          coverage: this.syncCoverage$,
+        coverage: this.syncCoverage$,
+        membership: this.membership,
+        work: writerWork,
+        policy: postingPolicy,
+        capabilities: writerCapabilities,
+        evidence: accessEvidence,
+        privateChannels: this.privateChannelHost,
+      });
+      const ingest = this.writerIngest = new ChannelAccessIngest({
+        runtime: this.runtime,
+        signer: this.signer,
+        work: writerWork,
+        policy: postingPolicy,
+        snapshots,
+        capabilities: writerCapabilities,
+        evidence: accessEvidence,
+        channelAccess,
+        channels: {
+          ...writerChannels,
+          adoptDeliveredKey: (key, branch) => this.privateChannelHost.adoptDeliveredKey(key, branch),
+        },
+        history,
+        accessPartition: () => this.partition("access"),
+        log: this.syncLog,
+      });
+      const reread = new WriterEvidenceReread({
+        source: { scheduler: sharedSyncScheduler(this.eventStore), sync: this.syncTransport, wraps: this.eventStore },
+        ingress: {
           retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
           route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
-          echo: (wrap, relays) => this.onWrap(wrap, relays, true),
         },
         runtime: this.runtime,
+        work: writerWork,
+        evidence: {
+          planes: () => ingest.rolesV2Planes(),
+          open: (wrap, channelId) => openChannelAccess(wrap, channelAccessPlane(this.material, channelId)),
+          record: (opened) => accessEvidence.record(opened.accessAddress, opened.delivery),
+          snapshot: (id) => snapshots.writerBackstopSnapshot(id, true),
+        },
+        keys: () => this.keys,
+        changes$: writerChanges$,
         waitForAuthorityView: (material) => this.waitForAuthorityView(material),
       });
+      const writerLedger = this.writerLedger = new WriterLedger({
+        runtime: this.runtime,
+        keys: () => this.keys,
+        membership: this.membership,
+        changes$: writerChanges$,
+        work: writerWork,
+        snapshots,
+        reread,
+        editions,
+        outbox: writerOutbox,
+        partition: (name) => this.partition(name),
+      });
+      const delivery = this.writerDelivery = new WriterDeliveryService({
+        runtime: this.runtime,
+        waitForAuthorityView: (material) => this.waitForAuthorityView(material),
+        work: writerWork,
+        policy: postingPolicy,
+        snapshots,
+        capabilities: writerCapabilities,
+        ingest,
+        ledger: writerLedger,
+        channelAdministration,
+        outbox: writerOutbox,
+        log: this.syncLog,
+      });
+      const writeRoute = this.writeRoute = new WriterWriteRoute({
+        runtime: this.runtime,
+        keys: () => this.keys,
+        work: writerWork,
+        policy: postingPolicy,
+        capabilities: writerCapabilities,
+        delivery,
+        channelAccess,
+        channels: {
+          ...writerChannels,
+          assertPrivateWrite: (id) => this.privateChannelHost.assertPrivateWrite(id),
+        },
+        history,
+        membership: this.membership,
+        cleanup: this.cleanupCoordinator,
+        selfDeleteProof: (info, rumor) => pinning.isHistoricalSelfDelete(info, rumor),
+      });
+      this.writerBackstop = new WriterBackstopService({
+        runtime: this.runtime,
+        policy: postingPolicy,
+        snapshots,
+        reread,
+        delivery,
+        ledger: writerLedger,
+        events: { adopted$: ingest.adopted$, removed$: writerCapabilities.removed$ },
+        backstop: {
+          storage: this.storage,
+          onError: (key, error) => this.diagnostics.report({ stage: "channel-grant-publish", key, error }),
+        },
+      });
+      // After cancelling the shared work, parts tear down in the order the writers always did: delivery, ledger
+      // effects, then the backstop.
+      writerWork.own(delivery);
+      writerWork.own(writerLedger);
+      writerWork.own(this.writerBackstop);
       this.inviteService = new InviteService({
         actor: this.pubkey,
         signer: this.signer,
@@ -1236,7 +1353,7 @@ export class ConcordCommunity {
         channels: {
           assertPrivateWrite: (id) => this.assertPrivateWrite(id),
           rotateChannel: (id, opts) => channelAdministration.rotateChannel(id, opts),
-          deliverRead: (id, key, members, check) => writers.deliverChannelRead(id, key, members, check),
+          deliverRead: (id, key, members, check) => delivery.deliverChannelRead(id, key, members, check),
         },
         publisher: this.publisher,
         relay: this.pool,
@@ -1260,7 +1377,7 @@ export class ConcordCommunity {
         messaging: this.messaging,
         canPublishNotice: (id, draft) => {
           try {
-            return writers.resolveWriteRoute(id, draft) !== undefined;
+            return writeRoute.resolveWriteRoute(id, draft) !== undefined;
           } catch {
             return false;
           }
@@ -1672,10 +1789,10 @@ export class ConcordCommunity {
     this.rotation.notify();
     void this.history.replayLocalPredecessor().catch((cause) => this.failMaterialTransition(cause));
     for (const { channel_id } of this.state$.value.channels) {
-      this.writers.notifyWriterBackstop(channel_id);
-      this.writers.replayHeldWriterDelivery(channel_id);
+      this.writerBackstop.notifyWriterBackstop(channel_id);
+      this.writerDelivery.replayHeldWriterDelivery(channel_id);
     }
-    this.writers.replayHeldBootstraps();
+    this.writerIngest.replayHeldBootstraps();
     this.history.start();
     this.membershipHydrator.refreshArchives();
     this.log("current authority ready tip_epoch=%d", this.material.root_epoch);
@@ -1702,7 +1819,7 @@ export class ConcordCommunity {
       current?.type === "guestbook" &&
       explicitAncestors(this.material).some((material) => deriveBaseKeys(material).guestbook.pk === author)
     ) return current;
-    return this.writers.rolesV2Planes().get(author) ?? this.history.historicalChannelPlanes().get(author) ??
+    return this.writerIngest.rolesV2Planes().get(author) ?? this.history.historicalChannelPlanes().get(author) ??
       (current?.type === "channel" || current?.type === "guestbook" ? undefined : current);
   }
 
@@ -1858,7 +1975,7 @@ export class ConcordCommunity {
     own("ledger", { dispose: () => this.ledger.dispose() });
     own("ingress", { dispose: () => this.ingress.dispose() });
     own("signals", { seal: () => this.signals.dispose(), dispose: () => this.signals.dispose() });
-    own("writers", { seal: () => this.writers.dispose(), dispose: () => this.writers.dispose() });
+    own("writers", { seal: () => this.writerWork.dispose(), dispose: () => this.writerWork.dispose() });
     own("authority", { seal: () => this.authority.seal(), dispose: () => this.authority.dispose() });
     own("terminal-proof", { dispose: () => this.terminalProof.complete() });
     own("envelopes", { dispose: () => this.envelopes.dispose() });
@@ -1966,7 +2083,7 @@ export class ConcordCommunity {
       track("restored-control", Promise.resolve(this.floors.work)),
       track("data-sync", this.dataSync.drain()),
       track("receive", this.liveReceive.drain()),
-      track("community-writers", this.writers.drain()),
+      track("community-writers", this.writerWork.drain()),
       track("private-channel-host", this.privateChannelHost.drain()),
       track("route-writes", drainSet(this.pendingRouteWrites)),
       track("channel-access", this.channelAccess.drain()),
@@ -2132,7 +2249,7 @@ export class ConcordCommunity {
             read: (query, current) => this.channelAccess.readWindow(channelId, partition.lease, query, current),
             retained: (ids, origin) => this.retainedChannelTargets(channelId, partition, ids, origin),
             editProof: ({ envelope, source }) => {
-              const read = this.writers.channelReadCapability(envelope, source);
+              const read = this.writeRoute.channelReadCapability(envelope, source);
               return read ? createPinProof(envelope.seal, read.convKey) : undefined;
             },
           };
@@ -2177,7 +2294,7 @@ export class ConcordCommunity {
       const page = await partition.envelopesOf(id, { limit: 32 });
       const accepted = page.rows.find((row) =>
         row.plane.channelId === channelId && row.sources.some((source) => {
-          const read = this.writers.channelReadCapability(row, source);
+          const read = this.writeRoute.channelReadCapability(row, source);
           if (
             origin && (!read || read.epoch !== origin.epoch ||
               (origin.readAddress !== undefined && read.address !== origin.readAddress) ||
@@ -2228,7 +2345,7 @@ export class ConcordCommunity {
     settledEvidence$.subscribe(() => {
       this.refreshWriterTakeBack();
       for (const channel of this.authority.current.state.channels) {
-        this.writers.notifyWriterBackstop(channel.channel_id);
+        this.writerBackstop.notifyWriterBackstop(channel.channel_id);
       }
     });
     let previousSigning = Boolean(this.authority.current.baseKeys.control.signing);
@@ -2250,10 +2367,10 @@ export class ConcordCommunity {
       const live = this.authorityPhase() === "live";
       for (const channel of state.channels) {
         if (!channel.private) this.refreshChannelRetention(channel.channel_id);
-        this.writers.notifyWriterBackstop(channel.channel_id);
-        if (live) this.writers.replayHeldWriterDelivery(channel.channel_id);
+        this.writerBackstop.notifyWriterBackstop(channel.channel_id);
+        if (live) this.writerDelivery.replayHeldWriterDelivery(channel.channel_id);
       }
-      if (live) this.writers.replayHeldBootstraps();
+      if (live) this.writerIngest.replayHeldBootstraps();
     });
     merge(projection$, evidence$.pipe(map(() => this.authority.current.state))).subscribe((state) => {
       this.currentSync.observeProjection(Boolean(state.metadata || state.channels.length));
@@ -2299,7 +2416,7 @@ export class ConcordCommunity {
     if (plane?.type === "control" && author !== this.keys.control.pk) return;
     if (plane?.type === "guestbook" && author !== this.keys.guestbook.pk) return;
     return (plane?.type === "channel" ? this.dataPlane(author) : plane) ??
-      this.writers.rolesV2Planes().get(author) ??
+      this.writerIngest.rolesV2Planes().get(author) ??
       this.history.historicalChannelPlanes().get(author) ??
       this.rotation.keys().flatMap((keys) => [...keys.planes])
         .find(([pk, info]) => pk === author && info.type === "rekey")?.[1] ??
@@ -2323,7 +2440,7 @@ export class ConcordCommunity {
         time !== undefined && time >= active.from && time < active.until
       )
     ) return "timeout";
-    const ledger = this.writers.writerPolicy(channelId)?.ledger;
+    const ledger = this.postingPolicy.writerPolicy(channelId)?.ledger;
     if (
       ledger === undefined &&
       ((communityChannelPermissions(state, channelId, message.pubkey) ?? 0n) & PERM.SEND_MESSAGES) === 0n
@@ -2363,7 +2480,7 @@ export class ConcordCommunity {
 
   /** Mint a restricted writer epoch and send verified writer access deliveries. */
   mintChannelWriters(channelId: string): Promise<void> {
-    return this.writers.mintChannelWriters(channelId);
+    return this.writerLedger.mint(channelId);
   }
 
   private async waitForAuthorityView(material: JoinMaterial): Promise<void> {
@@ -2439,8 +2556,8 @@ export class ConcordCommunity {
       if (info.type === "channel") return await this.admitChannelEnvelope(wire, info, relays);
       if (!await this.retainAuthorityEnvelope(wire, info, relays)) return "rejected" as const;
       if (this.lifecycle.disposed) return "unclassified" as const;
-      if (info.type === "channel-access") await this.writers.applyChannelAccess(info, wire);
-      else if (info.type === "channel-bootstrap") await this.writers.applyChannelBootstrap(info, wire.pubkey);
+      if (info.type === "channel-access") await this.writerIngest.applyChannelAccess(info, wire);
+      else if (info.type === "channel-bootstrap") await this.writerIngest.applyChannelBootstrap(info, wire.pubkey);
       else if (info.type === "rekey") {
         if (this.currentSync.authorityPending) this.currentSync.observeRekey(decoded);
         if (this.authorityPhase() === "live" || this.currentSync.predecessors.has(decoded.wrapAuthor ?? "")) {
@@ -2788,7 +2905,7 @@ export class ConcordCommunity {
         ...this.rotation.keys().map((keys) => keys.nextBaseRekey.key.pk),
         ...(this.historySync === "off" ? [] : this.history.deepRekeyKeys().map((keys) => keys.nextBaseRekey.key.pk)),
         ...this.publicChannelKeys().map((k) => k.pk),
-        ...this.writers.rolesV2Planes().keys(),
+        ...this.writerIngest.rolesV2Planes().keys(),
       ]),
     ];
   }
@@ -2822,7 +2939,7 @@ export class ConcordCommunity {
           )
         )
         : [],
-      ...[...this.writers.rolesV2Planes().values()].flatMap((plane) =>
+      ...[...this.writerIngest.rolesV2Planes().values()].flatMap((plane) =>
         plane.type === "channel-bootstrap" && plane.channelId && plane.epoch
           ? [channelRekeyGroupKey(hexToBytes(this.material.community_root), hexToBytes(plane.channelId), plane.epoch)]
           : []
@@ -2833,7 +2950,7 @@ export class ConcordCommunity {
       const plane = this.keys.planes.get(key.pk);
       if (plane) data.set(key.pk, plane);
     }
-    for (const [author, info] of this.writers.rolesV2Planes()) data.set(author, info);
+    for (const [author, info] of this.writerIngest.rolesV2Planes()) data.set(author, info);
     const control = this.keys.planes.get(this.keys.control.pk);
     if (control && this.state$.value.everyone && this.authorityPhase() === "live") {
       data.set(this.keys.control.pk, { ...control, epoch: this.material.root_epoch });
@@ -2862,7 +2979,7 @@ export class ConcordCommunity {
   private publishCoverage(): void {
     this.membershipHydrator.publishCoverage();
     if (this.state$.value.everyone) {
-      for (const channel of this.state$.value.channels) this.writers.notifyWriterBackstop(channel.channel_id);
+      for (const channel of this.state$.value.channels) this.writerBackstop.notifyWriterBackstop(channel.channel_id);
     }
   }
 
@@ -3216,7 +3333,7 @@ export class ConcordCommunity {
     rumor: PlaneDraft,
   ): Promise<{ route?: RoutedChannelChat; assertCurrent: () => void }> {
     await this.terminalReady;
-    if (target.plane === "channel") return await this.writers.prepareWrite(target.channelId, rumor);
+    if (target.plane === "channel") return await this.writeRoute.prepareWrite(target.channelId, rumor);
     if (target.plane === "control") {
       // Provisional Roles v2 evidence must fail closed, not park the operation
       // behind an in-flight Control write. Legacy genesis can await hydration.

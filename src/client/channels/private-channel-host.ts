@@ -56,6 +56,8 @@ import {
 import { moderationAuthority } from "./messaging.ts";
 import type { ChannelAdmission } from "./channel-admissions.ts";
 import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
+import type { WriterCapabilityStore } from "./writer-capabilities.ts";
+import type { WriterPolicy } from "./writer-policy.ts";
 
 /** A private capability commit couples the child effect to the owning ledger's synchronous install. */
 export interface PrivateChannelMaterialStage {
@@ -136,7 +138,12 @@ interface PrivateChannelHostOptions {
   writeProofs: Pick<PrivateWriteProofIndex, "load" | "save">;
   diagnostics: Pick<DiagnosticsSink, "report">;
   signals: ChannelEphemerals;
-  writers: { forPrivateChannel(id: string): PrivateChannelWriterChat };
+  /** Posting policy, delivered writer capabilities and scoped admission every private engine's writer chat reads. */
+  writerChat: {
+    policy: Pick<WriterPolicy, "writerPolicy">;
+    capabilities: Pick<WriterCapabilityStore, "postingMaterial" | "readHistory">;
+    scopedAccess: PrivateChannelWriterChat["scopedAccess"];
+  };
   /** Update shared derived state around the coupled child effect, without another material mutation. */
   installMaterial(material: JoinMaterial, install: () => void): void;
   storageEffects: {
@@ -349,7 +356,7 @@ export class PrivateChannelHost {
           validate: () => this.#engines.get(id) === engine && !this.#blocked(id) && guards.validate(),
           install: () => guards.install(),
         }),
-      writerChat: this.options.writers.forPrivateChannel(id),
+      writerChat: this.#writerChat(id),
     });
     this.#engines.set(id, engine);
     this.#engineSubs.set(
@@ -371,6 +378,16 @@ export class PrivateChannelHost {
    * sync phase or authority readiness moves; `.value` always reads the current material. Predicates are rebuilt only
    * when their inputs change, so a snapshot is stable between changes.
    */
+  #writerChat(id: string): PrivateChannelWriterChat {
+    const { policy, capabilities, scopedAccess } = this.options.writerChat;
+    return {
+      policy: () => policy.writerPolicy(id),
+      postingMaterial: (epoch) => capabilities.postingMaterial(id, epoch),
+      readHistory: () => capabilities.readHistory(id),
+      scopedAccess,
+    };
+  }
+
   #authorityFor(id: string): ValueStream<PrivateChannelAuthority> {
     const authority = this.#authority;
     const { pubkey } = this.options;
