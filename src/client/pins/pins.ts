@@ -4,7 +4,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { Rumor } from "applesauce-core/helpers/event";
-import { distinctUntilChanged, map, of, switchMap } from "rxjs";
+import { distinctUntilChanged, filter, map, of, startWith, Subject, switchMap } from "rxjs";
 import type { Observable, Subscription } from "rxjs";
 
 import { isAuthorDeleted } from "../../helpers/author-deletion.ts";
@@ -169,6 +169,8 @@ export class CommunityPins {
   private readonly locators = new Map<string, string>();
   private readonly maintainer?: PinMaintainer;
   private readonly retirements?: Subscription;
+  /** Channels whose source retirement the maintainer was just told about, so their inputs are re-read after it. */
+  private readonly retired$ = new Subject<string>();
 
   constructor(private readonly host: CommunityPinsOptions) {
     if (!host.upkeep) return;
@@ -199,9 +201,10 @@ export class CommunityPins {
     });
     // Chat-derived evidence past a retired source's cutoff stops counting at once; Control Pin List proofs remain
     // independent (CORD-04 §7, CORD-06 §3).
-    this.retirements = host.sourceRetirements$.subscribe(({ channelId, source, cutoff }) =>
-      maintainer.invalidateChannelInputSource(channelId, source, cutoff)
-    );
+    this.retirements = host.sourceRetirements$.subscribe(({ channelId, source, cutoff }) => {
+      maintainer.invalidateChannelInputSource(channelId, source, cutoff);
+      this.retired$.next(channelId);
+    });
   }
 
   private locator(channelId: string): string {
@@ -335,9 +338,13 @@ export class CommunityPins {
 
   private pinEffects$(channelId: string, list: PinListRead): Observable<ChannelEffects> {
     const { ids, edits } = this.pinTargets(channelId, list);
-    return ids.length
-      ? this.host.channels.forChannel(channelId).effects$(ids, edits)
-      : of({ rumors: [], complete: true });
+    if (ids.length) return this.host.channels.forChannel(channelId).effects$(ids, edits);
+    // Nothing to read, but a retirement still waits for fresh inputs: answer each one after the invalidation.
+    return this.retired$.pipe(
+      filter((id) => id === channelId),
+      startWith(channelId),
+      map((): ChannelEffects => ({ rumors: [], complete: true })),
+    );
   }
 
   private canPin(): boolean {
@@ -557,6 +564,7 @@ export class CommunityPins {
   /** Stop upkeep and release the verification cache. */
   dispose(): void {
     this.retirements?.unsubscribe();
+    this.retired$.complete();
     this.maintainer?.dispose();
     this.cache.clear();
   }
