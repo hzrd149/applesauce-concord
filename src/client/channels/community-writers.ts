@@ -13,7 +13,7 @@ import {
   map,
   merge,
   type Observable,
-  type Subscription,
+  Subscription,
   takeUntil,
   timeout,
 } from "rxjs";
@@ -24,7 +24,6 @@ import { canonicalJson } from "../../helpers/community-list.ts";
 import {
   channelAccessGroupKey,
   channelGroupKey,
-  channelRekeyGroupKey,
   controlKeyFor,
   writerGroupKey,
   writersLocator,
@@ -37,29 +36,13 @@ import {
   type PlaneInfo,
   privateHistoryPlanes,
 } from "../../helpers/keys.ts";
-import {
-  channelRotationAuthority,
-  channelRotationVac,
-  communityChannelPermissions,
-  refoundAuthority,
-  resolveStanding,
-} from "../../helpers/permissions.ts";
-import {
-  base64ToBytes,
-  checkContinuity,
-  decodeWrappedKey,
-  findBlob,
-  groupRotations,
-  parseRekeyResult,
-  rekeyLocator,
-} from "../../helpers/rekey.ts";
+import { communityChannelPermissions, refoundAuthority } from "../../helpers/permissions.ts";
 import { signWriterCertificate } from "../../helpers/writers.ts";
 import {
   type ChannelKey,
   type CommunityState,
   type ConcordPlaneSyncCoverage,
   type ConcordSyncPhase,
-  type ControlVerification,
   type JoinMaterial,
   PERM,
   VSK,
@@ -76,15 +59,13 @@ import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { PlaneDraft, Publisher } from "../runtime/publisher.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
-import type { Envelope, EnvelopeRelay, EnvelopeSource, StoredEnvelope } from "../storage/envelopes/database.ts";
+import type { Envelope, EnvelopeRelay, EnvelopeSource } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
 import { sharedSyncScheduler } from "../sync/budget.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import type { HistorySync } from "../sync/history-sync.ts";
 import { controlPairScope, explicitAncestors } from "../sync/historical.ts";
-import { createReceiveDecoder } from "../sync/receive.ts";
-import { coordinateSignal } from "../sync/coordinate-signal.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { SyncRead } from "../sync/context.ts";
 import type { StreamRouteOutcome } from "../sync/sync-stream.ts";
@@ -96,7 +77,6 @@ import {
   type WriterBackstopAction,
   WriterBackstopCoordinator,
   type WriterBackstopSnapshot,
-  writerClosingStops,
   writerDeliveryCoverage,
 } from "./writer-backstop.ts";
 import {
@@ -108,6 +88,9 @@ import {
 } from "./writer-chat.ts";
 import { WriterLedgerEffects, type WriterLedgerEffectSnapshot } from "./writer-ledger-effects.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
+import { ChannelAccessIngest } from "./channel-access-ingest.ts";
+import { ChannelAccessEvidence, channelAccessPlane, WriterSnapshots } from "./writer-snapshot.ts";
+import { WriterWork } from "./writer-work.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
 
 interface WriterTransport {
@@ -173,37 +156,62 @@ export class CommunityWriters {
   private readonly writerLedgerEffects: WriterLedgerEffects;
   private readonly writerBackstop: WriterBackstopCoordinator;
   private readonly writerBackstopNotice = new Map<string, string>();
-  private readonly channelAccessEvidence = new Map<string, Map<string, ChannelDelivery>>();
-  private readonly bootstrapReplays = new Map<string, Promise<void>>();
-  private readonly truncatedChannelAccess = new Set<string>();
-  private readonly priorWriterEvidence = new Map<string, Set<string>>();
   private readonly writerDeliveryReplays = new Map<string, Promise<void>>();
   private readonly writerDeliveryReplayProofs = new Map<string, string>();
-  private readonly pending = new Set<Promise<unknown>>();
-  private readonly cancelled = new AbortController();
   /** Sync phase, authority readiness or data coverage moved. */
   private readonly changes$: Observable<unknown>;
-  private readonly decodeHeld = createReceiveDecoder(4096);
-  private cachedV2Planes?: {
-    state: ControlVerification | undefined;
-    material: JoinMaterial;
-    planes: Map<string, PlaneInfo>;
-  };
 
   private readonly capabilities: WriterCapabilityStore;
   private readonly reread: WriterEvidenceReread<
     WriterBackstopSnapshot,
     NonNullable<ReturnType<typeof openChannelAccess>>
   >;
-  private readonly removals: Subscription;
+  private readonly notifications = new Subscription();
+  private readonly work: WriterWork;
+  private readonly evidence = new ChannelAccessEvidence();
+  private readonly snapshots: WriterSnapshots;
+  /** Inbound Access deliveries, bootstrap rekeys and the Roles v2 planes they arrive on. */
+  readonly ingest: ChannelAccessIngest;
 
   constructor(private readonly options: CommunityWritersOptions) {
     this.capabilities = options.capabilities;
+    this.work = new WriterWork({ lifecycle: options.runtime.lifecycle, material$: options.transport.material$ });
+    this.snapshots = new WriterSnapshots({
+      pubkey: options.pubkey,
+      view: options.runtime.authority.view$,
+      material: options.transport.material$,
+      keys: () => this.keys,
+      coverage: options.transport.coverage,
+      membership: options.membership,
+      work: this.work,
+      policy: options.policy,
+      capabilities: options.capabilities,
+      evidence: this.evidence,
+      privateChannels: options.privateChannels,
+    });
+    this.ingest = new ChannelAccessIngest({
+      pubkey: options.pubkey,
+      signer: options.signer,
+      view: options.runtime.authority.view$,
+      material: options.transport.material$,
+      work: this.work,
+      policy: options.policy,
+      capabilities: options.capabilities,
+      evidence: this.evidence,
+      snapshots: this.snapshots,
+      channelAccess: options.channelAccess,
+      privateChannels: options.privateChannels,
+      cleanup: options.cleanup,
+      history: options.history,
+      partition: (name) => options.partition(name),
+      log: options.syncLog,
+    });
     // A committed removal forgets the channel's capabilities; caches judged from them go with them.
-    this.removals = options.capabilities.removed$.subscribe((id) => {
+    this.notifications.add(options.capabilities.removed$.subscribe((id) => {
       this.writerDeliveryReplayProofs.delete(id);
       this.writerBackstopNotice.delete(id);
-    });
+    }));
+    this.notifications.add(this.ingest.adopted$.subscribe((id) => this.notifyWriterBackstop(id)));
     this.changes$ = combineLatest([
       options.runtime.phase,
       options.runtime.authority.authority$,
@@ -215,19 +223,19 @@ export class CommunityWriters {
       wraps: options.eventStore,
       material: options.transport.material$,
       keys: () => this.keys,
-      planes: () => this.rolesV2Planes(),
+      planes: () => this.ingest.rolesV2Planes(),
       authorityPhase: options.runtime.authorityPhase,
       changes$: this.changes$,
       active: () => !this.disposed && !this.sealed,
-      stopped: this.cancelled.signal,
+      stopped: this.work.signal,
       access: {
-        open: (wrap, channelId) => openChannelAccess(wrap, this.channelAccessPlane(channelId)),
-        record: (opened) => this.recordChannelAccess(opened.accessAddress, opened.delivery),
+        open: (wrap, channelId) => openChannelAccess(wrap, channelAccessPlane(this.material, channelId)),
+        record: (opened) => this.evidence.record(opened.accessAddress, opened.delivery),
       },
       retainAccess: (wrap, info) => options.transport.retainAccess(wrap, info),
       route: (info, decoded, report, wire) => options.transport.route(info, decoded, report, wire),
       waitForAuthorityView: (material) => options.waitForAuthorityView(material),
-      snapshot: (id) => this.writerBackstopSnapshot(id, true),
+      snapshot: (id) => this.snapshots.writerBackstopSnapshot(id, true),
     });
     this.writerLedgerEffects = new WriterLedgerEffects({
       communityId: this.communityId,
@@ -282,7 +290,7 @@ export class CommunityWriters {
     this.writerBackstop = new WriterBackstopCoordinator({
       snapshot: (id) =>
         this.authorityPhase() === "live" && this.authorityStorageReady && this.terminalProved
-          ? this.writerBackstopSnapshot(id)
+          ? this.snapshots.writerBackstopSnapshot(id)
           : undefined,
       reread: (id, _action, signal) => this.reread.reread(id, signal),
       execute: (id, action, checked, signal) => this.executeWriterBackstop(id, action, checked, signal),
@@ -324,15 +332,11 @@ export class CommunityWriters {
   }
 
   private get disposed(): boolean {
-    return this.cancelled.signal.aborted || this.options.runtime.lifecycle.disposed;
+    return this.work.disposed;
   }
 
   private get sealed(): boolean {
-    return this.options.runtime.lifecycle.sealed;
-  }
-
-  private channelFenced(id: string): boolean {
-    return this.options.privateChannels.fenced(id) || this.options.cleanup.blocked(this.communityId, id);
+    return this.work.sealed;
   }
 
   private get authorityStorageReady(): boolean {
@@ -364,132 +368,23 @@ export class CommunityWriters {
   }
 
   private track<T>(work: Promise<T>): Promise<T> {
-    this.pending.add(work);
-    const finish = () => this.pending.delete(work);
-    void work.then(finish, finish);
-    return work;
-  }
-
-  /** Aborted when `material`'s root coordinate is lost, on dispose (the community disposes writers when it seals),
-   *  or with `scope`, which ends the watch. */
-  private coordinateSignal(material: JoinMaterial, scope: AbortSignal): AbortSignal {
-    return coordinateSignal(
-      this.options.transport.material$,
-      material,
-      AbortSignal.any([scope, this.cancelled.signal]),
-    );
+    return this.work.track(work);
   }
 
   dispose(): void {
-    this.cancelled.abort();
-    this.removals.unsubscribe();
+    this.work.dispose();
+    this.notifications.unsubscribe();
     this.writerLedgerEffects.dispose();
     this.writerBackstop.dispose();
   }
 
   async drain(): Promise<void> {
     await Promise.all([this.writerLedgerEffects.drain(), this.writerBackstop.drain()]);
-    while (this.pending.size) await Promise.allSettled(this.pending);
-  }
-
-  private channelAccessPlane(channelId: string) {
-    return { channelId, root: hexToBytes(this.material.community_root), rootEpoch: this.material.root_epoch };
+    await this.work.drain();
   }
 
   private writerPolicy(channelId: string): ChannelWriterPolicy | undefined {
     return this.options.policy.writerPolicy(channelId);
-  }
-
-  private writerBackstopSnapshot(channelId: string, completeRead = false): WriterBackstopSnapshot | undefined {
-    if (this.disposed || this.sealed) return;
-    const state = this.state;
-    if (!state.everyone || !sameMaterialCoordinate(state.material, this.material)) return;
-    const verification = state.controlVerification;
-    const channel = state.channels.find((entry) => entry.channel_id === channelId);
-    if (!channel || !verification || verification.incomplete || verification.suspended.size > 0) return;
-    const scope = state.channelSync?.get(channelId) ?? channelId;
-    if (state.suspendedChannelPolicy?.has(channelId) || state.suspendedChannelPolicy?.has(scope)) return;
-    const policy = this.writerPolicy(channelId);
-    if (!policy) return;
-    const restricted = channelRestrictionRequired(
-      BigInt(state.everyone.permissions),
-      scope,
-      state.channelOverwrites?.get(scope) ?? [],
-    );
-    if (restricted === undefined) return;
-    const ledger = verification.writerLedgers?.get(channelId);
-    const active = ledger?.activeWriter;
-    const keys = new Set([
-      this.pubkey,
-      this.material.owner,
-      ...state.members,
-      ...state.grants.keys(),
-      ...state.banlist,
-      ...this.priorWriterEvidence.get(channelId) ?? [],
-      ...(active ? [active.by] : []),
-    ]);
-    for (const member of this.options.membership.current.departures.keys()) keys.add(member);
-    const roleLookup = new Map(state.roles.map((role) => [role.role_id, role]));
-    const members = new Map([...keys].map((member) => {
-      const standing = resolveStanding(member, this.material.owner, roleLookup, state.grants);
-      const departures = policy.judgment.departures(member);
-      return [member, {
-        present: policy.judgment.isMember(member),
-        manager: policy.judgment.manages(member),
-        poster: policy.judgment.canSend(member, 9),
-        rank: standing.rank ?? null,
-        banned: policy.judgment.isBanned(member),
-        owner: member === this.material.owner,
-        wasWriter: this.priorWriterEvidence.get(channelId)?.has(member),
-        kicked: !!active &&
-          departures.some((entry) => entry.kickedAt !== undefined && (entry.to ?? Infinity) > active.at),
-      }] as const;
-    }));
-    const access = channelAccessGroupKey(
-      hexToBytes(this.material.community_root),
-      hexToBytes(channelId),
-      this.material.root_epoch,
-    );
-    const hasCurrentCoverage = (author: string) => {
-      const coverage = this.options.transport.coverage.value.get(author);
-      return coverage?.state === "complete" && coverage.lane === "current" &&
-        coverage.epoch === this.material.root_epoch;
-    };
-    const closeStops = ledger
-      ? writerClosingStops(ledger, policy.judgment.departures, [
-        ...(this.options.privateChannels.get(channelId)?.knownWriterPosts() ?? []),
-      ])
-      : undefined;
-    this.capabilities.noteEligibility(
-      channelId,
-      !!(members.get(this.pubkey)?.poster && members.get(this.pubkey)?.present),
-    );
-    return {
-      communityId: this.communityId,
-      channelId,
-      rootEpoch: this.material.root_epoch,
-      rootAddress: controlPairScope(this.material),
-      ledger,
-      restricted,
-      actor: this.pubkey,
-      members,
-      complete: {
-        control: completeRead || hasCurrentCoverage(this.keys.control.pk),
-        memberlist: this.completeWriterGuestbook() &&
-          (completeRead || hasCurrentCoverage(this.keys.guestbook.pk)),
-        access: !this.truncatedChannelAccess.has(access.pk) &&
-          (completeRead || hasCurrentCoverage(access.pk)),
-      },
-      deliveries: [...(this.channelAccessEvidence.get(access.pk)?.values() ?? [])],
-      hasWriter: !!active && this.capabilities.holdsPosting(channelId, active.epoch),
-      hasCertifier: !!active && this.capabilities.holdsCertifier(channelId, active.epoch),
-      closeStops,
-      eligibleSinceMs: this.capabilities.eligibleSince(channelId),
-    };
-  }
-
-  private completeWriterGuestbook(): boolean {
-    return this.options.membership.current.writerComplete;
   }
 
   notifyWriterBackstop(channelId: string): void {
@@ -497,7 +392,7 @@ export class CommunityWriters {
       this.writerBackstopNotice.delete(channelId);
       return;
     }
-    const snapshot = this.writerBackstopSnapshot(channelId);
+    const snapshot = this.snapshots.writerBackstopSnapshot(channelId);
     if (!snapshot || !Object.values(snapshot.complete).every(Boolean)) {
       this.writerBackstopNotice.delete(channelId);
       return;
@@ -554,41 +449,6 @@ export class CommunityWriters {
     assertCurrent();
     if (action.kind === "mint") await this.mintChannelWriters(channelId);
     else await this.reopenChannelWriters(channelId);
-  }
-
-  private recordChannelAccess(address: string, delivery: ChannelDelivery): void {
-    const evidence = this.channelAccessEvidence.get(address) ?? new Map<string, ChannelDelivery>();
-    if (evidence.has(delivery.source.rumor.id)) return;
-    evidence.set(delivery.source.rumor.id, delivery);
-    if (evidence.size > 1024) {
-      evidence.delete(evidence.keys().next().value!);
-      this.truncatedChannelAccess.add(address);
-    }
-    this.channelAccessEvidence.set(address, evidence);
-  }
-
-  private async readAccessEvidence(
-    info: PlaneInfo,
-    address: string,
-    material: JoinMaterial,
-  ): Promise<StoredEnvelope[]> {
-    const partition = await this.partition("access");
-    const source = readEnvelopeSource(info.type, material.root_epoch, address, info.epoch);
-    const rows: StoredEnvelope[] = [];
-    let cursor: string | undefined;
-    for (let pages = 0; pages < 16; pages++) {
-      if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) return [];
-      const page = await partition.envelopes(
-        { wrapAddress: address },
-        { limit: 64, cursor },
-        { planeType: info.type, channelId: info.channelId, source },
-        { priority: "authority" },
-      );
-      rows.push(...page.rows);
-      cursor = page.cursor;
-      if (!cursor) return rows;
-    }
-    throw new Error("channel access evidence exceeds its bounded replay");
   }
 
   resolveWriteRoute(channelId: string, draft: EventTemplate): RoutedChannelChat | undefined {
@@ -695,12 +555,12 @@ export class CommunityWriters {
     const needWriter = (mayPost && !posting?.certificate) || (manages && !posting);
     const needCertifier = manages && (!certifier || getPublicKey(certifier) !== active.certifier);
     if (!needWriter && !needCertifier) return;
-    const plane = this.channelAccessPlane(channelId);
+    const plane = channelAccessPlane(this.material, channelId);
     const key = channelAccessGroupKey(plane.root, hexToBytes(channelId), plane.rootEpoch);
     const info: PlaneInfo = { type: "channel-access", channelId, epoch: branch.root_epoch, convKey: key.convKey };
     if (this.writerDeliveryReplays.size >= 32) return;
     const job = Promise.resolve().then(async () => {
-      const rows = await this.readAccessEvidence(info, key.pk, branch);
+      const rows = await this.ingest.readAccessEvidence(info, key.pk, branch);
       const proof = canonicalJson([
         controlPairScope(branch),
         active.epoch,
@@ -713,7 +573,7 @@ export class CommunityWriters {
       if (this.writerDeliveryReplayProofs.get(channelId) === proof) return;
       for (const { wrap } of rows) {
         if (this.disposed || this.sealed || !sameMaterialCoordinate(branch, this.material)) return;
-        await this.applyChannelAccess(info, wrap);
+        await this.ingest.applyChannelAccess(info, wrap);
       }
       this.writerDeliveryReplayProofs.set(channelId, proof);
     }).catch((error) => {
@@ -732,7 +592,7 @@ export class CommunityWriters {
 
   /** Finish a required writer rotation when adoption of the new root has completed. */
   finishRootWriter(channelId: string, assertCurrent: () => void): Promise<void> {
-    if (this.disposed || this.sealed || this.pending.size >= 256) {
+    if (this.disposed || this.sealed || this.work.size >= 256) {
       return Promise.reject(new Error("Writer rollover is closed or busy"));
     }
     return this.track(this.finishRootWriterWhenReady(channelId, assertCurrent));
@@ -760,7 +620,7 @@ export class CommunityWriters {
     };
     if (!ready()) {
       const scope = new AbortController();
-      const signal = this.coordinateSignal(initial, scope.signal);
+      const signal = this.work.coordinateSignal(initial, scope.signal);
       try {
         signal.throwIfAborted();
         const settled = await firstValueFrom(
@@ -800,12 +660,12 @@ export class CommunityWriters {
 
   private writerLedgerSnapshot(channelId: string): WriterLedgerEffectSnapshot | undefined {
     const state = this.state;
-    const snapshot = this.writerBackstopSnapshot(channelId);
+    const snapshot = this.snapshots.writerBackstopSnapshot(channelId);
     if (!snapshot || !sameMaterialCoordinate(state.material, this.material)) return;
     return {
       coordinate: snapshot.rootAddress,
       controlAddress: this.keys.control.pk,
-      plane: this.channelAccessPlane(channelId),
+      plane: channelAccessPlane(this.material, channelId),
       ledger: snapshot.ledger,
       membershipComplete: snapshot.complete.memberlist,
       members: [...snapshot.members].flatMap(([pubkey, member]) =>
@@ -886,7 +746,7 @@ export class CommunityWriters {
           !includes(before, id, member, PERM.VIEW_CHANNEL | PERM.SEND_MESSAGES)
         );
         if (added.length) {
-          const snapshot = this.writerBackstopSnapshot(id);
+          const snapshot = this.snapshots.writerBackstopSnapshot(id);
           const coverage = snapshot && writerDeliveryCoverage(snapshot);
           const window = snapshot?.ledger?.windows.find((entry) => entry.epoch === active.epoch);
           const fresh = added.some((member) =>
@@ -914,7 +774,7 @@ export class CommunityWriters {
       signEvent: (draft: EventTemplate) => this.signer.signEvent(draft),
       nip44: this.signer.nip44,
     };
-    const plane = this.channelAccessPlane(channelId);
+    const plane = channelAccessPlane(this.material, channelId);
     const branch = this.material;
     const isEntitled = (member: string, bit: bigint) =>
       ((this.channelPermissions(channelId, member) ?? 0n) & bit) === bit;
@@ -985,7 +845,7 @@ export class CommunityWriters {
       writerGroupKey(secret, hexToBytes(channelId), active.epoch).pk !== active.writer ||
       getPublicKey(certifier) !== active.certifier
     ) return;
-    const plane = this.channelAccessPlane(channelId);
+    const plane = channelAccessPlane(this.material, channelId);
     const branch = this.material;
     const key = channelAccessGroupKey(plane.root, hexToBytes(channelId), plane.rootEpoch);
     const assertCurrent = () => {
@@ -1098,264 +958,6 @@ export class CommunityWriters {
       if (cursor) throw new Error("held post-time evidence exceeds its bound");
     }
     return times;
-  }
-
-  applyChannelAccess(info: PlaneInfo, source: NostrEvent): Promise<void> {
-    if (this.disposed || this.sealed || this.pending.size >= 256) return Promise.resolve();
-    return this.track(this.applyChannelAccessInner(info, source));
-  }
-
-  private async applyChannelAccessInner(info: PlaneInfo, event: NostrEvent): Promise<void> {
-    const id = info.channelId;
-    if (!id || info.epoch !== this.material.root_epoch || !this.signer.nip44 || this.channelFenced(id)) return;
-    const plane = this.channelAccessPlane(id);
-    const received = openChannelAccess(event, plane);
-    if (!received) return;
-    this.recordChannelAccess(received.accessAddress, received.delivery);
-    const coverage = this.writerBackstopSnapshot(id);
-    const writers = this.priorWriterEvidence.get(id) ?? new Set<string>();
-    if (coverage) {
-      for (const member of writerDeliveryCoverage(coverage).writers) writers.add(member);
-      this.priorWriterEvidence.set(id, writers);
-    }
-    const material = this.material;
-    const scope = new AbortController();
-    const signal = this.coordinateSignal(material, scope.signal);
-    const current = () => !this.disposed && !this.sealed && material === this.material && !this.channelFenced(id);
-    const adopted = await this.options.channelAccess.collectDelivery(
-      received,
-      {
-        getPublicKey: () => this.signer.getPublicKey(),
-        signEvent: (draft) => this.signer.signEvent(draft),
-        nip44: this.signer.nip44,
-      },
-      (source) => {
-        if (!current() || source.rootEpoch !== this.material.root_epoch) {
-          return;
-        }
-        const state = this.state;
-        const channel = state.channels.find((entry) => entry.channel_id === id);
-        if (!channel || !sameMaterialCoordinate(material, state.material)) return;
-        const ledger = state.controlVerification?.writerLedgers?.get(id);
-        if (source.delivery.kind === "writer" || source.delivery.kind === "certifier") {
-          const policy = this.writerPolicy(id);
-          const writer = ledger?.activeWriter;
-          if (
-            !writer || writer.root !== material.root_epoch || writer.epoch !== source.delivery.epoch ||
-            source.delivery.writer !== (source.delivery.kind === "writer" ? writer.writer : writer.certifier) ||
-            !policy?.judgment.isMember(this.pubkey) ||
-            (source.delivery.source.author !== writer.by && !policy.judgment.manages(source.delivery.source.author))
-          ) return;
-        }
-        const held = this.material.channels.find((entry) => entry.id === id)?.epoch;
-        const advertised = typeof channel.sealedEpoch === "string" ? Number(channel.sealedEpoch) : undefined;
-        if (source.delivery.kind === "read" && advertised && source.delivery.epoch < advertised) return;
-        const can = (member: string, bit: bigint) =>
-          ((communityChannelPermissions(state, id, member) ?? 0n) & bit) === bit;
-        return {
-          communityId: this.communityId,
-          recipient: this.pubkey,
-          rootEpoch: this.material.root_epoch,
-          reachedChannelEpoch: Math.max(held ?? 0, advertised && Number.isSafeInteger(advertised) ? advertised : 0),
-          heldChannelEpoch: held,
-          ledger,
-          canRead: (member) => can(member, PERM.VIEW_CHANNEL),
-          canReadHistory: (member) => can(member, PERM.VIEW_CHANNEL | PERM.READ_MESSAGE_HISTORY),
-          canPost: (member) => can(member, PERM.VIEW_CHANNEL | PERM.SEND_MESSAGES),
-          manages: (member) => refoundAuthority(state, PERM.MANAGE_CHANNELS)(member),
-          isBanned: (member) => state.banlist.has(member),
-          isMember: (member) =>
-            member === this.material.owner ||
-            (member === this.pubkey && (source.delivery.kind === "read" || source.delivery.kind === "history") &&
-              !this.writerPolicy(id)?.judgment.departures(member).some((entry) => entry.to === undefined)) ||
-            state.members.has(member),
-          cutFromWriter: (member, channel, epoch) => {
-            const snapshot = this.writerBackstopSnapshot(channel);
-            if (!snapshot || snapshot.ledger?.activeWriter?.epoch !== epoch) return true;
-            const served = writerDeliveryCoverage(snapshot);
-            const facts = snapshot.members.get(member);
-            return facts?.kicked === true ||
-              (facts?.wasWriter === true && snapshot.complete.access && served.mintComplete &&
-                !served.mintWriters.has(member));
-          },
-        };
-      },
-      current,
-      signal,
-    ).catch((error) => {
-      if (!signal.aborted) throw error;
-    }).finally(() => scope.abort());
-    if (!adopted || !current()) return;
-    const { material: capability, delivery, certificate } = adopted;
-    if (capability.kind === "read") {
-      const current = this.material.channels.find((channel) => channel.id === id);
-      if (current && current.epoch >= delivery.epoch) return;
-      await this.options.privateChannels.adoptDeliveredKey(
-        { id, key: bytesToHex(capability.secret), epoch: delivery.epoch, name: "" },
-        material,
-      );
-    } else if (capability.kind === "history") {
-      this.capabilities.adoptReadHistory(id, {
-        address: capability.address,
-        epoch: delivery.epoch,
-        convKey: capability.convKey,
-      });
-    } else if (capability.kind === "writer") {
-      this.capabilities.adoptPosting(id, delivery.epoch, { secret: capability.secret, certificate });
-    } else {
-      this.capabilities.adoptCertifier(id, delivery.epoch, capability.secret);
-    }
-    this.options.privateChannels.get(id)?.refreshWriterChat();
-    this.notifyWriterBackstop(id);
-  }
-
-  replayHeldBootstraps(): void {
-    for (const [address, info] of this.rolesV2Planes()) {
-      if (this.bootstrapReplays.size >= 8) break;
-      if (info.type !== "channel-bootstrap" || this.bootstrapReplays.has(address)) continue;
-      const work = this.applyChannelBootstrap(info, address).then(() => undefined);
-      this.bootstrapReplays.set(address, work);
-      this.track(work);
-      void work.catch((error) => this.options.syncLog("private bootstrap replay failed: %O", error)).finally(() => {
-        this.bootstrapReplays.delete(address);
-      });
-    }
-  }
-
-  applyChannelBootstrap(info: PlaneInfo, source: string): Promise<void> {
-    if (this.disposed || this.sealed || this.pending.size >= 256) return Promise.resolve();
-    return this.track(this.applyChannelBootstrapInner(info, source));
-  }
-
-  private async applyChannelBootstrapInner(info: PlaneInfo, source: string): Promise<void> {
-    const id = info.channelId;
-    const expectedEpoch = info.epoch;
-    if (
-      !id || !expectedEpoch || !source || !this.signer.nip44 ||
-      this.material.channels.some(({ id: held }) => held === id)
-    ) return;
-    const initial = this.material;
-    const epoch = BigInt(expectedEpoch);
-    const authority = () => {
-      const descriptor = this.state.channels.find((channel) => channel.channel_id === id);
-      return this.material === initial && !this.disposed && !this.sealed && !this.channelFenced(id) &&
-        descriptor?.private &&
-        descriptor.sealedEpoch === String(expectedEpoch) &&
-        ((this.channelPermissions(id) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n;
-    };
-    if (!authority()) return;
-    const rows = await this.readAccessEvidence(info, source, initial);
-    if (!authority()) return;
-    const parsed = rows.flatMap(({ wrap }) => {
-      const event = this.decodeHeld(wrap, info);
-      const result = event && parseRekeyResult(event);
-      return result?.kind === "parsed" && result.value.scopeIdHex === id &&
-          result.value.newEpoch === epoch && result.value.prevEpoch === epoch - 1n
-        ? [result.value]
-        : [];
-    });
-    const verified = groupRotations(parsed).filter((candidate) => {
-      const state = this.state;
-      if (!candidate.complete || !channelRotationVac(state)(candidate.rotator, candidate.vac)) return false;
-      const conversion = checkContinuity(candidate, epoch - 1n, hexToBytes(initial.community_root)).ok;
-      return conversion
-        ? refoundAuthority(state, PERM.MANAGE_CHANNELS)(candidate.rotator)
-        : epoch > 1n && channelRotationAuthority(state)(candidate.rotator);
-    });
-    const keys: string[] = [];
-    for (const candidate of verified) {
-      const match = findBlob(candidate, rekeyLocator(candidate.rotator, this.pubkey, id, epoch));
-      if (!match) continue;
-      try {
-        const clear = await this.signer.nip44.decrypt(candidate.rotator, match.wrapped);
-        if (!authority() || !channelRotationVac(this.state)(candidate.rotator, candidate.vac)) return;
-        keys.push(bytesToHex(decodeWrappedKey(base64ToBytes(clear), hexToBytes(id), epoch)));
-      } catch { /* A corrupt delivery is not a removal verdict. */ }
-    }
-    const key = keys.sort()[0];
-    if (key && authority()) {
-      await this.options.privateChannels.adoptDeliveredKey({ id, epoch: expectedEpoch, key, name: "" }, initial);
-    }
-  }
-
-  rolesV2Planes(): Map<string, PlaneInfo> {
-    const state = this.state;
-    const previous = this.cachedV2Planes;
-    if (previous?.state === state.controlVerification && previous?.material === this.material) return previous.planes;
-    const result = new Map<string, PlaneInfo>();
-    if (!state.everyone) return result;
-    for (const channel of state.channels) {
-      const id = channel.channel_id;
-      const access = channelAccessGroupKey(
-        hexToBytes(this.material.community_root),
-        hexToBytes(id),
-        this.material.root_epoch,
-      );
-      result.set(access.pk, {
-        type: "channel-access",
-        channelId: id,
-        convKey: access.convKey,
-        epoch: this.material.root_epoch,
-      });
-      if (channel.private) {
-        const held = this.material.channels.find((entry) => entry.id === id);
-        const epoch = Number(channel.sealedEpoch);
-        if ((!held || held.epoch < epoch) && Number.isSafeInteger(epoch) && epoch > 0) {
-          const bootstrap = channelRekeyGroupKey(hexToBytes(this.material.community_root), hexToBytes(id), epoch);
-          result.set(bootstrap.pk, { type: "channel-bootstrap", channelId: id, convKey: bootstrap.convKey, epoch });
-        }
-        continue; // the private engine owns its Chat inputs
-      }
-      for (const window of state.controlVerification?.writerLedgers?.get(id)?.windows ?? []) {
-        if (window.root === undefined) {
-          const held = [
-            { key: this.material.community_root, epoch: this.material.root_epoch, retired_at: undefined },
-            ...this.options.history.historicalRoots(),
-          ];
-          const writerReads = held.slice(0, 65).flatMap((root) => {
-            try {
-              const read = channelGroupKey(hexToBytes(root.key), hexToBytes(id), root.epoch);
-              return [{
-                address: read.pk,
-                epoch: root.epoch,
-                convKey: read.convKey,
-                beforeMs: root.retired_at === undefined ? undefined : (root.retired_at + 1) * 1000,
-              }];
-            } catch {
-              return [];
-            }
-          });
-          if (writerReads.length) {
-            result.set(window.writer, {
-              type: "channel",
-              channelId: id,
-              convKey: writerReads[0].convKey,
-              epoch: writerReads[0].epoch,
-              writerEpoch: window.epoch,
-              writerReads,
-            });
-          }
-          continue;
-        }
-        if (window.root > this.material.root_epoch) continue;
-        const retained = window.root === this.material.root_epoch
-          ? { key: this.material.community_root, epoch: this.material.root_epoch, retired_at: undefined }
-          : this.options.history.retiredPublicRoots().find((root) => root.epoch === window.root);
-        if (!retained) continue;
-        const read = channelGroupKey(hexToBytes(retained.key), hexToBytes(id), retained.epoch);
-        result.set(window.writer, {
-          type: "channel",
-          channelId: id,
-          convKey: read.convKey,
-          epoch: retained.epoch,
-          retiredAt: retained.retired_at,
-          writerEpoch: window.epoch,
-          readAddress: read.pk,
-        });
-      }
-    }
-    this.cachedV2Planes = { state: state.controlVerification, material: this.material, planes: result };
-    return result;
   }
 
   private writerTakeBackScope(): string | undefined {

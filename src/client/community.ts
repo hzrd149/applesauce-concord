@@ -1685,7 +1685,7 @@ export class ConcordCommunity {
       this.writers.notifyWriterBackstop(channel_id);
       this.writers.replayHeldWriterDelivery(channel_id);
     }
-    this.writers.replayHeldBootstraps();
+    this.writers.ingest.replayHeldBootstraps();
     this.history.start();
     this.membershipHydrator.refreshArchives();
     this.log("current authority ready tip_epoch=%d", this.material.root_epoch);
@@ -1712,7 +1712,7 @@ export class ConcordCommunity {
       current?.type === "guestbook" &&
       explicitAncestors(this.material).some((material) => deriveBaseKeys(material).guestbook.pk === author)
     ) return current;
-    return this.writers.rolesV2Planes().get(author) ?? this.history.historicalChannelPlanes().get(author) ??
+    return this.writers.ingest.rolesV2Planes().get(author) ?? this.history.historicalChannelPlanes().get(author) ??
       (current?.type === "channel" || current?.type === "guestbook" ? undefined : current);
   }
 
@@ -2244,7 +2244,7 @@ export class ConcordCommunity {
         this.writers.notifyWriterBackstop(channel.channel_id);
         if (live) this.writers.replayHeldWriterDelivery(channel.channel_id);
       }
-      if (live) this.writers.replayHeldBootstraps();
+      if (live) this.writers.ingest.replayHeldBootstraps();
     });
     merge(projection$, evidence$.pipe(map(() => this.authority.current.state))).subscribe((state) => {
       this.currentSync.observeProjection(Boolean(state.metadata || state.channels.length));
@@ -2290,7 +2290,7 @@ export class ConcordCommunity {
     if (plane?.type === "control" && author !== this.keys.control.pk) return;
     if (plane?.type === "guestbook" && author !== this.keys.guestbook.pk) return;
     return (plane?.type === "channel" ? this.dataPlane(author) : plane) ??
-      this.writers.rolesV2Planes().get(author) ??
+      this.writers.ingest.rolesV2Planes().get(author) ??
       this.history.historicalChannelPlanes().get(author) ??
       this.rotation.keys().flatMap((keys) => [...keys.planes])
         .find(([pk, info]) => pk === author && info.type === "rekey")?.[1] ??
@@ -2430,8 +2430,8 @@ export class ConcordCommunity {
       if (info.type === "channel") return await this.admitChannelEnvelope(wire, info, relays);
       if (!await this.retainAuthorityEnvelope(wire, info, relays)) return "rejected" as const;
       if (this.lifecycle.disposed) return "unclassified" as const;
-      if (info.type === "channel-access") await this.writers.applyChannelAccess(info, wire);
-      else if (info.type === "channel-bootstrap") await this.writers.applyChannelBootstrap(info, wire.pubkey);
+      if (info.type === "channel-access") await this.writers.ingest.applyChannelAccess(info, wire);
+      else if (info.type === "channel-bootstrap") await this.writers.ingest.applyChannelBootstrap(info, wire.pubkey);
       else if (info.type === "rekey") {
         if (this.currentSync.authorityPending) this.currentSync.observeRekey(decoded);
         if (this.authorityPhase() === "live" || this.currentSync.predecessors.has(decoded.wrapAuthor ?? "")) {
@@ -2779,7 +2779,7 @@ export class ConcordCommunity {
         ...this.rotation.keys().map((keys) => keys.nextBaseRekey.key.pk),
         ...(this.historySync === "off" ? [] : this.history.deepRekeyKeys().map((keys) => keys.nextBaseRekey.key.pk)),
         ...this.publicChannelKeys().map((k) => k.pk),
-        ...this.writers.rolesV2Planes().keys(),
+        ...this.writers.ingest.rolesV2Planes().keys(),
       ]),
     ];
   }
@@ -2813,7 +2813,7 @@ export class ConcordCommunity {
           )
         )
         : [],
-      ...[...this.writers.rolesV2Planes().values()].flatMap((plane) =>
+      ...[...this.writers.ingest.rolesV2Planes().values()].flatMap((plane) =>
         plane.type === "channel-bootstrap" && plane.channelId && plane.epoch
           ? [channelRekeyGroupKey(hexToBytes(this.material.community_root), hexToBytes(plane.channelId), plane.epoch)]
           : []
@@ -2824,7 +2824,7 @@ export class ConcordCommunity {
       const plane = this.keys.planes.get(key.pk);
       if (plane) data.set(key.pk, plane);
     }
-    for (const [author, info] of this.writers.rolesV2Planes()) data.set(author, info);
+    for (const [author, info] of this.writers.ingest.rolesV2Planes()) data.set(author, info);
     const control = this.keys.planes.get(this.keys.control.pk);
     if (control && this.state$.value.everyone && this.authorityPhase() === "live") {
       data.set(this.keys.control.pk, { ...control, epoch: this.material.root_epoch });
