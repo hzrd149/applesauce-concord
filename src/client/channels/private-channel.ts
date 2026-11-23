@@ -59,7 +59,7 @@ import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import type { EnvelopeSource, StoredEnvelope } from "../storage/envelopes/database.ts";
 import { envelopeFromDecoded, sourceKey } from "../storage/envelopes/evidence.ts";
 import { valueBytes } from "../storage/envelopes/query.ts";
-import { type ChannelSyncContext, syncChannelMessages, syncChannelRekeys } from "../sync/channel-sync.ts";
+import { type ChannelSyncContext, syncChannelRekeys } from "../sync/channel-sync.ts";
 import type { StreamSyncContext } from "../sync/sync-stream.ts";
 import type { SyncSigners } from "../sync/context.ts";
 import { LiveReceive } from "../sync/live-receive.ts";
@@ -76,6 +76,8 @@ import { PrivateChannelJobs } from "./private/jobs.ts";
 import * as planes from "./private/planes.ts";
 import { PrivateChannelRetention } from "./private/retention.ts";
 import { PrivateKeyAdoption } from "./private/key-adoption.ts";
+import { PrivateHistoryActivity } from "./private/history-activity.ts";
+import { PrivateChannelSyncWorkers } from "./private/sync-workers.ts";
 import { PrivateRekeyLedger } from "./private/rekey-ledger.ts";
 import type { SeenWriterPost } from "./writer-backstop.ts";
 import { readWriterCertificate, verifyWriterCertificate } from "../../helpers/writers.ts";
@@ -300,7 +302,7 @@ export class ConcordPrivateChannel {
   private readonly log: Debugger;
   /** The `:sync` sub-logger, derived ONCE in the constructor — handed to every
    *  {@link ChannelSyncContext} this instance builds. `syncContext()` runs once
-   *  per `walk()` AND once per adopted rekey in `catchUpCurrent()`, so
+   *  per `walk()` AND once per adopted rekey's current catch-up, so
    *  `.extend()`ing there would reallocate on every rotation. */
   private readonly syncLog: Debugger;
   /** The `:sync:decode` per-dropped-wrap logger (D-07), derived ONCE in the
@@ -351,25 +353,10 @@ export class ConcordPrivateChannel {
   private readonly ledger: PrivateRekeyLedger;
   private readonly retention: PrivateChannelRetention;
   private readonly adoption: PrivateKeyAdoption;
+  private readonly activity: PrivateHistoryActivity;
+  private readonly workers: PrivateChannelSyncWorkers;
   private liveReceiver!: LiveReceive;
-  private readonly messageGaps = new Map<string, ChannelKey>();
-  private gapWorker?: Promise<void>;
   private walkRevision = 0;
-  private currentJob?: Promise<void>;
-  private currentJobKey?: ChannelKey;
-  private currentController?: AbortController;
-  private currentDraining?: Promise<void>;
-  private authorityJob?: Promise<void>;
-  private authorityRead?: { sources: ReadonlySet<string>; controller: AbortController };
-  private currentAdmitted = false;
-  private currentIncomplete = false;
-  private readonly pendingForward = new Map<string, { key: ChannelKey; drained: Promise<void> }>();
-  private historyWorker?: Promise<void>;
-  private historyController?: AbortController;
-  private historyActiveKey?: ChannelKey;
-  private historyActiveForward = false;
-  private historySnapshot?: ChannelKey;
-  private historyRemaining: ChannelKey[] = [];
   private writerEvidenceCoordinate?: string;
   private readonly writerPostEvidence = new Map<string, SeenWriterPost>();
   private writerWork: Promise<void> = Promise.resolve();
@@ -429,6 +416,25 @@ export class ConcordPrivateChannel {
       jobs: this.jobs,
       failed: (cause) => this.backgroundFailed(cause),
     });
+    this.activity = new PrivateHistoryActivity(this.historySyncing$);
+    this.workers = new PrivateChannelSyncWorkers({
+      channelId: this.id,
+      authority: options.authority,
+      historySync: options.historySync,
+      state: this.state,
+      jobs: this.jobs,
+      ledger: this.ledger,
+      activity: this.activity,
+      reads: {
+        context: (signal, relays, material) => this.syncContext(signal, relays, material),
+        transport: () => this.transport(),
+        plane: (author) => this.receivePlane(author),
+      },
+      hydrateRetirement: (key, signal) => this.adoption.hydrateRetirement(key, signal),
+      settleLive: () => this.liveReceiver.drain(),
+      settleRotation: () => this.rotation.idle(),
+      failed: (cause) => this.backgroundFailed(cause),
+    });
     this.adoption = new PrivateKeyAdoption({
       channelId: this.id,
       generation: options.partition.lease.generation,
@@ -450,7 +456,7 @@ export class ConcordPrivateChannel {
       },
       effects: {
         installed: (prior, next, announce) => {
-          if (!announce && this.historySnapshot === prior) this.historySnapshot = next;
+          if (!announce) this.workers.rebased(prior, next);
           this.accessState$.next(this.state.historical ? "history" : "active");
           this.retention.refresh();
           if (announce) this.epoch.next(next.epoch);
@@ -499,12 +505,12 @@ export class ConcordPrivateChannel {
         adopt: async (next) => {
           if (!await this.adoption.adopt(next)) return false;
           this.openLive();
-          this.startMessageJobs();
-          void this.reconcileForward().catch((cause) => this.failRotation(cause));
+          this.workers.startMessageJobs();
+          void this.workers.reconcileForward().catch((cause) => this.failRotation(cause));
           return true;
         },
         remove: () => this.adoption.remove(),
-        fetch: () => this.reconcileForward(mergeRelaySets(this.opts.relays)),
+        fetch: () => this.workers.reconcileForward(mergeRelaySets(this.opts.relays)),
         onFatal: (cause) => this.failRotation(cause),
       });
       this.liveReceiver = new LiveReceive(
@@ -518,7 +524,7 @@ export class ConcordPrivateChannel {
         },
         (info, decoded, wrap) => this.ledger.noteIncoming(info, decoded, wrap),
         (author, recoverable) => {
-          if (recoverable) this.noteMessageGap(author);
+          if (recoverable) this.workers.noteMessageGap(author);
         },
       );
 
@@ -755,13 +761,11 @@ export class ConcordPrivateChannel {
     this.ledger.clear();
     this.walkRevision++;
     this.liveSub?.unsubscribe();
-    this.authorityRead?.controller.abort();
+    this.workers.abortAuthorityRead();
     this.writerTransport?.abort();
     this.writerTransportKey = "";
     this.jobs.reset();
-    this.pendingForward.clear();
-    this.messageGaps.clear();
-    this.historyRemaining = [];
+    this.workers.reset();
     this.state.activeChannelKey = undefined;
     this.state.activeKeys = undefined;
     this.signers = new StreamSigners();
@@ -827,11 +831,7 @@ export class ConcordPrivateChannel {
     teardown.own("retention-timer", () => this.retention.cancelTimer());
     teardown.own("writer-evidence", () => this.writerPostEvidence.clear());
     teardown.own("live-receive", () => this.liveReceiver.cancel());
-    teardown.own("sync-workers", () => {
-      this.messageGaps.clear();
-      this.pendingForward.clear();
-      this.historyRemaining = [];
-    });
+    teardown.own("sync-workers", () => this.workers.dispose());
     teardown.own("timeline", () => {
       this.timelineDisposed$.next();
       this.timelineDisposed$.complete();
@@ -874,11 +874,11 @@ export class ConcordPrivateChannel {
       // Subscribe before reconciliation to avoid a history/live gap. Neither
       // message lane gates forward authority acquisition or key installation.
       this.openLive();
-      this.startMessageJobs();
+      this.workers.startMessageJobs();
       this.startArchiveRead();
       const hydrated = this.ledger.restore();
       this.phase.next("live");
-      void this.jobs.track(Promise.all([hydrated, this.reconcileForward()])).catch((cause) => {
+      void this.jobs.track(Promise.all([hydrated, this.workers.reconcileForward()])).catch((cause) => {
         if (revision === this.walkRevision) this.failRotation(cause);
       });
     } catch (err) {
@@ -1163,7 +1163,7 @@ export class ConcordPrivateChannel {
     this.archiveCoordinate = coordinate;
     const controller = new AbortController();
     this.archiveController = controller;
-    this.historySyncing$.next(true);
+    this.activity.begin("archive");
     const job = this.jobs.track((async () => {
       for (const read of reads) {
         const key = { channelId: this.channelId, read };
@@ -1209,7 +1209,7 @@ export class ConcordPrivateChannel {
     }).finally(() => {
       this.archivedRead = undefined;
       this.archiveController = undefined;
-      if (!this.historyWorker) this.historySyncing$.next(false);
+      this.activity.end("archive");
       if (this.archiveDirty) {
         this.archiveDirty = false;
         this.startArchiveRead();
@@ -1597,10 +1597,7 @@ export class ConcordPrivateChannel {
     const rekeys = deriveChannelKeys(this.ledger.material(), this.channelKey).nextRekey;
     const rekeyAuthors = new Set(rekeys.map(({ key }) => key.pk));
     this.ledger.retainIncoming(rekeyAuthors);
-    if (
-      this.authorityRead &&
-      !planes.sameRekeySources(this.authorityRead.sources, rekeyAuthors)
-    ) this.authorityRead.controller.abort();
+    this.workers.retainAuthorityRead(rekeyAuthors);
     const ledger = this.opts.writerChat?.policy()?.ledger;
     const active = ledger && ledger !== "unavailable" && ledger.activeWriter?.root === this.ledger.material().root_epoch
       ? ledger.activeWriter.writer
@@ -1834,275 +1831,8 @@ export class ConcordPrivateChannel {
     this.jobs.abort();
   }
 
-  /** Backfills the newly adopted epoch's message plane, so messages published between the
-   *  rotation and the live subscription opening are not missed. */
-  private catchUpCurrent(controller?: AbortController, admitted?: () => void) {
-    const key = this.channelKey;
-    return this.jobs.schedule(
-      "current",
-      (signal) => {
-        admitted?.();
-        return syncChannelMessages(this.syncContext(signal), key);
-      },
-      controller?.signal,
-    );
-  }
-
-  private startMessageJobs(): void {
-    if (this.state.disposed || this.state.historical || this.jobs.signal.aborted) return;
-    const prior = this.currentJobKey;
-    const moved = prior !== undefined && this.channelCoordinate(prior) !== this.channelCoordinate(this.channelKey);
-    // One cancelled predecessor may drain alongside the newly accepted tip.
-    // Further rotations coalesce to the latest key rather than enqueueing producers.
-    if (moved) {
-      if (this.currentAdmitted && (this.currentJob || this.currentIncomplete)) {
-        const coordinate = this.channelCoordinate(prior);
-        if (!this.pendingForward.has(coordinate)) {
-          if (this.pendingForward.size >= 256) {
-            this.backgroundFailed(
-              new Error("Forward-session history backlog limit reached; message coverage incomplete"),
-            );
-          } else {
-            this.pendingForward.set(coordinate, {
-              key: { id: prior.id, name: prior.name, epoch: prior.epoch, key: prior.key },
-              drained: this.currentJob ?? Promise.resolve(),
-            });
-          }
-        }
-        if (!this.historyActiveForward) this.historyController?.abort();
-      }
-    }
-    if (this.currentJob && moved) {
-      this.currentController?.abort();
-      if (!this.currentDraining) {
-        this.currentDraining = this.currentJob;
-        this.currentJob = undefined;
-        const draining = this.currentDraining;
-        void draining.finally(() => {
-          if (this.currentDraining === draining) this.currentDraining = undefined;
-          if (!this.state.disposed) this.startMessageJobs();
-        });
-      }
-    }
-    if (!this.currentJob && !this.state.disposed) {
-      const key = this.channelKey;
-      const lifetime = this.jobs.cancellation;
-      const controller = new AbortController();
-      this.currentController = controller;
-      this.currentJobKey = key;
-      this.currentAdmitted = false;
-      this.currentIncomplete = false;
-      const job = this.catchUpCurrent(controller, () => {
-        if (this.currentJobKey === key) this.currentAdmitted = true;
-      })
-        .then((batch) => {
-          if (this.currentJobKey !== key || controller.signal.aborted) return;
-          this.currentIncomplete = !batch.complete;
-          if (!batch.cancelled && !batch.complete) {
-            this.backgroundFailed(new Error("Private current message coverage incomplete: not every relay completed"));
-          }
-        })
-        .catch((cause) => {
-          if (this.currentJobKey === key && !controller.signal.aborted) {
-            this.currentIncomplete = true;
-            if (!lifetime.signal.aborted) this.backgroundFailed(cause);
-          }
-        })
-        .finally(() => {
-          if (this.currentJob !== job) return;
-          this.currentJob = undefined;
-          if (
-            !this.state.disposed && !this.state.historical && !this.jobs.signal.aborted &&
-            (lifetime !== this.jobs.cancellation ||
-              this.channelCoordinate(key) !== this.channelCoordinate(this.channelKey))
-          ) {
-            this.startMessageJobs();
-          }
-        });
-      this.currentJob = this.jobs.track(job);
-    }
-    this.startHistoryWorker();
-  }
-
-  /** A regular live-wrap gap is recoverable by the exact read capability; ephemeral gaps are not. */
-  private noteMessageGap(author: string): void {
-    if (!this.readable() || this.state.historical || this.jobs.signal.aborted) return;
-    const current = this.channelKey;
-    const keys = this.keys;
-    const capability = keys.current.pk === author
-      ? current
-      : current.held?.find((entry) =>
-        deriveChannelKeys(this.opts.authority.value.material, { ...current, ...entry, held: [] }).current.pk === author
-      );
-    if (!capability) return;
-    if (!this.messageGaps.has(author) && this.messageGaps.size >= 16) return;
-    this.messageGaps.set(author, { id: current.id, name: current.name, epoch: capability.epoch, key: capability.key });
-    if (this.gapWorker) return;
-    const lifetime = this.jobs.signal;
-    const task = this.jobs.track((async () => {
-      while (this.readable() && !this.state.historical && !lifetime.aborted) {
-        const gap = this.messageGaps.entries().next().value;
-        if (!gap) break;
-        const [address, retry] = gap;
-        await this.liveReceiver.drain();
-        this.messageGaps.delete(address);
-        if (!this.readable() || this.state.historical || lifetime.aborted || !this.holdsChannelCapability(retry)) {
-          continue;
-        }
-        try {
-          const plane = this.receivePlane(address);
-          const batch = await this.jobs.schedule(
-            "current",
-            (signal) => syncChannelMessages(this.syncContext(signal), retry, plane?.retiredAt),
-            lifetime,
-          );
-          if (!batch.cancelled && !batch.complete) {
-            this.backgroundFailed(new Error("Private live gap remains incomplete"));
-          }
-        } catch (error) {
-          if (!lifetime.aborted) this.backgroundFailed(error);
-        }
-      }
-    })());
-    this.gapWorker = task;
-    void task.finally(() => {
-      if (this.gapWorker === task) this.gapWorker = undefined;
-      const next = this.messageGaps.keys().next().value;
-      if (next) this.noteMessageGap(next);
-    }).catch(() => {});
-  }
-
-  private channelCoordinate(key: ChannelKey): string {
-    return `${key.epoch}:${key.key}`;
-  }
-
-  private holdsChannelCapability(key: ChannelKey): boolean {
-    return key.id === this.channelKey.id &&
-      ((key.epoch === this.channelKey.epoch && key.key === this.channelKey.key) ||
-        !!this.channelKey.held?.some((held) => held.epoch === key.epoch && held.key === key.key));
-  }
-
-  /** A single producer owns both optional backward reads and admitted-current continuations. */
-  private startHistoryWorker(): void {
-    if (this.state.disposed || this.state.historical) return;
-    if (this.historySnapshot !== this.channelKey) {
-      this.historySnapshot = this.channelKey;
-      this.historyRemaining = this.opts.historySync === "off" ? [] : [...(this.channelKey.held ?? [])]
-        .sort((a, b) => b.epoch - a.epoch)
-        .map((held) => ({ id: this.channelId, name: this.channelKey.name, ...held }));
-    }
-    for (const [coordinate, pending] of this.pendingForward) {
-      if (!this.holdsChannelCapability(pending.key)) this.pendingForward.delete(coordinate);
-    }
-    if (this.historyActiveKey && !this.holdsChannelCapability(this.historyActiveKey)) this.historyController?.abort();
-    if (this.historyWorker || (!this.pendingForward.size && !this.historyRemaining.length)) return;
-    const lifetime = this.jobs.signal;
-    this.historySyncing$.next(true);
-    const worker = this.jobs.track((async () => {
-      while (!this.state.disposed && !lifetime.aborted) {
-        const forward = this.pendingForward.values().next().value;
-        const key = forward?.key ?? this.historyRemaining[0];
-        if (!key) return;
-        const coordinate = this.channelCoordinate(key);
-        const controller = new AbortController();
-        this.historyController = controller;
-        this.historyActiveKey = key;
-        this.historyActiveForward = !!forward;
-        let cancelled = false;
-        try {
-          // Cancelled current admissions drain before their continuation opens;
-          // the latest-current lane never waits for this barrier.
-          if (forward) await forward.drained;
-          if (this.state.disposed || lifetime.aborted || controller.signal.aborted) continue;
-          if (!this.holdsChannelCapability(key)) {
-            controller.abort();
-            this.pendingForward.delete(coordinate);
-            this.historyRemaining = this.historyRemaining.filter((entry) =>
-              this.channelCoordinate(entry) !== coordinate
-            );
-            continue;
-          }
-          if (!forward) {
-            await this.adoption.hydrateRetirement(key, AbortSignal.any([lifetime, controller.signal])).catch(
-              (cause) => {
-                if (!lifetime.aborted && !controller.signal.aborted) this.backgroundFailed(cause);
-              },
-            );
-          }
-          if (lifetime.aborted || controller.signal.aborted) continue;
-          const batch = await this.jobs.schedule(
-            "history",
-            (signal) =>
-              syncChannelMessages(
-                this.syncContext(signal),
-                key,
-                this.channelKey.held?.find((held) =>
-                  held.epoch === key.epoch && held.key === key.key && held.retired_at !== undefined
-                )?.retired_at,
-              ),
-            controller.signal,
-          );
-          cancelled = batch.cancelled;
-          if (!batch.cancelled && !batch.complete) {
-            this.backgroundFailed(new Error("Private message history coverage incomplete: not every relay completed"));
-          }
-        } catch (cause) {
-          if (!lifetime.aborted && !controller.signal.aborted) this.backgroundFailed(cause);
-        } finally {
-          if (!lifetime.aborted && !controller.signal.aborted && !cancelled) {
-            this.pendingForward.delete(coordinate);
-            this.historyRemaining = this.historyRemaining.filter((entry) =>
-              this.channelCoordinate(entry) !== coordinate
-            );
-          }
-          this.historyController = undefined;
-          this.historyActiveKey = undefined;
-          this.historyActiveForward = false;
-        }
-      }
-    })()).finally(() => {
-      if (this.historyWorker !== worker) return;
-      this.historyWorker = undefined;
-      if (!this.archivedRead) this.historySyncing$.next(false);
-      if (!this.state.historical && !this.jobs.signal.aborted) this.startHistoryWorker();
-    });
-    this.historyWorker = worker;
-    void worker.catch((cause) => this.backgroundFailed(cause));
-  }
-
   private backgroundFailed(cause: unknown): void {
     if (!this.state.disposed) this.historyError$.next(cause instanceof Error ? cause.message : String(cause));
-  }
-
-  private reconcileForward(relays?: string[]): Promise<void> {
-    if (this.state.historical || this.state.disposed) return Promise.resolve();
-    if (this.authorityJob) return this.authorityJob;
-    this.authorityJob = (async () => {
-      while (!this.state.disposed && !this.state.historical && !this.jobs.signal.aborted) {
-        const key = this.channelKey;
-        const material = this.ledger.material();
-        const sources = this.ledger.sources(key, material);
-        const controller = new AbortController();
-        this.authorityRead = { sources, controller };
-        try {
-          await this.jobs.schedule(
-            "authority",
-            (signal) => syncChannelRekeys(this.syncContext(signal, relays ?? this.transport(), material), key),
-            controller.signal,
-          );
-        } catch (cause) {
-          if (!controller.signal.aborted) throw cause;
-        } finally {
-          this.authorityRead = undefined;
-        }
-        await this.rotation.idle();
-        if (
-          this.state.historical || this.state.disposed ||
-          (key === this.channelKey && planes.sameRekeySources(sources, this.ledger.sources(key)))
-        ) return;
-      }
-    })().finally(() => this.authorityJob = undefined);
-    return this.authorityJob;
   }
 
   /** Install verified removal and fence private reads immediately; the owner erases the generation. */

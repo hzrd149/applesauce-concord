@@ -245,7 +245,8 @@ describe("ConcordPrivateChannel (DI, served wraps)", () => {
     const route = spy(async (_info: PlaneInfo, _decoded: DecodedEvent): Promise<void> => Promise.reject(cause));
     (sub as unknown as { route(info: PlaneInfo, decoded: DecodedEvent): Promise<void> }).route = route;
 
-    const failure = await (sub as unknown as { catchUpCurrent(): Promise<void> }).catchUpCurrent()
+    const failure = await (sub as unknown as { workers: { catchUpCurrent(): Promise<unknown> } }).workers
+      .catchUpCurrent()
       .then(() => undefined, (error) => error);
     expect(failure).toBeInstanceOf(SyncStreamError);
     expect((failure as SyncStreamError).errors).toContain(cause);
