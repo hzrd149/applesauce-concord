@@ -702,23 +702,6 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
-    row: "PIN-05.newest-seal-retained",
-    verdict: "killed",
-    mutation: "pin-edit-seals-evict-by-arrival",
-    digest: "e96f50060f3f3ccc5401ee6881137426d030dab27448a6f6c37dce6da3391bc0",
-    failing:
-      "PinEditSeals > keeps at most 512 Edit seals per channel, evicting by rumor order rather than arrival order",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
-  },
-  {
-    row: "PIN-05.seal-from-retained-wraps",
-    verdict: "killed",
-    mutation: "pin-edit-seals-trust-embedded-id",
-    digest: "0f2d21094a60ce18528f05ba338d9adf2aec2348dbd412dfc08f5636628afa8b",
-    failing: "PinEditSeals > keys Edit seals by recomputed rumor id, ignoring a forged embedded id",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
-  },
-  {
     row: "PIN-06.over-cap-terminal",
     verdict: "killed",
     mutation: "pin-rewrite-over-ceiling-published",
@@ -1568,8 +1551,8 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
       entry.status === "covered" && entry.level === "MUST" && sweepGroupOf(entry) === "A5"
     ).map((entry) => entry.id);
     // Non-vacuity: PIN-01 to PIN-11, DEC-01, DEC-02 and the CORD-04 §7 spec-sweep rows each contribute rows, so an
-    // emptied group cannot pass.
-    expect(rows.length).toBeGreaterThanOrEqual(41);
+    // emptied group cannot pass. (PIN-05.newest-seal-retained left with the in-memory Edit seal index.)
+    expect(rows.length).toBeGreaterThanOrEqual(40);
     const recorded = CONFORMANCE_VERDICTS.filter((verdict) => rows.includes(verdict.row));
     expect(recorded.map((verdict) => verdict.row).sort()).toEqual([...rows].sort());
     expect(await verdictProblems(recorded, GUARD_MUTATIONS, MUTATION_EXEMPTIONS, CONFORMANCE_LEDGER)).toEqual([]);
@@ -1618,7 +1601,7 @@ describe("recorded sweep verdicts (REL-01, D-04)", () => {
       "A3-offline": 19,
       "A3-recovery": 33,
       A4: 18,
-      A5: 41,
+      A5: 40,
       A8: 14,
       A9: 32,
     };

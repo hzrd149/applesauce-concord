@@ -15,7 +15,7 @@ import { memoryStorage } from "../storage/key-value/memory.ts";
 import { settle } from "./settle.ts";
 import { fakeRelayPool } from "./test-utils.ts";
 
-it("routes row-less admissions only to pins and stored rows only to membership, pins first", async () => {
+it("routes only stored rows to membership", async () => {
   const signer = new PrivateKeySigner(generateSecretKey());
   const pubkey = await signer.getPublicKey();
   const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Admissions", relays: ["wss://fake"] });
@@ -30,9 +30,6 @@ it("routes row-less admissions only to pins and stored rows only to membership, 
     relays: ["wss://fake"],
   });
   const calls: string[] = [];
-  using _pins = stub(community["pinning"], "noteChannelInput", (_info, decoded) => {
-    calls.push(`pins:${decoded.rumor.id}`);
-  });
   using _membership = stub(community["membership"], "addActivity", (row) => {
     calls.push(`membership:${row.wrapId}`);
   });
@@ -45,7 +42,7 @@ it("routes row-less admissions only to pins and stored rows only to membership, 
     const row = { wrapId: "w1" } as unknown as StoredEnvelope;
     community["channelAdmissions"].admit(input);
     community["channelAdmissions"].admit({ ...input, row });
-    expect(calls).toEqual(["pins:r1", "membership:w1"]);
+    expect(calls).toEqual(["membership:w1"]);
   } finally {
     community.dispose();
     eventStore.dispose();

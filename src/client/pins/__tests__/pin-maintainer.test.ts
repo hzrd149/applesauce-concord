@@ -11,7 +11,7 @@ import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 
 import { sealRumor } from "../../../operations/gift-wrap.ts";
 import type { CommunityState, ConcordSyncPhase } from "../../../types.ts";
-import { createPinProof, encodePinList, type PinEntry, verifyPinEntry } from "../../../helpers/pins.ts";
+import { createPinProof, encodePinList, type PinEntry, type PinProof, verifyPinEntry } from "../../../helpers/pins.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnostics.ts";
 import { DutyScope } from "../../runtime/lifecycle.ts";
 import { valueStream } from "../../runtime/value-stream.ts";
@@ -50,9 +50,7 @@ async function pinned(
   return { rumor, entry: createPinProof(await sealRumor(CONV_KEY, signer)(rumor), CONV_KEY) as PinEntry };
 }
 
-const CHANNEL_PLANE = { type: "channel", channelId: CHANNEL, convKey: CONV_KEY, epoch: 0 } as const;
-
-/** A signed Edit of `target` at `ms` milliseconds after second 1000 and its seal, as the route funnel would see it. */
+/** A signed Edit of `target` at `ms` milliseconds after second 1000 and its seal, as a retained channel row holds it. */
 async function editOf(target: Rumor, signer: PrivateKeySigner, text: string, ms: number, tags: string[][] = []) {
   const rumor = {
     pubkey: await signer.getPublicKey(),
@@ -64,8 +62,7 @@ async function editOf(target: Rumor, signer: PrivateKeySigner, text: string, ms:
   };
   rumor.id = getEventHash(rumor);
   const seal = await sealRumor(CONV_KEY, signer)(rumor);
-  const decoded = { rumor, author: rumor.pubkey, wrapId: "ee".repeat(32), sealKind: seal.kind, ms, seal };
-  return { rumor, seal, decoded };
+  return { rumor, seal };
 }
 
 /** A kind-5 deletion of `target` signed by its own author. */
@@ -116,6 +113,8 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
   /** A projection revision that leaves the folded state unchanged, as a key commit does. */
   const keysChanged$ = new Subject<void>();
   const inputs$ = new BehaviorSubject<Rumor[]>([]);
+  /** The Edit proofs the channel's retained rows furnish, read with each input emission. */
+  const proofs = new Map<string, PinProof>();
   const calls: PublishCall[] = [];
   const control: {
     hold?: Deferred<void>;
@@ -145,7 +144,7 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
     // A real Control Plane keeps serving a deleted channel's head and list, so the fake serves them regardless.
     headHash: () => live.head,
     headContent: () => options.headContent ?? JSON.stringify({ entries: live.entries }),
-    channelInputs: () => inputs$.pipe(map((rumors) => ({ rumors, complete: true }))),
+    channelInputs: () => inputs$.pipe(map((rumors) => ({ rumors, complete: true, editProofs: new Map(proofs) }))),
     verify: (entry, channelId) => verifyPinEntry(entry, channelId),
     privateChannelKey: () => options.sealKey,
     channelKeyEpochs: () => live.keyEpochs,
@@ -173,6 +172,7 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
     phase$,
     keysChanged$,
     inputs$,
+    proofs,
     host,
     get maintainer(): PinMaintainer {
       return maintainer ?? start();
@@ -433,18 +433,18 @@ describe("PinMaintainer upkeep", () => {
     const mine = await pinned("original", selfSigner);
     const first = await editOf(mine.rumor, selfSigner, "corrected", 1_005);
     const other = await editOf(mine.rumor, selfSigner, "corrected", 1_005);
-    const retired = "31".repeat(32);
-    const alternate = "32".repeat(32);
     const h = harness([mine]);
     h.control.hold = deferred();
     h.control.entered = deferred();
     try {
-      h.maintainer.noteChannelInput(CHANNEL_PLANE, { ...first.decoded, wrapId: "11".repeat(32), wrapAuthor: retired });
-      h.maintainer.noteChannelInput(CHANNEL_PLANE, { ...other.decoded, wrapAuthor: alternate });
+      // The retired source's row furnishes the first proof; the alternate source's row survives its cutoff.
+      expect(other.rumor.id).toBe(first.rumor.id);
+      h.proofs.set(first.rumor.id, createPinProof(first.seal, CONV_KEY));
       h.inputs$.next([first.rumor]);
       h.clock.tick(0);
       await h.control.entered.promise;
-      h.maintainer.invalidateChannelInputSource(CHANNEL, retired, 1_000);
+      h.maintainer.invalidateChannelInputSource(CHANNEL);
+      h.proofs.set(other.rumor.id, createPinProof(other.seal, CONV_KEY));
       h.inputs$.next(h.inputs$.value); // The same rumor still has admissible chat evidence.
       h.control.hold.resolve();
       await h.scope.idle();
@@ -470,15 +470,16 @@ describe("PinMaintainer upkeep", () => {
     h.control.hold = deferred();
     h.control.entered = deferred();
     try {
-      const retired = "31".repeat(32);
-      h.maintainer.noteChannelInput(CHANNEL_PLANE, { ...revised.decoded, wrapAuthor: retired });
+      h.proofs.set(revised.rumor.id, createPinProof(revised.seal, CONV_KEY));
       h.inputs$.next([revised.rumor, deletionOf(mine.rumor)]);
       h.clock.tick(0);
       await h.control.entered.promise;
-      h.maintainer.invalidateChannelInputSource(CHANNEL, retired, 19);
+      h.maintainer.invalidateChannelInputSource(CHANNEL);
       h.control.hold.resolve();
       await h.scope.idle();
       expect(h.calls).toHaveLength(0);
+      // The retired source carried both the Edit row and the deletion; nothing of it survives the cutoff.
+      h.proofs.clear();
       h.inputs$.next([]);
       await h.tick(0);
       expect(h.calls).toHaveLength(0);
@@ -726,9 +727,9 @@ describe("PinMaintainer upkeep", () => {
 type PinEditFixture = Awaited<ReturnType<typeof editOf>>;
 
 describe("PinMaintainer edit-proof refresh", () => {
-  /** An Edit reaches the channel: the route funnel notes its seal first, then the rumor reaches the store. */
+  /** An Edit reaches the channel's retained rows, which furnish its proof unless its seal cannot open. */
   function receive(h: ReturnType<typeof harness>, edit: PinEditFixture, options: { seal?: boolean } = {}): void {
-    if (options.seal !== false) h.maintainer.noteChannelInput(CHANNEL_PLANE, edit.decoded);
+    if (options.seal !== false) h.proofs.set(edit.rumor.id, createPinProof(edit.seal, CONV_KEY));
     h.inputs$.next([...h.inputs$.value, edit.rumor]);
   }
 
@@ -794,7 +795,7 @@ describe("PinMaintainer edit-proof refresh", () => {
       await h.tick(120_000);
       expect(h.calls).toHaveLength(0);
       // The Edit itself is fine: once its seal is known the same state refreshes, so nothing above was a dead path.
-      h.maintainer.noteChannelInput(CHANNEL_PLANE, unprovable.decoded);
+      h.proofs.set(unprovable.rumor.id, createPinProof(unprovable.seal, CONV_KEY));
       h.inputs$.next([...h.inputs$.value]);
       await h.tick(5_000);
       expect(h.calls).toHaveLength(1);

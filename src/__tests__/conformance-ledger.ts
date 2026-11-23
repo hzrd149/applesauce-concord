@@ -58,7 +58,6 @@ const PINS = "../e2e/pins.test.ts";
 const UPKEEP = "helpers/__tests__/pin-upkeep.test.ts";
 const PERMS = "helpers/__tests__/permissions.test.ts";
 const MAINTAINER = "client/pins/__tests__/pin-maintainer.test.ts";
-const SEALS = "client/pins/__tests__/pin-edit-seals.test.ts";
 const STORE = "client/community-list/__tests__/store.test.ts";
 const RESTART = "../e2e/client.community-list-restart.test.ts";
 const MEMBERSHIPS = "../e2e/community-list-memberships.test.ts";
@@ -1073,31 +1072,17 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     requirement: "PIN-05",
     level: "MUST",
     rule:
-      "Edit seals are indexed by recomputed rumor id (never a forged embedded id), rebuilt by sync after a restart, and used for public and private channels alike.",
+      "Edit proofs are built only from retained channel rows that passed every source cutoff, with that row's own read capability; they are recovered from durable storage after a restart and used for public and private channels alike.",
     phase: 2,
     status: "covered",
     tests: [
-      ...refs(SEALS, "keys Edit seals by recomputed rumor id, ignoring a forged embedded id"),
       ...refs(
         PINS,
-        "after a restart streaming sync rebuilds the Edit seal index independently of live readiness",
+        "after a restart streaming sync recovers Edit proofs independently of live readiness",
         "a private channel's pinned edit is refreshed under its sealed form",
       ),
+      ...refs(MAINTAINER, "abandons an Edit proof while signing and retries from the same rumor's surviving source"),
     ],
-  },
-  {
-    id: "PIN-05.newest-seal-retained",
-    requirement: "PIN-05",
-    level: "MUST",
-    rule:
-      "Library rule: at most 512 Edit seals are kept per channel, evicting by rumor order rather than arrival order, and the newest Edit of an original is never dropped while a superseded one is kept.",
-    phase: 2,
-    status: "covered",
-    tests: refs(
-      SEALS,
-      "keeps at most 512 Edit seals per channel, evicting by rumor order rather than arrival order",
-      "eviction never drops the newest Edit of an original while a superseded Edit is retained",
-    ),
   },
   {
     id: "PIN-06.rekey-refresh",
@@ -2558,7 +2543,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     requirement: "EXP-06",
     level: "MUST",
     rule:
-      "Purge removes an expired newest Edit even when a pin then shows older bundled text, a refreshed bundle keeps the pin hidden, and purge drops every expired Edit's seal from memory by its signed expiry even if the durable envelope was already removed.",
+      "Purge removes an expired newest Edit even when a pin then shows older bundled text, a refreshed bundle keeps the pin hidden, and no Edit proof outlives its signed expiry or its durable envelope.",
     phase: 4,
     status: "covered",
     tests: [
@@ -2566,11 +2551,10 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
         PINS,
         "purge removes an expired newest Edit even when a pin then shows older bundled text (D-19)",
         "a pin whose bundled Edit was refreshed stays hidden after its expired Edit is purged (D-19)",
-        "purge drops an expired Edit's cached seal even after the durable envelope was removed (CORD-08 §3)",
-        "an Edit already expired when retention judges it is never noted as a seal (CORD-08 §3)",
+        "an Edit proof never outlives its durable envelope or its signed expiry (CORD-08 §3)",
+        "an Edit already expired when retention judges it is never retained as a proof (CORD-08 §3)",
         "keeps an Edit through its last half-second and purges its proof at exact expiry (CORD-08 §3)",
       ),
-      ...refs(SEALS, "judges each seal by its signed Edit expiry, at note, at proof and on forgetExpired (CORD-08 §3)"),
     ],
   },
   {

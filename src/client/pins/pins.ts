@@ -201,8 +201,8 @@ export class CommunityPins {
     });
     // Chat-derived evidence past a retired source's cutoff stops counting at once; Control Pin List proofs remain
     // independent (CORD-04 §7, CORD-06 §3).
-    this.retirements = host.sourceRetirements$.subscribe(({ channelId, source, cutoff }) => {
-      maintainer.invalidateChannelInputSource(channelId, source, cutoff);
+    this.retirements = host.sourceRetirements$.subscribe(({ channelId }) => {
+      maintainer.invalidateChannelInputSource(channelId);
       this.retired$.next(channelId);
     });
   }
@@ -538,19 +538,6 @@ export class CommunityPins {
       }
     }
     return ids;
-  }
-
-  /**
-   * Record a binding-checked channel-plane input before it is stored, so a later pin edit refresh can prove an Edit
-   * from its seal (CORD-04 §7). A no-op when upkeep is off.
-   */
-  noteChannelInput(info: PlaneInfo, decoded: DecodedEvent, source?: string): void {
-    this.maintainer?.noteChannelInput(info, decoded, source);
-  }
-
-  /** Forget the Edit seals whose signed expiry passed by `now`, in Unix seconds (CORD-08 §3). A no-op when upkeep is off. */
-  forgetExpiredInputs(now: number): void {
-    this.maintainer?.forgetExpiredInputs(now);
   }
 
   /**

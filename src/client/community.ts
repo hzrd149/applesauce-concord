@@ -1265,7 +1265,6 @@ export class ConcordCommunity {
         },
         duties: this.duties,
         diagnostics: this.diagnostics,
-        forgetExpiredProofs: (now) => pinning.forgetExpiredInputs(now),
       });
       this.channelCutoffs.install();
       this.rotation = new RootRotation({
@@ -1910,20 +1909,13 @@ export class ConcordCommunity {
       seal: () => this.privateChannelHost.seal(),
       dispose: () => this.privateChannelHost.dispose(),
     });
-    // Pins note an input's seal before it can be planned on, and membership counts the stored row; both run
-    // synchronously inside the admitting call.
-    const admissions = this.channelAdmissions.admitted$;
-    const subscriptions = [
-      admissions.subscribe(({ info, decoded, row }) => {
-        if (!row) this.pinning.noteChannelInput(info, decoded);
-      }),
-      admissions.subscribe(({ row }) => {
-        if (row) this.membership.addActivity(row);
-      }),
-    ];
+    // Membership counts the stored row synchronously inside the admitting call.
+    const admissions = this.channelAdmissions.admitted$.subscribe(({ row }) => {
+      if (row) this.membership.addActivity(row);
+    });
     own("channel-admissions", {
       dispose: () => {
-        for (const subscription of subscriptions) subscription.unsubscribe();
+        admissions.unsubscribe();
         this.channelAdmissions.complete();
       },
     });

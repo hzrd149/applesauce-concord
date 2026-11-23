@@ -7,7 +7,6 @@
 import { distinctUntilChanged, map, merge, type Observable, type Subscription } from "rxjs";
 import type { Rumor } from "applesauce-core/helpers/event";
 
-import type { PlaneInfo } from "../../helpers/keys.ts";
 import {
   describePinList,
   encodePinList,
@@ -17,11 +16,10 @@ import {
   type VerifiedPin,
 } from "../../helpers/pins.ts";
 import { type PinUpkeepPlan, type PinUpkeepStage, planPinUpkeep } from "../../helpers/pin-upkeep.ts";
-import type { CommunityState, ConcordSyncPhase, DecodedEvent } from "../../types.ts";
+import type { CommunityState, ConcordSyncPhase } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyOptions, type DutyScope } from "../runtime/lifecycle.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
-import { PinEditSeals } from "./pin-edit-seals.ts";
 import type { ChannelEffects } from "../channels/envelope-timeline.ts";
 
 /**
@@ -78,7 +76,10 @@ export interface PinMaintainerHost {
   headHash(channelId: string): string | undefined;
   /** The exact content of that head. */
   headContent(channelId: string): string | undefined;
-  /** A channel's admitted inputs; emits after a cutoff advances, even if surviving rumor ids are unchanged. */
+  /**
+   * A channel's admitted inputs, with the Edit proofs built from their retained, cutoff-checked rows; emits after a
+   * cutoff advances, even if surviving rumor ids are unchanged.
+   */
   channelInputs(channelId: string): Observable<ChannelEffects>;
   /** Verify a Pin List entry for a channel (memoized by the host). */
   verify(entry: PinEntry, channelId: string): VerifiedPin | undefined;
@@ -132,8 +133,6 @@ export class PinMaintainer {
   private readonly rotated = new Set<string>();
   /** Skip reports already made, as `<reason>:<channel>:<head>`, so each head is reported once. */
   private readonly reported = new Set<string>();
-  /** Edit seals recovered at the route funnel, the one input an Edit proof needs that the library did not retain. */
-  private readonly seals = new PinEditSeals();
   private cutoffRevision = 0;
   private disposed = false;
 
@@ -156,7 +155,6 @@ export class PinMaintainer {
     this.subscription.unsubscribe();
     for (const watch of this.watched.values()) watch.sub?.unsubscribe();
     this.watched.clear();
-    this.seals.clear();
     this.rotated.clear();
     this.host.duties().reevaluate();
   }
@@ -167,35 +165,17 @@ export class PinMaintainer {
   }
 
   /**
-   * Record a binding-checked channel-plane input at the route funnel, before its rumor is stored, so an Edit's seal is
-   * held by the time the Edit can be planned. Supply an explicit source only from an authenticated route.
-   */
-  noteChannelInput(info: PlaneInfo, decoded: DecodedEvent, source?: string): void {
-    if (source !== undefined) decoded = { ...decoded, wrapAuthor: source };
-    if (!this.disposed) this.seals.note(info, decoded, this.host.duties().clock.now() / 1000);
-  }
-
-  /**
-   * Drop seals from the retired address and fence work planned from the old input snapshot, including a deletion
+   * Fence work planned from the old input snapshot of a channel whose source was retired, including a deletion
    * omission already in signing. The host must next emit its cutoff-filtered inputs, even if the rumor ids did not
    * change (an alternate source can keep the same Edit visible with a different seal).
    */
-  invalidateChannelInputSource(channelId: string, source: string, cutoff: number): void {
+  invalidateChannelInputSource(channelId: string): void {
     if (this.disposed) return;
-    this.seals.invalidateSource(channelId, source, cutoff);
     const watch = this.watched.get(channelId);
     if (!watch) return;
     watch.cutoffRevision = ++this.cutoffRevision;
     watch.waitingForInputs = true;
     this.host.duties().reevaluate();
-  }
-
-  /**
-   * Forget the Edit seals whose signed expiry passed by `now` (Unix seconds), so expired Edit text is not kept in memory
-   * either, even when a store's own expiry timer removed the Edit before any purge found it (CORD-08 §3).
-   */
-  forgetExpiredInputs(now: number): void {
-    this.seals.forgetExpired(now);
   }
 
   /**
@@ -298,11 +278,6 @@ export class PinMaintainer {
         if (list.available && list.entries.length > 0) wanted.add(channel.channel_id);
       }
     }
-    // Once live, a channel that left the folded state keeps no seals; before then the state may still be filling.
-    if (this.host.phase.value === "live") {
-      const present = new Set(this.host.view.value.state.channels.map((channel) => channel.channel_id));
-      for (const channelId of this.seals.channelIds()) if (!present.has(channelId)) this.seals.dropChannel(channelId);
-    }
     for (const [channelId, watch] of [...this.watched]) {
       if (
         wanted.has(channelId) && watch.head === this.host.headHash(channelId) &&
@@ -346,10 +321,8 @@ export class PinMaintainer {
         channelPrivate: channel.private,
         sealKeyEpoch: key?.epoch,
         rumors: this.watched.get(channelId)?.rumors ?? [],
-        editProof: (pin, edit) => {
-          const proofs = this.watched.get(channelId)?.editProofs;
-          return proofs ? proofs.get(edit.id) : this.seals.proof(channelId, pin, edit, now);
-        },
+        // Only proofs read with the current inputs count: they come from retained rows that passed every cutoff.
+        editProof: (_pin, edit) => this.watched.get(channelId)?.editProofs?.get(edit.id),
         now,
         isBanned: (pubkey) => this.host.view.value.state.banlist.has(pubkey),
         verify: (entry, id) => this.host.verify(entry, id),
