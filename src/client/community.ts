@@ -143,6 +143,7 @@ import {
 import { CommunityMessaging, moderationAuthority } from "./channels/messaging.ts";
 export { MissingChannelKeyError } from "./channels/capability-error.ts";
 import type { ConcordStorage, NormalizedConcordStorage } from "./storage/key-value/storage.ts";
+import { PrivateWriteProofIndex } from "./storage/key-value/private-write-proofs.ts";
 import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import { CommunityMediaAccess } from "./media/access.ts";
@@ -870,7 +871,7 @@ export class ConcordCommunity {
         runtime: this.runtime,
         store: this.envelopes,
         cleanup: this.cleanupCoordinator,
-        storage: this.storage,
+        writeProofs: new PrivateWriteProofIndex(this.storage, this.pubkey),
         diagnostics: this.diagnostics,
         signals: this.signals,
         // Late-bound (genuine cycle until T11's WriterCapabilityStore): the writers read private engines back through

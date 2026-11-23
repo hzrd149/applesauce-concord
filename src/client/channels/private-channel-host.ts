@@ -40,8 +40,7 @@ import type { MaterialCapabilityChange, MaterialLedger } from "../runtime/materi
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import { materialRemovalHooks, privateCapabilityCleanupFingerprint } from "../runtime/material-cleanup.ts";
 import type { ConcordEnvelopePartition, ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
-import { privateChannelWriteProofsKey } from "../storage/key-value/keys.ts";
-import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
+import type { PrivateWriteProofIndex } from "../storage/key-value/private-write-proofs.ts";
 import { acceptedPredecessor } from "../sync/capabilities.ts";
 import { archiveMaterial, controlBranchScope, controlPairScope, explicitAncestors } from "../sync/historical.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
@@ -133,7 +132,8 @@ interface PrivateChannelHostOptions {
   runtime: PrivateChannelRuntime;
   store: Pick<ConcordEnvelopeStore, "partition" | "partitionState">;
   cleanup: Pick<AccountCleanupCoordinator, "blocked" | "waitForCleanup" | "begin" | "handOff">;
-  storage: NormalizedConcordStorage;
+  /** The persisted write proofs this account verified on its accepted branch. */
+  writeProofs: Pick<PrivateWriteProofIndex, "load" | "save">;
   diagnostics: Pick<DiagnosticsSink, "report">;
   signals: ChannelEphemerals;
   writers: { forPrivateChannel(id: string): PrivateChannelWriterChat };
@@ -764,15 +764,9 @@ export class PrivateChannelHost {
     const material = this.#material();
     if (!controlBranchScope(material)) return;
     try {
-      const raw = await this.options.storage.getItem(
-        privateChannelWriteProofsKey(this.options.pubkey, material.community_id),
-      );
-      if (!raw || !this.#active()) return;
-      const value: unknown = JSON.parse(raw);
-      if (!Array.isArray(value) || !value.every((proof) => typeof proof === "string" && /^[0-9a-f]{64}$/.test(proof))) {
-        throw new Error("invalid private channel write proof index");
-      }
-      for (const proof of value) this.#proofs.add(proof);
+      const proofs = await this.options.writeProofs.load(material.community_id);
+      if (!this.#active()) return;
+      for (const proof of proofs) this.#proofs.add(proof);
     } catch (error) {
       if (this.#active()) this.options.diagnostics.report({ stage: "material-persist", error });
     }
@@ -794,12 +788,11 @@ export class PrivateChannelHost {
   }
 
   async #saveProof(proof: string): Promise<void> {
-    const { cleanup, storage, pubkey } = this.options;
+    const { cleanup, writeProofs } = this.options;
     const { community_id } = this.#material();
     if (cleanup.blocked(community_id)) throw new Error("community storage cleanup pending");
     if (this.#proofs.has(proof)) return;
-    const key = privateChannelWriteProofsKey(pubkey, community_id);
-    const write = Promise.resolve(storage.setItem(key, JSON.stringify([...this.#proofs, proof].sort())));
+    const write = writeProofs.save(community_id, [...this.#proofs, proof]);
     this.#work.add(write);
     try {
       await write;
