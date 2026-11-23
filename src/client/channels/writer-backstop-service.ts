@@ -42,7 +42,7 @@ export interface WriterBackstopServiceOptions {
   readonly ledger: Pick<WriterLedger, "mint" | "stop" | "reopen">;
   readonly events: WriterBackstopEvents;
   /** The coordinator's durable attempt storage and error sink. */
-  readonly backstop: Pick<WriterBackstopHost, "storage" | "onError">;
+  readonly backstop: Pick<WriterBackstopHost, "attempts" | "onError">;
 }
 
 /**
@@ -63,7 +63,7 @@ export class WriterBackstopService implements WriterWorkResource {
       snapshot: (id) => this.judgeable() ? options.snapshots.writerBackstopSnapshot(id) : undefined,
       reread: (id, _action, signal) => options.reread.reread(id, signal),
       execute: (id, action, checked, signal) => this.executeWriterBackstop(id, action, checked, signal),
-      storage: options.backstop.storage,
+      attempts: options.backstop.attempts,
       onError: options.backstop.onError,
     });
   }

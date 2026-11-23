@@ -56,8 +56,8 @@ export function isolateConsumers<T>(source: Observable<T>, onError: (error: unkn
 
 /**
  * The community's one synchronous stream of channel admissions, fed by the public channel route and by every private
- * channel engine. Consumers that must observe an input before it can be acted on (pin edit seals) rely on each
- * notice being delivered synchronously from the admitting call.
+ * channel engine. Consumers that must observe an input before it can be acted on rely on each notice being
+ * delivered synchronously from the admitting call.
  */
 export class ChannelAdmissions {
   readonly #public = new Subject<ChannelAdmission>();

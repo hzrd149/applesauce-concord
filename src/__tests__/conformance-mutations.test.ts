@@ -248,7 +248,8 @@ describe("guard mutation manifest (REL-01, D-04)", () => {
     for (const requirement of requirements) {
       expect(rows.some((entry) => entry.requirement === requirement)).toBe(true);
     }
-    expect(rows.length).toBeGreaterThanOrEqual(36 + 5);
+    // PIN-05.newest-seal-retained left with the in-memory Edit seal index; proofs now come from retained rows.
+    expect(rows.length).toBeGreaterThanOrEqual(35 + 5);
     expect(unmappedRows("A5", GUARD_MUTATIONS, MUTATION_EXEMPTIONS, CONFORMANCE_LEDGER)).toEqual([]);
     // Every mapped row is named by a guard mutation of the group; none rests on an exemption alone.
     const mapped = new Set(

@@ -13,6 +13,7 @@ import {
 import { giftWrap } from "../../../operations/gift-wrap.ts";
 import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { normalizeStorage } from "../../storage/key-value/storage.ts";
+import { WriterBackstopAttempts } from "../../storage/key-value/writer-backstop-attempts.ts";
 import { buildChannelAccessWraps, openChannelAccess } from "../access-delivery.ts";
 import {
   planWriterBackstop,
@@ -168,7 +169,7 @@ it("backstop refuses changed source or incomplete reread and persists attempts b
     snapshot: () => current,
     reread: async () => refreshed,
     execute: async (_channel: string, action: WriterBackstopAction) => void actions.push(action),
-    storage,
+    attempts: new WriterBackstopAttempts(storage),
     now: () => now,
   };
   const first = new WriterBackstopCoordinator(host);

@@ -51,7 +51,7 @@ export function historyProofPartition(info: PlaneInfo): "control" | "rekey" | "d
 
 /** Read bounded exact-source signed bytes, or fail closed on an incomplete, stale, or oversized traversal. */
 export async function readHistoryEvidence(
-  store: ConcordEnvelopeStore,
+  store: Pick<ConcordEnvelopeStore, "envelopes">,
   keys: ConcordKeys,
   address: string,
   info: PlaneInfo,

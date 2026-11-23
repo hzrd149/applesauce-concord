@@ -7,22 +7,14 @@
 import { distinctUntilChanged, map, merge, type Observable, type Subscription } from "rxjs";
 import type { Rumor } from "applesauce-core/helpers/event";
 
-import type { PlaneInfo } from "../../helpers/keys.ts";
-import {
-  describePinList,
-  encodePinList,
-  type PinEntry,
-  type PinListRead,
-  type PinProof,
-  type VerifiedPin,
-} from "../../helpers/pins.ts";
-import { type PinUpkeepPlan, type PinUpkeepStage, planPinUpkeep } from "../../helpers/pin-upkeep.ts";
-import type { CommunityState, ConcordSyncPhase, DecodedEvent } from "../../types.ts";
+import { describePinList, encodePinList, type PinListRead, type PinProof } from "../../helpers/pins.ts";
+import { type PinUpkeepPlan, planPinUpkeep } from "../../helpers/pin-upkeep.ts";
+import type { CommunityState, ConcordSyncPhase } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyOptions, type DutyScope } from "../runtime/lifecycle.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
-import { PinEditSeals } from "./pin-edit-seals.ts";
 import type { ChannelEffects } from "../channels/envelope-timeline.ts";
+import type { PinListPublisher, PinListReader, PinListSealKey } from "./pin-list.ts";
 
 /**
  * The default window a witness (a holder who did not pin the message) waits before acting, in milliseconds, so the
@@ -55,9 +47,6 @@ export interface ConcordPinUpkeepOptions {
   pinUpkeep?: boolean;
 }
 
-/** The epoch and conversation key a private channel's Pin List is sealed with. */
-type SealKey = { epoch: number; convKey: Uint8Array };
-
 /** Pin-domain inputs and the duty scope used by the upkeep worker. */
 export interface PinMaintainerHost {
   /** The community's duty scope: the only owner of timers and retries. */
@@ -72,28 +61,18 @@ export interface PinMaintainerHost {
   phase: ValueStream<ConcordSyncPhase>;
   /** Whether the local user may publish a Pin List now: not disposed or sealed, can sign Control, holds PIN_MESSAGES. */
   canWrite(): boolean;
-  /** The opened selected Pin List of a channel. */
-  pinList(channelId: string): PinListRead;
-  /** The hash of the selected verified, unsuspended Pin List head, when there is one. */
-  headHash(channelId: string): string | undefined;
-  /** The exact content of that head. */
-  headContent(channelId: string): string | undefined;
-  /** A channel's admitted inputs; emits after a cutoff advances, even if surviving rumor ids are unchanged. */
+  /**
+   * A channel's admitted inputs, with the Edit proofs built from their retained, cutoff-checked rows; emits after a
+   * cutoff advances, even if surviving rumor ids are unchanged.
+   */
   channelInputs(channelId: string): Observable<ChannelEffects>;
-  /** Verify a Pin List entry for a channel (memoized by the host). */
-  verify(entry: PinEntry, channelId: string): VerifiedPin | undefined;
-  /** The held current key a private channel's Pin List is sealed with, or undefined when none is held. */
-  privateChannelKey(channelId: string): SealKey | undefined;
-  /** A fingerprint of every key epoch held for a channel, current and older, which decides whether its list opens. */
-  channelKeyEpochs(channelId: string): string;
-  /** Publish a Pin List edition through the guarded required-acknowledgment path. */
-  publishPinList(
-    channelId: string,
-    content: string,
-    expectedHead: string,
-    stage: PinUpkeepStage,
-    check: () => void,
-  ): Promise<void>;
+  /** The community's Pin List reads: selected verified head, opened list, memoized verification and held keys. */
+  reader: Pick<
+    PinListReader,
+    "pinList" | "headHash" | "headContent" | "verify" | "privateChannelKey" | "keyEpochs"
+  >;
+  /** Publishes a Pin List edition through the guarded required-acknowledgment path. */
+  publisher: Pick<PinListPublisher, "publish">;
 }
 
 /** Tuning for {@link PinMaintainer}. */
@@ -122,6 +101,7 @@ interface Watch {
 export class PinMaintainer {
   private readonly watched = new Map<string, Watch>();
   private readonly subscription: Subscription;
+  private readonly reader: PinMaintainerHost["reader"];
   private readonly witnessDelayMs: { min: number; max: number };
   private readonly rateLimit: { max: number; windowMs: number };
   /** Message ids this client pinned itself, per channel, insertion ordered so the oldest channel drops first. */
@@ -132,12 +112,11 @@ export class PinMaintainer {
   private readonly rotated = new Set<string>();
   /** Skip reports already made, as `<reason>:<channel>:<head>`, so each head is reported once. */
   private readonly reported = new Set<string>();
-  /** Edit seals recovered at the route funnel, the one input an Edit proof needs that the library did not retain. */
-  private readonly seals = new PinEditSeals();
   private cutoffRevision = 0;
   private disposed = false;
 
   constructor(private readonly host: PinMaintainerHost, options: PinMaintainerOptions = {}) {
+    this.reader = host.reader;
     this.witnessDelayMs = options.witnessDelayMs ?? PIN_UPKEEP_WITNESS_DELAY_MS;
     this.rateLimit = options.rateLimit ?? PIN_UPKEEP_RATE_LIMIT;
     // Re-derive the watched set only when something it depends on changed, not on every chat-driven state emission.
@@ -156,7 +135,6 @@ export class PinMaintainer {
     this.subscription.unsubscribe();
     for (const watch of this.watched.values()) watch.sub?.unsubscribe();
     this.watched.clear();
-    this.seals.clear();
     this.rotated.clear();
     this.host.duties().reevaluate();
   }
@@ -167,35 +145,17 @@ export class PinMaintainer {
   }
 
   /**
-   * Record a binding-checked channel-plane input at the route funnel, before its rumor is stored, so an Edit's seal is
-   * held by the time the Edit can be planned. Supply an explicit source only from an authenticated route.
-   */
-  noteChannelInput(info: PlaneInfo, decoded: DecodedEvent, source?: string): void {
-    if (source !== undefined) decoded = { ...decoded, wrapAuthor: source };
-    if (!this.disposed) this.seals.note(info, decoded, this.host.duties().clock.now() / 1000);
-  }
-
-  /**
-   * Drop seals from the retired address and fence work planned from the old input snapshot, including a deletion
+   * Fence work planned from the old input snapshot of a channel whose source was retired, including a deletion
    * omission already in signing. The host must next emit its cutoff-filtered inputs, even if the rumor ids did not
    * change (an alternate source can keep the same Edit visible with a different seal).
    */
-  invalidateChannelInputSource(channelId: string, source: string, cutoff: number): void {
+  invalidateChannelInputSource(channelId: string): void {
     if (this.disposed) return;
-    this.seals.invalidateSource(channelId, source, cutoff);
     const watch = this.watched.get(channelId);
     if (!watch) return;
     watch.cutoffRevision = ++this.cutoffRevision;
     watch.waitingForInputs = true;
     this.host.duties().reevaluate();
-  }
-
-  /**
-   * Forget the Edit seals whose signed expiry passed by `now` (Unix seconds), so expired Edit text is not kept in memory
-   * either, even when a store's own expiry timer removed the Edit before any purge found it (CORD-08 §3).
-   */
-  forgetExpiredInputs(now: number): void {
-    this.seals.forgetExpired(now);
   }
 
   /**
@@ -281,9 +241,9 @@ export class PinMaintainer {
     const state = this.host.view.value.state;
     const channels = state.channels.map(({ channel_id: id, private: isPrivate }) => {
       const keys = isPrivate
-        ? `${this.host.privateChannelKey(id)?.epoch ?? "none"}/${this.host.channelKeyEpochs(id)}`
+        ? `${this.reader.privateChannelKey(id)?.epoch ?? "none"}/${this.reader.keyEpochs(id)}`
         : "public";
-      return [id, this.host.headHash(id) ?? "", keys].join(":");
+      return [id, this.reader.headHash(id) ?? "", keys].join(":");
     }).join("|");
     return `${channels}#${[...state.banlist].sort().join(",")}`;
   }
@@ -293,20 +253,15 @@ export class PinMaintainer {
     const wanted = new Set<string>();
     if (this.host.phase.value === "live" && this.host.canWrite()) {
       for (const channel of this.host.view.value.state.channels) {
-        if (this.host.headHash(channel.channel_id) === undefined) continue;
-        const list = this.host.pinList(channel.channel_id);
+        if (this.reader.headHash(channel.channel_id) === undefined) continue;
+        const list = this.reader.pinList(channel.channel_id);
         if (list.available && list.entries.length > 0) wanted.add(channel.channel_id);
       }
     }
-    // Once live, a channel that left the folded state keeps no seals; before then the state may still be filling.
-    if (this.host.phase.value === "live") {
-      const present = new Set(this.host.view.value.state.channels.map((channel) => channel.channel_id));
-      for (const channelId of this.seals.channelIds()) if (!present.has(channelId)) this.seals.dropChannel(channelId);
-    }
     for (const [channelId, watch] of [...this.watched]) {
       if (
-        wanted.has(channelId) && watch.head === this.host.headHash(channelId) &&
-        watch.epochs === this.host.channelKeyEpochs(channelId)
+        wanted.has(channelId) && watch.head === this.reader.headHash(channelId) &&
+        watch.epochs === this.reader.keyEpochs(channelId)
       ) continue;
       watch.sub?.unsubscribe();
       this.watched.delete(channelId);
@@ -314,8 +269,8 @@ export class PinMaintainer {
     for (const channelId of wanted) {
       if (this.watched.has(channelId)) continue;
       const watch: Watch = {
-        head: this.host.headHash(channelId)!,
-        epochs: this.host.channelKeyEpochs(channelId),
+        head: this.reader.headHash(channelId)!,
+        epochs: this.reader.keyEpochs(channelId),
         rumors: [],
         cutoffRevision: this.cutoffRevision,
         waitingForInputs: true,
@@ -333,26 +288,24 @@ export class PinMaintainer {
   }
 
   /** Plan from current state; used both to decide a request and to re-plan at fire time. */
-  private plan(channelId: string): { plan: PinUpkeepPlan; list: PinListRead; key: SealKey | undefined } {
+  private plan(channelId: string): { plan: PinUpkeepPlan; list: PinListRead; key: PinListSealKey | undefined } {
     const channel = this.host.view.value.state.channels.find((value) => value.channel_id === channelId);
     const now = this.host.duties().clock.now() / 1000;
-    const list = this.host.pinList(channelId);
-    const key = channel?.private ? this.host.privateChannelKey(channelId) : undefined;
+    const list = this.reader.pinList(channelId);
+    const key = channel?.private ? this.reader.privateChannelKey(channelId) : undefined;
     const plan = channel
       ? planPinUpkeep({
         channelId,
         list,
-        headForm: describePinList(this.host.headContent(channelId)),
+        headForm: describePinList(this.reader.headContent(channelId)),
         channelPrivate: channel.private,
         sealKeyEpoch: key?.epoch,
         rumors: this.watched.get(channelId)?.rumors ?? [],
-        editProof: (pin, edit) => {
-          const proofs = this.watched.get(channelId)?.editProofs;
-          return proofs ? proofs.get(edit.id) : this.seals.proof(channelId, pin, edit, now);
-        },
+        // Only proofs read with the current inputs count: they come from retained rows that passed every cutoff.
+        editProof: (_pin, edit) => this.watched.get(channelId)?.editProofs?.get(edit.id),
         now,
         isBanned: (pubkey) => this.host.view.value.state.banlist.has(pubkey),
-        verify: (entry, id) => this.host.verify(entry, id),
+        verify: (entry, id) => this.reader.verify(entry, id),
       })
       : { kind: "none" as const };
     return { plan, list, key };
@@ -363,7 +316,7 @@ export class PinMaintainer {
     const watch = this.watched.get(channelId);
     if (!watch || watch.waitingForInputs) return;
     const cutoffRevision = watch.cutoffRevision;
-    const headHash = this.host.headHash(channelId);
+    const headHash = this.reader.headHash(channelId);
     if (headHash === undefined) return;
     const { plan, list } = this.plan(channelId);
     // A blocked plan (a sealed head on a now-public channel) is never re-formed as public: no duty is requested.
@@ -372,7 +325,7 @@ export class PinMaintainer {
     // The pinner is an entry's proven author or the client that pinned it through setPins (D-08).
     const recorded = this.pinned.get(channelId);
     const own = list.available && list.entries.some((entry) => {
-      const verified = this.host.verify(entry, channelId);
+      const verified = this.reader.verify(entry, channelId);
       return verified !== undefined && plan.affected.includes(verified.rumor.id) &&
         (verified.rumor.pubkey === this.host.self || recorded?.has(verified.rumor.id) === true);
     });
@@ -388,7 +341,7 @@ export class PinMaintainer {
     const currentHead = () =>
       !this.disposed && this.host.phase.value === "live" && this.host.canWrite() &&
       this.host.view.value.state.channels.some((value) => value.channel_id === channelId) &&
-      this.host.headHash(channelId) === headHash;
+      this.reader.headHash(channelId) === headHash;
     const request: DutyOptions = {
       key: `pin-upkeep:${channelId}:${headHash}`,
       slot: `pin-upkeep:${channelId}`,
@@ -416,7 +369,10 @@ export class PinMaintainer {
           return this.reportSkip("over-cap", channelId, headHash);
         }
         context.assertAlive();
-        await this.host.publishPinList(channelId, content, headHash, rewrite.stage, () => context.assertAlive());
+        await this.host.publisher.publish(channelId, content, rewrite.stage, {
+          expectedHead: headHash,
+          check: () => context.assertAlive(),
+        });
         const stamps = this.published.get(channelId) ?? [];
         stamps.push(duties.clock.now());
         this.published.set(channelId, stamps);
