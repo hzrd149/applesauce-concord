@@ -190,24 +190,26 @@ export class CommunityWriters {
       options.transport.coverage,
     ]);
     this.reread = new WriterEvidenceReread({
-      scheduler: sharedSyncScheduler(options.eventStore),
-      sync: options.transport.sync,
-      wraps: options.eventStore,
-      material: options.transport.material$,
-      keys: () => this.keys,
-      planes: () => this.ingest.rolesV2Planes(),
-      authorityPhase: options.runtime.authorityPhase,
-      changes$: this.changes$,
-      active: () => !this.disposed && !this.sealed,
-      stopped: this.work.signal,
-      access: {
+      source: {
+        scheduler: sharedSyncScheduler(options.eventStore),
+        sync: options.transport.sync,
+        wraps: options.eventStore,
+      },
+      ingress: {
+        retainAccess: (wrap, info) => options.transport.retainAccess(wrap, info),
+        route: (info, decoded, report, wire) => options.transport.route(info, decoded, report, wire),
+      },
+      runtime: { material: options.transport.material$, authorityPhase: options.runtime.authorityPhase },
+      work: this.work,
+      evidence: {
+        planes: () => this.ingest.rolesV2Planes(),
         open: (wrap, channelId) => openChannelAccess(wrap, channelAccessPlane(this.material, channelId)),
         record: (opened) => this.evidence.record(opened.accessAddress, opened.delivery),
+        snapshot: (id) => this.snapshots.writerBackstopSnapshot(id, true),
       },
-      retainAccess: (wrap, info) => options.transport.retainAccess(wrap, info),
-      route: (info, decoded, report, wire) => options.transport.route(info, decoded, report, wire),
+      keys: () => this.keys,
+      changes$: this.changes$,
       waitForAuthorityView: (material) => options.waitForAuthorityView(material),
-      snapshot: (id) => this.snapshots.writerBackstopSnapshot(id, true),
     });
     this.writerLedgerEffects = new WriterLedgerEffects({
       communityId: this.communityId,

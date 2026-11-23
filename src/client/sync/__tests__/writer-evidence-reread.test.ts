@@ -47,34 +47,42 @@ async function fixture() {
   let waitForView = () => Promise.resolve();
   const pool = new RelayPool({ WebSocket: EoseSocket as unknown as RelayPoolOptions["WebSocket"], keepAlive: 0 });
   const reread = new WriterEvidenceReread<string, never>({
-    scheduler: {
-      schedule: (priority, task, signal) => {
-        scheduled++;
-        return scheduler.schedule(priority, task, signal);
+    source: {
+      scheduler: {
+        schedule: (priority, task, signal) => {
+          scheduled++;
+          return scheduler.schedule(priority, task, signal);
+        },
       },
+      sync: {
+        signal: new AbortController().signal,
+        pool,
+        signers: new StreamSigners(),
+        eventStore: store,
+        relays: ["wss://relay.test/"],
+        logger: logger.extend("reread-test"),
+        decodeLogger: logger.extend("reread-test:decode"),
+      },
+      wraps: store,
     },
-    sync: {
-      signal: new AbortController().signal,
-      pool,
-      signers: new StreamSigners(),
-      eventStore: store,
-      relays: ["wss://relay.test/"],
-      logger: logger.extend("reread-test"),
-      decodeLogger: logger.extend("reread-test:decode"),
+    ingress: { retainAccess: () => Promise.resolve(false), route: () => Promise.resolve() },
+    runtime: { material: asValueStream(material$), authorityPhase: asValueStream(phase$) },
+    work: {
+      get disposed() {
+        return stopped.signal.aborted;
+      },
+      sealed: false,
+      signal: stopped.signal,
     },
-    wraps: store,
-    material: asValueStream(material$),
+    evidence: {
+      planes: () => new Map(),
+      open: () => undefined,
+      record: () => {},
+      snapshot: (id) => `complete:${id}`,
+    },
     keys: () => keys,
-    planes: () => new Map(),
-    authorityPhase: asValueStream(phase$),
     changes$: phase$,
-    active: () => !stopped.signal.aborted,
-    stopped: stopped.signal,
-    access: { open: () => undefined, record: () => {} },
-    retainAccess: () => Promise.resolve(false),
-    route: () => Promise.resolve(),
     waitForAuthorityView: () => waitForView(),
-    snapshot: (id) => `complete:${id}`,
   });
   return {
     reread,
