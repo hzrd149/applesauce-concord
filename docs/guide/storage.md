@@ -208,6 +208,7 @@ to confirm when pending history can become visible and when already held message
 Emit `undefined` while the policy is unsettled and an empty set when it is settled with no bans.
 
 ```ts
+import { BehaviorSubject } from "rxjs";
 import { ConcordPrivateChannel, Envelopes } from "@applesauce/concord/client";
 
 const database = envelopeDatabaseFactory(pubkey, communityId);

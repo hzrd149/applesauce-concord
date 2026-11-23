@@ -86,6 +86,8 @@ export {
   type PrivateChannelWriterChat,
 } from "./channels/private-channel.ts";
 export type { ChannelAdmission } from "./channels/channel-admissions.ts";
+/** The moderator-delete predicate a private channel's `authority` may carry as `canModerate`. */
+export type { ModerationAuthority } from "./channels/timeline.ts";
 export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
 export type { ChannelWindow, ChannelWindowOptions } from "./channels/envelope-timeline.ts";
 export { ConcordChannelDraft, type ConcordDraftSender } from "./channels/drafts.ts";
