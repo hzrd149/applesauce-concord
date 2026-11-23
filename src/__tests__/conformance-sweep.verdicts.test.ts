@@ -1022,11 +1022,20 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "EXP-06.purge-wins",
     verdict: "killed",
+    mutation: "exp-purge-skips-edits",
+    digest: "c725c825038e8b7a849d13a4da04f0a59c548518c2198ff5dcad57a7733c0fe0",
+    failing:
+      "ConcordCommunity pins and expiration purge (EXP-06) > purge removes an expired newest Edit even when a pin then shows older bundled text (D-19)",
+    sweptAt: "974cbdaa77f4484f9f9e766e3ecdbef6ab1f20db",
+  },
+  {
+    row: "EXP-06.edit-proof-expiry",
+    verdict: "killed",
     mutation: "exp-edit-proof-past-expiry",
     digest: "4619d2495e46684859e095985b9ab0c3e547cb3a139136481a8effc518e3d505",
     failing:
       "ConcordCommunity pins and expiration purge (EXP-06) > keeps an Edit through its last half-second and purges its proof at exact expiry (CORD-08 §3)",
-    sweptAt: "add6eba3f840702a699bc1aa47f2d30b13874fb1",
+    sweptAt: "974cbdaa77f4484f9f9e766e3ecdbef6ab1f20db",
   },
   {
     row: "REL-01.exp-malformed-timer-off",
