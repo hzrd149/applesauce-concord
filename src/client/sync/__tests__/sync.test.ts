@@ -28,7 +28,8 @@ import { bindToChannel } from "../../../operations/channel.ts";
 import { ChatMessageFactory } from "applesauce-common/factories";
 import { PERM, VSK } from "../../../types.ts";
 import type { JoinMaterial } from "../../../types.ts";
-import { buildChain, syncAuthors, type SyncContext, syncEpochs } from "../sync.ts";
+import { syncAuthors, type SyncContext } from "../sync.ts";
+import { buildChain, syncEpochs } from "../epoch-walk.ts";
 
 /** A captured relay-level filter (the shape `servingPool`'s `request` receives). */
 type CapturedFilter = { kinds?: number[]; authors?: string[]; since?: number; until?: number };

@@ -15,7 +15,14 @@ import { bindToChannel } from "../../../operations/channel.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import { trackedAbort } from "../../__tests__/abort-tracking.ts";
 import type { EpochWalkInputs } from "../context.ts";
-import { streamAuthorBatch, type StreamSyncContext, SyncIngressOverflow, SyncStreamError } from "../sync-stream.ts";
+import {
+  startOnSubscribe,
+  streamAuthorBatch,
+  streamAuthorIngress,
+  type StreamSyncContext,
+  SyncIngressOverflow,
+  SyncStreamError,
+} from "../sync-stream.ts";
 
 function gate<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -159,10 +166,11 @@ for (const ending of ["EOSE", "CLOSED"] as const) {
     ctx.relays = ["wss://local-wire.test/"];
     let clean = 0;
     try {
-      const load = streamAuthorBatch(ctx, [author], planes, {}, {
-        onCleanRelay: () => clean++,
-        onAdmitted: () => {},
+      const ingress = streamAuthorIngress(ctx, [author], planes, {}, "incoming");
+      ingress.events$.subscribe((event) => {
+        if (event.type === "clean-relay") clean++;
       });
+      const load = ingress.settled;
       if (ending === "EOSE") {
         expect((await load).complete).toBe(true);
         expect(clean).toBe(1);
@@ -187,9 +195,11 @@ it("does not treat a pool liveness skip as clean authority coverage", async () =
   });
   ctx.pool.filterRelays = () => [];
   try {
-    const outcome = await streamAuthorBatch(ctx, [author], planes, {}, {
-      onCleanRelay: () => clean++,
-    }).catch((error) => error);
+    const ingress = streamAuthorIngress(ctx, [author], planes, {}, "incoming");
+    ingress.events$.subscribe((event) => {
+      if (event.type === "clean-relay") clean++;
+    });
+    const outcome = await ingress.settled.catch((error) => error);
     expect(outcome).toBeInstanceOf(SyncStreamError);
     expect(Object.values((outcome as SyncStreamError).batch.relays).map((relay) => relay.state)).toEqual([
       "skipped",
@@ -684,4 +694,32 @@ it("gates page issuance on persistence and streams a synchronous history larger 
     release.resolve();
     store.dispose();
   }
+});
+
+it("startOnSubscribe starts its run once, at the first subscription, and settles only after it", async () => {
+  let runs = 0;
+  let finish!: (value: string) => void;
+  const { events$, settled } = startOnSubscribe<string, number>((signals) => {
+    runs++;
+    signals.next(1);
+    return new Promise<string>((resolve) => finish = resolve);
+  });
+  let done = false;
+  void settled.then(() => done = true);
+  await Promise.resolve();
+  expect(runs).toBe(0);
+  expect(done).toBe(false);
+  const first: number[] = [];
+  const second: number[] = [];
+  const a = events$.subscribe((value) => first.push(value));
+  const b = events$.subscribe((value) => second.push(value));
+  // The first subscriber observes the run's synchronous prefix; the second joins the same run.
+  expect(runs).toBe(1);
+  expect(first).toEqual([1]);
+  expect(second).toEqual([]);
+  finish("ok");
+  expect(await settled).toBe("ok");
+  expect(runs).toBe(1);
+  a.unsubscribe();
+  b.unsubscribe();
 });

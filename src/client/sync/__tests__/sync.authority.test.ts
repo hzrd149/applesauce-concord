@@ -21,7 +21,9 @@ import { type TrackedAbort, trackedAbort } from "../../__tests__/abort-tracking.
 import { StreamSigners } from "../../runtime/auth.ts";
 import { decodeReceivedWrap } from "../receive.ts";
 import { type ScheduledSyncTask, type SyncPriority, SyncScheduler } from "../scheduler.ts";
-import { syncAuthorityAuthors, syncAuthorityEpoch, syncAuthors, type SyncContext, syncEpoch } from "../sync.ts";
+import { syncAuthorityAuthors, syncAuthors, type SyncContext } from "../sync.ts";
+import { syncAuthorityEpoch } from "../current-authority-read.ts";
+import { syncEpoch } from "../epoch-walk.ts";
 import type { SyncRead } from "../context.ts";
 
 // With no admitted queue, an authority job can only be admitted if it has a
@@ -269,6 +271,45 @@ describe("syncAuthorityEpoch — accepted current authority without chat replay"
       }
     });
   }
+
+  it("rejects an incoming read promptly when its clean-relay handler throws, without waiting on a silent peer", async () => {
+    const f = await fixture();
+    const scheduler = new SyncScheduler();
+    const silent = new Subject<NostrEvent>();
+    let work: ReturnType<typeof syncAuthorityEpoch> | undefined;
+    const tracked: Promise<unknown>[] = [];
+    try {
+      const fastUrl = "wss://fast/";
+      const silentUrl = "wss://silent/";
+      const pool = {
+        relay: (url: string) => ({
+          url,
+          getSupported: async () => [],
+          request: () =>
+            url === fastUrl ? from(f.events) : new Observable<NostrEvent>((subscriber) => silent.subscribe(subscriber)),
+        }),
+      } as unknown as SyncContext["pool"];
+      work = syncAuthorityEpoch({ ...f.ctx, pool, relays: [fastUrl, silentUrl] }, f.material, undefined, {
+        transportScheduler: scheduler,
+        incoming: {
+          track: (settled) => tracked.push(settled),
+          route: (_info, _event, report) => report?.("retained"),
+          usable: () => {
+            throw new Error("usable handler failed");
+          },
+        },
+      });
+      const outcome = await Promise.race([
+        work.then(() => "resolved", (error: Error) => error.message),
+        settle().then(() => "hung on the silent peer"),
+      ]);
+      expect(outcome).toBe("usable handler failed");
+    } finally {
+      silent.complete();
+      await Promise.allSettled([work, ...tracked, scheduler.dispose()]);
+      f.store.dispose();
+    }
+  });
 
   it("reads sparse accepted epoch 3 directly, ignoring old exclusion and missing epoch-2 capability", async () => {
     const f = await fixture();

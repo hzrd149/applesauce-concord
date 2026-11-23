@@ -44,17 +44,9 @@ export type {
   ConcordMediaUnavailableReason,
 } from "./media/types.ts";
 export type { ConcordDraftAddress, ConcordDraftStore, ConcordMessageDraft } from "./storage/drafts/types.ts";
-export {
-  buildChain,
-  type EpochResult,
-  type EpochTransition,
-  type EpochWalkResult,
-  planeStoreKey,
-  syncAuthors,
-  type SyncContext,
-  syncEpoch,
-  syncEpochs,
-} from "./sync/sync.ts";
+export { planeStoreKey, syncAuthors, type SyncContext } from "./sync/sync.ts";
+export { buildChain, type EpochWalkResult, syncEpoch, syncEpochs } from "./sync/epoch-walk.ts";
+export type { EpochResult, EpochTransition } from "./sync/epoch-selection.ts";
 export type {
   EpochWalkInputs,
   PlaneIngress,

@@ -28,7 +28,7 @@ import { acceptedPredecessor } from "./capabilities.ts";
 import { type HistoryProofEvidence, sameHistoryAuthority } from "./history-proof.ts";
 import { sameMaterialCoordinate } from "./root-coordinate.ts";
 import { observeRotationSigner } from "./rotation-observation.ts";
-import { type EpochResult, readIncomingOwnerSuccessor } from "./sync.ts";
+import { type EpochResult, readIncomingOwnerSuccessor } from "./epoch-selection.ts";
 import { streamAuthorBatch, type StreamSyncContext } from "./sync-stream.ts";
 
 export { sameMaterialCoordinate } from "./root-coordinate.ts";

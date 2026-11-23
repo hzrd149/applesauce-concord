@@ -11,7 +11,7 @@ import { giftWrap } from "../../../operations/gift-wrap.ts";
 import { includeRekeyChunk } from "../../../operations/rekey.ts";
 import { decodeReceivedWrap } from "../receive.ts";
 import { RootRotation } from "../root-rotation.ts";
-import { readIncomingOwnerSuccessor } from "../sync.ts";
+import { readIncomingOwnerSuccessor } from "../epoch-selection.ts";
 
 async function fixture() {
   const owner = new PrivateKeySigner(new Uint8Array(32).fill(4));

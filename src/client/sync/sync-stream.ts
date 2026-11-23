@@ -4,7 +4,19 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
 import { createSyncLoader, type SyncRelayStatus } from "applesauce-loaders/loaders";
 import { Relay, RelayLiveness } from "applesauce-relay";
-import { concatWith, defer, EMPTY, from, ignoreElements, map, ReplaySubject, takeUntil, tap } from "rxjs";
+import {
+  concatWith,
+  defer,
+  EMPTY,
+  from,
+  ignoreElements,
+  map,
+  Observable,
+  ReplaySubject,
+  Subject,
+  takeUntil,
+  tap,
+} from "rxjs";
 
 import { BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
@@ -18,13 +30,11 @@ export { proofWireSize } from "./wire-bounds.ts";
 /** Only report outcomes established at the owning route's commit boundary. */
 export type StreamRouteOutcome = SyncRouteOutcome;
 
-/** A finite incremental read: transport, cancellation and ingress, plus internal reporting hooks.
+/** A finite incremental read: transport, cancellation and ingress, plus its synchronous admission fence.
  *  Legacy route callbacks can ignore the third argument. */
 export interface StreamSyncContext extends SyncRead, PlaneIngress {
   /** Synchronous proof fence for a verified input accepted by the bounded route queue. */
   onRouteAdmission?: (info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent) => void;
-  /** Reports a partial copy of finite coverage without waiting for other relay sources. */
-  progress?: (batch: StreamBatch) => void;
 }
 
 /** Counts distinguish wire receipt, authentication, and awaited routing outcomes. */
@@ -63,12 +73,71 @@ export interface StreamLimits {
   };
 }
 
-/** Accepted-current authority only: report clean relay coverage without ending the shared load. */
-export interface IncomingAuthorityStream {
-  onCleanRelay: (pendingPeers: boolean) => void;
-  onAdmitted?: (info: PlaneInfo, event: DecodedEvent) => void;
-  /** Exact bounded local replay has drained before transport starts. */
-  onReplayDrained?: () => void;
+/**
+ * How a stream reads: a plain finite read, or an accepted-current authority read that replays terminal authors first,
+ * starts REQ without waiting on relay limits, consults relay liveness and reports admissions, drained replay and
+ * clean relays as {@link IngressSignal}s without ending the shared load.
+ */
+export type StreamMode = "finite" | "incoming";
+
+/** One synchronous notification from a running stream; emitted in order with the admissions it describes. */
+export type IngressSignal =
+  /** Incoming only: a verified input was admitted, before its route runs. */
+  | { type: "admitted"; info: PlaneInfo; event: DecodedEvent }
+  /** Incoming only: a relay completed cleanly; `pendingPeers` while other relays are still loading. */
+  | { type: "clean-relay"; relay: string; pendingPeers: boolean }
+  /** Incoming only: exact bounded local replay has drained before transport starts. */
+  | { type: "replay-drained" }
+  /** A partial copy of finite coverage, without waiting for other relay sources. */
+  | { type: "progress"; batch: StreamBatch };
+
+/** A stream run: its ordered signals, and its settlement once every admitted write drained. */
+export interface StreamIngress {
+  /** The first subscription starts the run synchronously, so it observes every signal; later subscribers join the
+   *  running stream. Unsubscribing never stops the run (its context `signal` does). Completes on settlement. */
+  events$: Observable<IngressSignal>;
+  /** The final batch, or a {@link SyncStreamError} carrying the drained partial batch. Settles only once started. */
+  settled: Promise<StreamBatch>;
+}
+
+/**
+ * Wrap a run whose notifications go to a Subject so that the first `events$` subscription starts it synchronously:
+ * no signal emitted by the run's synchronous prefix is lost, and the run starts exactly when a callback would have.
+ * @param run Starts the work, emitting into `signals`.
+ * @returns The signals and the run's settlement, which stays pending until the first subscription.
+ */
+export function startOnSubscribe<T, E>(
+  run: (signals: Subject<E>) => Promise<T>,
+): { events$: Observable<E>; settled: Promise<T> } {
+  const signals = new Subject<E>();
+  let started = false;
+  let resolve!: (value: T) => void;
+  let reject!: (cause: unknown) => void;
+  const settled = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  const events$ = new Observable<E>((subscriber) => {
+    const subscription = signals.subscribe(subscriber);
+    if (!started) {
+      started = true;
+      let result: Promise<T>;
+      try {
+        result = run(signals);
+      } catch (cause) {
+        result = Promise.reject(cause);
+      }
+      result.then((value) => {
+        resolve(value);
+        signals.complete();
+      }, (cause) => {
+        reject(cause);
+        signals.complete();
+      });
+    }
+    return subscription;
+  });
+  return { events$, settled };
 }
 
 /** Observe the SDK's AUTH-aware REQ lifecycle without changing its completion policy. */
@@ -133,13 +202,39 @@ export class SyncStreamError extends AggregateError {
  * deleting partitions, and its route must revalidate access at its own asynchronous commit boundary.
  * This is a finite reconciliation job, not a gap-free live subscription or a shared cross-job budget.
  */
-export async function streamAuthorBatch(
+export function streamAuthorBatch(
   ctx: StreamSyncContext,
   authors: string[],
   planes: ReadonlyMap<string, PlaneInfo>,
   limits: StreamLimits = {},
-  authority?: IncomingAuthorityStream,
+  mode: StreamMode = "finite",
 ): Promise<StreamBatch> {
+  return runStream(ctx, authors, planes, limits, mode);
+}
+
+/**
+ * {@link streamAuthorBatch} with its {@link IngressSignal}s. Subscribing to `events$` starts the read synchronously;
+ * each signal is emitted synchronously at the admission, replay or relay status it reports.
+ */
+export function streamAuthorIngress(
+  ctx: StreamSyncContext,
+  authors: string[],
+  planes: ReadonlyMap<string, PlaneInfo>,
+  limits: StreamLimits = {},
+  mode: StreamMode = "finite",
+): StreamIngress {
+  return startOnSubscribe((signals: Subject<IngressSignal>) => runStream(ctx, authors, planes, limits, mode, signals));
+}
+
+async function runStream(
+  ctx: StreamSyncContext,
+  authors: string[],
+  planes: ReadonlyMap<string, PlaneInfo>,
+  limits: StreamLimits,
+  mode: StreamMode,
+  signals?: Subject<IngressSignal>,
+): Promise<StreamBatch> {
+  const authority = mode === "incoming";
   const maxPending = limits.maxPending ?? 64;
   const maxBytes = limits.maxPendingBytes ?? 4 * 1024 * 1024;
   const proof = limits.proof;
@@ -183,14 +278,13 @@ export async function streamAuthorBatch(
   let writeError: { cause: unknown } | undefined;
   let transportError: { cause: unknown } | undefined;
   let terminalPending = false;
+  // Subscribers own their handler errors (rxjs reports an uncaught one asynchronously); a notification never
+  // interrupts transport or an already-admitted durable write.
+  const notify = (event: IngressSignal) => signals?.next(event);
   const progress = () => {
-    if (!ctx.progress) return;
+    if (!signals?.observed) return;
     const relays = Object.fromEntries(Object.entries(result.relays).map(([url, value]) => [url, { ...value }]));
-    try {
-      ctx.progress({ ...result, relays, complete: false });
-    } catch {
-      // Diagnostics cannot interrupt transport or an already-admitted durable write.
-    }
+    notify({ type: "progress", batch: { ...result, relays, complete: false } });
   };
   const recordTransportError = (cause: unknown) => {
     transportError ??= { cause };
@@ -277,7 +371,7 @@ export async function streamAuthorBatch(
     pending.add(admission);
     if (terminal) terminalPending = true;
     bytes += size;
-    authority?.onAdmitted?.(accepted.info, accepted.decoded);
+    if (authority) notify({ type: "admitted", info: accepted.info, event: accepted.decoded });
     ctx.onRouteAdmission?.(accepted.info, accepted.decoded, event);
     const route = async () => {
       try {
@@ -360,7 +454,7 @@ export async function streamAuthorBatch(
     }
     if (ctx.signal.aborted) cancel();
     if (!stopped) {
-      authority?.onReplayDrained?.();
+      if (authority) notify({ type: "replay-drained" });
       const guarded:
         & Parameters<typeof createSyncLoader>[0]["eventStore"]
         & Pick<EventStore, "getByFilters" | "getTimeline" | "getEvent" | "hasEvent"> = {
@@ -442,7 +536,7 @@ export async function streamAuthorBatch(
                 for (const relay of Object.values(status.relays)) {
                   if (relay.state !== "complete" || clean.has(relay.relay)) continue;
                   clean.add(relay.relay);
-                  authority.onCleanRelay(!status.done);
+                  notify({ type: "clean-relay", relay: relay.relay, pendingPeers: !status.done });
                 }
               }
               if (!status.done) return;
