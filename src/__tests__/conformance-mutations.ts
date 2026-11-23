@@ -1805,9 +1805,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pin-maintainer.ts",
-        find:
-          "        await this.host.publishPinList(channelId, content, headHash, rewrite.stage, () => context.assertAlive());",
-        replace: "        await this.host.publishPinList(channelId, content, headHash, rewrite.stage, () => {});",
+        find: "          check: () => context.assertAlive(),\n        });",
+        replace: "          check: () => {},\n        });",
       },
     ],
     note:
@@ -1820,15 +1819,15 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pin-maintainer.ts",
-        find: "        wanted.has(channelId) && watch.head === this.host.headHash(channelId) &&",
+        find: "        wanted.has(channelId) && watch.head === this.reader.headHash(channelId) &&",
         replace:
-          "        (wanted.has(channelId) || !this.host.view.value.state.channels.some((value) => value.channel_id === channelId)) &&\n        watch.head === this.host.headHash(channelId) &&",
+          "        (wanted.has(channelId) || !this.host.view.value.state.channels.some((value) => value.channel_id === channelId)) &&\n        watch.head === this.reader.headHash(channelId) &&",
       },
       {
         file: "client/pins/pin-maintainer.ts",
         find:
-          "      this.host.view.value.state.channels.some((value) => value.channel_id === channelId) &&\n      this.host.headHash(channelId) === headHash;",
-        replace: "      this.host.headHash(channelId) === headHash;",
+          "      this.host.view.value.state.channels.some((value) => value.channel_id === channelId) &&\n      this.reader.headHash(channelId) === headHash;",
+        replace: "      this.reader.headHash(channelId) === headHash;",
       },
       {
         file: "client/pins/pin-maintainer.ts",
@@ -2166,7 +2165,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     rows: ["REL-01.pin-violating-edition-empty-list"],
     sites: [
       {
-        file: "client/pins/pins.ts",
+        file: "client/pins/pin-list.ts",
         find:
           "    if (!head || verified?.suspended.has(eid) || head.vsk !== VSK.PINS) return { available: false };\n    return readPinList(",
         replace:

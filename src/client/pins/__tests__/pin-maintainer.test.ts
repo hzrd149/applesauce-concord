@@ -139,21 +139,25 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
     ),
     phase: valueStream(() => live.phase, phase$.pipe(map(() => live.phase))),
     canWrite: () => live.canWrite,
-    pinList: () =>
-      live.head === undefined || !live.readable ? { available: false } : { available: true, entries: live.entries },
-    // A real Control Plane keeps serving a deleted channel's head and list, so the fake serves them regardless.
-    headHash: () => live.head,
-    headContent: () => options.headContent ?? JSON.stringify({ entries: live.entries }),
     channelInputs: () => inputs$.pipe(map((rumors) => ({ rumors, complete: true, editProofs: new Map(proofs) }))),
-    verify: (entry, channelId) => verifyPinEntry(entry, channelId),
-    privateChannelKey: () => options.sealKey,
-    channelKeyEpochs: () => live.keyEpochs,
-    publishPinList: async (channelId, content, expectedHead, stage, check) => {
-      control.entered?.resolve();
-      if (control.hold) await control.hold.promise;
-      if (control.failWith) throw control.failWith();
-      check();
-      calls.push({ channelId, content, expectedHead, stage });
+    reader: {
+      pinList: () =>
+        live.head === undefined || !live.readable ? { available: false } : { available: true, entries: live.entries },
+      // A real Control Plane keeps serving a deleted channel's head and list, so the fake serves them regardless.
+      headHash: () => live.head,
+      headContent: () => options.headContent ?? JSON.stringify({ entries: live.entries }),
+      verify: (entry, channelId) => verifyPinEntry(entry, channelId),
+      privateChannelKey: () => options.sealKey,
+      keyEpochs: () => live.keyEpochs,
+    },
+    publisher: {
+      publish: async (channelId, content, stage, guard) => {
+        control.entered?.resolve();
+        if (control.hold) await control.hold.promise;
+        if (control.failWith) throw control.failWith();
+        guard?.check?.();
+        calls.push({ channelId, content, expectedHead: String(guard?.expectedHead), stage: String(stage) });
+      },
     },
   };
 
@@ -404,7 +408,7 @@ describe("PinMaintainer upkeep", () => {
     }
   });
 
-  // Non-vacuity: pass a no-op check to host.publishPinList instead of one that calls ctx.assertAlive(). The fake
+  // Non-vacuity: pass a no-op check to host.publisher.publish instead of one that calls ctx.assertAlive(). The fake
   // publish then records the edition although canWrite turned false, so the no-publication assertion fails.
   it("demotion during publication aborts before the edition is published", async () => {
     const mine = await pinned("mine", selfSigner);
