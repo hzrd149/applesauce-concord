@@ -18,6 +18,7 @@ import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
 import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
 import { memoryStorage } from "../../storage/key-value/memory.ts";
 import { readEnvelopeSource } from "../../sync/history-evidence.ts";
+import type { SyncRead } from "../../sync/context.ts";
 import { decodeReceivedWrap } from "../../sync/receive.ts";
 import { ChannelAccess } from "../channel-access.ts";
 import { CommunityWriters } from "../community-writers.ts";
@@ -118,9 +119,12 @@ async function fixture() {
     partition: (name) => store.partition(name),
     transport: {
       urls: () => [],
-      get sync(): never {
-        return neverExpected();
-      },
+      // Any authority reread spreads this transport, which reads its pool.
+      sync: {
+        get pool(): never {
+          return neverExpected();
+        },
+      } as unknown as SyncRead,
       material$: valueStream(
         () => material,
         defer(() => {

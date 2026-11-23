@@ -87,7 +87,8 @@ import { createReceiveDecoder } from "../sync/receive.ts";
 import { coordinateSignal } from "../sync/coordinate-signal.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { SyncRead } from "../sync/context.ts";
-import { streamAuthorBatch, type StreamRouteOutcome } from "../sync/sync-stream.ts";
+import type { StreamRouteOutcome } from "../sync/sync-stream.ts";
+import { WriterEvidenceReread } from "../sync/writer-evidence-reread.ts";
 import { buildChannelAccessWraps, openChannelAccess } from "./access-delivery.ts";
 import type { ChannelAccess, ChannelVisibilityPolicy } from "./channel-access.ts";
 import type { PrivateChannelHost, PrivateChannelMaterialStage } from "./private-channel-host.ts";
@@ -190,6 +191,10 @@ export class CommunityWriters {
   };
 
   private readonly capabilities: WriterCapabilityStore;
+  private readonly reread: WriterEvidenceReread<
+    WriterBackstopSnapshot,
+    NonNullable<ReturnType<typeof openChannelAccess>>
+  >;
   private readonly removals: Subscription;
 
   constructor(private readonly options: CommunityWritersOptions) {
@@ -204,6 +209,26 @@ export class CommunityWriters {
       options.runtime.authority.authority$,
       options.transport.coverage,
     ]);
+    this.reread = new WriterEvidenceReread({
+      scheduler: sharedSyncScheduler(options.eventStore),
+      sync: options.transport.sync,
+      wraps: options.eventStore,
+      material: options.transport.material$,
+      keys: () => this.keys,
+      planes: () => this.rolesV2Planes(),
+      authorityPhase: options.runtime.authorityPhase,
+      changes$: this.changes$,
+      active: () => !this.disposed && !this.sealed,
+      stopped: this.cancelled.signal,
+      access: {
+        open: (wrap, channelId) => openChannelAccess(wrap, this.channelAccessPlane(channelId)),
+        record: (opened) => this.recordChannelAccess(opened.accessAddress, opened.delivery),
+      },
+      retainAccess: (wrap, info) => options.transport.retainAccess(wrap, info),
+      route: (info, decoded, report, wire) => options.transport.route(info, decoded, report, wire),
+      waitForAuthorityView: (material) => options.waitForAuthorityView(material),
+      snapshot: (id) => this.writerBackstopSnapshot(id, true),
+    });
     this.writerLedgerEffects = new WriterLedgerEffects({
       communityId: this.communityId,
       actor: this.pubkey,
@@ -219,7 +244,7 @@ export class CommunityWriters {
       snapshot: (id) => this.writerLedgerSnapshot(id),
       heldPostTimes: (id, now, signal) => this.heldPostTimes(id, now, signal),
       confirm: async (id, expected, signal) => {
-        const checked = await this.rereadWriterEvidence(id, signal);
+        const checked = await this.reread.reread(id, signal);
         return !!checked && checked.rootAddress === expected.coordinate &&
           checked.ledger?.head.hash === expected.ledger?.head.hash &&
           Object.values(checked.complete).every(Boolean);
@@ -259,7 +284,7 @@ export class CommunityWriters {
         this.authorityPhase() === "live" && this.authorityStorageReady && this.terminalProved
           ? this.writerBackstopSnapshot(id)
           : undefined,
-      reread: (id, _action, signal) => this.rereadWriterEvidence(id, signal),
+      reread: (id, _action, signal) => this.reread.reread(id, signal),
       execute: (id, action, checked, signal) => this.executeWriterBackstop(id, action, checked, signal),
       storage: options.storage,
       onError: (key, error) => options.diagnostics.report({ stage: "channel-grant-publish", key, error }),
@@ -284,10 +309,6 @@ export class CommunityWriters {
 
   private get signer(): ISigner {
     return this.options.signer;
-  }
-
-  private get eventStore(): EventStore {
-    return this.options.eventStore;
   }
 
   private get publisher(): CommunityWritersOptions["publisher"] {
@@ -495,71 +516,6 @@ export class CommunityWriters {
     if (key === this.writerBackstopNotice.get(channelId)) return;
     this.writerBackstopNotice.set(channelId, key);
     this.writerBackstop.notify(channelId);
-  }
-
-  private async rereadWriterEvidence(
-    channelId: string,
-    signal: AbortSignal,
-  ): Promise<WriterBackstopSnapshot | undefined> {
-    const initial = this.material;
-    const control = this.keys.control.pk;
-    const guestbook = this.keys.guestbook.pk;
-    const access = channelAccessGroupKey(
-      hexToBytes(initial.community_root),
-      hexToBytes(channelId),
-      initial.root_epoch,
-    );
-    const planes = new Map([...this.keys.planes, ...this.rolesV2Planes()]);
-    const alive = () =>
-      !signal.aborted && !this.disposed && !this.sealed && this.authorityPhase() === "live" &&
-      sameMaterialCoordinate(initial, this.material);
-    if (!alive()) return;
-    const { result } = await sharedSyncScheduler(this.eventStore).schedule("authority", (jobSignal) => {
-      const current = () => alive() && !jobSignal.aborted;
-      // The authority phase is not signal-backed: leaving live stops the read, as the cooperative check did.
-      const scope = new AbortController();
-      const phase = this.changes$.subscribe(() => {
-        if (!alive()) scope.abort();
-      });
-      if (!alive()) scope.abort();
-      return streamAuthorBatch(
-        {
-          ...this.options.transport.sync,
-          signal: this.coordinateSignal(initial, AbortSignal.any([jobSignal, scope.signal])),
-          route: async (info, decoded, report, wire) => {
-            if (!current()) {
-              report?.("unclassified");
-              return;
-            }
-            if (info.type === "channel-access") {
-              const wrap = wire ?? this.eventStore.getEvent(decoded.wrapId);
-              const opened = wrap && openChannelAccess(wrap, this.channelAccessPlane(channelId));
-              if (!opened || !wrap || !await this.options.transport.retainAccess(wrap, info)) {
-                report?.("rejected");
-                return;
-              }
-              if (!current()) {
-                report?.("unclassified");
-                return;
-              }
-              this.recordChannelAccess(opened.accessAddress, opened.delivery);
-              report?.("retained");
-            } else await this.options.transport.route(info, decoded, report, wire);
-          },
-        },
-        [control, guestbook, access.pk],
-        planes,
-        {},
-        { onCleanRelay: () => {} },
-      ).finally(() => {
-        phase.unsubscribe();
-        scope.abort();
-      });
-    }, signal);
-    const batch = await result;
-    if (!batch.complete || batch.unclassified > 0 || !alive()) return;
-    await this.options.waitForAuthorityView(initial);
-    return alive() ? this.writerBackstopSnapshot(channelId, true) : undefined;
   }
 
   private async executeWriterBackstop(
