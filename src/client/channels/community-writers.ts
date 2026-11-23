@@ -16,7 +16,7 @@ import {
 } from "rxjs";
 import { hasChannelKey } from "../../helpers/community.ts";
 import { writersLocator } from "../../helpers/crypto.ts";
-import { type ConcordKeys, type PlaneInfo } from "../../helpers/keys.ts";
+import type { ConcordKeys, PlaneInfo } from "../../helpers/keys.ts";
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import {
   type CommunityState,
