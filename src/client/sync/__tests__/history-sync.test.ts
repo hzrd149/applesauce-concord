@@ -93,10 +93,8 @@ async function engine(
   const routes: NostrEvent[] = [];
   const options: HistorySyncOptions = {
     mode: "off",
-    eventStore,
     scheduler,
-    signer: f.signer,
-    self: f.self,
+    identity: { signer: f.signer, self: f.self },
     runtime: viewRuntime(view),
     floors: () => view,
     transport: {

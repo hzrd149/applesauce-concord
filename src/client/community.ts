@@ -1157,14 +1157,12 @@ export class ConcordCommunity {
 
       const history = this.history = new HistorySync({
         mode: this.historySync,
-        eventStore: this.eventStore,
         envelopes: this.envelopes,
         transport: this.syncTransport,
         ingress: this.planeIngress,
         scheduler: sharedSyncScheduler(this.eventStore),
         predecessorAcquired: (author) => this.currentSync.predecessors.has(author),
-        signer: this.rekeySigner,
-        self: this.pubkey,
+        identity: { signer: this.rekeySigner, self: this.pubkey },
         runtime: this.runtime,
         floors: () => ({
           settled: this.floors.settled,
