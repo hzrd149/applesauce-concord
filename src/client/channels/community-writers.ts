@@ -123,7 +123,10 @@ interface CommunityWritersOptions {
   waitForAuthorityView(material: JoinMaterial): Promise<void>;
 }
 
-/** Owns the writer ledger effects, accepted per-epoch delivery capabilities, bootstrap, and write publication policy. */
+/**
+ * Owns the writer ledger effects and the writer backstop, and composes the writer parts they share one lifecycle with:
+ * Access ingest, Access delivery and write routing over the shared capability store and posting policy.
+ */
 export class CommunityWriters {
   private readonly writerLedgerEffects: WriterLedgerEffects;
   private readonly writerBackstop: WriterBackstopCoordinator;
