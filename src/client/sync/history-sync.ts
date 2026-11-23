@@ -4,7 +4,7 @@ import { type Observable, Subject, Subscription } from "rxjs";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { isDissolution } from "../../helpers/control.ts";
 import { GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
-import { type ConcordKeys, deriveConcordKeys, type PlaneInfo } from "../../helpers/keys.ts";
+import { type ConcordKeys, controlPairScope, deriveConcordKeys, type PlaneInfo } from "../../helpers/keys.ts";
 import type { CommunityState, ControlVerification, DecodedEvent, JoinMaterial } from "../../types.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { EnvelopeChange } from "../storage/envelopes/database.ts";
@@ -17,7 +17,6 @@ import {
   archiveCoordinate,
   archiveDisplacedTip,
   archiveMaterial,
-  controlPairScope,
   explicitAncestors,
 } from "./historical.ts";
 import {

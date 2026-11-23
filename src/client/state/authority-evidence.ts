@@ -2,13 +2,13 @@ import { combineLatest, Observable } from "rxjs";
 import { CONTROL_KIND } from "../../helpers/control.ts";
 import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "../../helpers/guestbook.ts";
 import { NICKNAME_KIND, TIMEOUT_KIND } from "../../helpers/guestbook-policy.ts";
-import { deriveBaseKeys } from "../../helpers/keys.ts";
+import { controlPairScope, deriveBaseKeys } from "../../helpers/keys.ts";
 import type { DecodedEvent, JoinMaterial } from "../../types.ts";
 import type { Envelope, EnvelopeSource } from "../storage/envelopes/database.ts";
 import { decodedFromEnvelope, preferredEnvelope, sourceKey } from "../storage/envelopes/evidence.ts";
 import { scheduleEnvelopeTimer } from "../storage/envelopes/scheduler.ts";
 import type { ConcordEnvelopeStore, EnvelopeEvidenceView, EnvelopeResidentBudget } from "../storage/envelopes/store.ts";
-import { controlPairScope, explicitAncestors } from "../sync/historical.ts";
+import { explicitAncestors } from "../sync/historical.ts";
 import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource } from "../sync/history-evidence.ts";
 
 /** Fast replay emits the first page, then geometrically larger snapshots; a stalled read still flushes its last page. */

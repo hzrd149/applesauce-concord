@@ -6,6 +6,7 @@ import { channelGroupKey, controlKeyFor, type GroupKey } from "../../helpers/cry
 import {
   channelEpochOf,
   type ConcordKeys,
+  controlPairScope,
   deriveBaseKeys,
   deriveChannelKeys,
   type PlaneInfo,
@@ -19,7 +20,7 @@ import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.t
 import type { Envelope, EnvelopeSource } from "../storage/envelopes/database.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import type { HistorySync } from "../sync/history-sync.ts";
-import { controlPairScope, explicitAncestors } from "../sync/historical.ts";
+import { explicitAncestors } from "../sync/historical.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { ChannelAccess, ChannelVisibilityPolicy } from "./channel-access.ts";
 import type { PrivateChannelHost } from "./private-channel-host.ts";

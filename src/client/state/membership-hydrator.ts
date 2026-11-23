@@ -1,12 +1,12 @@
 import { type Observable, Subject } from "rxjs";
 import type { Debugger } from "applesauce-core";
 import { canonicalJson } from "../../helpers/community-list.ts";
-import { deriveBaseKeys, type PlaneInfo } from "../../helpers/keys.ts";
+import { controlPairScope, deriveBaseKeys, type PlaneInfo } from "../../helpers/keys.ts";
 import type { ConcordPlaneSyncCoverage, JoinMaterial } from "../../types.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
-import { controlPairScope, explicitAncestors } from "../sync/historical.ts";
+import { explicitAncestors } from "../sync/historical.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { AcceptedGuestbook, MembershipProjections, SnapshotIdentity } from "./membership-projections.ts";

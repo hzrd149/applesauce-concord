@@ -4,6 +4,7 @@ import type { ISigner } from "applesauce-signers";
 import { GIFT_WRAP_KIND } from "../../../helpers/gift-wrap.ts";
 import {
   type ChannelRekeyOutcome,
+  controlPairScope,
   deriveChannelKeys,
   type PlaneInfo,
   readChannelRekey,
@@ -12,7 +13,6 @@ import { checkContinuity, parseRekeyResult } from "../../../helpers/rekey.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../../types.ts";
 import type { ValueStream } from "../../runtime/value-stream.ts";
 import { valueBytes } from "../../storage/envelopes/query.ts";
-import { controlPairScope } from "../../sync/historical.ts";
 import type { StreamBatch, StreamSyncContext } from "../../sync/sync-stream.ts";
 import type {
   ConcordPrivateChannelOptions,

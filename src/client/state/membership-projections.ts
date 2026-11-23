@@ -17,7 +17,7 @@ import {
 import { decodedFromEnvelope, sourceKey } from "../storage/envelopes/evidence.ts";
 import { valueBytes } from "../storage/envelopes/query.ts";
 import type { ConcordEnvelopePartition, PartitionEnvelopeScope } from "../storage/envelopes/store.ts";
-import { controlPairScope } from "../sync/historical.ts";
+import { controlPairScope } from "../../helpers/keys.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
 
 const HOUR = 3_600_000;

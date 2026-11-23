@@ -9,11 +9,10 @@ import { ConcordCommunity } from "../src/client/community.ts";
 import { Ingress } from "../src/client/runtime/ingress.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
-import { controlPairScope } from "../src/client/sync/historical.ts";
 import { JoinLeaveFactory } from "../src/factories/guestbook.ts";
 import { createCommunity } from "../src/helpers/community.ts";
 import { controlSignerGroupKey } from "../src/helpers/crypto.ts";
-import { deriveConcordKeys } from "../src/helpers/keys.ts";
+import { controlPairScope, deriveConcordKeys } from "../src/helpers/keys.ts";
 import { liveFixture, signedPlaneFixture } from "./envelope-fixtures.ts";
 
 async function fixture() {

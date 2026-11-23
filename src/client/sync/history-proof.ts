@@ -9,6 +9,7 @@ import { resolveEditionPin } from "../../helpers/editions.ts";
 import {
   classifyRotationAuthority,
   type ConcordKeys,
+  controlPairScope,
   currentBaseRekeys,
   deriveConcordKeys,
   readRekey,
@@ -24,12 +25,7 @@ import {
   type VerifiedControlHead,
 } from "../../types.ts";
 import type { AcceptedForkEdge, DeepCorrectionOptions, ForkProof } from "./deep-correction.ts";
-import {
-  continuingControlVerification,
-  controlFloors,
-  controlPairScope,
-  mergeControlVerification,
-} from "./historical.ts";
+import { continuingControlVerification, controlFloors, mergeControlVerification } from "./historical.ts";
 
 /** Correction state is proposal data, not part of the active Control fold until accepted by the ledger. */
 export interface HistoryCorrectionStage {

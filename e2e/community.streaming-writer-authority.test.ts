@@ -17,12 +17,11 @@ import {
 } from "../src/client/channels/access-delivery.ts";
 import { envelopeFromDecoded } from "../src/client/storage/envelopes/evidence.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
-import { controlPairScope } from "../src/client/sync/historical.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
 import { JoinLeaveFactory } from "../src/factories/guestbook.ts";
 import { createCommunity } from "../src/helpers/community.ts";
 import { channelAccessGroupKey, controlSignerGroupKey } from "../src/helpers/crypto.ts";
-import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
+import { controlPairScope, deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
 import { rewrapSeal } from "../src/operations/gift-wrap.ts";
 import { PERM, VSK } from "../src/types.ts";
 

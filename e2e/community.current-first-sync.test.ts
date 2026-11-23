@@ -38,6 +38,7 @@ import { giftWrap } from "../src/operations/gift-wrap.ts";
 import {
   buildChannelRekey,
   buildRefounding,
+  controlPairScope,
   deriveConcordKeys,
   planeKeyFor,
   wrapForTarget,
@@ -48,7 +49,6 @@ import { rewrapSeal } from "../src/operations/gift-wrap.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
 import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource } from "../src/client/sync/history-evidence.ts";
 import { envelopeFromDecoded } from "../src/client/storage/envelopes/evidence.ts";
-import { controlPairScope } from "../src/client/sync/historical.ts";
 import { privateChannelWriteProofsKey } from "../src/client/storage/key-value/keys.ts";
 import { type DecodedEvent, type JoinMaterial, PERM, VSK } from "../src/types.ts";
 import { beforeEnvelopeWrite, channelRumors, testEnvelopes } from "./envelope-fixtures.ts";

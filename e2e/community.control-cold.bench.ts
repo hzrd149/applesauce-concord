@@ -15,11 +15,10 @@ import { Ingress } from "../src/client/runtime/ingress.ts";
 import type { Envelope, EnvelopeSource } from "../src/client/storage/envelopes/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
-import { controlPairScope } from "../src/client/sync/historical.ts";
 import { EditionFactory } from "../src/factories/control.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { computeEditionHash } from "../src/helpers/editions.ts";
-import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
+import { controlPairScope, deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";
 import { VSK } from "../src/types.ts";
 
 async function seedControl(editions: number) {

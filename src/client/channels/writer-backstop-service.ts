@@ -1,7 +1,7 @@
 import { type Observable, Subscription } from "rxjs";
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import { PERM } from "../../types.ts";
-import { controlPairScope } from "../sync/historical.ts";
+import { controlPairScope } from "../../helpers/keys.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import {
   type WriterBackstopAction,

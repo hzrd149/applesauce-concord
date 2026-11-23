@@ -11,14 +11,13 @@ import { buildChannelAccessWraps } from "../src/client/channels/access-delivery.
 import { ConcordCommunity } from "../src/client/community.ts";
 import type { Envelope } from "../src/client/storage/envelopes/database.ts";
 import { envelopeFromDecoded } from "../src/client/storage/envelopes/evidence.ts";
-import { controlPairScope } from "../src/client/sync/historical.ts";
 import { readEnvelopeSource } from "../src/client/sync/history-evidence.ts";
 import { decodeReceivedWrap } from "../src/client/sync/receive.ts";
 import { EditionFactory } from "../src/factories/control.ts";
 import { sealChannelMetadataV2 } from "../src/helpers/channel-metadata-v2.ts";
 import { createCommunity } from "../src/helpers/community.ts";
 import { channelAccessGroupKey, channelGroupKey, everyoneLocator, writerGroupKey } from "../src/helpers/crypto.ts";
-import { buildChannelRekey, deriveConcordKeys, type PlaneInfo } from "../src/helpers/keys.ts";
+import { buildChannelRekey, controlPairScope, deriveConcordKeys, type PlaneInfo } from "../src/helpers/keys.ts";
 import { buildWritersAppend, signWriterCertificate } from "../src/helpers/writers.ts";
 import { PERM, VSK } from "../src/types.ts";
 import { signedPlaneFixture, testEnvelopes } from "./envelope-fixtures.ts";

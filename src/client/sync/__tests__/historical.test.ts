@@ -6,13 +6,13 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { anchoredLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
 import { foldControl } from "../../../helpers/control.ts";
 import { controlKeyFor, controlSignerGroupKey } from "../../../helpers/crypto.ts";
+import { controlPairScope } from "../../../helpers/keys.ts";
 import { decodeReceivedWrap } from "../receive.ts";
 import {
   archiveDisplacedTip,
   continuingControlVerification,
   controlBranchScope,
   controlDependencyRoots,
-  controlPairScope,
   explicitAncestors,
 } from "../historical.ts";
 

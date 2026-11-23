@@ -44,6 +44,7 @@ import { type OwnedCommunityEnvironment, resolveCommunityEnvironment } from "./r
 import {
   channelEpochOf,
   type ConcordKeys,
+  controlPairScope,
   deriveBaseKeys,
   deriveChannelKeys,
   deriveConcordKeys,
@@ -116,7 +117,7 @@ import {
 import { type ChannelView, channelViews, sameChannelViews } from "./channels/channel-view.ts";
 import { syncAuthorityAuthors } from "./sync/sync.ts";
 import { streamControlDependencies } from "./sync/current-authority-read.ts";
-import { controlDependencyRoots, controlPairScope, explicitAncestors } from "./sync/historical.ts";
+import { controlDependencyRoots, explicitAncestors } from "./sync/historical.ts";
 import { proofWireSize, type StreamRouteOutcome, type StreamSyncContext } from "./sync/sync-stream.ts";
 import type { EpochWalkInputs, PlaneIngress, SyncRead } from "./sync/context.ts";
 import { sharedSyncScheduler } from "./sync/budget.ts";

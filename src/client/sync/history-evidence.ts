@@ -1,9 +1,8 @@
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { addSeenRelay } from "applesauce-core/helpers/relays";
-import type { ConcordKeys, PlaneInfo } from "../../helpers/keys.ts";
+import { type ConcordKeys, controlPairScope, type PlaneInfo } from "../../helpers/keys.ts";
 import type { EnvelopeSource } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
-import { controlPairScope } from "./historical.ts";
 import { proofWireSize } from "./wire-bounds.ts";
 
 /** A staged winner must not wait on writes to the currently displayed (losing) Control plane. */

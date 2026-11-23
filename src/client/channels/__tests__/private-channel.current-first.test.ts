@@ -22,7 +22,7 @@ import {
 } from "rxjs";
 import { createCommunity } from "../../../helpers/community.ts";
 import { decodeWrap } from "../../../helpers/gift-wrap.ts";
-import { buildChannelRekey, deriveChannelKeys } from "../../../helpers/keys.ts";
+import { buildChannelRekey, controlPairScope, deriveChannelKeys } from "../../../helpers/keys.ts";
 import { bindToChannel } from "../../../operations/channel.ts";
 import { giftWrap } from "../../../operations/gift-wrap.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../../types.ts";
@@ -34,7 +34,6 @@ import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.
 import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
 import { envelopeFromDecoded, sourceKey } from "../../storage/envelopes/evidence.ts";
 import { projectSources } from "../channel-visibility.ts";
-import { controlPairScope } from "../../sync/historical.ts";
 import { controlKeyFor } from "../../../helpers/crypto.ts";
 import type { PlaneInfo } from "../../../helpers/keys.ts";
 import { testAuthority } from "../../__tests__/test-utils.ts";

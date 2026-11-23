@@ -3,14 +3,13 @@
 import type { ISigner } from "applesauce-signers";
 import { map } from "rxjs";
 
-import { assertBaseRotationSupported } from "../../helpers/keys.ts";
+import { assertBaseRotationSupported, controlPairScope } from "../../helpers/keys.ts";
 import { type ConcordSyncPhase, PERM } from "../../types.ts";
 import type { ControlAdministration } from "./admin.ts";
 import type { ControlEditionWriter } from "./edition-writer.ts";
 import type { RefoundingInitiator } from "./refounding-initiator.ts";
 import type { Authority } from "../state/authority.ts";
 import { controlRecords } from "../state/authority-evidence.ts";
-import { controlPairScope } from "../sync/historical.ts";
 import { BanlistReHealer } from "./banlist-reheal.ts";
 import {
   type BanlistContext,

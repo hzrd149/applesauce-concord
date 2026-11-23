@@ -1,8 +1,6 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import { foldControl } from "../../helpers/control.ts";
 import { controlKeyFor } from "../../helpers/crypto.ts";
-import type { ConcordKeys, PlaneInfo } from "../../helpers/keys.ts";
+import { type ConcordKeys, controlPairScope, type PlaneInfo } from "../../helpers/keys.ts";
 import type {
   ChannelMetadata,
   ControlVerification,
@@ -18,17 +16,6 @@ import { syncAuthors, type SyncContext } from "./sync.ts";
 
 type HeldRoot = NonNullable<JoinMaterial["held_roots"]>[number];
 const branchScopes = new WeakMap<JoinMaterial, string | undefined>();
-
-/** A partition name can identify the complete read/sign pair without exposing its secret. */
-export function controlPairScope(material: JoinMaterial): string {
-  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([
-    "concord/control-partition/v1",
-    material.community_id,
-    material.root_epoch,
-    material.community_root,
-    controlKeyFor(material).pk,
-  ]))));
-}
 
 /** Archive coordinates are read capabilities, not evidence that the epochs are connected. */
 export function archiveCoordinate(root: HeldRoot): string {

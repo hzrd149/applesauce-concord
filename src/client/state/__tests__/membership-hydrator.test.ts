@@ -8,7 +8,7 @@ import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
 import { asValueStream } from "../../runtime/value-stream.ts";
 import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
 import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { controlPairScope } from "../../sync/historical.ts";
+import { controlPairScope } from "../../../helpers/keys.ts";
 import { acceptedGuestbook, membershipActivityPartitions, MembershipHydrator } from "../membership-hydrator.ts";
 import type { MembershipCoverage, SnapshotIdentity } from "../membership-projections.ts";
 

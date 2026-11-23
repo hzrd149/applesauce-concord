@@ -8,13 +8,12 @@ import { type ChannelDelivery, channelDeliveryBlobs } from "../../helpers/channe
 import { channelRestrictionRequired } from "../../helpers/channel-permissions.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { channelAccessGroupKey, channelGroupKey, writerGroupKey } from "../../helpers/crypto.ts";
-import type { PlaneInfo } from "../../helpers/keys.ts";
+import { controlPairScope, type PlaneInfo } from "../../helpers/keys.ts";
 import { communityChannelPermissions, refoundAuthority } from "../../helpers/permissions.ts";
 import { signWriterCertificate } from "../../helpers/writers.ts";
 import { type ChannelKey, type CommunityState, type ConcordSyncPhase, type JoinMaterial, PERM } from "../../types.ts";
 import type { ChannelAdministration } from "../administration/channel-administration.ts";
 import { requirePublishAck } from "../invites/revocation.ts";
-import { controlPairScope } from "../sync/historical.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import { buildChannelAccessWraps, openChannelAccess } from "./access-delivery.ts";
 import type { ChannelAccessIngest } from "./channel-access-ingest.ts";

@@ -9,6 +9,7 @@
 import { MessageAlreadyExpiredError, rumorExpiration, stampMessageExpiration } from "./expiration.ts";
 import { assertEnvelopeCap } from "./caps.ts";
 import { parseMs, rumorMs } from "./stream.ts";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
@@ -28,7 +29,7 @@ import {
   epochKeyCommitment,
   guestbookGroupKey,
 } from "./crypto.ts";
-import type { ControlKey, GroupKey } from "./crypto.ts";
+import type { ControlKey, ControlKeyMaterial, GroupKey } from "./crypto.ts";
 import { channelKeyFor } from "./community.ts";
 import { type EditionPin, type EditionPinResult, resolveEditionPin } from "./editions.ts";
 import { readEditionWire } from "./edition-wire.ts";
@@ -1863,4 +1864,15 @@ export async function readChannelRekey(
     return { kind: "removed", epoch: scoped.epoch, ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}) };
   }
   return { kind: "none", ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}) };
+}
+
+/** A partition name can identify the complete read/sign pair without exposing its secret. */
+export function controlPairScope(material: ControlKeyMaterial): string {
+  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([
+    "concord/control-partition/v1",
+    material.community_id,
+    material.root_epoch,
+    material.community_root,
+    controlKeyFor(material).pk,
+  ]))));
 }

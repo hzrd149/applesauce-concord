@@ -17,7 +17,7 @@ import {
   switchMap,
 } from "rxjs";
 import { canonicalJson } from "../../helpers/community-list.ts";
-import { buildChannelRekey, deriveChannelKeys } from "../../helpers/keys.ts";
+import { buildChannelRekey, controlPairScope, deriveChannelKeys } from "../../helpers/keys.ts";
 import {
   channelRotationAuthority,
   channelRotationVac,
@@ -42,7 +42,7 @@ import { materialRemovalHooks, privateCapabilityCleanupFingerprint } from "../ru
 import type { ConcordEnvelopePartition, ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
 import type { PrivateWriteProofIndex } from "../storage/key-value/private-write-proofs.ts";
 import { acceptedPredecessor } from "../sync/capabilities.ts";
-import { archiveMaterial, controlBranchScope, controlPairScope, explicitAncestors } from "../sync/historical.ts";
+import { archiveMaterial, controlBranchScope, explicitAncestors } from "../sync/historical.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { ChannelEphemerals } from "./ephemerals.ts";
 import {

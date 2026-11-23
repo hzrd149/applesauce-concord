@@ -1,10 +1,10 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { channelRekeyGroupKey, controlKeyFor } from "../../../helpers/crypto.ts";
-import { deriveChannelKeys, type PlaneInfo } from "../../../helpers/keys.ts";
+import { controlPairScope, deriveChannelKeys, type PlaneInfo } from "../../../helpers/keys.ts";
 import type { ChannelKey, JoinMaterial } from "../../../types.ts";
 import type { EnvelopeSource } from "../../storage/envelopes/database.ts";
-import { archiveMaterial, controlPairScope } from "../../sync/historical.ts";
+import { archiveMaterial } from "../../sync/historical.ts";
 import type { PrivateChannelAuthority } from "../private-channel.ts";
 
 /** The accepted root and proven ancestors private Rekey authority keys on (CORD-04). */
