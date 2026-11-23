@@ -48,7 +48,7 @@ import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wra
 import { checkChatBinding } from "../../helpers/chat.ts";
 import { isRumorExpired, rumorExpiration } from "../../helpers/expiration.ts";
 import { channelAccessGroupKey, writerGroupKey } from "../../helpers/crypto.ts";
-import { checkContinuity, groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
+import { checkContinuity, parseRekeyResult } from "../../helpers/rekey.ts";
 import type {
   ChannelKey,
   ConcordPrivateChannelStatus,
@@ -57,8 +57,8 @@ import type {
   JoinMaterial,
 } from "../../types.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
-import { type EnvelopeSource, StaleEnvelopeCursorError, type StoredEnvelope } from "../storage/envelopes/database.ts";
-import { decodedFromEnvelope, envelopeFromDecoded, sourceKey } from "../storage/envelopes/evidence.ts";
+import type { EnvelopeSource, StoredEnvelope } from "../storage/envelopes/database.ts";
+import { envelopeFromDecoded, sourceKey } from "../storage/envelopes/evidence.ts";
 import { valueBytes } from "../storage/envelopes/query.ts";
 import { controlPairScope } from "../sync/historical.ts";
 import { type ChannelSyncContext, syncChannelMessages, syncChannelRekeys } from "../sync/channel-sync.ts";
@@ -76,6 +76,7 @@ import { PrivateChannelTeardown } from "./private/teardown.ts";
 import { PrivateChannelState } from "./private/state.ts";
 import { PrivateChannelJobs } from "./private/jobs.ts";
 import * as planes from "./private/planes.ts";
+import { PRIVATE_REKEY_BYTES, PRIVATE_REKEY_LIMIT, PrivateRekeyLedger } from "./private/rekey-ledger.ts";
 import type { SeenWriterPost } from "./writer-backstop.ts";
 import { readWriterCertificate, verifyWriterCertificate } from "../../helpers/writers.ts";
 import {
@@ -257,8 +258,6 @@ interface PrivateChannelOptions {
   writerChat?: PrivateChannelWriterChat;
 }
 
-const PRIVATE_REKEY_LIMIT = 1024;
-const PRIVATE_REKEY_BYTES = 8 * 1024 * 1024;
 const PRIVATE_TIMELINE_LIMIT = 100;
 const PRIVATE_ORIGIN_LIMIT = 128;
 const TIMED_CHAT = new Set([9, 11, 1111, 3302]);
@@ -342,11 +341,6 @@ export class ConcordPrivateChannel {
   /** This channel's own pubkey→signer holder (D-02/D-06) — constructed here,
    *  never shared with the parent community (T-15-01). */
   private signers: StreamSigners;
-  /** Retained channel-rekey events, for the live rotation check. */
-  private readonly rekeyEvents = new Map<string, DecodedEvent>();
-  private readonly rekeyProvenance = new Map<string, Set<string>>();
-  private readonly rekeySizes = new Map<string, number>();
-  private rekeyBytes = 0;
 
   private liveSub?: Subscription;
   /** Reacts to every later `extraRelays` emission (D-08/D-09): re-opens the live
@@ -364,10 +358,10 @@ export class ConcordPrivateChannel {
   private readonly teardown = new PrivateChannelTeardown();
   private readonly state: PrivateChannelState;
   private readonly jobs: PrivateChannelJobs;
+  private readonly ledger: PrivateRekeyLedger;
   private liveReceiver!: LiveReceive;
   private readonly messageGaps = new Map<string, ChannelKey>();
   private gapWorker?: Promise<void>;
-  private rekeyRevision = 0;
   private walkRevision = 0;
   private currentJob?: Promise<void>;
   private currentJobKey?: ChannelKey;
@@ -395,10 +389,6 @@ export class ConcordPrivateChannel {
   private writerGapWork?: Promise<void>;
   private readonly pendingWriterWraps = new Set<string>();
   private pendingWriterBytes = 0;
-  private rekeyHydration?: { coordinate: string; job: Promise<void> };
-  private rekeyExhausted = false;
-  private pendingRekeys = 0;
-  private readonly incomingRekeys = new Map<string, string>();
   private archivedRead?: Promise<void>;
   private archiveCoordinate?: string;
   private archiveController?: AbortController;
@@ -429,6 +419,15 @@ export class ConcordPrivateChannel {
     this.partition = options.partition;
     this.state = new PrivateChannelState(options.historical === true, options.cleanupBlocked);
     this.jobs = new PrivateChannelJobs(options.eventStore);
+    this.ledger = new PrivateRekeyLedger({
+      channelId: this.id,
+      authority: options.authority,
+      partition: options.partition,
+      state: this.state,
+      jobs: this.jobs,
+      notify: () => this.rotation.notify(),
+      failed: (cause) => this.backgroundFailed(cause),
+    });
     if (this.state.historical) this.accessState$.next("history");
     // Do not keep a second active signing-key reference inside options after conversion.
     const { channelKey: _channelKey, ...opts } = options as ConcordPrivateChannelOptions & { channelKey?: ChannelKey };
@@ -484,7 +483,7 @@ export class ConcordPrivateChannel {
           if (this.partition && authority === false) this.backgroundFailed(cause);
           else this.failRotation(cause);
         },
-        (info, decoded, wrap) => this.noteIncomingRekey(info, decoded, wrap),
+        (info, decoded, wrap) => this.ledger.noteIncoming(info, decoded, wrap),
         (author, recoverable) => {
           if (recoverable) this.noteMessageGap(author);
         },
@@ -730,11 +729,7 @@ export class ConcordPrivateChannel {
     if (this.state.disposed || this.state.historical || this.state.accessFenced) return;
     this.state.historical = true;
     this.state.authorityRevision++;
-    this.rekeyEvents.clear();
-    this.rekeyProvenance.clear();
-    this.rekeySizes.clear();
-    this.rekeyBytes = 0;
-    this.incomingRekeys.clear();
+    this.ledger.clear();
     this.walkRevision++;
     this.liveSub?.unsubscribe();
     this.authorityRead?.controller.abort();
@@ -863,7 +858,7 @@ export class ConcordPrivateChannel {
       this.openLive();
       this.startMessageJobs();
       this.startArchiveRead();
-      const hydrated = this.restoreRekeys();
+      const hydrated = this.ledger.restore();
       this.phase.next("live");
       void this.jobs.track(Promise.all([hydrated, this.reconcileForward()])).catch((cause) => {
         if (revision === this.walkRevision) this.failRotation(cause);
@@ -888,11 +883,11 @@ export class ConcordPrivateChannel {
     const valid = async () => {
       if (this.state.disposed || this.state.historical || this.state.removalPending) return false;
       const revision = this.state.authorityRevision;
-      const rekeyRevision = this.rekeyRevision;
+      const rekeyRevision = this.ledger.revision;
       const key = this.channelKey;
-      const material = this.rekeyMaterial();
-      const authority = this.rekeyAuthorityCoordinate(material);
-      const sources = this.rekeySources(key, material);
+      const material = this.ledger.material();
+      const authority = this.ledger.coordinate(material);
+      const sources = this.ledger.sources(key, material);
       const decision = await this.readRotation();
       validatedRevision = revision;
       validatedRekeyRevision = rekeyRevision;
@@ -900,17 +895,16 @@ export class ConcordPrivateChannel {
       validatedAuthority = authority;
       validatedKey = key;
       validatedNext = decision.kind === "adopt" ? decision.next : undefined;
-      validatedProof = decision.kind === "adopt" ? this.winningCurrentProof(key, decision) : undefined;
+      validatedProof = decision.kind === "adopt" ? this.ledger.winningProof(key, decision) : undefined;
       return !this.state.disposed && decision.kind === "adopt" &&
         decision.next.epoch === next.epoch && decision.next.key === next.key;
     };
     const stillCurrent = () =>
       !this.state.disposed && !this.state.historical && !this.state.removalPending &&
-      this.state.leaseOpen && !this.rekeyExhausted &&
-      !this.incomingRekeys.size &&
-      validatedRevision === this.state.authorityRevision && validatedRekeyRevision === this.rekeyRevision &&
-      validatedKey === this.channelKey && validatedAuthority === this.rekeyAuthorityCoordinate() &&
-      this.sameRekeySources(validatedSources, this.rekeySources(this.channelKey));
+      this.state.leaseOpen && !this.ledger.fenced() &&
+      validatedRevision === this.state.authorityRevision && validatedRekeyRevision === this.ledger.revision &&
+      validatedKey === this.channelKey && validatedAuthority === this.ledger.coordinate() &&
+      planes.sameRekeySources(validatedSources, this.ledger.sources(this.channelKey));
     if (!await valid() || !stillCurrent()) return false;
     const preparedNext = validatedNext!;
     const preparedProof = validatedProof;
@@ -926,19 +920,7 @@ export class ConcordPrivateChannel {
     const keys = deriveChannelKeys(this.opts.authority.value.material, next);
     this.state.channelKey = next;
     this.state.keys = keys;
-    if (announce) {
-      const sources = this.rekeySources(next);
-      for (const [id, row] of this.rekeyEvents) {
-        if (!row.wrapAuthor || !sources.has(row.wrapAuthor)) {
-          this.rekeyEvents.delete(id);
-          this.rekeyProvenance.delete(id);
-          this.rekeyBytes -= this.rekeySizes.get(id) ?? 0;
-          this.rekeySizes.delete(id);
-        }
-      }
-      this.rekeyExhausted = false;
-      void this.restoreRekeys().catch((error) => this.failRotation(error));
-    }
+    if (announce) void this.ledger.rebase(next).catch((error) => this.failRotation(error));
     if (!announce && this.historySnapshot === prior) this.historySnapshot = next;
     this.accessState$.next(this.state.historical ? "history" : "active");
     this.refreshPlainRetention();
@@ -948,18 +930,17 @@ export class ConcordPrivateChannel {
   private async commitVerifiedRemoval(): Promise<void> {
     if (this.state.disposed || this.state.historical || this.state.removalPending) return;
     const revision = this.state.authorityRevision;
-    const rekeyRevision = this.rekeyRevision;
+    const rekeyRevision = this.ledger.revision;
     const key = this.channelKey;
-    const material = this.rekeyMaterial();
+    const material = this.ledger.material();
     const scope = controlPairScope(material);
-    const authority = this.rekeyAuthorityCoordinate(material);
-    const sources = this.rekeySources(key, material);
+    const authority = this.ledger.coordinate(material);
+    const sources = this.ledger.sources(key, material);
     const validate = () =>
       !this.state.disposed && !this.state.historical && revision === this.state.authorityRevision &&
-      this.state.leaseOpen && !this.rekeyExhausted &&
-      !this.incomingRekeys.size &&
-      rekeyRevision === this.rekeyRevision && key === this.channelKey &&
-      authority === this.rekeyAuthorityCoordinate() && this.sameRekeySources(sources, this.rekeySources(key));
+      this.state.leaseOpen && !this.ledger.fenced() &&
+      rekeyRevision === this.ledger.revision && key === this.channelKey &&
+      authority === this.ledger.coordinate() && planes.sameRekeySources(sources, this.ledger.sources(key));
     const decision = await this.readRotation();
     if (decision.kind !== "removed" || !validate()) return;
     this.state.removalPending = true;
@@ -971,7 +952,7 @@ export class ConcordPrivateChannel {
         evidence: {
           authority: scope,
           epoch: decision.epoch,
-          wrapIds: this.relevantRekeys(key, material)
+          wrapIds: this.ledger.relevant(key, material)
             .map(({ wrapId }) => wrapId).sort(),
         },
         validate,
@@ -991,33 +972,6 @@ export class ConcordPrivateChannel {
     }
   }
 
-  /** Bind only the selected CORD-06 winner's complete set to the accepted root, never a sibling or a held-only address. */
-  private winningCurrentProof(
-    from: ChannelKey,
-    winner: Extract<ChannelRekeyOutcome, { kind: "adopt" }>,
-  ): { rekeyAuthor: string; chunks: string } | undefined {
-    const { nextRekey } = deriveChannelKeys(this.rekeyMaterial(), from);
-    const rekeyAuthor = nextRekey[0]?.key.pk;
-    if (!rekeyAuthor) return;
-    const epoch = BigInt(from.epoch);
-    const key = hexToBytes(from.key);
-    const scoped = this.relevantRekeys(from).flatMap((decoded) => {
-      if (decoded.author !== winner.rotator || !nextRekey.some(({ key }) => key.pk === decoded.wrapAuthor)) return [];
-      const parsed = parseRekeyResult(decoded);
-      return parsed.kind === "parsed" && parsed.value.scopeIdHex === from.id.toLowerCase() &&
-          parsed.value.newEpoch === BigInt(winner.next.epoch)
-        ? [parsed.value]
-        : [];
-    });
-    const set = groupRotations(scoped).find((candidate) =>
-      candidate.complete && checkContinuity(candidate, epoch, key).ok
-    );
-    if (!set) return;
-    const chunks = [...set.chunks.values()].map((chunk) => chunk.wrapId).sort();
-    if (chunks.some((id) => this.rekeyEvents.get(id)?.wrapAuthor !== rekeyAuthor)) return;
-    return { rekeyAuthor, chunks: chunks.join(",") };
-  }
-
   /** Recover only an unambiguous signed cutoff for a held edge with an already accepted adjacent successor. */
   private async hydrateRetirement(key: ChannelKey, signal: AbortSignal): Promise<void> {
     if (signal.aborted || this.opts.historySync === "off") return;
@@ -1032,8 +986,8 @@ export class ConcordPrivateChannel {
     const epoch = BigInt(key.epoch);
     const heldKey = hexToBytes(key.key);
     const seen = new Set<string>();
-    const material = this.rekeyMaterial();
-    const scope = this.rekeySources(key, material);
+    const material = this.ledger.material();
+    const scope = this.ledger.sources(key, material);
     const coverage = await this.jobs.schedule("history", (jobSignal) =>
       syncChannelRekeys({
         ...this.syncContext(jobSignal, this.transport(), material),
@@ -1065,7 +1019,7 @@ export class ConcordPrivateChannel {
     const current = () =>
       !this.state.disposed && !signal.aborted && snapshot === this.channelKey &&
       revision === this.state.authorityRevision &&
-      this.sameRekeySources(scope, this.rekeySources(key));
+      planes.sameRekeySources(scope, this.ledger.sources(key));
     const { isAuthorized, verifyVac } = this.opts.authority.value;
     const { pubkey, signer } = this.opts;
     let cutoff: number | undefined;
@@ -1138,7 +1092,7 @@ export class ConcordPrivateChannel {
     if (!this.readable() || this.state.historical) return;
     const policy = this.opts.writerChat?.policy();
     if (!policy) return;
-    const material = this.rekeyMaterial();
+    const material = this.ledger.material();
     const committed = this.opts.authority.value.material;
     // A verified rotation can commit in the parent before this observer catches
     // up. Use the committed key so a send never returns to the retired plane.
@@ -1450,7 +1404,7 @@ export class ConcordPrivateChannel {
   private accessPlane(): { plane: ChannelAccessPlane; key: ReturnType<typeof channelAccessGroupKey> } | undefined {
     if (this.state.historical || this.state.disposed || this.state.removalPending) return;
     if (!this.opts.writerChat?.receiveDelivery || !this.opts.writerChat.policy()) return;
-    const material = this.rekeyMaterial();
+    const material = this.ledger.material();
     const plane = {
       channelId: this.channelId,
       root: hexToBytes(material.community_root),
@@ -1464,7 +1418,7 @@ export class ConcordPrivateChannel {
     const policy = this.opts.writerChat?.policy();
     const ledger = policy?.ledger;
     const active = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
-    if (!policy || !active || active.writer !== address || active.root !== this.rekeyMaterial().root_epoch) return;
+    if (!policy || !active || active.writer !== address || active.root !== this.ledger.material().root_epoch) return;
     const self = this.opts.pubkey;
     if (
       self !== policy.judgment.owner &&
@@ -1789,7 +1743,7 @@ export class ConcordPrivateChannel {
   /** Sends a decoded rumor to its destination: chat into the store after the CORD-03 §3
    *  channel/epoch binding check, rekeys into the rotation coordinator. */
   private async route(info: PlaneInfo, decoded: DecodedEvent, incoming?: NostrEvent): Promise<void> {
-    if (info.type === "rekey" && this.incomingRekeys.delete(decoded.wrapId)) this.rotation.notify();
+    if (info.type === "rekey" && this.ledger.releaseIncoming(decoded.wrapId)) this.rotation.notify();
     if (this.state.disposed || !this.state.leaseOpen) return;
     // Jobs retain their own plane snapshots. A superseded fork may finish
     // decrypting, but may not repopulate a capability the engine no longer holds.
@@ -1833,170 +1787,15 @@ export class ConcordPrivateChannel {
     } else if (info.type === "rekey") {
       if (this.state.historical || (incoming && incoming.kind !== GIFT_WRAP_KIND)) return;
       const wrap = incoming ?? this.opts.eventStore.getEvent(decoded.wrapId);
-      if (!wrap || wrap.kind !== GIFT_WRAP_KIND || !this.boundForwardRekey(decoded)) return;
-      const origins = this.envelopeSources(currentInfo, wrap);
-      this.pendingRekeys++;
-      this.rekeyRevision++;
-      try {
-        if (!await this.persistScoped(currentInfo, decoded, wrap)) return;
-        if (
-          !this.state.disposed && !this.state.historical && this.receivePlane(decoded.wrapAuthor!)?.type === "rekey"
-        ) {
-          this.noteRekey(decoded, origins);
-        }
-      } catch (error) {
-        this.rekeyExhausted = true;
-        throw error;
-      } finally {
-        this.pendingRekeys--;
-        this.rekeyRevision++;
-        this.rotation.notify();
-      }
+      if (!wrap || wrap.kind !== GIFT_WRAP_KIND || !this.ledger.boundForward(decoded)) return;
+      await this.ledger.admit(
+        decoded,
+        this.envelopeSources(currentInfo, wrap),
+        () => this.persistScoped(currentInfo, decoded, wrap),
+        () =>
+          !this.state.disposed && !this.state.historical && this.receivePlane(decoded.wrapAuthor!)?.type === "rekey",
+      );
     }
-  }
-
-  private boundForwardRekey(decoded: DecodedEvent): boolean {
-    if (!this.state.activeChannelKey) return false;
-    const epoch = BigInt(this.state.activeChannelKey.epoch);
-    const parsed = parseRekeyResult(decoded);
-    return parsed.kind === "parsed" && parsed.value.scopeIdHex === this.channelId.toLowerCase() &&
-      parsed.value.newEpoch === epoch + 1n &&
-      checkContinuity(parsed.value, epoch, hexToBytes(this.state.activeChannelKey.key)).ok;
-  }
-
-  /** Already-verified competing evidence must fence irreversible actions before it reaches the write queue. */
-  private noteIncomingRekey(info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent): void {
-    if (
-      wrap.kind !== GIFT_WRAP_KIND || info.type !== "rekey" || !decoded.wrapAuthor ||
-      this.state.disposed || this.state.historical ||
-      this.incomingRekeys.has(decoded.wrapId) ||
-      !this.boundForwardRekey(decoded)
-    ) return;
-    const prior = this.rekeyProvenance.get(decoded.wrapId);
-    if (prior && this.envelopeSources(info, wrap).every(({ rootId }) => prior.has(rootId))) return;
-    if (this.incomingRekeys.size >= 128) {
-      this.rekeyExhausted = true;
-      this.rekeyRevision++;
-      this.backgroundFailed(new Error("Private Rekey admission coverage is incomplete"));
-      return;
-    }
-    this.incomingRekeys.set(decoded.wrapId, decoded.wrapAuthor);
-    this.rekeyRevision++;
-  }
-
-  private noteRekey(decoded: DecodedEvent, sources: readonly EnvelopeSource[]): void {
-    const roots = new Set(this.rekeyProvenance.get(decoded.wrapId));
-    const before = roots.size;
-    for (const { rootId } of sources) roots.add(rootId);
-    if (roots.size === before) return;
-    if (roots.size > 64) {
-      this.rekeyExhausted = true;
-      this.rekeyRevision++;
-      throw new Error("Private Rekey source limit reached; authority incomplete");
-    }
-    if (!this.rekeyEvents.has(decoded.wrapId)) {
-      const size = new TextEncoder().encode(JSON.stringify(decoded)).byteLength;
-      if (this.rekeyEvents.size >= PRIVATE_REKEY_LIMIT || size > PRIVATE_REKEY_BYTES - this.rekeyBytes) {
-        this.rekeyExhausted = true;
-        this.rekeyRevision++;
-        throw new Error("Private Rekey evidence limit reached; authority incomplete");
-      }
-      this.rekeySizes.set(decoded.wrapId, size);
-      this.rekeyBytes += size;
-    }
-    this.rekeyProvenance.set(decoded.wrapId, roots);
-    this.rekeyRevision++;
-    this.rekeyEvents.set(decoded.wrapId, decoded);
-    this.rotation.notify();
-  }
-
-  /** Replay only exact, currently accepted authority sources, within the resident rekey budget. */
-  private restoreRekeys(): Promise<void> {
-    const partition = this.partition;
-    if (this.state.historical || this.state.disposed) return Promise.resolve();
-    const key = this.channelKey;
-    const sources = this.rekeySources(key);
-    const authority = this.rekeyAuthorityCoordinate();
-    const coordinate = JSON.stringify([
-      this.channelCoordinate(key),
-      authority,
-      [...sources].sort(),
-    ]);
-    const stillCurrent = () =>
-      !this.state.disposed && !this.state.historical && key === this.channelKey &&
-      authority === this.rekeyAuthorityCoordinate();
-    if (this.rekeyHydration) {
-      return this.rekeyHydration.coordinate === coordinate
-        ? this.rekeyHydration.job
-        : this.rekeyHydration.job.then(() => this.restoreRekeys());
-    }
-    const job = this.jobs.track((async () => {
-      for (const address of sources) {
-        let cursor: string | undefined;
-        let restarts = 0;
-        for (;;) {
-          if (!stillCurrent()) return;
-          try {
-            const page = await partition.envelopes(
-              { wrapAddress: address },
-              { limit: 64, cursor },
-              { planeType: "rekey" },
-              { priority: "authority" },
-            );
-            cursor = page.cursor;
-            for (const row of page.rows) {
-              if (!stillCurrent()) return;
-              const info = this.receivePlane(row.wrapAddress);
-              if (info?.type !== "rekey") continue;
-              const current = this.envelopeSources(info, row.wrap);
-              if (row.sources.some((source) => current.some((allowed) => allowed.rootId === source.rootId))) {
-                this.noteRekey(decodedFromEnvelope(row), row.sources);
-              }
-            }
-            if (!cursor) break;
-          } catch (error) {
-            if (!(error instanceof StaleEnvelopeCursorError) || restarts++ >= 3) throw error;
-            cursor = undefined;
-            continue;
-          }
-        }
-      }
-    })());
-    this.rekeyHydration = { coordinate, job };
-    void job.catch(() => {
-      if (stillCurrent()) this.rekeyExhausted = true;
-    }).finally(() => {
-      if (this.rekeyHydration?.job === job) {
-        this.rekeyHydration = undefined;
-        this.rotation.notify();
-      }
-    }).catch(() => {});
-    return job;
-  }
-
-  private rekeyMaterial(): JoinMaterial {
-    return planes.rekeyMaterial(this.opts.authority.value);
-  }
-
-  private rekeyAuthorityCoordinate(material = this.rekeyMaterial()): string {
-    return planes.rekeyAuthorityCoordinate(material);
-  }
-
-  private rekeySources(key: ChannelKey, material = this.rekeyMaterial()): Set<string> {
-    return planes.rekeySources(key, material);
-  }
-
-  private relevantRekeys(key: ChannelKey, material = this.rekeyMaterial()): DecodedEvent[] {
-    const sources = this.rekeySources(key, material);
-    const authority = new Set<string>(JSON.parse(this.rekeyAuthorityCoordinate(material)));
-    return [...this.rekeyEvents.values()].filter(({ wrapId, wrapAuthor }) =>
-      wrapAuthor && sources.has(wrapAuthor) &&
-      [...this.rekeyProvenance.get(wrapId) ?? []].some((rootId) => authority.has(rootId))
-    );
-  }
-
-  private sameRekeySources(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-    return planes.sameRekeySources(a, b);
   }
 
   /** Read capability and authority are deliberately separate for an archived root. */
@@ -2033,10 +1832,10 @@ export class ConcordPrivateChannel {
       isAuthorized,
       canRemoveSelf,
       verifyVac,
-      onRouteAdmission: (info, decoded, wrap) => this.noteIncomingRekey(info, decoded, wrap),
+      onRouteAdmission: (info, decoded, wrap) => this.ledger.noteIncoming(info, decoded, wrap),
       route: (info, decoded, _report, wrap) => {
         if (signal.aborted || this.state.disposed) {
-          if (this.incomingRekeys.delete(decoded.wrapId)) this.rotation.notify();
+          if (this.ledger.releaseIncoming(decoded.wrapId)) this.rotation.notify();
           return;
         }
         return this.route(info, decoded, wrap);
@@ -2058,17 +1857,15 @@ export class ConcordPrivateChannel {
   private openLive(): void {
     if (this.state.disposed || this.state.historical) return;
     this.state.keys = deriveChannelKeys(this.opts.authority.value.material, this.channelKey);
-    const rekeys = deriveChannelKeys(this.rekeyMaterial(), this.channelKey).nextRekey;
+    const rekeys = deriveChannelKeys(this.ledger.material(), this.channelKey).nextRekey;
     const rekeyAuthors = new Set(rekeys.map(({ key }) => key.pk));
-    for (const [id, author] of this.incomingRekeys) {
-      if (!rekeyAuthors.has(author)) this.incomingRekeys.delete(id);
-    }
+    this.ledger.retainIncoming(rekeyAuthors);
     if (
       this.authorityRead &&
-      !this.sameRekeySources(this.authorityRead.sources, rekeyAuthors)
+      !planes.sameRekeySources(this.authorityRead.sources, rekeyAuthors)
     ) this.authorityRead.controller.abort();
     const ledger = this.opts.writerChat?.policy()?.ledger;
-    const active = ledger && ledger !== "unavailable" && ledger.activeWriter?.root === this.rekeyMaterial().root_epoch
+    const active = ledger && ledger !== "unavailable" && ledger.activeWriter?.root === this.ledger.material().root_epoch
       ? ledger.activeWriter.writer
       : undefined;
     const access = this.accessPlane()?.key;
@@ -2124,7 +1921,7 @@ export class ConcordPrivateChannel {
     const currentRead = this.writerReadKeys(false)[0];
     this.writerSessionReadKeys.add(currentRead.address);
     const activeWriter = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
-    if (activeWriter?.root === this.rekeyMaterial().root_epoch) this.writerSessionWindows.add(activeWriter.epoch);
+    if (activeWriter?.root === this.ledger.material().root_epoch) this.writerSessionWindows.add(activeWriter.epoch);
     const reads = this.writerReadKeys(true).filter(({ address }) => history || this.writerSessionReadKeys.has(address));
     const windows = ledger && ledger !== "unavailable"
       ? ledger.windows.filter(({ epoch }) => history || this.writerSessionWindows.has(epoch))
@@ -2182,7 +1979,7 @@ export class ConcordPrivateChannel {
     };
     const readChat = async () => {
       const groups: { read: ChannelChatReadKey; selected: typeof windows; current: boolean }[] = [];
-      if (activeWriter?.root === this.rekeyMaterial().root_epoch) {
+      if (activeWriter?.root === this.ledger.material().root_epoch) {
         groups.push({
           read: currentRead,
           selected: windows.filter(({ epoch }) => epoch === activeWriter.epoch),
@@ -2194,7 +1991,7 @@ export class ConcordPrivateChannel {
           read,
           selected: read.address === currentRead.address
             ? windows.filter(({ epoch }) =>
-              epoch !== activeWriter?.epoch || activeWriter.root !== this.rekeyMaterial().root_epoch
+              epoch !== activeWriter?.epoch || activeWriter.root !== this.ledger.material().root_epoch
             )
             : windows,
           current: false,
@@ -2262,23 +2059,17 @@ export class ConcordPrivateChannel {
   /** Folds the retained rekey events into an adopt / removed / none decision. Total by
    *  construction — unusable candidates come back as diagnostics, never as throws. */
   private async readRotation(): Promise<ChannelRekeyOutcome> {
-    if (
-      this.state.historical || this.rekeyExhausted || this.state.disposed || this.pendingRekeys ||
-      this.rekeyHydration ||
-      this.incomingRekeys.size
-    ) {
-      return { kind: "none" };
-    }
+    if (this.state.historical || this.ledger.blocked() || this.state.disposed) return { kind: "none" };
     const revision = this.state.authorityRevision;
-    const rekeyRevision = this.rekeyRevision;
+    const rekeyRevision = this.ledger.revision;
     const key = this.channelKey;
-    const material = this.rekeyMaterial();
-    const authority = this.rekeyAuthorityCoordinate(material);
-    const sources = this.rekeySources(key, material);
+    const material = this.ledger.material();
+    const authority = this.ledger.coordinate(material);
+    const sources = this.ledger.sources(key, material);
     const { isAuthorized, canRemoveSelf, verifyVac } = this.opts.authority.value;
     const outcome = await readChannelRekey(
       key,
-      this.relevantRekeys(key, material),
+      this.ledger.relevant(key, material),
       isAuthorized,
       this.opts.pubkey,
       this.opts.signer,
@@ -2287,9 +2078,9 @@ export class ConcordPrivateChannel {
     );
     if (this.state.disposed) return { kind: "none" };
     if (
-      revision !== this.state.authorityRevision || rekeyRevision !== this.rekeyRevision || key !== this.channelKey ||
-      authority !== this.rekeyAuthorityCoordinate() ||
-      !this.sameRekeySources(sources, this.rekeySources(key))
+      revision !== this.state.authorityRevision || rekeyRevision !== this.ledger.revision || key !== this.channelKey ||
+      authority !== this.ledger.coordinate() ||
+      !planes.sameRekeySources(sources, this.ledger.sources(key))
     ) {
       return this.readRotation();
     }
@@ -2550,8 +2341,8 @@ export class ConcordPrivateChannel {
     this.authorityJob = (async () => {
       while (!this.state.disposed && !this.state.historical && !this.jobs.signal.aborted) {
         const key = this.channelKey;
-        const material = this.rekeyMaterial();
-        const sources = this.rekeySources(key, material);
+        const material = this.ledger.material();
+        const sources = this.ledger.sources(key, material);
         const controller = new AbortController();
         this.authorityRead = { sources, controller };
         try {
@@ -2568,7 +2359,7 @@ export class ConcordPrivateChannel {
         await this.rotation.idle();
         if (
           this.state.historical || this.state.disposed ||
-          (key === this.channelKey && this.sameRekeySources(sources, this.rekeySources(key)))
+          (key === this.channelKey && planes.sameRekeySources(sources, this.ledger.sources(key)))
         ) return;
       }
     })().finally(() => this.authorityJob = undefined);
