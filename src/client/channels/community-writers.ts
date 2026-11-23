@@ -32,14 +32,12 @@ import { requirePublishAck } from "../invites/revocation.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
-import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import type { EnvelopeRelay } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
-import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
 import { sharedSyncScheduler } from "../sync/budget.ts";
 import type { HistorySync } from "../sync/history-sync.ts";
 import { controlPairScope } from "../sync/historical.ts";
@@ -53,6 +51,7 @@ import type { PrivateChannelHost, PrivateChannelMaterialStage } from "./private-
 import {
   type WriterBackstopAction,
   WriterBackstopCoordinator,
+  type WriterBackstopHost,
   type WriterBackstopSnapshot,
 } from "./writer-backstop.ts";
 import { WriterLedgerEffects, type WriterLedgerEffectSnapshot } from "./writer-ledger-effects.ts";
@@ -85,8 +84,8 @@ interface CommunityWritersOptions {
   pubkey: string;
   signer: ISigner;
   eventStore: EventStore;
-  storage: NormalizedConcordStorage;
-  diagnostics: Pick<DiagnosticsSink, "report">;
+  /** The backstop's own durable attempt storage and error sink, handed to it unchanged. */
+  backstop: Pick<WriterBackstopHost, "storage" | "onError">;
   syncLog: Debugger;
   signers: Pick<StreamSigners, "register">;
   publisher: Pick<Publisher, "sendUnchanged">;
@@ -108,9 +107,10 @@ interface CommunityWritersOptions {
   keys(): ConcordKeys;
   partition(name: string): Promise<ConcordEnvelopePartition>;
   transport: WriterTransport;
+  /** The accepted authority, read through its value stream, its readiness and its local durability. */
+  authority: Pick<CommunityRuntime["authority"], "view$" | "authority$" | "hydrated">;
   runtime: Pick<
     CommunityRuntime,
-    | "authority"
     | "lifecycle"
     | "phase"
     | "authorityPhase"
@@ -150,7 +150,7 @@ export class CommunityWriters {
     this.work = new WriterWork({ lifecycle: options.runtime.lifecycle, material$: options.transport.material$ });
     this.snapshots = new WriterSnapshots({
       pubkey: options.pubkey,
-      view: options.runtime.authority.view$,
+      view: options.authority.view$,
       material: options.transport.material$,
       keys: () => this.keys,
       coverage: options.transport.coverage,
@@ -164,7 +164,7 @@ export class CommunityWriters {
     this.ingest = new ChannelAccessIngest({
       pubkey: options.pubkey,
       signer: options.signer,
-      view: options.runtime.authority.view$,
+      view: options.authority.view$,
       material: options.transport.material$,
       work: this.work,
       policy: options.policy,
@@ -183,7 +183,7 @@ export class CommunityWriters {
     this.notifications.add(this.ingest.adopted$.subscribe((id) => this.notifyWriterBackstop(id)));
     this.changes$ = combineLatest([
       options.runtime.phase,
-      options.runtime.authority.authority$,
+      options.authority.authority$,
       options.transport.coverage,
     ]);
     this.reread = new WriterEvidenceReread({
@@ -259,7 +259,7 @@ export class CommunityWriters {
     this.delivery = new WriterDeliveryService({
       pubkey: options.pubkey,
       signer: options.signer,
-      view: options.runtime.authority.view$,
+      view: options.authority.view$,
       ledger: options.ledger,
       authorityPhase: options.runtime.authorityPhase,
       assertEffect: () => options.runtime.assertEffect(),
@@ -279,13 +279,13 @@ export class CommunityWriters {
     this.route = new WriterWriteRoute({
       pubkey: options.pubkey,
       keys: () => this.keys,
-      view: options.runtime.authority.view$,
+      view: options.authority.view$,
       ledger: options.ledger,
       lifecycle: options.runtime.lifecycle,
       work: this.work,
       authorityPhase: options.runtime.authorityPhase,
       terminalProved: options.runtime.terminalProved,
-      authority: options.runtime.authority,
+      authority: options.authority,
       assertActive: () => options.runtime.assertActive(),
       assertEffect: () => options.runtime.assertEffect(),
       policy: options.policy,
@@ -305,8 +305,8 @@ export class CommunityWriters {
           : undefined,
       reread: (id, _action, signal) => this.reread.reread(id, signal),
       execute: (id, action, checked, signal) => this.executeWriterBackstop(id, action, checked, signal),
-      storage: options.storage,
-      onError: (key, error) => options.diagnostics.report({ stage: "channel-grant-publish", key, error }),
+      storage: options.backstop.storage,
+      onError: options.backstop.onError,
     });
   }
 
@@ -315,7 +315,7 @@ export class CommunityWriters {
   }
 
   private get state(): CommunityState {
-    return this.options.runtime.authority.current.state;
+    return this.options.authority.view$.value.state;
   }
 
   private get communityId(): string {
@@ -351,7 +351,7 @@ export class CommunityWriters {
   }
 
   private get authorityStorageReady(): boolean {
-    return this.options.runtime.authority.hydrated;
+    return this.options.authority.hydrated;
   }
 
   private get terminalProved(): boolean {
@@ -498,7 +498,7 @@ export class CommunityWriters {
         signal.throwIfAborted();
         const settled = await firstValueFrom(
           merge(
-            this.options.runtime.authority.view$,
+            this.options.authority.view$,
             this.options.membership.view$,
             this.changes$,
           ).pipe(

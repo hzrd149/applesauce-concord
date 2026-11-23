@@ -867,8 +867,9 @@ export class ConcordCommunity {
         membership: this.membership,
       });
       // Channel access judges rows by read capabilities and visibility the writers' write route resolves through the
-      // private engines, which admit through this access service in turn (genuine cycle): `this.writers` and
-      // `this.pinning` are read late, only once admission runs after construction.
+      // private engines, which admit through this access service in turn (genuine cycle): `this.writers.route` and
+      // `this.pinning` are read late, only once admission runs after construction. Built before the host so the host
+      // takes it directly.
       const channelAccess = this.channelAccess = new ChannelAccess({
         database: this.envelopeDatabase,
         viewer: this.pubkey,
@@ -989,8 +990,9 @@ export class ConcordCommunity {
             requiredAckStage: stage ?? "invite registry unregister",
           });
         },
-        // Late-bound (genuine cycle): a policy write reconciles channel access through the writers, and the writers
-        // publish their ledgers through this edition writer. Awaited after publication, never during construction.
+        // Late-bound (genuine cycle): a policy write reconciles channel access through the writers' delivery service,
+        // whose ledger effects publish through this edition writer. Awaited after publication, never during
+        // construction.
         reconcileAccess: (before) => this.writers.delivery.reconcileChannelAccess(before),
       };
       const editions = this.editions = new ControlEditionWriter(editionOptions);
@@ -1199,8 +1201,10 @@ export class ConcordCommunity {
         pubkey: this.pubkey,
         signer: this.signer,
         eventStore: this.eventStore,
-        storage: this.storage,
-        diagnostics: this.diagnostics,
+        backstop: {
+          storage: this.storage,
+          onError: (key, error) => this.diagnostics.report({ stage: "channel-grant-publish", key, error }),
+        },
         syncLog: this.syncLog,
         signers: this.signers,
         publisher: this.publisher,
@@ -1226,6 +1230,7 @@ export class ConcordCommunity {
           route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
           echo: (wrap, relays) => this.onWrap(wrap, relays, true),
         },
+        authority: this.authority,
         runtime: this.runtime,
         waitForAuthorityView: (material) => this.waitForAuthorityView(material),
       });

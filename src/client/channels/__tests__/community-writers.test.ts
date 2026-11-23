@@ -85,8 +85,7 @@ async function fixture() {
     pubkey,
     signer,
     eventStore,
-    storage: memoryStorage(),
-    diagnostics: { report: neverExpected },
+    backstop: { storage: memoryStorage(), onError: neverExpected },
     syncLog: logger,
     signers: { register: neverExpected },
     publisher: { sendUnchanged: neverExpected },
@@ -137,18 +136,10 @@ async function fixture() {
       route: neverExpected,
       echo: neverExpected,
     },
+    authority: { view$: valueStream(currentView, EMPTY), hydrated: true, authority$: of(true) },
     runtime: {
       ...testRuntime(valueStream(() => state, EMPTY)),
       lifecycle,
-      authority: {
-        state$: valueStream(() => state, EMPTY),
-        view$: valueStream(currentView, EMPTY),
-        get current() {
-          return currentView();
-        },
-        hydrated: true,
-        authority$: of(true),
-      },
       assertActive: () => lifecycle.assertActive(),
     },
     waitForAuthorityView: () => Promise.resolve(),

@@ -424,6 +424,7 @@ export class ConcordPrivateChannel {
       jobs: this.jobs,
       activity: this.activity,
       reads: {
+        // Intentional cycle: this context's `route` sends writer reads back through the facade into `routeChat`.
         context: (signal, relays, material) => this.syncContext(signal, relays, material),
         transport: () => this.transport(),
         plane: (author) => this.receivePlane(author),
