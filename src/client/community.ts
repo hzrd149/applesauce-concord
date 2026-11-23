@@ -96,7 +96,7 @@ import { JOIN_LEAVE_KIND, JOIN_VERB } from "../helpers/guestbook.ts";
 import { activeMemberTimeout } from "../helpers/guestbook-policy.ts";
 import { GuestbookActions } from "./administration/guestbook-actions.ts";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { ConcordChannel } from "./channels/channel.ts";
+import { type ChannelHandleContext, ConcordChannel } from "./channels/channel.ts";
 import type { ConcordDraftStore } from "./storage/drafts/types.ts";
 import {
   type ChannelKey,
@@ -301,6 +301,7 @@ export class ConcordCommunity {
   /** The owning client's invite links, read to refresh their bundles after a Refounding. */
   private readonly inviteLinks?: CommunityHost["inviteLinks"];
   private readonly channelHandles = new Map<string, ConcordChannel>();
+  private channelHandleContext?: ChannelHandleContext;
   /** The logged-in user's signer, used for sealing, publishing and NIP-42 auth. */
   readonly signer: ISigner;
   private readonly ownedRekeyDecryptions?: RekeyDecryptionCache;
@@ -2050,10 +2051,36 @@ export class ConcordCommunity {
     }
     let channel = this.channelHandles.get(channelId);
     if (!channel) {
-      channel = new ConcordChannel(this, channelId, this.pinning, () => this.privateChannelHost.leave(channelId));
+      channel = new ConcordChannel(this.channelContext(), channelId);
       this.channelHandles.set(channelId, channel);
     }
     return channel;
+  }
+
+  /** The narrow surface every channel handle reads and acts through, built once. */
+  private channelContext(): ChannelHandleContext {
+    // deno-lint-ignore no-this-alias
+    const community = this;
+    return this.channelHandleContext ??= {
+      owner: this,
+      pubkey: this.pubkey,
+      get communityId() {
+        return community.communityId;
+      },
+      state$: this.state$,
+      views$: this.channelViews$,
+      disposed$: this.disposed$,
+      messaging: this.messaging,
+      admin: this.admin,
+      drafts: this.draftStore,
+      pins: this.pinning,
+      projection: (id) => this.channelProjection(id),
+      media: (id) => this.channelMedia(id),
+      ephemerals: (id) => this.channelEphemerals(id),
+      collapseReason: (id, message, edit) => this.messageCollapseReason(id, message, edit),
+      listed: (id) => this.getChannel(id) !== undefined,
+      leave: (id) => this.privateChannelHost.leave(id),
+    };
   }
 
   /** @internal Live-only ephemeral signals for a channel handle. */
