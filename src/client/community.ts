@@ -154,6 +154,7 @@ import { CommunityMessaging, moderationAuthority } from "./channels/messaging.ts
 export { MissingChannelKeyError } from "./channels/capability-error.ts";
 import type { ConcordStorage, NormalizedConcordStorage } from "./storage/key-value/storage.ts";
 import { PrivateWriteProofIndex } from "./storage/key-value/private-write-proofs.ts";
+import { WriterBackstopAttempts } from "./storage/key-value/writer-backstop-attempts.ts";
 import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import { CommunityMediaAccess } from "./media/access.ts";
@@ -1328,7 +1329,7 @@ export class ConcordCommunity {
         ledger: writerLedger,
         events: { adopted$: ingest.adopted$, removed$: writerCapabilities.removed$ },
         backstop: {
-          storage: this.storage,
+          attempts: new WriterBackstopAttempts(this.storage),
           onError: (key, error) => this.diagnostics.report({ stage: "channel-grant-publish", key, error }),
         },
       });

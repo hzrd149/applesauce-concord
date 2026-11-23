@@ -1,7 +1,6 @@
 // CORD-03 §1: automatic writer serving and repairs react to authenticated changes, not polling.
 import { type ChannelDelivery, channelDeliveryBlobs, hasCompleteWriterMint } from "../../helpers/channel-access.ts";
 import { verifyWriterCertificate, type WritersLedgerState } from "../../helpers/writers.ts";
-import type { NormalizedConcordStorage } from "../storage/key-value/storage.ts";
 import { WriterBackstopAttempts } from "../storage/key-value/writer-backstop-attempts.ts";
 import type { WriterDepartureSpan } from "./writer-chat.ts";
 
@@ -260,8 +259,8 @@ export interface WriterBackstopHost {
     checked: WriterBackstopSnapshot,
     signal: AbortSignal,
   ) => Promise<void>;
-  /** Where attempt records persist (through {@link WriterBackstopAttempts}); in memory for the session when absent. */
-  readonly storage?: Pick<NormalizedConcordStorage, "getItem" | "setItem">;
+  /** Where attempt records persist; kept in memory for the session when absent. */
+  readonly attempts?: Pick<WriterBackstopAttempts, "load" | "save">;
   readonly onError?: (channelId: string, error: unknown) => void;
   readonly now?: () => number;
   readonly random?: () => number;
@@ -270,14 +269,14 @@ export interface WriterBackstopHost {
 /** One coalescing timer and one recheck worker per Community; no periodic relay polling. */
 export class WriterBackstopCoordinator {
   private readonly pending = new Map<string, number>();
-  private readonly attempts: WriterBackstopAttempts;
+  private readonly attempts: Pick<WriterBackstopAttempts, "load" | "save">;
   private readonly lifetime = new AbortController();
   private timer?: ReturnType<typeof setTimeout>;
   private worker?: Promise<void>;
   private current?: string;
 
   constructor(private readonly host: WriterBackstopHost) {
-    this.attempts = new WriterBackstopAttempts(host.storage);
+    this.attempts = host.attempts ?? new WriterBackstopAttempts();
   }
 
   /** React to a changed accepted policy, Guestbook, local key or access proof. */
