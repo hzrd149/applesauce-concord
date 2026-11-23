@@ -118,9 +118,13 @@ it("exposes healthy current data and follows owner proof while slow and silent p
     material$: valueStream(() => material, changed),
     routes: () => routes,
     startupSigner: () => signer,
-    prepare: () => {},
-    opened: () => {},
-    onKeys: () => {},
+    startup: {
+      prepare: () => {},
+      opened: () => {},
+      keys: () => {},
+      adopted: () => adopted.next(ownerProof),
+      settled: () => {},
+    },
     resolveControl: () => Promise.resolve([]),
     onEpoch: async (result, _initial, fastOwner) => {
       if (result.transition !== "adopt" || !result.adoptedMaterial) return "settled";
@@ -131,14 +135,11 @@ it("exposes healthy current data and follows owner proof while slow and silent p
       ownerProof = fastOwner;
       return "adopted";
     },
-    onAdopted: () => adopted.next(ownerProof),
-    onSettled: () => {},
     routeIncoming: (_info, _event, report) => report?.("retained"),
     ingestLive: () => {},
-    onLiveError: (error) => reports.push(error),
-    onStartupError: (error) => reports.push(error),
-    onReadError: (error) => reports.push(error),
-    onRelayRecovered: () => {},
+  });
+  engine.events$.subscribe((event) => {
+    if (event.type !== "relay-recovered") reports.push(event.cause);
   });
   try {
     const coverage = firstValueFrom(

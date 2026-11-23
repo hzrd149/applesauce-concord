@@ -17,7 +17,6 @@ import {
 } from "rxjs";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import type { ConcordKeys, PlaneInfo } from "../../helpers/keys.ts";
-import { sameRelaySet } from "../../helpers/relays.ts";
 import type {
   ConcordPlaneSyncCoverage,
   ConcordSyncPhase,
@@ -31,6 +30,7 @@ import { sharedSyncScheduler } from "./budget.ts";
 import { DataSync } from "./data-sync.ts";
 import { coordinateSignal } from "./coordinate-signal.ts";
 import { sameMaterialCoordinate } from "./root-coordinate.ts";
+import { type CurrentRelayMigration, RelayMigration } from "./relay-migration.ts";
 import type { EpochResult } from "./epoch-selection.ts";
 import { syncAuthorityEpoch } from "./current-authority-read.ts";
 import type { StreamBatch, StreamSyncContext } from "./sync-stream.ts";
@@ -42,6 +42,31 @@ export interface CurrentRoutes {
   auth: string[];
   data: ReadonlyMap<string, PlaneInfo>;
   relays: string[];
+}
+
+/** A pure notification from {@link CurrentSync}; awaited gates and ordered startup hooks stay ports. */
+export type CurrentSyncEvent =
+  /** A current data, authority transport or migration read failed; coverage stays honest. */
+  | { type: "read-error"; cause: unknown }
+  /** The live subscription or relay status stream failed. */
+  | { type: "live-error"; cause: unknown }
+  /** Startup failed; the engine paused in `"error"` and may be started again. */
+  | { type: "startup-error"; cause: unknown }
+  /** A live relay became ready again. */
+  | { type: "relay-recovered" };
+
+/** The owner's synchronous startup steps, called in this order around the authority walk. */
+export interface StartupHooks {
+  /** Before reads open, after the terminal barrier. */
+  prepare: () => void;
+  /** Right after current reads opened. */
+  opened: () => void;
+  /** The initial (or dependency-changed) current Control fold revealed these keys. */
+  keys: (keys: ConcordKeys) => void;
+  /** A startup rotation was adopted and reads refreshed; the walk continues at the new material. */
+  adopted: () => void;
+  /** The startup authority barrier cleared. */
+  settled: () => void;
 }
 
 export interface CurrentSyncOptions {
@@ -56,41 +81,21 @@ export interface CurrentSyncOptions {
   material$: ValueStream<JoinMaterial>;
   routes: () => CurrentRoutes;
   startupSigner: (signal: AbortSignal) => ISigner;
-  prepare: () => void;
-  opened: () => void;
-  onKeys: (keys: ConcordKeys) => void;
+  /** Ordered synchronous startup steps. */
+  startup: StartupHooks;
   resolveControl: (material: JoinMaterial, pending: readonly ControlPendingEvidence[]) => Promise<DecodedEvent[]>;
   onEpoch: (
     epoch: EpochResult,
     initial: JoinMaterial,
     fastOwner: boolean,
   ) => Promise<"adopted" | "settled" | "retry" | "stop">;
-  onAdopted: () => void;
-  onSettled: () => void;
   routeIncoming: StreamSyncContext["route"];
   ingestLive: (wire: NostrEvent) => void;
-  onLiveError: (cause: unknown) => void;
-  onStartupError: (cause: unknown) => void;
-  onRelayRecovered: () => void;
-  onReadError: (cause: unknown) => void;
   /** A still-readable current job superseded by a new coordinate can continue in the history engine. */
   forwardHistory?: (author: string, info: PlaneInfo) => void;
   migration?: CurrentRelayMigration;
   /** The authority walk may hand off only one predecessor while its next read is open. */
   maxDetachedReads?: number;
-}
-
-export interface CurrentRelayMigration {
-  protocolRelays: () => string[];
-  metadataVersion: () => unknown;
-  adopt: (
-    initial: JoinMaterial,
-    relays: string[],
-    proofCurrent: () => boolean,
-    installed: () => void,
-  ) => Promise<boolean>;
-  controlEvidence: () => Iterable<DecodedEvent>;
-  publish: (event: DecodedEvent, relays: string[]) => Promise<void>;
 }
 
 const sorted = (items: readonly string[]): string[] => [...new Set(items)].sort();
@@ -118,8 +123,7 @@ const abortRead = () => new DOMException("Current synchronization stopped", "Abo
 const MAX_DATA_WORK = 8;
 const MAX_DATA_REQUESTS = 256;
 const MAX_COVERAGE_RECORDS = 1024;
-const MAX_MIGRATION_RELAYS = 32;
-const MAX_MIRROR_WRAPS = 64;
+const NO_RELAYS: ReadonlySet<string> = new Set();
 interface DataRequest {
   key: string;
   info: PlaneInfo;
@@ -128,6 +132,9 @@ interface DataRequest {
 
 /** Owns accepted-current transport, the startup barrier and the finite data generation. */
 export class CurrentSync {
+  readonly #events = new Subject<CurrentSyncEvent>();
+  /** Pure notifications: read, live and startup errors and relay recovery. Completes on dispose. */
+  readonly events$: Observable<CurrentSyncEvent> = this.#events.asObservable();
   readonly #coverageSettled = new Subject<void>();
   /** Emits after {@link coverage$} records a finished (not in-progress) read while this sync is not cancelled. */
   readonly coverageSettled$: Observable<void> = this.#coverageSettled.asObservable();
@@ -173,17 +180,30 @@ export class CurrentSync {
   #disposed = false;
   readonly #queued = new Map<string, DataRequest>();
   readonly #liveDataGaps = new Map<string, unknown>();
-  readonly #overlap = new Set<string>();
-  readonly #mirrorRelays = new Set<string>();
-  readonly #mirrorPending = new Map<string, DecodedEvent>();
-  #mirrorReplay = false;
-  #mirrorWork?: Promise<void>;
-  #migrationWork?: Promise<void>;
-  #migrationNext?: { relays: string[]; metadata: unknown; material: JoinMaterial };
+  readonly #migration?: RelayMigration;
   #refreshing = false;
   #refreshRequested = false;
 
-  constructor(private readonly options: CurrentSyncOptions) {}
+  constructor(private readonly options: CurrentSyncOptions) {
+    if (options.migration) {
+      this.#migration = new RelayMigration({
+        port: options.migration,
+        signal: this.#cancel.signal,
+        material$: options.material$,
+        live: () => this.authorityPhase$.value === "live",
+        refresh: () => this.refresh(),
+        report: (cause) => this.#readError(cause),
+      });
+    }
+  }
+
+  #readError(cause: unknown): void {
+    this.#events.next({ type: "read-error", cause });
+  }
+
+  #liveError(cause: unknown): void {
+    this.#events.next({ type: "live-error", cause });
+  }
 
   get started(): boolean {
     return this.#started;
@@ -201,7 +221,7 @@ export class CurrentSync {
     return this.#predecessors;
   }
   get overlapRelays(): ReadonlySet<string> {
-    return this.#overlap;
+    return this.#migration?.overlapRelays ?? NO_RELAYS;
   }
 
   /** A fatal failure outside startup (an unadoptable rotation) ends the engine's lifecycle in `"error"`; a later
@@ -261,27 +281,19 @@ export class CurrentSync {
 
   /** CORD-02 §6, §8: verified metadata sets the protocol list; overlap is session-only. */
   adoptMetadataRelays(relays: string[]): void {
-    const migration = this.options.migration;
-    if (!migration || this.#cancel.signal.aborted || this.authorityPhase$.value !== "live") return;
-    const material = this.options.material$.value;
-    if (sameRelaySet(relays, material.relays)) return;
-    this.#migrationNext = { relays: [...relays], metadata: migration.metadataVersion(), material };
-    this.#pumpMigration();
+    this.#migration?.adopt(relays);
   }
 
   /** CORD-02 §6: mirror an already verified wrap, not a newly signed rumor. */
   mirrorControlWrap(event: DecodedEvent): void {
-    if (!this.#mirrorRelays.size || this.#cancel.signal.aborted) return;
-    if (this.#mirrorPending.size < MAX_MIRROR_WRAPS) this.#mirrorPending.set(event.wrapId, event);
-    else this.#mirrorReplay = true; // Recover by re-iterating owning evidence, not retaining an extra wrap queue.
-    this.#pumpMirror();
+    this.#migration?.mirror(event);
   }
 
   /** Track one already-open transport; always drain accepted route writes, even on overflow. */
   track(work: Promise<unknown>, retire?: () => void): void {
     if (this.#cancel.signal.aborted || this.#detached.size >= (this.options.maxDetachedReads ?? 4)) {
       retire?.();
-      this.options.onReadError(new Error("Current authority transport capacity exhausted"));
+      this.#readError(new Error("Current authority transport capacity exhausted"));
     }
     // Even a retired run can already have one admitted write. Internal callers issue only
     // one additional acquisition before awaiting this settlement.
@@ -289,7 +301,7 @@ export class CurrentSync {
     const finish = () => this.#detached.delete(work);
     void work.then(finish, (cause) => {
       finish();
-      if (!this.#cancel.signal.aborted) this.options.onReadError(cause);
+      if (!this.#cancel.signal.aborted) this.#readError(cause);
     });
   }
 
@@ -361,7 +373,7 @@ export class CurrentSync {
     if (stoppedCoverage) this.coverage$.next(stoppedCoverage);
     const overflow = input.data.size > MAX_DATA_REQUESTS;
     if (overflow && !this.#dataOverflow) {
-      this.options.onReadError(new Error("Current data descriptor limit exceeded; coverage incomplete"));
+      this.#readError(new Error("Current data descriptor limit exceeded; coverage incomplete"));
     }
     this.#dataOverflow = overflow;
     if (changed.length) this.beginCoverage(changed, "current", input.data, true);
@@ -479,9 +491,7 @@ export class CurrentSync {
     for (const retire of this.#detached.values()) retire?.();
     this.#readiness?.unsubscribe();
     this.#incomingRekeys.complete();
-    this.#migrationNext = undefined;
-    this.#mirrorPending.clear();
-    this.#mirrorReplay = false;
+    this.#migration?.seal();
     this.usable$.complete();
     this.authoritative$.complete();
   }
@@ -493,6 +503,7 @@ export class CurrentSync {
     this.#sealedRequests = undefined;
     this.coverage$.complete();
     this.#coverageSettled.complete();
+    this.#events.complete();
   }
 
   /** Promise-based transports are still observed until their accepted writes finish. */
@@ -501,7 +512,7 @@ export class CurrentSync {
     while (this.#detached.size || this.#data.size) {
       await Promise.allSettled([...this.#detached.keys(), ...[...this.#data.values()].map(({ work }) => work)]);
     }
-    await Promise.allSettled([this.#migrationWork, this.#mirrorWork]);
+    await this.#migration?.drain();
   }
 
   #reportUsable(): void {
@@ -530,12 +541,12 @@ export class CurrentSync {
           try {
             this.options.ingestLive(wire);
           } catch (error) {
-            this.options.onLiveError(error);
+            this.#liveError(error);
           }
         },
         error: (cause) => {
           terminated();
-          this.options.onLiveError(cause);
+          this.#liveError(cause);
         },
         complete: terminated,
       }),
@@ -553,9 +564,9 @@ export class CurrentSync {
           });
         }
         seen = true;
-        if (recovered) this.options.onRelayRecovered();
+        if (recovered) this.#events.next({ type: "relay-recovered" });
       },
-      error: this.options.onLiveError,
+      error: (cause) => this.#liveError(cause),
     }));
   }
 
@@ -565,78 +576,6 @@ export class CurrentSync {
       if (records.size <= MAX_COVERAGE_RECORDS) return;
       if (!this.#selected.has(author)) records.delete(author);
     }
-  }
-
-  #pumpMigration(): void {
-    const migration = this.options.migration;
-    if (!migration || this.#migrationWork || !this.#migrationNext || this.#cancel.signal.aborted) return;
-    const { relays, material, metadata } = this.#migrationNext;
-    this.#migrationNext = undefined;
-    const previous = migration.protocolRelays();
-    const stillCurrent = () =>
-      !this.#cancel.signal.aborted && this.authorityPhase$.value === "live" &&
-      sameMaterialCoordinate(material, this.options.material$.value) && metadata === migration.metadataVersion();
-    this.#migrationWork = Promise.resolve().then(async () => {
-      if (!stillCurrent() || sameRelaySet(relays, this.options.material$.value.relays)) return;
-      await migration.adopt(material, relays, stillCurrent, () => {
-        for (const relay of previous) this.#addMigrationRelay(this.#overlap, relay);
-        for (const relay of relays) {
-          if (!previous.includes(relay)) this.#addMigrationRelay(this.#mirrorRelays, relay);
-        }
-        this.#mirrorReplay = true;
-        this.#pumpMirror();
-        this.refresh();
-      });
-    }).catch((cause) => {
-      if (!this.#cancel.signal.aborted) this.options.onReadError(cause);
-    }).finally(() => {
-      this.#migrationWork = undefined;
-      this.#pumpMigration();
-    });
-  }
-
-  #addMigrationRelay(relays: Set<string>, url: string): void {
-    relays.delete(url);
-    relays.add(url);
-    if (relays.size > MAX_MIGRATION_RELAYS) relays.delete(relays.values().next().value!);
-  }
-
-  #pumpMirror(): void {
-    const migration = this.options.migration;
-    if (!migration || this.#mirrorWork || this.#cancel.signal.aborted || !this.#mirrorRelays.size) return;
-    const run = async () => {
-      const send = async (event: DecodedEvent, targets: string[]) => {
-        if (this.#cancel.signal.aborted) return;
-        try {
-          await migration.publish(event, targets);
-        } catch (cause) {
-          if (!this.#cancel.signal.aborted) this.options.onReadError(cause);
-        }
-      };
-      while (!this.#cancel.signal.aborted && (this.#mirrorReplay || this.#mirrorPending.size)) {
-        const targets = [...this.#mirrorRelays];
-        if (this.#mirrorReplay) {
-          this.#mirrorReplay = false;
-          this.#mirrorPending.clear();
-          for (const event of migration.controlEvidence()) {
-            if (this.#cancel.signal.aborted) return;
-            await send(event, targets);
-          }
-          continue;
-        }
-        const entry = this.#mirrorPending.entries().next().value;
-        if (!entry) return;
-        const [id, event] = entry;
-        this.#mirrorPending.delete(id);
-        await send(event, targets);
-      }
-    };
-    this.#mirrorWork = Promise.resolve().then(run).catch((cause) => {
-      if (!this.#cancel.signal.aborted) this.options.onReadError(cause);
-    }).finally(() => {
-      this.#mirrorWork = undefined;
-      if (this.#mirrorReplay || this.#mirrorPending.size) this.#pumpMirror();
-    });
   }
 
   #pumpData(): void {
@@ -671,7 +610,7 @@ export class CurrentSync {
         if (current()) this.recordCoverage(author, "current", batch, undefined, info.epoch, true);
       });
       const work = lane.enqueue([author], new Map([[author, info]]), "current").catch((cause) => {
-        if (current()) this.options.onReadError(cause);
+        if (current()) this.#readError(cause);
       });
       this.#data.set(author, { key, lane, work });
       const release = () => {
@@ -704,11 +643,11 @@ export class CurrentSync {
     try {
       await options.terminalReady();
       if (signal.aborted) return;
-      options.prepare();
+      options.startup.prepare();
       if (signal.aborted) return;
       this.#readReady = true;
       this.refresh();
-      options.opened();
+      options.startup.opened();
       let retries = 0;
       while (!signal.aborted && this.#readReady) {
         if (this.#detached.size >= (options.maxDetachedReads ?? 4)) {
@@ -777,7 +716,7 @@ export class CurrentSync {
           },
           onReady: (keys) => {
             if (!current()) return;
-            options.onKeys(keys);
+            options.startup.keys(keys);
             this.refresh();
           },
         }).catch((error) => {
@@ -834,7 +773,7 @@ export class CurrentSync {
           handoff?.();
           this.#predecessorRetire?.();
           this.#predecessorRetire = provisional ? retireCurrent : undefined;
-          options.onAdopted();
+          options.startup.adopted();
           continue;
         }
         // Clearing the barrier moves authorityPhase$ to live when reads are already usable.
@@ -842,7 +781,7 @@ export class CurrentSync {
         if (!this.usable$.value) this.#reportUsable();
         if (signal.aborted) return;
         this.authoritative$.next(true);
-        options.onSettled();
+        options.startup.settled();
         this.refresh();
         return;
       }
@@ -850,7 +789,7 @@ export class CurrentSync {
       if (signal.aborted) return;
       this.#started = false;
       this.pause();
-      options.onStartupError(cause);
+      this.#events.next({ type: "startup-error", cause });
       if (!signal.aborted) this.#setPhase("error");
     }
   }

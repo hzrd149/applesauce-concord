@@ -618,24 +618,22 @@ export class ConcordCommunity {
       material$: this.material$,
       routes: () => this.currentRoutes(),
       startupSigner: (signal) => historicalSigner(this.rekeySigner, signal),
-      prepare: () => {
-        this.error.next(null);
-        this.floors.restoreScoped();
-      },
-      opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
-      onKeys: (keys) => {
-        this.keyCache.advance(this.material, this.state$.value.channels, { prior: keys });
+      startup: {
+        prepare: () => {
+          this.error.next(null);
+          this.floors.restoreScoped();
+        },
+        opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
+        keys: (keys) => {
+          this.keyCache.advance(this.material, this.state$.value.channels, { prior: keys });
+        },
+        adopted: () => this.afterRootChange(false),
+        settled: () => this.finishStartup(),
       },
       resolveControl: (material, pending) => this.resolveControlDependencies(material, pending),
       onEpoch: (epoch, initial, fastOwner) => this.installStartupEpoch(epoch, initial, fastOwner),
-      onAdopted: () => this.afterRootChange(false),
-      onSettled: () => this.finishStartup(),
       routeIncoming: (info, event, report, wire) => this.route(info, event, report, true, wire),
       ingestLive: (event) => this.ingestLive(event),
-      onLiveError: (cause) => this.syncLog("current live transport incomplete: %O", cause),
-      onStartupError: (cause) => this.error.next(cause instanceof Error ? cause.message : String(cause)),
-      onRelayRecovered: () => this.onRelayRecovered(),
-      onReadError: (cause) => this.syncLog("current data incomplete: %O", cause),
       forwardHistory: (author, info) => {
         if (this.dataPlane(author)?.type === info.type) {
           void this.readHistory([author], new Map([[author, info]])).catch((cause) =>
@@ -663,6 +661,13 @@ export class ConcordCommunity {
           );
         },
       },
+    });
+    // Completes when the engine is disposed with this community.
+    this.currentSync.events$.subscribe((event) => {
+      if (event.type === "live-error") this.syncLog("current live transport incomplete: %O", event.cause);
+      else if (event.type === "read-error") this.syncLog("current data incomplete: %O", event.cause);
+      else if (event.type === "relay-recovered") this.onRelayRecovered();
+      else this.error.next(event.cause instanceof Error ? event.cause.message : String(event.cause));
     });
     const phase = (removed: boolean, sync: ConcordSyncPhase): ConcordSyncPhase => removed ? "removed" : sync;
     const currentSync = this.currentSync;
