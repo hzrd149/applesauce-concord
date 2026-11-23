@@ -59,10 +59,10 @@ const SUPPLEMENTAL_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-01.every-folded-channel",
     verdict: "killed",
     mutation: "exp-purge-opened-stores-only",
-    digest: "ec4fcb448ce2a755ca5a89dce2d8b5fac3e99c17c5b1ee1f70b759d3298ca031",
+    digest: "f6fc0e4c1f45026494c87b5e76c16204d08bde2812d383d1c0922315e5e33221",
     failing:
       "community envelope expiry (CORD-08 §§2–3) > purge sweeps a persistent channel store never opened this session",
-    sweptAt: "b02c8b25072d0a50e2b8bf6e5886c149a1c0dbe4",
+    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
   },
   {
     row: "EXP-01.private-and-held-epochs",
@@ -702,6 +702,15 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     sweptAt: "ff1e03d0b5f15d815dcaa574871fe074e13b5f9a",
   },
   {
+    row: "PIN-05.seal-from-retained-wraps",
+    verdict: "killed",
+    mutation: "pin-edit-proof-never-built",
+    digest: "181f4360d79996f6e8ff7f6468bbb53f927672ca437e90795dc5b5dbf5409dc5",
+    failing:
+      "ConcordCommunity pin edit refresh after restart and in private channels > after a restart streaming sync recovers Edit proofs independently of live readiness",
+    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
+  },
+  {
     row: "PIN-06.over-cap-terminal",
     verdict: "killed",
     mutation: "pin-rewrite-over-ceiling-published",
@@ -926,9 +935,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-03.opt-in-owned",
     verdict: "killed",
     mutation: "exp-schedule-default-on",
-    digest: "e736bbee14bc261ceae52ad5f1b3bf5787829d6a4adc2c1ac144788427eb9d54",
+    digest: "25713355d0af0de47b5d386540aba2e409d1ebabcb7e248b1503b63d9ecef3e5",
     failing: "community.schedulePurge (EXP-03, D-09..D-12) > no purge is scheduled by default",
-    sweptAt: "b02c8b25072d0a50e2b8bf6e5886c149a1c0dbe4",
+    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
   },
   {
     row: "EXP-03.options-type-only",
