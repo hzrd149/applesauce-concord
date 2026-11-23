@@ -70,7 +70,7 @@ export class RefoundingPublisher {
    */
   constructor(
     private readonly options: Pick<RefoundingInitiatorOptions, "actor" | "signer" | "publisher">,
-    private readonly scope: RefoundingScope,
+    private readonly scope: Pick<RefoundingScope, "signal" | "wait">,
   ) {}
 
   /** The normalized protocol relay set a new operation captures. */

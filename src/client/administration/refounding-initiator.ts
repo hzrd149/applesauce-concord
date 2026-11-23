@@ -24,6 +24,9 @@ import { parseWritersEdition } from "../../helpers/writers.ts";
 import { type CommunityState, type JoinMaterial, PERM } from "../../types.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import { readMembershipSnapshotChunk, type SnapshotIdentity } from "../state/membership-projections.ts";
+import { foldControl } from "../../helpers/control.ts";
+import { acceptedPredecessor } from "../sync/capabilities.ts";
+import { coordinateSignal } from "../sync/coordinate-signal.ts";
 import { decodeReceivedWrap } from "../sync/receive.ts";
 import { LosingRootRecovery } from "./losing-root-recovery.ts";
 import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
@@ -122,7 +125,7 @@ export class RefoundingInitiator {
   private running: Promise<void> | undefined;
 
   constructor(private readonly options: RefoundingInitiatorOptions) {
-    this.scope = new RefoundingScope(options.actor, options.authority);
+    this.scope = new RefoundingScope(options.authority);
     this.planner = new RefoundingPlanner(options.actor);
     this.artifacts = new RefoundingPublisher(options, this.scope);
     this.losing = new LosingRootRecovery(options, this.scope, this.planner, this.artifacts);
@@ -202,8 +205,8 @@ export class RefoundingInitiator {
     const request = resumedRequest(stored);
     if (!request) return check;
     await this.scope.watchControl(proof, stored);
-    await this.scope.loadControl(proof, this.view.state, true);
-    const state = await this.scope.resumeState(stored, refoundingRecipients(this.options.actor, request), proof);
+    await this.loadControl(proof, this.view.state, true);
+    const state = await this.resumeState(stored, refoundingRecipients(this.options.actor, request), proof);
     return () => {
       this.assertActive();
       proof.assertCurrent();
@@ -269,8 +272,98 @@ export class RefoundingInitiator {
     return this.scope.material;
   }
 
+  /** Load the selected Control heads of `state` into the proof; an optional load only survives activity. */
+  private async loadControl(proof: RefoundingProof, state: CommunityState, optional = false): Promise<void> {
+    try {
+      await this.wait(proof.loadControl(this.view.keys, state));
+    } catch (error) {
+      this.assertActive();
+      if (!optional) throw error;
+    }
+  }
+
+  /** What a preparation fingerprint is computed over at `state`. */
   private preparationView(state: CommunityState, proof: RefoundingProof): PreparationView {
-    return this.scope.preparationView(state, proof);
+    const { keys } = this.view;
+    return {
+      material: keys.material,
+      actor: this.options.actor,
+      state,
+      originals: () => proof.control(state).map((head) => JSON.stringify(head.seal)).sort(),
+      evidence: () => proof.evidence(),
+    };
+  }
+
+  /**
+   * The state a stored Refounding resumes against: the live state, or on its exact successor the predecessor Control
+   * the preparation was signed over, restored and folded under the installed material.
+   */
+  private async resumeState(
+    stored: PendingRefoundingRecord,
+    recipients: readonly string[],
+    proof: RefoundingProof,
+  ): Promise<() => CommunityState> {
+    const live = () => this.view.state;
+    if (!stored.preparation || stored.blocked || !isPreparedSuccessor(stored, this.material)) return live;
+    try {
+      if (
+        pendingPreparationFingerprint(stored, this.preparationView(live(), proof), recipients) ===
+          stored.preparation.fingerprint
+      ) {
+        return live;
+      }
+    } catch { /* A cold successor may not yet have the original seals. */ }
+    const prior = acceptedPredecessor(stored.plan.next.material);
+    if (!prior) return live;
+    const predecessor = deriveConcordKeys(prior, []);
+    const keys = deriveConcordKeys(this.material, [], predecessor);
+    const signal = proof.signal;
+    const alive = () => {
+      if (signal.aborted || !isPreparedSuccessor(stored, this.material)) return false;
+      try {
+        this.assertActive();
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    proof.assertCurrent();
+    proof.suspendControl();
+    const material$ = this.options.authority.material;
+    const restoring = new AbortController();
+    try {
+      const restore = material$
+        ? coordinateSignal(
+          material$,
+          this.material,
+          AbortSignal.any([signal, restoring.signal]),
+          (_initial, next) => isPreparedSuccessor(stored, next),
+        )
+        : signal;
+      await this.wait(this.options.authority.restoreControl(keys, predecessor, restore), signal);
+    } finally {
+      restoring.abort();
+    }
+    if (!alive()) throw preparationChanged();
+    const evidence = await this.wait(
+      proof.restoreControl(keys, predecessor, new Set(stored.plan.compactionWraps.map(({ id }) => id))),
+      signal,
+    );
+    const restored = () => {
+      const { keys, state } = this.view;
+      return isPreparedSuccessor(stored, keys.material)
+        ? {
+          ...foldControl(
+            evidence,
+            keys.material,
+            state.controlVerification,
+          ),
+          members: state.members,
+        }
+        : state;
+    };
+    await this.loadControl(proof, restored(), true);
+    return restored;
   }
 
   private async clearCompleted(pending: PendingRefoundingRecord): Promise<RefoundingResult> {
@@ -367,7 +460,7 @@ export class RefoundingInitiator {
     if (!immediate) {
       await this.scope.watchControl(proof, stored ?? undefined);
       if (!exactSuccessor) await this.scope.waitHydrated(proof);
-      await this.scope.loadControl(proof, this.view.state, !!stored);
+      await this.loadControl(proof, this.view.state, !!stored);
     }
     if (stored && isCompletedRefounding(stored, this.material)) {
       let same = false;
@@ -378,7 +471,7 @@ export class RefoundingInitiator {
       if (stored.stage === "snapshot-attempted" || !same || stored.blocked) return await this.clearCompleted(stored);
     }
     const currentState = stored && !immediate
-      ? await this.scope.resumeState(stored, recipients, proof)
+      ? await this.resumeState(stored, recipients, proof)
       : () => this.view.state;
     active();
     const state = currentState();

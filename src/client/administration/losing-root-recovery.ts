@@ -37,7 +37,10 @@ export class LosingRootRecovery {
       RefoundingInitiatorOptions,
       "actor" | "signer" | "rekeySigner" | "store" | "authority" | "ledger" | "hooks"
     >,
-    private readonly scope: RefoundingScope,
+    private readonly scope: Pick<
+      RefoundingScope,
+      "view" | "material" | "assertActive" | "wait" | "watchControl" | "waitHydrated"
+    >,
     private readonly planner: RefoundingPlanner,
     private readonly publisher: RefoundingPublisher,
   ) {}

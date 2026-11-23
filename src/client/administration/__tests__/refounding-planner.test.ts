@@ -6,6 +6,7 @@ import type { RefoundingPlan } from "../../../helpers/keys.ts";
 import { deriveConcordKeys } from "../../../helpers/keys.ts";
 import type { CommunityState, JoinMaterial } from "../../../types.ts";
 import { RefoundingPlanner, sameCoordinate, sameMaterial, stateIdentity } from "../refounding-planner.ts";
+import type { PendingRefoundingRecord } from "../refounding.ts";
 
 const member = () => getPublicKey(generateSecretKey());
 
@@ -143,5 +144,48 @@ describe("RefoundingPlanner (CORD-06 §3)", () => {
     expect(sameCoordinate(material, { ...material, root_epoch: 1 })).toBe(false);
     expect(stateIdentity(state)).toBe(stateIdentity({ ...state, members: new Set(state.members) }));
     expect(stateIdentity(state)).not.toBe(stateIdentity({ ...state, members: new Set() }));
+  });
+
+  it("accepts a stored Refounding only at its prior coordinate or its exact successor", () => {
+    const { material, planner } = fixture();
+    const prior = deriveConcordKeys(material, []);
+    const successorMaterial: JoinMaterial = {
+      ...material,
+      community_root: bytesToHex(generateSecretKey()),
+      root_epoch: 1,
+      held_roots: [{
+        epoch: 0,
+        key: material.community_root,
+        ...(material.control_pk !== undefined ? { control_pk: material.control_pk } : {}),
+        ...(material.control_root !== undefined ? { control_root: material.control_root } : {}),
+      }],
+    };
+    const successor = deriveConcordKeys(successorMaterial, []);
+    const stored = (stage: PendingRefoundingRecord["stage"], rekeyPk = prior.nextBaseRekey.key.pk) =>
+      ({
+        priorEpoch: 0,
+        stage,
+        plan: { next: { material: successorMaterial }, rekeyKey: { pk: rekeyPk } },
+      }) as unknown as PendingRefoundingRecord;
+
+    expect(() => planner.assertStoredCoordinate(stored("prepared"), prior)).not.toThrow();
+    expect(() => planner.assertStoredCoordinate(stored("prepared"), successor)).not.toThrow();
+    expect(() => planner.assertStoredCoordinate(stored("adopted"), successor)).not.toThrow();
+
+    // A different signed rekey address is not the prior coordinate this record was prepared at.
+    expect(() => planner.assertStoredCoordinate(stored("prepared", "00".repeat(32)), prior)).toThrow(
+      "pending refounding material does not match current coordinate",
+    );
+    // An unrelated root matches neither side.
+    const other = deriveConcordKeys({ ...material, community_root: bytesToHex(generateSecretKey()) }, []);
+    expect(() => planner.assertStoredCoordinate(stored("prepared"), other)).toThrow(
+      "pending refounding material does not match current coordinate",
+    );
+    // An adopted record must already sit on its successor.
+    for (const stage of ["adopted", "snapshot-attempted"] as const) {
+      expect(() => planner.assertStoredCoordinate(stored(stage), prior)).toThrow(
+        "pending refounding adoption does not match current coordinate",
+      );
+    }
   });
 });
