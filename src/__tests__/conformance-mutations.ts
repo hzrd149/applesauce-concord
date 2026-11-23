@@ -4236,7 +4236,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
       {
         file: "client/administration/banlist.ts",
-        find: '      guard();\n      if (host.state().dissolved) throw new Error("community dissolved");',
+        find: '      guard();\n      if (context.state.value.dissolved) throw new Error("community dissolved");',
         replace: "      guard();",
       },
     ],
@@ -4318,8 +4318,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
       {
         file: "client/administration/banlist.ts",
-        find: "        if (host.state().grants.get(target)?.length) await host.stripRoles(target);",
-        replace: "        if (false && host.state().grants.get(target)?.length) await host.stripRoles(target);",
+        find: "        if (context.state.value.grants.get(target)?.length) await host.stripRoles(target);",
+        replace: "        if (false && context.state.value.grants.get(target)?.length) await host.stripRoles(target);",
       },
     ],
     note:
@@ -4417,8 +4417,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/administration/banlist-reheal.ts",
-        find: "        this.live() && this.host.epoch() === epoch && this.read().head?.hash === headHash &&\n",
-        replace: "        this.live() && this.host.epoch() === epoch &&\n",
+        find: "        this.live() && this.context.epoch() === epoch && this.read().head?.hash === headHash &&\n",
+        replace: "        this.live() && this.context.epoch() === epoch &&\n",
       },
       {
         file: "client/administration/banlist-reheal.ts",

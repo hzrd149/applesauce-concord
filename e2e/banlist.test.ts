@@ -8,6 +8,7 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
+import { of } from "rxjs";
 
 import { editionAdditions } from "../src/helpers/edition-lineage.ts";
 import { banlistLocator, grantLocator } from "../src/helpers/crypto.ts";
@@ -22,6 +23,7 @@ import {
   BanMembersError,
 } from "../src/client/administration/banlist.ts";
 import type { ConcordCommunity } from "../src/client/community.ts";
+import { valueStream } from "../src/client/runtime/value-stream.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
 import { deriveConcordKeys } from "../src/helpers/keys.ts";
 import { parseRekey, rekeyLocator, ROOT_SCOPE_HEX } from "../src/helpers/rekey.ts";
@@ -700,12 +702,12 @@ describe("the session intent ledger bound (D-12)", () => {
     };
     const writer = new BanlistWriter({
       self,
-      state: () => state,
+      state: valueStream(() => state, of(state)),
       epoch: () => 0,
-      now: () => 0,
-      retained: () => retained,
-      current: () => true,
+      evidence: { retained: () => retained, current: () => true },
       diagnostics: { report: () => {} },
+    }, {
+      now: () => 0,
       latestEdition: () => Promise.resolve(undefined),
       publishEdition: () => Promise.resolve(),
       stripRoles: () => Promise.resolve(),
