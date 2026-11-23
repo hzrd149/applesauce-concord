@@ -136,7 +136,7 @@ export class WriterEvidenceReread<T, A> {
         [control, guestbook, access.pk],
         planes,
         {},
-        { onCleanRelay: () => {} },
+        "incoming",
       ).finally(() => {
         phase.unsubscribe();
         scope.abort();

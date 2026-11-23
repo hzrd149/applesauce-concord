@@ -42,7 +42,7 @@ import {
 import { decodeReceivedWrap } from "./receive.ts";
 import type { PlaneIngress, SyncRead } from "./context.ts";
 import type { SyncScheduler } from "./scheduler.ts";
-import { proofWireSize, streamAuthorBatch, SyncIngressOverflow, SyncStreamError } from "./sync-stream.ts";
+import { proofWireSize, streamAuthorIngress, SyncIngressOverflow, SyncStreamError } from "./sync-stream.ts";
 
 /** A retained prior root of committed material. */
 export type HeldRoot = NonNullable<JoinMaterial["held_roots"]>[number];
@@ -645,8 +645,8 @@ export class HistorySync {
     ]);
     let complete!: (value: boolean) => void;
     const threshold = new Promise<boolean>((resolve) => complete = resolve);
-    const run = () =>
-      streamAuthorBatch(
+    const run = () => {
+      const stream = streamAuthorIngress(
         {
           ...base,
           eventStore,
@@ -681,12 +681,13 @@ export class HistorySync {
           requireAcknowledgment: ingress,
           proof: { select: (event) => matchesSource(event, source), maxScannedPerRelay: SOURCE_ROWS * 2 },
         },
-        {
-          onCleanRelay: () => {
-            if (policy === "first" && !signal.aborted) complete(true);
-          },
-        },
+        "incoming",
       );
+      const clean = stream.events$.subscribe((event) => {
+        if (event.type === "clean-relay" && policy === "first" && !signal.aborted) complete(true);
+      });
+      return stream.settled.finally(() => clean.unsubscribe());
+    };
     let running: ReturnType<typeof run> | undefined;
     const pending = this.#options.scheduler.schedule(
       policy === "all" ? "history" : "authority",

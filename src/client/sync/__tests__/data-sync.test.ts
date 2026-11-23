@@ -487,3 +487,26 @@ it("a blocked first channel does not prevent the second channel from retaining i
     second.ctx.eventStore.dispose();
   }
 });
+
+it("streams in-progress coverage of a running read through progress$", async () => {
+  const { ctx, authors, planes } = fixture();
+  const scheduler = new SyncScheduler();
+  const final: StreamBatch[] = [];
+  const sync = new DataSync(scheduler, () => ctx, (_author, coverage) => {
+    if (coverage) final.push(coverage);
+  });
+  const progress: Array<[string, boolean]> = [];
+  const observed = sync.progress$.subscribe(({ author, batch }) => progress.push([author, batch.complete]));
+  try {
+    await sync.enqueue([authors[0]], planes, "current");
+    expect(progress.length).toBeGreaterThan(0);
+    expect(progress.every(([author, complete]) => author === authors[0] && !complete)).toBe(true);
+    expect(final.map((batch) => batch.complete)).toEqual([true]);
+  } finally {
+    observed.unsubscribe();
+    sync.cancel();
+    await sync.drain();
+    await scheduler.dispose();
+    ctx.eventStore.dispose();
+  }
+});

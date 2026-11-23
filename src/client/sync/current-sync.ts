@@ -659,9 +659,6 @@ export class CurrentSync {
           relays,
           // Selection changes cancel this lane, and the lane's descriptor guard re-checks `current()`.
           signal: AbortSignal.any([base.signal, this.#cancel.signal]),
-          progress: (batch) => {
-            if (current()) this.recordCoverage(author, "current", batch, undefined, info.epoch, true);
-          },
         }),
         (_author, batch, error) => {
           if (current() || this.#sealedRequests?.get(author) === request) {
@@ -670,11 +667,15 @@ export class CurrentSync {
         },
         current,
       );
+      const progress = lane.progress$.subscribe(({ batch }) => {
+        if (current()) this.recordCoverage(author, "current", batch, undefined, info.epoch, true);
+      });
       const work = lane.enqueue([author], new Map([[author, info]]), "current").catch((cause) => {
         if (current()) this.options.onReadError(cause);
       });
       this.#data.set(author, { key, lane, work });
       const release = () => {
+        progress.unsubscribe();
         this.#data.delete(author);
         this.#pumpData();
       };

@@ -15,7 +15,13 @@ import { bindToChannel } from "../../../operations/channel.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import { trackedAbort } from "../../__tests__/abort-tracking.ts";
 import type { EpochWalkInputs } from "../context.ts";
-import { streamAuthorBatch, type StreamSyncContext, SyncIngressOverflow, SyncStreamError } from "../sync-stream.ts";
+import {
+  streamAuthorBatch,
+  streamAuthorIngress,
+  type StreamSyncContext,
+  SyncIngressOverflow,
+  SyncStreamError,
+} from "../sync-stream.ts";
 
 function gate<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -159,10 +165,11 @@ for (const ending of ["EOSE", "CLOSED"] as const) {
     ctx.relays = ["wss://local-wire.test/"];
     let clean = 0;
     try {
-      const load = streamAuthorBatch(ctx, [author], planes, {}, {
-        onCleanRelay: () => clean++,
-        onAdmitted: () => {},
+      const ingress = streamAuthorIngress(ctx, [author], planes, {}, "incoming");
+      ingress.events$.subscribe((event) => {
+        if (event.type === "clean-relay") clean++;
       });
+      const load = ingress.settled;
       if (ending === "EOSE") {
         expect((await load).complete).toBe(true);
         expect(clean).toBe(1);
@@ -187,9 +194,11 @@ it("does not treat a pool liveness skip as clean authority coverage", async () =
   });
   ctx.pool.filterRelays = () => [];
   try {
-    const outcome = await streamAuthorBatch(ctx, [author], planes, {}, {
-      onCleanRelay: () => clean++,
-    }).catch((error) => error);
+    const ingress = streamAuthorIngress(ctx, [author], planes, {}, "incoming");
+    ingress.events$.subscribe((event) => {
+      if (event.type === "clean-relay") clean++;
+    });
+    const outcome = await ingress.settled.catch((error) => error);
     expect(outcome).toBeInstanceOf(SyncStreamError);
     expect(Object.values((outcome as SyncStreamError).batch.relays).map((relay) => relay.state)).toEqual([
       "skipped",

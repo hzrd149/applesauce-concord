@@ -4,7 +4,7 @@
 
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { BehaviorSubject, filter, firstValueFrom, type Observable, take } from "rxjs";
+import { BehaviorSubject, filter, firstValueFrom, type Observable, scan, Subject, take, tap } from "rxjs";
 
 import type { SyncRead } from "./context.ts";
 import { type ConcordKeys, currentBaseRekeys, deriveConcordKeys, type PlaneInfo } from "../../helpers/keys.ts";
@@ -15,8 +15,11 @@ import { editionBinding, epochKeyCommitment, grantLocator } from "../../helpers/
 import { parseRekeyResult } from "../../helpers/rekey.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import {
+  type IngressSignal,
   proofWireSize,
+  startOnSubscribe,
   streamAuthorBatch,
+  streamAuthorIngress,
   type StreamBatch,
   type StreamRouteOutcome,
   type StreamSyncContext,
@@ -82,28 +85,38 @@ interface IncomingCoreOptions {
   scheduler?: SyncScheduler;
   track: IncomingAuthority["track"];
   route: StreamSyncContext["route"];
-  onCleanRelay: (pendingPeers: boolean) => void;
-  onAdmitted?: (info: PlaneInfo, event: DecodedEvent) => void;
-  onReplayDrained?: () => void;
+}
+
+/** One guarded incoming loader run: its ordered ingress signals and transport controls. */
+export interface IncomingRun {
+  /** The run's {@link IngressSignal}s, synchronous with the admissions they report; completes on settlement. */
+  events$: Observable<IngressSignal>;
+  /** Settles once transport and every admitted write drained. */
+  settled: Promise<void>;
+  /** Release the scheduler slot while transport and admitted writes stay tracked. */
+  handoff: () => void;
+  /** Stop transport. */
+  retire: () => void;
 }
 
 /**
  * One guarded loader run. A verified rollover can hand off a still-observed
  * predecessor to the community; transport and admitted writes remain tracked.
+ * The first `events$` subscription starts the run; `settled` stays pending until then.
  */
 export function incomingCore(
   ctx: SyncRead,
   keys: ConcordKeys,
   authors: string[],
-  { scheduler, track, route, onCleanRelay, onAdmitted, onReplayDrained }: IncomingCoreOptions,
-): { settled: Promise<void>; handoff: () => void; retire: () => void } {
+  { scheduler, track, route }: IncomingCoreOptions,
+): IncomingRun {
   const controller = new AbortController();
   const retire = () => controller.abort();
   const signal = AbortSignal.any([ctx.signal, controller.signal]);
   let handoff!: () => void;
   const detached = new Promise<void>((resolve) => handoff = resolve);
-  const run = async () => {
-    const batch = await streamAuthorBatch(
+  const run = async (events: Subject<IngressSignal>) => {
+    const ingress = streamAuthorIngress(
       { ...ctx, signal, route },
       authors,
       keys.planes,
@@ -112,20 +125,27 @@ export function incomingCore(
         requireAcknowledgment: true,
         proof: { select: () => true, maxScannedPerRelay: MAX_CURRENT_EVIDENCE, replay: true },
       },
-      { onCleanRelay, onAdmitted, onReplayDrained },
+      "incoming",
     );
+    const forward = ingress.events$.subscribe((event) => events.next(event));
+    let batch: StreamBatch;
+    try {
+      batch = await ingress.settled;
+    } finally {
+      forward.unsubscribe();
+    }
     if (
       !batch.cancelled && !ctx.signal.aborted &&
       !Object.values(batch.relays).some((relay) => relay.state === "complete")
     ) throw new Error("Incoming authority synchronization incomplete: no relay completed");
   };
-  const settled = (async () => {
-    if (!scheduler) return await run();
+  const { events$, settled } = startOnSubscribe<void, IngressSignal>(async (events) => {
+    if (!scheduler) return await run(events);
     let work: Promise<void> | undefined;
     try {
       const scheduled = await scheduler.schedule("authority", (signal) => {
         signal.addEventListener("abort", retire, { once: true });
-        work = run();
+        work = run(events);
         return Promise.race([work, detached]).finally(() => signal.removeEventListener("abort", retire));
       }, signal);
       await scheduled.result;
@@ -133,9 +153,9 @@ export function incomingCore(
     } catch (err) {
       if (!signal.aborted) throw err;
     }
-  })();
+  });
   track(settled, retire);
-  return { settled, handoff, retire };
+  return { events$, settled, handoff, retire };
 }
 
 /** Bounded historical Control dependency read; exact owner proofs may end it before relay completion. */
@@ -401,6 +421,69 @@ async function streamDependencyEvidence(
   );
 }
 
+/** What an incoming authority read has observed so far; every relevant change advances `revision`. */
+export interface IncomingReadState {
+  /** Advances on every change that can alter the early-successor decision. */
+  revision: number;
+  /** The transport settled. */
+  settled: boolean;
+  /** A verified dissolution was admitted (CORD-02 §9). */
+  tombstone: boolean;
+  /** Admitted rekeys whose routes have not finished yet. */
+  pendingRekeys: number;
+  /** Exact bounded local replay drained before transport started. */
+  replayDrained: boolean;
+  /** Retained evidence exceeded its budget: no absence decision is possible. */
+  overflow: boolean;
+}
+
+/** An input to {@link foldIncomingRead}: the run's ingress signals plus the read's own route and evidence changes. */
+export type IncomingReadEvent =
+  | IngressSignal
+  | { type: "rekey-routed" }
+  | { type: "rekey-evidence" }
+  | { type: "overflow" }
+  | { type: "settled" };
+
+const INITIAL_INCOMING_READ: IncomingReadState = {
+  revision: 0,
+  settled: false,
+  tombstone: false,
+  pendingRekeys: 0,
+  replayDrained: false,
+  overflow: false,
+};
+
+/**
+ * Fold one incoming read event into its state.
+ * @param state The read's state so far.
+ * @param event The next event.
+ * @returns The next state; the same state when the event cannot change a decision.
+ */
+export function foldIncomingRead(state: IncomingReadState, event: IncomingReadEvent): IncomingReadState {
+  const next = (patch: Partial<IncomingReadState>) => ({ ...state, ...patch, revision: state.revision + 1 });
+  switch (event.type) {
+    case "admitted":
+      if (event.info.type === "dissolved") return next({ tombstone: true });
+      if (event.info.type === "rekey") return next({ pendingRekeys: state.pendingRekeys + 1 });
+      return state;
+    case "clean-relay":
+      return event.pendingPeers ? next({}) : state;
+    case "replay-drained":
+      return next({ replayDrained: true });
+    case "progress":
+      return state;
+    case "rekey-routed":
+      return next({ pendingRekeys: state.pendingRekeys - 1 });
+    case "rekey-evidence":
+      return next({});
+    case "overflow":
+      return next({ overflow: true });
+    case "settled":
+      return next({ settled: true });
+  }
+}
+
 /**
  * Stream the core planes through the engine-owned incoming transport, reevaluating a positive owner successor as each
  * verified rekey settles. A clean relay hands the transport off without waiting for slow peers.
@@ -416,17 +499,13 @@ async function readIncomingCore(
   walkSignal: AbortSignal,
 ): Promise<EpochResult | undefined> {
   const { keys, attempt, rekey } = evidence;
+  // Every input is folded synchronously, in arrival order, into one state.
+  const inputs = new Subject<IncomingReadEvent>();
+  const state$ = new BehaviorSubject(INITIAL_INCOMING_READ);
   let accepting = true;
-  let tombstone = false;
-  let settled = false;
-  let revision = 0;
-  let pendingRekeys = 0;
-  let replayDrained = false;
-  let evidenceOverflow = false;
   let chargedBytes = 0;
   let liveRekeyBytes = 0;
   const charged = new Set<string>();
-  const changes = new BehaviorSubject(0);
   const seenRekeys = new Set<string>();
   const rememberRekey = (event: DecodedEvent) => {
     if (seenRekeys.has(event.wrapId)) return false;
@@ -434,16 +513,26 @@ async function readIncomingCore(
     // proof stream. Bound their retained decoded footprint too.
     liveRekeyBytes += event.seal ? 3 * (proofWireSize(event.seal) ?? Infinity) : 3 * event.rumor.content.length;
     if (seenRekeys.size >= MAX_CURRENT_EVIDENCE || liveRekeyBytes > MAX_CONTROL_PROOF_BYTES) {
-      evidenceOverflow = true;
+      inputs.next({ type: "overflow" });
       return false;
     }
     seenRekeys.add(event.wrapId);
     rekey.push(event);
     return true;
   };
+  const folded = inputs.pipe(
+    tap((event) => {
+      if (event.type !== "clean-relay" || !event.pendingPeers) return;
+      // A clean source has completed this acquisition's foreground work.
+      // The owning community still bounds, observes and drains its tail.
+      run.handoff();
+      incoming.usable();
+    }),
+    scan(foldIncomingRead, INITIAL_INCOMING_READ),
+  ).subscribe((state) => state$.next(state));
   const live = incoming.liveRekeys?.subscribe((event) => {
-    if (accepting && event.wrapAuthor === keys.nextBaseRekey.key.pk) {
-      if (rememberRekey(event) || evidenceOverflow) changes.next(++revision);
+    if (accepting && event.wrapAuthor === keys.nextBaseRekey.key.pk && rememberRekey(event)) {
+      inputs.next({ type: "rekey-evidence" });
     }
   });
   const run = incomingCore(ctx, keys, coreAuthors, {
@@ -461,8 +550,7 @@ async function readIncomingCore(
         if (wrap && !charged.has(wrap.id)) {
           chargedBytes += proofWireSize(wrap) ?? Infinity;
           if (charged.size >= MAX_CURRENT_EVIDENCE || chargedBytes > MAX_CONTROL_PROOF_BYTES) {
-            evidenceOverflow = true;
-            changes.next(++revision);
+            inputs.next({ type: "overflow" });
             return;
           }
           charged.add(wrap.id);
@@ -470,69 +558,42 @@ async function readIncomingCore(
         if (info.type === "control") {
           const id = event.author + ":" + event.rumor.id;
           if (attempt.history.size >= MAX_CURRENT_EVIDENCE && !attempt.history.has(id)) {
-            evidenceOverflow = true;
-            changes.next(++revision);
+            inputs.next({ type: "overflow" });
           } else retainControl(attempt, event, keys.control.pk);
         } else if (info.type === "rekey") rememberRekey(event);
       } finally {
-        if (accepting && info.type === "rekey") {
-          pendingRekeys--;
-          changes.next(++revision);
-        }
+        if (accepting && info.type === "rekey") inputs.next({ type: "rekey-routed" });
       }
-    },
-    onCleanRelay: (pendingPeers) => {
-      if (!accepting || !pendingPeers) return;
-      // A clean source has completed this acquisition's foreground work.
-      // The owning community still bounds, observes and drains its tail.
-      run.handoff();
-      incoming.usable();
-      changes.next(++revision);
-    },
-    onAdmitted: (info) => {
-      if (!accepting) return;
-      if (info.type === "dissolved") {
-        tombstone = true;
-        changes.next(++revision);
-      }
-      if (info.type === "rekey") {
-        pendingRekeys++;
-        changes.next(++revision);
-      }
-    },
-    onReplayDrained: () => {
-      if (!accepting) return;
-      replayDrained = true;
-      changes.next(++revision);
     },
   });
-  const terminal = run.settled.finally(() => {
-    settled = true;
-    changes.next(++revision);
-  });
+  const signals = run.events$.subscribe((event) => inputs.next(event));
+  const terminal = run.settled.finally(() => inputs.next({ type: "settled" }));
   void terminal.catch(() => {});
   try {
     let checked = -1;
-    while (!settled && !tombstone && !walkSignal.aborted) {
-      const routed = await firstValueFrom(changes.pipe(filter((value) => value > checked)));
-      if (settled || tombstone || walkSignal.aborted) break;
+    while (!state$.value.settled && !state$.value.tombstone && !walkSignal.aborted) {
+      const { revision: routed } = await firstValueFrom(state$.pipe(filter((state) => state.revision > checked)));
+      const latest = state$.value;
+      if (latest.settled || latest.tombstone || walkSignal.aborted) break;
       checked = routed;
-      if (evidenceOverflow) {
+      if (latest.overflow) {
         run.retire();
         break;
       }
-      if (replayDrained && pendingRekeys === 0 && routed === revision) {
+      if (latest.replayDrained && latest.pendingRekeys === 0 && routed === latest.revision) {
         const scope = new AbortController();
-        const changed = changes.pipe(filter((value) => value > routed), take(1)).subscribe(() => scope.abort());
+        const changed = state$.pipe(filter((state) => state.revision > routed), take(1)).subscribe(() => scope.abort());
         const early = await incomingOwnerSuccessor(
           { ...ctx, signer: observeRotationSigner(ctx.signer, AbortSignal.any([ctx.signal, scope.signal])) },
           keys,
           rekey,
           attempt.history,
           attempt.verification,
-          () =>
-            !tombstone && !evidenceOverflow && !incoming.signal?.aborted && pendingRekeys === 0 &&
-            routed === revision,
+          () => {
+            const state = state$.value;
+            return !state.tombstone && !state.overflow && !incoming.signal?.aborted && state.pendingRekeys === 0 &&
+              routed === state.revision;
+          },
         ).finally(() => changed.unsubscribe());
         if (early) {
           incoming.advancing?.(run.handoff);
@@ -541,7 +602,8 @@ async function readIncomingCore(
       }
     }
     await terminal;
-    if (evidenceOverflow && !tombstone && !walkSignal.aborted) {
+    const { overflow, tombstone } = state$.value;
+    if (overflow && !tombstone && !walkSignal.aborted) {
       throw new Error("Current authority evidence budget exceeded; no absence decision");
     }
     if (tombstone || walkSignal.aborted) {
@@ -552,6 +614,9 @@ async function readIncomingCore(
     // The engine keeps the transport alive, but this attempt's evidence snapshot is closed.
     accepting = false;
     live?.unsubscribe();
-    changes.complete();
+    signals.unsubscribe();
+    folded.unsubscribe();
+    inputs.complete();
+    state$.complete();
   }
 }

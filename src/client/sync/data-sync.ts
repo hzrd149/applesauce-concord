@@ -1,7 +1,9 @@
+import { type Observable, Subject } from "rxjs";
+
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { SyncScheduler } from "./scheduler.ts";
 import {
-  streamAuthorBatch,
+  streamAuthorIngress,
   type StreamBatch,
   type StreamRouteOutcome,
   type StreamSyncContext,
@@ -11,6 +13,12 @@ import {
 
 /** Per-author finite reconciliation coverage; undefined means no batch was obtained. */
 export type DataSyncCoverage = (author: string, batch: StreamBatch | undefined, error?: unknown) => void;
+
+/** A partial copy of one author's finite coverage while its read is still running. */
+export interface DataSyncProgress {
+  author: string;
+  batch: StreamBatch;
+}
 
 interface DataJob {
   author: string;
@@ -63,6 +71,10 @@ export class DataSync {
   private readonly completed = new Set<string>();
   private outstanding = 0;
   private latestCurrent: ReadonlySet<string> | undefined;
+  private readonly progress = new Subject<DataSyncProgress>();
+
+  /** In-progress coverage of each running read, without waiting for other relay sources. */
+  readonly progress$: Observable<DataSyncProgress> = this.progress.asObservable();
 
   /** Inject the shared budget, fresh transport context, coverage observer and descriptor guard. */
   constructor(
@@ -247,9 +259,13 @@ export class DataSync {
               report?.(base.signal.aborted || this.controller.signal.aborted ? "unclassified" : outcome);
             },
           };
-          const batch = await streamAuthorBatch(ctx, [author], new Map([[author, info]]), {
+          const ingress = streamAuthorIngress(ctx, [author], new Map([[author, info]]), {
             requireAcknowledgment: true,
           });
+          const progress = ingress.events$.subscribe((event) => {
+            if (event.type === "progress") this.progress.next({ author, batch: event.batch });
+          });
+          const batch = await ingress.settled.finally(() => progress.unsubscribe());
           if (ctx.signal.aborted || !this.isCurrent(author, info)) {
             batch.complete = false;
             batch.cancelled = true;
