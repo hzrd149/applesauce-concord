@@ -130,6 +130,8 @@ async function fixture(withPrivate = false) {
   const projection = new EnvelopeChannelTimeline(channel, sources, display, closed);
   return {
     db,
+    access,
+    closed,
     publicLease,
     privateLease: privateLease!,
     display,
@@ -368,6 +370,100 @@ it("updates a message's reactions without clearing the visible window on an ordi
       await f.store(f.publicLease, [reaction]);
       await settle();
       expect(observed.slice(offset)).toEqual([[{ id: target.rumorId, reactions: 1 }]]);
+    } finally {
+      subscription.unsubscribe();
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
+/** Wrap one source so that `during(read)` runs inside every bounded read, before that read returns. */
+function interleaved(
+  f: Awaited<ReturnType<typeof fixture>>,
+  during: (read: number) => Promise<void>,
+): { projection: EnvelopeChannelTimeline; reads: () => number } {
+  let reads = 0;
+  const source: ChannelTimelineSource = {
+    changes$: f.access.invalidations(channel, f.publicLease),
+    read: async (query, current) => {
+      const window = await f.access.readWindow(channel, f.publicLease, query, current);
+      await during(++reads);
+      return window;
+    },
+  };
+  const display = new BehaviorSubject<ChannelDisplayPolicy>({
+    canManageMetadata: () => true,
+    canModerate: () => false,
+  });
+  return {
+    projection: new EnvelopeChannelTimeline(channel, new BehaviorSubject([source]), display, f.closed),
+    reads: () => reads,
+  };
+}
+
+it("keeps emitting a usable window while new Chat keeps arriving during every bounded read", async () => {
+  const f = await fixture();
+  try {
+    const first = envelope(f.publicLease, 1);
+    await f.store(f.publicLease, [first]);
+    // Sustained ingest: a fresh, admitted arrival commits mid-run in every read, for far longer than the bound below.
+    let ingesting = true;
+    const { projection, reads } = interleaved(f, async (read) => {
+      if (ingesting && read < 40) await f.store(f.publicLease, [envelope(f.publicLease, 100 + read)]);
+    });
+    const seen: { read: number; rows: string[] }[] = [];
+    const subscription = projection.timelineWindow$([{}], { limit: 128 }).subscribe(({ rows, provisional }) => {
+      if (!provisional) seen.push({ read: reads(), rows: rows.map(({ id }) => id) });
+    });
+    try {
+      await settle();
+      ingesting = false;
+      await settle();
+      // The first completed read is published without waiting for ingest to pause, and later reads keep up.
+      expect(seen[0]?.read).toBeLessThanOrEqual(2);
+      expect(seen[0]?.rows).toContain(first.rumorId);
+      expect(seen.filter(({ read }) => read < 40).length).toBeGreaterThan(1);
+      expect(seen.at(-1)?.rows.length).toBe(1 + Math.min(reads(), 40) - 1);
+    } finally {
+      subscription.unsubscribe();
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("never publishes a read that overlapped a take-back of already admitted history", async () => {
+  const f = await fixture();
+  try {
+    const kept = envelope(f.publicLease, 1);
+    const taken = envelope(f.publicLease, 2);
+    await f.store(f.publicLease, [kept, taken]);
+    let committed = false;
+    const { projection } = interleaved(f, async (read) => {
+      if (read !== 1) return;
+      await f.db.transition({
+        mark: [{
+          wrapId: taken.wrapId,
+          expectedRevision: 1,
+          projection: {
+            disposition: "hidden",
+            judgmentRevision: 2,
+            sourceAdmissions: [{ sourceKey: sourceKey(origin), disposition: "hidden", admittedHistory: true }],
+          },
+        }],
+      }, f.publicLease);
+      committed = true;
+    });
+    const seen: string[][] = [];
+    const subscription = projection.timeline$().subscribe((rows) => {
+      if (committed) seen.push(rows.map(({ id }) => id));
+    });
+    try {
+      await settle();
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.flat()).not.toContain(taken.rumorId);
+      expect(seen.at(-1)).toEqual([kept.rumorId]);
     } finally {
       subscription.unsubscribe();
     }

@@ -261,6 +261,12 @@ export interface EnvelopeChange {
   evidenceChanged?: boolean;
   /** Bounded exact provenance hint, when all affected sources fit. */
   sourceKeys?: readonly string[];
+  /**
+   * True only when the change cannot withdraw or narrow any already-admitted history: a fresh insertion, a
+   * relay-only observation, or a judgment of a row that had no history admission. Absent means consumers must assume
+   * previously read history may have been taken back, retired, or removed.
+   */
+  additive?: boolean;
   wrapAddress?: string;
 }
 

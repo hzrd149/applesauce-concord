@@ -161,9 +161,11 @@ async function applyTransition(
     throw new EnvelopeConflictError("Envelope relation set changed");
   }
   const p = state.partition;
+  const fresh = new Set<string>();
   for (const envelope of input.put ?? []) {
     const inserted = await insert(tx, envelope, p, state.revision + 1);
     if (inserted) changes.push(inserted);
+    if (inserted?.type === "inserted") fresh.add(envelope.wrapId);
   }
   const newHolds = new Map<string, StoredEnvelope>();
   for (const update of input.mark ?? []) {
@@ -206,7 +208,13 @@ async function applyTransition(
       newHolds.delete(row.id);
     }
     await tx.put("envelopes", rowOf(value, row.addedRevision));
-    changes.push({ partition: p, type: "updated", wrapIds: [row.id], evidenceChanged: false });
+    changes.push({
+      partition: p,
+      type: "updated",
+      wrapIds: [row.id],
+      evidenceChanged: false,
+      ...(fresh.has(row.id) || !admittedHistory(row.value.projection) ? { additive: true } : {}),
+    });
   }
   for (const id of new Set(input.remove ?? [])) {
     if (await removeOne(tx, p, id)) changes.push({ partition: p, type: "removed", wrapIds: [id] });
@@ -297,4 +305,15 @@ async function updateTakeBack(
     } else await tx.delete("takeBack", [p, id]);
   }
   if (updates?.length) await bump(tx, state, true);
+}
+
+/**
+ * Whether a row is or ever was admitted as history (including via a since-held source), or retained as an effect a
+ * reader may already have shown; a later judgment of such a row may withdraw what a reader returned.
+ */
+function admittedHistory(projection: EnvelopeProjection): boolean {
+  return projection.disposition === "history" || projection.admittedHistory === true ||
+    !!projection.sourceAdmissions?.some(({ disposition, admittedHistory, effectOnly }) =>
+      disposition === "history" || admittedHistory === true || effectOnly !== undefined
+    );
 }

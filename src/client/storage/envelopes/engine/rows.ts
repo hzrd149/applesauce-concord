@@ -222,6 +222,8 @@ export async function insert(
       evidenceChanged: sourcesChanged,
       sourceKeys: sourcesChanged ? sourceHints(mergedSources) : undefined,
       wrapAddress,
+      // A new source can carry a tighter cutoff, so only a relay-only observation is known not to withdraw history.
+      ...(sourcesChanged ? {} : { additive: true }),
     };
   }
   if (sources.length > 128 || valueBytes(sources) + valueBytes(relays) > 128 * 1024) {
@@ -287,6 +289,7 @@ export async function insert(
     type: "inserted",
     wrapIds: [wrapId],
     evidenceChanged: true,
+    additive: true,
     sourceKeys: sourceHints(sources),
     wrapAddress,
   };
