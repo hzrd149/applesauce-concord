@@ -1866,8 +1866,65 @@ export async function readChannelRekey(
   return { kind: "none", ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}) };
 }
 
-/** Default bound on distinct Control pairs whose scope {@link controlPairScope} remembers. */
+/** Default bound on distinct Control pairs whose scope {@link controlPairScope} or address {@link controlPkFor} remembers. */
 const CONTROL_PAIR_SCOPE_CACHE = 1024;
+
+/**
+ * An opaque cache key covering every input a Control pair derivation depends on (including whether the split fields
+ * are present). It is a SHA-256 digest, so a cache keyed by it retains no root secret.
+ */
+function controlPairDigest(material: ControlKeyMaterial): string {
+  return bytesToHex(sha256(utf8ToBytes(JSON.stringify([
+    material.community_id,
+    material.community_root,
+    material.root_epoch,
+    "control_pk" in material ? [material.control_pk ?? null] : [],
+    "control_root" in material ? [material.control_root ?? null] : [],
+  ]))));
+}
+
+/** Remember a derived public value per Control pair digest, evicting the least recently used beyond `capacity`. */
+function memoizeControlPair(
+  derive: (material: ControlKeyMaterial) => string,
+  capacity: number,
+  cache: Map<string, string>,
+): (material: ControlKeyMaterial) => string {
+  return (material) => {
+    const key = controlPairDigest(material);
+    const cached = cache.get(key);
+    if (cached !== undefined) {
+      cache.delete(key);
+      cache.set(key, cached);
+      return cached;
+    }
+    const value = derive(material);
+    if (cache.size >= capacity) cache.delete(cache.keys().next().value!);
+    cache.set(key, value);
+    return value;
+  };
+}
+
+/**
+ * Build a Control address lookup that runs the ECDH behind `controlKeyFor(material).pk` once per distinct pair instead
+ * of once per call. Like {@link createControlPairScope} it is keyed by a SHA-256 digest of every input (archive
+ * coordinates are rebuilt per read, so object identity cannot key it) and holds only the public address, evicts the
+ * least recently used pair beyond `capacity`, and never caches a rejected pair. `addresses` lets a caller own (and
+ * inspect) the cache.
+ */
+export function createControlPk(
+  controlPk: (material: ControlKeyMaterial) => string = (material) => controlKeyFor(material).pk,
+  capacity: number = CONTROL_PAIR_SCOPE_CACHE,
+  addresses: Map<string, string> = new Map(),
+): (material: ControlKeyMaterial) => string {
+  return memoizeControlPair(controlPk, capacity, addresses);
+}
+
+const sharedControlPk = createControlPk();
+
+/** The Control address of `material`'s pair (`controlKeyFor(material).pk`), derived once per distinct pair. */
+export function controlPkFor(material: ControlKeyMaterial): string {
+  return sharedControlPk(material);
+}
 
 /**
  * Build a Control pair scope function that remembers each pair's scope, so the ECDH behind its control address runs
@@ -1877,35 +1934,22 @@ const CONTROL_PAIR_SCOPE_CACHE = 1024;
  * beyond `capacity`, and a failing derivation is never cached. `scopes` lets a caller own (and inspect) the cache.
  */
 export function createControlPairScope(
-  controlPk: (material: ControlKeyMaterial) => string = (material) => controlKeyFor(material).pk,
+  controlPk: (material: ControlKeyMaterial) => string = controlPkFor,
   capacity: number = CONTROL_PAIR_SCOPE_CACHE,
   scopes: Map<string, string> = new Map(),
 ): (material: ControlKeyMaterial) => string {
-  return (material) => {
-    const key = bytesToHex(sha256(utf8ToBytes(JSON.stringify([
-      material.community_id,
-      material.community_root,
-      material.root_epoch,
-      "control_pk" in material ? [material.control_pk ?? null] : [],
-      "control_root" in material ? [material.control_root ?? null] : [],
-    ]))));
-    const cached = scopes.get(key);
-    if (cached !== undefined) {
-      scopes.delete(key);
-      scopes.set(key, cached);
-      return cached;
-    }
-    const scope = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([
-      "concord/control-partition/v1",
-      material.community_id,
-      material.root_epoch,
-      material.community_root,
-      controlPk(material),
-    ]))));
-    if (scopes.size >= capacity) scopes.delete(scopes.keys().next().value!);
-    scopes.set(key, scope);
-    return scope;
-  };
+  return memoizeControlPair(
+    (material) =>
+      bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([
+        "concord/control-partition/v1",
+        material.community_id,
+        material.root_epoch,
+        material.community_root,
+        controlPk(material),
+      ])))),
+    capacity,
+    scopes,
+  );
 }
 
 const sharedControlPairScope = createControlPairScope();

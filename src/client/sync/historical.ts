@@ -1,6 +1,5 @@
 import { foldControl } from "../../helpers/control.ts";
-import { controlKeyFor } from "../../helpers/crypto.ts";
-import { type ConcordKeys, controlPairScope, type PlaneInfo } from "../../helpers/keys.ts";
+import { type ConcordKeys, controlPairScope, controlPkFor, type PlaneInfo } from "../../helpers/keys.ts";
 import type {
   ChannelMetadata,
   ControlVerification,
@@ -71,7 +70,7 @@ function acceptedLineage(material: JoinMaterial): {
     if (!parents.length) break;
     const control = new Set(parents.map((root) => {
       try {
-        return controlKeyFor(archiveMaterial(material, root)).pk;
+        return controlPkFor(archiveMaterial(material, root));
       } catch {
         return undefined;
       }
@@ -105,7 +104,7 @@ export function controlDependencyRoots(material: JoinMaterial): HeldRoot[] {
     (!scoped || ancestors.some((ancestor) => {
       if (ancestor.root_epoch !== root.epoch || ancestor.community_root !== root.key) return false;
       try {
-        return controlKeyFor(ancestor).pk === controlKeyFor(archiveMaterial(material, root)).pk;
+        return controlPkFor(ancestor) === controlPkFor(archiveMaterial(material, root));
       } catch {
         return false;
       }
@@ -121,12 +120,12 @@ export function controlBranchScope(material: JoinMaterial): string | undefined {
   if (branchScopes.has(material)) return branchScopes.get(material);
   const held = (material.held_roots ?? []).filter((root) => root.candidate_id === undefined);
   const crossesConflict = (coordinate: JoinMaterial) => {
-    const scope = controlKeyFor(coordinate).pk;
+    const scope = controlPkFor(coordinate);
     const conflict = held.some((root) => {
       if (root.epoch !== coordinate.root_epoch) return false;
       if (root.key !== coordinate.community_root) return true;
       try {
-        return controlKeyFor(archiveMaterial(material, root)).pk !== scope;
+        return controlPkFor(archiveMaterial(material, root)) !== scope;
       } catch {
         return false;
       }
