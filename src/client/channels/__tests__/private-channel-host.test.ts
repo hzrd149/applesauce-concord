@@ -61,8 +61,8 @@ async function fixture(options: {
     storage,
     database: envelopeCleanupDatabase(factory),
     resolvePrepared: () => Promise.resolve("unresolved"),
-    report: (error) => errors.push(error),
   });
+  cleanup.errors$.subscribe(({ error }) => errors.push(error));
   await cleanup.load();
   const ledger = new MaterialLedger<PrivateChannelMaterialStage>(material, {
     save: async (candidate) => await options.save?.(candidate),

@@ -216,9 +216,9 @@ describe("account cleanup", () => {
           await f.options.database.erase(intent);
         },
       },
-      onSettled(intent) {
-        if (intent.communityId === "healthy") healthy.resolve();
-      },
+    });
+    restarted.settled$.subscribe((intent) => {
+      if (intent.communityId === "healthy") healthy.resolve();
     });
     const recovery = restarted.recover();
     try {
@@ -280,5 +280,39 @@ describe("account cleanup", () => {
     expect(f.journal()[0].phase).toBe("prepared");
     await owner.recover();
     expect(owner.blocked("community")).toBe(false);
+  });
+
+  it("replays notices raised before the first subscriber and completes both streams on close", async () => {
+    const f = fixture();
+    const request = await f.community("community");
+    const owner = new AccountCleanupCoordinator({
+      ...f.options,
+      mediaFactory: Object.assign(createMemoryMediaStoreFactory(), {
+        drop: () => Promise.reject(new Error("media offline")),
+      }),
+    });
+    await expect(owner.remove(request, () => Promise.resolve("committed"))).rejects.toThrow("cleanup failed");
+    const errors: unknown[] = [];
+    const settled: string[] = [];
+    let completed = 0;
+    owner.errors$.subscribe({ next: ({ error }) => errors.push(error), complete: () => completed++ });
+    owner.settled$.subscribe({ next: (intent) => settled.push(intent.communityId), complete: () => completed++ });
+    expect(errors).toHaveLength(1);
+    expect(settled).toEqual([]);
+
+    const healthy = new AccountCleanupCoordinator(f.options);
+    expect(await healthy.remove(await f.community("other"), () => Promise.resolve("committed"))).toBe("committed");
+    healthy.close();
+    const late: string[] = [];
+    let lateCompleted = false;
+    healthy.settled$.subscribe({
+      next: (intent) => late.push(intent.communityId),
+      complete: () => lateCompleted = true,
+    });
+    expect(late).toEqual(["other"]);
+    expect(lateCompleted).toBe(true);
+
+    owner.close();
+    expect(completed).toBe(2);
   });
 });

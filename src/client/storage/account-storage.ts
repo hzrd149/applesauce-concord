@@ -77,7 +77,7 @@ export class AccountStorageLifecycle {
   open(account: string): AccountCleanupCoordinator {
     if (this.owner) return this.owner;
     const rollback = this.journal = new CleanupRollbackJournal(this.options.storage, account);
-    return this.owner = createAccountCleanup({
+    const owner = this.owner = createAccountCleanup({
       account,
       storage: this.options.storage,
       rollback,
@@ -92,9 +92,11 @@ export class AccountStorageLifecycle {
         this.predecessors.delete(intent.communityId);
       },
       resolvePrepared: (intent, journal) => this.options.resolvePrepared(intent, journal),
-      report: (error, intent) => this.options.report(error, intent),
-      onSettled: (intent) => this.options.onSettled(intent),
     });
+    // The owner outlives client stop/start, so these subscriptions live as long as this lifecycle.
+    owner.errors$.subscribe(({ error, intent }) => this.options.report(error, intent));
+    owner.settled$.subscribe((intent) => this.options.onSettled(intent));
+    return owner;
   }
 
   /** Whether a failed or pending cleanup keeps `communityId` closed. */

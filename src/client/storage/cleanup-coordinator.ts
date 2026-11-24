@@ -1,4 +1,5 @@
 import { utf8ToBytes } from "@noble/hashes/utils.js";
+import { Observable, Subject } from "rxjs";
 import type { ConcordEnvelopeDatabaseFactory } from "./envelopes/database.ts";
 import type { ConcordMediaStoreFactory } from "./media/store.ts";
 import { CleanupRollbackJournal } from "./cleanup-rollback.ts";
@@ -61,9 +62,45 @@ export interface AccountCleanupOptions {
   approvePrepared?(intent: CleanupIntent): Promise<void>;
   /** Release temporary rollback material only after restoration or erasure approval. */
   releaseRollback?(intent: CleanupIntent): Promise<void>;
-  report?(error: unknown, intent?: CleanupIntent): void;
-  /** Notification only; accepted cleanup never waits on observers. */
-  onSettled?(intent: CleanupIntent): void;
+}
+
+/** A cleanup failure, with the operation it belongs to when known. Diagnostics only. */
+export interface CleanupError {
+  readonly error: unknown;
+  readonly intent?: CleanupIntent;
+}
+
+/** Notifications buffered until the first subscriber, so none raised before wiring is lost. */
+class BufferedNotices<T> {
+  readonly #subject = new Subject<T>();
+  readonly #buffer: T[] = [];
+  #closed = false;
+
+  /** Replays what was buffered to the first subscriber, then emits live until {@link close}. */
+  readonly stream$: Observable<T> = new Observable<T>((subscriber) => {
+    const backlog = this.#buffer.splice(0);
+    for (const value of backlog) subscriber.next(value);
+    if (this.#closed) {
+      subscriber.complete();
+      return;
+    }
+    return this.#subject.subscribe(subscriber);
+  });
+
+  constructor(private readonly capacity: number) {}
+
+  next(value: T): void {
+    if (this.#closed) return;
+    if (this.#subject.observed) return this.#subject.next(value);
+    if (this.#buffer.length >= this.capacity) this.#buffer.shift();
+    this.#buffer.push(value);
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#subject.complete();
+  }
 }
 
 /** Adapters cannot reopen this scope behind outstanding or ambiguous work. */
@@ -88,6 +125,8 @@ const maxActive = 128;
 const maxIntents = 256;
 const maxJournalBytes = 4 * 1024 * 1024;
 const recoverySlots = 8;
+// Unobserved notices kept for a late first subscriber; the oldest are dropped beyond this.
+const maxBufferedNotices = 256;
 const partitionFor = (channelId: string | undefined): string | undefined =>
   channelId === undefined ? undefined : channelPartition(channelId);
 const contains = (intent: CleanupIntent, communityId: string, channelId?: string): boolean =>
@@ -199,6 +238,19 @@ export class AccountCleanupCoordinator {
   private loading?: Promise<void>;
   private recovery?: Promise<void>;
   private ready = false;
+  private readonly settled = new BufferedNotices<CleanupIntent>(maxBufferedNotices);
+  private readonly errors = new BufferedNotices<CleanupError>(maxBufferedNotices);
+
+  /**
+   * Each operation that finished, whether erased or restored. Notification only: accepted cleanup never waits on
+   * observers. Notices raised before the first subscription are replayed to it; completes on {@link close}.
+   */
+  readonly settled$: Observable<CleanupIntent> = this.settled.stream$;
+  /**
+   * Cleanup failures, for diagnostics only. Failures raised before the first subscription are replayed to it;
+   * completes on {@link close}.
+   */
+  readonly errors$: Observable<CleanupError> = this.errors.stream$;
 
   /** Construct one coordinator per account and inject it into all facade/engine entry points. */
   constructor(private readonly options: AccountCleanupOptions) {
@@ -368,13 +420,7 @@ export class AccountCleanupCoordinator {
       this.handedOff.delete(id);
       const intent = this.notices.get(id);
       this.notices.delete(id);
-      if (intent) {
-        try {
-          this.options.onSettled?.(intent);
-        } catch (error) {
-          this.report(error, intent);
-        }
-      }
+      if (intent) this.settled.next(intent);
     });
     this.active.set(id, operation);
     return operation;
@@ -502,12 +548,17 @@ export class AccountCleanupCoordinator {
     return entries;
   }
 
+  /**
+   * Complete {@link settled$} and {@link errors$}. Accepted operations keep running and fencing; their later notices
+   * are dropped.
+   */
+  close(): void {
+    this.settled.close();
+    this.errors.close();
+  }
+
   private report(error: unknown, intent?: CleanupIntent): void {
-    try {
-      this.options.report?.(error, intent);
-    } catch {
-      // Diagnostics must not affect persistence or release a fence.
-    }
+    this.errors.next(intent ? { error, intent } : { error });
   }
 }
 
@@ -527,10 +578,6 @@ export interface AccountCleanupSetup {
   resolvePrepared(intent: CleanupIntent, rollback: CleanupRollbackJournal): Promise<CleanupDecision>;
   /** Extra work after a generation's envelopes are erased, before the database surface is journaled done. */
   afterErase?(intent: CleanupIntent): Promise<void>;
-  /** Diagnostics only. */
-  report?(error: unknown, intent?: CleanupIntent): void;
-  /** Notification only; accepted cleanup never waits on observers. */
-  onSettled?(intent: CleanupIntent): void;
 }
 
 /**
@@ -568,7 +615,5 @@ export function createAccountCleanup(setup: AccountCleanupSetup): AccountCleanup
     resolvePrepared: (intent) => setup.resolvePrepared(intent, rollback),
     approvePrepared: (intent) => rollback.approve(intent),
     releaseRollback: (intent) => rollback.release(intent.id),
-    report: setup.report,
-    onSettled: setup.onSettled,
   });
 }

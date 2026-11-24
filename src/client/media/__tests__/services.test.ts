@@ -315,8 +315,8 @@ describe("media cleanup integration", () => {
         },
       }),
       resolvePrepared: () => Promise.resolve("unresolved"),
-      report: () => reports++,
     });
+    lane.errors$.subscribe(() => reports++);
     await lane.load();
     await expect(lane.remove({
       communityId: "community",

@@ -734,7 +734,7 @@ export class ConcordCommunity {
     );
     this.envelopes = new ConcordEnvelopeStore(this.envelopeDatabase);
     this.storage = environment.storage;
-    this.cleanupCoordinator = host.cleanup ?? createAccountCleanup({
+    this.cleanupCoordinator = host.cleanup ?? this.ownCleanup(createAccountCleanup({
       account: this.pubkey,
       storage: this.storage,
       envelopeDatabaseFactory: envelopeFactory,
@@ -749,15 +749,7 @@ export class ConcordCommunity {
         }
         return await rollback.approved(intent) ? "committed" : "unresolved";
       },
-      report: (error, intent) =>
-        this.diagnostics.report({
-          stage: "storage-cleanup",
-          communityId: intent?.communityId,
-          key: intent?.channelId,
-          error,
-        }),
-      onSettled: () => this.resumeAfterStorageCleanup(),
-    });
+    }));
     this.pendingRefounding = new PendingRefoundingStore(
       this.storage,
       this.signer,
@@ -1699,6 +1691,23 @@ export class ConcordCommunity {
     this.guestbookRetention.refresh();
     await this.guestbookRetention.drain();
     this.resumeAfterStorageCleanup();
+  }
+
+  /**
+   * Route a standalone engine's own cleanup notices. The owner is never closed: retries and erasure may outlive
+   * disposal, and their failures still reach diagnostics.
+   */
+  private ownCleanup(owner: AccountCleanupCoordinator): AccountCleanupCoordinator {
+    owner.errors$.subscribe(({ error, intent }) =>
+      this.diagnostics.report({
+        stage: "storage-cleanup",
+        communityId: intent?.communityId,
+        key: intent?.channelId,
+        error,
+      })
+    );
+    owner.settled$.subscribe(() => this.resumeAfterStorageCleanup());
+    return owner;
   }
 
   /** @internal Refresh observations after the owning client's shared cleanup attempt. */
