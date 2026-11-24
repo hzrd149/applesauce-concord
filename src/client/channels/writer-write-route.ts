@@ -2,11 +2,12 @@ import type { EventTemplate, Rumor } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { canonicalJson } from "../../helpers/community-list.ts";
-import { channelGroupKey, controlKeyFor, type GroupKey } from "../../helpers/crypto.ts";
+import { channelGroupKey, type GroupKey } from "../../helpers/crypto.ts";
 import {
   channelEpochOf,
   type ConcordKeys,
   controlPairScope,
+  controlPkFor,
   deriveBaseKeys,
   deriveChannelKeys,
   type PlaneInfo,
@@ -60,7 +61,7 @@ function candidate(material: JoinMaterial): SourceCandidate {
   return {
     material,
     scope: () => scope ??= controlPairScope(material),
-    address: () => address ??= controlKeyFor(material).pk,
+    address: () => address ??= controlPkFor(material),
     channel: (channelId) => {
       let key = channels.get(channelId);
       if (!key) {
