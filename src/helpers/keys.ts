@@ -1866,13 +1866,46 @@ export async function readChannelRekey(
   return { kind: "none", ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}) };
 }
 
+/** Default bound on distinct Control pairs whose scope {@link controlPairScope} remembers. */
+const CONTROL_PAIR_SCOPE_CACHE = 1024;
+
+/**
+ * Build a Control pair scope function that remembers each pair's scope, so the ECDH behind its control address runs
+ * once per distinct pair instead of once per call. The cache is keyed by every input the scope depends on (including
+ * whether the split fields are present) rather than object identity, because archive coordinates are rebuilt per read;
+ * it evicts the oldest pair beyond `capacity`, and a failing derivation is never cached.
+ */
+export function createControlPairScope(
+  controlPk: (material: ControlKeyMaterial) => string = (material) => controlKeyFor(material).pk,
+  capacity: number = CONTROL_PAIR_SCOPE_CACHE,
+): (material: ControlKeyMaterial) => string {
+  const scopes = new Map<string, string>();
+  return (material) => {
+    const key = JSON.stringify([
+      material.community_id,
+      material.community_root,
+      material.root_epoch,
+      "control_pk" in material ? [material.control_pk ?? null] : [],
+      "control_root" in material ? [material.control_root ?? null] : [],
+    ]);
+    const cached = scopes.get(key);
+    if (cached !== undefined) return cached;
+    const scope = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([
+      "concord/control-partition/v1",
+      material.community_id,
+      material.root_epoch,
+      material.community_root,
+      controlPk(material),
+    ]))));
+    if (scopes.size >= capacity) scopes.delete(scopes.keys().next().value!);
+    scopes.set(key, scope);
+    return scope;
+  };
+}
+
+const sharedControlPairScope = createControlPairScope();
+
 /** A partition name can identify the complete read/sign pair without exposing its secret. */
 export function controlPairScope(material: ControlKeyMaterial): string {
-  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([
-    "concord/control-partition/v1",
-    material.community_id,
-    material.root_epoch,
-    material.community_root,
-    controlKeyFor(material).pk,
-  ]))));
+  return sharedControlPairScope(material);
 }
