@@ -10,7 +10,7 @@ import { MessageAlreadyExpiredError, rumorExpiration, stampMessageExpiration } f
 import { assertEnvelopeCap } from "./caps.ts";
 import { parseMs, rumorMs } from "./stream.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
 import { unixNow } from "applesauce-core/helpers/time";
@@ -1873,23 +1873,28 @@ const CONTROL_PAIR_SCOPE_CACHE = 1024;
  * Build a Control pair scope function that remembers each pair's scope, so the ECDH behind its control address runs
  * once per distinct pair instead of once per call. The cache is keyed by every input the scope depends on (including
  * whether the split fields are present) rather than object identity, because archive coordinates are rebuilt per read;
- * it evicts the oldest pair beyond `capacity`, and a failing derivation is never cached.
+ * the key is a SHA-256 digest of those inputs, so no root secret is retained. It evicts the least recently used pair
+ * beyond `capacity`, and a failing derivation is never cached. `scopes` lets a caller own (and inspect) the cache.
  */
 export function createControlPairScope(
   controlPk: (material: ControlKeyMaterial) => string = (material) => controlKeyFor(material).pk,
   capacity: number = CONTROL_PAIR_SCOPE_CACHE,
+  scopes: Map<string, string> = new Map(),
 ): (material: ControlKeyMaterial) => string {
-  const scopes = new Map<string, string>();
   return (material) => {
-    const key = JSON.stringify([
+    const key = bytesToHex(sha256(utf8ToBytes(JSON.stringify([
       material.community_id,
       material.community_root,
       material.root_epoch,
       "control_pk" in material ? [material.control_pk ?? null] : [],
       "control_root" in material ? [material.control_root ?? null] : [],
-    ]);
+    ]))));
     const cached = scopes.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      scopes.delete(key);
+      scopes.set(key, cached);
+      return cached;
+    }
     const scope = bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([
       "concord/control-partition/v1",
       material.community_id,

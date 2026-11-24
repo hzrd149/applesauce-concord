@@ -1,7 +1,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
-import { controlKeyFor, type ControlKeyMaterial } from "../crypto.ts";
+import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
+import { controlKeyFor, type ControlKeyMaterial, controlSignerGroupKey } from "../crypto.ts";
 import { controlPairScope, createControlPairScope } from "../keys.ts";
 
 const hex = () => bytesToHex(randomBytes(32));
@@ -53,8 +53,36 @@ describe("controlPairScope", () => {
     const first = scope(legacy);
     for (let epoch = 10; epoch < 14; epoch++) scope({ ...legacy, root_epoch: epoch });
     expect(counter.derivations).toBe(5);
-    // Capacity 4: the oldest pair was evicted and is derived again, with the same result.
+    // Capacity 4: the least recently used pair was evicted and is derived again, with the same result.
     expect(scope(legacy)).toBe(first);
     expect(counter.derivations).toBe(6);
+    // A hit refreshes its pair: epoch 11 survives the next insertion while the untouched epoch 12 is evicted.
+    scope({ ...legacy, root_epoch: 11 });
+    scope({ ...legacy, root_epoch: 20 });
+    counter.derivations = 0;
+    scope({ ...legacy, root_epoch: 11 });
+    expect(counter.derivations).toBe(0);
+    scope({ ...legacy, root_epoch: 12 });
+    expect(counter.derivations).toBe(1);
+  });
+
+  it("retains no root secret in its cache", () => {
+    const cache = new Map<string, string>();
+    const scope = createControlPairScope(undefined, 8, cache);
+    const controlRoot = hex();
+    const split = {
+      ...legacy,
+      control_root: controlRoot,
+      control_pk: controlSignerGroupKey(hexToBytes(controlRoot), hexToBytes(legacy.community_id), 3).pk,
+    };
+    scope(legacy);
+    scope(split);
+    expect(cache.size).toBe(2);
+    for (const [key, value] of cache) {
+      for (const secret of [legacy.community_root, controlRoot]) {
+        expect(key).not.toContain(secret);
+        expect(value).not.toContain(secret);
+      }
+    }
   });
 });
