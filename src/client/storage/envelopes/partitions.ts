@@ -1,5 +1,5 @@
 /**
- * Envelope partition names. They are persisted by every database and documented for `ConcordDatabaseFactory`
+ * Envelope partition names. They are persisted by every database and documented for `ConcordEnvelopeDatabaseFactory`
  * implementations, so their spelling must never change.
  */
 
