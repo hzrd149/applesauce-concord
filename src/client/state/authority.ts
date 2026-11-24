@@ -14,8 +14,9 @@ import {
   switchMap,
 } from "rxjs";
 import { foldControl } from "../../helpers/control.ts";
-import { type BaseKeys, type ChannelPlanes, type ConcordKeys, deriveChannelPlanes } from "../../helpers/keys.ts";
+import { type ConcordKeys, deriveChannelPlanes } from "../../helpers/keys.ts";
 import type { CommunityState, ControlVerification, JoinMaterial } from "../../types.ts";
+import type { ConcordCommunityView } from "../runtime/community-runtime.ts";
 import type { MaterialSnapshot } from "../runtime/material-ledger.ts";
 import type { Envelope } from "../storage/envelopes/database.ts";
 import { sourceKey } from "../storage/envelopes/evidence.ts";
@@ -33,19 +34,7 @@ import {
 import { membershipFold } from "./community.ts";
 import type { MembershipAuthority, MembershipProjections, MembershipProjectionView } from "./membership-projections.ts";
 
-/** Material, state and read routes from one coherent community projection. */
-export interface ConcordCommunityView {
-  /** Local projection revision, not a protocol epoch or completeness claim. */
-  readonly revision: number;
-  /** Committed key material. */
-  readonly material: JoinMaterial;
-  /** Channel-independent capabilities for this material. */
-  readonly baseKeys: BaseKeys;
-  /** Current folded projection, which can be provisional. */
-  readonly state: CommunityState;
-  /** Derived read and write routes for this state and material. */
-  readonly planes: ChannelPlanes;
-}
+export type { ConcordCommunityView } from "../runtime/community-runtime.ts";
 
 /** Read-only observable with synchronous access to the same folded state. */
 export type AuthorityStateStream = ValueStream<CommunityState>;

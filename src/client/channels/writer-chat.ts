@@ -14,6 +14,8 @@ import {
   type WriterWindow,
 } from "../../helpers/writers.ts";
 import type { DecodedEvent } from "../../types.ts";
+import type { RoutedChannelChat } from "../runtime/publisher.ts";
+import type { WriterDepartureSpan } from "../state/membership-projections.ts";
 
 const TEN_MINUTES = 600_000;
 const HOUR = 3_600_000;
@@ -36,13 +38,7 @@ export interface WriterPostingMaterial {
   readonly certificate?: string;
 }
 
-/** An outgoing draft bound to its correct signing plane; the encryption key remains the read key. */
-export interface RoutedChannelChat {
-  readonly draft: EventTemplate;
-  readonly address: string;
-  readonly signingKey: Uint8Array;
-  readonly convKey: Uint8Array;
-}
+export type { RoutedChannelChat } from "../runtime/publisher.ts";
 
 /** Distinguish a known open Channel from one whose applicable ledger evidence hasn't resolved. */
 export type ChannelPostingLedger = WritersLedgerState | "unavailable" | undefined;
@@ -150,15 +146,7 @@ export function openChannelChat(wrap: NostrEvent, source: ChannelChatSource): Op
   }
 }
 
-/** Leave/Kick spans from the settled Guestbook, closed by Join or verified snapshot inclusion. */
-export interface WriterDepartureSpan {
-  readonly from: number;
-  readonly to?: number;
-  /** An authorized Kick permanently closes the writer's vouch for every affected writer epoch. */
-  readonly kickedAt?: number;
-  /** Additional verified Kicks in the same away span can fall in different writer windows. */
-  readonly kicks?: readonly number[];
-}
+export type { WriterDepartureSpan } from "../state/membership-projections.ts";
 
 /** An honest writer never uses a retained capability after an authorized Kick in its epoch, even after a Join. */
 export function writerPostingAllowed(

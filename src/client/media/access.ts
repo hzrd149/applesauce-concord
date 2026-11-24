@@ -1,7 +1,6 @@
 import type { Subscription } from "rxjs";
 import { hasChannelKey } from "../../helpers/community.ts";
 import type { CommunityState } from "../../types.ts";
-import type { PrivateChannelHost } from "../channels/private-channel-host.ts";
 import type { CommunityLifecycle } from "../runtime/community-lifecycle.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
@@ -28,7 +27,7 @@ export interface CommunityMediaAccessOptions {
   /** Whether account cleanup currently blocks the community or one of its private channels. */
   cleanup: Pick<AccountCleanupCoordinator, "blocked">;
   /** Keeps a channel's private-era reads when an accepted edit makes a held private channel public. */
-  privateEras: Pick<PrivateChannelHost, "retainPrivateEra">;
+  privateEras: { retainPrivateEra(id: string, state: CommunityState): void };
   /** Registers the resolver's teardown. */
   lifecycle: Pick<CommunityLifecycle, "own">;
 }
