@@ -28,7 +28,7 @@ holding its interface and the prebuilt stores:
 - `Envelopes`: the envelope database interface, memory, IndexedDB and SQLite factories, and scoped storage handles.
 - `Drafts`: `ConcordDraftStore` and the memory, key/value, IndexedDB and SQLite draft stores (see
   [Drafts](./messaging#drafts)).
-- `Media`: `ConcordUploader`.
+- `Media`: `ConcordUploader`, the memory and IndexedDB media store factories, and `createFetchMediaTransport()`.
 
 ## Remembering list decryptions
 

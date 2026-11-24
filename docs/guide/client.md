@@ -196,6 +196,9 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `status$`: all of the above in one value; its phase becomes `"dissolved"` after dissolution.
 - `syncCoverage$`: finite data-read outcomes keyed by the outer plane author, with epoch, current/history lane,
   ingestion counts and per-relay outcomes. It is separate from lifecycle and connection status.
+- `removed$`: emits once when a Refounding excluded you and the engine has shut itself down.
+- `diagnostics$`: this community's background failures (the client merges them into its own). After `dispose()` it
+  completes only once leave or removal cleanup and already accepted work have settled.
 
 The client does not retry an engine in `"error"`. Show `error$` and offer a retry that calls `community.start()`.
 
