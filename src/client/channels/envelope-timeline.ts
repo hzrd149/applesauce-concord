@@ -262,10 +262,15 @@ export class EnvelopeChannelTimeline {
     initial = true,
   ): Observable<T> {
     // Scope/policy replacement synchronously clears old data. Ordinary evidence invalidation coalesces while the
-    // bounded read drains; it neither cancels a usable result forever nor piles up an async backlog.
+    // bounded read drains; it neither cancels a usable result forever nor piles up an async backlog. A read that
+    // overlapped only additive evidence (fresh arrivals and their admission) is still a valid, slightly older view:
+    // it is published and then reread, so sustained ingest cannot starve the window. Any other change (take-back,
+    // retirement, removal, reset, cutoff, clock or authority refresh) may withdraw a row the read already returned,
+    // so that read is discarded instead.
     return new Observable<T>((observer) => {
       let snapshot: Snapshot | undefined;
       let change = 0;
+      let withdrawal = 0;
       let dirty = false;
       let running = false;
       let changes: Subscription | undefined;
@@ -276,15 +281,20 @@ export class EnvelopeChannelTimeline {
         running = true;
         void (async () => {
           while (snapshot && dirty && !observer.closed) {
+            // One committed transaction notifies its changes synchronously; let them coalesce into one read.
+            await Promise.resolve();
+            if (!snapshot || observer.closed) break;
             dirty = false;
             const active = snapshot;
             const revision = change;
+            const withdrawn = withdrawal;
             const [sources, policy] = active;
             if (!sources) continue;
             const current = () => !observer.closed && snapshot === active;
             try {
               const value = await read({ sources, policy, current });
-              if (!current() || revision !== change) continue;
+              // Additive mid-run evidence left `dirty` set, so the loop rereads right after publishing.
+              if (!current() || withdrawn !== withdrawal) continue;
               observer.next(value);
               if (observer.closed) return;
               alarm?.();
@@ -318,8 +328,9 @@ export class EnvelopeChannelTimeline {
           alarm?.();
           changes?.unsubscribe();
           changes = merge(...(value[0] ?? []).map((source) => source.changes$)).subscribe({
-            next: () => {
+            next: (value) => {
               change++;
+              if (!additive(value)) withdrawal++;
               schedule();
             },
             error: (error) => observer.error(error),
@@ -555,6 +566,11 @@ export class EnvelopeChannelTimeline {
     }
     return { rumors: unique(rumors), complete: true, editProofs };
   }
+}
+
+/** Only storage changes that explicitly claim they cannot withdraw admitted history are additive. */
+function additive(change: unknown): boolean {
+  return !!change && typeof change === "object" && "additive" in change && change.additive === true;
 }
 
 function expirations(value: unknown): number[] {

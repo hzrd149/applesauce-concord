@@ -87,6 +87,8 @@
 
 ### Fixed
 
+- Channel timelines (`timeline$`, `timelineWindow$`, `messages$`) keep emitting while new messages arrive continuously,
+  and envelope `changes$` events mark such arrivals with `additive: true`.
 - Channel timelines (`timelineWindow$`, `messages$`) show retained messages much sooner after a community starts or
   catches up.
 - Communities no longer report `storage-cleanup` diagnostics for membership-history reads cut short by their own
