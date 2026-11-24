@@ -70,7 +70,11 @@ export interface CleanupError {
   readonly intent?: CleanupIntent;
 }
 
-/** Notifications buffered until the first subscriber, so none raised before wiring is lost. Exported for tests. */
+/**
+ * Notifications buffered until the first subscriber, so none raised before wiring is lost. Built for one owner
+ * subscription: only the first subscriber receives the backlog, and a subscriber added while it replays misses the
+ * notices buffered in that window. Exported for tests.
+ */
 export class BufferedNotices<T> {
   readonly #subject = new Subject<T>();
   readonly #buffer: T[] = [];
@@ -256,12 +260,13 @@ export class AccountCleanupCoordinator {
 
   /**
    * Each operation that finished, whether erased or restored. Notification only: accepted cleanup never waits on
-   * observers. Notices raised before the first subscription are replayed to it; completes on {@link close}.
+   * observers. Notices raised before the first subscription are replayed to it, so subscribe once (later subscribers
+   * see only live notices); completes on {@link close}.
    */
   readonly settled$: Observable<CleanupIntent> = this.settled.stream$;
   /**
-   * Cleanup failures, for diagnostics only. Failures raised before the first subscription are replayed to it;
-   * completes on {@link close}.
+   * Cleanup failures, for diagnostics only. Failures raised before the first subscription are replayed to it, so
+   * subscribe once (later subscribers see only live failures); completes on {@link close}.
    */
   readonly errors$: Observable<CleanupError> = this.errors.stream$;
 

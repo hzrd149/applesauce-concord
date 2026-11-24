@@ -1,10 +1,13 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
+import { stub } from "@std/testing/mock";
 import { EventStore } from "applesauce-core";
+import { filter, firstValueFrom, timeout } from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
 import { ConcordCommunity } from "../community.ts";
+import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import type { CleanupIntent } from "../storage/cleanup-coordinator.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
 import {
@@ -103,6 +106,44 @@ it("a standalone community leave durably approves its removal and then releases 
     const [[key, value]] = receipts;
     expect(JSON.parse(value)).toEqual({ approved: expect.any(String) });
     expect(await f.storage.getItem(key)).toBeNull();
+  } finally {
+    community.dispose();
+    f.eventStore.dispose();
+    await settle();
+  }
+});
+
+it("a standalone community reports a throwing cleanup-settled refresh as one storage-cleanup diagnostic", async () => {
+  const f = await fixture();
+  const channelId = "ab".repeat(32);
+  const intent: CleanupIntent = {
+    id: "interrupted-channel-removal",
+    account: f.pubkey,
+    communityId: f.cid,
+    channelId,
+    partition: `channel:${channelId}`,
+    reason: "revocation",
+    transition: { before: "held", after: "removed" },
+    phase: "committed",
+    completed: [],
+  };
+  await f.storage.setItem(f.journal, JSON.stringify({ intents: [intent] }));
+  const failure = new Error("refresh failed");
+  using _resume = stub(ConcordCommunity.prototype, "resumeAfterStorageCleanup", () => {
+    throw failure;
+  });
+  const community = f.community();
+  const seen: ConcordDiagnostic[] = [];
+  community.diagnostics$.subscribe((diagnostic) => seen.push(diagnostic));
+  try {
+    await firstValueFrom(
+      community.diagnostics$.pipe(filter(({ stage }) => stage === "storage-cleanup"), timeout(2_000)),
+    );
+    await settle();
+    expect(await f.storage.getItem(f.journal)).toBeNull();
+    const cleanup = seen.filter(({ stage }) => stage === "storage-cleanup");
+    expect(cleanup).toHaveLength(1);
+    expect(cleanup[0]).toMatchObject({ communityId: f.cid, key: channelId, error: failure });
   } finally {
     community.dispose();
     f.eventStore.dispose();
