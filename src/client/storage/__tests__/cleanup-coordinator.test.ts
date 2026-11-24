@@ -4,6 +4,7 @@ import { deferred } from "../../__tests__/test-utils.ts";
 import {
   AccountCleanupCoordinator,
   type AccountCleanupOptions,
+  BufferedNotices,
   type CleanupIntent,
   type CleanupRequest,
   envelopeCleanupDatabase,
@@ -314,5 +315,26 @@ describe("account cleanup", () => {
 
     owner.close();
     expect(completed).toBe(2);
+  });
+
+  it("delivers notices and a close raised while the backlog replays, in order", () => {
+    const notices = new BufferedNotices<number>(8);
+    notices.next(1);
+    notices.next(2);
+    const seen: number[] = [];
+    let completed = false;
+    notices.stream$.subscribe({
+      next: (value) => {
+        seen.push(value);
+        if (value === 1) notices.next(3);
+        if (value === 3) {
+          notices.next(4);
+          notices.close();
+        }
+      },
+      complete: () => completed = true,
+    });
+    expect(seen).toEqual([1, 2, 3, 4]);
+    expect(completed).toBe(true);
   });
 });

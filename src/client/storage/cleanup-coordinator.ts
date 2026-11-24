@@ -70,36 +70,49 @@ export interface CleanupError {
   readonly intent?: CleanupIntent;
 }
 
-/** Notifications buffered until the first subscriber, so none raised before wiring is lost. */
-class BufferedNotices<T> {
+/** Notifications buffered until the first subscriber, so none raised before wiring is lost. Exported for tests. */
+export class BufferedNotices<T> {
   readonly #subject = new Subject<T>();
   readonly #buffer: T[] = [];
   #closed = false;
+  #replaying = false;
 
-  /** Replays what was buffered to the first subscriber, then emits live until {@link close}. */
+  /**
+   * Replays what was buffered to the first subscriber, in order and including notices raised while replaying, then
+   * emits live until {@link close}.
+   */
   readonly stream$: Observable<T> = new Observable<T>((subscriber) => {
-    const backlog = this.#buffer.splice(0);
-    for (const value of backlog) subscriber.next(value);
-    if (this.#closed) {
-      subscriber.complete();
-      return;
+    const live = this.#closed ? undefined : this.#subject.subscribe(subscriber);
+    if (!this.#replaying) {
+      this.#replaying = true;
+      try {
+        while (this.#buffer.length) subscriber.next(this.#buffer.shift()!);
+      } finally {
+        this.#replaying = false;
+      }
+      // A close raised while replaying completes only after the backlog was delivered.
+      if (this.#closed) this.#subject.complete();
     }
-    return this.#subject.subscribe(subscriber);
+    if (this.#closed && !live) subscriber.complete();
+    return live;
   });
 
+  /** @param capacity Unobserved notices kept; the oldest are dropped beyond it. */
   constructor(private readonly capacity: number) {}
 
+  /** Emit live, or buffer while nobody subscribed or the backlog is replaying. */
   next(value: T): void {
     if (this.#closed) return;
-    if (this.#subject.observed) return this.#subject.next(value);
+    if (this.#subject.observed && !this.#replaying) return this.#subject.next(value);
     if (this.#buffer.length >= this.capacity) this.#buffer.shift();
     this.#buffer.push(value);
   }
 
+  /** Complete the stream; later notices are dropped. */
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#subject.complete();
+    if (!this.#replaying) this.#subject.complete();
   }
 }
 

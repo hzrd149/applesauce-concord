@@ -176,7 +176,11 @@ import type {
 import { type ConcordEnvelopePartition, ConcordEnvelopeStore } from "./storage/envelopes/store.ts";
 import { decodedFromEnvelope, preferredEnvelope } from "./storage/envelopes/evidence.ts";
 import { type GuestbookEpochs, GuestbookRetention } from "./storage/guestbook-retention.ts";
-import { type AccountCleanupCoordinator, createAccountCleanup } from "./storage/cleanup-coordinator.ts";
+import {
+  type AccountCleanupCoordinator,
+  type CleanupIntent,
+  createAccountCleanup,
+} from "./storage/cleanup-coordinator.ts";
 import type { CommunityHost } from "./runtime/community-host.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordInviteLink } from "./invites/invite-manager.ts";
@@ -1699,15 +1703,32 @@ export class ConcordCommunity {
    * disposal, and their failures still reach diagnostics.
    */
   private ownCleanup(owner: AccountCleanupCoordinator): AccountCleanupCoordinator {
-    owner.errors$.subscribe(({ error, intent }) =>
+    const report = (error: unknown, intent?: CleanupIntent) =>
       this.diagnostics.report({
         stage: "storage-cleanup",
         communityId: intent?.communityId,
         key: intent?.channelId,
         error,
-      })
-    );
-    owner.settled$.subscribe(() => this.resumeAfterStorageCleanup());
+      });
+    // A throwing handler must neither escape into the stream (an uncaught error) nor affect cleanup.
+    owner.errors$.subscribe(({ error, intent }) => {
+      try {
+        report(error, intent);
+      } catch {
+        // Diagnostics must not affect persistence or release a fence.
+      }
+    });
+    owner.settled$.subscribe((intent) => {
+      try {
+        this.resumeAfterStorageCleanup();
+      } catch (error) {
+        try {
+          report(error, intent);
+        } catch {
+          // As above.
+        }
+      }
+    });
     return owner;
   }
 

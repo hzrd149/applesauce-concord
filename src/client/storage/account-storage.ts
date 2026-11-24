@@ -94,8 +94,22 @@ export class AccountStorageLifecycle {
       resolvePrepared: (intent, journal) => this.options.resolvePrepared(intent, journal),
     });
     // The owner outlives client stop/start, so these subscriptions live as long as this lifecycle.
-    owner.errors$.subscribe(({ error, intent }) => this.options.report(error, intent));
-    owner.settled$.subscribe((intent) => this.options.onSettled(intent));
+    // A throwing handler must neither escape into the stream (an uncaught error) nor affect cleanup.
+    const report = (error: unknown, intent?: CleanupIntent) => {
+      try {
+        this.options.report(error, intent);
+      } catch {
+        // Diagnostics must not affect persistence or release a fence.
+      }
+    };
+    owner.errors$.subscribe(({ error, intent }) => report(error, intent));
+    owner.settled$.subscribe((intent) => {
+      try {
+        this.options.onSettled(intent);
+      } catch (error) {
+        report(error, intent);
+      }
+    });
     return owner;
   }
 
