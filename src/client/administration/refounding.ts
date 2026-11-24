@@ -108,12 +108,7 @@ export type PendingRefoundingStage =
   | "adopted"
   | "snapshot-attempted";
 
-/**
- * Why `refound()` refuses to finish a stored Refounding (CORD-06 §3), so `discardPendingRefounding()` may remove it:
- * `blocked` (the record was marked blocked), `other-epoch` (it belongs to another epoch) or `preparation-changed` (the
- * Control state it was prepared against has changed since).
- */
-export type PendingRefoundingRefusal = "blocked" | "other-epoch" | "preparation-changed";
+export type { PendingRefoundingRefusal } from "../runtime/diagnostics.ts";
 
 /** Complete, signed Refounding operation persisted between process lifetimes. */
 export interface PendingRefoundingRecord {
