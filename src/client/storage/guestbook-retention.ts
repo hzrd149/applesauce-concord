@@ -1,4 +1,4 @@
-import type { JoinMaterial } from "../../types.ts";
+import { distinctUntilChanged, map, type Observable, type Subscription } from "rxjs";
 import type { ConcordEnvelopeStore } from "./envelopes/store.ts";
 import { parsePartition } from "./envelopes/partitions.ts";
 
@@ -10,15 +10,29 @@ function guestbookEpoch(partition: string): number | undefined {
   return parsed?.type === "guestbook" ? parsed.epoch : undefined;
 }
 
-/** An omitted past epoch may be trimmed; current, held and not-yet-accepted epochs may not. */
-function retired(material: JoinMaterial, epoch: number): boolean {
-  return epoch < material.root_epoch && !material.held_roots?.some((root) => root.epoch === epoch);
+/** The root epochs of durably accepted local material, never of a proposed rotation. */
+export interface GuestbookEpochs {
+  /** The current root epoch. */
+  readonly current: number;
+  /** Past root epochs whose roots are still held. */
+  readonly held: readonly number[];
 }
+
+/** A value stream of {@link GuestbookEpochs}: it emits the current value on subscription, then each change. */
+export type GuestbookEpochSource = Observable<GuestbookEpochs> & { readonly value: GuestbookEpochs };
+
+/** An omitted past epoch may be trimmed; current, held and not-yet-accepted epochs may not. */
+function retired(epochs: GuestbookEpochs, epoch: number): boolean {
+  return epoch < epochs.current && !epochs.held.includes(epoch);
+}
+
+const epochsKey = ({ current, held }: GuestbookEpochs): string =>
+  JSON.stringify([current, [...new Set(held)].sort((a, b) => a - b)]);
 
 interface GuestbookRetentionOptions {
   store: Pick<ConcordEnvelopeStore, "partitions" | "retirePartition">;
-  /** Return only durably accepted local material, not a proposed rotation. */
-  material(): JoinMaterial;
+  /** Accepted epochs; every change after {@link GuestbookRetention.start} rescans. */
+  epochs$: GuestbookEpochSource;
   /** Release the cached handle and drain accepted higher-level reads of the exact partition. */
   retireReads(partition: string, epoch: number): Promise<void>;
   report(error: unknown): void;
@@ -34,16 +48,25 @@ export class GuestbookRetention {
   private dirty = false;
   private stopped = false;
   private retiring?: string;
+  private subscription?: Subscription;
 
   constructor(private readonly options: GuestbookRetentionOptions) {}
 
   /** New opens must not recreate an aged-out Guestbook or bypass an in-process retirement. */
   blocks(partition: string): boolean {
     const epoch = guestbookEpoch(partition);
-    return this.retiring === partition || (epoch !== undefined && retired(this.options.material(), epoch));
+    return this.retiring === partition || (epoch !== undefined && retired(this.options.epochs$.value, epoch));
   }
 
-  /** Rescan after a durable material change, restart, or explicit cleanup retry. */
+  /** Scan now and again whenever the accepted epochs change, until {@link dispose}. */
+  // Changes only mark the serial scan dirty: switching would abandon, not cancel, an in-flight database retirement.
+  start(): void {
+    if (this.stopped || this.subscription) return;
+    this.subscription = this.options.epochs$.pipe(map(epochsKey), distinctUntilChanged())
+      .subscribe(() => this.refresh());
+  }
+
+  /** Rescan now, for example on an explicit cleanup retry. */
   refresh(): void {
     if (this.stopped) return;
     this.dirty = true;
@@ -57,6 +80,7 @@ export class GuestbookRetention {
   /** Stop new scans; already submitted database mutations keep their ownership. */
   dispose(): void {
     this.stopped = true;
+    this.subscription?.unsubscribe();
   }
 
   /** Wait for outstanding reconciliation; the caller owns the overall drain deadline. */
@@ -76,7 +100,7 @@ export class GuestbookRetention {
   }
 
   private async scan(): Promise<void> {
-    const { store, material, retireReads, report } = this.options;
+    const { store, epochs$, retireReads, report } = this.options;
     let cursor: string | undefined;
     for (let n = 0; n < maxPages && !this.stopped; n++) {
       const page = await store.partitions({ limit: pageSize, cursor, consistency: "reconcile" });
@@ -85,7 +109,7 @@ export class GuestbookRetention {
         const partition = state.partition;
         const epoch = guestbookEpoch(partition);
         if (epoch === undefined || state.state === "erased") continue;
-        const stillRetired = () => !this.stopped && retired(material(), epoch);
+        const stillRetired = () => !this.stopped && retired(epochs$.value, epoch);
         if (state.state === "open" && !stillRetired()) continue;
         this.retiring = partition;
         try {

@@ -174,7 +174,7 @@ import type {
 } from "./storage/envelopes/database.ts";
 import { type ConcordEnvelopePartition, ConcordEnvelopeStore } from "./storage/envelopes/store.ts";
 import { decodedFromEnvelope, preferredEnvelope } from "./storage/envelopes/evidence.ts";
-import { GuestbookRetention } from "./storage/guestbook-retention.ts";
+import { type GuestbookEpochs, GuestbookRetention } from "./storage/guestbook-retention.ts";
 import { type AccountCleanupCoordinator, createAccountCleanup } from "./storage/cleanup-coordinator.ts";
 import type { CommunityHost } from "./runtime/community-host.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
@@ -768,9 +768,16 @@ export class ConcordCommunity {
       save: (material, context) => options.onMaterialChange?.(material, context),
       install: (snapshot) => snapshot.staged?.install(snapshot.material),
     });
+    const guestbookEpochs = (material: JoinMaterial): GuestbookEpochs => ({
+      current: material.root_epoch,
+      held: material.held_roots?.map(({ epoch }) => epoch) ?? [],
+    });
     this.guestbookRetention = new GuestbookRetention({
       store: this.envelopes,
-      material: () => this.material,
+      epochs$: valueStream(
+        () => guestbookEpochs(this.material),
+        this.ledger.committed$.pipe(map(({ material }) => guestbookEpochs(material))),
+      ),
       retireReads: async (name) => {
         await Promise.allSettled([...(this.guestbookWork.get(name) ?? [])]);
         this.authorityPartitions.delete(name);
@@ -1503,16 +1510,7 @@ export class ConcordCommunity {
       })();
       void this.startupReady.then(async () => {
         if (this.lifecycle.disposed) return;
-        this.ledger.committed$.pipe(
-          map(({ material }) =>
-            canonicalJson([
-              material.root_epoch,
-              [...new Set(material.held_roots?.map(({ epoch }) => epoch))].sort((a, b) => a - b),
-            ])
-          ),
-          distinctUntilChanged(),
-          takeUntil(this.disposed$),
-        ).subscribe(() => this.guestbookRetention.refresh());
+        this.guestbookRetention.start();
         await this.membershipHydrator.start();
       }).catch((error) => this.reportHydration(error));
       void this.terminalReady.catch((cause) => this.failRotation(cause));

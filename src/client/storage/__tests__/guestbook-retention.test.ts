@@ -5,24 +5,20 @@ import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts"
 import { deferred } from "../../__tests__/test-utils.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../envelopes/memory/database.ts";
 import { ConcordEnvelopeStore } from "../envelopes/store.ts";
-import { GuestbookRetention } from "../guestbook-retention.ts";
-import type { JoinMaterial } from "../../../types.ts";
+import { BehaviorSubject } from "rxjs";
+import { type GuestbookEpochs, GuestbookRetention } from "../guestbook-retention.ts";
 
 async function fixture() {
   const account = getPublicKey(generateSecretKey());
   const { material: genesis } = await createLegacyCommunity({ ownerPubkey: account, name: "Retention", relays: [] });
   const factory = createMemoryEnvelopeDatabaseFactory();
   const connect = () => factory(account, genesis.community_id);
-  const material: JoinMaterial = {
-    ...genesis,
-    root_epoch: 3,
-    held_roots: [{ epoch: 1, key: genesis.community_root }],
-  };
-  return { connect, material };
+  const epochs: GuestbookEpochs = { current: 3, held: [1] };
+  return { connect, epochs };
 }
 
 it("retires only old unheld Guestbooks, after accepted reads release their exact lease", async () => {
-  const { connect, material } = await fixture();
+  const { connect, epochs } = await fixture();
   const db = connect();
   const store = new ConcordEnvelopeStore(db);
   const reader = deferred();
@@ -30,7 +26,7 @@ it("retires only old unheld Guestbooks, after accepted reads release their exact
   const reports: unknown[] = [];
   const retention = new GuestbookRetention({
     store,
-    material: () => material,
+    epochs$: new BehaviorSubject(epochs),
     retireReads: async (partition) => {
       expect(partition).toBe("guestbook@0");
       reader.resolve();
@@ -69,16 +65,16 @@ it("retires only old unheld Guestbooks, after accepted reads release their exact
 });
 
 it("rechecks newly accepted history before fencing a Guestbook", async () => {
-  const { connect, material } = await fixture();
+  const { connect, epochs } = await fixture();
   const db = connect();
   const store = new ConcordEnvelopeStore(db);
   const reports: unknown[] = [];
-  let held = material;
+  const held = new BehaviorSubject(epochs);
   const retention = new GuestbookRetention({
     store,
-    material: () => held,
+    epochs$: held,
     retireReads: () => {
-      held = { ...material, held_roots: [{ epoch: 0, key: material.community_root }] };
+      held.next({ ...epochs, held: [0] });
       return Promise.resolve();
     },
     report: (error) => reports.push(error),
@@ -116,7 +112,7 @@ it("rolls back the actual closure if retirement permission changes inside the tr
 });
 
 it("finishes persisted closing debt after reopening and cannot erase a replacement generation", async () => {
-  const { connect, material } = await fixture();
+  const { connect, epochs } = await fixture();
   const first = connect();
   const old = await first.openPartition("guestbook@0");
   await first.setCheckpoint("proof", "expired", old);
@@ -128,7 +124,7 @@ it("finishes persisted closing debt after reopening and cannot erase a replaceme
   const reports: unknown[] = [];
   const retention = new GuestbookRetention({
     store,
-    material: () => material,
+    epochs$: new BehaviorSubject(epochs),
     retireReads: () => Promise.resolve(),
     report: (error) => reports.push(error),
   });
@@ -144,6 +140,45 @@ it("finishes persisted closing debt after reopening and cannot erase a replaceme
     await replacement.setCheckpoint("proof", "new");
     await store.retirePartition(old, () => true);
     expect(await replacement.checkpoint("proof")).toBe("new");
+  } finally {
+    retention.dispose();
+    store.dispose();
+    await store.drain();
+    await db.close();
+  }
+});
+
+it("rescans when the accepted epochs advance after start", async () => {
+  const { connect } = await fixture();
+  const db = connect();
+  const store = new ConcordEnvelopeStore(db);
+  const reports: unknown[] = [];
+  const epochs = new BehaviorSubject<GuestbookEpochs>({ current: 0, held: [] });
+  const retired: string[] = [];
+  const retention = new GuestbookRetention({
+    store,
+    epochs$: epochs,
+    retireReads: (partition) => {
+      retired.push(partition);
+      return Promise.resolve();
+    },
+    report: (error) => reports.push(error),
+  });
+  try {
+    const old = await store.partition("guestbook@0");
+    retention.start();
+    await retention.drain();
+    expect(retired).toEqual([]);
+    epochs.next({ current: 0, held: [] });
+    epochs.next({ current: 1, held: [] });
+    await retention.drain();
+    expect(reports).toEqual([]);
+    expect(retired).toEqual(["guestbook@0"]);
+    expect(await db.partitionState("guestbook@0")).toMatchObject({ state: "erased", generation: old.lease.generation });
+    retention.dispose();
+    epochs.next({ current: 2, held: [] });
+    await retention.drain();
+    expect(retired).toEqual(["guestbook@0"]);
   } finally {
     retention.dispose();
     store.dispose();
