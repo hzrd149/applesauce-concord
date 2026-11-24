@@ -85,6 +85,7 @@ import type {
   RoutedChannelChat,
   WriterPostingMaterial,
 } from "./writer-chat.ts";
+import { channelPartition } from "../storage/envelopes/partitions.ts";
 
 /** Account-scoped writer policy; the engine never treats a held secret as Roster authority. */
 export interface PrivateChannelWriterChat {
@@ -357,7 +358,7 @@ export class ConcordPrivateChannel {
     this.syncLog = this.log.extend("sync");
     this.decodeLog = this.syncLog.extend("decode");
     this.id = "historical" in options && options.historical === true ? options.channelId : options.channelKey!.id;
-    if (options.partition.lease.partition !== `channel:${this.id}`) {
+    if (options.partition.lease.partition !== channelPartition(this.id)) {
       throw new Error("Private channel partition does not match the channel ID");
     }
     const identity = options.partition.identity;

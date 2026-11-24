@@ -34,6 +34,7 @@ import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterDeliveryService } from "./writer-delivery-service.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
 import type { WriterRuntime, WriterWork } from "./writer-work.ts";
+import { channelPartition, CHANNELS_PARTITION, parsePartition } from "../storage/envelopes/partitions.ts";
 
 /** A candidate epoch a retained row's recorded source may name, with its ECDH-backed coordinates derived once. */
 type SourceCandidate = {
@@ -319,10 +320,10 @@ export class WriterWriteRoute {
     const epoch = source.readEpoch;
     if (!address || epoch === undefined || !envelope.plane.channelId) return;
     const known = materialCoordinates(this.material);
-    const possible = envelope.partition === "channels" ? known.publicCandidates : known.privateCandidates;
+    const possible = envelope.partition === CHANNELS_PARTITION ? known.publicCandidates : known.privateCandidates;
     const match = possible.find((m) => {
       if (m.material.root_epoch !== source.rootEpoch) return false;
-      if (envelope.partition === "channels" && source.controlAddress === undefined) {
+      if (envelope.partition === CHANNELS_PARTITION && source.controlAddress === undefined) {
         return source.rootId === readEnvelopeSource("channel", m.material.root_epoch, address).rootId &&
           m.channel(envelope.plane.channelId!).pk === address;
       }
@@ -330,7 +331,7 @@ export class WriterWriteRoute {
     });
     if (!match) return;
     const material = match.material;
-    if (envelope.partition.startsWith("channel:")) {
+    if (parsePartition(envelope.partition)?.type === "channel") {
       const resolved = this.options.channels.get(envelope.plane.channelId)?.readCapability(source);
       if (resolved) return resolved;
       const archived = privateHistoryPlanes(this.material).get(address);
@@ -400,14 +401,14 @@ export class WriterWriteRoute {
       departures,
       acceptsSource: (row, source) => {
         if (
-          row.partition.startsWith("channel:") && this.options.channels.fenced(channelId)
+          parsePartition(row.partition)?.type === "channel" && this.options.channels.fenced(channelId)
         ) return false;
         const channel = state.channels.find(({ channel_id }) => channel_id === channelId);
         if (channel?.deleted) return false;
         const read = this.channelReadCapability(row, source);
         if (read) return row.ms < (read.beforeMs ?? Infinity);
         // A lost read key is not itself revocation of a previously authenticated private source.
-        return row.partition === `channel:${channelId}` &&
+        return row.partition === channelPartition(channelId) &&
           materialCoordinates(this.material).privateCandidates.some((m) =>
             m.scope() === source.rootId && m.address() === source.controlAddress
           );

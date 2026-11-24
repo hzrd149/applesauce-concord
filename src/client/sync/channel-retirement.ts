@@ -7,6 +7,7 @@ import { EnvelopeConflictError } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import type { HistorySync } from "./history-sync.ts";
 import { sameMaterialCoordinate } from "./root-coordinate.ts";
+import { CHANNELS_PARTITION } from "../storage/envelopes/partitions.ts";
 
 /**
  * Retire public wraps using only accepted exact-source cutoffs (CORD-06 §3).
@@ -143,7 +144,7 @@ export interface ChannelCutoffsOptions {
   /** The accepted exact-source cutoffs and the retired public roots they come from. */
   history: Pick<HistorySync, "channelCutoffRevision" | "channelCutoffs" | "retiredPublicRoots">;
   /** Opens the public channel partition the retirement sweep reads. */
-  partition(name: "channels"): Promise<ConcordEnvelopePartition>;
+  partition(name: typeof CHANNELS_PARTITION): Promise<ConcordEnvelopePartition>;
   /** Re-reads the cutoff-filtered channel inputs; runs on every install, after retirements are announced. */
   refresh(): void;
   /** Holds each sweep while it runs, so the community's drain waits for it. */
@@ -222,7 +223,7 @@ export class ChannelCutoffs {
           (now.held_roots === material.held_roots || history.channelCutoffRevision(now) === revision);
       };
       try {
-        const partition = await this.#options.partition("channels");
+        const partition = await this.#options.partition(CHANNELS_PARTITION);
         if (!current()) continue;
         await retirePublicChannelWraps(partition, minMs, (id) => history.channelCutoffs(id, material), current, signal);
       } catch (error) {

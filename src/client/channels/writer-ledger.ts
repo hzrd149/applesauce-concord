@@ -16,6 +16,7 @@ import type { WriterBackstopSnapshot } from "./writer-backstop.ts";
 import { WriterLedgerEffects, type WriterLedgerEffectSnapshot } from "./writer-ledger-effects.ts";
 import { channelAccessPlane, type WriterSnapshots } from "./writer-snapshot.ts";
 import type { WriterOutbox, WriterRuntime, WriterWork, WriterWorkResource } from "./writer-work.ts";
+import { channelPartition, CHANNELS_PARTITION } from "../storage/envelopes/partitions.ts";
 
 /** Signs and sends writer deliveries, then echoes each acknowledged wrap into local retention. */
 export interface WriterLedgerOutbox extends WriterOutbox {
@@ -242,7 +243,7 @@ export class WriterLedger implements WriterWorkResource {
 
   private writerCheckpoint(channelId: string): Promise<ConcordEnvelopePartition> {
     const privateChannel = this.state.channels.find(({ channel_id }) => channel_id === channelId)?.private;
-    return this.options.partition(privateChannel ? `channel:${channelId}` : "channels");
+    return this.options.partition(privateChannel ? channelPartition(channelId) : CHANNELS_PARTITION);
   }
 
   private writerLedgerSnapshot(channelId: string): WriterLedgerEffectSnapshot | undefined {
@@ -266,9 +267,9 @@ export class WriterLedger implements WriterWorkResource {
 
   private async heldPostTimes(channelId: string, nowMs: number, signal: AbortSignal): Promise<number[]> {
     const times: number[] = [];
-    for (const name of ["channels", `channel:${channelId}`]) {
+    for (const name of [CHANNELS_PARTITION, channelPartition(channelId)]) {
       signal.throwIfAborted();
-      if (name !== "channels" && !hasChannelKey(this.material, channelId)) continue;
+      if (name !== CHANNELS_PARTITION && !hasChannelKey(this.material, channelId)) continue;
       const handle = await this.options.partition(name);
       let cursor: string | undefined;
       for (let page = 0; page < 20; page++) {

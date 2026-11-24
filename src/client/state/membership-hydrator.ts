@@ -10,6 +10,7 @@ import { explicitAncestors } from "../sync/historical.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { AcceptedGuestbook, MembershipProjections, SnapshotIdentity } from "./membership-projections.ts";
+import { channelPartition, CHANNELS_PARTITION, guestbookPartition } from "../storage/envelopes/partitions.ts";
 
 /** CORD-02 §5: the authenticated Guestbook coordinate of `material` and the Refounder who minted it. */
 export function acceptedGuestbook(material: JoinMaterial): AcceptedGuestbook {
@@ -24,10 +25,10 @@ export function acceptedGuestbook(material: JoinMaterial): AcceptedGuestbook {
 /** The local partitions whose channel activity counts toward posting membership under `material`. */
 export function membershipActivityPartitions(material: JoinMaterial): string[] {
   return [
-    "channels",
+    CHANNELS_PARTITION,
     ...new Set([
-      ...material.channels.map(({ id }) => `channel:${id}`),
-      ...(material.private_history ?? []).map(({ channel_id }) => `channel:${channel_id}`),
+      ...material.channels.map(({ id }) => channelPartition(id)),
+      ...(material.private_history ?? []).map(({ channel_id }) => channelPartition(channel_id)),
     ]),
   ];
 }
@@ -105,7 +106,7 @@ export class MembershipHydrator {
     if (!sameMaterialCoordinate(material, this.#material)) return;
     const rootId = controlPairScope(material);
     const current = () => sameMaterialCoordinate(material, this.#material) && this.#options.runtime.lifecycle.active;
-    const stage = this.#options.partition(`guestbook@${material.root_epoch}`).then(async (partition) => {
+    const stage = this.#options.partition(guestbookPartition(material.root_epoch)).then(async (partition) => {
       if (!current()) return;
       await partition.setCheckpoint(`snapshot-base:${rootId}`, identity);
       if (!current()) return;
@@ -148,7 +149,7 @@ export class MembershipHydrator {
       const coordinate = canonicalJson([controlPairScope(material), controlPairScope(ancestor), relays]);
       if (this.#archiveReads.has(coordinate) || this.#attemptedArchives.has(coordinate)) continue;
       const work = (async () => {
-        const partition = await this.#options.partition(`guestbook@${ancestor.root_epoch}`);
+        const partition = await this.#options.partition(guestbookPartition(ancestor.root_epoch));
         const plane = base.planes.get(author)!;
         if (!current()) return;
         // Held signed departures are useful independent of relay catch-up.
@@ -167,7 +168,7 @@ export class MembershipHydrator {
         this.#coverage.next();
       })();
       this.#archiveReads.set(coordinate, work);
-      this.#options.trackGuestbook(`guestbook@${ancestor.root_epoch}`, work);
+      this.#options.trackGuestbook(guestbookPartition(ancestor.root_epoch), work);
       void work.catch((error) => this.#options.log("membership predecessor evidence incomplete: %O", error)).finally(
         () => {
           this.#archiveReads.delete(coordinate);
@@ -227,7 +228,7 @@ export class MembershipHydrator {
   async #restoreSnapshotBase(): Promise<void> {
     const material = this.#material;
     const rootId = controlPairScope(material);
-    const partition = await this.#options.partition(`guestbook@${material.root_epoch}`);
+    const partition = await this.#options.partition(guestbookPartition(material.root_epoch));
     const identity = await partition.checkpoint<SnapshotIdentity>(`snapshot-base:${rootId}`);
     if (
       !this.#options.runtime.lifecycle.disposed && sameMaterialCoordinate(material, this.#material) && identity &&

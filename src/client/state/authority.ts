@@ -33,6 +33,7 @@ import {
 } from "./authority-evidence.ts";
 import { membershipFold } from "./community.ts";
 import type { MembershipAuthority, MembershipProjections, MembershipProjectionView } from "./membership-projections.ts";
+import { guestbookPartition } from "../storage/envelopes/partitions.ts";
 
 export type { ConcordCommunityView } from "../runtime/community-runtime.ts";
 
@@ -66,10 +67,6 @@ function initialState(material: JoinMaterial): CommunityState {
     members: new Set(),
     dissolved: false,
   };
-}
-
-function guestbookPartition(material: JoinMaterial): string {
-  return `guestbook@${material.root_epoch}`;
 }
 
 function sameSet<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): boolean {
@@ -175,7 +172,7 @@ export class Authority {
             filter((book) => book.key === key),
             map(({ snapshot }) => snapshot),
           ),
-          observeGuestbookEvidence(envelopes, evidenceBudget, guestbookPartition(material), source),
+          observeGuestbookEvidence(envelopes, evidenceBudget, guestbookPartition(material.root_epoch), source),
         ])
       ),
     );
@@ -256,7 +253,7 @@ export class Authority {
         }
         if (bookChanged || materialChanged) {
           membership.replaceGuestbook(
-            guestbookPartition(material),
+            guestbookPartition(material.root_epoch),
             rows.hydration.status === "ready" ? rows.rows : [],
             rows.hydration.status === "ready",
           );

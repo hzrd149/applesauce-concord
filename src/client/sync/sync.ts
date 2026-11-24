@@ -16,6 +16,7 @@ import {
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
 import type { SyncScheduler } from "./scheduler.ts";
+import { channelPartition, guestbookPartition } from "../storage/envelopes/partitions.ts";
 
 /**
  * Everything a standalone epoch walk needs: a {@link SyncTransport}, cancellation, the
@@ -136,7 +137,7 @@ export async function syncAuthorityAuthors(
  *  reading history until the retention trim (`adoptRefounding`, D-03) disposes
  *  them once their epoch leaves `held_roots`. */
 export function planeStoreKey(info: PlaneInfo): string {
-  if (info.type === "channel") return `channel:${info.channelId}`;
-  if (info.type === "guestbook") return `guestbook@${info.epoch}`;
+  if (info.type === "channel") return channelPartition(info.channelId!);
+  if (info.type === "guestbook") return guestbookPartition(info.epoch!);
   return info.type;
 }

@@ -18,6 +18,7 @@ import { valueBytes } from "../storage/envelopes/query.ts";
 import type { ConcordEnvelopePartition, PartitionEnvelopeScope } from "../storage/envelopes/store.ts";
 import { controlPairScope } from "../../helpers/keys.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
+import { CHANNELS_PARTITION, guestbookPartition } from "../storage/envelopes/partitions.ts";
 
 const HOUR = 3_600_000;
 const HEX = /^[\da-f]{64}$/i;
@@ -37,7 +38,7 @@ export function membershipActivityEligibility(
       const epoch = source.rootEpoch;
       const address = source.readAddress;
       if (!address) return false;
-      if (row.partition === "channels" && source.controlAddress === undefined) {
+      if (row.partition === CHANNELS_PARTITION && source.controlAddress === undefined) {
         const root = roots.get(epoch);
         if (
           !root || source.readEpoch !== epoch || source.rootId !== readEnvelopeSource("channel", epoch, address).rootId
@@ -433,7 +434,7 @@ export class MembershipProjections {
     this.cancel(partition, input);
     if (input === "guestbook") {
       for (const book of this.books.values()) {
-        if (partition === `guestbook@${book.source.rootEpoch}`) this.coverage.delete(membershipGuestbookKey(book));
+        if (partition === guestbookPartition(book.source.rootEpoch)) this.coverage.delete(membershipGuestbookKey(book));
       }
     }
     this.install(partition, input, emptyBucket("provisional"));
@@ -890,7 +891,7 @@ export class MembershipProjections {
   }
 
   private localGuestbookReady(book: AcceptedGuestbook): boolean {
-    return this.buckets.guestbook.get(`guestbook@${book.source.rootEpoch}`)?.status === "ready";
+    return this.buckets.guestbook.get(guestbookPartition(book.source.rootEpoch))?.status === "ready";
   }
 
   private readView(revision: number): MembershipProjectionView {

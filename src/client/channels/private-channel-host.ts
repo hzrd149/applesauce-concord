@@ -58,6 +58,7 @@ import type { ChannelAdmission } from "./channel-admissions.ts";
 import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterPolicy } from "./writer-policy.ts";
+import { channelPartition } from "../storage/envelopes/partitions.ts";
 
 /** A private capability commit couples the child effect to the owning ledger's synchronous install. */
 export interface PrivateChannelMaterialStage {
@@ -290,7 +291,7 @@ export class PrivateChannelHost {
 
   #open(id: string, capability: ChannelKey | "historical"): void {
     if (this.#opens.has(id) || this.#opens.size >= 64) return;
-    const name = `channel:${id}`;
+    const name = channelPartition(id);
     const communityId = this.#material().community_id;
     const currentCapability = () => {
       const channel = this.#authority.current.channels.find((row) => row.channel_id === id);
@@ -736,7 +737,8 @@ export class PrivateChannelHost {
           this.options.storageEffects.pendingOpen?.(id),
         ]);
       }
-      const generation = evidence?.generation ?? (await this.options.store.partitionState(`channel:${id}`))?.generation;
+      const generation = evidence?.generation ??
+        (await this.options.store.partitionState(channelPartition(id)))?.generation;
       const cleanup = materialRemovalHooks(this.options.cleanup, { communityId, channelId: id, reason, generation });
       const installed = await this.#propose(initial, (held) => held, {
         capability: {

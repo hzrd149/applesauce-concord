@@ -1,14 +1,13 @@
 import type { JoinMaterial } from "../../types.ts";
 import type { ConcordEnvelopeStore } from "./envelopes/store.ts";
+import { parsePartition } from "./envelopes/partitions.ts";
 
 const pageSize = 32;
 const maxPages = 128;
 
 function guestbookEpoch(partition: string): number | undefined {
-  const match = /^guestbook@(0|[1-9]\d*)$/.exec(partition);
-  if (!match) return undefined;
-  const epoch = Number(match[1]);
-  return Number.isSafeInteger(epoch) ? epoch : undefined;
+  const parsed = parsePartition(partition);
+  return parsed?.type === "guestbook" ? parsed.epoch : undefined;
 }
 
 /** An omitted past epoch may be trimmed; current, held and not-yet-accepted epochs may not. */

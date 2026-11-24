@@ -4,6 +4,7 @@ import type { ConcordMediaStoreFactory } from "./media/store.ts";
 import { CleanupRollbackJournal } from "./cleanup-rollback.ts";
 import { accountCleanupJournalKey, communityKeyValueKeys } from "./key-value/keys.ts";
 import { type ConcordStorage, normalizeStorage } from "./key-value/storage.ts";
+import { channelPartition } from "./envelopes/partitions.ts";
 
 /** Exact durable-state fingerprints only. Never put secret key material in the journal. */
 export interface CleanupTransition {
@@ -88,7 +89,7 @@ const maxIntents = 256;
 const maxJournalBytes = 4 * 1024 * 1024;
 const recoverySlots = 8;
 const partitionFor = (channelId: string | undefined): string | undefined =>
-  channelId === undefined ? undefined : `channel:${channelId}`;
+  channelId === undefined ? undefined : channelPartition(channelId);
 const contains = (intent: CleanupIntent, communityId: string, channelId?: string): boolean =>
   intent.communityId === communityId && (intent.channelId === undefined || intent.channelId === channelId);
 const overlap = (one: CleanupIntent, other: CleanupIntent): boolean =>

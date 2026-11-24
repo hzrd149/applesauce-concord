@@ -13,6 +13,7 @@ import type { DutyScope } from "../runtime/lifecycle.ts";
 import { StalePartitionLeaseError } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
 import type { CommunityMessaging } from "./messaging.ts";
+import { channelPartition, CHANNELS_PARTITION, parsePartition } from "../storage/envelopes/partitions.ts";
 
 const sweepBatch = 64;
 
@@ -261,10 +262,10 @@ export class CommunityExpiration {
       ...(view.material.private_history ?? []).map(({ channel_id }) => channel_id),
     ]);
     return [
-      "channels",
+      CHANNELS_PARTITION,
       ...view.state.channels
         .filter(({ channel_id, deleted }) => !deleted && held.has(channel_id))
-        .map(({ channel_id }) => `channel:${channel_id}`),
+        .map(({ channel_id }) => channelPartition(channel_id)),
     ];
   }
 
@@ -280,8 +281,9 @@ export class CommunityExpiration {
           const eligible = () => {
             const { state, material } = host.authority.current;
             if (state.dissolved || !alive() || !sameActionCoordinate(initial.material, material)) return false;
-            if (name === "channels") return true;
-            const id = name.slice("channel:".length);
+            if (name === CHANNELS_PARTITION) return true;
+            const parsed = parsePartition(name);
+            const id = parsed?.type === "channel" ? parsed.channelId : "";
             return state.channels.some(({ channel_id, deleted }) => channel_id === id && !deleted) &&
               (hasChannelKey(material, id) || material.private_history?.some(({ channel_id }) => channel_id === id));
           };

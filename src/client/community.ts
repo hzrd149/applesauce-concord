@@ -180,6 +180,12 @@ import type { CommunityHost } from "./runtime/community-host.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordInviteLink } from "./invites/invite-manager.ts";
 import { reportUnacknowledgedPublish } from "./invites/revocation.ts";
+import {
+  channelPartition,
+  CHANNELS_PARTITION,
+  guestbookPartition,
+  parsePartition,
+} from "./storage/envelopes/partitions.ts";
 
 export type { ConcordSendMessageOptions } from "./channels/messaging.ts";
 
@@ -946,14 +952,14 @@ export class ConcordCommunity {
         },
         storageEffects: {
           opened: (_id, partition) => this.channelLeases.set(partition.lease.partition, partition),
-          pendingOpen: (id) => this.authorityPartitions.get(`channel:${id}`),
+          pendingOpen: (id) => this.authorityPartitions.get(channelPartition(id)),
           // Late-bound: media access is built next, over this host's private-era retention.
           fence: (id) => this.mediaAccess.fence(id),
           removed: (id) => {
             writerCapabilities.removePrivateCapabilities(id);
             this.mediaAccess.forget(id);
-            this.channelLeases.delete(`channel:${id}`);
-            this.authorityPartitions.delete(`channel:${id}`);
+            this.channelLeases.delete(channelPartition(id));
+            this.authorityPartitions.delete(channelPartition(id));
           },
         },
       });
@@ -1450,8 +1456,9 @@ export class ConcordCommunity {
       this.rotation.latch(this.material.root_epoch, hexToBytes(this.material.community_root));
       this.envelopes.changes$.pipe(takeUntil(this.disposed$)).subscribe((change) => {
         if (change.partition === "rekey" && change.evidenceChanged !== false) this.rotation.notify();
+        const plane = change.partition ? parsePartition(change.partition)?.type : undefined;
         if (
-          change.partition && (change.partition === "channels" || change.partition.startsWith("channel:")) &&
+          change.partition && (plane === "channels" || plane === "channel") &&
           (change.type === "removed" || change.type === "reset" ||
             (change.type === "updated" && change.evidenceChanged === false))
         ) {
@@ -1831,7 +1838,7 @@ export class ConcordCommunity {
 
   private refreshChannelRetention(channelId: string): void {
     if (!this.lifecycle.active) return;
-    for (const name of ["channels", `channel:${channelId}`]) {
+    for (const name of [CHANNELS_PARTITION, channelPartition(channelId)]) {
       const handle = this.channelLeases.get(name);
       if (handle) this.channelAccess.refresh(channelId, handle.lease);
     }
@@ -2135,7 +2142,7 @@ export class ConcordCommunity {
     await this.terminalReady;
     const material = this.material;
     const book = acceptedGuestbook(material);
-    const partition = await this.partition(`guestbook@${material.root_epoch}`);
+    const partition = await this.partition(guestbookPartition(material.root_epoch));
     const messages = await partition.page([{ kinds: [JOIN_LEAVE_KIND], authors: [this.pubkey] }], {
       limit: 1,
     }, { source: book.source, order: "protocol" });
@@ -2162,7 +2169,7 @@ export class ConcordCommunity {
     await this.terminalReady;
     const material = this.material;
     const book = acceptedGuestbook(material);
-    const partition = await this.partition(`guestbook@${material.root_epoch}`);
+    const partition = await this.partition(guestbookPartition(material.root_epoch));
     const page = await partition.page(filters, { limit: 256 }, { source: book.source, order: "protocol" });
     if (!sameMaterialCoordinate(material, this.material) || this.lifecycle.disposed) return [];
     return page.rows;
@@ -2233,12 +2240,12 @@ export class ConcordCommunity {
             PERM.VIEW_CHANNEL) === 0n
       ) return [];
       if (channel.private && !hasChannelKey(view.material, channelId)) return [];
-      const names = ["channels"];
+      const names = [CHANNELS_PARTITION];
       if (
         !this.privateChannelHost.fenced(channelId) && !this.cleanupCoordinator.blocked(this.communityId, channelId) &&
         (hasChannelKey(view.material, channelId) ||
           view.material.private_history?.some((read) => read.channel_id === channelId))
-      ) names.push(`channel:${channelId}`);
+      ) names.push(channelPartition(channelId));
       return names;
     };
     const sources$ = combineLatest([this.view$, this.privateChannelHost.changes$]).pipe(
@@ -2581,7 +2588,7 @@ export class ConcordCommunity {
       return "retained" as const;
     })();
     this.pendingRouteWrites.add(write);
-    if (info.type === "guestbook") this.trackGuestbookWork(`guestbook@${info.epoch}`, write);
+    if (info.type === "guestbook") this.trackGuestbookWork(guestbookPartition(info.epoch!), write);
     try {
       const outcome = await write;
       if (local && outcome !== "retained") {
@@ -2611,7 +2618,7 @@ export class ConcordCommunity {
     ) {
       return "rejected";
     }
-    const partition = privateRead ? `channel:${channelId}` : "channels";
+    const partition = privateRead ? channelPartition(channelId) : CHANNELS_PARTITION;
     const input = this.ingress.open(
       wire,
       info,
@@ -2685,7 +2692,8 @@ export class ConcordCommunity {
       if (this.authorityPartitions.size >= 512) {
         return Promise.reject(new Error("open envelope partition budget exhausted"));
       }
-      const channelId = name.startsWith("channel:") ? name.slice("channel:".length) : undefined;
+      const parsed = parsePartition(name);
+      const channelId = parsed?.type === "channel" ? parsed.channelId : undefined;
       if (channelId && this.privateChannelHost.fenced(channelId)) {
         return Promise.reject(new Error("Private channel generation fenced"));
       }
@@ -2799,7 +2807,7 @@ export class ConcordCommunity {
     const name = info.type === "control"
       ? "control"
       : info.type === "guestbook"
-      ? `guestbook@${info.epoch}`
+      ? guestbookPartition(info.epoch!)
       : info.type === "channel-access" || info.type === "channel-bootstrap"
       ? "access"
       : info.type;
