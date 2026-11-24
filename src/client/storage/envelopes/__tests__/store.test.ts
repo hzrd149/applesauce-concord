@@ -32,6 +32,42 @@ function gate(): { promise: Promise<void>; open: () => void } {
 const budget = { limit: 2, maxRows: 2, maxBytes: 16_384 };
 
 describe("ConcordEnvelopeStore", () => {
+  it("publishes rows and hydration together while the deprecated streams emit only their own changes", async () => {
+    const db = new MemoryEnvelopeDatabase();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("channels");
+    const views: { rows: Rumor[]; hydration: EnvelopeHydration }[] = [];
+    const rows: Rumor[][] = [];
+    const status: EnvelopeHydration[] = [];
+    const view$ = partition.view$({}, { ...budget, mode: "window" });
+    const subs = [
+      view$.subscribe((view) => views.push(view)),
+      partition.window$({}, budget).subscribe((value) => rows.push(value)),
+      partition.hydration$({}, budget).subscribe((value) => status.push(value)),
+    ];
+    try {
+      expect(views).toEqual([{ rows: [], hydration: { status: "provisional" }, rowsRevision: 0 }]);
+      await firstValueFrom(view$.pipe(filter(({ hydration }) => hydration.status === "ready")));
+      expect(rows).toEqual([[]]);
+      // A hydration-only update keeps the same rows array instead of re-cloning it.
+      expect(views.at(-1)!.rows).toBe(views[0].rows);
+      expect(status.map(({ status }) => status)).toEqual(["provisional", "ready"]);
+      expect((await partition.add(fixture("channels", 1))).status).toBe("durable");
+      await firstValueFrom(
+        view$.pipe(filter(({ rows, hydration }) => rows.length === 1 && hydration.status === "ready")),
+      );
+      expect(rows.length).toBe(2);
+      expect(new Set(rows).size).toBe(rows.length);
+      expect(new Set(status).size).toBe(status.length);
+      expect(views.at(-1)!.rows.map(({ id }) => id)).toEqual(rows.at(-1)!.map(({ id }) => id));
+    } finally {
+      for (const sub of subs) sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
   it("emits pending evidence while hydration waits, then removes it on known failure", async () => {
     const readArrived = gate();
     const resumeRead = gate();
@@ -662,7 +698,7 @@ describe("ConcordEnvelopeStore", () => {
     const store = new ConcordEnvelopeStore(db);
     const partition = await store.partition("control");
     const states: [string, number][] = [];
-    const view = partition.residentEvidenceView$({}, budget);
+    const view = partition.view$({}, { ...budget, mode: "evidence" });
     const sub = view.subscribe(({ rows, hydration }) => states.push([hydration.status, rows.length]));
     try {
       await firstValueFrom(view.pipe(filter(({ hydration }) => hydration.status === "ready")));
@@ -706,7 +742,7 @@ describe("ConcordEnvelopeStore", () => {
     await db.put(rows, lease);
     const partition = await store.partition("control");
     const states: EnvelopeEvidenceView[] = [];
-    const views$ = partition.residentEvidenceView$({}, { maxRows: 40, maxBytes: 128_000 });
+    const views$ = partition.view$({}, { maxRows: 40, maxBytes: 128_000, mode: "evidence" });
     const sub = views$.subscribe((view) => states.push(view));
     try {
       const cold = await firstValueFrom(views$.pipe(filter(({ coldPage }) => coldPage === true)));
@@ -765,7 +801,7 @@ describe("ConcordEnvelopeStore", () => {
     const good = fixture("control", 1, { source: winning });
     expect((await partition.add(good)).status).toBe("durable");
     const selected = (source: typeof winning) =>
-      partition.residentEvidenceView$({}, { maxRows: 8, maxBytes: 128_000 }, { sources: [source] });
+      partition.view$({}, { maxRows: 8, maxBytes: 128_000, mode: "evidence" }, { sources: [source] });
     const good$ = selected(winning);
     const bad$ = selected(losing);
     const goodStates: EnvelopeEvidenceView[] = [];

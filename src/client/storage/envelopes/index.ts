@@ -19,9 +19,18 @@ export { ConcordEnvelopePartition, ConcordEnvelopeStore, EnvelopeOperationError 
 export type {
   ConcordEnvelopeStoreOptions,
   EnvelopeAddResult,
+  EnvelopeEvidenceView,
+  EnvelopeEvidenceViewOptions,
   EnvelopeHydration,
+  EnvelopeResidentBudget,
+  EnvelopeResidentViewOptions,
+  EnvelopeRumorView,
   EnvelopeTransitionOptions,
+  EnvelopeView,
+  EnvelopeViewMode,
+  EnvelopeViewOptions,
   EnvelopeWindowOptions,
+  EnvelopeWindowViewOptions,
   EnvelopeWorkOptions,
   PartitionEnvelopeScope,
 } from "./store.ts";

@@ -8,9 +8,9 @@ import { decodeWrap } from "../../../helpers/gift-wrap.ts";
 import { deriveBaseKeys, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
 import type { CommunityState, JoinMaterial } from "../../../types.ts";
 import type { MaterialSnapshot } from "../../runtime/material-ledger.ts";
-import type { Envelope } from "../../storage/envelopes/database.ts";
+import type { Envelope, EnvelopeScope } from "../../storage/envelopes/database.ts";
 import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
-import type { ConcordEnvelopeStore, EnvelopeEvidenceView } from "../../storage/envelopes/store.ts";
+import type { ConcordEnvelopeStore, EnvelopeEvidenceView, EnvelopeViewOptions } from "../../storage/envelopes/store.ts";
 import {
   CORRECTION_CONTROL_PARTITION,
   historyEnvelopeSource,
@@ -68,20 +68,19 @@ async function setup() {
     }
     return rows;
   };
-  const store: Pick<ConcordEnvelopeStore, "residentEvidenceView$"> = {
-    residentEvidenceView$: (_filters, { partition }, budget) => {
-      expect(budget).toEqual({ maxRows: 8, maxBytes: 16_384 });
-      return new Observable((subscriber) => {
-        opened.push(partition!);
-        active.set(partition!, 1 + (active.get(partition!) ?? 0));
-        const binding = subject(partition!).subscribe(subscriber);
-        return () => {
-          binding.unsubscribe();
-          active.set(partition!, active.get(partition!)! - 1);
-        };
-      });
-    },
+  const view$ = (_filters: unknown, { partition }: EnvelopeScope, options: EnvelopeViewOptions) => {
+    expect(options).toEqual({ maxRows: 8, maxBytes: 16_384, mode: "evidence" });
+    return new Observable<EnvelopeEvidenceView>((subscriber) => {
+      opened.push(partition!);
+      active.set(partition!, 1 + (active.get(partition!) ?? 0));
+      const binding = subject(partition!).subscribe(subscriber);
+      return () => {
+        binding.unsubscribe();
+        active.set(partition!, active.get(partition!)! - 1);
+      };
+    });
   };
+  const store: Pick<ConcordEnvelopeStore, "view$"> = { view$: view$ as ConcordEnvelopeStore["view$"] };
   const envelopes = await Promise.all(controlRumors.map(async (draft) => {
     const keys = deriveConcordKeys(material, []);
     const { wrap } = await wrapForTarget(keys, { plane: "control" }, signer, draft, { plaintext: true });

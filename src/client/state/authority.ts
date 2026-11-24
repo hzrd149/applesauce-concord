@@ -53,7 +53,7 @@ export type AuthorityStateStream = ValueStream<CommunityState>;
 /** Bind the committed material ledger and bounded authority models. */
 interface AuthorityOptions<S> {
   committed$: Observable<MaterialSnapshot<S>>;
-  envelopes: Pick<ConcordEnvelopeStore, "residentEvidenceView$">;
+  envelopes: Pick<ConcordEnvelopeStore, "view$">;
   evidenceBudget: EnvelopeResidentBudget;
   membership: MembershipProjections;
   membershipAuthority(state: CommunityState): MembershipAuthority;

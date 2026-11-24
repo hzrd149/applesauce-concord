@@ -7,6 +7,9 @@
 - Envelope database `changes$` events carry `additive: true` when a change can only add evidence (a new arrival, a
   relay-only observation, or a first judgment of a row never admitted as history), so readers can keep results that
   overlapped it.
+- `Envelopes.ConcordEnvelopeStore.view$` and `ConcordEnvelopePartition.view$` take a `mode` (`"window"`, `"resident"` or
+  `"evidence"`) and emit rows and their `hydration` together, replacing the now-deprecated `window$`, `resident$`,
+  `residentEvidence$`, `residentEvidenceView$`, `hydration$` and `evidenceHydration$`.
 - `createGenesisAnchorTracker()` checks Control Plane events for the genesis anchor one at a time, so a streaming read
   can stop at the first anchor.
 - Communities using Roles v2 support rank keys, channel and category permissions, sealed decisions, and restricted

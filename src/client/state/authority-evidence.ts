@@ -62,7 +62,7 @@ export function sameEvidenceRows(previous: EnvelopeEvidenceView | undefined, cur
 
 /** Observe the two independently bounded Control planes without treating either as complete by itself. */
 export function observeControlEvidence(
-  store: Pick<ConcordEnvelopeStore, "residentEvidenceView$">,
+  store: Pick<ConcordEnvelopeStore, "view$">,
   budget: EnvelopeResidentBudget,
   sources: readonly EnvelopeSource[],
 ): Observable<EnvelopeEvidenceView> {
@@ -72,9 +72,9 @@ export function observeControlEvidence(
     let previousCorrection: EnvelopeEvidenceView | undefined;
     let union: Envelope[] = [];
     return combineLatest([
-      coalesceColdControl(store.residentEvidenceView$(filters, { partition: "control", sources }, budget)),
+      coalesceColdControl(store.view$(filters, { partition: "control", sources }, { ...budget, mode: "evidence" })),
       coalesceColdControl(
-        store.residentEvidenceView$(filters, { partition: CORRECTION_CONTROL_PARTITION, sources }, budget),
+        store.view$(filters, { partition: CORRECTION_CONTROL_PARTITION, sources }, { ...budget, mode: "evidence" }),
       ),
     ]).subscribe({
       next: ([ordinary, correction]) => {
@@ -118,15 +118,15 @@ export function acceptedControlSources(material: JoinMaterial): EnvelopeSource[]
 
 /** Bind the bounded Guestbook evidence view for the selected root epoch. */
 export function observeGuestbookEvidence(
-  store: Pick<ConcordEnvelopeStore, "residentEvidenceView$">,
+  store: Pick<ConcordEnvelopeStore, "view$">,
   budget: EnvelopeResidentBudget,
   partition: string,
   source: EnvelopeSource,
 ): Observable<EnvelopeEvidenceView> {
-  return store.residentEvidenceView$(
+  return store.view$(
     [{ kinds: [JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND, TIMEOUT_KIND, NICKNAME_KIND] }],
     { partition, sources: [source] },
-    budget,
+    { ...budget, mode: "evidence" },
   );
 }
 

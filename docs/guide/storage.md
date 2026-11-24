@@ -236,6 +236,9 @@ await store.drain();
 await database.close();
 ```
 
+To read a store directly, subscribe to `partition.view$(filters, { mode, maxRows, maxBytes })`: it emits bounded rows
+together with their `hydration`, and only `hydration.status === "ready"` means the rows are complete.
+
 ### When history is deleted
 
 - Leaving a community or being removed by a Refounding erases its managed history, media and recovery records.

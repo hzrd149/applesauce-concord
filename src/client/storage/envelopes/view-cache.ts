@@ -37,15 +37,40 @@ export type EnvelopeHydration =
   | { status: "incomplete"; reason: "budget" | "refill" | "storage" | "write"; error?: unknown; revision?: number }
   | { status: "error"; error: unknown };
 
-/** Rows and their matching coverage, published atomically for authority consumers. */
-export interface EnvelopeEvidenceView {
-  rows: Envelope[];
+/** Rows and their coverage, published together from the same state update. */
+export interface EnvelopeView<Row> {
+  /** Bounded rows; treat as read-only, the same array is re-emitted until the rows change. */
+  rows: Row[];
   hydration: EnvelopeHydration;
   /** Local row revision; unchanged when just hydration changes. */
   rowsRevision?: number;
   /** Only an intermediate page of the first durable refill, never a write or invalidation. */
   coldPage?: true;
 }
+
+/** Proof representatives and their coverage. */
+export type EnvelopeEvidenceView = EnvelopeView<Envelope>;
+
+/** Distinct rumors and their coverage. */
+export type EnvelopeRumorView = EnvelopeView<Rumor>;
+
+/** Newest bounded rumor window; the first emission is immediate and coverage follows in `hydration`. */
+export interface EnvelopeWindowViewOptions extends EnvelopeWindowOptions {
+  mode: "window";
+}
+
+/** Budgeted distinct rumor inputs; inspect `hydration` before assuming they are complete. */
+export interface EnvelopeResidentViewOptions extends EnvelopeResidentBudget {
+  mode: "resident";
+}
+
+/** Budgeted proof representatives coalesced by rumor, seal, and verified source set. */
+export interface EnvelopeEvidenceViewOptions extends EnvelopeResidentBudget {
+  mode: "evidence";
+}
+
+/** Projection shape and budget for a live envelope view. */
+export type EnvelopeViewOptions = EnvelopeWindowViewOptions | EnvelopeResidentViewOptions | EnvelopeEvidenceViewOptions;
 
 /** View cache limits. */
 export interface EnvelopeViewCacheOptions {
@@ -74,11 +99,8 @@ export interface EnvelopeViewSource {
   ): Promise<PageResult<StoredEnvelope>>;
 }
 
-/** Projection shape requested by a public observer. */
-export type EnvelopeViewMode = "window" | "resident" | "evidence";
-
-/** What a public observer receives from a shared view. */
-export type EnvelopeViewOutput = "rows" | "hydration" | "snapshot";
+/** Projection shape of a live envelope view. */
+export type EnvelopeViewMode = EnvelopeViewOptions["mode"];
 
 interface ViewOptions {
   filters: EnvelopeFilters;
@@ -234,19 +256,20 @@ export class EnvelopeViewCache {
     );
   }
 
-  /** Observe one shared view as rows, hydration, or an atomic snapshot of both. */
+  /** Observe one shared view; rows and hydration arrive together from the same state update. */
   observe(
     filters: EnvelopeFilters,
     scope: EnvelopeScope,
-    budget: EnvelopeResidentBudget | EnvelopeWindowOptions,
-    mode: EnvelopeViewMode,
-    output: EnvelopeViewOutput,
-  ): Observable<unknown> {
-    const hydration = output === "snapshot" ? "snapshot" : output === "hydration";
+    options: EnvelopeViewOptions,
+  ): Observable<EnvelopeView<ViewRow>> {
     filterList(filters);
-    const maxRows = positive(budget.maxRows, "envelope row budget");
-    const maxBytes = positive(budget.maxBytes, "envelope byte budget");
-    const requested = "limit" in budget ? positive(budget.limit as number, "envelope window limit") : maxRows;
+    const { mode } = options;
+    if (mode !== "window" && mode !== "resident" && mode !== "evidence") {
+      throw new RangeError("Invalid envelope view mode");
+    }
+    const maxRows = positive(options.maxRows, "envelope row budget");
+    const maxBytes = positive(options.maxBytes, "envelope byte budget");
+    const requested = mode === "window" ? positive(options.limit, "envelope window limit") : maxRows;
     if (maxRows > this.maxViewRows || maxBytes > this.maxViewBytes) {
       throw new RangeError("Envelope view exceeds store caps");
     }
@@ -260,10 +283,7 @@ export class EnvelopeViewCache {
       let view = this.views.get(key);
       if (!view) {
         if (this.views.size >= this.maxViews) {
-          const exhausted: EnvelopeHydration = { status: "incomplete", reason: "budget" };
-          subscriber.next(
-            hydration === "snapshot" ? { rows: [], hydration: exhausted, rowsRevision: 0 } : hydration ? exhausted : [],
-          );
+          subscriber.next({ rows: [], hydration: { status: "incomplete", reason: "budget" }, rowsRevision: 0 });
           subscriber.complete();
           return;
         }
@@ -288,22 +308,17 @@ export class EnvelopeViewCache {
       }
       view.refs++;
       const acquired = view;
-      let last: ViewRow[] | EnvelopeHydration | ViewState | undefined;
+      let source: ViewRow[] | undefined;
+      let rows: ViewRow[] = [];
       const sub = acquired.state.subscribe({
         next: (value) => {
-          const next = hydration === "snapshot" ? value : hydration ? value.hydration : value.rows;
-          if (next !== last) {
-            last = next;
-            // Subscribers may annotate events. Never give out the queued write's
-            // snapshot or let an observer mutate the cache behind its byte accounting.
-            subscriber.next(
-              hydration === "snapshot"
-                ? { ...value, rows: structuredClone(value.rows) }
-                : hydration
-                ? next
-                : structuredClone(next),
-            );
+          // Subscribers may annotate events. Never give out the queued write's snapshot or let an observer mutate
+          // the cache behind its byte accounting; clone once per row change so hydration-only updates stay cheap.
+          if (value.rows !== source) {
+            source = value.rows;
+            rows = structuredClone(value.rows);
           }
+          subscriber.next({ ...value, rows });
         },
         complete: () => subscriber.complete(),
       });

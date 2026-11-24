@@ -1,5 +1,5 @@
 import type { Rumor } from "applesauce-core/helpers/event";
-import { filter, type Observable, Subject, type Subscription } from "rxjs";
+import { distinctUntilChanged, filter, map, type Observable, Subject, type Subscription } from "rxjs";
 import type {
   ConcordEnvelopeDatabase,
   Envelope,
@@ -28,21 +28,44 @@ import { type EnvelopeWorkOptions, errorStatus, ScheduledEnvelopeReader, workLan
 import type { EnvelopeDrain, EnvelopeSchedulerOptions } from "./scheduler.ts";
 import {
   type EnvelopeEvidenceView,
+  type EnvelopeEvidenceViewOptions,
   type EnvelopeHydration,
   type EnvelopeResidentBudget,
+  type EnvelopeResidentViewOptions,
+  type EnvelopeRumorView,
+  type EnvelopeView,
   EnvelopeViewCache,
   type EnvelopeViewCacheOptions,
+  type EnvelopeViewOptions,
   type EnvelopeWindowOptions,
+  type EnvelopeWindowViewOptions,
 } from "./view-cache.ts";
 
 export { EnvelopeOperationError } from "./scheduler.ts";
 export type { EnvelopeWorkOptions } from "./reader.ts";
 export type {
   EnvelopeEvidenceView,
+  EnvelopeEvidenceViewOptions,
   EnvelopeHydration,
   EnvelopeResidentBudget,
+  EnvelopeResidentViewOptions,
+  EnvelopeRumorView,
+  EnvelopeView,
+  EnvelopeViewMode,
+  EnvelopeViewOptions,
   EnvelopeWindowOptions,
+  EnvelopeWindowViewOptions,
 } from "./view-cache.ts";
+
+/** Rows of a view; distinct only when the rows themselves change. */
+function viewRows<Row>(view$: Observable<EnvelopeView<Row>>): Observable<Row[]> {
+  return view$.pipe(map(({ rows }) => rows), distinctUntilChanged());
+}
+
+/** Coverage of a view; distinct only when coverage itself changes. */
+function viewHydration(view$: Observable<EnvelopeView<unknown>>): Observable<EnvelopeHydration> {
+  return view$.pipe(map(({ hydration }) => hydration), distinctUntilChanged());
+}
 
 /** Store resource limits; scheduler limits include unknown-outcome work. */
 export interface ConcordEnvelopeStoreOptions extends EnvelopeSchedulerOptions, EnvelopeViewCacheOptions {}
@@ -382,51 +405,86 @@ export class ConcordEnvelopeStore {
     });
   }
 
-  /** Emit an immediate bounded raw rumor window, then merge durable pages. */
+  /**
+   * Observe a shared live projection: rows and their coverage, published together from the same state update.
+   *
+   * `mode: "window"` emits an immediate bounded newest-rumor window, then merges durable pages; `"resident"` emits
+   * budgeted distinct rumors; `"evidence"` emits proof representatives coalesced by rumor, seal and verified source
+   * set. Readiness is `hydration`, never implied by the presence or absence of rows. Map to `rows` or `hydration` with
+   * `distinctUntilChanged()` to follow just one of them.
+   */
+  view$(
+    filters: EnvelopeFilters,
+    scope: EnvelopeScope,
+    options: EnvelopeEvidenceViewOptions,
+  ): Observable<EnvelopeEvidenceView>;
+  /** Observe a live rumor window or resident projection together with its coverage. */
+  view$(
+    filters: EnvelopeFilters,
+    scope: EnvelopeScope,
+    options: EnvelopeWindowViewOptions | EnvelopeResidentViewOptions,
+  ): Observable<EnvelopeRumorView>;
+  /** Observe a live projection whose mode is only known at runtime. */
+  view$(
+    filters: EnvelopeFilters,
+    scope: EnvelopeScope,
+    options: EnvelopeViewOptions,
+  ): Observable<EnvelopeRumorView | EnvelopeEvidenceView>;
+  view$(
+    filters: EnvelopeFilters,
+    scope: EnvelopeScope,
+    options: EnvelopeViewOptions,
+  ): Observable<EnvelopeRumorView | EnvelopeEvidenceView> {
+    return this.views.observe(filters, scope, options) as Observable<EnvelopeRumorView | EnvelopeEvidenceView>;
+  }
+
+  /** @deprecated Use `view$(filters, scope, { mode: "window", ...options })` and read `rows`. */
   window$(filters: EnvelopeFilters, scope: EnvelopeScope, options: EnvelopeWindowOptions): Observable<Rumor[]> {
-    return this.views.observe(filters, scope, options, "window", "rows") as Observable<Rumor[]>;
+    return viewRows(this.view$(filters, scope, { ...options, mode: "window" }));
   }
 
-  /** Emit budgeted distinct rumor inputs; inspect hydration before assuming they are complete. */
+  /** @deprecated Use `view$(filters, scope, { mode: "resident", ...budget })` and read `rows`. */
   resident$(filters: EnvelopeFilters, scope: EnvelopeScope, budget: EnvelopeResidentBudget): Observable<Rumor[]> {
-    return this.views.observe(filters, scope, budget, "resident", "rows") as Observable<Rumor[]>;
+    return viewRows(this.view$(filters, scope, { ...budget, mode: "resident" }));
   }
 
-  /** Emit budgeted proof representatives coalesced by rumor, seal, and verified source set. */
+  /** @deprecated Use `view$(filters, scope, { mode: "evidence", ...budget })` and read `rows`. */
   residentEvidence$(
     filters: EnvelopeFilters,
     scope: EnvelopeScope,
     budget: EnvelopeResidentBudget,
   ): Observable<Envelope[]> {
-    return this.views.observe(filters, scope, budget, "evidence", "rows") as Observable<Envelope[]>;
+    return viewRows(this.view$(filters, scope, { ...budget, mode: "evidence" }));
   }
 
-  /** Observe proof representatives and coverage from the same state update. */
+  /** @deprecated Use `view$(filters, scope, { mode: "evidence", ...budget })`. */
   residentEvidenceView$(
     filters: EnvelopeFilters,
     scope: EnvelopeScope,
     budget: EnvelopeResidentBudget,
   ): Observable<EnvelopeEvidenceView> {
-    return this.views.observe(filters, scope, budget, "evidence", "snapshot") as Observable<EnvelopeEvidenceView>;
+    return this.view$(filters, scope, { ...budget, mode: "evidence" });
   }
 
-  /** Report the status of a matching rumor window or resident projection. */
+  /** @deprecated Use `view$` with `mode: "window"` or `"resident"` and read `hydration`. */
   hydration$(
     filters: EnvelopeFilters,
     scope: EnvelopeScope,
     budget: EnvelopeResidentBudget,
   ): Observable<EnvelopeHydration> {
-    const mode = "limit" in budget ? "window" : "resident";
-    return this.views.observe(filters, scope, budget, mode, "hydration") as Observable<EnvelopeHydration>;
+    const options: EnvelopeViewOptions = "limit" in budget
+      ? { ...budget as EnvelopeWindowOptions, mode: "window" }
+      : { ...budget, mode: "resident" };
+    return viewHydration(this.view$(filters, scope, options));
   }
 
-  /** Report completeness of a matching proof projection independently of its values. */
+  /** @deprecated Use `view$(filters, scope, { mode: "evidence", ...budget })` and read `hydration`. */
   evidenceHydration$(
     filters: EnvelopeFilters,
     scope: EnvelopeScope,
     budget: EnvelopeResidentBudget,
   ): Observable<EnvelopeHydration> {
-    return this.views.observe(filters, scope, budget, "evidence", "hydration") as Observable<EnvelopeHydration>;
+    return viewHydration(this.view$(filters, scope, { ...budget, mode: "evidence" }));
   }
 
   /** Close admission, release reactive projections and cancel reads without closing the injected adapter. */
@@ -554,7 +612,33 @@ export class ConcordEnvelopePartition {
     return this.store.takeBack(this.scope(scope), page, options);
   }
 
-  /** Observe a bounded newest rumor window. */
+  /** Observe a live projection in this generation; see {@link ConcordEnvelopeStore.view$}. */
+  view$(
+    filters: EnvelopeFilters,
+    options: EnvelopeEvidenceViewOptions,
+    scope?: PartitionEnvelopeScope,
+  ): Observable<EnvelopeEvidenceView>;
+  /** Observe a live rumor window or resident projection in this generation. */
+  view$(
+    filters: EnvelopeFilters,
+    options: EnvelopeWindowViewOptions | EnvelopeResidentViewOptions,
+    scope?: PartitionEnvelopeScope,
+  ): Observable<EnvelopeRumorView>;
+  /** Observe a live projection in this generation whose mode is only known at runtime. */
+  view$(
+    filters: EnvelopeFilters,
+    options: EnvelopeViewOptions,
+    scope?: PartitionEnvelopeScope,
+  ): Observable<EnvelopeRumorView | EnvelopeEvidenceView>;
+  view$(
+    filters: EnvelopeFilters,
+    options: EnvelopeViewOptions,
+    scope?: PartitionEnvelopeScope,
+  ): Observable<EnvelopeRumorView | EnvelopeEvidenceView> {
+    return this.store.view$(filters, this.scope(scope), options);
+  }
+
+  /** @deprecated Use `view$(filters, { mode: "window", ...options })` and read `rows`. */
   window$(
     filters: EnvelopeFilters,
     options: EnvelopeWindowOptions,
@@ -563,7 +647,7 @@ export class ConcordEnvelopePartition {
     return this.store.window$(filters, this.scope(scope), options);
   }
 
-  /** Observe distinctly budgeted rumor inputs. */
+  /** @deprecated Use `view$(filters, { mode: "resident", ...budget })` and read `rows`. */
   resident$(
     filters: EnvelopeFilters,
     budget: EnvelopeResidentBudget,
@@ -572,7 +656,7 @@ export class ConcordEnvelopePartition {
     return this.store.resident$(filters, this.scope(scope), budget);
   }
 
-  /** Observe bounded proof representatives with original seals and exact source sets. */
+  /** @deprecated Use `view$(filters, { mode: "evidence", ...budget })` and read `rows`. */
   residentEvidence$(
     filters: EnvelopeFilters,
     budget: EnvelopeResidentBudget,
@@ -581,7 +665,7 @@ export class ConcordEnvelopePartition {
     return this.store.residentEvidence$(filters, this.scope(scope), budget);
   }
 
-  /** Observe evidence and hydration atomically in this generation. */
+  /** @deprecated Use `view$(filters, { mode: "evidence", ...budget })`. */
   residentEvidenceView$(
     filters: EnvelopeFilters,
     budget: EnvelopeResidentBudget,
@@ -590,7 +674,7 @@ export class ConcordEnvelopePartition {
     return this.store.residentEvidenceView$(filters, this.scope(scope), budget);
   }
 
-  /** Observe coverage for a matching window or resident rumor query. */
+  /** @deprecated Use `view$` with `mode: "window"` or `"resident"` and read `hydration`. */
   hydration$(
     filters: EnvelopeFilters,
     budget: EnvelopeResidentBudget,
@@ -599,7 +683,7 @@ export class ConcordEnvelopePartition {
     return this.store.hydration$(filters, this.scope(scope), budget);
   }
 
-  /** Observe completeness for a matching proof query. */
+  /** @deprecated Use `view$(filters, { mode: "evidence", ...budget })` and read `hydration`. */
   evidenceHydration$(
     filters: EnvelopeFilters,
     budget: EnvelopeResidentBudget,
