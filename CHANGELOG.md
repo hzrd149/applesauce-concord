@@ -4,6 +4,9 @@
 
 ### Added
 
+- Envelope database `changes$` events carry `additive: true` when a change can only add evidence (a new arrival, a
+  relay-only observation, or a first judgment of a row never admitted as history), so readers can keep results that
+  overlapped it.
 - `createGenesisAnchorTracker()` checks Control Plane events for the genesis anchor one at a time, so a streaming read
   can stop at the first anchor.
 - Communities using Roles v2 support rank keys, channel and category permissions, sealed decisions, and restricted
@@ -87,8 +90,7 @@
 
 ### Fixed
 
-- Channel timelines (`timeline$`, `timelineWindow$`, `messages$`) keep emitting while new messages arrive continuously,
-  and envelope `changes$` events mark such arrivals with `additive: true`.
+- Channel timelines (`timeline$`, `timelineWindow$`, `messages$`) keep emitting while new messages arrive continuously.
 - Channel timelines (`timelineWindow$`, `messages$`) show retained messages much sooner after a community starts or
   catches up.
 - Communities no longer report `storage-cleanup` diagnostics for membership-history reads cut short by their own

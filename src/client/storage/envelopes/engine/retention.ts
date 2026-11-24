@@ -307,10 +307,13 @@ async function updateTakeBack(
   if (updates?.length) await bump(tx, state, true);
 }
 
-/** Whether any source of a row was admitted as history or as a retained effect a reader may already have shown. */
+/**
+ * Whether a row is or ever was admitted as history (including via a since-held source), or retained as an effect a
+ * reader may already have shown; a later judgment of such a row may withdraw what a reader returned.
+ */
 function admittedHistory(projection: EnvelopeProjection): boolean {
-  return projection.disposition === "history" ||
-    !!projection.sourceAdmissions?.some(({ disposition, effectOnly }) =>
-      disposition === "history" || effectOnly !== undefined
+  return projection.disposition === "history" || projection.admittedHistory === true ||
+    !!projection.sourceAdmissions?.some(({ disposition, admittedHistory, effectOnly }) =>
+      disposition === "history" || admittedHistory === true || effectOnly !== undefined
     );
 }
