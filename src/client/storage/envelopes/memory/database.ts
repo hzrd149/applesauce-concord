@@ -197,7 +197,14 @@ export class MemoryEnvelopeDatabase extends EnvelopeDatabaseBase {
   /** Memory data does not survive a process/factory restart. */
   readonly volatile: boolean = true;
 
-  /** Allocate a new database, or use the same factory to share data across handles. */
+  /**
+   * Allocate a new database, or use the same factory to share data across handles.
+   *
+   * @param accountPubkey The account this handle belongs to.
+   * @param communityId The community this handle stores.
+   * @param state Backing data shared by handles of the same community; a fresh, empty state by default.
+   * @param options `retention` caps the database's envelope retention; the defaults apply when omitted.
+   */
   constructor(
     accountPubkey = "",
     communityId = "",

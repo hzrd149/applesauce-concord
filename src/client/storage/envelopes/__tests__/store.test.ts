@@ -68,6 +68,36 @@ describe("ConcordEnvelopeStore", () => {
     }
   });
 
+  it("gives each view$ subscriber its own rows array", async () => {
+    const db = new MemoryEnvelopeDatabase();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("channels");
+    const first: Rumor[][] = [];
+    const second: Rumor[][] = [];
+    const view$ = partition.view$({}, { ...budget, mode: "window" });
+    const subs = [
+      view$.subscribe(({ rows }) => first.push(rows)),
+      view$.subscribe(({ rows }) => second.push(rows)),
+    ];
+    try {
+      expect((await partition.add(fixture("channels", 1))).status).toBe("durable");
+      await firstValueFrom(view$.pipe(filter(({ rows }) => rows.length === 1)));
+      await firstValueFrom(
+        view$.pipe(filter(() => first.at(-1)?.length === 1 && second.at(-1)?.length === 1)),
+      );
+      expect(first.at(-1)!.map(({ id }) => id)).toEqual(second.at(-1)!.map(({ id }) => id));
+      expect(first.at(-1)).not.toBe(second.at(-1));
+      // A subscriber mutating its array cannot change what the other one sees.
+      first.at(-1)!.length = 0;
+      expect(second.at(-1)).toHaveLength(1);
+    } finally {
+      for (const sub of subs) sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
   it("emits pending evidence while hydration waits, then removes it on known failure", async () => {
     const readArrived = gate();
     const resumeRead = gate();

@@ -240,8 +240,9 @@ await store.drain();
 await database.close();
 ```
 
-To read a store directly, subscribe to `partition.view$(filters, { mode, maxRows, maxBytes })`: it emits bounded rows
-together with their `hydration`, and only `hydration.status === "ready"` means the rows are complete.
+To read a store directly, subscribe to `partition.view$(filters, { mode: "window", limit, maxRows, maxBytes })` (the
+newest `limit` rumors) or `{ mode: "resident", maxRows, maxBytes }`: it emits bounded rows together with their
+`hydration`, and only `hydration.status === "ready"` means the rows are complete.
 
 ### When history is deleted
 
