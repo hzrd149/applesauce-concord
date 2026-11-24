@@ -2,77 +2,63 @@
 
 ## Unreleased
 
-### Added
-
-- Envelope database `changes$` events carry `additive: true` when a change can only add evidence (a new arrival, a
-  relay-only observation, or a first judgment of a row never admitted as history), so readers can keep results that
-  overlapped it.
-- `Envelopes.ConcordEnvelopeStore.view$` and `ConcordEnvelopePartition.view$` take a `mode` (`"window"`, `"resident"` or
-  `"evidence"`) and emit rows and their `hydration` together, replacing the now-deprecated `window$`, `resident$`,
-  `residentEvidence$`, `residentEvidenceView$`, `hydration$` and `evidenceHydration$`.
-- The memory, IndexedDB and SQLite envelope factories and `Envelopes.createEnvelopeDatabase` accept a `retention` option
-  overriding some of the held-message caps in `Envelopes.DEFAULT_RETENTION_POLICY` (per community, channel and author),
-  rejecting values that are not positive whole numbers.
-- `createGenesisAnchorTracker()` checks Control Plane events for the genesis anchor one at a time, so a streaming read
-  can stop at the first anchor.
-- Communities using Roles v2 support rank keys, channel and category permissions, sealed decisions, and restricted
-  posting with writer certificates.
-- Community `syncCoverage$` includes ingestion counts separating confirmed channel retention, rejected inputs, duplicate
-  wraps and routing failures.
-- Client and engine `historySync` options default to background message backfill with an `"off"` opt-out, while
-  community `syncCoverage$` reports per-author data-plane outcomes after storage writes settle, independently of live
-  readiness.
-- Community and private-channel `drain()` let apps await admitted writes after disposal before deleting external
-  database partitions.
-- `community.view$` emits material and derived state together, while `usable$` and `authoritative$` distinguish current
-  reads from settled authority.
-- `Envelopes` provides account-scoped memory, IndexedDB and SQLite factories for storing verified community evidence.
-- `Envelopes.createEnvelopeDatabase(backend, identity)` builds a full message database on your own storage engine, which
-  only implements the small `Backend`/`Transaction` table interface over the frozen `envelopeTableSchema` (versioned by
-  `ENVELOPE_SCHEMA_VERSION`) instead of all of `ConcordEnvelopeDatabase`.
-- `shouldAdoptRotation(existing, candidate)` in `/helpers` reports whether a rekey latch should take a candidate key,
-  the same down-only rule the client applies to root and channel rotations.
-- `ConcordChannel.ephemeral$` receives verified typing and voice signals without retaining them in history.
-- `ConcordPrivateChannelOptions.rotationDiagnostics` accepts any object with `next`, not only a `Subject`.
-- `ConcordCommunity.removed$` emits once when a Refounding excluded the user and the engine shut itself down, replacing
-  the now-deprecated `onRemoved` option (whose `false` result still keeps local data).
-
 ### Breaking Changes
 
-- Client `communities$`, `phase$`, `directInvites$` and `communityListDirty$` and community `phase$`, `epoch$`, `error$`
-  and `syncCoverage$` are now read-only `ValueStream`s (an `Observable` with `.value`) instead of writable
-  `BehaviorSubject`s, so code that called `.next()` on them must stop; subscribing and `.value` work as before.
-- The exported `SyncRead` type now requires a `signal: AbortSignal` instead of the `alive` and `onCancel` callbacks, and
-  `SyncCancellation` gains an optional `signal` beside its now-deprecated callbacks.
-- Community `phase$` no longer emits `"live"` a second time when authority settles after reads are already live; watch
-  `authoritative$` or `can$()` for that moment.
+- Client `communities$`, `phase$`, `directInvites$` and `communityListDirty$`, community `phase$`, `epoch$`, `error$`
+  and `syncCoverage$`, and private-channel `phase$` and `epoch$` are now read-only `ValueStream`s (an `Observable` with
+  `.value`) instead of `BehaviorSubject`s, so stop calling `.next()` on them; subscribing and `.value` work as before.
+- Community and private-channel `start()` and `"live"` now mean usable current reads rather than complete relay
+  coverage, and community `phase$` no longer emits `"live"` a second time when authority settles, so watch
+  `syncCoverage$` for coverage and `authoritative$` or `can$()` for settled permissions.
 - Control edition APIs now use `EditionVersion`: safe counters remain numbers and larger counters are exact decimal
   strings, so use `BigInt(version)` for arithmetic across the full range.
 - `Role` now covers both legacy positions and Roles v2 rank keys; narrow the role before reading `position` or `scope`,
   and publish Roles v2 Control edits through `community.admin` rather than `publishToPlane`.
-- Community and private-channel `start()` and `"live"` signal usable current reads, not complete relay coverage; use
-  coverage and permission observations separately.
 - Replace `databaseFactory` and raw plane stores with `envelopeDatabaseFactory` and the channel timeline APIs.
 - Use `community.admin` and `community.messaging` or channel handles instead of flat administration and messaging
   aliases.
 - Move community pin queries, pin updates and private-channel leave calls to `channel.getPins()`,
   `channel.observePins()`, `channel.pinList()`, `channel.setPins()` and `channel.leave()`.
+- `community.state$` is read-only; update community data through the administration, messaging and channel APIs.
+- `community.receiveChannelKeys()` now resolves asynchronously, after the new keys are durable.
 - After a community fork correction, inherited private keys remain readable but writes require a locally created or
   verified current-branch rekey capability, whose authorization is preserved in account storage.
-- `community.receiveChannelKeys()` now resolves asynchronously, after the new keys are durable.
-- `community.state$` is read-only; update community data through the administration, messaging and channel APIs.
-- Standalone `ConcordPrivateChannel` takes a scoped envelope partition and a durable removal callback instead of a raw
-  rumor store.
-- `ConcordPrivateChannelOptions` takes community material and rotation, removal, vac, metadata and moderation authority
-  as one `authority` value stream (a `BehaviorSubject<PrivateChannelAuthority>` works; its `canModerate` is the exported
-  `ModerationAuthority` type) instead of the `material`, `authorityMaterial`, `isAuthorized`, `canRemoveSelf`,
-  `verifyVac`, `canManageMetadata`, `canModerate` and `authorityChanges` options.
-- Private channels announce stored inputs on `admission$` instead of the removed `onChannelInput` and
-  `onDurableChannelEnvelope` options, and the unused `onRemoved` and `writerChat.onWriterVisibilityChanged` options are
-  gone (watch `phase$` for `"removed"`).
-- Private channels commit key changes only through `commitKeyChange`: `prepareKeyChange` is removed and `onKeyChange` is
-  deprecated, still honoured as a persist-then-install commit.
-- `ConcordPrivateChannel` `phase$` and `epoch$` are now read-only `ValueStream`s instead of writable `BehaviorSubject`s.
+- Standalone `ConcordPrivateChannel` now takes a scoped envelope `partition` and a `commitRemoval` callback instead of a
+  rumor store, one `authority` value stream (`PrivateChannelAuthority`) instead of the separate `material`,
+  `isAuthorized`, `canRemoveSelf`, `verifyVac`, `canManageMetadata`, `canModerate` and `authorityChanges` options, and
+  `commitKeyChange` instead of the removed `prepareKeyChange` (`onKeyChange` still works but is deprecated).
+- Private channels announce stored messages on `admission$` instead of the removed `onChannelInput` option, and the
+  unused `onRemoved` option is gone (watch `phase$` for `"removed"`).
+
+### Added
+
+- `Envelopes` provides account-scoped memory, IndexedDB and SQLite message databases for `envelopeDatabaseFactory`, and
+  `Envelopes.createEnvelopeDatabase()` builds one on your own storage engine, which then only implements the small
+  `Backend`/`Transaction` table interface.
+- Envelope database factories and `MemoryEnvelopeDatabase` accept a `retention` option that changes the held-message
+  limits in `Envelopes.DEFAULT_RETENTION_POLICY` per community, channel and author.
+- Envelope stores and partitions read stored rows through `view$`, which emits the rows and their loading progress
+  together in `"window"`, `"resident"` or `"evidence"` mode (the separate `window$`, `resident$` and `hydration$`-style
+  readers remain only as deprecated aliases).
+- Envelope database `changes$` events carry `additive: true` when a change can only add rows, so readers can keep
+  results computed while it happened.
+- `community.view$` emits material and derived state together, while `usable$` and `authoritative$` distinguish current
+  reads from settled authority.
+- `ConcordCommunity.removed$` emits once when a Refounding excluded the user and the community shut itself down,
+  replacing the now-deprecated `onRemoved` option (whose `false` result still keeps local data).
+- Community and private-channel `drain()` let apps await admitted writes after disposal before deleting external
+  database partitions.
+- Communities using Roles v2 support rank keys, channel and category permissions, sealed decisions, and restricted
+  posting with writer certificates.
+- `ConcordChannel.ephemeral$` receives verified typing and voice signals without retaining them in history.
+- Client and engine `historySync` options default to background message backfill with an `"off"` opt-out.
+- Community `syncCoverage$` reports per-author message outcomes once storage writes settle, plus ingestion counts
+  separating retained, rejected and duplicate messages and routing failures.
+- `createGenesisAnchorTracker()` checks Control Plane events for the genesis anchor one at a time, so a streaming read
+  can stop at the first anchor.
+- `shouldAdoptRotation(existing, candidate)` in `/helpers` reports whether a rekey should replace the held key, using
+  the same rule the client applies to root and channel rotations.
+- `ConcordPrivateChannelOptions.rotationDiagnostics` accepts any object with `next`, not only a `Subject`.
 
 ### Changed
 
@@ -82,59 +68,60 @@
   available history from the oldest snapshot without delaying current reads.
 - Making a private channel public keeps its existing holders' private-era message history without retaining private
   posting keys.
-- Manual `SyncContext` and `ChannelSyncContext` values are now composed from the exported `SyncTransport`,
-  `SyncCancellation`, `PlaneIngress` and `EpochWalkInputs` parts, type `signers` as the narrower `SyncSigners` (only
-  `get`, `register` and `onAuthRequired`, so read `addSecretKey` from your own `StreamSigners`) and answer relay AUTH
-  through `signers.onAuthRequired`, making their `onAuthRequired` field optional and deprecated.
-- `syncAuthors`, `syncEpoch`, `syncEpochs` and `syncChannelEpochs` take cancellation as an `AbortSignal` in the
-  context's new `signal` field, deprecating `alive` and `onCancel` (still honoured).
-- Community `diagnostics$` completes after `dispose()` only once a leave's or removal's local-data cleanup and the work
-  it already accepted (publications, writer deliveries, hydration; at most about 10 seconds) have settled, so their
-  failures still arrive there, and the `onDiagnostic` option is deprecated in favour of subscribing to it.
-- `ConcordClient` subscribes to its `extraRelays` source once and shares it with its invite manager and every community
-  it runs, so a community joined after an emission starts from the latest extras instead of waiting for the next one.
+- Manual `SyncContext` and `ChannelSyncContext` values are built from the exported `SyncTransport`, `SyncCancellation`,
+  `PlaneIngress` and `EpochWalkInputs` parts, cancel through an `AbortSignal` in `signal` (deprecating `alive` and
+  `onCancel`), and answer relay AUTH through `signers.onAuthRequired`, whose narrower `SyncSigners` type omits
+  `addSecretKey` (the separate `onAuthRequired` field is deprecated).
+- Community `diagnostics$` now stays open after `dispose()` until a leave's or removal's local-data cleanup and already
+  accepted work have settled, so late failures still arrive there, and the `onDiagnostic` option is deprecated in favour
+  of subscribing.
 
 ### Fixed
 
-- Channel timelines (`timeline$`, `timelineWindow$`, `messages$`) keep emitting while new messages arrive continuously.
-- Channel timelines (`timelineWindow$`, `messages$`) show retained messages much sooner after a community starts or
-  catches up.
+- Channel timelines (`timeline$`, `timelineWindow$`, `messages$`) keep emitting while new messages arrive continuously
+  and show retained messages much sooner after a community starts or catches up.
+- Open channel `messages$` and chat timeline models no longer recompute every second; they re-check only when a held
+  message or Edit expires, and edits and deletions are matched per message without rescanning the whole history.
+- Channel `messages$` and `lastMessage$` suppress equivalent updates while preserving message, edit and visibility
+  changes.
+- Channel `pins$` no longer recomputes on every ordinary chat message, and community startup no longer reads the whole
+  cached Control history to restore verified floors.
+- Automatic Pin List upkeep no longer drops or rewrites a pin based on channel messages that a newly accepted rotation
+  has retired, and no longer stalls on a channel whose pins could not be verified once such a retirement happens.
+- A community joined into a running `ConcordClient` starts from the latest `extraRelays` value instead of waiting for
+  the next emission.
+- Leaving or being removed from a community runs the same local-data cleanup whether it runs inside `ConcordClient` or
+  standalone, attempting every stored key and reporting all failures together.
 - Communities no longer report `storage-cleanup` diagnostics for membership-history reads cut short by their own
   disposal.
-- Automatic Pin List upkeep no longer drops or rewrites a pin from channel evidence whose source a newly accepted
-  rotation cutoff has retired, including an upkeep edition that was already being signed.
+- Community startup, history checks and channel access reuse derived keys instead of recomputing them, shortening
+  startup for communities with many channels or long histories.
+- Cold community startup rebuilds long retained Control histories faster while continuing to process live updates.
+- Community startup serves verified current state and follows an owner-signed successor without waiting for silent
+  relays to finish.
+- Joining a new community settles root authentication on the first genesis anchor instead of waiting for every relay,
+  and client `start()` runs the legacy Community List import and Invite List reads beside the fragment read rather than
+  one after another.
+- Community authority checks, history sync and the Direct Invite inbox no longer re-verify and re-decrypt the same gift
+  wraps on every pass, and a burst of Community List fragment arrivals is unlocked and adopted once.
+- Community rekey checks reuse successful signer decryptions within the client session without reusing authority
+  decisions.
+- IndexedDB rumor databases and retained channel stores now load only the newest rows a limited query needs, and
+  addressable lookups read one coordinate instead of every version from that author.
 - Owner-authorized root rotations can advance from one decryptable delivery chunk while removal still requires a
   complete proof, and unresolved delegated rotations remain recoverable with message history disabled.
 - Required-ack publication throws `PublishedLocalEchoError` when a relay accepted the event but local retention did not
   settle, so apps can distinguish it from relay refusal.
 - Community membership observations retain accepted historical activity until a complete successor snapshot omits it,
   without counting readable messages from a losing branch.
-- Cold community startup rebuilds long retained Control histories faster while continuing to process live updates.
-- Open channel `messages$` and chat timeline models no longer recompute every second; they re-check only when a held
-  message or Edit expires, and edits and deletions are matched per message without rescanning the whole history.
-- Joining a new community settles root authentication on the first genesis anchor instead of waiting for every relay,
-  and client `start()` runs the legacy Community List import and Invite List reads beside the fragment read rather than
-  one after another.
-- Community authority checks, history sync and the Direct Invite inbox no longer re-verify and re-decrypt the same gift
-  wraps on every pass, and a burst of Community List fragment arrivals is unlocked and adopted once.
-- IndexedDB rumor databases and retained channel stores now load only the newest rows a limited query needs, and
-  addressable lookups read one coordinate instead of every version from that author.
 - Private channel grant delivery keeps a member's inbox relays found within the lookup window instead of falling back to
   the community relays when another relay stays silent.
-- Channel `pins$` no longer recomputes on every ordinary chat message, and community startup no longer reads the whole
-  cached Control history to restore verified floors.
 - Public and private channel history no longer applies permanent writer take-backs from provisional startup state.
 - Rotated communities keep Control caches separate across forks so stale permissions do not carry onto the winning
   branch.
-- Community startup serves verified current state and follows an owner-signed successor without waiting for silent
-  relays to finish.
 - Verified stream events remain readable when their signed rumor omits its ID.
 - `admin.refound()` recognizes its own received rotation and resumes pending publication without mistaking that progress
   for a competing state change.
-- Community rekey checks reuse successful signer decryptions within the client session without reusing authority
-  decisions.
-- Channel `messages$` and `lastMessage$` suppress equivalent updates while preserving message, edit and visibility
-  changes.
 - Background history can recover messages from channels that were public in a held epoch without changing the current
   channel list or delaying readiness.
 - Cached channel messages preserve their verified source across restarts so messages dated after that source's
