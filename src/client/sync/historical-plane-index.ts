@@ -2,8 +2,8 @@
 // accepted retirement and conversion bounds, and the channel cutoffs reconstructed from held roots. Every function
 // reads only the committed material and Control state it is given.
 import { canonicalJson } from "../../helpers/community-list.ts";
-import { controlKeyFor, type GroupKey } from "../../helpers/crypto.ts";
-import { deriveChannelKeys, deriveConcordKeys, type PlaneInfo } from "../../helpers/keys.ts";
+import type { GroupKey } from "../../helpers/crypto.ts";
+import { controlPkFor, deriveChannelKeys, deriveConcordKeys, type PlaneInfo } from "../../helpers/keys.ts";
 import type { CommunityState, JoinMaterial } from "../../types.ts";
 import { archiveChannelPlane, archiveCoordinate, archiveMaterial } from "./historical.ts";
 import { historyDigest } from "./history-proof.ts";
@@ -41,7 +41,7 @@ export function retiredPublicRoots(material: JoinMaterial): HeldRoot[] {
   const retired: HeldRoot[] = [];
   for (const group of groups.values()) {
     try {
-      const pairs = new Set(group.map((root) => controlKeyFor(archiveMaterial(material, root)).pk));
+      const pairs = new Set(group.map((root) => controlPkFor(archiveMaterial(material, root))));
       if (pairs.size === 1) retired.push(...group.filter((root) => Number.isSafeInteger(root.retired_at)));
     } catch { /* A malformed/conflicting pair cannot tighten an irreversible fence. */ }
   }

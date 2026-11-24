@@ -1,7 +1,7 @@
 import { BehaviorSubject, type Observable } from "rxjs";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { CONTROL_KIND } from "../../helpers/control.ts";
-import { channelGroupKey, controlKeyFor } from "../../helpers/crypto.ts";
+import { channelGroupKey } from "../../helpers/crypto.ts";
 import { isRumorExpired } from "../../helpers/expiration.ts";
 import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_CHUNK, SNAPSHOT_KIND } from "../../helpers/guestbook.ts";
 import { vacVerifier } from "../../helpers/permissions.ts";
@@ -16,7 +16,7 @@ import {
 import { decodedFromEnvelope, sourceKey } from "../storage/envelopes/evidence.ts";
 import { valueBytes } from "../storage/envelopes/query.ts";
 import type { ConcordEnvelopePartition, PartitionEnvelopeScope } from "../storage/envelopes/store.ts";
-import { controlPairScope } from "../../helpers/keys.ts";
+import { controlPairScope, controlPkFor } from "../../helpers/keys.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import { CHANNELS_PARTITION, guestbookPartition } from "../storage/envelopes/partitions.ts";
 
@@ -29,7 +29,7 @@ export function membershipActivityEligibility(
   visible: (row: StoredEnvelope, source: EnvelopeSource) => boolean,
 ): NonNullable<MembershipAuthority["activityEligible"]> {
   const roots = new Map(lineage.map((entry) => [entry.root_epoch, hexToBytes(entry.community_root)]));
-  const pairs = new Map(lineage.map((entry) => [entry.root_epoch, [controlPairScope(entry), controlKeyFor(entry).pk]]));
+  const pairs = new Map(lineage.map((entry) => [entry.root_epoch, [controlPairScope(entry), controlPkFor(entry)]]));
   const publicReads = new Map<string, string>();
   return (row) => {
     const id = row.plane.channelId;

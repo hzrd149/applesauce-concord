@@ -1,7 +1,7 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { channelRekeyGroupKey, controlKeyFor } from "../../../helpers/crypto.ts";
-import { controlPairScope, deriveChannelKeys, type PlaneInfo } from "../../../helpers/keys.ts";
+import { channelRekeyGroupKey } from "../../../helpers/crypto.ts";
+import { controlPairScope, controlPkFor, deriveChannelKeys, type PlaneInfo } from "../../../helpers/keys.ts";
 import type { ChannelKey, JoinMaterial } from "../../../types.ts";
 import type { EnvelopeSource } from "../../storage/envelopes/database.ts";
 import { archiveMaterial } from "../../sync/historical.ts";
@@ -64,7 +64,7 @@ export function envelopeSources(
   return roots.map((root): EnvelopeSource => ({
     rootId: controlPairScope(root),
     rootEpoch: root.root_epoch,
-    controlAddress: controlKeyFor(root).pk,
+    controlAddress: controlPkFor(root),
     ...(info.type === "channel"
       ? {
         readAddress: info.readAddress ?? wrap.pubkey,

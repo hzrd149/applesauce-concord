@@ -45,6 +45,7 @@ import {
   channelEpochOf,
   type ConcordKeys,
   controlPairScope,
+  controlPkFor,
   deriveBaseKeys,
   deriveChannelKeys,
   deriveConcordKeys,
@@ -2799,7 +2800,7 @@ export class ConcordCommunity {
       sources.set(rootId, {
         rootId,
         rootEpoch: candidate.root_epoch,
-        controlAddress: controlKeyFor(candidate).pk,
+        controlAddress: controlPkFor(candidate),
         branch: rootId,
         readAddress: coordinate,
         readEpoch: plane.type === "control" ? undefined : decoded.readSource?.epoch ?? plane.epoch,

@@ -1909,7 +1909,8 @@ function memoizeControlPair(
  * of once per call. Like {@link createControlPairScope} it is keyed by a SHA-256 digest of every input (archive
  * coordinates are rebuilt per read, so object identity cannot key it) and holds only the public address, evicts the
  * least recently used pair beyond `capacity`, and never caches a rejected pair. `addresses` lets a caller own (and
- * inspect) the cache.
+ * inspect) the cache. Never pass the map given to {@link createControlPairScope}: both key by the same pair digest, so
+ * a shared map would return a scope as an address (or the reverse); separate caches are what prevent that collision.
  */
 export function createControlPk(
   controlPk: (material: ControlKeyMaterial) => string = (material) => controlKeyFor(material).pk,

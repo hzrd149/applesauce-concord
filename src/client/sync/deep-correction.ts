@@ -3,8 +3,14 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
 import { isDissolution } from "../../helpers/control.ts";
-import { controlKeyFor, epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
-import { classifyRotationAuthority, type ConcordKeys, deriveConcordKeys, readRekey } from "../../helpers/keys.ts";
+import { epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
+import {
+  classifyRotationAuthority,
+  type ConcordKeys,
+  controlPkFor,
+  deriveConcordKeys,
+  readRekey,
+} from "../../helpers/keys.ts";
 import { refoundAuthority, vacVerifier } from "../../helpers/permissions.ts";
 import { groupRotations, parseRekeyResult, rekeyLocator, ROOT_SCOPE_HEX } from "../../helpers/rekey.ts";
 import { type CommunityState, type DecodedEvent, type JoinMaterial, PERM } from "../../types.ts";
@@ -56,7 +62,7 @@ function pair(material: JoinMaterial): string | undefined {
       material.root_epoch,
       material.community_root,
       material.control_pk,
-      controlKeyFor(material).pk,
+      controlPkFor(material),
     ]);
   } catch {
     // Malformed records must not supply an authority coordinate.
