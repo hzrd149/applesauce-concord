@@ -1,10 +1,10 @@
 import type { ConcordSQLiteDatabase } from "../../drafts/sqlite/store.ts";
 import type { ConcordEnvelopeDatabaseFactory, EnvelopeDatabaseIdentity } from "../database.ts";
-import { EnvelopeDatabaseBase } from "../implementation.ts";
+import { EnvelopeDatabaseBase, type EnvelopeRetentionOptions, resolveRetentionPolicy } from "../implementation.ts";
 import { SqliteEnvelopeBackend } from "./backend.ts";
 
 /** SQLite envelope database settings. */
-export interface ConcordSQLiteEnvelopeOptions {
+export interface ConcordSQLiteEnvelopeOptions extends EnvelopeRetentionOptions {
   /** SQL table name prefix; defaults to `concord_`. */
   tablePrefix?: string;
 }
@@ -44,6 +44,7 @@ export class SqliteEnvelopeDatabase extends EnvelopeDatabaseBase {
         options.tablePrefix ?? "concord_",
       ),
       scope,
+      options.retention,
     );
   }
 }
@@ -54,10 +55,11 @@ export function createSqliteEnvelopeDatabaseFactory(
   options: ConcordSQLiteEnvelopeOptions = {},
 ): ConcordEnvelopeDatabaseFactory {
   const { tablePrefix } = options;
+  const retention = resolveRetentionPolicy(options.retention);
   return (accountPubkey, communityId) =>
     new SqliteEnvelopeDatabase(
       () => open(accountPubkey, communityId),
       { accountPubkey, communityId },
-      { tablePrefix },
+      { tablePrefix, retention },
     );
 }

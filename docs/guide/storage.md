@@ -174,6 +174,10 @@ const envelopeDatabaseFactory = Envelopes.createSqliteEnvelopeDatabaseFactory(
 With SQLite, supply a dedicated connection and close it after the adapter has closed. With memory, reuse one
 `createMemoryEnvelopeDatabaseFactory()` instance to share data across opens in the same process.
 
+Each factory, and `createEnvelopeDatabase`, also takes a `retention` option to change how many not-yet-visible messages
+are held per community, channel and author, for example `{ retention: { authorMaxCount: 20 } }`; omitted caps keep
+`Envelopes.DEFAULT_RETENTION_POLICY`.
+
 ### Custom storage engines
 
 To store messages somewhere else, implement a `Backend`: a handful of indexed tables (`Envelopes.envelopeTableSchema`)

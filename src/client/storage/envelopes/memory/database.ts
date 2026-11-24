@@ -1,7 +1,7 @@
 import { Observable, Subject } from "rxjs";
 import { type Backend, compareKey, type Key, type Rows, schema, type Table, type Transaction } from "../backend.ts";
 import type { ConcordEnvelopeDatabaseFactory, EnvelopeChange, EnvelopeDatabaseIdentity } from "../database.ts";
-import { EnvelopeDatabaseBase } from "../implementation.ts";
+import { EnvelopeDatabaseBase, type EnvelopeRetentionOptions, resolveRetentionPolicy } from "../implementation.ts";
 
 type Row = Rows[Table];
 type Entry = { key: Key; id: string };
@@ -198,19 +198,27 @@ export class MemoryEnvelopeDatabase extends EnvelopeDatabaseBase {
   readonly volatile: boolean = true;
 
   /** Allocate a new database, or use the same factory to share data across handles. */
-  constructor(accountPubkey = "", communityId = "", state: MemoryState = new MemoryState()) {
+  constructor(
+    accountPubkey = "",
+    communityId = "",
+    state: MemoryState = new MemoryState(),
+    options: EnvelopeRetentionOptions = {},
+  ) {
     const identity: EnvelopeDatabaseIdentity = { accountPubkey, communityId };
-    super(new MemoryBackend(state), identity);
+    super(new MemoryBackend(state), identity, options.retention);
   }
 }
 
 /** Each factory owns isolated memory data and leases; every invocation returns an owned handle. */
-export function createMemoryEnvelopeDatabaseFactory(): ConcordEnvelopeDatabaseFactory {
+export function createMemoryEnvelopeDatabaseFactory(
+  options: EnvelopeRetentionOptions = {},
+): ConcordEnvelopeDatabaseFactory {
+  const retention = resolveRetentionPolicy(options.retention);
   const states = new Map<string, MemoryState>();
   return (accountPubkey, communityId) => {
     const key = JSON.stringify([accountPubkey, communityId]);
     let state = states.get(key);
     if (!state) states.set(key, state = new MemoryState());
-    return new MemoryEnvelopeDatabase(accountPubkey, communityId, state);
+    return new MemoryEnvelopeDatabase(accountPubkey, communityId, state, { retention });
   };
 }

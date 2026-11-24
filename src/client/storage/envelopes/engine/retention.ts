@@ -49,6 +49,24 @@ export const DEFAULT_RETENTION_POLICY: RetentionPolicy = Object.freeze({
   authorMaxCount: 50,
 });
 
+/** Held-message caps an app may override when creating an envelope database. */
+export interface EnvelopeRetentionOptions {
+  /** Override some or all held caps; omitted caps keep {@link DEFAULT_RETENTION_POLICY}. Each must be a positive safe integer. */
+  retention?: Partial<RetentionPolicy>;
+}
+
+/** Merge overrides over the defaults and reject caps that are not positive safe integers. */
+export function resolveRetentionPolicy(overrides: Partial<RetentionPolicy> = {}): RetentionPolicy {
+  const policy = { ...DEFAULT_RETENTION_POLICY };
+  for (const name of Object.keys(DEFAULT_RETENTION_POLICY) as (keyof RetentionPolicy)[]) {
+    const value = overrides[name];
+    if (value === undefined) continue;
+    if (!Number.isSafeInteger(value) || value < 1) throw new RangeError(`Invalid envelope retention ${name}`);
+    policy[name] = value;
+  }
+  return Object.freeze(policy);
+}
+
 /** Thrown inside a transition when holding capacity cannot be made; mapped to a `capacity` result. */
 class Capacity extends Error {}
 

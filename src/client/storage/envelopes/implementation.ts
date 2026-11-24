@@ -27,11 +27,16 @@ import type {
 import * as checkpoints from "./engine/checkpoints.ts";
 import * as lifecycle from "./engine/lifecycle.ts";
 import * as reads from "./engine/query.ts";
-import { DEFAULT_RETENTION_POLICY, type RetentionPolicy } from "./engine/retention.ts";
+import { type EnvelopeRetentionOptions, resolveRetentionPolicy, type RetentionPolicy } from "./engine/retention.ts";
 import * as retention from "./engine/retention.ts";
 import * as rows from "./engine/rows.ts";
 
-export { DEFAULT_RETENTION_POLICY, type RetentionPolicy } from "./engine/retention.ts";
+export {
+  DEFAULT_RETENTION_POLICY,
+  type EnvelopeRetentionOptions,
+  resolveRetentionPolicy,
+  type RetentionPolicy,
+} from "./engine/retention.ts";
 
 /**
  * Shared transactional behavior; native adapters implement indexed cursors and atomic commit only.
@@ -40,13 +45,15 @@ export { DEFAULT_RETENTION_POLICY, type RetentionPolicy } from "./engine/retenti
 export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
   readonly changes$: Observable<EnvelopeChange>;
   private readonly engine: lifecycle.EngineContext;
+  private readonly retention: RetentionPolicy;
 
-  /** Attach backend, owner-supplied account/community identity and the held-capacity policy. */
+  /** Attach backend, owner-supplied account/community identity and validated held-capacity overrides. */
   constructor(
     protected readonly backend: Backend,
     readonly identity: EnvelopeDatabaseIdentity | undefined = undefined,
-    private readonly retention: RetentionPolicy = DEFAULT_RETENTION_POLICY,
+    retention: Partial<RetentionPolicy> = {},
   ) {
+    this.retention = resolveRetentionPolicy(retention);
     this.changes$ = backend.changes$;
     this.engine = { backend, identity };
   }
@@ -191,14 +198,21 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
 }
 
 /** Options for {@link createEnvelopeDatabase}. */
-export interface CreateEnvelopeDatabaseOptions {
+export interface CreateEnvelopeDatabaseOptions extends EnvelopeRetentionOptions {
   /** Set when the backend loses its data on restart, as an in-memory store does. */
   volatile?: boolean;
 }
 
 class BackendEnvelopeDatabase extends EnvelopeDatabaseBase {
-  constructor(backend: Backend, identity: EnvelopeDatabaseIdentity | undefined, readonly volatile?: boolean) {
-    super(backend, identity);
+  readonly volatile?: boolean;
+
+  constructor(
+    backend: Backend,
+    identity: EnvelopeDatabaseIdentity | undefined,
+    options: CreateEnvelopeDatabaseOptions,
+  ) {
+    super(backend, identity, options.retention);
+    this.volatile = options.volatile;
   }
 }
 
@@ -223,5 +237,5 @@ export function createEnvelopeDatabase(
   identity?: EnvelopeDatabaseIdentity,
   options: CreateEnvelopeDatabaseOptions = {},
 ): ConcordEnvelopeDatabase {
-  return new BackendEnvelopeDatabase(backend, identity && { ...identity }, options.volatile);
+  return new BackendEnvelopeDatabase(backend, identity && { ...identity }, options);
 }

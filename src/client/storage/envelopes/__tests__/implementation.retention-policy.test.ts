@@ -1,6 +1,15 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { DEFAULT_RETENTION_POLICY, EnvelopeDatabaseBase, type RetentionPolicy } from "../implementation.ts";
+import type { ConcordEnvelopeDatabase } from "../database.ts";
+import {
+  createEnvelopeDatabase,
+  DEFAULT_RETENTION_POLICY,
+  EnvelopeDatabaseBase,
+  type RetentionPolicy,
+} from "../implementation.ts";
+import { createIndexedDBEnvelopeDatabaseFactory } from "../indexeddb/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../memory/database.ts";
+import { createSqliteEnvelopeDatabaseFactory } from "../sqlite/database.ts";
 import { fixture } from "./conformance.ts";
 import { naiveBackendFactory } from "./naive-backend.ts";
 
@@ -14,7 +23,43 @@ class PolicyDatabase extends EnvelopeDatabaseBase {
   }
 }
 
+/** Hold three envelopes by one author and return how many stayed held. */
+async function heldAfterThree(db: ConcordEnvelopeDatabase): Promise<number> {
+  try {
+    const lease = await db.openPartition("channel:chat");
+    const holds = Array.from({ length: 3 }, (_, i) => fixture(lease.partition, i, { ms: 10_000 + i }));
+    const held = { disposition: "held" as const, judgmentRevision: 1 };
+    const mark = holds.map(({ wrapId }) => ({ wrapId, expectedRevision: 0, projection: held }));
+    await db.transition({ put: holds, mark, nowMs: 10_000 }, lease);
+    return (await db.held(lease, { limit: 4 }, true)).rows[0].count;
+  } finally {
+    await db.close();
+  }
+}
+
 describe("EnvelopeDatabaseBase retention policy", () => {
+  it("accepts partial retention overrides through the public factories", async () => {
+    const retention = { authorMaxCount: 2 };
+    expect(await heldAfterThree(createMemoryEnvelopeDatabaseFactory({ retention })("account", "community"))).toBe(2);
+    expect(await heldAfterThree(createMemoryEnvelopeDatabaseFactory()("account", "community"))).toBe(3);
+    const backend = naiveBackendFactory()("account", "community");
+    expect(await heldAfterThree(createEnvelopeDatabase(backend, undefined, { retention }))).toBe(2);
+  });
+
+  it("rejects caps that are not positive safe integers when the factory is created", () => {
+    const open = () => Promise.reject(new Error("unused"));
+    for (const value of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      const retention = { channelMaxCount: value };
+      expect(() => createMemoryEnvelopeDatabaseFactory({ retention })).toThrow(RangeError);
+      expect(() => createIndexedDBEnvelopeDatabaseFactory({ retention })).toThrow(RangeError);
+      expect(() => createSqliteEnvelopeDatabaseFactory(open, { retention })).toThrow(RangeError);
+      expect(() => createEnvelopeDatabase(naiveBackendFactory()("a", "c"), undefined, { retention })).toThrow(
+        RangeError,
+      );
+    }
+    expect(Object.isFrozen(DEFAULT_RETENTION_POLICY)).toBe(true);
+  });
+
   it("enforces an injected per-author held cap instead of the shipped default", async () => {
     const db = new PolicyDatabase({ ...DEFAULT_RETENTION_POLICY, authorMaxCount: 2 });
     try {

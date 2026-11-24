@@ -1,9 +1,9 @@
 import type { ConcordEnvelopeDatabaseFactory } from "../database.ts";
-import { EnvelopeDatabaseBase } from "../implementation.ts";
+import { EnvelopeDatabaseBase, type EnvelopeRetentionOptions, resolveRetentionPolicy } from "../implementation.ts";
 import { IndexedDBEnvelopeBackend } from "./backend.ts";
 
-/** Namespace for browser envelope databases. */
-export interface ConcordIndexedDBEnvelopeOptions {
+/** Namespace and held caps for browser envelope databases. */
+export interface ConcordIndexedDBEnvelopeOptions extends EnvelopeRetentionOptions {
   /** Application namespace; defaults to `concord:envelopes:v1`. */
   prefix?: string;
 }
@@ -16,7 +16,7 @@ export class IndexedDBEnvelopeDatabase extends EnvelopeDatabaseBase {
     super(new IndexedDBEnvelopeBackend(`${prefix}:${JSON.stringify([accountPubkey, communityId])}`), {
       accountPubkey,
       communityId,
-    });
+    }, options.retention);
   }
 }
 
@@ -25,5 +25,7 @@ export function createIndexedDBEnvelopeDatabaseFactory(
   options: ConcordIndexedDBEnvelopeOptions = {},
 ): ConcordEnvelopeDatabaseFactory {
   const prefix = options.prefix;
-  return (accountPubkey, communityId) => new IndexedDBEnvelopeDatabase(accountPubkey, communityId, { prefix });
+  const retention = resolveRetentionPolicy(options.retention);
+  return (accountPubkey, communityId) =>
+    new IndexedDBEnvelopeDatabase(accountPubkey, communityId, { prefix, retention });
 }

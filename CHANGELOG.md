@@ -10,6 +10,9 @@
 - `Envelopes.ConcordEnvelopeStore.view$` and `ConcordEnvelopePartition.view$` take a `mode` (`"window"`, `"resident"` or
   `"evidence"`) and emit rows and their `hydration` together, replacing the now-deprecated `window$`, `resident$`,
   `residentEvidence$`, `residentEvidenceView$`, `hydration$` and `evidenceHydration$`.
+- The memory, IndexedDB and SQLite envelope factories and `Envelopes.createEnvelopeDatabase` accept a `retention` option
+  overriding some of the held-message caps in `Envelopes.DEFAULT_RETENTION_POLICY` (per community, channel and author),
+  rejecting values that are not positive whole numbers.
 - `createGenesisAnchorTracker()` checks Control Plane events for the genesis anchor one at a time, so a streaming read
   can stop at the first anchor.
 - Communities using Roles v2 support rank keys, channel and category permissions, sealed decisions, and restricted
