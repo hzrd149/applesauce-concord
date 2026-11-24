@@ -1,11 +1,10 @@
 import type { Debugger } from "applesauce-core";
-import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
 import type { PublishOptions, PublishResponse, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { type ConcordKeys, planeKeyFor, wrapForTarget, type WrapTarget } from "../../helpers/keys.ts";
 import { reportUnacknowledgedPublish, requiredPublishError, requirePublishAck } from "../invites/revocation.ts";
-import type { RoutedChannelChat } from "../channels/writer-chat.ts";
 import type { StreamSigners } from "./auth.ts";
 import { getExpirationTimestamp } from "applesauce-core/helpers/expiration";
 
@@ -17,6 +16,14 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
     reject = no;
   });
   return { promise, resolve, reject };
+}
+
+/** An outgoing draft bound to its correct signing plane; the encryption key remains the read key. */
+export interface RoutedChannelChat {
+  readonly draft: EventTemplate;
+  readonly address: string;
+  readonly signingKey: Uint8Array;
+  readonly convKey: Uint8Array;
 }
 
 /** Plain rumor input to the publisher. */

@@ -1,7 +1,36 @@
+import type { Observable } from "rxjs";
+import type { BaseKeys, ChannelPlanes } from "../../helpers/keys.ts";
 import type { CommunityState, ConcordSyncPhase, JoinMaterial } from "../../types.ts";
-import type { Authority } from "../state/authority.ts";
 import type { CommunityLifecycle } from "./community-lifecycle.ts";
 import type { ValueStream } from "./value-stream.ts";
+
+/** Material, state and read routes from one coherent community projection. */
+export interface ConcordCommunityView {
+  /** Local projection revision, not a protocol epoch or completeness claim. */
+  readonly revision: number;
+  /** Committed key material. */
+  readonly material: JoinMaterial;
+  /** Channel-independent capabilities for this material. */
+  readonly baseKeys: BaseKeys;
+  /** Current folded projection, which can be provisional. */
+  readonly state: CommunityState;
+  /** Derived read and write routes for this state and material. */
+  readonly planes: ChannelPlanes;
+}
+
+/** The accepted Control projection and its local durability, as the community's authority model publishes them. */
+export interface CommunityAuthorityView {
+  /** The latest coherent revision. */
+  readonly current: ConcordCommunityView;
+  /** {@link current} and every later revision. */
+  readonly view$: ValueStream<ConcordCommunityView>;
+  /** The folded state of {@link view$}. */
+  readonly state$: ValueStream<CommunityState>;
+  /** Whether stored authority evidence has hydrated the projection. */
+  readonly hydrated: boolean;
+  /** Fail-closed accepted authority readiness. */
+  readonly authority$: Observable<boolean>;
+}
 
 /** Read access to a community's lifecycle; only the community seals or disposes it. */
 export type CommunityLifecycleView = Pick<CommunityLifecycle, "state" | "signal" | "active" | "sealed" | "disposed">;
@@ -25,7 +54,7 @@ export interface CommunityRuntime {
   /** Committed material. */
   readonly material: ValueStream<JoinMaterial>;
   /** The accepted Control projection and its local durability. */
-  readonly authority: Pick<Authority, "current" | "view$" | "state$" | "hydrated" | "authority$">;
+  readonly authority: CommunityAuthorityView;
   /** Whether the stored terminal evidence (dissolution, private write proofs) has been checked. */
   readonly terminalProved: ValueStream<boolean>;
   /** Whether the current sync attempt is still reconciling incoming authority. */
