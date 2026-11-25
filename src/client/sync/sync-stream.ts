@@ -264,7 +264,7 @@ function runStream(
       result.cancelled = ctx.signal.aborted;
       return Promise.resolve(result);
     }
-    return new StreamRun(ctx, authors, planes, limits, mode, maxPending, maxBytes, signals).execute();
+    return new StreamRun({ ctx, authors, planes, limits, mode, maxPending, maxBytes, signals }).execute();
   } catch (error) {
     return Promise.reject(error);
   }
@@ -282,49 +282,243 @@ interface StreamAdmission {
   size: number;
 }
 
-/** The mutable state of one {@link runStream} job: admission accounting, its serialized route tail and stop/cancel. */
+/** What one {@link runStream} job is: its read, authors, planes, admission limits and signal sink. */
+interface StreamRunOptions {
+  ctx: StreamSyncContext;
+  authors: string[];
+  planes: ReadonlyMap<string, PlaneInfo>;
+  limits: StreamLimits;
+  mode: StreamMode;
+  /** Validated {@link StreamLimits.maxPending}. */
+  maxPending: number;
+  /** Validated {@link StreamLimits.maxPendingBytes}. */
+  maxBytes: number;
+  signals?: Subject<IngressSignal>;
+}
+
+/** The job controls {@link StreamAdmissions} reports into. */
+interface StreamAdmissionHost {
+  /** Whether the job stopped taking input. */
+  stopped(): boolean;
+  stop(): void;
+  cancel(): void;
+  recordTransportError(cause: unknown): void;
+  notify(event: IngressSignal): void;
+}
+
+/**
+ * A job's bounded admission: screening, authentication, deduplication and the pending count/byte budget, plus the
+ * serialized route tail every admitted write settles on.
+ */
+class StreamAdmissions {
+  private readonly ctx: StreamSyncContext;
+  private readonly planes: ReadonlyMap<string, PlaneInfo>;
+  private readonly limits: StreamLimits;
+  private readonly authority: boolean;
+  private readonly requested: Set<string>;
+  private readonly decode: ReturnType<typeof createReceiveDecoder>;
+  private readonly completed = new Set<string>();
+  private readonly pending = new Set<string>();
+  private bytes = 0;
+  private scannedBytes = 0;
+  private terminalPending = false;
+  /** Settles once every route admitted so far has settled. */
+  tail: Promise<void> = Promise.resolve();
+  // Keep failure metadata bounded too; counters retain the total.
+  /** The first route failure, if any. */
+  writeError: { cause: unknown } | undefined;
+
+  constructor(
+    private readonly opts: StreamRunOptions,
+    private readonly result: StreamBatch,
+    private readonly host: StreamAdmissionHost,
+  ) {
+    this.ctx = opts.ctx;
+    this.planes = opts.planes;
+    this.limits = opts.limits;
+    this.authority = opts.mode === "incoming";
+    this.requested = new Set(opts.authors);
+    this.decode = createReceiveDecoder(opts.limits.proof ? 8 : undefined);
+  }
+
+  /** Decode a requested author's wire under its plane, or `null`. */
+  authenticate(event: NostrEvent): { info: PlaneInfo; decoded: DecodedEvent } | null {
+    const info = this.planes.get(event.pubkey);
+    if (
+      (!BACKFILL_KINDS.includes(event.kind) && event.kind !== EPHEMERAL_GIFT_WRAP_KIND) ||
+      !this.requested.has(event.pubkey) || !info
+    ) return null;
+    const decoded = this.decode(signedWire(event), info);
+    return decoded ? { info, decoded } : null;
+  }
+
+  /** The store-adapter admission: screen, authenticate, deduplicate and bound one wire, then queue its route.
+   *  Returns the canonical wire, or `null` when it was not admitted. */
+  admit(event: NostrEvent, local: boolean): NostrEvent | null {
+    const screened = this.screen(event, local);
+    if (!screened) return null;
+    const { terminal, size } = screened;
+    const verified = this.authenticate(event);
+    if (!verified) {
+      this.result.rejected++;
+      return null;
+    }
+    const proof = this.limits.proof;
+    if (proof && !proof.select(verified.decoded)) return null;
+    this.result.decoded++;
+    // Chat wire bytes belong to the scoped envelope route, never the shared SDK
+    // cache. A verified re-sighting from another relay must reach that route.
+    const chat = verified.info.type === "channel";
+    const key = JSON.stringify([event.id, [...getSeenRelays(event) ?? []].sort()]);
+    if (this.completed.has(key) || this.pending.has(key)) {
+      this.result.duplicate++;
+      return null;
+    }
+    if (!terminal && (this.pending.size >= this.opts.maxPending || size > this.opts.maxBytes - this.bytes)) {
+      this.host.recordTransportError(
+        new SyncIngressOverflow("Sync ingress limit reached; drain and retry reconciliation"),
+      );
+      this.host.stop();
+      return null;
+    }
+    const canonical = local || chat || (proof && !proof.replay)
+      ? event
+      : addWrap(this.ctx.eventStore, signedWire(event), verified.info);
+    const accepted = canonical && this.authenticate(canonical);
+    if (!canonical || !accepted) {
+      this.result.rejected++;
+      return null;
+    }
+    this.pending.add(key);
+    if (terminal) this.terminalPending = true;
+    this.bytes += size;
+    if (this.authority) this.host.notify({ type: "admitted", info: accepted.info, event: accepted.decoded });
+    this.ctx.onRouteAdmission?.(accepted.info, accepted.decoded, event);
+    this.enqueue({ info: accepted.info, decoded: accepted.decoded, event, key, terminal, size });
+    return canonical;
+  }
+
+  /** Arrival accounting, plane and kind checks, the terminal latch and the wire and proof-scan byte budgets. */
+  private screen(event: NostrEvent, local: boolean): { terminal: boolean; size: number } | null {
+    if (this.host.stopped()) return null;
+    if (this.ctx.signal.aborted) {
+      this.host.cancel();
+      return null;
+    }
+    if (!local) this.result.arrivals++;
+    if (!local && !BACKFILL_KINDS.includes(event.kind)) {
+      this.result.rejected++;
+      return null;
+    }
+    const info = this.planes.get(event.pubkey);
+    if (!this.requested.has(event.pubkey) || !info) {
+      this.result.rejected++;
+      return null;
+    }
+    const terminal = this.authority && info.type === "dissolved";
+    if (terminal && this.terminalPending) return null;
+    const proof = this.limits.proof;
+    const maxBytes = this.opts.maxBytes;
+    const size = proofWireSize(event, proof ? Math.min(MAX_PROOF_WIRE_BYTES, maxBytes) : maxBytes);
+    if (size === undefined) {
+      // An over-budget signed input can contain relevant proof. Never imply absence.
+      this.host.recordTransportError(new SyncIngressOverflow("Sync wire byte limit reached; no complete coverage"));
+      if (!terminal) this.host.stop();
+      return null;
+    }
+    if (proof && !terminal) {
+      this.scannedBytes += size;
+      if (this.scannedBytes > (proof.maxScannedBytes ?? 16 * 1024 * 1024)) {
+        this.host.recordTransportError(
+          new SyncIngressOverflow("Proof scan byte limit reached; no complete coverage"),
+        );
+        this.host.stop();
+        return null;
+      }
+    }
+    return { terminal, size };
+  }
+
+  /** Chain an admitted route onto the serialized tail; a terminal route starts at once. */
+  private enqueue(admission: StreamAdmission): void {
+    if (admission.terminal) {
+      // CORD-02 §9: a verified owner tombstone must reach the terminal latch
+      // even while an ordinary route is waiting on its database.
+      const terminal = this.route(admission);
+      this.tail = this.tail.then(() => terminal);
+    } else this.tail = this.tail.then(() => this.route(admission));
+  }
+
+  /** Await one admitted route and account its disposition; always releases its admission. */
+  private async route({ info, decoded, event, key, terminal, size }: StreamAdmission): Promise<void> {
+    const proof = this.limits.proof;
+    try {
+      // Do not discard admitted work on cancellation: settlement is the cleanup barrier.
+      let outcome: StreamRouteOutcome | undefined;
+      // The admitted wire still carries this request's provenance even if the signed cache
+      // returned a distinct canonical object for the exact same verified event ID.
+      await this.ctx.route(info, decoded, (reported) => outcome = reported, event);
+      this.completed.add(key);
+      if (this.completed.size > this.opts.maxPending * 4) this.completed.delete(this.completed.values().next().value!);
+      this.result.retained++;
+      if (outcome === "retained") this.result.confirmedRetained++;
+      else if (outcome === "rejected") this.result.routeRejected++;
+      else {
+        this.result.unclassified++;
+        if (this.limits.requireAcknowledgment) {
+          this.writeError ??= {
+            cause: new Error("Verified synchronization route did not acknowledge its disposition"),
+          };
+          if (proof) this.host.stop();
+        }
+      }
+    } catch (error) {
+      this.result.persistenceFailed++;
+      this.writeError ??= { cause: error };
+      if (proof) this.host.stop();
+    } finally {
+      this.pending.delete(key);
+      if (terminal) this.terminalPending = false;
+      this.bytes -= size;
+    }
+  }
+}
+
+/** One {@link runStream} job: local replay, the paginated relay read, stop/cancel and the final coverage verdict. */
 class StreamRun {
+  private readonly ctx: StreamSyncContext;
+  private readonly authors: string[];
+  private readonly planes: ReadonlyMap<string, PlaneInfo>;
   private readonly authority: boolean;
   private readonly proof: StreamLimits["proof"];
   private readonly result: StreamBatch = emptyBatch();
-  private readonly requested: Set<string>;
   // A relay can have at most one undrained page. Keep the sum of those page limits within admission.
   // Read a live transport relay set once, so the request and its coverage verdict agree.
   private readonly relays: string[];
   private readonly concurrency: number;
   private readonly pageLimit: number;
-  private readonly decode: ReturnType<typeof createReceiveDecoder>;
-  private readonly completed = new Set<string>();
-  private readonly maxRemembered: number;
-  private readonly pending = new Set<string>();
   private readonly stop$ = new ReplaySubject<void>(1);
+  private readonly admissions: StreamAdmissions;
   private stopped = false;
-  private bytes = 0;
-  private scannedBytes = 0;
-  private tail = Promise.resolve();
-  // Keep failure metadata bounded too; counters retain the total.
-  private writeError: { cause: unknown } | undefined;
   private transportError: { cause: unknown } | undefined;
-  private terminalPending = false;
 
-  constructor(
-    private readonly ctx: StreamSyncContext,
-    private readonly authors: string[],
-    private readonly planes: ReadonlyMap<string, PlaneInfo>,
-    private readonly limits: StreamLimits,
-    mode: StreamMode,
-    private readonly maxPending: number,
-    private readonly maxBytes: number,
-    private readonly signals?: Subject<IngressSignal>,
-  ) {
-    this.authority = mode === "incoming";
-    this.proof = limits.proof;
-    this.requested = new Set(authors);
+  constructor(private readonly opts: StreamRunOptions) {
+    const { ctx, maxPending } = opts;
+    this.ctx = ctx;
+    this.authors = opts.authors;
+    this.planes = opts.planes;
+    this.authority = opts.mode === "incoming";
+    this.proof = opts.limits.proof;
     this.relays = ctx.relays;
     this.concurrency = Math.max(1, Math.min(10, maxPending, this.relays.length));
     this.pageLimit = Math.max(1, Math.floor(maxPending / this.concurrency));
-    this.decode = createReceiveDecoder(this.proof ? 8 : undefined);
-    this.maxRemembered = maxPending * 4;
+    this.admissions = new StreamAdmissions(opts, this.result, {
+      stopped: () => this.stopped,
+      stop: () => this.stop(),
+      cancel: () => this.cancel(),
+      recordTransportError: this.recordTransportError,
+      notify: (event) => this.notify(event),
+    });
   }
 
   /** Replay local wraps, read the relays, then drain every admitted route and report the job's outcome. */
@@ -346,7 +540,7 @@ class StreamRun {
       }
     } finally {
       this.stop();
-      await this.tail;
+      await this.admissions.tail;
       this.ctx.signal.removeEventListener("abort", this.cancel);
       this.stop$.complete();
     }
@@ -356,11 +550,11 @@ class StreamRun {
   // Subscribers own their handler errors (rxjs reports an uncaught one asynchronously); a notification never
   // interrupts transport or an already-admitted durable write.
   private notify(event: IngressSignal): void {
-    this.signals?.next(event);
+    this.opts.signals?.next(event);
   }
 
   private progress(): void {
-    if (!this.signals?.observed) return;
+    if (!this.opts.signals?.observed) return;
     const relays = Object.fromEntries(Object.entries(this.result.relays).map(([url, value]) => [url, { ...value }]));
     this.notify({ type: "progress", batch: { ...this.result, relays, complete: false } });
   }
@@ -378,141 +572,6 @@ class StreamRun {
     this.result.cancelled = true;
     this.stop();
   };
-
-  private authenticate(event: NostrEvent): { info: PlaneInfo; decoded: DecodedEvent } | null {
-    const info = this.planes.get(event.pubkey);
-    if (
-      (!BACKFILL_KINDS.includes(event.kind) && event.kind !== EPHEMERAL_GIFT_WRAP_KIND) ||
-      !this.requested.has(event.pubkey) || !info
-    ) return null;
-    const decoded = this.decode(signedWire(event), info);
-    return decoded ? { info, decoded } : null;
-  }
-
-  /** The store-adapter admission: screen, authenticate, deduplicate and bound one wire, then queue its route.
-   *  Returns the canonical wire, or `null` when it was not admitted. */
-  private admit(event: NostrEvent, local: boolean): NostrEvent | null {
-    const screened = this.screen(event, local);
-    if (!screened) return null;
-    const { terminal, size } = screened;
-    const verified = this.authenticate(event);
-    if (!verified) {
-      this.result.rejected++;
-      return null;
-    }
-    const proof = this.proof;
-    if (proof && !proof.select(verified.decoded)) return null;
-    this.result.decoded++;
-    // Chat wire bytes belong to the scoped envelope route, never the shared SDK
-    // cache. A verified re-sighting from another relay must reach that route.
-    const chat = verified.info.type === "channel";
-    const key = JSON.stringify([event.id, [...getSeenRelays(event) ?? []].sort()]);
-    if (this.completed.has(key) || this.pending.has(key)) {
-      this.result.duplicate++;
-      return null;
-    }
-    if (!terminal && (this.pending.size >= this.maxPending || size > this.maxBytes - this.bytes)) {
-      this.recordTransportError(new SyncIngressOverflow("Sync ingress limit reached; drain and retry reconciliation"));
-      this.stop();
-      return null;
-    }
-    const canonical = local || chat || (proof && !proof.replay)
-      ? event
-      : addWrap(this.ctx.eventStore, signedWire(event), verified.info);
-    const accepted = canonical && this.authenticate(canonical);
-    if (!canonical || !accepted) {
-      this.result.rejected++;
-      return null;
-    }
-    this.pending.add(key);
-    if (terminal) this.terminalPending = true;
-    this.bytes += size;
-    if (this.authority) this.notify({ type: "admitted", info: accepted.info, event: accepted.decoded });
-    this.ctx.onRouteAdmission?.(accepted.info, accepted.decoded, event);
-    this.enqueue({ info: accepted.info, decoded: accepted.decoded, event, key, terminal, size });
-    return canonical;
-  }
-
-  /** Arrival accounting, plane and kind checks, the terminal latch and the wire and proof-scan byte budgets. */
-  private screen(event: NostrEvent, local: boolean): { terminal: boolean; size: number } | null {
-    if (this.stopped) return null;
-    if (this.ctx.signal.aborted) {
-      this.cancel();
-      return null;
-    }
-    if (!local) this.result.arrivals++;
-    if (!local && !BACKFILL_KINDS.includes(event.kind)) {
-      this.result.rejected++;
-      return null;
-    }
-    const info = this.planes.get(event.pubkey);
-    if (!this.requested.has(event.pubkey) || !info) {
-      this.result.rejected++;
-      return null;
-    }
-    const terminal = this.authority && info.type === "dissolved";
-    if (terminal && this.terminalPending) return null;
-    const proof = this.proof;
-    const size = proofWireSize(event, proof ? Math.min(MAX_PROOF_WIRE_BYTES, this.maxBytes) : this.maxBytes);
-    if (size === undefined) {
-      // An over-budget signed input can contain relevant proof. Never imply absence.
-      this.recordTransportError(new SyncIngressOverflow("Sync wire byte limit reached; no complete coverage"));
-      if (!terminal) this.stop();
-      return null;
-    }
-    if (proof && !terminal) {
-      this.scannedBytes += size;
-      if (this.scannedBytes > (proof.maxScannedBytes ?? 16 * 1024 * 1024)) {
-        this.recordTransportError(new SyncIngressOverflow("Proof scan byte limit reached; no complete coverage"));
-        this.stop();
-        return null;
-      }
-    }
-    return { terminal, size };
-  }
-
-  /** Chain an admitted route onto the serialized tail; a terminal route starts at once. */
-  private enqueue(admission: StreamAdmission): void {
-    if (admission.terminal) {
-      // CORD-02 §9: a verified owner tombstone must reach the terminal latch
-      // even while an ordinary route is waiting on its database.
-      const terminal = this.route(admission);
-      this.tail = this.tail.then(() => terminal);
-    } else this.tail = this.tail.then(() => this.route(admission));
-  }
-
-  /** Await one admitted route and account its disposition; always releases its admission. */
-  private async route({ info, decoded, event, key, terminal, size }: StreamAdmission): Promise<void> {
-    try {
-      // Do not discard admitted work on cancellation: settlement is the cleanup barrier.
-      let outcome: StreamRouteOutcome | undefined;
-      // The admitted wire still carries this request's provenance even if the signed cache
-      // returned a distinct canonical object for the exact same verified event ID.
-      await this.ctx.route(info, decoded, (reported) => outcome = reported, event);
-      this.completed.add(key);
-      if (this.completed.size > this.maxRemembered) this.completed.delete(this.completed.values().next().value!);
-      this.result.retained++;
-      if (outcome === "retained") this.result.confirmedRetained++;
-      else if (outcome === "rejected") this.result.routeRejected++;
-      else {
-        this.result.unclassified++;
-        if (this.limits.requireAcknowledgment) {
-          this.writeError ??= {
-            cause: new Error("Verified synchronization route did not acknowledge its disposition"),
-          };
-          if (this.proof) this.stop();
-        }
-      }
-    } catch (error) {
-      this.result.persistenceFailed++;
-      this.writeError ??= { cause: error };
-      if (this.proof) this.stop();
-    } finally {
-      this.pending.delete(key);
-      if (terminal) this.terminalPending = false;
-      this.bytes -= size;
-    }
-  }
 
   /** Incoming only: the stored wraps of terminal (dissolved-plane) authors, replayed first. */
   private terminalReplay(terminalAuthors: string[]): NostrEvent[] {
@@ -557,8 +616,8 @@ class StreamRun {
         this.stop();
         break;
       }
-      this.admit(event, true);
-      await this.tail;
+      this.admissions.admit(event, true);
+      await this.admissions.tail;
     }
   }
 
@@ -568,11 +627,11 @@ class StreamRun {
     & Pick<EventStore, "getByFilters" | "getTimeline" | "getEvent" | "hasEvent"> {
     const ctx = this.ctx;
     return {
-      add: (event) => this.admit(event, false),
+      add: (event) => this.admissions.admit(event, false),
       update: (event) => {
         if (
           !this.proof && !this.stopped && BACKFILL_KINDS.includes(event.kind) &&
-          proofWireSize(event, this.maxBytes) !== undefined && this.authenticate(event) &&
+          proofWireSize(event, this.opts.maxBytes) !== undefined && this.admissions.authenticate(event) &&
           this.planes.get(event.pubkey)?.type !== "channel"
         ) ctx.eventStore.update(signedWire(event));
       },
@@ -611,7 +670,7 @@ class StreamRun {
         addSeenRelay(wire, relay);
         return wire;
       }),
-      concatWith(defer(() => from(this.tail).pipe(ignoreElements()))),
+      concatWith(defer(() => from(this.admissions.tail).pipe(ignoreElements()))),
     );
   }
 
@@ -673,7 +732,7 @@ class StreamRun {
   private onStatus(status: SyncLoaderStatus, clean: Set<string>): void {
     this.result.relays = status.relays;
     this.progress();
-    if (this.authority && !this.writeError && !this.transportError && !this.stopped) {
+    if (this.authority && !this.admissions.writeError && !this.transportError && !this.stopped) {
       for (const relay of Object.values(status.relays)) {
         if (relay.state !== "complete" || clean.has(relay.relay)) continue;
         clean.add(relay.relay);
@@ -694,7 +753,8 @@ class StreamRun {
 
   /** The drained job's result, or a {@link SyncStreamError} carrying it. */
   private settle(): StreamBatch {
-    const { transportError, writeError, result } = this;
+    const { transportError, result } = this;
+    const writeError = this.admissions.writeError;
     if (transportError || writeError) {
       throw new SyncStreamError(
         [...(transportError ? [transportError.cause] : []), ...(writeError ? [writeError.cause] : [])],
