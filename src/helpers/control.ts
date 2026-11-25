@@ -550,12 +550,16 @@ function dependencyComponents(graph: Map<string, Set<string>>): string[][] {
  * @param material Community identity and key material.
  * @param previous Optional same-community verification; continuity consumers
  *   retains display floors and historical proof across store/model compaction.
+ * @param options `nowMs` is the Unix-ms time Writers ledger entries are judged against (entries dated over an hour
+ *   later are not yet authorized); pass it so the fold is a pure function of its inputs. Omitted, the current time.
  */
 export function foldControl(
   events: DecodedEvent[],
   material: JoinMaterial,
   previous?: ControlVerification,
+  options: ControlFoldOptions = {},
 ): CommunityState {
+  const nowMs = options.nowMs ?? Date.now();
   const cid = hexToBytes(material.community_id);
   const everyone = everyoneLocator(cid);
   const continuity = previous?.communityId === material.community_id ? previous : undefined;
@@ -567,21 +571,30 @@ export function foldControl(
       return wire?.eid === everyone && wire.vsk === VSK.ROLE_V2;
     })
   ) {
-    const modern = foldControlMode(events, material, continuity, true, activation?.legacy);
+    const modern = foldControlMode(events, material, continuity, nowMs, true, activation?.legacy);
     if (modern.everyone && modern.controlVerification?.activation) {
       const legacy = modern.controlVerification.activation.legacy;
-      if (legacy && legacy !== activation?.legacy) return foldControlMode(events, material, continuity, true, legacy);
+      if (legacy && legacy !== activation?.legacy) {
+        return foldControlMode(events, material, continuity, nowMs, true, legacy);
+      }
       return modern;
     }
     if (activation) return modern; // do not restore legacy authority during a gap
   }
-  return foldControlMode(events, material, continuity, false);
+  return foldControlMode(events, material, continuity, nowMs, false);
+}
+
+/** Inputs to {@link foldControl} beyond the retained evidence. */
+export interface ControlFoldOptions {
+  /** Unix ms the fold judges time-bounded evidence against; defaults to the current time. */
+  nowMs?: number;
 }
 
 function foldControlMode(
   events: DecodedEvent[],
   material: JoinMaterial,
   previous: ControlVerification | undefined,
+  nowMs: number,
   v2: boolean,
   legacyChannels?: readonly string[],
 ): CommunityState {
@@ -1511,7 +1524,7 @@ function foldControlMode(
         const channel = entries[0].writers!.channelId;
         const address = controlKeyFor(material).pk;
         const ledger = foldWritersLedger(entries.map((c) => c.writers!), {
-          nowMs: Date.now(),
+          nowMs,
           authorize: (edition) => eligible.some((entry) => entry.writers === edition),
           floor: continuity?.writerLedgers?.get(channel),
           isCompacted: (edition) =>

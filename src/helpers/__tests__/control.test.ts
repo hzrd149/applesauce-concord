@@ -18,6 +18,9 @@ import { resolveStanding } from "../permissions.ts";
 
 import type { Role } from "../../types.ts";
 import { decoded } from "./test-utils.ts";
+import { FakeTime } from "@std/testing/time";
+import { getPublicKey } from "applesauce-core/helpers/keys";
+import { buildWritersAppend } from "../writers.ts";
 import { CORD_ROUND_TRIP_SENTENCE } from "../../__tests__/cord-wire-fixtures.ts";
 
 const OWNER = "ab".repeat(32);
@@ -1572,5 +1575,33 @@ describe("Armada-compatible control fold", () => {
       foldControl([...events, decoded(await channel("x".repeat(64)), OWNER, 2_000)], genesis.material).channels
         .some((c) => c.channel_id === channelId),
     ).toBe(true);
+  });
+
+  it("judges Writers ledger entries against the supplied time, not the wall clock", async () => {
+    const genesis = await newCommunity();
+    const channelId = genesis.generalChannelId;
+    const at = 10 * 3_600_000;
+    const append = buildWritersAppend(genesis.material.community_id, channelId, OWNER, at, {
+      at,
+      epoch: 1,
+      root: genesis.material.root_epoch,
+      writer: getPublicKey(new Uint8Array(32).fill(3)),
+      by: OWNER,
+      certifier: getPublicKey(new Uint8Array(32).fill(4)),
+    });
+    const events = [
+      ...genesis.controlRumors.map((r) => decoded(r, OWNER)),
+      decoded(append, OWNER, at),
+    ];
+    const head = (nowMs: number) =>
+      foldControl(events, genesis.material, undefined, { nowMs }).controlVerification?.writerLedgers?.get(channelId)
+        ?.authorizedHead?.hash;
+    using time = new FakeTime(0);
+    const accepted = head(at);
+    expect(accepted).toBeDefined();
+    expect(head(at - 2 * 3_600_000)).toBeUndefined(); // dated over an hour after the supplied time
+    time.tick(100 * 3_600_000);
+    expect(head(at)).toBe(accepted);
+    expect(head(at - 2 * 3_600_000)).toBeUndefined();
   });
 });

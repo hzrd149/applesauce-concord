@@ -244,6 +244,7 @@ export class Authority {
               controlRecords(control.rows, material),
               material,
               proof ?? options.settledVerification(),
+              { nowMs: Date.now() },
             );
           }
           stageActive = staged !== undefined;

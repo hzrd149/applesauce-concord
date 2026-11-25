@@ -32,6 +32,8 @@
 
 ### Added
 
+- `foldControl()` accepts a fourth `{ nowMs }` argument (`ControlFoldOptions`) so a Control fold that includes channel
+  Writers ledgers is reproducible for a given time instead of reading the wall clock.
 - `Envelopes` provides account-scoped memory, IndexedDB and SQLite message databases for `envelopeDatabaseFactory`, and
   `Envelopes.createEnvelopeDatabase()` builds one on your own storage engine, which then only implements the small
   `Backend`/`Transaction` table interface.
