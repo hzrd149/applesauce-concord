@@ -20,6 +20,7 @@
 // and `connectedRelays$` stay internal to the package; only `StreamSigners` and
 // its options type are public.
 export { StreamSigners, type StreamSignersOptions } from "./runtime/auth.ts";
+export { ExtraRelays } from "./runtime/extra-relays.ts";
 /** Key/value storage for membership material and recovery records, with memory and `localStorage` stores. */
 export * as KeyValue from "./storage/key-value/index.ts";
 /** Account- and community-scoped envelope databases and scoped readers. */

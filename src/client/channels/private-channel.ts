@@ -36,7 +36,8 @@ import { logger } from "../../logger.ts";
 import { asValueStream, deriveValueStream, type ValueStream } from "../runtime/value-stream.ts";
 import { type ChannelAdmission, isolateConsumers } from "./channel-admissions.ts";
 import { connectedRelays$, StreamSigners } from "../runtime/auth.ts";
-import { ExtraRelays, type ExtraRelaysOption } from "../../helpers/relays.ts";
+import type { ExtraRelaysOption } from "../../helpers/relays.ts";
+import { ExtraRelays } from "../runtime/extra-relays.ts";
 import {
   type ChannelKeys,
   type ChannelRekeyOutcome,

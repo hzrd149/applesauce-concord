@@ -2,7 +2,8 @@
 // transport relays and the history mode. A client resolves them once and lends them to each community it builds; a
 // standalone community resolves its own. Internal: not exported from any barrel.
 
-import { ExtraRelays, type ExtraRelaysOption } from "../../helpers/relays.ts";
+import type { ExtraRelaysOption } from "../../helpers/relays.ts";
+import { ExtraRelays } from "./extra-relays.ts";
 import { STOCK_RELAYS } from "../../helpers/invite-bundle.ts";
 import type { JoinMaterial } from "../../types.ts";
 import type { ConcordUploader } from "../media/uploader.ts";

@@ -43,7 +43,8 @@ import { metadataRelays } from "./state/metadata-relays.ts";
 import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
 import { CommunityExpiration, type ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";
 import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "./sync/receive.ts";
-import { type ExtraRelays, type ExtraRelaysOption, sameRelaySet } from "../helpers/relays.ts";
+import { type ExtraRelaysOption, sameRelaySet } from "../helpers/relays.ts";
+import type { ExtraRelays } from "./runtime/extra-relays.ts";
 import { type OwnedCommunityEnvironment, resolveCommunityEnvironment } from "./runtime/environment.ts";
 import {
   channelEpochOf,

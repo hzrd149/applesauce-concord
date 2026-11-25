@@ -35,7 +35,8 @@ import type { ConcordInviteList } from "../../casts/index.ts";
 import type { ConcordInviteListUser } from "../../casts/invite-list.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { parseInviteLink } from "../../helpers/invite-bundle.ts";
-import { ExtraRelays, type ExtraRelaysOption } from "../../helpers/relays.ts";
+import type { ExtraRelaysOption } from "../../helpers/relays.ts";
+import { ExtraRelays } from "../runtime/extra-relays.ts";
 import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
 import {
   getInviteList,
