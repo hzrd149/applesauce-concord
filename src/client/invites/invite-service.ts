@@ -35,12 +35,8 @@ import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "./invite-manager.ts";
-import {
-  InviteRevocationPublishError,
-  reportUnacknowledgedPublish,
-  requiredPublishError,
-  requirePublishAck,
-} from "../runtime/required-publish.ts";
+import { reportUnacknowledgedPublish, requirePublishAck } from "../runtime/required-publish.ts";
+import { inviteAwarePublishError, InviteRevocationPublishError } from "./revocation.ts";
 
 interface InviteServiceOptions<S> {
   actor: string;
@@ -220,9 +216,9 @@ export class InviteService<S = never> {
     try {
       responses = await publisher.sendUnchanged(this.#o.transport(), wire, () => authority.assertActive());
     } catch (cause) {
-      throw requiredPublishError("member bundle publication", [], { cause });
+      throw inviteAwarePublishError("member bundle publication", [], { cause });
     }
-    requirePublishAck("member bundle publication", responses);
+    requirePublishAck("member bundle publication", responses, inviteAwarePublishError);
     authority.assertActive();
     store.add(wire);
     try {

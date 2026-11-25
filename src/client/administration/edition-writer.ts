@@ -34,7 +34,7 @@ import {
 } from "../../types.ts";
 // Type-only: erased at runtime, so this doesn't create an import cycle with the
 // community module that constructs us.
-import { INVITE_REGISTRY_UNREGISTER_STAGE } from "../runtime/required-publish.ts";
+import { INVITE_REGISTRY_UNREGISTER_STAGE } from "../invites/revocation.ts";
 
 /** Optional protection for one edition publish against a head that moves across its asynchronous steps. */
 export interface EditionGuard {

@@ -48,14 +48,11 @@ import {
   validateInviteListInvite,
 } from "../../helpers/invite-list.ts";
 import type { InviteListInvite, InviteListTombstone } from "../../types.ts";
-import {
-  InviteRevocationPublishError,
-  reportUnacknowledgedPublish,
-  requireInviteRevocationAck,
-} from "../runtime/required-publish.ts";
+import { reportUnacknowledgedPublish } from "../runtime/required-publish.ts";
+import { InviteRevocationPublishError, requireInviteRevocationAck } from "./revocation.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "../runtime/diagnostics.ts";
 import { asValueStream, type ValueStream } from "../runtime/value-stream.ts";
-import type { ConcordInviteLink } from "../runtime/invite-link.ts";
+import type { ConcordInviteLink } from "./types.ts";
 
 export type { ConcordInviteLink };
 

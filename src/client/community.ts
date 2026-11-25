@@ -191,6 +191,7 @@ import { type CommunityClock, wallClock } from "./runtime/clock.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordInviteLink } from "./invites/invite-manager.ts";
 import { reportUnacknowledgedPublish } from "./runtime/required-publish.ts";
+import { inviteAwarePublishError } from "./invites/revocation.ts";
 import {
   channelPartition,
   CHANNELS_PARTITION,
@@ -620,6 +621,7 @@ export class ConcordCommunity {
         echo: (wire, relays) => this.onWrap(wire, relays?.map((url) => ({ url, type: "published" })), true),
         terminalSettled: () => this.terminalWrite,
         report: (plane, error) => this.diagnostics.report({ stage: "plane-publish", plane, error }),
+        requiredError: inviteAwarePublishError,
       });
       this.userOnAuthRequired = options.userOnAuthRequired;
       this.eventStore = options.eventStore ?? new EventStore();

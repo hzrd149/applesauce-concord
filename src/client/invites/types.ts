@@ -1,5 +1,5 @@
-// The app-facing invite link record. It lives beside the runtime contracts so the community host can lend links to a
-// community without the runtime layer importing the invites subsystem; `invites/invite-manager.ts` re-exports it.
+// Dependency-free invite records shared across client subsystems. This module imports nothing, so the runtime layer
+// may import it type-only without forming a cycle with the invites subsystem.
 
 /** One invite link as the app sees it: the private Invite List entry plus the derived
  *  fields a UI needs. Secret-bearing — `token` and `signerSk` are key material, so this

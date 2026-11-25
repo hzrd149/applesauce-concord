@@ -4,7 +4,12 @@ import type { PublishOptions, PublishResponse, RelayPool } from "applesauce-rela
 import type { ISigner } from "applesauce-signers";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { type ConcordKeys, planeKeyFor, wrapForTarget, type WrapTarget } from "../../helpers/keys.ts";
-import { reportUnacknowledgedPublish, requiredPublishError, requirePublishAck } from "./required-publish.ts";
+import {
+  reportUnacknowledgedPublish,
+  requiredPublishError,
+  type RequiredPublishErrorFactory,
+  requirePublishAck,
+} from "./required-publish.ts";
 import type { StreamSigners } from "./auth.ts";
 import { getExpirationTimestamp } from "applesauce-core/helpers/expiration";
 
@@ -66,6 +71,8 @@ interface PublisherOptions {
   report: (plane: WrapTarget["plane"], error: unknown) => void;
   maxPending?: number;
   signingTimeoutMs?: number;
+  /** Builds a required-acknowledgment failure; defaults to the base `RequiredPublishError`. */
+  requiredError?: RequiredPublishErrorFactory;
 }
 
 /**
@@ -185,13 +192,14 @@ export class Publisher {
       this.preparing.delete(id);
       const echo = () => this.options.echo(wrap);
       if (options.requiredAckStage) {
+        const requiredError = this.options.requiredError ?? requiredPublishError;
         let responses;
         try {
           responses = await this.options.pool.publish(this.options.relays(), wrap, this.streamOptions(wrap));
         } catch (cause) {
-          throw requiredPublishError(options.requiredAckStage, [], { cause });
+          throw requiredError(options.requiredAckStage, [], { cause });
         }
-        requirePublishAck(options.requiredAckStage, responses);
+        requirePublishAck(options.requiredAckStage, responses, requiredError);
         if (!options.ephemeral) {
           try {
             if (this.closed) throw new Error("local echo unavailable after disposal");
