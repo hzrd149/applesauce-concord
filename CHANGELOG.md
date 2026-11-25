@@ -5,12 +5,11 @@
 ### Breaking Changes
 
 - Client `communities$`, `phase$`, `directInvites$` and `communityListDirty$`, community `phase$`, `epoch$`, `error$`
-  and `syncCoverage$`, and private-channel `phase$` and `epoch$` are now read-only `ValueStream`s (an `Observable` with
-  `.value`) instead of `BehaviorSubject`s, so stop calling `.next()` on them; subscribing and `.value` work as before.
+  and `syncCoverage$`, private-channel `phase$` and `epoch$`, and `ConcordInviteManager` `event$`, `entries$`, `live$`,
+  `revoked$` and `dirty$` are now read-only `ValueStream`s (an `Observable` with `.value`) instead of
+  `BehaviorSubject`s, so stop calling `.next()` on them; subscribing and `.value` work as before.
 - `ExtraRelays` moved from `@applesauce/concord/helpers` to `@applesauce/concord/client` (and the root barrel), so
   update its import path; `ExtraRelaysOption`, `toRelaysObservable` and `sameRelaySet` stay in helpers.
-- `ConcordInviteManager` `event$`, `entries$`, `live$`, `revoked$` and `dirty$` are now read-only `ValueStream`s instead
-  of `BehaviorSubject`s, so stop calling `.next()` on them; subscribing and `.value` work as before.
 - Community and private-channel `start()` and `"live"` now mean usable current reads rather than complete relay
   coverage, and community `phase$` no longer emits `"live"` a second time when authority settles, so watch
   `syncCoverage$` for coverage and `authoritative$` or `can$()` for settled permissions.
