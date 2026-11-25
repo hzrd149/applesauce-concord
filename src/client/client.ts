@@ -726,9 +726,7 @@ export class ConcordClient {
     await this.accountStorage.openCommunity(this.pubkey, genesis.material.community_id);
     const community = await this.document.mutate(async () => {
       this.assertLifecycle(lifecycle); // a stop() or a restart during the awaits above
-      const recorded = this.membership.recordJoin(genesis.material);
-      await this.document.writeMirror(this.pubkey);
-      return recorded;
+      return await this.membership.recordJoin(genesis.material);
     });
     // Genesis control editions (plaintext seal) + owner Join, then the list save, an explicit mutation that always
     // publishes (independent of autoSaveCommunityList), even when a publication rejected (D-34).
@@ -907,9 +905,7 @@ export class ConcordClient {
             assertBundleMatchesHeld(existing.material, material);
             return { community: existing, added: false };
           }
-          const recorded = this.membership.recordJoin(material);
-          await this.document.writeMirror(this.pubkey);
-          return { community: recorded, added: true };
+          return { community: await this.membership.recordJoin(material), added: true };
         });
       }
       const { community, added } = joined;

@@ -64,8 +64,9 @@ export class MembershipTransactions<E extends { readonly material: JoinMaterial 
   /** @param opts The document, storage and engine ports. */
   constructor(private readonly opts: MembershipTransactionsOptions<E>) {}
 
-  /** Record an explicit join after engine construction succeeds (CORD-02 §8 has no membership cap). */
-  recordJoin(material: JoinMaterial): E {
+  /** Record an explicit join after engine construction succeeds and write the mirror (CORD-02 §8 has no membership
+   *  cap). Run inside the document lane. */
+  async recordJoin(material: JoinMaterial): Promise<E> {
     const priorTombstone = this.opts.document.tombstones.find(({ community_id }) =>
       community_id === material.community_id
     );
@@ -83,6 +84,7 @@ export class MembershipTransactions<E extends { readonly material: JoinMaterial 
     this.opts.document.replace({
       entries: joinCommunity(prospective)(this.opts.document.entries, this.opts.document.tombstones).communities,
     });
+    await this.opts.document.writeMirror(this.opts.pubkey());
     return community;
   }
 
@@ -435,14 +437,10 @@ export class MembershipTransactions<E extends { readonly material: JoinMaterial 
     }
   }
 
-  /** A Refounding excluded us (CORD-06): drop the community and tombstone it.
-   *  WR-08: routes through the same {@link pruneDeadEntries} as `leave()` —
-   *  an involuntary removal is the SAME "membership is now dead" transition,
-   *  and two code paths for one transition with different document effects
-   *  is exactly how the unrecoverable wedge was reached (an over-cap entry
-   *  removed by Refounding has no engine afterward, so `leave()`'s own prune
-   *  could never reach it either). Keeps its existing flag-dirty-rather-than-
-   *  publish behavior unchanged — the prune itself never publishes. */
+  /** A Refounding excluded us (CORD-06): drop the community and tombstone it. WR-08: routes through the same
+   *  {@link removeMembership} as `leave()`, since an involuntary removal is the same "membership is now dead"
+   *  transition; two paths with different document effects is how an engine-less entry was once wedged. It flags the
+   *  list dirty rather than publishing. */
   async handleRemoved(cid: string, source: E): Promise<void> {
     const lifecycle = this.opts.lifecycle();
     const removed = source.material;
