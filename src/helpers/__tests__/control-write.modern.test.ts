@@ -1,79 +1,23 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { EditionFactory } from "../../factories/control.ts";
-import { createCommunity } from "../community.ts";
-import { foldControl } from "../control.ts";
 import { assertControlWrite, controlCanDo, controlPermissionsAbove, type ControlWriteView } from "../control-write.ts";
-import {
-  aclLocator,
-  banlistLocator,
-  everyoneLocator,
-  grantLocator,
-  syncLocator,
-  tenureLocator,
-  writersLocator,
-} from "../crypto.ts";
+import { aclLocator, banlistLocator, grantLocator, syncLocator, tenureLocator, writersLocator } from "../crypto.ts";
 import { buildWritersAppend } from "../writers.ts";
-import { type CommunityState, PERM, type RumorTemplate, VSK } from "../../types.ts";
-import { decoded } from "./test-utils.ts";
-
-const OWNER = "12".repeat(32);
-const MOD = "34".repeat(32);
-const PEER = "56".repeat(32);
-const JUNIOR = "78".repeat(32);
-const OUTSIDER = "9a".repeat(32);
-const SENIOR_ROLE = "a1".repeat(32);
-const MOD_ROLE = "b2".repeat(32);
-const JUNIOR_ROLE = "c3".repeat(32);
-const NOW = 1_700_000_000_000;
-
-const MOD_PERMS = PERM.MANAGE_ROLES | PERM.BAN | PERM.MANAGE_CHANNELS;
-
-/** A Roles v2 community: a senior role nobody holds, MOD and PEER sharing one rank, and JUNIOR below them. */
-async function modern(): Promise<{ state: CommunityState; cid: Uint8Array; general: string }> {
-  const genesis = await createCommunity({ ownerPubkey: OWNER, name: "T", relays: ["wss://r"] });
-  const communityId = genesis.material.community_id;
-  const cid = hexToBytes(communityId);
-  const marked = { signer: OWNER, communityId };
-  const role = (eid: string, rank: string, permissions: bigint) =>
-    EditionFactory.create({
-      vsk: VSK.ROLE_V2,
-      eid,
-      version: 1,
-      ...marked,
-      content: JSON.stringify({ role_id: eid, name: rank, rank, permissions: permissions.toString() }),
-    });
-  const grant = (member: string, roles: string[]) =>
-    EditionFactory.create({
-      vsk: VSK.GRANT,
-      eid: grantLocator(cid, member),
-      version: 1,
-      ...marked,
-      content: JSON.stringify({ member, role_ids: roles }),
-    });
-  const rumors: RumorTemplate[] = [
-    ...genesis.controlRumors,
-    await EditionFactory.create({
-      vsk: VSK.ROLE_V2,
-      eid: everyoneLocator(cid),
-      version: 1,
-      ...marked,
-      content: JSON.stringify({ permissions: PERM.VIEW_CHANNEL.toString(), legacy: [genesis.generalChannelId] }),
-    }),
-    await role(SENIOR_ROLE, "A", MOD_PERMS),
-    await role(MOD_ROLE, "B", MOD_PERMS),
-    await role(JUNIOR_ROLE, "D", 0n),
-    await grant(MOD, [MOD_ROLE]),
-    await grant(PEER, [MOD_ROLE]),
-    await grant(JUNIOR, [JUNIOR_ROLE]),
-  ];
-  const state = foldControl(rumors.map((rumor, i) => decoded(rumor, OWNER, 1_000 + i)), genesis.material, undefined, {
-    nowMs: NOW,
-  });
-  return { state, cid, general: genesis.generalChannelId };
-}
+import { type CommunityState, PERM, VSK } from "../../types.ts";
+import {
+  JUNIOR,
+  JUNIOR_ROLE,
+  MOD,
+  MOD_PERMS,
+  MOD_ROLE,
+  modern,
+  NOW,
+  OUTSIDER,
+  OWNER,
+  PEER,
+  SENIOR_ROLE,
+} from "./control-write-fixtures.ts";
 
 function view(state: CommunityState, actor: string): ControlWriteView {
   return { state, material: state.material, actor };

@@ -7,7 +7,10 @@ import { ConcordCommunityAdmin, type ConcordCommunityAdminOptions, ControlAdmini
 import { ControlEditionWriter } from "../edition-writer.ts";
 import { foldControl } from "../../../helpers/control.ts";
 import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import type { RumorTemplate } from "../../../types.ts";
+import { type RumorTemplate, VSK } from "../../../types.ts";
+import { writersLocator } from "../../../helpers/crypto.ts";
+import { buildWritersAppend } from "../../../helpers/writers.ts";
+import { MOD, modern, NOW } from "../../../helpers/__tests__/control-write-fixtures.ts";
 import { unusedAdminEffects } from "./admin-fixtures.ts";
 
 /** An admin over a fresh community whose current invite registry content is `registry`. */
@@ -120,5 +123,18 @@ describe("admin facade composition", () => {
       parts: { editions, control: new ControlAdministration(editions, options) },
     });
     expect(admin.pubkey).toBe(owner);
+  });
+});
+
+describe("edition writer clock", () => {
+  it("judges a write at the community clock, the time Authority folds at", async () => {
+    const { state, cid, general } = await modern();
+    const writer = (now: number) =>
+      new ControlEditionWriter({ state: () => state, pubkey: MOD, publish: async () => "id", now: () => now });
+    const { content } = buildWritersAppend(state.material.community_id, general, MOD, NOW, { open: true, at: NOW });
+    const eid = writersLocator(cid, general);
+    expect(() => writer(NOW).assertWrite(VSK.WRITERS, eid, content)).not.toThrow();
+    // The wall clock is years later; only a community clock two hours behind the entry refuses it.
+    expect(() => writer(NOW - 2 * 3_600_000).assertWrite(VSK.WRITERS, eid, content)).toThrow("Invalid Writers entry");
   });
 });

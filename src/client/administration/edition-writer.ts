@@ -2,7 +2,7 @@
 // write Control documents (pins, banlist, writer ledgers, channel administration) take this port; the public admin
 // facade composes it rather than being it.
 
-import { type CommunityClock, foldAt } from "../runtime/clock.ts";
+import { type CommunityClock, foldAt, wallClock } from "../runtime/clock.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { EditionFactory } from "../../factories/control.ts";
@@ -152,7 +152,7 @@ export class ControlEditionWriter {
   /** Check current permissions, strict target rank and the selected entity before writing (CORD-04 §§2–5). */
   assertWrite(vsk: number, eid: string, content: string): void {
     this.opts.assertActive?.();
-    assertControlWrite(this.view(), vsk, eid, content, Date.now());
+    assertControlWrite(this.view(), vsk, eid, content, this.now());
   }
 
   /** The permission bits our Roles ranked strictly above `target` confer (the supporting-rank rule, CORD-04 §2). */
@@ -223,7 +223,7 @@ export class ControlEditionWriter {
       ? {
         ...draft,
         created_at: Math.floor(
-          Math.max(Date.now(), (JSON.parse(content) as { ledger: { at: number }[] }).ledger.at(-1)!.at) / 1000,
+          Math.max(this.now(), (JSON.parse(content) as { ledger: { at: number }[] }).ledger.at(-1)!.at) / 1000,
         ),
       }
       : draft;
@@ -248,7 +248,7 @@ export class ControlEditionWriter {
       const candidate = {
         ...rumor,
         pubkey: this.pubkey,
-        created_at: rumor.created_at ?? Math.floor(Date.now() / 1000),
+        created_at: rumor.created_at ?? Math.floor(this.now() / 1000),
       };
       const id = getEventHash(candidate);
       const decoded = {
@@ -398,6 +398,11 @@ export class ControlEditionWriter {
   /** Whether `member` holds `perm`, optionally against the supplied rank or position. */
   hasPerm(member: string, perm: bigint, targetPosition: number | string = 0xffffffff): boolean {
     return controlMemberHasPerm(this.view(), member, perm, targetPosition);
+  }
+
+  /** The community clock's current Unix ms: writes are judged and stamped at the time Authority folds at. */
+  private now(): number {
+    return (this.opts.now ?? wallClock)();
   }
 
   /** The authority snapshot the pure write checks read: state, the addressing material and the actor. */
