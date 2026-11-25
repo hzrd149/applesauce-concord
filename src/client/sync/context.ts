@@ -1,4 +1,5 @@
 // The parts a sync job runs against, split so each reader depends only on what it uses.
+import type { CommunityClock } from "../runtime/clock.ts";
 import type { Debugger, EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
@@ -74,6 +75,8 @@ export interface EpochWalkInputs {
   signer: ISigner;
   /** The logged-in user's hex pubkey. */
   self: string;
+  /** The community clock Control folds judge time-bounded evidence against; the wall clock when omitted. */
+  now?: CommunityClock;
 }
 
 /** A finite read over a transport, cancelled by its `signal`: what author-batch fetches need. */

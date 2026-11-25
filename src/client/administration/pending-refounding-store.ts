@@ -1,5 +1,6 @@
 // Authenticated, self-encrypted durable record of one in-progress Refounding (CORD-06 §§1–3).
 
+import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
@@ -89,6 +90,7 @@ async function authenticatePending(
   signer: ISigner,
   actor: string,
   assertCurrent?: () => void,
+  now?: CommunityClock,
 ): Promise<PendingRefoundingRecord> {
   const invalid = () => {
     throw new Error("invalid pending refounding operation");
@@ -330,7 +332,7 @@ async function authenticatePending(
     const control = plan.compactionWraps.map((wrap) =>
       decode(wrap, initialNext.control.pk, initialNext.control.convKey, "control")
     );
-    const folded = foldControl(control, material);
+    const folded = foldControl(control, material, undefined, foldAt(now));
     // Current authorization is rechecked by the owning community's verified fold.
     // A compacted old pin may need retained history unavailable to this standalone store.
     if (!folded.metadata) invalid();
@@ -422,6 +424,7 @@ export class PendingRefoundingStore {
    * @param communityId Bound into both the key and the record, so a record belonging to
    *   another community is rejected on load instead of being half-applied.
    * @param key Overrides the derived storage key; for tests and for apps that namespace storage themselves.
+   * @param now The community clock Control folds judge time-bounded evidence against; the wall clock when omitted.
    */
   private readonly storage: NormalizedConcordStorage;
 
@@ -431,6 +434,7 @@ export class PendingRefoundingStore {
     private readonly pubkey: string,
     private readonly communityId: string,
     key?: string,
+    private readonly now?: (() => number) | undefined,
   ) {
     this.storage = normalizeStorage(storage);
     this.key = key ?? pendingRefoundingStorageKey(pubkey, communityId);
@@ -454,7 +458,7 @@ export class PendingRefoundingStore {
       throw new Error("invalid pending refounding record for community");
     }
     if (!isPendingRecord(record, this.communityId)) throw new Error("invalid pending refounding record for community");
-    return await authenticatePending(record, this.signer, this.pubkey, assertCurrent);
+    return await authenticatePending(record, this.signer, this.pubkey, assertCurrent, this.now);
   }
 
   /** Validates, then self-encrypts and writes the record. Validating on the way out as
@@ -507,7 +511,7 @@ export class PendingRefoundingStore {
    */
   async archive(record: PendingRefoundingRecord, assertCurrent?: () => void): Promise<string> {
     const key = `${this.key}:recovered:${record.rotationId}`;
-    const history = new PendingRefoundingStore(this.storage, this.signer, this.pubkey, this.communityId, key);
+    const history = new PendingRefoundingStore(this.storage, this.signer, this.pubkey, this.communityId, key, this.now);
     await history.save(record, assertCurrent);
     return key;
   }

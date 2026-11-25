@@ -23,7 +23,7 @@ export interface DeepCorrectionView {
 export interface DeepCorrectionRunnerOptions {
   reader: PredecessorProofReader;
   /** The signer that opens historical rekeys, and the user it opens them for. */
-  identity: Pick<EpochWalkInputs, "signer" | "self">;
+  identity: Pick<EpochWalkInputs, "signer" | "self" | "now">;
   /** The signed-wrap cache a staged dissolution's wire is read from. */
   wraps: Pick<EventStore, "getEvent">;
   /** Submit staged data to the ledger with `stage.proofCurrent` as a synchronous validation predicate. */
@@ -76,6 +76,7 @@ export class DeepCorrectionRunner {
         signal,
         alive,
         acquire,
+        now: this.#options.identity.now,
       }));
       clearTimeout(timer);
       if (!alive()) {

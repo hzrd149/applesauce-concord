@@ -2,6 +2,7 @@
 // dependency requests, the verified fold and the rekey selection that both the compatibility epoch walk
 // (`epoch-walk.ts`) and the accepted-current authority read (`current-authority-read.ts`) run.
 
+import { foldAt } from "../runtime/clock.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
@@ -294,7 +295,7 @@ export async function incomingOwnerSuccessor(
       parsed.value.prevCommit === commitment;
   });
   if (!ctx.signer.nip44 || !candidates.length) return;
-  const state = foldControl([...control.values()], material, verification);
+  const state = foldControl([...control.values()], material, verification, foldAt(ctx.now));
   const outcome = await readIncomingOwnerSuccessor(keys, candidates, ctx.self, ctx.signer, state.channels);
   if (ctx.signal.aborted || !evidenceCurrent() || outcome.kind !== "adopt") return;
   return {
@@ -518,7 +519,7 @@ export function refoldEpoch(
   prior: ConcordKeys | undefined,
 ): { state0: CommunityState; publicKeys: GroupKey[] } {
   const { attempt } = evidence;
-  const state0 = foldControl([...attempt.history.values()], epochMaterial, attempt.verification);
+  const state0 = foldControl([...attempt.history.values()], epochMaterial, attempt.verification, foldAt(ctx.now));
   attempt.verification = state0.controlVerification;
   const keys = evidence.keys = deriveConcordKeys(epochMaterial, state0.channels, prior);
   const publicIds = new Set(state0.channels.filter((c) => !c.private && !c.deleted).map((c) => c.channel_id));

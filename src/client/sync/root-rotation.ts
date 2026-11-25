@@ -1,3 +1,4 @@
+import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import { logger } from "applesauce-core";
@@ -65,6 +66,8 @@ export interface RootRotationView {
 }
 
 export interface RootRotationOptions {
+  /** The community clock Control folds judge time-bounded evidence against; the wall clock when omitted. */
+  now?: CommunityClock;
   runtime: RootRotationRuntime;
   /** The composed key view. */
   keys: () => ConcordKeys;
@@ -344,7 +347,8 @@ export class RootRotation {
     const recover = this.options.recoverPredecessorControl;
     if (!recover || this.#controlFetch || !current()) return;
     const prior = this.#priorControl(keys);
-    const supported = prior && vacVerifier(foldControl(prior, keys.material), PERM.BAN);
+    const supported = prior &&
+      vacVerifier(foldControl(prior, keys.material, undefined, foldAt(this.options.now)), PERM.BAN);
     const missing = events.filter((event) => {
       if (event.author === keys.material.owner) return false;
       const proof = parseRekeyResult(event);
@@ -404,7 +408,9 @@ export class RootRotation {
     const authority = refoundAuthority(state);
     const vac = vacVerifier(state, PERM.BAN);
     const control = heldNext ? this.#priorControl(keys) : undefined;
-    const predecessor = heldNext && control ? foldControl(control, keys.material) : undefined;
+    const predecessor = heldNext && control
+      ? foldControl(control, keys.material, undefined, foldAt(this.options.now))
+      : undefined;
     const priorAuthority = predecessor && refoundAuthority(predecessor);
     const priorVac = predecessor && vacVerifier(predecessor, PERM.BAN);
     return readRekey(

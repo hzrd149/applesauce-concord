@@ -186,6 +186,7 @@ import {
   createAccountCleanup,
 } from "./storage/cleanup-coordinator.ts";
 import type { CommunityHost } from "./runtime/community-host.ts";
+import { type CommunityClock, wallClock } from "./runtime/clock.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordInviteLink } from "./invites/invite-manager.ts";
 import { reportUnacknowledgedPublish } from "./invites/revocation.ts";
@@ -329,6 +330,8 @@ export class ConcordCommunity {
   private readonly removalCleanup: "automatic" | "owner";
   /** The owning client's invite links, read to refresh their bundles after a Refounding. */
   private readonly inviteLinks?: CommunityHost["inviteLinks"];
+  /** The one clock every Control fold here judges time-bounded evidence against, so their decisions agree. */
+  private readonly clock: CommunityClock;
   private readonly channelHandles = new Map<string, ConcordChannel>();
   private channelHandleContext?: ChannelHandleContext;
   /** The logged-in user's signer, used for sealing, publishing and NIP-42 auth. */
@@ -576,6 +579,7 @@ export class ConcordCommunity {
     this.lifecycle = host.lifecycle ?? new CommunityLifecycle();
     this.removalCleanup = host.removalCleanup ?? "automatic";
     this.inviteLinks = host.inviteLinks;
+    this.clock = host.clock ?? wallClock;
     this.log = options.logger ?? logger;
     // Everything below may acquire resources (the owned environment, the envelope database handle, subscriptions); if
     // construction fails anywhere, abandonConstruction() releases what was acquired so far.
@@ -771,6 +775,8 @@ export class ConcordCommunity {
         this.signer,
         this.pubkey,
         options.material.community_id,
+        undefined,
+        this.clock,
       );
       this.ledger = new MaterialLedger(options.material, {
         save: (material, context) => options.onMaterialChange?.(material, context),
@@ -1015,6 +1021,7 @@ export class ConcordCommunity {
       // Control editions are written first: every service that writes Control documents takes this writer, and the
       // public admin facade composed last only delegates to it.
       const editionOptions: ControlEditionWriterOptions = {
+        now: this.clock,
         assertActive: () => this.assertActive(),
         state: () => this.state$.value,
         material: () => this.material,
@@ -1059,6 +1066,7 @@ export class ConcordCommunity {
       const control = new ControlAdministration(editions, controlPorts);
 
       this.refounding = new RefoundingInitiator({
+        now: this.clock,
         proofs: createRefoundingProofPort(this.envelopes),
         actor: this.pubkey,
         signer: this.signer,
@@ -1183,7 +1191,7 @@ export class ConcordCommunity {
         ingress: this.planeIngress,
         scheduler: sharedSyncScheduler(this.eventStore),
         predecessorAcquired: (author) => this.currentSync.predecessors.has(author),
-        identity: { signer: this.rekeySigner, self: this.pubkey },
+        identity: { signer: this.rekeySigner, self: this.pubkey, now: this.clock },
         runtime: this.runtime,
         floors: () => ({
           settled: this.floors.settled,
@@ -1410,6 +1418,7 @@ export class ConcordCommunity {
       });
       this.channelCutoffs.install();
       this.rotation = new RootRotation({
+        now: this.clock,
         runtime: this.runtime,
         keys: () => this.keys,
         predecessors: () => this.currentSync.predecessors,
@@ -2468,6 +2477,7 @@ export class ConcordCommunity {
       if (this.phase$.value === "live" || this.currentSync.readReady) this.reconcileLive(state.channels);
     });
     this.authority.start({
+      now: this.clock,
       committed$: this.ledger.committed$,
       envelopes: this.envelopes,
       evidenceBudget: this.evidenceBudget,
@@ -2948,6 +2958,7 @@ export class ConcordCommunity {
       controlHistory: this.controlRecords(),
       signer: this.rekeySigner,
       self: this.pubkey,
+      now: this.clock,
     };
   }
 

@@ -1,3 +1,4 @@
+import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
@@ -152,7 +153,9 @@ export function projectHistoryControl(
   settled: ControlVerification | undefined,
   proofCurrent: () => boolean,
   deep: boolean,
+  now?: CommunityClock,
 ): HistoryCorrectionStage | undefined {
+  const at = foldAt(now);
   const requested = new Map<string, [string, string, string]>();
   for (const event of rekeys) {
     const parsed = parseRekeyResult(event);
@@ -171,7 +174,7 @@ export function projectHistoryControl(
   // Missing evidence is not proof that a floor belonged only to the displaced branch.
   if (floors.unresolved.length) return;
   const carried = mergeControlVerification(
-    deep && prior.length ? foldControl([...prior], keys.material).controlVerification : undefined,
+    deep && prior.length ? foldControl([...prior], keys.material, undefined, at).controlVerification : undefined,
     floors.verification,
   );
   const selected = new Map([...dependencies, ...tip].map((event) => [event.rumor.id, event]));
@@ -183,7 +186,7 @@ export function projectHistoryControl(
     }
   }
   const control = [...selected.values()];
-  const state = foldControl(deep ? control : [...tip], keys.material, carried);
+  const state = foldControl(deep ? control : [...tip], keys.material, carried, at);
   return { state, control, verification: deep ? state.controlVerification : carried, proofCurrent };
 }
 
@@ -276,6 +279,7 @@ export function historyForkProof(options: {
   signal: AbortSignal;
   alive(): boolean;
   acquire(keys: ConcordKeys, author: string): Promise<ExactHistoryRead | undefined>;
+  now?: CommunityClock;
 }): DeepCorrectionOptions<HistoryCorrectionStage> {
   const { accepted, captured, settled, signal, alive, self, acquire } = options;
   const signer = historicalSigner(options.signer, signal);
@@ -312,7 +316,7 @@ export function historyForkProof(options: {
       current: () => receipts.every((p) => p.current()),
     };
     const floors = keys.material.root_epoch >= accepted.root_epoch ? settled : undefined;
-    const value = projectHistoryControl(keys, tip, prior, rekeys, floors, proof.current, true);
+    const value = projectHistoryControl(keys, tip, prior, rekeys, floors, proof.current, true, options.now);
     if (!value) return { kind: "parked" };
     return {
       kind: "ready",

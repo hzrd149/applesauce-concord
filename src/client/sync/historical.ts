@@ -1,3 +1,4 @@
+import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import { foldControl } from "../../helpers/control.ts";
 import { type ConcordKeys, controlPairScope, controlPkFor, type PlaneInfo } from "../../helpers/keys.ts";
 import type {
@@ -223,9 +224,13 @@ export function mergeControlVerification(
 }
 
 /** CORD-03 §3: a verified historical definition may reveal a public plane absent from today's Control. */
-export function archiveChannels(material: JoinMaterial, evidence: DecodedEvent[]): ChannelMetadata[] {
+export function archiveChannels(
+  material: JoinMaterial,
+  evidence: DecodedEvent[],
+  now?: CommunityClock,
+): ChannelMetadata[] {
   // Never supply today's verification floors or feed these heads back into the live fold.
-  return foldControl(evidence, material).channels.filter((channel) => !channel.private);
+  return foldControl(evidence, material, undefined, foldAt(now)).channels.filter((channel) => !channel.private);
 }
 
 /** The held public descriptor gets the currently accepted retirement bound, never a bound from staged metadata. */

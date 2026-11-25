@@ -1,6 +1,7 @@
 // The compatibility epoch walk (CORD-06): fully sync every plane of each held epoch, then follow its rekey plane to
 // the tip. The accepted-current authority read lives in `current-authority-read.ts`; both share `epoch-selection.ts`.
 
+import { foldAt } from "../runtime/clock.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
 import type { ConcordKeys } from "../../helpers/keys.ts";
@@ -96,7 +97,7 @@ async function walkEpoch(
   // 3. Fold control → channels, acquire exact dependencies, re-derive to reveal the
   //    channel addresses, then full-sync only the PUBLIC channel planes.
   const requests = controlDependencyRequests(
-    foldControl([...attempt.history.values()], epochMaterial, attempt.verification),
+    foldControl([...attempt.history.values()], epochMaterial, attempt.verification, foldAt(ctx.now)),
   );
   const needed = claimDependencyAuthors(epochMaterial, requests, attempt);
   if (needed.size && !ctx.signal.aborted) await readDependencyBatch(ctx, evidence, needed);

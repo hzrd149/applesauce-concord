@@ -2,6 +2,7 @@
 // stream paginated REQ and follow verified owner proof independently of slow relays. Selection is shared with the
 // compatibility walk in `epoch-selection.ts`.
 
+import { foldAt } from "../runtime/clock.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { BehaviorSubject, filter, firstValueFrom, type Observable, scan, Subject, take, tap } from "rxjs";
@@ -271,7 +272,7 @@ export async function syncAuthorityEpoch(
   }
 
   // 3. Fold control → channels and schedule the data work they reveal before any dependency read.
-  const state1 = foldControl([...attempt.history.values()], material, attempt.verification);
+  const state1 = foldControl([...attempt.history.values()], material, attempt.verification, foldAt(ctx.now));
   const initialDescriptors = canonicalJson(state1.channels);
   if (!ctx.signal.aborted) {
     evidence.keys = deriveConcordKeys(material, state1.channels, prior);

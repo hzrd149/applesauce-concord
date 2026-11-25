@@ -2,6 +2,7 @@
 // write Control documents (pins, banlist, writer ledgers, channel administration) take this port; the public admin
 // facade composes it rather than being it.
 
+import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { EditionFactory } from "../../factories/control.ts";
@@ -81,6 +82,8 @@ export interface EditionHead {
 
 /** The authority snapshot and Control Plane publication ports one {@link ControlEditionWriter} writes through. */
 export interface ControlEditionWriterOptions {
+  /** The community clock Control folds judge time-bounded evidence against; the wall clock when omitted. */
+  now?: CommunityClock;
   /** Fail closed before permission lookup while the current authority route is unsettled. */
   assertActive?: () => void;
   /** The community's folded state, read as a snapshot at write time: roles/grants
@@ -487,6 +490,7 @@ export class ControlEditionWriter {
         ],
         before.material,
         verification,
+        foldAt(this.opts.now),
       );
       if (preview.controlVerification?.heads.get(eid)?.hash !== own.hash) {
         throw new Error("proposed Control change does not stand under the verified policy");

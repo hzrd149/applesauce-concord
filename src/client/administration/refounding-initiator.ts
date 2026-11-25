@@ -1,6 +1,7 @@
 // Initiating a Refounding is deliberately separate from following one. This owner serializes
 // the protected pending slot, while Authority verifies Control and the ledger installs material.
 // Planning, artifact publication and losing-root recovery are composed from their own modules.
+import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { PublishResponse } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
@@ -81,6 +82,8 @@ export interface RefoundingProposal {
 
 /** Inputs to the internal Refounding owner; network, authority and material have separate owners. */
 export interface RefoundingInitiatorOptions {
+  /** The community clock Control folds judge time-bounded evidence against; the wall clock when omitted. */
+  now?: CommunityClock;
   readonly actor: string;
   readonly signer: ISigner;
   readonly rekeySigner: ISigner;
@@ -357,6 +360,7 @@ export class RefoundingInitiator {
             evidence,
             keys.material,
             state.controlVerification,
+            foldAt(this.options.now),
           ),
           members: state.members,
         }

@@ -87,8 +87,8 @@ export interface HistorySyncOptions {
   scheduler: SyncScheduler;
   /** CurrentSync may already own this exact predecessor's handoff transport. */
   predecessorAcquired?: (author: string) => boolean;
-  /** The signer that opens historical rekeys, and the user it opens them for. */
-  identity: Pick<EpochWalkInputs, "signer" | "self">;
+  /** The signer that opens historical rekeys, the user it opens them for, and the community clock. */
+  identity: Pick<EpochWalkInputs, "signer" | "self" | "now">;
   runtime: HistoryRuntime;
   /** The settled Control floor the view pairs with. */
   floors(): HistoryFloors;
@@ -555,7 +555,16 @@ export class HistorySync {
       // A completed read with no verified winner Control does not justify
       // replacing a currently readable authority projection with an empty one.
       if (!tip.length && (state.everyone || state.metadata)) return;
-      const stage = projectHistoryControl(next, tip, prior, [], view.settled, proofCurrent, false);
+      const stage = projectHistoryControl(
+        next,
+        tip,
+        prior,
+        [],
+        view.settled,
+        proofCurrent,
+        false,
+        this.#options.identity.now,
+      );
       if (stage && proofCurrent() && state.material.community_id === initial.community_id) {
         const prior = predecessor && deriveConcordKeys(predecessor, []);
         if (prior && !await acquire(prior, prior.nextBaseRekey.key.pk, true)) return;
@@ -602,7 +611,10 @@ export class HistorySync {
           if (!alive()) return;
           const rows = await this.#reader.replay(keys, keys.control.pk, signal);
           if (!rows) continue;
-          this.#archives.set(id, archiveChannels(archive, rows.map(({ decoded }) => decoded)));
+          this.#archives.set(
+            id,
+            archiveChannels(archive, rows.map(({ decoded }) => decoded), this.#options.identity.now),
+          );
           this.#planes = undefined;
           this.#enqueueData();
           this.#notify();

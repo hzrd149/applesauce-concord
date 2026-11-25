@@ -4,6 +4,7 @@
 import type { JoinMaterial } from "../../types.ts";
 import type { ConcordInviteLink } from "../invites/invite-manager.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
+import type { CommunityClock } from "./clock.ts";
 import type { CommunityLifecycle } from "./community-lifecycle.ts";
 import type { CommunityEnvironment } from "./environment.ts";
 import type { RekeyDecryptionCache } from "./rekey-decryption.ts";
@@ -26,4 +27,6 @@ export interface CommunityHost {
   inviteLinks?: (communityId: string) => readonly ConcordInviteLink[];
   /** A test may pass the lifecycle to observe teardown. */
   lifecycle?: CommunityLifecycle;
+  /** The one clock every Control fold of this community judges time-bounded evidence against; the wall clock. */
+  clock?: CommunityClock;
 }

@@ -1,3 +1,4 @@
+import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import {
   BehaviorSubject,
   combineLatest,
@@ -53,6 +54,8 @@ interface AuthorityOptions<S> {
   projectState?(state: CommunityState): CommunityState;
   stagedState?(snapshot: MaterialSnapshot<S>): CommunityState | undefined;
   priorKeys?(): ConcordKeys;
+  /** The community clock the Control fold judges time-bounded evidence against; the wall clock when omitted. */
+  now?: CommunityClock;
   operational$: Observable<boolean>;
 }
 
@@ -244,7 +247,7 @@ export class Authority {
               controlRecords(control.rows, material),
               material,
               proof ?? options.settledVerification(),
-              { nowMs: Date.now() },
+              foldAt(options.now),
             );
           }
           stageActive = staged !== undefined;
