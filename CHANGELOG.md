@@ -42,8 +42,7 @@
 - Envelope database factories and `MemoryEnvelopeDatabase` accept a `retention` option that changes the held-message
   limits in `Envelopes.DEFAULT_RETENTION_POLICY` per community, channel and author.
 - Envelope stores and partitions read stored rows through `view$`, which emits the rows and their loading progress
-  together in `"window"`, `"resident"` or `"evidence"` mode (the separate `window$`, `resident$` and `hydration$`-style
-  readers remain only as deprecated aliases).
+  together in `"window"`, `"resident"` or `"evidence"` mode.
 - Envelope database `changes$` events carry `additive: true` when a change can only add rows, so readers can keep
   results computed while it happened.
 - `community.view$` emits material and derived state together, while `usable$` and `authoritative$` distinguish current

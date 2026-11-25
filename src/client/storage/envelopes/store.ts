@@ -1,5 +1,5 @@
 import type { Rumor } from "applesauce-core/helpers/event";
-import { distinctUntilChanged, filter, map, type Observable, Subject, type Subscription } from "rxjs";
+import { filter, type Observable, Subject, type Subscription } from "rxjs";
 import type {
   ConcordEnvelopeDatabase,
   Envelope,
@@ -29,15 +29,11 @@ import type { EnvelopeDrain, EnvelopeSchedulerOptions } from "./scheduler.ts";
 import {
   type EnvelopeEvidenceView,
   type EnvelopeEvidenceViewOptions,
-  type EnvelopeHydration,
-  type EnvelopeResidentBudget,
   type EnvelopeResidentViewOptions,
   type EnvelopeRumorView,
-  type EnvelopeView,
   EnvelopeViewCache,
   type EnvelopeViewCacheOptions,
   type EnvelopeViewOptions,
-  type EnvelopeWindowOptions,
   type EnvelopeWindowViewOptions,
 } from "./view-cache.ts";
 
@@ -56,16 +52,6 @@ export type {
   EnvelopeWindowOptions,
   EnvelopeWindowViewOptions,
 } from "./view-cache.ts";
-
-/** Rows of a view; distinct only when the rows themselves change. */
-function viewRows<Row>(view$: Observable<EnvelopeView<Row>>): Observable<Row[]> {
-  return view$.pipe(map(({ rows }) => rows), distinctUntilChanged());
-}
-
-/** Coverage of a view; distinct only when coverage itself changes. */
-function viewHydration(view$: Observable<EnvelopeView<unknown>>): Observable<EnvelopeHydration> {
-  return view$.pipe(map(({ hydration }) => hydration), distinctUntilChanged());
-}
 
 /** Store resource limits; scheduler limits include unknown-outcome work. */
 export interface ConcordEnvelopeStoreOptions extends EnvelopeSchedulerOptions, EnvelopeViewCacheOptions {}
@@ -438,55 +424,6 @@ export class ConcordEnvelopeStore {
     return this.views.observe(filters, scope, options) as Observable<EnvelopeRumorView | EnvelopeEvidenceView>;
   }
 
-  /** @deprecated Use `view$(filters, scope, { mode: "window", ...options })` and read `rows`. */
-  window$(filters: EnvelopeFilters, scope: EnvelopeScope, options: EnvelopeWindowOptions): Observable<Rumor[]> {
-    return viewRows(this.view$(filters, scope, { ...options, mode: "window" }));
-  }
-
-  /** @deprecated Use `view$(filters, scope, { mode: "resident", ...budget })` and read `rows`. */
-  resident$(filters: EnvelopeFilters, scope: EnvelopeScope, budget: EnvelopeResidentBudget): Observable<Rumor[]> {
-    return viewRows(this.view$(filters, scope, { ...budget, mode: "resident" }));
-  }
-
-  /** @deprecated Use `view$(filters, scope, { mode: "evidence", ...budget })` and read `rows`. */
-  residentEvidence$(
-    filters: EnvelopeFilters,
-    scope: EnvelopeScope,
-    budget: EnvelopeResidentBudget,
-  ): Observable<Envelope[]> {
-    return viewRows(this.view$(filters, scope, { ...budget, mode: "evidence" }));
-  }
-
-  /** @deprecated Use `view$(filters, scope, { mode: "evidence", ...budget })`. */
-  residentEvidenceView$(
-    filters: EnvelopeFilters,
-    scope: EnvelopeScope,
-    budget: EnvelopeResidentBudget,
-  ): Observable<EnvelopeEvidenceView> {
-    return this.view$(filters, scope, { ...budget, mode: "evidence" });
-  }
-
-  /** @deprecated Use `view$` with `mode: "window"` or `"resident"` and read `hydration`. */
-  hydration$(
-    filters: EnvelopeFilters,
-    scope: EnvelopeScope,
-    budget: EnvelopeResidentBudget,
-  ): Observable<EnvelopeHydration> {
-    const options: EnvelopeViewOptions = "limit" in budget
-      ? { ...budget as EnvelopeWindowOptions, mode: "window" }
-      : { ...budget, mode: "resident" };
-    return viewHydration(this.view$(filters, scope, options));
-  }
-
-  /** @deprecated Use `view$(filters, scope, { mode: "evidence", ...budget })` and read `hydration`. */
-  evidenceHydration$(
-    filters: EnvelopeFilters,
-    scope: EnvelopeScope,
-    budget: EnvelopeResidentBudget,
-  ): Observable<EnvelopeHydration> {
-    return viewHydration(this.view$(filters, scope, { ...budget, mode: "evidence" }));
-  }
-
   /** Close admission, release reactive projections and cancel reads without closing the injected adapter. */
   dispose(): void {
     if (this.disposed) return;
@@ -636,60 +573,6 @@ export class ConcordEnvelopePartition {
     scope?: PartitionEnvelopeScope,
   ): Observable<EnvelopeRumorView | EnvelopeEvidenceView> {
     return this.store.view$(filters, this.scope(scope), options);
-  }
-
-  /** @deprecated Use `view$(filters, { mode: "window", ...options })` and read `rows`. */
-  window$(
-    filters: EnvelopeFilters,
-    options: EnvelopeWindowOptions,
-    scope?: PartitionEnvelopeScope,
-  ): Observable<Rumor[]> {
-    return this.store.window$(filters, this.scope(scope), options);
-  }
-
-  /** @deprecated Use `view$(filters, { mode: "resident", ...budget })` and read `rows`. */
-  resident$(
-    filters: EnvelopeFilters,
-    budget: EnvelopeResidentBudget,
-    scope?: PartitionEnvelopeScope,
-  ): Observable<Rumor[]> {
-    return this.store.resident$(filters, this.scope(scope), budget);
-  }
-
-  /** @deprecated Use `view$(filters, { mode: "evidence", ...budget })` and read `rows`. */
-  residentEvidence$(
-    filters: EnvelopeFilters,
-    budget: EnvelopeResidentBudget,
-    scope?: PartitionEnvelopeScope,
-  ): Observable<Envelope[]> {
-    return this.store.residentEvidence$(filters, this.scope(scope), budget);
-  }
-
-  /** @deprecated Use `view$(filters, { mode: "evidence", ...budget })`. */
-  residentEvidenceView$(
-    filters: EnvelopeFilters,
-    budget: EnvelopeResidentBudget,
-    scope?: PartitionEnvelopeScope,
-  ): Observable<EnvelopeEvidenceView> {
-    return this.store.residentEvidenceView$(filters, this.scope(scope), budget);
-  }
-
-  /** @deprecated Use `view$` with `mode: "window"` or `"resident"` and read `hydration`. */
-  hydration$(
-    filters: EnvelopeFilters,
-    budget: EnvelopeResidentBudget,
-    scope?: PartitionEnvelopeScope,
-  ): Observable<EnvelopeHydration> {
-    return this.store.hydration$(filters, this.scope(scope), budget);
-  }
-
-  /** @deprecated Use `view$(filters, { mode: "evidence", ...budget })` and read `hydration`. */
-  evidenceHydration$(
-    filters: EnvelopeFilters,
-    budget: EnvelopeResidentBudget,
-    scope?: PartitionEnvelopeScope,
-  ): Observable<EnvelopeHydration> {
-    return this.store.evidenceHydration$(filters, this.scope(scope), budget);
   }
 
   /** Get a checkpoint scoped to this lease. */

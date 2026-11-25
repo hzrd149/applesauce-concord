@@ -2,7 +2,7 @@ import type { Rumor } from "applesauce-core/helpers/event";
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
-import { filter, firstValueFrom, take } from "rxjs";
+import { distinctUntilChanged, filter, firstValueFrom, map, type Observable, take } from "rxjs";
 import {
   type CommunityStorageState,
   type Envelope,
@@ -18,7 +18,18 @@ import {
 } from "../database.ts";
 import { createMemoryEnvelopeDatabaseFactory, MemoryEnvelopeDatabase } from "../memory/database.ts";
 import { valueBytes } from "../query.ts";
-import { ConcordEnvelopeStore, type EnvelopeEvidenceView, type EnvelopeHydration } from "../store.ts";
+import {
+  type ConcordEnvelopePartition,
+  ConcordEnvelopeStore,
+  type EnvelopeEvidenceView,
+  type EnvelopeHydration,
+} from "../store.ts";
+import type {
+  EnvelopeResidentBudget,
+  EnvelopeView,
+  EnvelopeViewOptions,
+  EnvelopeWindowOptions,
+} from "../view-cache.ts";
 import { fixture } from "./conformance.ts";
 
 function gate(): { promise: Promise<void>; open: () => void } {
@@ -29,10 +40,62 @@ function gate(): { promise: Promise<void>; open: () => void } {
   return { promise, open };
 }
 
+// Row-only and coverage-only projections of `view$`, distinct only when that half changes.
+function rowsOf<Row>(view$: Observable<EnvelopeView<Row>>): Observable<Row[]> {
+  return view$.pipe(map(({ rows }) => rows), distinctUntilChanged());
+}
+
+function hydrationOf(view$: Observable<EnvelopeView<unknown>>): Observable<EnvelopeHydration> {
+  return view$.pipe(map(({ hydration }) => hydration), distinctUntilChanged());
+}
+
+function windowRows(
+  partition: ConcordEnvelopePartition,
+  filters: EnvelopeFilters,
+  options: EnvelopeWindowOptions,
+): Observable<Rumor[]> {
+  return rowsOf(partition.view$(filters, { ...options, mode: "window" }));
+}
+
+function residentRows(
+  partition: ConcordEnvelopePartition,
+  filters: EnvelopeFilters,
+  budget: EnvelopeResidentBudget,
+): Observable<Rumor[]> {
+  return rowsOf(partition.view$(filters, { ...budget, mode: "resident" }));
+}
+
+function evidenceRows(
+  partition: ConcordEnvelopePartition,
+  filters: EnvelopeFilters,
+  budget: EnvelopeResidentBudget,
+): Observable<Envelope[]> {
+  return rowsOf(partition.view$(filters, { ...budget, mode: "evidence" }));
+}
+
+function viewHydration(
+  partition: ConcordEnvelopePartition,
+  filters: EnvelopeFilters,
+  budget: EnvelopeResidentBudget,
+): Observable<EnvelopeHydration> {
+  const options: EnvelopeViewOptions = "limit" in budget
+    ? { ...budget as EnvelopeWindowOptions, mode: "window" }
+    : { ...budget, mode: "resident" };
+  return hydrationOf(partition.view$(filters, options));
+}
+
+function evidenceHydration(
+  partition: ConcordEnvelopePartition,
+  filters: EnvelopeFilters,
+  budget: EnvelopeResidentBudget,
+): Observable<EnvelopeHydration> {
+  return hydrationOf(partition.view$(filters, { ...budget, mode: "evidence" }));
+}
+
 const budget = { limit: 2, maxRows: 2, maxBytes: 16_384 };
 
 describe("ConcordEnvelopeStore", () => {
-  it("publishes rows and hydration together while the deprecated streams emit only their own changes", async () => {
+  it("publishes rows and hydration together while row and coverage projections emit only their own changes", async () => {
     const db = new MemoryEnvelopeDatabase();
     const store = new ConcordEnvelopeStore(db);
     const partition = await store.partition("channels");
@@ -42,8 +105,8 @@ describe("ConcordEnvelopeStore", () => {
     const view$ = partition.view$({}, { ...budget, mode: "window" });
     const subs = [
       view$.subscribe((view) => views.push(view)),
-      partition.window$({}, budget).subscribe((value) => rows.push(value)),
-      partition.hydration$({}, budget).subscribe((value) => status.push(value)),
+      windowRows(partition, {}, budget).subscribe((value) => rows.push(value)),
+      viewHydration(partition, {}, budget).subscribe((value) => status.push(value)),
     ];
     try {
       expect(views).toEqual([{ rows: [], hydration: { status: "provisional" }, rowsRevision: 0 }]);
@@ -120,8 +183,8 @@ describe("ConcordEnvelopeStore", () => {
     const partition = await store.partition("channels");
     const rows: string[][] = [];
     const status: EnvelopeHydration[] = [];
-    const sub = partition.window$({}, budget).subscribe((value) => rows.push(value.map(({ id }) => id)));
-    const coverage = partition.hydration$({}, budget).subscribe((value) => status.push(value));
+    const sub = windowRows(partition, {}, budget).subscribe((value) => rows.push(value.map(({ id }) => id)));
+    const coverage = viewHydration(partition, {}, budget).subscribe((value) => status.push(value));
     try {
       expect(rows).toEqual([[]]);
       expect(status.at(-1)?.status).toEqual("provisional");
@@ -226,15 +289,15 @@ describe("ConcordEnvelopeStore", () => {
     const store = new ConcordEnvelopeStore(db, { maxViews: 1 });
     const first = await store.partition("first");
     const second = await store.partition("second");
-    const sub = first.window$({}, budget).subscribe();
+    const sub = windowRows(first, {}, budget).subscribe();
     try {
       await slowRead.promise;
-      const denied = await firstValueFrom(second.hydration$({}, budget));
+      const denied = await firstValueFrom(viewHydration(second, {}, budget));
       expect(denied).toMatchObject({ status: "incomplete", reason: "budget" });
       const write = first.add(fixture("first", 1));
       sub.unsubscribe();
       const complete = await firstValueFrom(
-        second.hydration$({}, budget).pipe(filter(({ status }) => status === "ready")),
+        viewHydration(second, {}, budget).pipe(filter(({ status }) => status === "ready")),
       );
       expect(complete.status).toBe("ready");
       expect((await write).status).toBe("durable");
@@ -308,7 +371,7 @@ describe("ConcordEnvelopeStore", () => {
       await writeStarted.promise;
       const second = partition.add(fixture("channels", 2));
       let completed = false;
-      const sub = partition.window$({}, budget).subscribe({ complete: () => completed = true });
+      const sub = windowRows(partition, {}, budget).subscribe({ complete: () => completed = true });
       await readStarted.promise;
       const queuedRead = partition.page({}, { limit: 1 });
       const rejected = expect(queuedRead).rejects.toThrow("disposed");
@@ -379,7 +442,7 @@ describe("ConcordEnvelopeStore", () => {
     const abort = new AbortController();
     const partition = await store.partition("channels");
     const rows: string[][] = [];
-    const window = partition.window$({}, budget).subscribe((value) => rows.push(value.map(({ id }) => id)));
+    const window = windowRows(partition, {}, budget).subscribe((value) => rows.push(value.map(({ id }) => id)));
     try {
       const state = await db.communityState();
       const candidate = fixture("channels", 1);
@@ -416,17 +479,17 @@ describe("ConcordEnvelopeStore", () => {
     try {
       await db.put([a, b, c], partition.lease);
       const bounded = { ...budget, maxBytes: valueBytes([c.rumor]) };
-      const latest = await firstValueFrom(partition.window$({}, bounded).pipe(filter((rows) => rows.length > 0)));
+      const latest = await firstValueFrom(windowRows(partition, {}, bounded).pipe(filter((rows) => rows.length > 0)));
       expect(latest.map(({ id }) => id)).toEqual([c.rumorId]);
       expect(valueBytes(latest)).toBeLessThanOrEqual(bounded.maxBytes);
       const observed: string[][] = [];
-      const window = partition.window$({}, budget).subscribe((rows) => observed.push(rows.map(({ id }) => id)));
+      const window = windowRows(partition, {}, budget).subscribe((rows) => observed.push(rows.map(({ id }) => id)));
       try {
-        await firstValueFrom(partition.hydration$({}, budget).pipe(filter(({ status }) => status === "ready")));
+        await firstValueFrom(viewHydration(partition, {}, budget).pipe(filter(({ status }) => status === "ready")));
         expect(observed.at(-1)).toEqual([c.rumorId, b.rumorId]);
         expect(await partition.remove([c.wrapId, "absent"])).toBe(1);
         expect(await partition.remove([c.wrapId])).toBe(0);
-        await firstValueFrom(partition.hydration$({}, budget).pipe(filter(({ status }) => status === "ready")));
+        await firstValueFrom(viewHydration(partition, {}, budget).pipe(filter(({ status }) => status === "ready")));
         expect(observed.at(-1)).toEqual([b.rumorId, a.rumorId]);
       } finally {
         window.unsubscribe();
@@ -452,14 +515,14 @@ describe("ConcordEnvelopeStore", () => {
       await db.put([first, later, other], partition.lease);
       const seen: string[][] = [];
       const scope = { maxRows: 2, maxBytes: 8192 };
-      const result = partition.residentEvidence$({}, scope).subscribe((rows) =>
+      const result = evidenceRows(partition, {}, scope).subscribe((rows) =>
         seen.push(rows.map(({ wrapId }) => wrapId))
       );
       try {
-        await firstValueFrom(partition.evidenceHydration$({}, scope).pipe(filter(({ status }) => status === "ready")));
+        await firstValueFrom(evidenceHydration(partition, {}, scope).pipe(filter(({ status }) => status === "ready")));
         expect(seen.at(-1)).toEqual([later.wrapId, other.wrapId]);
         const tiny = await firstValueFrom(
-          partition.evidenceHydration$({}, { ...scope, maxRows: 1 }).pipe(
+          evidenceHydration(partition, {}, { ...scope, maxRows: 1 }).pipe(
             filter(({ status }) => status === "incomplete"),
           ),
         );
@@ -495,14 +558,14 @@ describe("ConcordEnvelopeStore", () => {
     const first = fixture("channels", 1, { created: 101 });
     const later = fixture("channels", 2, { created: 102 });
     await db.put([first], partition.lease);
-    const resident = partition.resident$({}, { maxRows: 4, maxBytes: 8192 }).subscribe((rows) =>
+    const resident = residentRows(partition, {}, { maxRows: 4, maxBytes: 8192 }).subscribe((rows) =>
       seen.push(rows.map(({ id }) => id))
     );
     try {
       await continuation.promise;
       await db.put([later], partition.lease);
       const ready = firstValueFrom(
-        partition.hydration$({}, { maxRows: 4, maxBytes: 8192 }).pipe(
+        viewHydration(partition, {}, { maxRows: 4, maxBytes: 8192 }).pipe(
           filter(({ status }) => status === "ready"),
           take(1),
         ),
@@ -554,10 +617,10 @@ describe("ConcordEnvelopeStore", () => {
       );
       await db.put(rows, partition.lease);
       const visible = firstValueFrom(
-        partition.window$({ "#channel": ["visible", "unindexed"] }, budget).pipe(filter((rows) => rows.length > 0)),
+        windowRows(partition, { "#channel": ["visible", "unindexed"] }, budget).pipe(filter((rows) => rows.length > 0)),
       );
       const hydration = firstValueFrom(
-        partition.hydration$({ "#channel": ["visible", "unindexed"] }, budget).pipe(
+        viewHydration(partition, { "#channel": ["visible", "unindexed"] }, budget).pipe(
           filter(({ status }) => status !== "provisional"),
         ),
       );
@@ -597,12 +660,12 @@ describe("ConcordEnvelopeStore", () => {
     const seen: string[] = [];
     const scope = { ...budget, limit: 1 };
     await db.put([first], lease);
-    const sub = partition.window$({}, scope).subscribe(([head]) => {
+    const sub = windowRows(partition, {}, scope).subscribe(([head]) => {
       if (head) seen.push(head.id);
     });
     try {
       const hydrated = await firstValueFrom(
-        partition.hydration$({}, scope).pipe(filter(({ status }) => status === "ready")),
+        viewHydration(partition, {}, scope).pipe(filter(({ status }) => status === "ready")),
       );
       expect(hydrated.status).toBe("ready");
       expect(seen[0]).toBe(first.rumorId);
@@ -623,7 +686,7 @@ describe("ConcordEnvelopeStore", () => {
     const candidate = fixture("control", 1);
     const seen: string[] = [];
     let complete = false;
-    const sub = partition.residentEvidence$({}, budget).subscribe({
+    const sub = evidenceRows(partition, {}, budget).subscribe({
       next: ([row]) => {
         if (!row) return;
         seen.push(row.rumor.content);
@@ -637,7 +700,7 @@ describe("ConcordEnvelopeStore", () => {
         if (complete) seen.push("late");
       });
       expect((await partition.add(candidate)).status).toBe("durable");
-      await firstValueFrom(partition.evidenceHydration$({}, budget).pipe(filter(({ status }) => status === "ready")));
+      await firstValueFrom(evidenceHydration(partition, {}, budget).pipe(filter(({ status }) => status === "ready")));
       expect(seen).toEqual([""]);
       expect((await partition.envelopesOf(candidate.rumorId, { limit: 1 })).rows[0].rumor.content).toBe("");
       store.dispose();
