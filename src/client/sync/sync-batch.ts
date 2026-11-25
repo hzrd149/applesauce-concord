@@ -21,6 +21,9 @@ export interface SyncBatch {
   skipped: number;
   /** All requested relay reads completed; use only for duties requiring a complete snapshot. */
   complete?: boolean;
+  /** How many requested relays completed their read once every read settled; absent when the read was cancelled or
+   *  ended early by `until`. At least one is proof the result is a completed read, not a silent failure. */
+  completedRelays?: number;
   /** Decode a batch wrap, reusing the authentication and decryption already done at the loader boundary. */
   decode: (event: NostrEvent, info: PlaneInfo) => DecodedEvent | null;
 }
@@ -170,7 +173,8 @@ export async function syncAuthorBatch(
   }
   if (!result) return batch;
   const outcomes = Object.values(result.status.relays);
-  batch.complete = outcomes.length > 0 && outcomes.every((relay) => relay.state === "complete");
+  batch.completedRelays = outcomes.filter((relay) => relay.state === "complete").length;
+  batch.complete = outcomes.length > 0 && batch.completedRelays === outcomes.length;
   if (outcomes.length > 0 && !outcomes.some((relay) => relay.state === "complete")) {
     throw new AggregateError(
       outcomes.map((relay) => relay.error ?? new Error(`Sync relay ${relay.relay} was ${relay.state}`)),

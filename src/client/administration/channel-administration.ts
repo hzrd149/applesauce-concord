@@ -13,7 +13,7 @@ import {
   refoundAuthority,
   vacVerifier,
 } from "../../helpers/permissions.ts";
-import { groupRotations, parseRekeyResult } from "../../helpers/rekey.ts";
+import { groupRotations, type ParsedRekey, parseRekeyResult } from "../../helpers/rekey.ts";
 import { type ChannelKey, type CommunityState, type JoinMaterial, PERM, VSK } from "../../types.ts";
 import { reportUnacknowledgedPublish, requirePublishAck } from "../invites/revocation.ts";
 import { type ActionAuthority, sameActionCoordinate } from "../runtime/community-runtime.ts";
@@ -23,7 +23,7 @@ import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import { explicitAncestors } from "../sync/historical.ts";
 import type { SyncScheduler } from "../sync/scheduler.ts";
-import { syncAuthorBatch } from "../sync/sync-batch.ts";
+import { syncAuthorBatch, type SyncBatch } from "../sync/sync-batch.ts";
 import type { SyncRead } from "../sync/context.ts";
 
 interface ConversionEvidence {
@@ -350,6 +350,16 @@ export class ChannelAdministration<S = never> {
     );
   }
 
+  /**
+   * CORD-03 §2: the highest epoch the Channel was ever private at, read from the complete, authorized rotations its
+   * rekey addresses hold under every held root (CORD-06 §2-§3).
+   *
+   * Each probe is streamed: a complete authorized rotation at the probed epoch is one-way evidence and advances the
+   * probe as soon as any relay serves it. Only the final absence ("nothing at the next epoch") is a proof barrier, as
+   * CORD-03 §2 numbers the new era from it. That barrier waits for every relay read to settle under the loader's own
+   * per-relay progress timeout, and needs at least one relay to have completed (the batch refuses an all-failed read);
+   * a relay that errored, timed out or was skipped as unhealthy is logged by the batch, not treated as proof.
+   */
   async #latestPrivateEpoch(channelId: string, from: number, check: () => void): Promise<number> {
     const material = this.#o.authorityMaterial();
     const roots = [material, ...explicitAncestors(material)];
@@ -364,24 +374,34 @@ export class ChannelAdministration<S = never> {
         { type: "channel-bootstrap", convKey: key.convKey, channelId, epoch },
       ]));
       this.#o.signers.register(keys);
-      const context = this.#o.syncTransport;
-      const batch = await syncAuthorBatch(context, [...planes.keys()], planes, epoch, this.#o.scheduler);
-      check();
-      if (!batch.complete) throw new Error("private channel rotation history is incomplete");
-      const parsed = batch.events.flatMap((wire) => {
+      const parse = (wire: NostrEvent, decode: SyncBatch["decode"]): ParsedRekey[] => {
         const info = planes.get(wire.pubkey);
-        const decoded = info && batch.decode(wire, info);
+        const decoded = info && decode(wire, info);
         const result = decoded && parseRekeyResult(decoded);
         return result?.kind === "parsed" && result.value.scopeIdHex === channelId &&
             result.value.newEpoch === BigInt(epoch) && result.value.prevEpoch === BigInt(epoch - 1)
           ? [result.value]
           : [];
-      });
-      if (
-        !groupRotations(parsed).some((rotation) =>
+      };
+      const rotated = (parsed: ParsedRekey[]) =>
+        groupRotations(parsed).some((rotation) =>
           rotation.complete && channelRotationVac(this.#o.authority.current())(rotation.rotator, rotation.vac)
-        )
-      ) return highest;
+        );
+      const arrivals: ParsedRekey[] = [];
+      const batch = await syncAuthorBatch(
+        this.#o.syncTransport,
+        [...planes.keys()],
+        planes,
+        epoch,
+        this.#o.scheduler,
+        { until: (wire, decode) => (arrivals.push(...parse(wire, decode)), rotated(arrivals)) },
+      );
+      check();
+      if (!rotated(batch.events.flatMap((wire) => parse(wire, batch.decode)))) {
+        // Absence numbers the new era, so it stands only on a read some relay actually completed.
+        if (!batch.completedRelays) throw new Error("private channel rotation history could not be read");
+        return highest;
+      }
       highest = epoch;
     }
     throw new Error("private channel rotation discovery requires more history");

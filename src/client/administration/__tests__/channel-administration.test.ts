@@ -3,16 +3,18 @@ import { it } from "@std/testing/bdd";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers/signers/private-key-signer";
-import { EMPTY } from "rxjs";
+import { FakeTime } from "@std/testing/time";
+import { EMPTY, NEVER, of } from "rxjs";
 import { EditionFactory } from "../../../factories/control.ts";
 import { parseChannelMetadataV2, sealChannelMetadataV2 } from "../../../helpers/channel-metadata-v2.ts";
 import { createCommunity } from "../../../helpers/community.ts";
 import { foldControl } from "../../../helpers/control.ts";
 import { everyoneLocator } from "../../../helpers/crypto.ts";
-import { deriveConcordKeys, privateHistoryPlanes, wrapForTarget } from "../../../helpers/keys.ts";
+import { buildChannelRekey, deriveConcordKeys, privateHistoryPlanes, wrapForTarget } from "../../../helpers/keys.ts";
 import { logger } from "../../../logger.ts";
 import { type ChannelKey, type DecodedEvent, PERM, type RumorTemplate, VSK } from "../../../types.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
@@ -25,7 +27,15 @@ const relay = "wss://relay.damus.io/";
 const privateId = "ac".repeat(32);
 const channel: ChannelKey = { id: privateId, key: "bd".repeat(32), epoch: 1, name: "original" };
 
-async function fixture(privateChannel: boolean) {
+/** A configured relay that accepts every read and never answers, EOSEs or closes. */
+const silent = "wss://silent.test/";
+
+interface FixtureOptions {
+  /** The relays conversion reads from; default only the healthy one. */
+  relays?: string[];
+}
+
+async function fixture(privateChannel: boolean, options: FixtureOptions = {}) {
   const signer = new PrivateKeySigner(generateSecretKey());
   const actor = await signer.getPublicKey();
   const genesis = await createCommunity({ ownerPubkey: actor, name: "Test", relays: [relay] });
@@ -74,8 +84,17 @@ async function fixture(privateChannel: boolean) {
   const current = () => foldControl(events, ledger.current.material);
   const editions: { stage: boolean | string; content: string }[] = [];
   const sent: NostrEvent[] = [];
-  const fakeRelay = { request: () => EMPTY, getSupported: () => Promise.resolve(null) };
-  const pool = { relay: () => fakeRelay } as unknown as RelayPool;
+  // The healthy relay answers each read with the held wraps its filter's authors match.
+  const held: NostrEvent[] = [];
+  const fakeRelay = {
+    request: (filters: Filter | Filter[]) => {
+      const authors = new Set([filters].flat().flatMap((filter) => filter.authors ?? []));
+      return of(...held.filter((wrap) => authors.has(wrap.pubkey)));
+    },
+    getSupported: () => Promise.resolve(null),
+  };
+  const silentRelay = { request: () => NEVER, getSupported: () => Promise.resolve(null) };
+  const pool = { relay: (url: string) => url === silent ? silentRelay : fakeRelay } as unknown as RelayPool;
   let beforeSend = () => {};
   let beforeEdition = () => {};
   let active = true;
@@ -149,7 +168,7 @@ async function fixture(privateChannel: boolean) {
       pool,
       signers,
       eventStore: store,
-      relays: [relay],
+      relays: options.relays ?? [relay],
       logger: log,
       decodeLogger: log,
       signal: new AbortController().signal,
@@ -164,6 +183,8 @@ async function fixture(privateChannel: boolean) {
     editions,
     sent,
     actor,
+    signer,
+    hold: (wraps: NostrEvent[]) => held.push(...wraps),
     general: genesis.generalChannelId,
     disable: () => active = false,
     setBeforeSend: (hook: () => void) => beforeSend = hook,
@@ -245,6 +266,71 @@ it("private conversion delivers the new read key before publishing sealed metada
     expect(f.editions[0].stage).toBe("private channel metadata");
     const next = f.current().channels.find(({ channel_id }) => channel_id === f.general);
     expect(next).toMatchObject({ private: true, creator: f.actor, sealedEpoch: "1" });
+  } finally {
+    f.dispose();
+  }
+});
+
+/** Advance fake time a second at a time until `run` settles; returns the fake milliseconds that took. */
+async function settle(time: FakeTime, run: Promise<unknown>, limit = 180_000): Promise<number> {
+  let settled = false;
+  run.then(() => settled = true, () => settled = true);
+  let elapsed = 0;
+  while (!settled && elapsed < limit) {
+    await time.tickAsync(1_000);
+    elapsed += 1_000;
+  }
+  return elapsed;
+}
+
+it("private conversion proceeds from a healthy relay while another configured relay never answers", async () => {
+  using time = new FakeTime();
+  const f = await fixture(false, { relays: [relay, silent] });
+  try {
+    const run = f.admin.setChannelPrivacy(f.general, true);
+    await settle(time, run);
+    await run;
+    expect(f.sent).toHaveLength(1);
+    expect(f.ledger.current.material.channels[0]?.epoch).toBe(1);
+  } finally {
+    f.dispose();
+  }
+});
+
+it("private conversion advances past an earlier era a healthy relay serves without waiting on a silent one", async () => {
+  using time = new FakeTime();
+  const f = await fixture(false, { relays: [relay, silent] });
+  try {
+    // An earlier private era at epoch 1, as an owner's earlier conversion left it at the Channel's rekey address.
+    const material = f.ledger.current.material;
+    const prior = await buildChannelRekey(
+      material,
+      { id: f.general, epoch: 0, key: material.community_root, name: "general" },
+      f.signer,
+      { recipients: [f.actor], self: f.actor },
+    );
+    expect(prior.newEpoch).toBe(1);
+    f.hold(prior.rekeyWraps);
+    const run = f.admin.setChannelPrivacy(f.general, true);
+    const elapsed = await settle(time, run);
+    await run;
+    expect(f.ledger.current.material.channels[0]?.epoch).toBe(2);
+    // The epoch-1 rotation settles its probe on arrival; only the final absence read waits out the silent relay.
+    expect(elapsed).toBeLessThan(45_000);
+  } finally {
+    f.dispose();
+  }
+});
+
+it("private conversion refuses to number a new era when no relay completed its read", async () => {
+  using time = new FakeTime();
+  const f = await fixture(false, { relays: [silent] });
+  try {
+    const run = f.admin.setChannelPrivacy(f.general, true);
+    await settle(time, run);
+    await expect(run).rejects.toThrow("no relay completed");
+    expect(f.sent).toHaveLength(0);
+    expect(f.editions).toHaveLength(0);
   } finally {
     f.dispose();
   }

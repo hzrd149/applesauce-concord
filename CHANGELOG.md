@@ -78,6 +78,9 @@
 
 ### Fixed
 
+- `community.admin.setChannelPrivacy(channelId, true)` no longer fails with "private channel rotation history is
+  incomplete" when one configured relay is offline or silent; it proceeds from the relays that answered once the
+  unresponsive one times out, and still refuses when no relay could be read.
 - Channel timelines (`timeline$`, `timelineWindow$`, `messages$`) keep emitting while new messages arrive continuously
   and show retained messages much sooner after a community starts or catches up.
 - Open channel `messages$` and chat timeline models no longer recompute every second; they re-check only when a held
