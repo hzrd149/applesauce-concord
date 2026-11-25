@@ -68,3 +68,9 @@ export function writerBackstopAttemptsKey(pubkey: string, communityId: string, c
   const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId, channelId]))));
   return `concord:writer-backstop:v1:${scope}`;
 }
+
+/** The channel ids holding a writer backstop record for one account and Community, so leaving can erase each one. */
+export function writerBackstopChannelsKey(pubkey: string, communityId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
+  return `concord:writer-backstop-channels:v1:${scope}`;
+}

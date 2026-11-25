@@ -10,6 +10,7 @@ import { CleanupRollbackJournal } from "../cleanup-rollback.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../envelopes/memory/database.ts";
 import { accountCleanupJournalKey, accountCleanupRollbackKey, communityKeyValueKeys } from "../key-value/keys.ts";
 import type { NormalizedConcordStorage } from "../key-value/storage.ts";
+import { WriterBackstopAttempts } from "../key-value/writer-backstop-attempts.ts";
 
 const account = "alice";
 const communityId = "community";
@@ -85,6 +86,23 @@ describe("account cleanup policy", () => {
       expect(f.records.has(f.journalKey)).toBe(false);
     });
   }
+
+  it("erases every channel's writer backstop record with a whole community", async () => {
+    const f = fixture();
+    const attempts = new WriterBackstopAttempts(f.storage);
+    await Promise.all([
+      attempts.save(account, communityId, "general", { ledger: 1 }),
+      attempts.save(account, communityId, "private", { serve: 2 }),
+      attempts.save(account, "other", "general", { self: 3 }),
+    ]);
+    const owner = createAccountCleanup(f.setup(() => Promise.resolve("unresolved")));
+    const decision = await owner.remove(await f.request("leave"), () => Promise.resolve("committed"));
+    expect(decision).toBe("committed");
+    expect(await attempts.load(account, communityId, "general")).toEqual({});
+    expect(await attempts.load(account, communityId, "private")).toEqual({});
+    expect([...f.records.keys()].filter((key) => key.startsWith("concord:writer-backstop"))).toHaveLength(2);
+    expect(await attempts.load(account, "other", "general")).toMatchObject({ self: 3 });
+  });
 
   it("lets a receipt-only resolver finish a whole-community leave interrupted after approval", async () => {
     const f = fixture();

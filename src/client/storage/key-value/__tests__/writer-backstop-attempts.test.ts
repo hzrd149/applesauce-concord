@@ -1,9 +1,9 @@
 import { it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { writerBackstopAttemptsKey } from "../keys.ts";
+import { writerBackstopAttemptsKey, writerBackstopChannelsKey } from "../keys.ts";
 import { memoryStorage } from "../memory.ts";
-import { WriterBackstopAttempts } from "../writer-backstop-attempts.ts";
+import { eraseWriterBackstopAttempts, WriterBackstopAttempts } from "../writer-backstop-attempts.ts";
 
 const ACCOUNT = "aa".repeat(32);
 const COMMUNITY = "bb".repeat(32);
@@ -38,4 +38,23 @@ it("keeps records in memory for the session without storage", async () => {
   await first.save(ACCOUNT, COMMUNITY, CHANNEL, { ledger: 1 });
   expect(await first.load(ACCOUNT, COMMUNITY, CHANNEL)).toEqual({ ledger: 1 });
   expect(await new WriterBackstopAttempts().load(ACCOUNT, COMMUNITY, CHANNEL)).toEqual({});
+});
+
+it("erases one channel's record, or every indexed channel of a community with its index", async () => {
+  const storage = memoryStorage();
+  const attempts = new WriterBackstopAttempts(storage);
+  const other = "ee".repeat(32);
+  await Promise.all([
+    attempts.save(ACCOUNT, COMMUNITY, CHANNEL, { ledger: 1 }),
+    attempts.save(ACCOUNT, COMMUNITY, other, { ledger: 2 }),
+  ]);
+  expect(JSON.parse((await storage.getItem(writerBackstopChannelsKey(ACCOUNT, COMMUNITY)))!)).toEqual([CHANNEL, other]);
+
+  await eraseWriterBackstopAttempts(storage, ACCOUNT, COMMUNITY, CHANNEL);
+  expect(await attempts.load(ACCOUNT, COMMUNITY, CHANNEL)).toEqual({});
+  expect(await attempts.load(ACCOUNT, COMMUNITY, other)).toMatchObject({ ledger: 2 });
+
+  await eraseWriterBackstopAttempts(storage, ACCOUNT, COMMUNITY);
+  expect(await storage.getItem(writerBackstopAttemptsKey(ACCOUNT, COMMUNITY, other))).toBeNull();
+  expect(await storage.getItem(writerBackstopChannelsKey(ACCOUNT, COMMUNITY))).toBeNull();
 });

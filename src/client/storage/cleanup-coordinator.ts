@@ -6,6 +6,7 @@ import { CleanupRollbackJournal } from "./cleanup-rollback.ts";
 import { accountCleanupJournalKey, communityKeyValueKeys } from "./key-value/keys.ts";
 import { type ConcordStorage, normalizeStorage } from "./key-value/storage.ts";
 import { channelPartition } from "./envelopes/partitions.ts";
+import { eraseWriterBackstopAttempts } from "./key-value/writer-backstop-attempts.ts";
 
 /** Exact durable-state fingerprints only. Never put secret key material in the journal. */
 export interface CleanupTransition {
@@ -623,10 +624,12 @@ export function createAccountCleanup(setup: AccountCleanupSetup): AccountCleanup
       : envelope,
     mediaFactory: setup.mediaFactory,
     eraseKeyValue: async ({ account, communityId, channelId }) => {
-      if (channelId !== undefined) return; // Channel checkpoints belong to its envelope partition.
-      const results = await Promise.allSettled(
-        communityKeyValueKeys(account, communityId).map((key) => storage.removeItem(key)),
-      );
+      // Channel checkpoints belong to its envelope partition; only its writer backstop record is key-value state.
+      if (channelId !== undefined) return await eraseWriterBackstopAttempts(storage, account, communityId, channelId);
+      const results = await Promise.allSettled([
+        ...communityKeyValueKeys(account, communityId).map((key) => storage.removeItem(key)),
+        eraseWriterBackstopAttempts(storage, account, communityId),
+      ]);
       const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
       if (failures.length) throw new AggregateError(failures, "Community key-value cleanup failed");
     },

@@ -1,6 +1,6 @@
 // The persisted last attempts of an account's event-driven writer backstop, per channel. Internal: not exported from
 // any barrel.
-import { writerBackstopAttemptsKey } from "./keys.ts";
+import { writerBackstopAttemptsKey, writerBackstopChannelsKey } from "./keys.ts";
 import type { NormalizedConcordStorage } from "./storage.ts";
 
 /** When each kind of backstop action was last attempted for one channel, in milliseconds. */
@@ -21,6 +21,7 @@ const MAX_STOPS = 256;
 /** Reads and replaces backstop attempt records; kept in memory for the session when no storage is configured. */
 export class WriterBackstopAttempts {
   private readonly memory = new Map<string, WriterBackstopAttemptRecord>();
+  private tail: Promise<void> = Promise.resolve();
 
   /** @param storage The account's key/value store; omitted, records last for this session only. */
   constructor(private readonly storage?: Pick<NormalizedConcordStorage, "getItem" | "setItem"> | undefined) {}
@@ -53,15 +54,58 @@ export class WriterBackstopAttempts {
     };
   }
 
-  /** Replace the record of one account's channel. */
-  async save(
+  /** Replace the record of one account's channel, indexing the channel first so community erasure can find it. */
+  save(
     account: string,
     communityId: string,
     channelId: string,
     record: WriterBackstopAttemptRecord,
   ): Promise<void> {
     const key = writerBackstopAttemptsKey(account, communityId, channelId);
-    if (this.storage) await this.storage.setItem(key, JSON.stringify(record));
-    else this.memory.set(key, record);
+    const storage = this.storage;
+    if (!storage) {
+      this.memory.set(key, record);
+      return Promise.resolve();
+    }
+    // Serialized so two channels first saved together cannot drop each other from the shared index.
+    const write = this.tail.then(async () => {
+      const index = writerBackstopChannelsKey(account, communityId);
+      const channels = readChannels(await storage.getItem(index));
+      if (!channels.includes(channelId)) await storage.setItem(index, JSON.stringify([...channels, channelId]));
+      await storage.setItem(key, JSON.stringify(record));
+    });
+    this.tail = write.catch(() => {});
+    return write;
   }
+}
+
+/** The indexed channel ids; a malformed index reads as empty. */
+function readChannels(raw: string | null): string[] {
+  if (raw === null) return [];
+  try {
+    const stored: unknown = JSON.parse(raw);
+    return Array.isArray(stored) ? stored.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Erase an account's backstop records for one channel, or for every indexed channel of a Community and the index
+ * itself. Records go before the index, so an interrupted erasure is found again on retry.
+ */
+export async function eraseWriterBackstopAttempts(
+  storage: Pick<NormalizedConcordStorage, "getItem" | "removeItem">,
+  account: string,
+  communityId: string,
+  channelId?: string,
+): Promise<void> {
+  if (channelId !== undefined) {
+    await storage.removeItem(writerBackstopAttemptsKey(account, communityId, channelId));
+    return;
+  }
+  const index = writerBackstopChannelsKey(account, communityId);
+  const channels = readChannels(await storage.getItem(index));
+  await Promise.all(channels.map((id) => storage.removeItem(writerBackstopAttemptsKey(account, communityId, id))));
+  await storage.removeItem(index);
 }
