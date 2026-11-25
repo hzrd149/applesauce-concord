@@ -8,6 +8,7 @@ import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
 import { ConcordCommunity } from "../community.ts";
 import { CommunityLifecycle, type CommunityTeardownPhase } from "../runtime/community-lifecycle.ts";
 import { memoryStorage } from "../storage/key-value/memory.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
 import { settle } from "./settle.ts";
 import { fakeRelayPool } from "./test-utils.ts";
 
@@ -123,6 +124,51 @@ describe("ConcordCommunity teardown", () => {
       expect(trace.seal).toEqual(SEAL);
     } finally {
       community.dispose();
+      eventStore.dispose();
+      await settle();
+    }
+  });
+
+  it("releases the envelope database handle and started services when construction fails", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Abandoned", relays: ["wss://fake"] });
+    const trace: Record<CommunityTeardownPhase, string[]> = { seal: [], dispose: [] };
+    const lifecycle = new CommunityLifecycle({ trace: (phase, step) => trace[phase].push(step) });
+    // A step registered twice makes construction throw part-way, after the envelope database was opened.
+    lifecycle.own("media", { dispose: () => trace.dispose.push("held-media") });
+    const memory = createMemoryEnvelopeDatabaseFactory();
+    let opened = 0;
+    let closed = 0;
+    const eventStore = new EventStore();
+    try {
+      expect(() =>
+        new ConcordCommunity({
+          storage: memoryStorage(),
+          material: genesis.material,
+          signer,
+          pubkey,
+          pool: fakeRelayPool().pool,
+          eventStore,
+          relays: ["wss://fake"],
+          envelopeDatabaseFactory: (account, communityId) => {
+            const database = memory(account, communityId);
+            opened++;
+            const close = database.close.bind(database);
+            database.close = () => (closed++, close());
+            return database;
+          },
+        }, { lifecycle })
+      ).toThrow("community teardown media is already registered");
+      await settle();
+      expect(opened).toBe(1);
+      expect(closed).toBe(1);
+      expect(lifecycle.state.value).toBe("disposed");
+      expect(lifecycle.signal.aborted).toBe(true);
+      expect(trace.dispose).toContain("publisher");
+      expect(trace.dispose).toContain("current-sync");
+      expect(trace.dispose).toContain("envelopes");
+    } finally {
       eventStore.dispose();
       await settle();
     }

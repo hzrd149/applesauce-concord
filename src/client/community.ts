@@ -32,7 +32,11 @@ import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
 
 import { logger } from "../logger.ts";
 import { DutyScope } from "./runtime/lifecycle.ts";
-import { CommunityLifecycle } from "./runtime/community-lifecycle.ts";
+import {
+  CommunityLifecycle,
+  type CommunityTeardown,
+  type CommunityTeardownStep,
+} from "./runtime/community-lifecycle.ts";
 import type { CommunityRuntime } from "./runtime/community-runtime.ts";
 import { RekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import { metadataRelays } from "./state/metadata-relays.ts";
@@ -783,8 +787,8 @@ export class ConcordCommunity {
     });
     this.onRemoved = options.onRemoved;
     this.onRefounded = options.onRefounded;
-    // Seed extras before deriving status observables. If construction fails,
-    // release this subscription only: the rest of the instance may be uninitialized.
+    // Seed extras before deriving status observables. If construction fails, abandonConstruction() releases what was
+    // acquired so far, the envelope database handle included: the rest of the instance may be uninitialized.
     this.extras = environment.extras;
     try {
       this.keyCache = new KeysCache(options.material);
@@ -1527,9 +1531,41 @@ export class ConcordCommunity {
       ).subscribe((relays) => this.currentSync.adoptMetadataRelays(relays));
       this.ownTeardown();
     } catch (err) {
-      this.ownedEnvironment?.dispose();
+      this.abandonConstruction();
       throw err;
     }
+  }
+
+  /**
+   * Construction failed part-way: run every teardown that can still run, guarded because later services were never
+   * assigned, then close the envelope database handle the constructor opened. The client may retry construction, so
+   * nothing acquired here may outlive the failed instance.
+   */
+  private abandonConstruction(): void {
+    const guard = (step: CommunityTeardownStep, run?: () => void) =>
+      run && (() => {
+        try {
+          run();
+        } catch (error) {
+          this.log("abandoned construction teardown %s failed: %O", step, error);
+        }
+      });
+    const unregistered = new Set(this.lifecycle.unregistered());
+    try {
+      this.ownTeardown((step, teardown) => {
+        if (!unregistered.has(step)) return;
+        // Settling outstanding work reads services that may not exist; nothing was accepted yet, so just complete.
+        const owned = step === "diagnostics" ? { dispose: () => this.diagnostics.complete() } : teardown;
+        this.lifecycle.own(step, { seal: guard(step, owned.seal), dispose: guard(step, owned.dispose) });
+      });
+    } catch (error) {
+      // Only the trailing admissions subscription can throw here, after every teardown was registered.
+      this.log("abandoned construction teardown registration stopped: %O", error);
+    }
+    this.lifecycle.dispose();
+    void this.envelopeDatabase?.close().catch((error) =>
+      this.log("abandoned construction envelope database close failed: %O", error)
+    );
   }
 
   /** The community's current membership/key material. Replaced wholesale on each adopted
@@ -2008,8 +2044,9 @@ export class ConcordCommunity {
   }
 
   /** Every service registers its seal and dispose teardown once; {@link CommunityLifecycle} fixes the order. */
-  private ownTeardown(): void {
-    const own = this.lifecycle.own.bind(this.lifecycle);
+  private ownTeardown(
+    own: (step: CommunityTeardownStep, teardown: CommunityTeardown) => void = this.lifecycle.own.bind(this.lifecycle),
+  ): void {
     own("guestbook-retention", { dispose: () => this.guestbookRetention.dispose() });
     own("publisher", { dispose: () => this.publisher.dispose() });
     own("ledger", { dispose: () => this.ledger.dispose() });
