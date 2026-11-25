@@ -76,7 +76,8 @@ import { PrivateChannelRetention } from "./private/retention.ts";
 import { PrivateKeyAdoption } from "./private/key-adoption.ts";
 import { PrivateHistoryActivity } from "./private/history-activity.ts";
 import { PrivateChannelSyncWorkers } from "./private/sync-workers.ts";
-import { archivedReadKeys, PrivateWriterReads } from "./private/writer-reads.ts";
+import { archivedReadKeys } from "./private/read-keys.ts";
+import { PrivateWriterReads } from "./private/writer-reads.ts";
 import { PrivateRekeyLedger } from "./private/rekey-ledger.ts";
 import type { SeenWriterPost } from "./writer-backstop.ts";
 import type {
@@ -465,7 +466,7 @@ export class ConcordPrivateChannel {
       state: this.state,
       enabled: !options.writerChat,
       bans: this.banSnapshots,
-      reads: this.writerReads,
+      reads: this.writerReads.keys,
       jobs: this.jobs,
       failed: (cause) => this.backgroundFailed(cause),
     });
@@ -487,7 +488,7 @@ export class ConcordPrivateChannel {
               ...this.syncContext(jobSignal, this.transport(), material),
               route: route(jobSignal),
             }, key), signal),
-        persist: (info, decoded, wrap) => this.writerReads.persistScoped(info, decoded, wrap),
+        persist: (info, decoded, wrap) => this.writerReads.persistence.persist(info, decoded, wrap),
       },
       effects: {
         installed: (prior, next, announce) => {
@@ -580,7 +581,7 @@ export class ConcordPrivateChannel {
 
       this.extrasSub = this.extras.relays$.subscribe(() => {
         if (!this.state.disposed && this.liveSub) this.openLive();
-        if (this.state.started) this.writerReads.startArchiveRead();
+        if (this.state.started) this.writerReads.archive.start();
       });
       this.authoritySub = options.authority.subscribe(() => {
         this.lifecycle.authorityRevision++;
@@ -693,7 +694,7 @@ export class ConcordPrivateChannel {
         if (!current() || !this.readable()) return;
         let matched = false;
         for (const envelope of origins.rows) {
-          const source = this.writerReads.visibleReadOrigin(envelope);
+          const source = this.writerReads.keys.visibleReadOrigin(envelope);
           if (!source) continue;
           const size = valueBytes(envelope);
           if (size > (query.maxBytes ?? 4 * 1024 * 1024) - bytes) {
@@ -789,7 +790,7 @@ export class ConcordPrivateChannel {
     this.walkRevision++;
     this.liveSub?.unsubscribe();
     this.workers.abortAuthorityRead();
-    this.writerReads.stopTransport();
+    this.writerReads.transport.stop();
     this.jobs.reset();
     this.workers.reset();
     this.adoption.retire();
@@ -797,7 +798,7 @@ export class ConcordPrivateChannel {
     this.accessState$.next("history");
     this.writerReads.refreshScopedWriters();
     if (this.state.started) {
-      this.writerReads.startArchiveRead();
+      this.writerReads.archive.start();
       this.phase.next("live");
     }
   }
@@ -852,9 +853,9 @@ export class ConcordPrivateChannel {
     teardown.own("disposed", () => this.lifecycle.disposed = true);
     teardown.own("lifetime", () => this.lifetime.abort());
     teardown.own("cancellation", () => this.jobs.abort());
-    teardown.own("writer-transport", () => this.writerReads.abortTransport());
+    teardown.own("writer-transport", () => this.writerReads.transport.abort());
     teardown.own("retention-timer", () => this.retention.cancelTimer());
-    teardown.own("writer-evidence", () => this.writerReads.clearEvidence());
+    teardown.own("writer-evidence", () => this.writerReads.evidence.clear());
     teardown.own("live-receive", () => this.liveReceiver.cancel());
     teardown.own("sync-workers", () => this.workers.dispose());
     teardown.own("timeline", () => {
@@ -892,7 +893,7 @@ export class ConcordPrivateChannel {
     const revision = ++this.walkRevision;
     try {
       if (this.state.historical) {
-        this.writerReads.startArchiveRead();
+        this.writerReads.archive.start();
         this.phase.next("live");
         return;
       }
@@ -900,7 +901,7 @@ export class ConcordPrivateChannel {
       // message lane gates forward authority acquisition or key installation.
       this.openLive();
       this.workers.startMessageJobs();
-      this.writerReads.startArchiveRead();
+      this.writerReads.archive.start();
       const hydrated = this.ledger.restore();
       this.phase.next("live");
       void this.jobs.track(Promise.all([hydrated, this.workers.reconcileForward()])).catch((cause) => {
@@ -928,21 +929,21 @@ export class ConcordPrivateChannel {
 
   /** Resolve a private Chat draft with the held read key and the independent, current writer signing material. */
   routeWriterChat(draft: EventTemplate): RoutedChannelChat | undefined {
-    return this.writerReads.routeWriterChat(draft);
+    return this.writerReads.capability.routeWriterChat(draft);
   }
 
   /** Notify writer transport and admission after the ledger, Roster, memberlist or accepted keys change. */
   refreshWriterChat(): void {
     if (!this.state.started || this.state.disposed || !this.opts.writerChat) return;
     this.openLive();
-    this.writerReads.startWriterReads();
-    if (this.state.historical) this.writerReads.startArchiveRead();
+    this.writerReads.transport.start();
+    if (this.state.historical) this.writerReads.archive.start();
     this.writerReads.refreshScopedWriters();
   }
 
   /** Resolve one exact, still-readable private source for a durable writer review. Does not return signing keys. */
   readCapability(source: EnvelopeSource): ChannelChatReadKey | undefined {
-    return this.writerReads.readCapability(source);
+    return this.writerReads.keys.readCapability(source);
   }
 
   /** Observe bounded flagged writer posts for a manager, never mixed into ordinary history. */
@@ -965,7 +966,7 @@ export class ConcordPrivateChannel {
 
   /** Authenticated, current-epoch writer posts already seen by this device, for manager closing stops. */
   knownWriterPosts(): readonly SeenWriterPost[] {
-    return this.writerReads.knownWriterPosts();
+    return this.writerReads.evidence.known();
   }
 
   private envelopeSources(info: PlaneInfo, wrap: NostrEvent): EnvelopeSource[] {
@@ -1004,7 +1005,7 @@ export class ConcordPrivateChannel {
       await this.ledger.admit(
         decoded,
         this.envelopeSources(currentInfo, wrap),
-        () => this.writerReads.persistScoped(currentInfo, decoded, wrap),
+        () => this.writerReads.persistence.persist(currentInfo, decoded, wrap),
         () =>
           !this.state.disposed && !this.state.historical && this.receivePlane(decoded.wrapAuthor!)?.type === "rekey",
       );
@@ -1036,7 +1037,7 @@ export class ConcordPrivateChannel {
     const { isAuthorized, canRemoveSelf, verifyVac } = this.opts.authority.value;
     return {
       pool: this.opts.pool,
-      signers: this.writerReads.syncSigners,
+      signers: this.writerReads.capability.syncSigners,
       eventStore: this.opts.eventStore,
       signer: this.opts.signer,
       self: this.opts.pubkey,
@@ -1079,7 +1080,7 @@ export class ConcordPrivateChannel {
     const active = ledger && ledger !== "unavailable" && ledger.activeWriter?.root === this.ledger.material().root_epoch
       ? ledger.activeWriter.writer
       : undefined;
-    const access = this.writerReads.accessPlane()?.key;
+    const access = this.writerReads.capability.accessPlane()?.key;
     const authors = [
       ...new Set([
         this.keys.current.pk,
@@ -1099,7 +1100,7 @@ export class ConcordPrivateChannel {
     // `ExtraRelays`) still can't tear down and reopen the live socket if
     // neither actually changed.
     const targets = this.transport();
-    const authenticates = active ? this.writerReads.writerAuthKey(active) !== undefined : false;
+    const authenticates = active ? this.writerReads.capability.writerAuthKey(active) !== undefined : false;
     const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}|${authenticates}`;
     if (sig === this.liveAuthors && this.liveSub && !this.liveSub.closed) return;
     this.liveAuthors = sig;
@@ -1108,7 +1109,7 @@ export class ConcordPrivateChannel {
     const subscription = this.opts.pool
       .subscription(targets, [{ kinds: [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], authors }], {
         waitForAuth: active && !authenticates ? authors.filter((author) => author !== active) : authors,
-        onAuthRequired: this.writerReads.onWriterAuthRequired,
+        onAuthRequired: this.writerReads.capability.onWriterAuthRequired,
       })
       .subscribe({
         next: (event) => this.ingest(event as NostrEvent),
@@ -1117,7 +1118,7 @@ export class ConcordPrivateChannel {
     this.liveSub = subscription;
     if (this.state.disposed || this.phase$.value === "error") subscription.unsubscribe();
     this.log("live subscription open targets=%d", targets.length);
-    this.writerReads.startWriterReads();
+    this.writerReads.transport.start();
   }
 
   /** Folds the retained rekey events into an adopt / removed / none decision. Total by
