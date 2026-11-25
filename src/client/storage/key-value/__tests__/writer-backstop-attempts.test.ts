@@ -58,3 +58,34 @@ it("erases one channel's record, or every indexed channel of a community with it
   expect(await storage.getItem(writerBackstopAttemptsKey(ACCOUNT, COMMUNITY, other))).toBeNull();
   expect(await storage.getItem(writerBackstopChannelsKey(ACCOUNT, COMMUNITY))).toBeNull();
 });
+
+it("drops a save still in flight when its community is erased, and accepts saves issued afterwards", async () => {
+  const inner = memoryStorage();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => release = resolve);
+  let gated = true;
+  const storage = {
+    ...inner,
+    getItem: async (key: string) => {
+      if (gated) {
+        gated = false;
+        await gate;
+      }
+      return await inner.getItem(key);
+    },
+  };
+  const community = "f1".repeat(32);
+  const attempts = new WriterBackstopAttempts(storage);
+  const first = attempts.save(ACCOUNT, community, CHANNEL, { ledger: 1 }); // parked reading the index
+  const queued = attempts.save(ACCOUNT, community, "ee".repeat(32), { ledger: 2 }); // issued before the erasure
+  const erased = eraseWriterBackstopAttempts(storage, ACCOUNT, community);
+  release();
+  await Promise.all([first, queued, erased]);
+  // The parked save had already begun, so the erasure removed what it wrote; the queued one never wrote.
+  expect(await inner.getItem(writerBackstopChannelsKey(ACCOUNT, community))).toBeNull();
+  expect(await inner.getItem(writerBackstopAttemptsKey(ACCOUNT, community, CHANNEL))).toBeNull();
+  expect(await inner.getItem(writerBackstopAttemptsKey(ACCOUNT, community, "ee".repeat(32)))).toBeNull();
+
+  await attempts.save(ACCOUNT, community, CHANNEL, { ledger: 3 });
+  expect(await attempts.load(ACCOUNT, community, CHANNEL)).toMatchObject({ ledger: 3 });
+});
