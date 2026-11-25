@@ -173,10 +173,14 @@ interface PrivateChannelGenesis {
   publisher: Pick<Publisher, "sendUnchanged">;
 }
 
+/** Most private channel opens (cleanup wait plus partition acquisition) in flight at once; later ones wait their turn. */
+const MAX_CONCURRENT_OPENS = 64;
+
 /** Owns scoped private engines and serializes their distinct read, write, conversion and removal capabilities. */
 export class PrivateChannelHost {
   #engines = new Map<string, ConcordPrivateChannel>();
   #opens = new Map<string, Promise<void>>();
+  #deferredOpens = new Set<string>();
   #acquiring = new Map<string, Promise<ConcordEnvelopePartition>>();
   #closing = new Set<Promise<void>>();
   #work = new Set<Promise<unknown>>();
@@ -304,14 +308,23 @@ export class PrivateChannelHost {
     this.reconcile();
   }
 
+  /** The capability `id` would open with now, or undefined once it may no longer open. */
+  #currentCapability(id: string): ChannelKey | "historical" | undefined {
+    const channel = this.#authority.current.channels.find((row) => row.channel_id === id);
+    return this.#active() && channel ? this.#capability(id, channel) : undefined;
+  }
+
   #open(id: string, capability: ChannelKey | "historical"): void {
-    if (this.#opens.has(id) || this.#opens.size >= 64) return;
+    if (this.#opens.has(id)) return;
+    if (this.#opens.size >= MAX_CONCURRENT_OPENS) {
+      // Parked by id (so bounded by the channel list) and replanned when a running open settles.
+      this.#deferredOpens.add(id);
+      return;
+    }
+    this.#deferredOpens.delete(id);
     const name = channelPartition(id);
     const communityId = this.#material().community_id;
-    const currentCapability = () => {
-      const channel = this.#authority.current.channels.find((row) => row.channel_id === id);
-      return this.#active() && channel ? this.#capability(id, channel) : undefined;
-    };
+    const currentCapability = () => this.#currentCapability(id);
     const work = (async () => {
       await this.options.cleanup.waitForCleanup(communityId, id);
       if (currentCapability() !== capability) return;
@@ -322,14 +335,26 @@ export class PrivateChannelHost {
       this.options.storageEffects.opened(id, partition);
       this.#spawn(id, partition, capability);
     })();
-    this.#opens.set(id, work);
-    void work.catch((error) => this.options.diagnostics.report({ stage: "storage-cleanup", key: id, error }))
+    // Tracked through its settlement, so drain() also sees the opens it replans.
+    const tracked = work.catch((error) => this.options.diagnostics.report({ stage: "storage-cleanup", key: id, error }))
       .finally(() => {
         this.#opens.delete(id);
         // A rekey or conversion may have arrived while the old open was parked.
         const planned = currentCapability();
         if (planned && planned !== capability && !this.#engines.has(id)) this.#open(id, planned);
+        this.#openDeferred();
       });
+    this.#opens.set(id, tracked);
+  }
+
+  /** Start parked opens that still have a capability, up to the concurrency bound. */
+  #openDeferred(): void {
+    for (const id of this.#deferredOpens) {
+      if (this.#opens.size >= MAX_CONCURRENT_OPENS) return;
+      this.#deferredOpens.delete(id);
+      const planned = this.#currentCapability(id);
+      if (planned !== undefined && !this.#engines.has(id)) this.#open(id, planned);
+    }
   }
 
   #spawn(id: string, partition: ConcordEnvelopePartition, capability: ChannelKey | "historical"): void {
@@ -490,6 +515,7 @@ export class PrivateChannelHost {
   seal(): void {
     this.#closed = true;
     this.#eras.dispose();
+    this.#deferredOpens.clear();
     for (const id of this.#engines.keys()) this.retire(id);
   }
 

@@ -44,15 +44,19 @@ async function fixture(options: {
   save?(candidate: JoinMaterial): Promise<void>;
   /** Authority phase; anything but `"live"` also holds authority pending. */
   phase?: BehaviorSubject<ConcordSyncPhase>;
+  /** Private channels to hold instead of the single default `key`. */
+  keys?: ChannelKey[];
 } = {}) {
   const signer = new PrivateKeySigner(new Uint8Array(32).fill(5));
   const pubkey = await signer.getPublicKey();
   const seed = (await createCommunity({ ownerPubkey: pubkey, name: "Test", relays: [] })).material;
-  const held = { ...seed, channels: options.empty ? [] : [key] };
+  const held = { ...seed, channels: options.empty ? [] : options.keys ?? [key] };
   const material = options.historical ? convertPrivateChannelMaterial(held, key.id, 10_000) : held;
   const state = new BehaviorSubject<CommunityState>({
     material,
-    channels: [options.historical ? { ...descriptor, private: false } : descriptor],
+    channels: options.keys
+      ? options.keys.map(({ id, name }) => ({ channel_id: id, name, private: true }))
+      : [options.historical ? { ...descriptor, private: false } : descriptor],
     roles: [],
     grants: new Map(),
     banlist: new Set(),
@@ -208,6 +212,28 @@ it("a parked open replans against a subsequently committed channel key instead o
     await f.host.drain();
     expect(f.opened.length).toBe(1);
     expect(f.host.get(key.id)?.epoch$.value).toBe(2);
+  } finally {
+    await f.close();
+  }
+});
+
+it("opens past the concurrency bound wait their turn instead of being dropped", async () => {
+  const keys = Array.from({ length: 66 }, (_, i): ChannelKey => ({
+    id: i.toString(16).padStart(64, "a"),
+    key: "34".repeat(32),
+    epoch: 1,
+    name: `Private ${i}`,
+  }));
+  const openGate = { entered: gate(), unblock: gate() };
+  const f = await fixture({ openGate, keys });
+  try {
+    f.host.reconcile();
+    await openGate.entered.wait;
+    openGate.unblock.release();
+    await f.host.drain();
+    expect(f.opened.length).toBe(keys.length);
+    for (const { id } of keys) expect(f.host.get(id)).toBeDefined();
+    expect(f.errors).toEqual([]);
   } finally {
     await f.close();
   }
