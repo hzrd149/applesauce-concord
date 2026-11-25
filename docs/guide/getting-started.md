@@ -47,7 +47,8 @@ await client.start();
 ```
 
 - `new ConcordClient({ signer })` is enough: the client creates its own relay pool and event store when you omit them.
-- Storage defaults to `localStorage` when available, otherwise memory. See [Storage](./storage).
+- Storage defaults to `localStorage` when available, otherwise memory. That default keeps community keys in plaintext,
+  so real apps should pass an encrypted or otherwise protected store. See [Storage](./storage#what-is-sensitive).
 - Nothing touches the network before `start()`, which restores saved memberships and starts syncing them.
 
 ## Create a community

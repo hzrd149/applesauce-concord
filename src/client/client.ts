@@ -132,7 +132,8 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   /** Shared wrap-level store. Defaults to a fresh {@link EventStore} wired to the pool with a universal event loader.
    *  Supplied stores keep their existing loader configuration. */
   eventStore?: EventStore;
-  /** Persistence for the membership/key material mirror + sync cursors. */
+  /** Persistence for the membership/key material mirror + sync cursors. Defaults to `KeyValue.defaultStorage()`,
+   *  which keeps community keys in plaintext `localStorage` in a browser; pass an encrypting store to protect them. */
   storage?: ConcordStorage;
   /** Media uploader, passed through to every community. */
   uploader?: ConcordUploader;

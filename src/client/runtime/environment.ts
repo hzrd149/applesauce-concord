@@ -20,7 +20,7 @@ export type HistorySyncMode = "background" | "off";
 
 /** The options a client or a standalone community resolves its {@link CommunityEnvironment} from. */
 export interface CommunityEnvironmentOptions {
-  /** Account key-value persistence; defaults to local storage when available, otherwise memory. */
+  /** Account key-value persistence; defaults to plaintext local storage when available, otherwise memory. */
   storage?: ConcordStorage;
   /** Ciphertext media cache; defaults to bounded memory. */
   mediaFactory?: ConcordMediaStoreFactory;

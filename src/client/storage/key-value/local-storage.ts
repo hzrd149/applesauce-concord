@@ -9,7 +9,11 @@ interface SyncStorage {
 
 const adapters = new WeakMap<SyncStorage, NormalizedConcordStorage>();
 
-/** The best default storage: wrapped `localStorage` if present, else memory. */
+/**
+ * The best default storage: wrapped `localStorage` if present, else memory. Values are stored as-is, so in a browser
+ * the membership mirror (community roots and channel keys) sits in plaintext `localStorage`; apps that need encryption
+ * at rest should pass their own `ConcordStorage` that encrypts values (see the storage guide).
+ */
 export function defaultStorage(): NormalizedConcordStorage {
   const ls = (globalThis as { localStorage?: SyncStorage }).localStorage;
   if (!ls) return memoryStorage();
