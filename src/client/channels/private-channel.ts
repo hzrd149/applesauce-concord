@@ -254,6 +254,26 @@ interface PrivateChannelOptions {
 const PRIVATE_TIMELINE_LIMIT = 100;
 const PRIVATE_ORIGIN_LIMIT = 128;
 
+/** Rotation folds re-read after their inputs moved, before one gives up until the next change notification. */
+const ROTATION_READ_ATTEMPTS = 6;
+/** First backoff between repeated rotation re-reads; it doubles per further attempt (the first re-read is immediate). */
+const ROTATION_READ_BACKOFF_MS = 25;
+
+/** Resolve true after `ms`, or false as soon as `signal` aborts. */
+function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const done = (completed: boolean) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", aborted);
+      resolve(completed);
+    };
+    const aborted = () => done(false);
+    const timer = setTimeout(() => done(true), ms);
+    signal.addEventListener("abort", aborted, { once: true });
+  });
+}
+
 /**
  * The sub-community engine for one private channel. A private channel is keyed
  * independently of the community root (CORD-03) at its own epoch, so it syncs and rotates
@@ -1096,8 +1116,23 @@ export class ConcordPrivateChannel {
   }
 
   /** Folds the retained rekey events into an adopt / removed / none decision. Total by
-   *  construction — unusable candidates come back as diagnostics, never as throws. */
+   *  construction — unusable candidates come back as diagnostics, never as throws. A fold whose inputs moved while it
+   *  ran is re-read a bounded number of times, backing off under the channel's lifetime; giving up decides nothing,
+   *  and the change that kept moving the inputs has already queued the next rotation evaluation. */
   private async readRotation(): Promise<ChannelRekeyOutcome> {
+    for (let attempt = 0; attempt < ROTATION_READ_ATTEMPTS; attempt++) {
+      if (attempt > 1 && !await abortableDelay(ROTATION_READ_BACKOFF_MS * 2 ** (attempt - 2), this.lifetime.signal)) {
+        return { kind: "none" };
+      }
+      const outcome = await this.readRotationOnce();
+      if (outcome) return outcome;
+    }
+    this.log("rotation read gave up after %d attempts: its inputs kept changing", ROTATION_READ_ATTEMPTS);
+    return { kind: "none" };
+  }
+
+  /** One rotation fold, or undefined when its authority, rekey sources or key changed while it ran. */
+  private async readRotationOnce(): Promise<ChannelRekeyOutcome | undefined> {
     if (this.state.historical || this.ledger.blocked() || this.state.disposed) return { kind: "none" };
     const revision = this.state.authorityRevision;
     const rekeyRevision = this.ledger.revision;
@@ -1121,7 +1156,7 @@ export class ConcordPrivateChannel {
       authority !== this.ledger.coordinate() ||
       !planes.sameRekeySources(sources, this.ledger.sources(key))
     ) {
-      return this.readRotation();
+      return undefined;
     }
     return outcome;
   }

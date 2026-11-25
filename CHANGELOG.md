@@ -85,6 +85,8 @@
   unresponsive one times out, and still refuses when no relay could be read.
 - A private channel made public keeps its private-era history readable even when the change arrives while the community
   is still starting up or is quickly followed by another channel edit.
+- Private channel key rotation no longer re-reads without limit while rekey evidence keeps changing; it backs off, stops
+  on disposal, and waits for the next change instead of spinning.
 - Communities holding more than 64 private channels now open every one of them at startup instead of leaving the extra
   channels closed until a later Control change.
 - A `ConcordCommunity` whose construction throws now closes its envelope database handle and stops the services it had
