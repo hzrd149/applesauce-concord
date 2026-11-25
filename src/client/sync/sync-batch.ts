@@ -21,8 +21,9 @@ export interface SyncBatch {
   skipped: number;
   /** All requested relay reads completed; use only for duties requiring a complete snapshot. */
   complete?: boolean;
-  /** How many requested relays completed their read once every read settled; absent when the read was cancelled or
-   *  ended early by `until`. At least one is proof the result is a completed read, not a silent failure. */
+  /** How many requested relays completed their read once every read settled. Absent when `authors` is empty, the read
+   *  was cancelled or produced no loader result, or `until` ended it early. At least one is proof the result is a
+   *  completed read, not a silent failure. */
   completedRelays?: number;
   /** Decode a batch wrap, reusing the authentication and decryption already done at the loader boundary. */
   decode: (event: NostrEvent, info: PlaneInfo) => DecodedEvent | null;

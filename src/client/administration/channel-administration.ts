@@ -359,6 +359,10 @@ export class ChannelAdministration<S = never> {
    * CORD-03 §2 numbers the new era from it. That barrier waits for every relay read to settle under the loader's own
    * per-relay progress timeout, and needs at least one relay to have completed (the batch refuses an all-failed read);
    * a relay that errored, timed out or was skipped as unhealthy is logged by the batch, not treated as proof.
+   *
+   * Remaining risk: an earlier era held only by a relay that was unreachable, or that completed without serving that
+   * rotation (stale), is missed, and the new era collides with it at the same epoch; readers then rely on CORD-06 §3
+   * same-epoch convergence to settle on one rotation.
    */
   async #latestPrivateEpoch(channelId: string, from: number, check: () => void): Promise<number> {
     const material = this.#o.authorityMaterial();
@@ -388,16 +392,19 @@ export class ChannelAdministration<S = never> {
           rotation.complete && channelRotationVac(this.#o.authority.current())(rotation.rotator, rotation.vac)
         );
       const arrivals: ParsedRekey[] = [];
+      let stopped = false;
       const batch = await syncAuthorBatch(
         this.#o.syncTransport,
         [...planes.keys()],
         planes,
         epoch,
         this.#o.scheduler,
-        { until: (wire, decode) => (arrivals.push(...parse(wire, decode)), rotated(arrivals)) },
+        { until: (wire, decode) => (arrivals.push(...parse(wire, decode)), stopped = rotated(arrivals)) },
       );
       check();
       if (!rotated(batch.events.flatMap((wire) => parse(wire, batch.decode)))) {
+        // The read stopped on a rotation authority no longer accepts: the early stop is not an absence read.
+        if (stopped) throw new Error("channel authority changed during private conversion");
         // Absence numbers the new era, so it stands only on a read some relay actually completed.
         if (!batch.completedRelays) throw new Error("private channel rotation history could not be read");
         return highest;
