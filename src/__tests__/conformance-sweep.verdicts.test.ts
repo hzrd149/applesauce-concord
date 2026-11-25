@@ -15,6 +15,8 @@
 // Client subsystem relocation (fab3524): digests were migrated after checking all 307 mutation definitions against
 // fab3524^, allowing only the moved file paths and three barrel-import paths to differ. Test bodies and mutation
 // behavior are unchanged; `sweptAt` and `failing` retain the original sweep evidence, not a claim of a new sweep.
+// Ingress move (991283d): the four verdicts on mutations of `client/sync/ingress.ts` were re-swept at that commit
+// and killed again; only the mutated file path changed.
 // Envelope-store cutover: refreshed entries tagged with the 58320c9, 221e3bc or 98f43c1 bases are from isolated
 // working-tree snapshots.
 // Each cited test passed the typed baseline and failed with an assertion in two typed mutant runs.
@@ -976,9 +978,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-05.forged-outer-revive",
     verdict: "killed",
     mutation: "exp-ingest-accepts-expired",
-    digest: "ce56fd73f1e59af8c5e3b6c5f4839dee98e4169c915af7cb1f600144957c30ee",
+    digest: "954f5aea25fa8bde5cee66fb925c2658501098855e177dbcbf50e8c4875a4627",
     failing: "the receive boundary refuses an already-expired Chat rumor whatever its outer tag says (CORD-08 §2, §3)",
-    sweptAt: "9532386c86cc18b6f16df4d8178c9e05bb0e0c83",
+    sweptAt: "991283d76f5aedb646f9e9cbf71990a55b415974",
   },
   // Rechecked the purge guard in an isolated working-tree snapshot over this base: the unmodified test
   // passed, and applying the timer to older Chat removed the unstamped message.
@@ -1087,10 +1089,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "FORUM-02.display-truncation",
     verdict: "killed",
     mutation: "forum-overlong-subject-dropped",
-    digest: "700f1d871c7d2bf07bdbc92d1e2ed6a25ab30ed6c30e5d80ae33aa6cdbf4250d",
+    digest: "2e5fd26e0e1fea3797aba3bfdef96533b0b3e0c7b3a523c6234b33ce5733e92d",
     failing:
       "titled forum posts (FORUM-01, FORUM-02, DEC-03) > a received post with an overlong subject is kept and displays truncated on a code-point boundary (FORUM-02, D-04)",
-    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
+    sweptAt: "991283d76f5aedb646f9e9cbf71990a55b415974",
   },
   {
     row: "FORUM-03.channels-reemit",
@@ -1139,10 +1141,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "FORUM-05.kind-11-readable",
     verdict: "killed",
     mutation: "forum-kind-11-dropped-on-receive",
-    digest: "f041b330f14e1a5610f986c7a0cc1ef4b91f74717d9ddc75f6e52f30a96af906",
+    digest: "a1dfa1df242f115c486c8c43fa3b93cd663505d0f88b37e370c849579aa5f936",
     failing:
       "legacy kind 11 history (FORUM-05, D-08) > a retained kind 11 thread root stays readable in channelTimeline",
-    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
+    sweptAt: "991283d76f5aedb646f9e9cbf71990a55b415974",
   },
   {
     row: "FORUM-06.subject-exports",
@@ -1172,10 +1174,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "REL-01.forum-binding-drop",
     verdict: "killed",
     mutation: "forum-community-route-skips-binding",
-    digest: "5c208d85086465e7c9e7742003caff177c3082ffb1d465a08d092538fd8d10df",
+    digest: "c2f5456137b8e4c0696e4874e81852eeb5570f3e90600cd6fc294e0ce4d5b85c",
     failing:
       "channel and epoch binding (CORD-03 §3) > a received rumor whose channel or epoch tag does not strict-equal its plane is dropped (CORD-03 §3)",
-    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
+    sweptAt: "991283d76f5aedb646f9e9cbf71990a55b415974",
   },
   {
     row: "BAN-01.exports",
