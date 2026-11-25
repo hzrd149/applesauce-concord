@@ -715,8 +715,8 @@ export class ConcordCommunity {
           distinctUntilChanged(),
         ),
       );
-      this.syncCoverage$ = asValueStream(this.currentSync.coverage$);
-      this.usable$ = this.currentSync.usable$.asObservable();
+      this.syncCoverage$ = this.currentSync.coverage$;
+      this.usable$ = this.currentSync.usable$;
       this.dataSync = new DataSync(
         sharedSyncScheduler(this.eventStore),
         () => this.ingressContext(),

@@ -138,13 +138,15 @@ export class CurrentSync {
   readonly #coverageSettled = new Subject<void>();
   /** Emits after {@link coverage$} records a finished (not in-progress) read while this sync is not cancelled. */
   readonly coverageSettled$: Observable<void> = this.#coverageSettled.asObservable();
-  readonly coverage$: BehaviorSubject<ReadonlyMap<string, ConcordPlaneSyncCoverage>> = new BehaviorSubject<
-    ReadonlyMap<string, ConcordPlaneSyncCoverage>
-  >(
-    new Map(),
-  );
-  readonly usable$: BehaviorSubject<boolean> = new BehaviorSubject(false);
-  readonly authoritative$: BehaviorSubject<boolean> = new BehaviorSubject(false);
+  readonly #coverage = new BehaviorSubject<ReadonlyMap<string, ConcordPlaneSyncCoverage>>(new Map());
+  readonly #usable = new BehaviorSubject(false);
+  readonly #authoritative = new BehaviorSubject(false);
+  /** Per-plane relay coverage of current reads; this engine alone writes it. */
+  readonly coverage$: ValueStream<ReadonlyMap<string, ConcordPlaneSyncCoverage>> = asValueStream(this.#coverage);
+  /** Whether accepted current reads are usable; this engine alone writes it. Completes on seal. */
+  readonly usable$: ValueStream<boolean> = asValueStream(this.#usable);
+  /** Whether the startup authority barrier has settled; this engine alone writes it. Completes on seal. */
+  readonly authoritative$: ValueStream<boolean> = asValueStream(this.#authoritative);
   readonly #phase = new BehaviorSubject<CurrentSyncPhase>("idle");
   readonly #pending = new BehaviorSubject(false);
   /** The startup lifecycle this engine alone writes: idle, syncing, live (reads usable) or error. */
@@ -239,7 +241,7 @@ export class CurrentSync {
 
   /** Start once (or retry a failed start); resolve on usable projection, settlement or teardown. */
   start(): Promise<void> {
-    if (this.#cancel.signal.aborted || this.usable$.value) return Promise.resolve();
+    if (this.#cancel.signal.aborted || this.#usable.value) return Promise.resolve();
     if (!this.#startupReady) {
       const ended = new ReplaySubject<void>(1);
       this.#started = true;
@@ -253,7 +255,7 @@ export class CurrentSync {
         ended.next();
         ended.complete();
       });
-      const ready = firstValueFrom(this.usable$.pipe(filter(Boolean), takeUntil(ended)), { defaultValue: false });
+      const ready = firstValueFrom(this.#usable.pipe(filter(Boolean), takeUntil(ended)), { defaultValue: false });
       this.#startupReady = Promise.race([this.#startup, ready]).then(() => undefined);
       this.#setPhase("syncing");
     }
@@ -265,7 +267,7 @@ export class CurrentSync {
   }
 
   observeProjection(showable: boolean): void {
-    if (!this.#projection || !this.#pending.value || !showable || this.usable$.value) return;
+    if (!this.#projection || !this.#pending.value || !showable || this.#usable.value) return;
     this.#readiness ??= asyncScheduler.schedule(() => {
       this.#readiness = undefined;
       this.#reportUsable();
@@ -363,16 +365,16 @@ export class CurrentSync {
       const job = this.#data.get(author);
       job?.lane.cancel();
       if (!next.has(author)) {
-        const existing = this.coverage$.value.get(author);
+        const existing = this.#coverage.value.get(author);
         if (existing?.state === "syncing") {
-          stoppedCoverage ??= new Map(this.coverage$.value);
+          stoppedCoverage ??= new Map(this.#coverage.value);
           stoppedCoverage.set(author, { ...existing, state: "incomplete" });
         }
         const queued = this.#queued.delete(author);
         if (queued || job) this.options.forwardHistory?.(author, request.info);
       }
     }
-    if (stoppedCoverage) this.coverage$.next(stoppedCoverage);
+    if (stoppedCoverage) this.#coverage.next(stoppedCoverage);
     const overflow = input.data.size > MAX_DATA_REQUESTS;
     if (overflow && !this.#dataOverflow) {
       this.#readError(new Error("Current data descriptor limit exceeded; coverage incomplete"));
@@ -389,13 +391,13 @@ export class CurrentSync {
     planes: ReadonlyMap<string, PlaneInfo>,
     replace = false,
   ): void {
-    const next = new Map(this.coverage$.value);
+    const next = new Map(this.#coverage.value);
     for (const author of authors) {
       if (!replace && next.has(author)) continue;
       next.set(author, { author, epoch: planes.get(author)?.epoch, lane, state: "syncing", retained: 0, relays: {} });
     }
     this.#trimCoverage(next);
-    this.coverage$.next(next);
+    this.#coverage.next(next);
   }
 
   /** Report a verified live overflow. Recoverable wraps can be revisited by a finite read. */
@@ -407,11 +409,11 @@ export class CurrentSync {
       this.#pumpData();
     }
     if (!recoverable) this.#liveDataGaps.set(author, cause);
-    const old = this.coverage$.value.get(author);
+    const old = this.#coverage.value.get(author);
     if (!old || old.state === "incomplete") return;
-    const next = new Map(this.coverage$.value);
+    const next = new Map(this.#coverage.value);
     next.set(author, { ...old, state: "incomplete", error: cause });
-    this.coverage$.next(next);
+    this.#coverage.next(next);
   }
 
   recordCoverage(
@@ -426,7 +428,7 @@ export class CurrentSync {
       this.#disposed || (this.#cancel.signal.aborted && (!this.#sealedRequests?.has(author) || inProgress)) ||
       (lane === "history" && this.#selected.has(author))
     ) return;
-    const next = new Map(this.coverage$.value);
+    const next = new Map(this.#coverage.value);
     const previous = next.get(author);
     const gap = this.#liveDataGaps.get(author);
     next.set(author, {
@@ -461,7 +463,7 @@ export class CurrentSync {
       ...(error || gap ? { error: error ?? gap } : {}),
     });
     this.#trimCoverage(next);
-    this.coverage$.next(next);
+    this.#coverage.next(next);
     if (!inProgress && !this.#cancel.signal.aborted) this.#coverageSettled.next();
   }
 
@@ -480,8 +482,8 @@ export class CurrentSync {
     this.retireCurrent();
     this.#predecessorRetire?.();
     this.#predecessorRetire = undefined;
-    this.usable$.next(false);
-    this.authoritative$.next(false);
+    this.#usable.next(false);
+    this.#authoritative.next(false);
   }
 
   /** Stop on verified dissolution without hiding outcomes of already-admitted writes. */
@@ -494,8 +496,8 @@ export class CurrentSync {
     this.#readiness?.unsubscribe();
     this.#incomingRekeys.complete();
     this.#migration?.seal();
-    this.usable$.complete();
-    this.authoritative$.complete();
+    this.#usable.complete();
+    this.#authoritative.complete();
   }
 
   dispose(): void {
@@ -503,7 +505,7 @@ export class CurrentSync {
     this.#disposed = true;
     this.seal();
     this.#sealedRequests = undefined;
-    this.coverage$.complete();
+    this.#coverage.complete();
     this.#coverageSettled.complete();
     this.#events.complete();
   }
@@ -518,9 +520,9 @@ export class CurrentSync {
   }
 
   #reportUsable(): void {
-    if (this.#cancel.signal.aborted || !this.#readReady || this.usable$.value) return;
+    if (this.#cancel.signal.aborted || !this.#readReady || this.#usable.value) return;
     if (this.#phase.value === "syncing") this.#setPhase("live");
-    if (!this.#cancel.signal.aborted) this.usable$.next(true);
+    if (!this.#cancel.signal.aborted) this.#usable.next(true);
   }
 
   #openLive(routes: CurrentRoutes, key: string): void {
@@ -780,9 +782,9 @@ export class CurrentSync {
         }
         // Clearing the barrier moves authorityPhase$ to live when reads are already usable.
         this.#pending.next(false);
-        if (!this.usable$.value) this.#reportUsable();
+        if (!this.#usable.value) this.#reportUsable();
         if (signal.aborted) return;
-        this.authoritative$.next(true);
+        this.#authoritative.next(true);
         options.startup.settled();
         this.refresh();
         return;

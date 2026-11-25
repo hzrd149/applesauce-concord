@@ -49,6 +49,7 @@ import {
 import type { InviteListInvite, InviteListTombstone } from "../../types.ts";
 import { InviteRevocationPublishError, reportUnacknowledgedPublish, requireInviteRevocationAck } from "./revocation.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "../runtime/diagnostics.ts";
+import { asValueStream, type ValueStream } from "../runtime/value-stream.ts";
 
 /** One invite link as the app sees it: the private Invite List entry plus the derived
  *  fields a UI needs. Secret-bearing — `token` and `signerSk` are key material, so this
@@ -163,21 +164,24 @@ export interface CreateInviteOptions {
 export class ConcordInviteManager {
   /** The current Invite List cast, or `undefined` before one is read and after {@link stop}.
    *  Re-emits whenever a newer copy replaces it. */
-  readonly event$: BehaviorSubject<ConcordInviteList | undefined> = new BehaviorSubject<ConcordInviteList | undefined>(
-    undefined,
-  );
+  readonly event$: ValueStream<ConcordInviteList | undefined>;
+  readonly #event = new BehaviorSubject<ConcordInviteList | undefined>(undefined);
   /** Every known link, revoked ones included, after merging local and remote state. Emits on
    *  each remote merge and each local mint or revocation. */
-  readonly entries$: BehaviorSubject<ConcordInviteLink[]> = new BehaviorSubject<ConcordInviteLink[]>([]);
+  readonly entries$: ValueStream<ConcordInviteLink[]>;
+  readonly #entries = new BehaviorSubject<ConcordInviteLink[]>([]);
   /** The subset of {@link entries$} with no tombstone. Expiry is not applied here — an
    *  expired-but-unrevoked link still appears. */
-  readonly live$: BehaviorSubject<ConcordInviteLink[]> = new BehaviorSubject<ConcordInviteLink[]>([]);
+  readonly live$: ValueStream<ConcordInviteLink[]>;
+  readonly #live = new BehaviorSubject<ConcordInviteLink[]>([]);
   /** The subset of {@link entries$} that has been tombstoned. */
-  readonly revoked$: BehaviorSubject<ConcordInviteLink[]> = new BehaviorSubject<ConcordInviteLink[]>([]);
+  readonly revoked$: ValueStream<ConcordInviteLink[]>;
+  readonly #revoked = new BehaviorSubject<ConcordInviteLink[]>([]);
   /** Whether local state holds changes not yet published. Emits `true` on every local
    *  mutation and when no relay accepts a saved list, and `false` once a save hands the list
    *  to the relays or finds nothing to publish. */
-  readonly dirty$: BehaviorSubject<boolean> = new BehaviorSubject<boolean>(false);
+  readonly dirty$: ValueStream<boolean>;
+  readonly #dirty = new BehaviorSubject<boolean>(false);
   /** Quarantined entries, emitted once per distinct problem — re-reading the same bad list
    *  does not re-report it. */
   readonly diagnostics$: Observable<InviteListDiagnostic>;
@@ -246,6 +250,11 @@ export class ConcordInviteManager {
    *   `options.extraRelays` is ignored. Omitted, the manager subscribes to `options.extraRelays` itself. */
   constructor(options: ConcordInviteManagerOptions, host: { extras?: ExtraRelays } = {}) {
     this.diagnostics$ = this.diagnostics.asObservable();
+    this.event$ = asValueStream(this.#event);
+    this.entries$ = asValueStream(this.#entries);
+    this.live$ = asValueStream(this.#live);
+    this.revoked$ = asValueStream(this.#revoked);
+    this.dirty$ = asValueStream(this.#dirty);
     this.log = options.logger ?? logger.extend("invite");
     this.backgroundFailures = new DiagnosticsSink(this.log, options.onDiagnostic);
     // Reports a rejected/erroring invite-LINK AUTH on this manager's own logger
@@ -287,7 +296,7 @@ export class ConcordInviteManager {
     this.sub = (user as ConcordInviteListUser).concordInviteList$
       .pipe(switchMap((cast) => (cast ? cast.invites$.pipe(map(() => cast)) : of(undefined))))
       .subscribe((cast) => {
-        this.event$.next(cast);
+        this.#event.next(cast);
         if (!cast) return;
         if (this.autoUnlock && !cast.unlocked) {
           this.autoUnlockCast(cast);
@@ -306,7 +315,7 @@ export class ConcordInviteManager {
     this.sub?.unsubscribe();
     this.sub = undefined;
     this.pubkey = undefined;
-    this.event$.next(undefined);
+    this.#event.next(undefined);
     this.invites = [];
     this.tombstones = [];
     this.documentExtras = {};
@@ -314,7 +323,7 @@ export class ConcordInviteManager {
     this.inFlight = undefined;
     this.diagnosed.clear();
     this.emit();
-    this.dirty$.next(false);
+    this.#dirty.next(false);
   }
 
   /** Releases this manager's own subscription to the app-supplied `extraRelays`
@@ -352,7 +361,7 @@ export class ConcordInviteManager {
   /** Decrypts the held list with the user's signer, then folds it in. The deliberate
    *  decryption entry point when `autoUnlock` is off; a no-op if nothing is locked. */
   async unlock(): Promise<void> {
-    const event = this.event$.value;
+    const event = this.#event.value;
     if (!event || event.unlocked) return;
     await event.unlock(this.signer, this.decryptionCache);
     this.reconcile(event);
@@ -360,12 +369,12 @@ export class ConcordInviteManager {
 
   /** Looks up one link by its unlock token, the Invite List merge key. */
   get(token: string): ConcordInviteLink | undefined {
-    return this.entries$.value.find((invite) => invite.token === token);
+    return this.#entries.value.find((invite) => invite.token === token);
   }
 
   /** Every link this user minted for one community, revoked ones included. */
   forCommunity(communityId: string): ConcordInviteLink[] {
-    return this.entries$.value.filter((invite) => invite.communityId === communityId);
+    return this.#entries.value.filter((invite) => invite.communityId === communityId);
   }
 
   /** Mints an invite through the community's admin surface and records it privately.
@@ -463,7 +472,7 @@ export class ConcordInviteManager {
     if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
     const fingerprint = canonicalJson({ entries: this.invites, tombstones: this.tombstones });
     if (fingerprint === this.publishedFingerprint || fingerprint === this.inFlight?.fingerprint) {
-      this.dirty$.next(false);
+      this.#dirty.next(false);
       return;
     }
     // Carrier spread FIRST, `entries`/`tombstones` assigned AFTER — same load-bearing ordering
@@ -508,7 +517,7 @@ export class ConcordInviteManager {
     }).then(() => {
       if (!refused) this.settlePublish(attempt, true);
     });
-    this.dirty$.next(false);
+    this.#dirty.next(false);
   }
 
   /** Records a {@link save} publish outcome. An accepted list becomes the published fingerprint; a refused one leaves
@@ -519,7 +528,7 @@ export class ConcordInviteManager {
     if (this.inFlight !== attempt) return;
     this.inFlight = undefined;
     if (accepted) this.publishedFingerprint = attempt.fingerprint;
-    else this.dirty$.next(true);
+    else this.#dirty.next(true);
   }
 
   /** Merges a decrypted remote list into local state: valid entries merge, invalid ones are
@@ -568,7 +577,7 @@ export class ConcordInviteManager {
     this.invites = nextInvites;
     this.tombstones = nextTombstones;
     this.emit();
-    if (unacknowledged && this.inFlight?.id !== cast.id) this.dirty$.next(true);
+    if (unacknowledged && this.inFlight?.id !== cast.id) this.#dirty.next(true);
   }
 
   /** Attempts one unprompted decryption per list event when `autoUnlock` is on. Tried once
@@ -582,17 +591,17 @@ export class ConcordInviteManager {
   /** Re-emits derived state and flags the list as having unpublished local changes. */
   private markDirty(): void {
     this.emit();
-    this.dirty$.next(true);
+    this.#dirty.next(true);
   }
 
   /** Re-derives the three entry subjects from one merged snapshot, so they can never
    *  disagree about whether a given token is revoked. */
   private emit(): void {
     const entries = this.invites.map((invite) => fromInviteListInvite(invite, this.tombstones));
-    this.entries$.next(entries);
+    this.#entries.next(entries);
     const liveTokens = new Set(liveInviteEntries(this.invites, this.tombstones).map((invite) => invite.token));
-    this.live$.next(entries.filter((invite) => liveTokens.has(invite.token)));
-    this.revoked$.next(entries.filter((invite) => invite.revoked));
+    this.#live.next(entries.filter((invite) => liveTokens.has(invite.token)));
+    this.#revoked.next(entries.filter((invite) => invite.revoked));
   }
 }
 

@@ -39,6 +39,7 @@ describe("concord exports", () => {
     type Community = InstanceType<typeof client.ConcordCommunity>;
     type Client = InstanceType<typeof client.ConcordClient>;
     type PrivateChannel = InstanceType<typeof client.ConcordPrivateChannel>;
+    type Invites = InstanceType<typeof client.ConcordInviteManager>;
     type Exposed =
       | Community["phase$"]
       | Community["epoch$"]
@@ -49,7 +50,12 @@ describe("concord exports", () => {
       | Client["directInvites$"]
       | Client["communityListDirty$"]
       | PrivateChannel["phase$"]
-      | PrivateChannel["epoch$"];
+      | PrivateChannel["epoch$"]
+      | Invites["event$"]
+      | Invites["entries$"]
+      | Invites["live$"]
+      | Invites["revoked$"]
+      | Invites["dirty$"];
     type Writable = Exposed extends { next(value: never): void } ? Exposed : never;
     const readOnly: [Writable] extends [never] ? true : false = true;
     const phase: ValueStream<string> | undefined = undefined as Community["phase$"] | undefined;
