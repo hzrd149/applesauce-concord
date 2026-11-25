@@ -123,6 +123,8 @@ class PrivateChannelAuthorityView {
 }
 
 interface PrivateChannelHostOptions {
+  /** The community clock every child channel's sync folds judge time-bounded evidence against. */
+  now?: () => number;
   pubkey: string;
   signer: ISigner;
   pool: RelayPool;
@@ -373,6 +375,7 @@ export class PrivateChannelHost {
     const engine: ConcordPrivateChannel = new ConcordPrivateChannel({
       ...(capability === "historical" ? { channelId: id, historical: true } : { channelKey: capability }),
       partition,
+      now: this.options.now,
       historySync,
       signer,
       pubkey,

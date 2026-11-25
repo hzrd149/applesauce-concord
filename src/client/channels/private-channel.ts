@@ -244,6 +244,9 @@ interface PrivateChannelOptions {
   /** Receives every rotation decision, so a parent community can surface every channel's decisions on one stream
    *  it owns. A `Subject` works; the channel only calls `next`. */
   rotationDiagnostics?: Pick<Observer<RotationDiagnostic>, "next">;
+  /** The parent community's clock, so this channel's sync folds judge time-bounded evidence at the same time as the
+   *  community's; defaults to the wall clock. */
+  now?: () => number;
   /** Automatically reconcile pre-session held message capabilities; defaults to background.
    * Reads admitted as current this session continue at history priority in either mode. */
   historySync?: "background" | "off";
@@ -1036,6 +1039,7 @@ export class ConcordPrivateChannel {
       eventStore: this.opts.eventStore,
       signer: this.opts.signer,
       self: this.opts.pubkey,
+      now: this.opts.now,
       relays,
       material,
       isAuthorized,

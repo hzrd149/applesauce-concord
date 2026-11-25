@@ -947,6 +947,7 @@ export class ConcordCommunity {
         report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
       });
       const privateChannelHost = this.privateChannelHost = new PrivateChannelHost({
+        now: this.clock,
         pubkey: this.pubkey,
         pool: this.pool,
         signer: this.signer,
@@ -1557,8 +1558,8 @@ export class ConcordCommunity {
 
   /**
    * Construction failed part-way: run every teardown that can still run, each guarded because later services were
-   * never assigned (and registered teardowns may throw), then close the envelope database handle the constructor opened. The client may retry construction, so
-   * nothing acquired here may outlive the failed instance.
+   * never assigned (and registered teardowns may throw), then close the envelope database handle the constructor
+   * opened. The client may retry construction, so nothing acquired here may outlive the failed instance.
    */
   private abandonConstruction(): void {
     const unregistered = new Set(this.lifecycle.unregistered());
