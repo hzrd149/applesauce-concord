@@ -2,10 +2,10 @@
 // any barrel; a standalone community omits it.
 
 import type { JoinMaterial } from "../../types.ts";
-import type { ConcordInviteLink } from "../invites/invite-manager.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import type { CommunityClock } from "./clock.ts";
 import type { CommunityLifecycle } from "./community-lifecycle.ts";
+import type { ConcordInviteLink } from "./invite-link.ts";
 import type { CommunityEnvironment } from "./environment.ts";
 import type { RekeyDecryptionCache } from "./rekey-decryption.ts";
 

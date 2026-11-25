@@ -14,7 +14,7 @@ import { ConcordClient } from "../src/client/client.ts";
 import { ConcordCommunityAdmin } from "../src/client/administration/admin.ts";
 import { unusedAdminEffects } from "../src/client/administration/__tests__/admin-fixtures.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
-import { InviteRevocationPublishError, RequiredPublishError } from "../src/client/invites/revocation.ts";
+import { InviteRevocationPublishError, RequiredPublishError } from "../src/client/runtime/required-publish.ts";
 import { createLegacyCommunity } from "../src/helpers/__tests__/test-utils.ts";
 import { banlistLocator } from "../src/helpers/crypto.ts";
 import { deriveConcordKeys, wrapForTarget } from "../src/helpers/keys.ts";

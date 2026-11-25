@@ -5,7 +5,7 @@ import { rumorExpiration } from "../../helpers/expiration.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { DecodedEvent } from "../../types.ts";
-import { createReceiveDecoder } from "../sync/receive.ts";
+import { createReceiveDecoder } from "./receive.ts";
 import type { Envelope, EnvelopeRelay, EnvelopeSource } from "../storage/envelopes/database.ts";
 import { envelopeFromDecoded } from "../storage/envelopes/evidence.ts";
 

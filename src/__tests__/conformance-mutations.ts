@@ -2378,7 +2378,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
         replace: "",
       },
       {
-        file: "client/runtime/ingress.ts",
+        file: "client/sync/ingress.ts",
         find: "      if (expiresAt !== undefined && expiresAt <= now / 1000) return;",
         replace: "",
       },
@@ -3329,7 +3329,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     group: "A8",
     rows: ["FORUM-02.display-truncation"],
     sites: [{
-      file: "client/runtime/ingress.ts",
+      file: "client/sync/ingress.ts",
       find: '      const writer = decoded.rumor.tags.filter(([name]) => name === "wepoch");',
       replace:
         '      if (new TextEncoder().encode(decoded.rumor.tags.find((t) => t[0] === "subject")?.[1] ?? "").length > 256) return;\n      const writer = decoded.rumor.tags.filter(([name]) => name === "wepoch");',
@@ -3353,7 +3353,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     group: "A8",
     rows: ["FORUM-05.kind-11-readable"],
     sites: [{
-      file: "client/runtime/ingress.ts",
+      file: "client/sync/ingress.ts",
       find: '      const writer = decoded.rumor.tags.filter(([name]) => name === "wepoch");',
       replace:
         '      if (decoded.rumor.kind === 11) return;\n      const writer = decoded.rumor.tags.filter(([name]) => name === "wepoch");',
@@ -3710,7 +3710,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     group: "A8",
     rows: ["REL-01.forum-binding-drop"],
     sites: [{
-      file: "client/runtime/ingress.ts",
+      file: "client/sync/ingress.ts",
       find:
         "      if (epoch === undefined || !plane.channelId || !checkChatBinding(decoded.rumor.tags, plane.channelId, epoch)) {\n        return;\n      }",
       replace: "      if (epoch === undefined || !plane.channelId) return;\n      void checkChatBinding;",

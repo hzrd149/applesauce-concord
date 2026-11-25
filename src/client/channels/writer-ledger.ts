@@ -7,7 +7,7 @@ import type { ConcordKeys } from "../../helpers/keys.ts";
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import { type CommunityState, type JoinMaterial, PERM, VSK } from "../../types.ts";
 import type { ControlEditionWriter } from "../administration/edition-writer.ts";
-import { requirePublishAck } from "../invites/revocation.ts";
+import { requirePublishAck } from "../runtime/required-publish.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
 import type { EnvelopeRelay } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";

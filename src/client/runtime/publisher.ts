@@ -4,7 +4,7 @@ import type { PublishOptions, PublishResponse, RelayPool } from "applesauce-rela
 import type { ISigner } from "applesauce-signers";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { type ConcordKeys, planeKeyFor, wrapForTarget, type WrapTarget } from "../../helpers/keys.ts";
-import { reportUnacknowledgedPublish, requiredPublishError, requirePublishAck } from "../invites/revocation.ts";
+import { reportUnacknowledgedPublish, requiredPublishError, requirePublishAck } from "./required-publish.ts";
 import type { StreamSigners } from "./auth.ts";
 import { getExpirationTimestamp } from "applesauce-core/helpers/expiration";
 

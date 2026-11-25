@@ -13,7 +13,7 @@ import { communityChannelPermissions, refoundAuthority } from "../../helpers/per
 import { signWriterCertificate } from "../../helpers/writers.ts";
 import { type ChannelKey, type CommunityState, type ConcordSyncPhase, type JoinMaterial, PERM } from "../../types.ts";
 import type { ChannelAdministration } from "../administration/channel-administration.ts";
-import { requirePublishAck } from "../invites/revocation.ts";
+import { requirePublishAck } from "../runtime/required-publish.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import { buildChannelAccessWraps, openChannelAccess } from "./access-delivery.ts";
 import type { ChannelAccessIngest } from "./channel-access-ingest.ts";

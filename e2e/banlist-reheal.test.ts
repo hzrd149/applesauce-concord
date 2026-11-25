@@ -13,7 +13,7 @@ import { BanlistReHealError } from "../src/client/administration/banlist-reheal.
 import type { ConcordCommunity } from "../src/client/community.ts";
 import type { ConcordDiagnostic } from "../src/client/runtime/diagnostics.ts";
 import { PublishedLocalEchoError } from "../src/client/index.ts";
-import { RequiredPublishError } from "../src/client/invites/revocation.ts";
+import { RequiredPublishError } from "../src/client/runtime/required-publish.ts";
 import { deriveBaseKeys } from "../src/helpers/keys.ts";
 import {
   banlistActions,

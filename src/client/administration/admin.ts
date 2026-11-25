@@ -45,7 +45,7 @@ import {
 // Type-only: erased at runtime, so this doesn't create an import cycle with the
 // community module that constructs us.
 import type { BanMembersOptions, BanMembersResult } from "./banlist.ts";
-import { INVITE_REGISTRY_UNREGISTER_STAGE } from "../invites/revocation.ts";
+import { INVITE_REGISTRY_UNREGISTER_STAGE } from "../runtime/required-publish.ts";
 import type { RefoundingResult } from "./refounding.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "../invites/invite-manager.ts";
 import type { ConcordUploader } from "../media/uploader.ts";

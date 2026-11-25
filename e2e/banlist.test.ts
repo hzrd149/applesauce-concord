@@ -27,7 +27,7 @@ import { valueStream } from "../src/client/runtime/value-stream.ts";
 import { decodeWrap } from "../src/helpers/gift-wrap.ts";
 import { deriveConcordKeys } from "../src/helpers/keys.ts";
 import { parseRekey, rekeyLocator, ROOT_SCOPE_HEX } from "../src/helpers/rekey.ts";
-import { RequiredPublishError } from "../src/client/invites/revocation.ts";
+import { RequiredPublishError } from "../src/client/runtime/required-publish.ts";
 import {
   banlistActions,
   banlistEditions,

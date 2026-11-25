@@ -40,7 +40,7 @@ import {
   reportUnacknowledgedPublish,
   requiredPublishError,
   requirePublishAck,
-} from "./revocation.ts";
+} from "../runtime/required-publish.ts";
 
 interface InviteServiceOptions<S> {
   actor: string;

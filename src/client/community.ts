@@ -57,7 +57,7 @@ import {
   type WrapTarget,
 } from "../helpers/keys.ts";
 import { type PlaneDraft, type PlanePublishOptions, Publisher } from "./runtime/publisher.ts";
-import { Ingress } from "./runtime/ingress.ts";
+import { Ingress } from "./sync/ingress.ts";
 import { Authority, type AuthorityStateStream, type ConcordCommunityView } from "./state/authority.ts";
 import { KeysCache } from "./state/keys-cache.ts";
 import { ControlFloorTracker } from "./state/control-floors.ts";
@@ -189,7 +189,7 @@ import type { CommunityHost } from "./runtime/community-host.ts";
 import { type CommunityClock, wallClock } from "./runtime/clock.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordInviteLink } from "./invites/invite-manager.ts";
-import { reportUnacknowledgedPublish } from "./invites/revocation.ts";
+import { reportUnacknowledgedPublish } from "./runtime/required-publish.ts";
 import {
   channelPartition,
   CHANNELS_PARTITION,

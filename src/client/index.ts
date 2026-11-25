@@ -97,7 +97,7 @@ export * from "./administration/refounding.ts";
 export type { RotationDiagnostic, RotationDiagnosticReason } from "./runtime/rotation-diagnostic.ts";
 /** Thrown when no relay accepts a required stage; `RequiredPublishError` is the base class for required-acknowledgment
  *  publication failures and `InviteRevocationPublishError` is its invite-revocation subclass; catch with `instanceof`. */
-export { InviteRevocationPublishError, RequiredPublishError } from "./invites/revocation.ts";
+export { InviteRevocationPublishError, RequiredPublishError } from "./runtime/required-publish.ts";
 export { PublishedLocalEchoError } from "./runtime/publisher.ts";
 /** Thrown when a join cannot authenticate the delivered root, or a bundle would move a held Community's base (CORD-05 §1). */
 export {

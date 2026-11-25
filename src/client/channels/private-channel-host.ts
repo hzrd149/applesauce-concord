@@ -36,7 +36,7 @@ import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
 import type { Publisher } from "../runtime/publisher.ts";
-import { requirePublishAck } from "../invites/revocation.ts";
+import { requirePublishAck } from "../runtime/required-publish.ts";
 import type { MaterialCapabilityChange, MaterialLedger } from "../runtime/material-ledger.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
 import { materialRemovalHooks, privateCapabilityCleanupFingerprint } from "../runtime/material-cleanup.ts";

@@ -11,7 +11,7 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { filter, firstValueFrom, timeout } from "rxjs";
 import { fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
 import { ConcordCommunity } from "../src/client/community.ts";
-import { Ingress } from "../src/client/runtime/ingress.ts";
+import { Ingress } from "../src/client/sync/ingress.ts";
 import type { Envelope, EnvelopeSource } from "../src/client/storage/envelopes/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../src/client/storage/envelopes/memory/database.ts";
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";

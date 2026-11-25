@@ -16,7 +16,7 @@ import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnosti
 import { DutyScope } from "../../runtime/lifecycle.ts";
 import { valueStream } from "../../runtime/value-stream.ts";
 import { PinMaintainer, type PinMaintainerHost, type PinMaintainerOptions } from "../pin-maintainer.ts";
-import { RequiredPublishError } from "../../invites/revocation.ts";
+import { RequiredPublishError } from "../../runtime/required-publish.ts";
 import { type Deferred, deferred, ManualClock } from "../../__tests__/test-utils.ts";
 
 const CHANNEL = "ab".repeat(32);

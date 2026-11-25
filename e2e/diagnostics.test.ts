@@ -17,7 +17,7 @@ import { type ConcordInviteLink, ConcordInviteManager } from "../src/client/invi
 import { memoryStorage } from "../src/client/storage/key-value/memory.ts";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../src/helpers/community-list-wire.ts";
 import { type ConcordDiagnostic, DiagnosticsSink } from "../src/client/runtime/diagnostics.ts";
-import { RequiredPublishError } from "../src/client/invites/revocation.ts";
+import { RequiredPublishError } from "../src/client/runtime/required-publish.ts";
 import { buildInviteLink, INVITE_BUNDLE_KIND, newInviteToken } from "../src/helpers/invite-bundle.ts";
 import { INVITE_LIST_KIND } from "../src/helpers/invite-list.ts";
 import { type FakeRelayPool, fakeRelayPool } from "../src/client/__tests__/test-utils.ts";
