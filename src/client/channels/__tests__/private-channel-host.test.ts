@@ -327,6 +327,34 @@ it("a conversion superseded by a later public edition mid-commit is retained und
   }
 });
 
+it("a conversion whose authority goes pending and live again during its save is still retained", async () => {
+  const phase = new BehaviorSubject<ConcordSyncPhase>("live");
+  const saving = gate();
+  const allowSave = gate();
+  let saves = 0;
+  const f = await fixture({
+    phase,
+    save: async (candidate) => {
+      if (candidate.channels.some((held) => held.id === key.id) || saves++) return;
+      saving.release();
+      await allowSave.wait;
+    },
+  });
+  try {
+    f.state.next(converted(f.state.value, "aa".repeat(32)));
+    await saving.wait;
+    phase.next("syncing");
+    phase.next("live");
+    allowSave.release();
+    await waitFor(() => retainedEra(f.ledger.current.material));
+    expect(f.errors).toEqual([]);
+  } finally {
+    allowSave.release();
+    phase.complete();
+    await f.close();
+  }
+});
+
 it("a key received before its channel folds is not converted when the channel first folds public", async () => {
   const f = await fixture({ empty: true });
   try {
