@@ -129,48 +129,78 @@ describe("ConcordCommunity teardown", () => {
     }
   });
 
-  it("releases the envelope database handle and started services when construction fails", async () => {
+  async function abandoned(failure: "registration" | "store") {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Abandoned", relays: ["wss://fake"] });
     const trace: Record<CommunityTeardownPhase, string[]> = { seal: [], dispose: [] };
     const lifecycle = new CommunityLifecycle({ trace: (phase, step) => trace[phase].push(step) });
-    // A step registered twice makes construction throw part-way, after the envelope database was opened.
-    lifecycle.own("media", { dispose: () => trace.dispose.push("held-media") });
+    // A step registered twice makes construction throw part-way; this held teardown also throws while abandoning, and
+    // the construction error must still win.
+    if (failure === "registration") {
+      lifecycle.own("media", {
+        dispose: () => {
+          throw new Error("held media teardown failed");
+        },
+      });
+    }
     const memory = createMemoryEnvelopeDatabaseFactory();
     let opened = 0;
     let closed = 0;
     const eventStore = new EventStore();
+    let error: unknown;
     try {
-      expect(() =>
-        new ConcordCommunity({
-          storage: memoryStorage(),
-          material: genesis.material,
-          signer,
-          pubkey,
-          pool: fakeRelayPool().pool,
-          eventStore,
-          relays: ["wss://fake"],
-          envelopeDatabaseFactory: (account, communityId) => {
-            const database = memory(account, communityId);
-            opened++;
-            const close = database.close.bind(database);
-            database.close = () => (closed++, close());
-            return database;
-          },
-        }, { lifecycle })
-      ).toThrow("community teardown media is already registered");
-      await settle();
-      expect(opened).toBe(1);
-      expect(closed).toBe(1);
-      expect(lifecycle.state.value).toBe("disposed");
-      expect(lifecycle.signal.aborted).toBe(true);
-      expect(trace.dispose).toContain("publisher");
-      expect(trace.dispose).toContain("current-sync");
-      expect(trace.dispose).toContain("envelopes");
-    } finally {
-      eventStore.dispose();
-      await settle();
+      new ConcordCommunity({
+        storage: memoryStorage(),
+        material: genesis.material,
+        signer,
+        pubkey,
+        pool: fakeRelayPool().pool,
+        eventStore,
+        relays: ["wss://fake"],
+        envelopeDatabaseFactory: (account, communityId) => {
+          const database = memory(account, communityId);
+          opened++;
+          const close = database.close.bind(database);
+          database.close = () => (closed++, close());
+          // Throwing right after the handle opened, before any service is built.
+          if (failure === "store") {
+            Object.defineProperty(database, "changes$", {
+              get: () => {
+                throw new Error("store construction failed");
+              },
+            });
+          }
+          return database;
+        },
+      }, { lifecycle });
+    } catch (cause) {
+      error = cause;
     }
+    await settle();
+    eventStore.dispose();
+    await settle();
+    return { error, opened, closed, lifecycle, trace };
+  }
+
+  it("releases the envelope database handle and started services when construction fails", async () => {
+    const { error, opened, closed, lifecycle, trace } = await abandoned("registration");
+    expect((error as Error).message).toBe("community teardown media is already registered");
+    expect(opened).toBe(1);
+    expect(closed).toBe(1);
+    expect(lifecycle.state.value).toBe("disposed");
+    expect(lifecycle.signal.aborted).toBe(true);
+    expect(trace.dispose).toContain("media");
+    expect(trace.dispose).toContain("publisher");
+    expect(trace.dispose).toContain("current-sync");
+    expect(trace.dispose).toContain("envelopes");
+  });
+
+  it("closes the envelope database handle when construction fails right after opening it", async () => {
+    const { error, opened, closed, lifecycle } = await abandoned("store");
+    expect((error as Error).message).toBe("store construction failed");
+    expect(opened).toBe(1);
+    expect(closed).toBe(1);
+    expect(lifecycle.signal.aborted).toBe(true);
   });
 });

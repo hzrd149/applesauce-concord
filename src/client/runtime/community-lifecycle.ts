@@ -177,7 +177,21 @@ export class CommunityLifecycle {
     return true;
   }
 
-  private run(phase: CommunityTeardownPhase): void {
+  /**
+   * Dispose after a failed construction: every registered step runs even when an earlier one throws, as the services
+   * behind later steps may never have been created.
+   *
+   * @param report Receives each step that threw.
+   * @returns False when already disposed.
+   */
+  abandon(report: (step: CommunityTeardownStep, error: unknown) => void): boolean {
+    if (this.current.value === "disposed") return false;
+    this.current.next("disposed");
+    this.run("dispose", report);
+    return true;
+  }
+
+  private run(phase: CommunityTeardownPhase, report?: (step: CommunityTeardownStep, error: unknown) => void): void {
     for (const step of ORDERS[phase]) {
       if (step === "abort") {
         this.options.trace?.(phase, step);
@@ -187,7 +201,15 @@ export class CommunityLifecycle {
       const teardown = this.teardowns.get(step)?.[phase];
       if (!teardown) continue;
       this.options.trace?.(phase, step);
-      teardown();
+      if (!report) {
+        teardown();
+        continue;
+      }
+      try {
+        teardown();
+      } catch (error) {
+        report(step, error);
+      }
     }
   }
 }

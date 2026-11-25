@@ -576,221 +576,226 @@ export class ConcordCommunity {
     this.lifecycle = host.lifecycle ?? new CommunityLifecycle();
     this.removalCleanup = host.removalCleanup ?? "automatic";
     this.inviteLinks = host.inviteLinks;
-    const environment = host.environment ?? (this.ownedEnvironment = resolveCommunityEnvironment(options));
     this.log = options.logger ?? logger;
-    this.syncLog = this.log.extend("sync");
-    this.decodeLog = this.syncLog.extend("decode");
-    this.publishLog = this.log.extend("publish");
-    this.foldLog = this.log.extend("fold");
-    this.diagnostics = new DiagnosticsSink(this.log, options.onDiagnostic, {
-      communityId: options.material.community_id,
-    });
-    this.diagnostics$ = this.diagnostics.diagnostics$;
-    const mediaFactory = environment.mediaFactory;
-    this.signer = options.signer;
-    this.pubkey = options.pubkey;
-    const decryptions = host.rekeyDecryptions ??
-      (this.ownedRekeyDecryptions = new RekeyDecryptionCache(this.signer, this.pubkey));
-    this.rekeySigner = decryptions.reader(this.lifecycle.signal);
-    this.pool = options.pool;
-    // Phase 17 RESID-01 supersedes Phase 15 WR-02's clear-on-recovery reading:
-    // per-relay AUTH failures stay on the operation and structured `:auth`
-    // diagnostic paths. Preventing transient AUTH from entering fatal UI state
-    // is stronger than latching it here and trying to clear it later.
-    this.signers = new StreamSigners();
-    this.materialInstalls = new BehaviorSubject(options.material);
-    this.material$ = valueStream(() => this.material, this.materialInstalls.asObservable());
-    this.publisher = new Publisher({
-      pool: this.pool,
-      signer: this.signer,
-      signers: this.signers,
-      log: this.publishLog,
-      keys: () => this.keys,
-      relays: () => this.transport(),
-      messageExpiration: () => this.state$.value.metadata?.message_expiration,
-      route: (target, rumor) => this.preparePublication(target, rumor),
-      echo: (wire, relays) => this.onWrap(wire, relays?.map((url) => ({ url, type: "published" })), true),
-      terminalSettled: () => this.terminalWrite,
-      report: (plane, error) => this.diagnostics.report({ stage: "plane-publish", plane, error }),
-    });
-    this.userOnAuthRequired = options.userOnAuthRequired;
-    this.eventStore = options.eventStore ?? new EventStore();
-    this.historySync = environment.historySync(options.material);
-    const relays = () => this.transport();
-    this.syncTransport = {
-      pool: this.pool,
-      signers: this.signers,
-      eventStore: this.eventStore,
-      get relays() {
-        return relays();
-      },
-      logger: this.syncLog,
-      decodeLogger: this.decodeLog,
-      signal: this.lifecycle.signal,
-    };
-    this.planeIngress = { route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire) };
-    this.currentSync = new CurrentSync({
-      terminalReady: () => this.startupReady,
-      transport: this.syncTransport,
-      ingress: this.planeIngress,
-      walkInputs: () => this.epochWalkInputs(),
-      material$: this.material$,
-      routes: () => this.currentRoutes(),
-      startupSigner: (signal) => historicalSigner(this.rekeySigner, signal),
-      startup: {
-        prepare: () => {
-          this.error.next(null);
-          this.floors.restoreScoped();
-        },
-        opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
-        keys: (keys) => {
-          this.keyCache.advance(this.material, this.state$.value.channels, { prior: keys });
-        },
-        adopted: () => this.afterRootChange(false),
-        settled: () => this.finishStartup(),
-      },
-      resolveControl: (material, pending) => this.resolveControlDependencies(material, pending),
-      onEpoch: (epoch, initial, fastOwner) => this.installStartupEpoch(epoch, initial, fastOwner),
-      routeIncoming: (info, event, report, wire) => this.route(info, event, report, true, wire),
-      ingestLive: (event) => this.ingestLive(event),
-      forwardHistory: (author, info) => {
-        if (this.dataPlane(author)?.type === info.type) {
-          void this.readHistory([author], new Map([[author, info]])).catch((cause) =>
-            this.syncLog("outgoing current data incomplete: %O", cause)
-          );
-        }
-      },
-      migration: {
-        protocolRelays: () => this.relays(),
-        metadataVersion: () => this.state$.value.metadata,
-        adopt: (initial, relays, current, installed) =>
-          this.proposeMaterial(initial, (held) => sameRelaySet(relays, held.relays) ? undefined : { ...held, relays }, {
-            validate: () => current() && this.authorityStorageReady && !this.floors.unresolved,
-            install: () => installed(),
-          }),
-        controlEvidence: () => this.controlRecords(),
-        publish: async (decoded, relays) => {
-          const wire = this.authority.controlRows.find(({ wrapId }) => wrapId === decoded.wrapId)?.wrap ??
-            this.eventStore.getEvent(decoded.wrapId);
-          if (!wire || !this.lifecycle.active) return;
-          await reportUnacknowledgedPublish(
-            "relay-migration",
-            this.publisher.sendUnchanged(relays, wire),
-            (error) => this.diagnostics.report({ stage: "plane-publish", plane: "control", error }),
-          );
-        },
-      },
-    });
-    // Completes when the engine is disposed with this community.
-    this.currentSync.events$.subscribe((event) => {
-      if (event.type === "live-error") this.syncLog("current live transport incomplete: %O", event.cause);
-      else if (event.type === "read-error") this.syncLog("current data incomplete: %O", event.cause);
-      else if (event.type === "relay-recovered") this.onRelayRecovered();
-      else this.error.next(event.cause instanceof Error ? event.cause.message : String(event.cause));
-    });
-    const phase = (removed: boolean, sync: ConcordSyncPhase): ConcordSyncPhase => removed ? "removed" : sync;
-    const currentSync = this.currentSync;
-    this.phase$ = valueStream(
-      () => phase(this.removed.value, currentSync.phase$.value),
-      combineLatest([this.removed, currentSync.phase$]).pipe(
-        map(([removed, sync]) => phase(removed, sync)),
-        distinctUntilChanged(),
-      ),
-    );
-    this.authorityPhase$ = valueStream(
-      () => phase(this.removed.value, currentSync.authorityPhase$.value),
-      combineLatest([this.removed, currentSync.authorityPhase$]).pipe(
-        map(([removed, sync]) => phase(removed, sync)),
-        distinctUntilChanged(),
-      ),
-    );
-    this.syncCoverage$ = asValueStream(this.currentSync.coverage$);
-    this.usable$ = this.currentSync.usable$.asObservable();
-    this.dataSync = new DataSync(
-      sharedSyncScheduler(this.eventStore),
-      () => this.ingressContext(),
-      (author, batch, error) => {
-        if (this.lifecycle.disposed) return;
-        this.currentSync.recordCoverage(author, "history", batch, error, this.dataPlane(author)?.epoch);
-      },
-      (author, info) => {
-        const current = this.dataPlane(author);
-        return this.lifecycle.active && current?.type === info.type &&
-          current.channelId === info.channelId && current.epoch === info.epoch &&
-          current.retiredAt === info.retiredAt && current.beforeMs === info.beforeMs &&
-          current.writerEpoch === info.writerEpoch && current.readAddress === info.readAddress;
-      },
-    );
-    this.liveReceive = new LiveReceive(
-      this.eventStore,
-      (author) => this.readablePlane(author),
-      (info, decoded, wire) =>
-        info.type === "control" && decoded.wrapAuthor !== this.keys.control.pk
-          ? Promise.resolve()
-          : this.route(info, decoded, undefined, true, wire),
-      this.lifecycle.signal,
-      (cause) => this.diagnostics.report({ stage: "storage-cleanup", error: cause }),
-      undefined,
-      (author, recoverable, cause) => this.currentSync.observeDataGap(author, recoverable, cause),
-    );
-    this.uploader = environment.uploader;
-    this.draftStore = environment.draftStore;
-    this.defaultRelays = environment.defaultRelays;
-    const envelopeFactory = environment.envelopeDatabaseFactory;
-    this.envelopeDatabase = envelopeFactory(
-      this.pubkey,
-      options.material.community_id,
-    );
-    this.envelopes = new ConcordEnvelopeStore(this.envelopeDatabase);
-    this.storage = environment.storage;
-    this.cleanupCoordinator = host.cleanup ?? this.ownCleanup(createAccountCleanup({
-      account: this.pubkey,
-      storage: this.storage,
-      envelopeDatabaseFactory: envelopeFactory,
-      mediaFactory,
-      resolvePrepared: async (intent, rollback) => {
-        if (intent.communityId !== options.material.community_id) return "unresolved";
-        if (intent.channelId !== undefined) {
-          const known = privateCapabilityCleanupFingerprint(this.material, intent.channelId);
-          if (known === intent.transition.before) return "restored";
-          if (known !== intent.transition.after) return "unresolved";
-          if (intent.reason === "leave") return "committed";
-        }
-        return await rollback.approved(intent) ? "committed" : "unresolved";
-      },
-    }));
-    this.pendingRefounding = new PendingRefoundingStore(
-      this.storage,
-      this.signer,
-      this.pubkey,
-      options.material.community_id,
-    );
-    this.ledger = new MaterialLedger(options.material, {
-      save: (material, context) => options.onMaterialChange?.(material, context),
-      install: (snapshot) => snapshot.staged?.install(snapshot.material),
-    });
-    const guestbookEpochs = (material: JoinMaterial): GuestbookEpochs => ({
-      current: material.root_epoch,
-      held: material.held_roots?.map(({ epoch }) => epoch) ?? [],
-    });
-    this.guestbookRetention = new GuestbookRetention({
-      store: this.envelopes,
-      epochs$: valueStream(
-        () => guestbookEpochs(this.material),
-        this.ledger.committed$.pipe(map(({ material }) => guestbookEpochs(material))),
-      ),
-      retireReads: async (name) => {
-        await Promise.allSettled([...(this.guestbookWork.get(name) ?? [])]);
-        this.authorityPartitions.delete(name);
-      },
-      report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
-    });
-    this.onRemoved = options.onRemoved;
-    this.onRefounded = options.onRefounded;
-    // Seed extras before deriving status observables. If construction fails, abandonConstruction() releases what was
-    // acquired so far, the envelope database handle included: the rest of the instance may be uninitialized.
-    this.extras = environment.extras;
+    // Everything below may acquire resources (the owned environment, the envelope database handle, subscriptions); if
+    // construction fails anywhere, abandonConstruction() releases what was acquired so far.
     try {
+      const environment = host.environment ?? (this.ownedEnvironment = resolveCommunityEnvironment(options));
+      this.syncLog = this.log.extend("sync");
+      this.decodeLog = this.syncLog.extend("decode");
+      this.publishLog = this.log.extend("publish");
+      this.foldLog = this.log.extend("fold");
+      this.diagnostics = new DiagnosticsSink(this.log, options.onDiagnostic, {
+        communityId: options.material.community_id,
+      });
+      this.diagnostics$ = this.diagnostics.diagnostics$;
+      const mediaFactory = environment.mediaFactory;
+      this.signer = options.signer;
+      this.pubkey = options.pubkey;
+      const decryptions = host.rekeyDecryptions ??
+        (this.ownedRekeyDecryptions = new RekeyDecryptionCache(this.signer, this.pubkey));
+      this.rekeySigner = decryptions.reader(this.lifecycle.signal);
+      this.pool = options.pool;
+      // Phase 17 RESID-01 supersedes Phase 15 WR-02's clear-on-recovery reading:
+      // per-relay AUTH failures stay on the operation and structured `:auth`
+      // diagnostic paths. Preventing transient AUTH from entering fatal UI state
+      // is stronger than latching it here and trying to clear it later.
+      this.signers = new StreamSigners();
+      this.materialInstalls = new BehaviorSubject(options.material);
+      this.material$ = valueStream(() => this.material, this.materialInstalls.asObservable());
+      this.publisher = new Publisher({
+        pool: this.pool,
+        signer: this.signer,
+        signers: this.signers,
+        log: this.publishLog,
+        keys: () => this.keys,
+        relays: () => this.transport(),
+        messageExpiration: () => this.state$.value.metadata?.message_expiration,
+        route: (target, rumor) => this.preparePublication(target, rumor),
+        echo: (wire, relays) => this.onWrap(wire, relays?.map((url) => ({ url, type: "published" })), true),
+        terminalSettled: () => this.terminalWrite,
+        report: (plane, error) => this.diagnostics.report({ stage: "plane-publish", plane, error }),
+      });
+      this.userOnAuthRequired = options.userOnAuthRequired;
+      this.eventStore = options.eventStore ?? new EventStore();
+      this.historySync = environment.historySync(options.material);
+      const relays = () => this.transport();
+      this.syncTransport = {
+        pool: this.pool,
+        signers: this.signers,
+        eventStore: this.eventStore,
+        get relays() {
+          return relays();
+        },
+        logger: this.syncLog,
+        decodeLogger: this.decodeLog,
+        signal: this.lifecycle.signal,
+      };
+      this.planeIngress = { route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire) };
+      this.currentSync = new CurrentSync({
+        terminalReady: () => this.startupReady,
+        transport: this.syncTransport,
+        ingress: this.planeIngress,
+        walkInputs: () => this.epochWalkInputs(),
+        material$: this.material$,
+        routes: () => this.currentRoutes(),
+        startupSigner: (signal) => historicalSigner(this.rekeySigner, signal),
+        startup: {
+          prepare: () => {
+            this.error.next(null);
+            this.floors.restoreScoped();
+          },
+          opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
+          keys: (keys) => {
+            this.keyCache.advance(this.material, this.state$.value.channels, { prior: keys });
+          },
+          adopted: () => this.afterRootChange(false),
+          settled: () => this.finishStartup(),
+        },
+        resolveControl: (material, pending) => this.resolveControlDependencies(material, pending),
+        onEpoch: (epoch, initial, fastOwner) => this.installStartupEpoch(epoch, initial, fastOwner),
+        routeIncoming: (info, event, report, wire) => this.route(info, event, report, true, wire),
+        ingestLive: (event) => this.ingestLive(event),
+        forwardHistory: (author, info) => {
+          if (this.dataPlane(author)?.type === info.type) {
+            void this.readHistory([author], new Map([[author, info]])).catch((cause) =>
+              this.syncLog("outgoing current data incomplete: %O", cause)
+            );
+          }
+        },
+        migration: {
+          protocolRelays: () => this.relays(),
+          metadataVersion: () => this.state$.value.metadata,
+          adopt: (initial, relays, current, installed) =>
+            this.proposeMaterial(
+              initial,
+              (held) => sameRelaySet(relays, held.relays) ? undefined : { ...held, relays },
+              {
+                validate: () => current() && this.authorityStorageReady && !this.floors.unresolved,
+                install: () => installed(),
+              },
+            ),
+          controlEvidence: () => this.controlRecords(),
+          publish: async (decoded, relays) => {
+            const wire = this.authority.controlRows.find(({ wrapId }) => wrapId === decoded.wrapId)?.wrap ??
+              this.eventStore.getEvent(decoded.wrapId);
+            if (!wire || !this.lifecycle.active) return;
+            await reportUnacknowledgedPublish(
+              "relay-migration",
+              this.publisher.sendUnchanged(relays, wire),
+              (error) => this.diagnostics.report({ stage: "plane-publish", plane: "control", error }),
+            );
+          },
+        },
+      });
+      // Completes when the engine is disposed with this community.
+      this.currentSync.events$.subscribe((event) => {
+        if (event.type === "live-error") this.syncLog("current live transport incomplete: %O", event.cause);
+        else if (event.type === "read-error") this.syncLog("current data incomplete: %O", event.cause);
+        else if (event.type === "relay-recovered") this.onRelayRecovered();
+        else this.error.next(event.cause instanceof Error ? event.cause.message : String(event.cause));
+      });
+      const phase = (removed: boolean, sync: ConcordSyncPhase): ConcordSyncPhase => removed ? "removed" : sync;
+      const currentSync = this.currentSync;
+      this.phase$ = valueStream(
+        () => phase(this.removed.value, currentSync.phase$.value),
+        combineLatest([this.removed, currentSync.phase$]).pipe(
+          map(([removed, sync]) => phase(removed, sync)),
+          distinctUntilChanged(),
+        ),
+      );
+      this.authorityPhase$ = valueStream(
+        () => phase(this.removed.value, currentSync.authorityPhase$.value),
+        combineLatest([this.removed, currentSync.authorityPhase$]).pipe(
+          map(([removed, sync]) => phase(removed, sync)),
+          distinctUntilChanged(),
+        ),
+      );
+      this.syncCoverage$ = asValueStream(this.currentSync.coverage$);
+      this.usable$ = this.currentSync.usable$.asObservable();
+      this.dataSync = new DataSync(
+        sharedSyncScheduler(this.eventStore),
+        () => this.ingressContext(),
+        (author, batch, error) => {
+          if (this.lifecycle.disposed) return;
+          this.currentSync.recordCoverage(author, "history", batch, error, this.dataPlane(author)?.epoch);
+        },
+        (author, info) => {
+          const current = this.dataPlane(author);
+          return this.lifecycle.active && current?.type === info.type &&
+            current.channelId === info.channelId && current.epoch === info.epoch &&
+            current.retiredAt === info.retiredAt && current.beforeMs === info.beforeMs &&
+            current.writerEpoch === info.writerEpoch && current.readAddress === info.readAddress;
+        },
+      );
+      this.liveReceive = new LiveReceive(
+        this.eventStore,
+        (author) => this.readablePlane(author),
+        (info, decoded, wire) =>
+          info.type === "control" && decoded.wrapAuthor !== this.keys.control.pk
+            ? Promise.resolve()
+            : this.route(info, decoded, undefined, true, wire),
+        this.lifecycle.signal,
+        (cause) => this.diagnostics.report({ stage: "storage-cleanup", error: cause }),
+        undefined,
+        (author, recoverable, cause) => this.currentSync.observeDataGap(author, recoverable, cause),
+      );
+      this.uploader = environment.uploader;
+      this.draftStore = environment.draftStore;
+      this.defaultRelays = environment.defaultRelays;
+      const envelopeFactory = environment.envelopeDatabaseFactory;
+      this.envelopeDatabase = envelopeFactory(
+        this.pubkey,
+        options.material.community_id,
+      );
+      this.envelopes = new ConcordEnvelopeStore(this.envelopeDatabase);
+      this.storage = environment.storage;
+      this.cleanupCoordinator = host.cleanup ?? this.ownCleanup(createAccountCleanup({
+        account: this.pubkey,
+        storage: this.storage,
+        envelopeDatabaseFactory: envelopeFactory,
+        mediaFactory,
+        resolvePrepared: async (intent, rollback) => {
+          if (intent.communityId !== options.material.community_id) return "unresolved";
+          if (intent.channelId !== undefined) {
+            const known = privateCapabilityCleanupFingerprint(this.material, intent.channelId);
+            if (known === intent.transition.before) return "restored";
+            if (known !== intent.transition.after) return "unresolved";
+            if (intent.reason === "leave") return "committed";
+          }
+          return await rollback.approved(intent) ? "committed" : "unresolved";
+        },
+      }));
+      this.pendingRefounding = new PendingRefoundingStore(
+        this.storage,
+        this.signer,
+        this.pubkey,
+        options.material.community_id,
+      );
+      this.ledger = new MaterialLedger(options.material, {
+        save: (material, context) => options.onMaterialChange?.(material, context),
+        install: (snapshot) => snapshot.staged?.install(snapshot.material),
+      });
+      const guestbookEpochs = (material: JoinMaterial): GuestbookEpochs => ({
+        current: material.root_epoch,
+        held: material.held_roots?.map(({ epoch }) => epoch) ?? [],
+      });
+      this.guestbookRetention = new GuestbookRetention({
+        store: this.envelopes,
+        epochs$: valueStream(
+          () => guestbookEpochs(this.material),
+          this.ledger.committed$.pipe(map(({ material }) => guestbookEpochs(material))),
+        ),
+        retireReads: async (name) => {
+          await Promise.allSettled([...(this.guestbookWork.get(name) ?? [])]);
+          this.authorityPartitions.delete(name);
+        },
+        report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
+      });
+      this.onRemoved = options.onRemoved;
+      this.onRefounded = options.onRefounded;
+      // Seed extras before deriving status observables.
+      this.extras = environment.extras;
       this.keyCache = new KeysCache(options.material);
       this.authority = new Authority(this.ledger.current);
       this.state$ = this.authority.state$;
@@ -1531,38 +1536,34 @@ export class ConcordCommunity {
       ).subscribe((relays) => this.currentSync.adoptMetadataRelays(relays));
       this.ownTeardown();
     } catch (err) {
-      this.abandonConstruction();
+      try {
+        this.abandonConstruction();
+      } catch (error) {
+        // The construction error is the one the caller must see.
+        this.log("abandoned construction cleanup failed: %O", error);
+      }
       throw err;
     }
   }
 
   /**
-   * Construction failed part-way: run every teardown that can still run, guarded because later services were never
-   * assigned, then close the envelope database handle the constructor opened. The client may retry construction, so
+   * Construction failed part-way: run every teardown that can still run, each guarded because later services were
+   * never assigned (and registered teardowns may throw), then close the envelope database handle the constructor opened. The client may retry construction, so
    * nothing acquired here may outlive the failed instance.
    */
   private abandonConstruction(): void {
-    const guard = (step: CommunityTeardownStep, run?: () => void) =>
-      run && (() => {
-        try {
-          run();
-        } catch (error) {
-          this.log("abandoned construction teardown %s failed: %O", step, error);
-        }
-      });
     const unregistered = new Set(this.lifecycle.unregistered());
     try {
       this.ownTeardown((step, teardown) => {
         if (!unregistered.has(step)) return;
         // Settling outstanding work reads services that may not exist; nothing was accepted yet, so just complete.
-        const owned = step === "diagnostics" ? { dispose: () => this.diagnostics.complete() } : teardown;
-        this.lifecycle.own(step, { seal: guard(step, owned.seal), dispose: guard(step, owned.dispose) });
+        this.lifecycle.own(step, step === "diagnostics" ? { dispose: () => this.diagnostics?.complete() } : teardown);
       });
     } catch (error) {
       // Only the trailing admissions subscription can throw here, after every teardown was registered.
       this.log("abandoned construction teardown registration stopped: %O", error);
     }
-    this.lifecycle.dispose();
+    this.lifecycle.abandon((step, error) => this.log("abandoned construction teardown %s failed: %O", step, error));
     void this.envelopeDatabase?.close().catch((error) =>
       this.log("abandoned construction envelope database close failed: %O", error)
     );
