@@ -239,7 +239,7 @@ export const INVITE_BUNDLE_MAX_HELD_CHANNEL_KEYS = 64;
  * (CR-02): `name` (bundle-level and per-channel) and `label`/`creator_npub`
  * bound strings a joiner renders. The bundle-level `name` reaches
  * `JoinMaterial.name`, which a Community List entry serializes TWICE (`seed`
- * and `current`, via `client.ts`'s `recordJoin`). The unit is UTF-16 code
+ * and `current`, via `MembershipTransactions.recordJoin`). The unit is UTF-16 code
  * units (JavaScript string `.length`); the worst-case UTF-8 expansion is 4
  * bytes per 2 code units.
  */

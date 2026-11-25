@@ -458,8 +458,8 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       }
       for (const [cid, engine] of engines) internals.setEngine(cid, engine);
       const persist = (client as unknown as {
-        persistMaterialChange(changed: JoinMaterial, source: ConcordCommunity): Promise<void>;
-      }).persistMaterialChange(
+        membership: { persistMaterialChange(changed: JoinMaterial, source: ConcordCommunity): Promise<void> };
+      }).membership.persistMaterialChange(
         { ...first, root_epoch: first.root_epoch + 1 },
         engines.get(first.community_id)!,
       );

@@ -266,11 +266,12 @@ describe("ConcordClient community list (DI, no network)", () => {
       }
       for (const [cid, engine] of engines) internals.setEngine(cid, engine);
       const persist = (changed: JoinMaterial) =>
-        (client as unknown as { persistMaterialChange(changed: JoinMaterial, source: ConcordCommunity): Promise<void> })
-          .persistMaterialChange(
-            changed,
-            engines.get(changed.community_id)!,
-          );
+        (client as unknown as {
+          membership: { persistMaterialChange(changed: JoinMaterial, source: ConcordCommunity): Promise<void> };
+        }).membership.persistMaterialChange(
+          changed,
+          engines.get(changed.community_id)!,
+        );
       const firstNext = { ...first, root_epoch: first.root_epoch + 1 };
       const secondNext = { ...second, root_epoch: second.root_epoch + 1 };
 
