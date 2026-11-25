@@ -2,7 +2,7 @@
 import type { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
-import { createSyncLoader, type SyncRelayStatus } from "applesauce-loaders/loaders";
+import { createSyncLoader, type SyncLoaderStatus, type SyncRelayStatus } from "applesauce-loaders/loaders";
 import { Relay, RelayLiveness } from "applesauce-relay";
 import {
   concatWith,
@@ -226,22 +226,8 @@ export function streamAuthorIngress(
   return startOnSubscribe((signals: Subject<IngressSignal>) => runStream(ctx, authors, planes, limits, mode, signals));
 }
 
-async function runStream(
-  ctx: StreamSyncContext,
-  authors: string[],
-  planes: ReadonlyMap<string, PlaneInfo>,
-  limits: StreamLimits,
-  mode: StreamMode,
-  signals?: Subject<IngressSignal>,
-): Promise<StreamBatch> {
-  const authority = mode === "incoming";
-  const maxPending = limits.maxPending ?? 64;
-  const maxBytes = limits.maxPendingBytes ?? 4 * 1024 * 1024;
-  const proof = limits.proof;
-  if (!Number.isSafeInteger(maxPending) || maxPending < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1) {
-    throw new RangeError("Stream admission limits must be positive safe integers");
-  }
-  const result: StreamBatch = {
+function emptyBatch(): StreamBatch {
+  return {
     arrivals: 0,
     decoded: 0,
     rejected: 0,
@@ -255,326 +241,469 @@ async function runStream(
     relays: {},
     complete: false,
   };
-  if (authors.length === 0 || ctx.signal.aborted) {
-    result.cancelled = ctx.signal.aborted;
-    return result;
+}
+
+// Not `async`: the job's settlement is exactly `execute()`'s promise, and its synchronous prefix (replay with nothing to
+// replay, then REQ start) still runs inside the caller's turn. Synchronous failures still settle as rejections.
+function runStream(
+  ctx: StreamSyncContext,
+  authors: string[],
+  planes: ReadonlyMap<string, PlaneInfo>,
+  limits: StreamLimits,
+  mode: StreamMode,
+  signals?: Subject<IngressSignal>,
+): Promise<StreamBatch> {
+  try {
+    const maxPending = limits.maxPending ?? 64;
+    const maxBytes = limits.maxPendingBytes ?? 4 * 1024 * 1024;
+    if (!Number.isSafeInteger(maxPending) || maxPending < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+      throw new RangeError("Stream admission limits must be positive safe integers");
+    }
+    if (authors.length === 0 || ctx.signal.aborted) {
+      const result = emptyBatch();
+      result.cancelled = ctx.signal.aborted;
+      return Promise.resolve(result);
+    }
+    return new StreamRun(ctx, authors, planes, limits, mode, maxPending, maxBytes, signals).execute();
+  } catch (error) {
+    return Promise.reject(error);
   }
-  const requested = new Set(authors);
+}
+
+/** One verified wire admitted for routing, with the bookkeeping its settlement releases. */
+interface StreamAdmission {
+  info: PlaneInfo;
+  decoded: DecodedEvent;
+  /** The admitted wire, carrying this request's provenance. */
+  event: NostrEvent;
+  /** The `[id, seen relays]` key deduplicating admissions. */
+  key: string;
+  terminal: boolean;
+  size: number;
+}
+
+/** The mutable state of one {@link runStream} job: admission accounting, its serialized route tail and stop/cancel. */
+class StreamRun {
+  private readonly authority: boolean;
+  private readonly proof: StreamLimits["proof"];
+  private readonly result: StreamBatch = emptyBatch();
+  private readonly requested: Set<string>;
   // A relay can have at most one undrained page. Keep the sum of those page limits within admission.
   // Read a live transport relay set once, so the request and its coverage verdict agree.
-  const relays = ctx.relays;
-  const concurrency = Math.max(1, Math.min(10, maxPending, relays.length));
-  const pageLimit = Math.max(1, Math.floor(maxPending / concurrency));
-  const decode = createReceiveDecoder(proof ? 8 : undefined);
-  const completed = new Set<string>();
-  const maxRemembered = maxPending * 4;
-  const pending = new Set<string>();
-  const stop$ = new ReplaySubject<void>(1);
-  let stopped = false;
-  let bytes = 0;
-  let scannedBytes = 0;
-  let tail = Promise.resolve();
+  private readonly relays: string[];
+  private readonly concurrency: number;
+  private readonly pageLimit: number;
+  private readonly decode: ReturnType<typeof createReceiveDecoder>;
+  private readonly completed = new Set<string>();
+  private readonly maxRemembered: number;
+  private readonly pending = new Set<string>();
+  private readonly stop$ = new ReplaySubject<void>(1);
+  private stopped = false;
+  private bytes = 0;
+  private scannedBytes = 0;
+  private tail = Promise.resolve();
   // Keep failure metadata bounded too; counters retain the total.
-  let writeError: { cause: unknown } | undefined;
-  let transportError: { cause: unknown } | undefined;
-  let terminalPending = false;
+  private writeError: { cause: unknown } | undefined;
+  private transportError: { cause: unknown } | undefined;
+  private terminalPending = false;
+
+  constructor(
+    private readonly ctx: StreamSyncContext,
+    private readonly authors: string[],
+    private readonly planes: ReadonlyMap<string, PlaneInfo>,
+    private readonly limits: StreamLimits,
+    mode: StreamMode,
+    private readonly maxPending: number,
+    private readonly maxBytes: number,
+    private readonly signals?: Subject<IngressSignal>,
+  ) {
+    this.authority = mode === "incoming";
+    this.proof = limits.proof;
+    this.requested = new Set(authors);
+    this.relays = ctx.relays;
+    this.concurrency = Math.max(1, Math.min(10, maxPending, this.relays.length));
+    this.pageLimit = Math.max(1, Math.floor(maxPending / this.concurrency));
+    this.decode = createReceiveDecoder(this.proof ? 8 : undefined);
+    this.maxRemembered = maxPending * 4;
+  }
+
+  /** Replay local wraps, read the relays, then drain every admitted route and report the job's outcome. */
+  async execute(): Promise<StreamBatch> {
+    this.ctx.signal.addEventListener("abort", this.cancel, { once: true });
+    try {
+      // Each replay step is awaited only when it has wraps: an empty replay keeps REQ start in the caller's turn.
+      const terminalAuthors = this.authority
+        ? this.authors.filter((author) => this.planes.get(author)?.type === "dissolved")
+        : [];
+      const terminal = this.terminalReplay(terminalAuthors);
+      if (terminal.length) await this.replay(terminal, false);
+      const local = this.localReplay(terminalAuthors);
+      if (local.length) await this.replay(local, true);
+      if (this.ctx.signal.aborted) this.cancel();
+      if (!this.stopped) {
+        if (this.authority) this.notify({ type: "replay-drained" });
+        await this.readRelays();
+      }
+    } finally {
+      this.stop();
+      await this.tail;
+      this.ctx.signal.removeEventListener("abort", this.cancel);
+      this.stop$.complete();
+    }
+    return this.settle();
+  }
+
   // Subscribers own their handler errors (rxjs reports an uncaught one asynchronously); a notification never
   // interrupts transport or an already-admitted durable write.
-  const notify = (event: IngressSignal) => signals?.next(event);
-  const progress = () => {
-    if (!signals?.observed) return;
-    const relays = Object.fromEntries(Object.entries(result.relays).map(([url, value]) => [url, { ...value }]));
-    notify({ type: "progress", batch: { ...result, relays, complete: false } });
+  private notify(event: IngressSignal): void {
+    this.signals?.next(event);
+  }
+
+  private progress(): void {
+    if (!this.signals?.observed) return;
+    const relays = Object.fromEntries(Object.entries(this.result.relays).map(([url, value]) => [url, { ...value }]));
+    this.notify({ type: "progress", batch: { ...this.result, relays, complete: false } });
+  }
+
+  private recordTransportError = (cause: unknown): void => {
+    this.transportError ??= { cause };
   };
-  const recordTransportError = (cause: unknown) => {
-    transportError ??= { cause };
+
+  private stop(): void {
+    this.stopped = true;
+    this.stop$.next();
+  }
+
+  private cancel = (): void => {
+    this.result.cancelled = true;
+    this.stop();
   };
-  const stop = () => {
-    stopped = true;
-    stop$.next();
-  };
-  const cancel = () => {
-    result.cancelled = true;
-    stop();
-  };
-  ctx.signal.addEventListener("abort", cancel, { once: true });
-  const authenticate = (event: NostrEvent) => {
-    const info = planes.get(event.pubkey);
+
+  private authenticate(event: NostrEvent): { info: PlaneInfo; decoded: DecodedEvent } | null {
+    const info = this.planes.get(event.pubkey);
     if (
       (!BACKFILL_KINDS.includes(event.kind) && event.kind !== EPHEMERAL_GIFT_WRAP_KIND) ||
-      !requested.has(event.pubkey) || !info
+      !this.requested.has(event.pubkey) || !info
     ) return null;
-    const decoded = decode(signedWire(event), info);
+    const decoded = this.decode(signedWire(event), info);
     return decoded ? { info, decoded } : null;
-  };
-  const admit = (event: NostrEvent, local: boolean): NostrEvent | null => {
-    if (stopped) return null;
-    if (ctx.signal.aborted) {
-      cancel();
-      return null;
-    }
-    if (!local) result.arrivals++;
-    if (!local && !BACKFILL_KINDS.includes(event.kind)) {
-      result.rejected++;
-      return null;
-    }
-    const info = planes.get(event.pubkey);
-    if (!requested.has(event.pubkey) || !info) {
-      result.rejected++;
-      return null;
-    }
-    const terminal = authority && info.type === "dissolved";
-    if (terminal && terminalPending) return null;
-    const size = proofWireSize(event, proof ? Math.min(MAX_PROOF_WIRE_BYTES, maxBytes) : maxBytes);
-    if (size === undefined) {
-      // An over-budget signed input can contain relevant proof. Never imply absence.
-      recordTransportError(new SyncIngressOverflow("Sync wire byte limit reached; no complete coverage"));
-      if (!terminal) stop();
-      return null;
-    }
-    if (proof && !terminal) {
-      scannedBytes += size;
-      if (scannedBytes > (proof.maxScannedBytes ?? 16 * 1024 * 1024)) {
-        recordTransportError(new SyncIngressOverflow("Proof scan byte limit reached; no complete coverage"));
-        stop();
-        return null;
-      }
-    }
-    const verified = authenticate(event);
+  }
+
+  /** The store-adapter admission: screen, authenticate, deduplicate and bound one wire, then queue its route.
+   *  Returns the canonical wire, or `null` when it was not admitted. */
+  private admit(event: NostrEvent, local: boolean): NostrEvent | null {
+    const screened = this.screen(event, local);
+    if (!screened) return null;
+    const { terminal, size } = screened;
+    const verified = this.authenticate(event);
     if (!verified) {
-      result.rejected++;
+      this.result.rejected++;
       return null;
     }
+    const proof = this.proof;
     if (proof && !proof.select(verified.decoded)) return null;
-    result.decoded++;
+    this.result.decoded++;
     // Chat wire bytes belong to the scoped envelope route, never the shared SDK
     // cache. A verified re-sighting from another relay must reach that route.
     const chat = verified.info.type === "channel";
-    const admission = JSON.stringify([event.id, [...getSeenRelays(event) ?? []].sort()]);
-    if (completed.has(admission) || pending.has(admission)) {
-      result.duplicate++;
+    const key = JSON.stringify([event.id, [...getSeenRelays(event) ?? []].sort()]);
+    if (this.completed.has(key) || this.pending.has(key)) {
+      this.result.duplicate++;
       return null;
     }
-    if (!terminal && (pending.size >= maxPending || size > maxBytes - bytes)) {
-      recordTransportError(new SyncIngressOverflow("Sync ingress limit reached; drain and retry reconciliation"));
-      stop();
+    if (!terminal && (this.pending.size >= this.maxPending || size > this.maxBytes - this.bytes)) {
+      this.recordTransportError(new SyncIngressOverflow("Sync ingress limit reached; drain and retry reconciliation"));
+      this.stop();
       return null;
     }
     const canonical = local || chat || (proof && !proof.replay)
       ? event
-      : addWrap(ctx.eventStore, signedWire(event), verified.info);
-    const accepted = canonical && authenticate(canonical);
+      : addWrap(this.ctx.eventStore, signedWire(event), verified.info);
+    const accepted = canonical && this.authenticate(canonical);
     if (!canonical || !accepted) {
-      result.rejected++;
+      this.result.rejected++;
       return null;
     }
-    pending.add(admission);
-    if (terminal) terminalPending = true;
-    bytes += size;
-    if (authority) notify({ type: "admitted", info: accepted.info, event: accepted.decoded });
-    ctx.onRouteAdmission?.(accepted.info, accepted.decoded, event);
-    const route = async () => {
-      try {
-        // Do not discard admitted work on cancellation: settlement is the cleanup barrier.
-        let outcome: StreamRouteOutcome | undefined;
-        // The admitted wire still carries this request's provenance even if the signed cache
-        // returned a distinct canonical object for the exact same verified event ID.
-        await ctx.route(accepted.info, accepted.decoded, (reported) => outcome = reported, event);
-        completed.add(admission);
-        if (completed.size > maxRemembered) completed.delete(completed.values().next().value!);
-        result.retained++;
-        if (outcome === "retained") result.confirmedRetained++;
-        else if (outcome === "rejected") result.routeRejected++;
-        else {
-          result.unclassified++;
-          if (limits.requireAcknowledgment) {
-            writeError ??= { cause: new Error("Verified synchronization route did not acknowledge its disposition") };
-            if (proof) stop();
-          }
-        }
-      } catch (error) {
-        result.persistenceFailed++;
-        writeError ??= { cause: error };
-        if (proof) stop();
-      } finally {
-        pending.delete(admission);
-        if (terminal) terminalPending = false;
-        bytes -= size;
+    this.pending.add(key);
+    if (terminal) this.terminalPending = true;
+    this.bytes += size;
+    if (this.authority) this.notify({ type: "admitted", info: accepted.info, event: accepted.decoded });
+    this.ctx.onRouteAdmission?.(accepted.info, accepted.decoded, event);
+    this.enqueue({ info: accepted.info, decoded: accepted.decoded, event, key, terminal, size });
+    return canonical;
+  }
+
+  /** Arrival accounting, plane and kind checks, the terminal latch and the wire and proof-scan byte budgets. */
+  private screen(event: NostrEvent, local: boolean): { terminal: boolean; size: number } | null {
+    if (this.stopped) return null;
+    if (this.ctx.signal.aborted) {
+      this.cancel();
+      return null;
+    }
+    if (!local) this.result.arrivals++;
+    if (!local && !BACKFILL_KINDS.includes(event.kind)) {
+      this.result.rejected++;
+      return null;
+    }
+    const info = this.planes.get(event.pubkey);
+    if (!this.requested.has(event.pubkey) || !info) {
+      this.result.rejected++;
+      return null;
+    }
+    const terminal = this.authority && info.type === "dissolved";
+    if (terminal && this.terminalPending) return null;
+    const proof = this.proof;
+    const size = proofWireSize(event, proof ? Math.min(MAX_PROOF_WIRE_BYTES, this.maxBytes) : this.maxBytes);
+    if (size === undefined) {
+      // An over-budget signed input can contain relevant proof. Never imply absence.
+      this.recordTransportError(new SyncIngressOverflow("Sync wire byte limit reached; no complete coverage"));
+      if (!terminal) this.stop();
+      return null;
+    }
+    if (proof && !terminal) {
+      this.scannedBytes += size;
+      if (this.scannedBytes > (proof.maxScannedBytes ?? 16 * 1024 * 1024)) {
+        this.recordTransportError(new SyncIngressOverflow("Proof scan byte limit reached; no complete coverage"));
+        this.stop();
+        return null;
       }
-    };
-    if (terminal) {
+    }
+    return { terminal, size };
+  }
+
+  /** Chain an admitted route onto the serialized tail; a terminal route starts at once. */
+  private enqueue(admission: StreamAdmission): void {
+    if (admission.terminal) {
       // CORD-02 §9: a verified owner tombstone must reach the terminal latch
       // even while an ordinary route is waiting on its database.
-      const terminal = route();
-      tail = tail.then(() => terminal);
-    } else tail = tail.then(route);
-    return canonical;
-  };
-  try {
-    const terminalAuthors = authority ? authors.filter((author) => planes.get(author)?.type === "dissolved") : [];
-    if (authority) {
-      if (terminalAuthors.length) {
-        for (
-          const event of ctx.eventStore.getByFilters({
-            kinds: [...BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND],
-            authors: terminalAuthors,
-            // A single verified owner tombstone is terminal.
-            limit: proof ? proof.maxScannedPerRelay + 1 : undefined,
-          })
-        ) {
-          if (stopped) break;
-          admit(event, true);
-          await tail;
+      const terminal = this.route(admission);
+      this.tail = this.tail.then(() => terminal);
+    } else this.tail = this.tail.then(() => this.route(admission));
+  }
+
+  /** Await one admitted route and account its disposition; always releases its admission. */
+  private async route({ info, decoded, event, key, terminal, size }: StreamAdmission): Promise<void> {
+    try {
+      // Do not discard admitted work on cancellation: settlement is the cleanup barrier.
+      let outcome: StreamRouteOutcome | undefined;
+      // The admitted wire still carries this request's provenance even if the signed cache
+      // returned a distinct canonical object for the exact same verified event ID.
+      await this.ctx.route(info, decoded, (reported) => outcome = reported, event);
+      this.completed.add(key);
+      if (this.completed.size > this.maxRemembered) this.completed.delete(this.completed.values().next().value!);
+      this.result.retained++;
+      if (outcome === "retained") this.result.confirmedRetained++;
+      else if (outcome === "rejected") this.result.routeRejected++;
+      else {
+        this.result.unclassified++;
+        if (this.limits.requireAcknowledgment) {
+          this.writeError ??= {
+            cause: new Error("Verified synchronization route did not acknowledge its disposition"),
+          };
+          if (this.proof) this.stop();
         }
       }
+    } catch (error) {
+      this.result.persistenceFailed++;
+      this.writeError ??= { cause: error };
+      if (this.proof) this.stop();
+    } finally {
+      this.pending.delete(key);
+      if (terminal) this.terminalPending = false;
+      this.bytes -= size;
     }
-    // No local replay queue: one verified canonical wrap is routed and awaited at a time. Terminal authors were
-    // replayed above, so they are not read and decoded a second time.
+  }
+
+  /** Incoming only: the stored wraps of terminal (dissolved-plane) authors, replayed first. */
+  private terminalReplay(terminalAuthors: string[]): NostrEvent[] {
+    const proof = this.proof;
+    return this.authority && terminalAuthors.length
+      ? this.ctx.eventStore.getByFilters({
+        kinds: [...BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND],
+        authors: terminalAuthors,
+        // A single verified owner tombstone is terminal.
+        limit: proof ? proof.maxScannedPerRelay + 1 : undefined,
+      })
+      : [];
+  }
+
+  /** The stored canonical wraps of the other non-channel authors, unless a proof read skips replay. */
+  private localReplay(terminalAuthors: string[]): NostrEvent[] {
+    const proof = this.proof;
+    // Terminal authors were replayed first, so they are not read and decoded a second time.
     const replayAuthors = proof && !proof.replay
       ? []
-      : authors.filter((author) => !terminalAuthors.includes(author) && planes.get(author)?.type !== "channel");
+      : this.authors.filter((author) =>
+        !terminalAuthors.includes(author) && this.planes.get(author)?.type !== "channel"
+      );
+    return replayAuthors.length
+      ? this.ctx.eventStore.getByFilters({
+        kinds: [...BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND],
+        authors: replayAuthors,
+        limit: proof ? proof.maxScannedPerRelay + 1 : undefined,
+      })
+      : [];
+  }
+
+  /** No local replay queue: one verified canonical wrap is routed and awaited at a time. A `budgeted` replay stops at
+   *  the proof scan budget. */
+  private async replay(events: NostrEvent[], budgeted: boolean): Promise<void> {
+    const proof = this.proof;
     let replayed = 0;
-    for (
-      const event of replayAuthors.length
-        ? ctx.eventStore.getByFilters({
-          kinds: [...BACKFILL_KINDS, EPHEMERAL_GIFT_WRAP_KIND],
-          authors: replayAuthors,
-          limit: proof ? proof.maxScannedPerRelay + 1 : undefined,
-        })
-        : []
-    ) {
-      if (stopped) break;
-      if (proof && ++replayed > proof.maxScannedPerRelay) {
-        recordTransportError(new SyncIngressOverflow("Local authority proof scan budget exceeded"));
-        stop();
+    for (const event of events) {
+      if (this.stopped) break;
+      if (budgeted && proof && ++replayed > proof.maxScannedPerRelay) {
+        this.recordTransportError(new SyncIngressOverflow("Local authority proof scan budget exceeded"));
+        this.stop();
         break;
       }
-      admit(event, true);
-      await tail;
+      this.admit(event, true);
+      await this.tail;
     }
-    if (ctx.signal.aborted) cancel();
-    if (!stopped) {
-      if (authority) notify({ type: "replay-drained" });
-      const guarded:
-        & Parameters<typeof createSyncLoader>[0]["eventStore"]
-        & Pick<EventStore, "getByFilters" | "getTimeline" | "getEvent" | "hasEvent"> = {
-          add: (event) => admit(event, false),
-          update: (event) => {
-            if (
-              !proof && !stopped && BACKFILL_KINDS.includes(event.kind) &&
-              proofWireSize(event, maxBytes) !== undefined && authenticate(event) &&
-              planes.get(event.pubkey)?.type !== "channel"
-            ) ctx.eventStore.update(signedWire(event));
-          },
-          remove: (event) => ctx.eventStore.remove(event),
-          getByFilters: (filters) => ctx.eventStore.getByFilters(filters),
-          getTimeline: (filters) => ctx.eventStore.getTimeline(filters),
-          getEvent: (id) => ctx.eventStore.getEvent(id),
-          hasEvent: (id) => ctx.eventStore.hasEvent(id),
-        };
-      const scanned = new Map<string, number>();
-      const { status$, events$ } = createSyncLoader({
-        eventStore: guarded,
-        liveness: authority ? ctx.pool.liveness?.find((source) => source instanceof RelayLiveness) : undefined,
-        request: (relay, filters, options) => {
-          const target = ctx.pool.relay(relay);
-          return requestVerifiedPage(target, filters, options).pipe(
-            // The installed loader marks provenance after calling its store adapter.
-            // Admission and the scoped route both need that observation before then.
-            map((input) => {
-              if (proof) {
-                const count = (scanned.get(relay) ?? 0) + 1;
-                if (count > proof.maxScannedPerRelay) {
-                  throw new SyncIngressOverflow("Control proof scan budget exceeded for this relay");
-                }
-                scanned.set(relay, count);
-              }
-              // A pool adapter can reuse an event object across relays. Never
-              // inherit or mutate its observations: this REQ proves one relay.
-              const wire = signedWire(input);
-              addSeenRelay(wire, relay);
-              return wire;
-            }),
-            concatWith(defer(() => from(tail).pipe(ignoreElements()))),
-          );
-        },
-        getSupported: async () => null,
-        sync: () => {
-          throw new Error("Incremental bounded ingestion requires paginated requests");
-        },
-        // Start authority REQ immediately instead of holding it behind NIP-11 HTTP.
-        // The loader then paginates to an empty page rather than trusting a short one.
-        getMaxLimit: authority || proof ? undefined : async (relay) => {
-          const advertised = (await ctx.pool.relay(relay).getLimitations?.())?.max_limit;
-          // Unknown caps must stay unknown: treating our requested limit as an advertised cap would
-          // make the loader trust a silently-clamped short page and skip the rest of history.
-          return advertised !== undefined && Number.isSafeInteger(advertised) && advertised > 0
-            ? Math.min(advertised, pageLimit)
-            : undefined;
-        },
-        filterRelays: ctx.pool.filterRelays ? (relays) => ctx.pool.filterRelays(relays) : undefined,
-      })({
-        relays,
-        concurrency,
-        limit: pageLimit,
-        filter: { kinds: BACKFILL_KINDS, authors },
-        waitForAuth: authors.filter((pk) => ctx.signers.get(pk) !== undefined),
-        onAuthRequired: ctx.signers.onAuthRequired,
-      });
-      // Attach events too: status-only use makes this loader buffer every event in pendingEvents.
-      const events = events$.pipe(takeUntil(stop$)).subscribe({
-        error: recordTransportError,
-      });
-      const clean = new Set<string>();
-      try {
-        await new Promise<void>((resolve) => {
-          status$.pipe(takeUntil(stop$)).subscribe({
-            next: (status) => {
-              result.relays = status.relays;
-              progress();
-              if (authority && !writeError && !transportError && !stopped) {
-                for (const relay of Object.values(status.relays)) {
-                  if (relay.state !== "complete" || clean.has(relay.relay)) continue;
-                  clean.add(relay.relay);
-                  notify({ type: "clean-relay", relay: relay.relay, pendingPeers: !status.done });
-                }
-              }
-              if (!status.done) return;
-              const outcomes = Object.values(status.relays);
-              if (outcomes.length && !outcomes.some((relay) => relay.state === "complete")) {
-                recordTransportError(
-                  new AggregateError(
-                    outcomes.map((relay) => relay.error ?? new Error(`Sync relay ${relay.relay} was ${relay.state}`)),
-                    "History synchronization failed: no relay completed",
-                  ),
-                );
-              }
-            },
-            error: (error) => {
-              recordTransportError(error);
-              resolve();
-            },
-            complete: resolve,
-          });
-        });
-      } finally {
-        events.unsubscribe();
-      }
-    }
-  } finally {
-    stop();
-    await tail;
-    ctx.signal.removeEventListener("abort", cancel);
-    stop$.complete();
   }
-  if (transportError || writeError) {
-    throw new SyncStreamError(
-      [...(transportError ? [transportError.cause] : []), ...(writeError ? [writeError.cause] : [])],
-      result,
+
+  /** The loader's store adapter: arrivals are admitted before canonical insertion. */
+  private guardedStore():
+    & Parameters<typeof createSyncLoader>[0]["eventStore"]
+    & Pick<EventStore, "getByFilters" | "getTimeline" | "getEvent" | "hasEvent"> {
+    const ctx = this.ctx;
+    return {
+      add: (event) => this.admit(event, false),
+      update: (event) => {
+        if (
+          !this.proof && !this.stopped && BACKFILL_KINDS.includes(event.kind) &&
+          proofWireSize(event, this.maxBytes) !== undefined && this.authenticate(event) &&
+          this.planes.get(event.pubkey)?.type !== "channel"
+        ) ctx.eventStore.update(signedWire(event));
+      },
+      remove: (event) => ctx.eventStore.remove(event),
+      getByFilters: (filters) => ctx.eventStore.getByFilters(filters),
+      getTimeline: (filters) => ctx.eventStore.getTimeline(filters),
+      getEvent: (id) => ctx.eventStore.getEvent(id),
+      hasEvent: (id) => ctx.eventStore.hasEvent(id),
+    };
+  }
+
+  /** One relay page: verified, provenance-marked wires within the per-relay proof scan budget, completing only after
+   *  the page's admitted writes drain. */
+  private requestPage(
+    scanned: Map<string, number>,
+    relay: string,
+    filters: Parameters<Relay["request"]>[0],
+    options: Parameters<Relay["request"]>[1],
+  ): Observable<NostrEvent> {
+    const target = this.ctx.pool.relay(relay);
+    const proof = this.proof;
+    return requestVerifiedPage(target, filters, options).pipe(
+      // The installed loader marks provenance after calling its store adapter.
+      // Admission and the scoped route both need that observation before then.
+      map((input) => {
+        if (proof) {
+          const count = (scanned.get(relay) ?? 0) + 1;
+          if (count > proof.maxScannedPerRelay) {
+            throw new SyncIngressOverflow("Control proof scan budget exceeded for this relay");
+          }
+          scanned.set(relay, count);
+        }
+        // A pool adapter can reuse an event object across relays. Never
+        // inherit or mutate its observations: this REQ proves one relay.
+        const wire = signedWire(input);
+        addSeenRelay(wire, relay);
+        return wire;
+      }),
+      concatWith(defer(() => from(this.tail).pipe(ignoreElements()))),
     );
   }
-  const outcomes = Object.values(result.relays);
-  result.complete = !result.cancelled && outcomes.length > 0 &&
-    new Set(relays).size === outcomes.length && outcomes.every((relay) => relay.state === "complete");
-  return result;
+
+  /** Run the paginated relay read until every relay settled or the job stopped. */
+  private async readRelays(): Promise<void> {
+    const ctx = this.ctx;
+    const authority = this.authority;
+    const pageLimit = this.pageLimit;
+    const scanned = new Map<string, number>();
+    const { status$, events$ } = createSyncLoader({
+      eventStore: this.guardedStore(),
+      liveness: authority ? ctx.pool.liveness?.find((source) => source instanceof RelayLiveness) : undefined,
+      request: (relay, filters, options) => this.requestPage(scanned, relay, filters, options),
+      getSupported: async () => null,
+      sync: () => {
+        throw new Error("Incremental bounded ingestion requires paginated requests");
+      },
+      // Start authority REQ immediately instead of holding it behind NIP-11 HTTP.
+      // The loader then paginates to an empty page rather than trusting a short one.
+      getMaxLimit: authority || this.proof ? undefined : async (relay) => {
+        const advertised = (await ctx.pool.relay(relay).getLimitations?.())?.max_limit;
+        // Unknown caps must stay unknown: treating our requested limit as an advertised cap would
+        // make the loader trust a silently-clamped short page and skip the rest of history.
+        return advertised !== undefined && Number.isSafeInteger(advertised) && advertised > 0
+          ? Math.min(advertised, pageLimit)
+          : undefined;
+      },
+      filterRelays: ctx.pool.filterRelays ? (relays) => ctx.pool.filterRelays(relays) : undefined,
+    })({
+      relays: this.relays,
+      concurrency: this.concurrency,
+      limit: pageLimit,
+      filter: { kinds: BACKFILL_KINDS, authors: this.authors },
+      waitForAuth: this.authors.filter((pk) => ctx.signers.get(pk) !== undefined),
+      onAuthRequired: ctx.signers.onAuthRequired,
+    });
+    // Attach events too: status-only use makes this loader buffer every event in pendingEvents.
+    const events = events$.pipe(takeUntil(this.stop$)).subscribe({
+      error: this.recordTransportError,
+    });
+    const clean = new Set<string>();
+    try {
+      await new Promise<void>((resolve) => {
+        status$.pipe(takeUntil(this.stop$)).subscribe({
+          next: (status) => this.onStatus(status, clean),
+          error: (error) => {
+            this.recordTransportError(error);
+            resolve();
+          },
+          complete: resolve,
+        });
+      });
+    } finally {
+      events.unsubscribe();
+    }
+  }
+
+  /** Record relay coverage, report clean relays to an authority read, and fail a read no relay completed. */
+  private onStatus(status: SyncLoaderStatus, clean: Set<string>): void {
+    this.result.relays = status.relays;
+    this.progress();
+    if (this.authority && !this.writeError && !this.transportError && !this.stopped) {
+      for (const relay of Object.values(status.relays)) {
+        if (relay.state !== "complete" || clean.has(relay.relay)) continue;
+        clean.add(relay.relay);
+        this.notify({ type: "clean-relay", relay: relay.relay, pendingPeers: !status.done });
+      }
+    }
+    if (!status.done) return;
+    const outcomes = Object.values(status.relays);
+    if (outcomes.length && !outcomes.some((relay) => relay.state === "complete")) {
+      this.recordTransportError(
+        new AggregateError(
+          outcomes.map((relay) => relay.error ?? new Error(`Sync relay ${relay.relay} was ${relay.state}`)),
+          "History synchronization failed: no relay completed",
+        ),
+      );
+    }
+  }
+
+  /** The drained job's result, or a {@link SyncStreamError} carrying it. */
+  private settle(): StreamBatch {
+    const { transportError, writeError, result } = this;
+    if (transportError || writeError) {
+      throw new SyncStreamError(
+        [...(transportError ? [transportError.cause] : []), ...(writeError ? [writeError.cause] : [])],
+        result,
+      );
+    }
+    const outcomes = Object.values(result.relays);
+    result.complete = !result.cancelled && outcomes.length > 0 &&
+      new Set(this.relays).size === outcomes.length && outcomes.every((relay) => relay.state === "complete");
+    return result;
+  }
 }
