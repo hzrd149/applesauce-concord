@@ -181,6 +181,9 @@ export class PrivateChannelHost {
   #removing = new Map<string, Promise<boolean>>();
   #fenced = new Set<string>();
   #converting = new Set<string>();
+  /** Held channel keys observed private (or restored with the material): the evidence a public head is a conversion. */
+  readonly #privateEras: Set<string>;
+  readonly #conversions: Subscription;
   #proofs = new Set<string>();
   #authorityMaterial?: { held: JoinMaterial; authority: JoinMaterial };
   #changes = new BehaviorSubject<void>(undefined);
@@ -209,6 +212,12 @@ export class PrivateChannelHost {
 
   constructor(private readonly options: PrivateChannelHostOptions) {
     this.#authority = new PrivateChannelAuthorityView(options.runtime);
+    this.#privateEras = new Set(options.ledger.current.material.channels.map(({ id }) => id));
+    this.#conversions = combineLatest([
+      options.runtime.authority.state$,
+      options.runtime.authorityPhase,
+      options.ledger.committed$,
+    ]).subscribe(() => this.#retainConversions());
   }
 
   #material(): JoinMaterial {
@@ -474,6 +483,7 @@ export class PrivateChannelHost {
   /** Terminal authority stops admission, but accepted cleanup remains owned by the account journal. */
   seal(): void {
     this.#closed = true;
+    this.#conversions.unsubscribe();
     for (const id of this.#engines.keys()) this.retire(id);
   }
 
@@ -624,8 +634,28 @@ export class PrivateChannelHost {
     ) throw new Error("private channel mint superseded");
   }
 
+  /**
+   * CORD-03 §2: a Private->Public edition makes a reader that held the Channel private drop its key, while the private
+   * history stays readable to whoever held its keys. Driven by accepted Control, authority phase and held material, so
+   * a conversion folded while authority was pending, or one whose first attempt a later edition superseded, is still
+   * retained once accepted authority is live. A held key counts only once its channel was seen private (or the key was
+   * restored), since a Public->Private rotation can deliver a key before its sealed edition folds.
+   */
+  #retainConversions(): void {
+    if (!this.#active()) return;
+    const state = this.#authority.current;
+    const held = new Set(this.#material().channels.map(({ id }) => id));
+    for (const id of this.#privateEras) if (!held.has(id)) this.#privateEras.delete(id);
+    for (const channel of state.channels) {
+      const id = channel.channel_id;
+      if (!held.has(id) || channel.deleted) continue;
+      if (channel.private) this.#privateEras.add(id);
+      else if (state.everyone && this.#privateEras.has(id)) this.#retainPrivateEra(id, state);
+    }
+  }
+
   /** CORD-03 §2: conversion retires posting authority without erasing permitted private-era history. */
-  retainPrivateEra(id: string, state: CommunityState = this.#authority.current): void {
+  #retainPrivateEra(id: string, state: CommunityState): void {
     const authority = this.#authority;
     const head = state.controlVerification?.heads.get(id);
     const initial = this.#material();
@@ -640,7 +670,11 @@ export class PrivateChannelHost {
         canonicalJson(held.channels.find((entry) => entry.id === id)) === canonicalJson(original),
       install: () => this.#engines.get(id)?.setHistorical(),
     }).catch((error) => this.options.diagnostics.report({ stage: "material-persist", key: id, error }))
-      .finally(() => this.#converting.delete(id));
+      .finally(() => {
+        this.#converting.delete(id);
+        // Evidence that moved while this attempt held the slot is re-read once; an unchanged head waits for the stream.
+        if (this.#authority.current.controlVerification?.heads.get(id)?.hash !== head.hash) this.#retainConversions();
+      });
     this.#reportWork(id, work);
   }
 

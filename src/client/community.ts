@@ -957,7 +957,7 @@ export class ConcordCommunity {
         storageEffects: {
           opened: (_id, partition) => this.channelLeases.set(partition.lease.partition, partition),
           pendingOpen: (id) => this.authorityPartitions.get(channelPartition(id)),
-          // Late-bound: media access is built next, over this host's private-era retention.
+          // Late-bound: media access is built next.
           fence: (id) => this.mediaAccess.fence(id),
           removed: (id) => {
             writerCapabilities.removePrivateCapabilities(id);
@@ -976,10 +976,8 @@ export class ConcordCommunity {
         communityId: options.material.community_id,
         factory: mediaFactory,
         transport: environment.mediaTransport,
-        restoredPrivateChannels: options.material.channels.map((channel) => channel.id),
         runtime: this.runtime,
         cleanup: this.cleanupCoordinator,
-        privateEras: privateChannelHost,
         lifecycle: this.lifecycle,
       });
       this.media = this.mediaAccess.community;

@@ -1,3 +1,4 @@
+import { waitFor } from "../../__tests__/settle.ts";
 import { testRuntime } from "../../__tests__/test-utils.ts";
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
@@ -8,8 +9,15 @@ import { BehaviorSubject, EMPTY, of } from "rxjs";
 import { createCommunity } from "../../../helpers/community.ts";
 import { convertPrivateChannelMaterial } from "../../../helpers/keys.ts";
 import { logger } from "../../../logger.ts";
-import type { ChannelKey, CommunityState, JoinMaterial } from "../../../types.ts";
+import type {
+  ChannelKey,
+  CommunityState,
+  ConcordSyncPhase,
+  JoinMaterial,
+  VerifiedControlHead,
+} from "../../../types.ts";
 import { MaterialLedger } from "../../runtime/material-ledger.ts";
+import { asValueStream } from "../../runtime/value-stream.ts";
 import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "../../storage/cleanup-coordinator.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
 import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
@@ -34,6 +42,8 @@ async function fixture(options: {
   empty?: boolean;
   openGate?: { entered: ReturnType<typeof gate>; unblock: ReturnType<typeof gate> };
   save?(candidate: JoinMaterial): Promise<void>;
+  /** Authority phase; anything but `"live"` also holds authority pending. */
+  phase?: BehaviorSubject<ConcordSyncPhase>;
 } = {}) {
   const signer = new PrivateKeySigner(new Uint8Array(32).fill(5));
   const pubkey = await signer.getPublicKey();
@@ -90,7 +100,14 @@ async function fixture(options: {
     bans: of(new Set<string>()),
     rotationDiagnostics: undefined,
     ledger,
-    runtime: testRuntime(state),
+    runtime: options.phase
+      ? testRuntime(state, {
+        phase: asValueStream(options.phase),
+        authorityPhase: asValueStream(options.phase),
+        authorityGate: asValueStream(options.phase),
+        authorityPending: () => options.phase!.value !== "live",
+      })
+      : testRuntime(state),
     store: {
       partitionState: (partition) => store.partitionState(partition),
       partition: async (partition, reopen) => {
@@ -242,6 +259,85 @@ it("a stale Direct Invite key is restored instead of installing after Control ch
     expect(f.host.get(key.id)).toBeUndefined();
   } finally {
     allowSave.release();
+    await f.close();
+  }
+});
+
+/** An accepted Roles v2 Control view in which the held private channel has been made public by edition `hash`. */
+function converted(state: CommunityState, hash: string, name = key.name): CommunityState {
+  const head = { hash, edition: { rumor: { created_at: 20 } } } as unknown as VerifiedControlHead;
+  return {
+    ...state,
+    everyone: { role_id: "everyone" } as unknown as CommunityState["everyone"],
+    channels: [{ channel_id: key.id, name, private: false }],
+    controlVerification: {
+      communityId: state.material.community_id,
+      heads: new Map([[key.id, head]]),
+      grantHistory: new Map(),
+      suspended: new Set(),
+      pending: [],
+      removals: new Map(),
+    },
+  };
+}
+
+const retainedEra = (material: JoinMaterial) =>
+  !material.channels.some((held) => held.id === key.id) &&
+  material.private_history?.some((read) => read.channel_id === key.id) === true;
+
+it("CORD-03 §2: a conversion accepted while authority is pending retains the private era once authority settles", async () => {
+  const phase = new BehaviorSubject<ConcordSyncPhase>("syncing");
+  const f = await fixture({ empty: true, phase });
+  try {
+    // The key arrives after construction, and the channel is only ever seen private while authority is pending.
+    expect(await f.host.receive([key])).toBe(true);
+    f.state.next(converted(f.state.value, "aa".repeat(32)));
+    await f.host.drain();
+    expect(f.ledger.current.material.channels).toEqual([key]);
+    phase.next("live");
+    await waitFor(() => retainedEra(f.ledger.current.material));
+    expect(f.errors).toEqual([]);
+  } finally {
+    phase.complete();
+    await f.close();
+  }
+});
+
+it("a conversion superseded by a later public edition mid-commit is retained under the newer edition", async () => {
+  const saving = gate();
+  const allowSave = gate();
+  let saves = 0;
+  const f = await fixture({
+    save: async (candidate) => {
+      if (candidate.channels.some((held) => held.id === key.id) || saves++) return;
+      saving.release();
+      await allowSave.wait;
+    },
+  });
+  try {
+    f.state.next(converted(f.state.value, "aa".repeat(32)));
+    await saving.wait;
+    f.state.next(converted(f.state.value, "bb".repeat(32), "Renamed"));
+    allowSave.release();
+    await waitFor(() => retainedEra(f.ledger.current.material));
+    expect(f.errors).toEqual([]);
+  } finally {
+    allowSave.release();
+    await f.close();
+  }
+});
+
+it("a key received before its channel folds is not converted when the channel first folds public", async () => {
+  const f = await fixture({ empty: true });
+  try {
+    f.state.next({ ...f.state.value, channels: [] });
+    // e.g. a Public->Private rotation adopted before its sealed edition folds (CORD-03 §2).
+    expect(await f.host.receive([key])).toBe(true);
+    f.state.next(converted(f.state.value, "aa".repeat(32)));
+    await f.host.drain();
+    expect(f.ledger.current.material.channels).toEqual([key]);
+    expect(f.ledger.current.material.private_history).toBeUndefined();
+  } finally {
     await f.close();
   }
 });

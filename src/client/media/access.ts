@@ -17,17 +17,13 @@ export interface CommunityMediaAccessOptions {
   factory: ConcordMediaStoreFactory;
   /** Optional explicit ciphertext transport. */
   transport?: ConcordMediaTransport;
-  /** Channel ids that held a private key in the restored material, so a startup flip to public retains their era. */
-  restoredPrivateChannels: Iterable<string>;
   /** Accepted Control state, committed keys, lifecycle and authority settledness. */
   runtime: Pick<
     CommunityRuntime,
-    "authority" | "current" | "material" | "lifecycle" | "authorityPhase" | "authorityPending"
+    "authority" | "current" | "material" | "lifecycle" | "authorityPending"
   >;
   /** Whether account cleanup currently blocks the community or one of its private channels. */
   cleanup: Pick<AccountCleanupCoordinator, "blocked">;
-  /** Keeps a channel's private-era reads when an accepted edit makes a held private channel public. */
-  privateEras: { retainPrivateEra(id: string, state: CommunityState): void };
   /** Registers the resolver's teardown. */
   lifecycle: Pick<CommunityLifecycle, "own">;
 }
@@ -45,14 +41,12 @@ export class CommunityMediaAccess {
   readonly #tokens = new Map<string, AbortController>();
   /** channelId -> whether its media last resolved from the private-channel partition. */
   readonly #access = new Map<string, boolean>();
-  readonly #restoredPrivate: Set<string>;
   readonly #views: Subscription;
 
   /** @param options The media storage, the accepted state it follows and its teardown registration. */
   constructor(options: CommunityMediaAccessOptions) {
     this.#options = options;
     const { runtime, cleanup, communityId } = options;
-    this.#restoredPrivate = new Set(options.restoredPrivateChannels);
     this.#resolver = new ConcordMediaResolver({ communityId, factory: options.factory, transport: options.transport });
     this.community = communityMedia(
       this.#resolver,
@@ -90,17 +84,12 @@ export class CommunityMediaAccess {
 
   /** Retire every channel token whose access changed under `state`; skipped while authority is still pending. */
   reconcile(state: CommunityState = this.#options.runtime.current()): void {
-    const { runtime, privateEras } = this.#options;
+    const { runtime } = this.#options;
     if (runtime.authorityPending()) return;
     const material = runtime.material.value;
     const current = new Map<string, boolean>();
     for (const channel of state.channels) {
       const id = channel.channel_id;
-      const previouslyPrivate = this.#access.get(id) === true || this.#restoredPrivate.has(id);
-      if (!channel.private && !channel.deleted && state.everyone && previouslyPrivate && hasChannelKey(material, id)) {
-        privateEras.retainPrivateEra(id, state);
-      }
-      if (channel.private || runtime.authorityPhase.value === "live") this.#restoredPrivate.delete(id);
       if (channel.deleted || (channel.private && !hasChannelKey(material, channel.channel_id))) continue;
       current.set(id, channel.private);
     }
