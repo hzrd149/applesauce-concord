@@ -121,6 +121,7 @@ export async function writerFixture(
       await work.drain();
       membership.dispose();
       store.dispose();
+      await store.drain();
       await database.close();
     },
   };

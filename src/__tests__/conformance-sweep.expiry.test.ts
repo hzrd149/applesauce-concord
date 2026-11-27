@@ -24,8 +24,9 @@ it("retention rechecks a verified Edit's signed expiry at admission", async () =
   const lease = await database.openPartition("channels");
   const sentAt = Math.floor(Date.now() / 1000);
   let now = (sentAt + 60) * 1000 - 1;
+  const store = new ConcordEnvelopeStore(database);
   const access = new ChannelAccess({
-    store: new ConcordEnvelopeStore(database),
+    store,
     viewer: owner,
     now: () => now,
     policy: () => ({
@@ -77,6 +78,8 @@ it("retention rechecks a verified Edit's signed expiry at admission", async () =
   } finally {
     access.dispose();
     await access.drain();
+    store.dispose();
+    await store.drain();
     await database.close();
   }
 });

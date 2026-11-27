@@ -254,6 +254,7 @@ async function fixture(options: {
       feed.complete();
       eventStore.dispose();
       storage.dispose();
+      await storage.drain();
       await database.close();
     },
   };

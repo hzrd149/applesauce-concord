@@ -106,8 +106,9 @@ async function fixture(withPrivate = false) {
     departures: new Map(),
     acceptsSource: (_row, source) => source.rootId === origin.rootId,
   };
+  const store = new ConcordEnvelopeStore(db);
   const access = new ChannelAccess({
-    store: new ConcordEnvelopeStore(db),
+    store,
     viewer: reader,
     policy: () => currentPolicy,
     readKey: () => undefined,
@@ -165,6 +166,8 @@ async function fixture(withPrivate = false) {
       closed.complete();
       access.dispose();
       await access.drain();
+      store.dispose();
+      await store.drain();
       await db.close();
     },
   };

@@ -156,6 +156,7 @@ async function fixture(options: {
       signals.dispose();
       eventStore.dispose();
       store.dispose();
+      await store.drain();
       await database.close();
     },
   };

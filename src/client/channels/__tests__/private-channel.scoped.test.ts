@@ -123,6 +123,7 @@ async function fixture() {
       feed.complete();
       eventStore.dispose();
       storage.dispose();
+      await storage.drain();
       await database.close();
     },
   };
@@ -143,6 +144,7 @@ it("rejects another account's generation even when the community and channel mat
     );
   } finally {
     store.dispose();
+    await store.drain();
     await other.close();
     await f.close();
   }
