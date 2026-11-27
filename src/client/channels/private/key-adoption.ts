@@ -11,7 +11,6 @@ import {
 import { checkContinuity, parseRekeyResult } from "../../../helpers/rekey.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../../types.ts";
 import { valueBytes } from "../../storage/envelopes/query.ts";
-import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";
 import type { StreamBatch, StreamSyncContext } from "../../sync/sync-stream.ts";
 import type { ConcordPrivateChannelOptions, PrivateChannelKeyCommit } from "../private-channel.ts";
 import { sameRekeySources } from "./planes.ts";
@@ -64,8 +63,8 @@ export interface PrivateRekeyHistory {
 /** What a {@link PrivateKeyAdoption} reads, commits through and reports to. */
 export interface PrivateKeyAdoptionOptions
   extends Pick<PrivateChannelScope, "channelId" | "authority" | "pubkey" | "signer" | "historySync"> {
-  /** The partition whose exact durable generation a removal names. */
-  readonly partition: Pick<ConcordEnvelopePartition, "lease">;
+  /** The exact durable generation a removal names. */
+  readonly generation: string;
   /** The engine's read-only lifecycle view. */
   readonly state: Pick<
     PrivateChannelState,
@@ -183,7 +182,7 @@ export class PrivateKeyAdoption {
     try {
       const committed = await this.options.commit.commitRemoval({
         channelId: this.options.channelId,
-        generation: this.options.partition.lease.generation,
+        generation: this.options.generation,
         evidence: {
           authority: scope,
           epoch: decision.epoch,

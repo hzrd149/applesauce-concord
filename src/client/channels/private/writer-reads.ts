@@ -54,7 +54,12 @@ export interface PrivateWriterReadsOptions
  */
 export class PrivateWriterReads {
   private readonly channelId: string;
-  private readonly opts: PrivateWriterReadsOptions;
+  private readonly writerChat: PrivateWriterReadsOptions["writerChat"];
+  private readonly partition: PrivateWriterReadsOptions["partition"];
+  private readonly state: PrivateWriterReadsOptions["state"];
+  private readonly bans: PrivateWriterReadsOptions["bans"];
+  private readonly evidence: PrivateWriterReadsOptions["evidence"];
+  private readonly clock: PrivateWriterReadsOptions["now"];
   private readonly keys: PrivateWriterReadsOptions["keys"];
   private readonly capability: PrivateWriterReadsOptions["capability"];
   private readonly persistence: PrivateWriterReadsOptions["persistence"];
@@ -66,7 +71,12 @@ export class PrivateWriterReads {
   /** @param options What the reads use, persist through and emit to. */
   constructor(options: PrivateWriterReadsOptions) {
     this.channelId = options.channelId;
-    this.opts = options;
+    this.writerChat = options.writerChat;
+    this.partition = options.partition;
+    this.state = options.state;
+    this.bans = options.bans;
+    this.evidence = options.evidence;
+    this.clock = options.now;
     this.keys = options.keys;
     this.capability = options.capability;
     this.persistence = options.persistence;
@@ -77,7 +87,7 @@ export class PrivateWriterReads {
   }
 
   private readable(): boolean {
-    return this.opts.state.readable();
+    return this.state.readable();
   }
 
   /**
@@ -89,10 +99,10 @@ export class PrivateWriterReads {
     const authority = this.capability.accessPlane();
     if (authority?.key.pk === event.pubkey) {
       const opened = openChannelAccess(event, authority.plane);
-      if (opened && this.opts.state.started) {
+      if (opened && this.state.started) {
         this.queue.enqueue(event, async () => {
           if (this.capability.accessPlane()?.key.pk === opened.accessAddress) {
-            await this.opts.writerChat?.receiveDelivery?.(opened);
+            await this.writerChat?.receiveDelivery?.(opened);
           }
         });
       }
@@ -123,7 +133,7 @@ export class PrivateWriterReads {
    * @param wrap Its wrap, when still available.
    */
   async routeChat(info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent | undefined): Promise<void> {
-    if (this.opts.writerChat) {
+    if (this.writerChat) {
       const guard = info.retiredAt;
       const source: ChannelChatSource = {
         channelId: this.channelId,
@@ -148,12 +158,12 @@ export class PrivateWriterReads {
   /** Refresh durable writer take-backs for this channel's partition while it is readable. */
   refreshScopedWriters(): void {
     if (this.readable()) {
-      this.opts.writerChat?.scopedAccess.refresh(this.channelId, this.opts.partition.lease);
+      this.writerChat?.scopedAccess.refresh(this.channelId, this.partition.lease);
     }
   }
 
   private now(): number {
-    return this.opts.now?.() ?? Date.now();
+    return this.clock?.() ?? Date.now();
   }
 
   /**
@@ -174,7 +184,7 @@ export class PrivateWriterReads {
         decoded.ms < (read.beforeMs ?? Infinity)
       );
     if (!validate()) return false;
-    const bans = this.opts.bans;
+    const bans = this.bans;
     if (wrap.kind === EPHEMERAL_GIFT_WRAP_KIND) {
       if (bans.banned(decoded.author)) return false;
       this.ephemeralInput.next({ info, decoded });
@@ -202,7 +212,7 @@ export class PrivateWriterReads {
   private async notifyDurableInput(info: PlaneInfo, decoded: DecodedEvent, wrapId: string): Promise<void> {
     if (!this.admissions.observed || !this.readable()) return;
     try {
-      const [row] = (await this.opts.partition.envelopes(
+      const [row] = (await this.partition.envelopes(
         { wrapIds: [wrapId] },
         { limit: 1 },
         { planeType: "channel", disposition: "history" },
@@ -223,18 +233,18 @@ export class PrivateWriterReads {
    */
   async accept(wrap: NostrEvent | undefined, chat: OpenChannelChat): Promise<void> {
     if (!this.readable() || !wrap || chat.event.ms >= (chat.source.read.beforeMs ?? Infinity)) return;
-    const policy = this.opts.writerChat?.policy();
-    const access = this.opts.writerChat?.scopedAccess;
+    const policy = this.writerChat?.policy();
+    const access = this.writerChat?.scopedAccess;
     if (!access) return;
     const info = this.keys.sourceInfo(chat.source);
-    if (policy) this.opts.evidence.note(chat, { ...policy.judgment, ledger: policy.ledger });
+    if (policy) this.evidence.note(chat, { ...policy.judgment, ledger: policy.ledger });
     if (wrap.kind === EPHEMERAL_GIFT_WRAP_KIND) {
       if (access.allowsTransient(this.channelId, chat)) this.ephemeralInput.next({ info, decoded: chat.event });
       return;
     }
     const envelope = this.persistence.envelope(info, chat.event, wrap);
     if (!envelope) return;
-    const outcome = await access.admit(envelope, this.opts.partition.lease);
+    const outcome = await access.admit(envelope, this.partition.lease);
     if (outcome === "retry") throw new Error("Private writer evidence admission incomplete; retry required");
     if (outcome === "history" && this.readable()) this.notifyRetainedInput(info, chat.event);
     if (outcome === "history" || outcome === "silent") await this.notifyDurableInput(info, chat.event, wrap.id);

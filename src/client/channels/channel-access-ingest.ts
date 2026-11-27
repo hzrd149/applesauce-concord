@@ -1,3 +1,4 @@
+import type { Debugger } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
@@ -31,7 +32,6 @@ import type { ChannelAccess } from "./channel-access.ts";
 import type { PrivateChannelHost } from "./private-channel-host.ts";
 import { writerDeliveryCoverage } from "./writer-backstop.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
-import type { WriterContext } from "./writer-context.ts";
 import type { WriterPolicy } from "./writer-policy.ts";
 import { type ChannelAccessEvidence, channelAccessPlane, type WriterSnapshots } from "./writer-snapshot.ts";
 import type { WriterRuntime, WriterWork } from "./writer-work.ts";
@@ -47,7 +47,7 @@ export type IngestChannels = Pick<PrivateChannelHost, "get" | "adoptDeliveredKey
  * are judged by and land in: the posting policy and backstop snapshot, the shared evidence and capability stores, the
  * delivery collector and the private engines.
  */
-export interface ChannelAccessIngestOptions extends Pick<WriterContext, "log"> {
+export interface ChannelAccessIngestOptions {
   /** Who acts (the only recipient adopted for), committed material and the accepted authority view. */
   readonly runtime: Pick<WriterRuntime, "self" | "material" | "authority">;
   /** Opens deliveries and bootstrap blobs; without NIP-44 nothing is adopted. */
@@ -66,6 +66,8 @@ export interface ChannelAccessIngestOptions extends Pick<WriterContext, "log"> {
   readonly history: Pick<HistorySync, "retiredPublicRoots" | "historicalRoots">;
   /** Opens the retained Access partition. */
   accessPartition(): Promise<ConcordEnvelopePartition>;
+  /** Logs background replay failures. */
+  readonly log: Debugger;
 }
 
 /**

@@ -79,6 +79,7 @@ import { PrivateChannelSyncWorkers } from "./private/sync-workers.ts";
 import { archivedReadKeys, PrivateReadKeys } from "./private/read-keys.ts";
 import { PrivateArchiveRead } from "./private/archive-read.ts";
 import type { PrivateChannelScope } from "./private/scope.ts";
+import { pick } from "../runtime/pick.ts";
 import { PrivateScopedPersistence } from "./private/scoped-persistence.ts";
 import { PrivateWriterCapability } from "./private/writer-capability.ts";
 import { WriterPostEvidence } from "./private/writer-post-evidence.ts";
@@ -430,7 +431,7 @@ export class ConcordPrivateChannel {
     this.jobs = new PrivateChannelJobs(options.eventStore);
     this.banSnapshots = new PrivateChannelBans(!options.writerChat, options.bans !== undefined);
     this.activity = new PrivateHistoryActivity(this.historySyncing$);
-    // The context every part shares; each part reads only the Pick of it its options declare.
+    // The context the parts share; each part is handed exactly the fields its options declare.
     const scope: PrivateChannelScope = {
       channelId: this.id,
       pubkey: options.pubkey,
@@ -454,21 +455,32 @@ export class ConcordPrivateChannel {
       signers: () => this.signers,
       failed: (cause) => this.backgroundFailed(cause),
     };
-    const ledger = this.ledger = new PrivateRekeyLedger({ ...scope, notify: () => this.rotation.notify() });
+    const ledger = this.ledger = new PrivateRekeyLedger({
+      ...pick(scope, ["channelId", "authority", "partition", "state", "jobs", "failed"]),
+      notify: () => this.rotation.notify(),
+    });
     this.workers = new PrivateChannelSyncWorkers({
-      ...scope,
+      ...pick(scope, ["channelId", "authority", "historySync", "state", "jobs", "activity", "reads", "failed"]),
       ledger,
       hydrateRetirement: (key, signal) => this.adoption.hydrateRetirement(key, signal),
       settleLive: () => this.liveReceiver.drain(),
       settleRotation: () => this.rotation.idle(),
     });
-    const keys = this.readKeys = new PrivateReadKeys(scope);
-    const capability = this.writerCapability = new PrivateWriterCapability({ ...scope, ledger });
+    const keys = this.readKeys = new PrivateReadKeys(pick(scope, ["channelId", "authority", "writerChat", "state"]));
+    const capability = this.writerCapability = new PrivateWriterCapability({
+      ...pick(scope, ["channelId", "pubkey", "authority", "signers", "writerChat", "state", "reads"]),
+      ledger,
+    });
     const evidence = this.writerEvidence = new WriterPostEvidence(this.id, options.writerChat);
-    const persistence = this.persistence = new PrivateScopedPersistence(scope);
-    const queue = new PrivateWriterQueue({ ...scope, resync: () => this.writerTransport.resync() });
+    const persistence = this.persistence = new PrivateScopedPersistence(
+      pick(scope, ["channelId", "authority", "partition", "state", "bans"]),
+    );
+    const queue = new PrivateWriterQueue({
+      ...pick(scope, ["state", "jobs", "failed"]),
+      resync: () => this.writerTransport.resync(),
+    });
     const admit = this.writerReads = new PrivateWriterReads({
-      ...scope,
+      ...pick(scope, ["channelId", "writerChat", "partition", "now", "state", "bans", "failed"]),
       keys,
       capability,
       evidence,
@@ -477,11 +489,27 @@ export class ConcordPrivateChannel {
       admissions: this.admissions,
       ephemeralInput: this.ephemeralInput,
     });
-    this.writerTransport = new PrivateWriterTransport({ ...scope, ledger, keys, capability, queue, admit });
-    this.archive = new PrivateArchiveRead({ ...scope, keys, admit });
-    this.retention = new PrivateChannelRetention({ ...scope, enabled: !options.writerChat, keys });
+    this.writerTransport = new PrivateWriterTransport({
+      ...pick(scope, ["channelId", "writerChat", "historySync", "state", "jobs", "reads", "eventStore", "failed"]),
+      ledger,
+      keys,
+      capability,
+      queue,
+      admit,
+    });
+    this.archive = new PrivateArchiveRead({
+      ...pick(scope, ["channelId", "writerChat", "historySync", "state", "jobs", "activity", "reads", "failed"]),
+      keys,
+      admit,
+    });
+    this.retention = new PrivateChannelRetention({
+      ...pick(scope, ["partition", "state", "bans", "jobs", "failed"]),
+      enabled: !options.writerChat,
+      keys,
+    });
     this.adoption = new PrivateKeyAdoption({
-      ...scope,
+      ...pick(scope, ["channelId", "authority", "pubkey", "signer", "historySync", "state"]),
+      generation: options.partition.lease.generation,
       key,
       ledger,
       commit: options,

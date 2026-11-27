@@ -1,8 +1,9 @@
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { filter, firstValueFrom, fromEvent, map, merge, takeUntil, timeout } from "rxjs";
+import { filter, firstValueFrom, fromEvent, map, merge, type Observable, takeUntil, timeout } from "rxjs";
 import { hasChannelKey } from "../../helpers/community.ts";
 import { writersLocator } from "../../helpers/crypto.ts";
+import type { ConcordKeys } from "../../helpers/keys.ts";
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import { type CommunityState, type JoinMaterial, PERM, VSK } from "../../types.ts";
 import type { ControlEditionWriter } from "../administration/edition-writer.ts";
@@ -12,7 +13,6 @@ import type { EnvelopeRelay } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { WriterBackstopSnapshot } from "./writer-backstop.ts";
-import type { WriterContext } from "./writer-context.ts";
 import { WriterLedgerEffects, type WriterLedgerEffectSnapshot } from "./writer-ledger-effects.ts";
 import { channelAccessPlane, type WriterSnapshots } from "./writer-snapshot.ts";
 import type { WriterOutbox, WriterRuntime, WriterWork, WriterWorkResource } from "./writer-work.ts";
@@ -28,21 +28,26 @@ export interface WriterLedgerOutbox extends WriterOutbox {
  * Inputs and ports a {@link WriterLedger} reads live. A ledger edit is judged from the backstop snapshot, confirmed by
  * an authority reread, checkpointed in the channel's partition, published as a Control edition, and delivered.
  */
-export interface WriterLedgerOptions extends Pick<WriterContext, "keys" | "changes$" | "outbox"> {
+export interface WriterLedgerOptions {
   /** Who acts, committed material, the accepted view and its durability, the authority phase, terminal proof, and
    *  startup readiness. */
   readonly runtime: Pick<
     WriterRuntime,
     "self" | "material" | "authority" | "authorityPhase" | "terminalProved" | "ready"
   >;
+  /** The current composed keys. */
+  keys(): ConcordKeys;
   /** Whether the successor's memberlist settled, re-checked on each membership change. */
   readonly membership: Pick<MembershipProjections, "view$">;
+  /** Re-checks rollover readiness whenever sync phase, authority readiness or coverage moves. */
+  readonly changes$: Observable<unknown>;
   /** The writers' shared lifecycle, budget and cancellation. */
   readonly work: Pick<WriterWork, "disposed" | "sealed" | "size" | "track" | "coordinateSignal">;
   readonly snapshots: Pick<WriterSnapshots, "writerBackstopSnapshot">;
   /** Rereads a channel's writer evidence before an edit is confirmed. */
   readonly reread: { reread(channelId: string, signal: AbortSignal): Promise<WriterBackstopSnapshot | undefined> };
   readonly editions: Pick<ControlEditionWriter, "publishEdition">;
+  readonly outbox: WriterLedgerOutbox;
   /** Opens a storage partition: the channel's own for a private channel, `channels` otherwise. */
   partition(name: string): Promise<ConcordEnvelopePartition>;
 }

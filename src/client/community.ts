@@ -143,10 +143,11 @@ import { openChannelAccess } from "./channels/access-delivery.ts";
 import { ChannelAccessIngest } from "./channels/channel-access-ingest.ts";
 import { WriterBackstopService } from "./channels/writer-backstop-service.ts";
 import { WriterDeliveryService } from "./channels/writer-delivery-service.ts";
-import { WriterLedger, type WriterLedgerOutbox } from "./channels/writer-ledger.ts";
+import { WriterLedger } from "./channels/writer-ledger.ts";
 import { ChannelAccessEvidence, channelAccessPlane, WriterSnapshots } from "./channels/writer-snapshot.ts";
-import { WriterWork } from "./channels/writer-work.ts";
+import { type WriterLedgerOutbox, WriterWork } from "./channels/writer-work.ts";
 import type { WriterContext } from "./channels/writer-context.ts";
+import { pick } from "./runtime/pick.ts";
 import { WriterWriteRoute } from "./channels/writer-write-route.ts";
 import { WriterEvidenceReread } from "./sync/writer-evidence-reread.ts";
 import { WriterCapabilityStore } from "./channels/writer-capabilities.ts";
@@ -1265,7 +1266,7 @@ export class ConcordCommunity {
         relays: () => this.transport(),
         echo: (wrap, relays) => this.onWrap(wrap, relays, true),
       };
-      // The context every writer service shares; each reads only the Pick of it its options declare.
+      // The context the writer services share; each is handed exactly the fields its options declare.
       const writer: WriterContext = {
         runtime: this.runtime,
         keys: () => this.keys,
@@ -1282,13 +1283,13 @@ export class ConcordCommunity {
         log: this.syncLog,
       };
       const snapshots = new WriterSnapshots({
-        ...writer,
+        ...pick(writer, ["runtime", "keys", "membership", "work", "policy", "capabilities"]),
         coverage: this.syncCoverage$,
         evidence: accessEvidence,
         privateChannels: this.privateChannelHost,
       });
       const ingest = this.writerIngest = new ChannelAccessIngest({
-        ...writer,
+        ...pick(writer, ["runtime", "work", "policy", "capabilities", "channelAccess", "history", "log"]),
         signer: this.signer,
         snapshots,
         evidence: accessEvidence,
@@ -1299,7 +1300,7 @@ export class ConcordCommunity {
         accessPartition: () => this.partition("access"),
       });
       const reread = new WriterEvidenceReread({
-        ...writer,
+        ...pick(writer, ["runtime", "work", "keys", "changes$", "waitForAuthorityView"]),
         source: { scheduler: sharedSyncScheduler(this.eventStore), sync: this.syncTransport, wraps: this.eventStore },
         ingress: {
           retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
@@ -1313,21 +1314,30 @@ export class ConcordCommunity {
         },
       });
       const writerLedger = this.writerLedger = new WriterLedger({
-        ...writer,
+        ...pick(writer, ["runtime", "keys", "membership", "changes$", "work", "outbox"]),
         snapshots,
         reread,
         editions,
         partition: (name) => this.partition(name),
       });
       const delivery = this.writerDelivery = new WriterDeliveryService({
-        ...writer,
+        ...pick(writer, ["runtime", "waitForAuthorityView", "work", "policy", "capabilities", "outbox", "log"]),
         snapshots,
         ingest,
         ledger: writerLedger,
         channelAdministration,
       });
       const writeRoute = this.writeRoute = new WriterWriteRoute({
-        ...writer,
+        ...pick(writer, [
+          "runtime",
+          "keys",
+          "work",
+          "policy",
+          "capabilities",
+          "channelAccess",
+          "history",
+          "membership",
+        ]),
         delivery,
         channels: {
           ...writerChannels,
@@ -1337,7 +1347,7 @@ export class ConcordCommunity {
         selfDeleteProof: (info, rumor) => pinning.isHistoricalSelfDelete(info, rumor),
       });
       this.writerBackstop = new WriterBackstopService({
-        ...writer,
+        ...pick(writer, ["runtime", "policy"]),
         snapshots,
         reread,
         delivery,
