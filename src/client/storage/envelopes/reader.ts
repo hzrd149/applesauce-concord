@@ -22,6 +22,8 @@ export interface EnvelopeWorkOptions {
   priority?: EnvelopeLane | "live" | "history";
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** A read that starts only after every earlier-submitted write to its partition has settled. */
+  afterWrites?: boolean;
 }
 
 /** One scheduled database call; a `writeKey` makes it a mutation tracked for unknown outcomes. */
@@ -33,6 +35,7 @@ export interface ScheduledWork<T> {
   options?: EnvelopeWorkOptions;
   lane: EnvelopeLane;
   writeKey?: string;
+  after?: string;
   id?: string;
 }
 
@@ -114,6 +117,7 @@ export class ScheduledEnvelopeReader {
       bytes: work.bytes ?? valueBytes(work.input),
       run,
       writeKey,
+      after: work.after,
       signal: options.signal,
       timeoutMs: options.timeoutMs,
       settled: writeKey
@@ -145,6 +149,7 @@ export class ScheduledEnvelopeReader {
       input: [snapshot, args],
       options,
       lane,
+      after: options.afterWrites ? snapshot.partition : undefined,
     });
   }
 

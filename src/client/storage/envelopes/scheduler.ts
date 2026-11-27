@@ -55,6 +55,7 @@ interface Task {
   lane: EnvelopeLane;
   bytes: number;
   writeKey?: string;
+  after?: string;
   run: () => Promise<unknown>;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
@@ -74,6 +75,8 @@ export interface Work<T> {
   bytes: number;
   run: () => Promise<T>;
   writeKey?: string;
+  /** Start only after every earlier-submitted mutation of this write key has settled; never blocks later work. */
+  after?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
   immediate?: boolean;
@@ -304,7 +307,7 @@ export class EnvelopeScheduler {
       if (task.writeKey) {
         if (blocked.has(task.writeKey)) continue;
         blocked.add(task.writeKey);
-      }
+      } else if (task.after !== undefined && blocked.has(task.after)) continue;
       if (task.lane !== "authority" && this.runningOrdinary >= this.concurrency - this.reservedConcurrency) continue;
       if (!eligible.has(task.lane)) eligible.set(task.lane, i);
       if (eligible.size === lanes.length) break;

@@ -864,6 +864,44 @@ describe("ConcordEnvelopeStore", () => {
     }
   });
 
+  it("starts an afterWrites read only once earlier writes to its partition settle", async () => {
+    const writeGate = gate();
+    const reads: string[] = [];
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async put(envelopes: readonly Envelope[], lease: PartitionLease): Promise<void> {
+        await writeGate.promise;
+        return super.put(envelopes, lease);
+      }
+      override async envelopes(
+        query: EnvelopeQuery,
+        scope: EnvelopeScope,
+        page: Page,
+      ): Promise<PageResult<StoredEnvelope>> {
+        reads.push(query.wrapIds?.[0] ?? "");
+        return await super.envelopes(query, scope, page);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("control");
+    try {
+      const row = fixture("control", 1);
+      const write = partition.add(row);
+      const ordered = partition.envelopes({ wrapIds: ["ordered"] }, { limit: 1 }, undefined, { afterWrites: true });
+      await partition.envelopes({ wrapIds: ["free"] }, { limit: 1 });
+      expect(reads).toEqual(["free"]);
+      writeGate.open();
+      expect((await write).status).toBe("durable");
+      await ordered;
+      expect(reads).toEqual(["free", "ordered"]);
+    } finally {
+      writeGate.open();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
   it("stops covering a read after a new source or a take-back judgment that may narrow held rows", async () => {
     const origin = { rootId: "root", rootEpoch: 1, controlAddress: "control" };
     const readGate = gate();

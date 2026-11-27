@@ -305,9 +305,20 @@ export class ConcordEnvelopeStore {
     );
   }
 
-  /** Read take-back obligations and scan progress in bounded pages. */
-  takeBack(scope: EnvelopeScope, page: Page, options: EnvelopeWorkOptions = {}): Promise<PageResult<TakeBackRecord>> {
-    return this.reader.read(scope, (bound, page) => this.database.takeBack(bound, page), page, options, "background");
+  /** Read take-back obligations and scan progress in bounded pages, optionally one record id or id prefix. */
+  takeBack(
+    scope: EnvelopeScope,
+    page: Page,
+    options: EnvelopeWorkOptions = {},
+    query?: { id?: string; prefix?: string },
+  ): Promise<PageResult<TakeBackRecord>> {
+    return this.reader.read(
+      scope,
+      (bound, [page, query]) => this.database.takeBack(bound, page, query),
+      [page, query] as const,
+      options,
+      "background",
+    );
   }
 
   /** Read a durable partition checkpoint. */
