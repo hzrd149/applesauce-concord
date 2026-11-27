@@ -70,6 +70,8 @@ export interface PrivateWriterReadsOptions {
   readonly admissions: Pick<Subject<ChannelAdmission>, "next" | "observed">;
   /** Verified transient inputs. */
   readonly ephemeralInput: Pick<Subject<{ info: PlaneInfo; decoded: DecodedEvent }>, "next">;
+  /** The community clock that time-bounded Chat evidence is judged against; defaults to the wall clock. */
+  readonly now?: () => number;
   /** Report a non-fatal background failure. */
   readonly failed: (cause: unknown) => void;
 }
@@ -95,7 +97,7 @@ export class PrivateWriterReads {
   readonly archive: PrivateArchiveRead;
 
   private readonly channelId: string;
-  private readonly opts: Pick<PrivateWriterReadsOptions, "writerChat" | "partition" | "state" | "bans">;
+  private readonly opts: Pick<PrivateWriterReadsOptions, "writerChat" | "partition" | "state" | "bans" | "now">;
   private readonly queue: PrivateWriterQueue;
   private readonly admissions: PrivateWriterReadsOptions["admissions"];
   private readonly ephemeralInput: PrivateWriterReadsOptions["ephemeralInput"];
@@ -239,8 +241,12 @@ export class PrivateWriterReads {
     }
   }
 
+  private now(): number {
+    return this.opts.now?.() ?? Date.now();
+  }
+
   private async retainChat(info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent, silent = false): Promise<boolean> {
-    if (!this.readable() || isRumorExpired(decoded.rumor) || decoded.ms > Date.now() + 3_600_000) return false;
+    if (!this.readable() || isRumorExpired(decoded.rumor) || decoded.ms > this.now() + 3_600_000) return false;
     const validate = () =>
       this.keys.readKeys(true).some((read) =>
         read.address === (info.readAddress ?? wrap.pubkey) && read.epoch === info.epoch &&
@@ -253,7 +259,7 @@ export class PrivateWriterReads {
       this.ephemeralInput.next({ info, decoded });
       return true;
     }
-    if (TIMED_CHAT.has(decoded.rumor.kind) && decoded.ms > Date.now()) {
+    if (TIMED_CHAT.has(decoded.rumor.kind) && decoded.ms > this.now()) {
       const authorBanned = () => bans.banned(decoded.author);
       if (authorBanned()) return false;
       await this.persistence.persist(info, decoded, wrap, "held", false, () => !authorBanned() && validate());

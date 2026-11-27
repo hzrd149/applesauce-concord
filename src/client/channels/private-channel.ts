@@ -442,6 +442,7 @@ export class ConcordPrivateChannel {
       pubkey: options.pubkey,
       writerChat: options.writerChat,
       historySync: options.historySync,
+      now: options.now,
       authority: options.authority,
       partition: options.partition,
       eventStore: options.eventStore,

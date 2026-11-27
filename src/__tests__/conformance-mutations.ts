@@ -2395,8 +2395,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "client/channels/private/writer-reads.ts",
         find:
-          "    if (!this.readable() || isRumorExpired(decoded.rumor) || decoded.ms > Date.now() + 3_600_000) return false;",
-        replace: "    if (!this.readable() || decoded.ms > Date.now() + 3_600_000) return false;",
+          "    if (!this.readable() || isRumorExpired(decoded.rumor) || decoded.ms > this.now() + 3_600_000) return false;",
+        replace: "    if (!this.readable() || decoded.ms > this.now() + 3_600_000) return false;",
       },
     ],
     note:
