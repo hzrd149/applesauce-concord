@@ -9,6 +9,8 @@ import {
   StalePartitionLeaseError,
   type StoredEnvelope,
 } from "../storage/envelopes/database.ts";
+import type { EnvelopeWorkOptions } from "../storage/envelopes/reader.ts";
+import type { ConcordEnvelopeStore } from "../storage/envelopes/store.ts";
 import type { ChannelVisibilityPolicy } from "./channel-visibility.ts";
 
 /** Rows per bounded storage page. */
@@ -20,11 +22,34 @@ export const MAX_WINDOW_PAGES = 16;
 /** Byte ceiling of one window and of each page it reads. */
 export const MAX_WINDOW_BYTES: number = 8 * 1024 * 1024;
 
-/** The row reads, change feed and retention transitions Channel access performs. */
+/** The row reads, change feed and retention transitions one Channel access unit performs. */
 export type ChannelAccessDatabase = Pick<
   ConcordEnvelopeDatabase,
   "changes$" | "envelopes" | "rumors" | "takeBack" | "transition"
 >;
+
+/** The envelope store's scheduled reads, change feed and transitions Channel access is given. */
+export type ChannelAccessStore = Pick<
+  ConcordEnvelopeStore,
+  "changes$" | "envelopes" | "page" | "takeBack" | "transition"
+>;
+
+/**
+ * Bind one unit's reads to a scheduler lane. Every read and transition goes through the store's bounded scheduler, so
+ * transitions serialize with the partition's other writes and keep their `stillCurrent` fence at run time; with
+ * `afterWrites`, reads also start only after earlier-submitted writes to their partition settle.
+ */
+export function channelAccessPort(store: ChannelAccessStore, options: EnvelopeWorkOptions): ChannelAccessDatabase {
+  return {
+    get changes$() {
+      return store.changes$;
+    },
+    envelopes: (query, scope, page) => store.envelopes(query, scope, page, options),
+    rumors: (filters, scope, page) => store.page(filters, scope, page, options),
+    takeBack: (scope, page, query) => store.takeBack(scope, page, options, query),
+    transition: (change, lease, stillCurrent) => store.transition(change, lease, { ...options, stillCurrent }),
+  };
+}
 
 /** One source admission in a row's projection. */
 export type SourceAdmission = NonNullable<EnvelopeProjection["sourceAdmissions"]>[number];

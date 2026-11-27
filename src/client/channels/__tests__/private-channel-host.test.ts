@@ -84,7 +84,7 @@ async function fixture(options: {
   });
   const signals = new ChannelEphemerals();
   const channelAccess = new ChannelAccess({
-    database,
+    store,
     viewer: pubkey,
     policy: () => undefined,
     readKey: () => undefined,

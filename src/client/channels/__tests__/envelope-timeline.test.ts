@@ -15,6 +15,7 @@ import type {
 } from "../../storage/envelopes/database.ts";
 import { sourceKey } from "../../storage/envelopes/evidence.ts";
 import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
 import { ChannelAccess } from "../channel-access.ts";
 import type { ChannelVisibilityPolicy } from "../channel-visibility.ts";
 import {
@@ -106,7 +107,7 @@ async function fixture(withPrivate = false) {
     acceptsSource: (_row, source) => source.rootId === origin.rootId,
   };
   const access = new ChannelAccess({
-    database: db,
+    store: new ConcordEnvelopeStore(db),
     viewer: reader,
     policy: () => currentPolicy,
     readKey: () => undefined,

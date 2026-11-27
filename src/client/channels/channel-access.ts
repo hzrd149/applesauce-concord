@@ -12,8 +12,11 @@ import {
 } from "../storage/envelopes/database.ts";
 import { sourceKey } from "../storage/envelopes/evidence.ts";
 import type { ChannelAccessSigner, ReceivedChannelDelivery } from "./access-delivery.ts";
+import { pick } from "../runtime/pick.ts";
 import {
   type ChannelAccessDatabase,
+  channelAccessPort,
+  type ChannelAccessStore,
   conflict,
   identity,
   samePolicy,
@@ -57,8 +60,8 @@ const MAX_SOURCE_ASSOCIATIONS = 16;
 
 /** Only the original accepted opening coordinate can resolve the key; the writer need not still be in the ledger. */
 export interface ChannelAccessOptions {
-  /** Only the row reads, change feed and retention transitions this service performs. */
-  readonly database: ChannelAccessDatabase;
+  /** The envelope store whose scheduler carries every row read, change and retention transition here. */
+  readonly store: ChannelAccessStore;
   readonly viewer: string;
   readonly policy: (channelId: string) => ChannelVisibilityPolicy | undefined;
   readonly readKey: (envelope: Envelope, source: EnvelopeSource) => ChannelChatReadKey | undefined;
@@ -91,36 +94,32 @@ export class ChannelAccess {
   private readonly takeBack: ChannelTakeBackWorker;
   private readonly reader: ChannelVisibilityReader;
   private readonly promotions: Subscription;
+  /** Admission reads queue behind earlier writes to their partition, so a just-written row is never missed. */
+  private readonly database: ChannelAccessDatabase;
 
   constructor(private readonly options: ChannelAccessOptions) {
     const now = () => this.now();
     const isCurrent = (channelId: string, policy: ChannelVisibilityPolicy) => this.isCurrent(channelId, policy);
     this.deliveries = new WriterDeliveryCollector(options.report);
     this.clock = new ChannelVisibilityClock(now, options.report);
-    const { database, viewer, policy, report } = options;
+    const { store } = options;
+    this.database = channelAccessPort(store, { priority: "ingest", afterWrites: true });
+    // Take-back and held repair decide mutations from what they read, so they also order behind earlier writes.
+    const repair = channelAccessPort(store, { priority: "background", afterWrites: true });
     this.takeBack = new ChannelTakeBackWorker({
-      database: {
-        envelopes: (...args) => database.envelopes(...args),
-        takeBack: (...args) => database.takeBack(...args),
-        transition: (...args) => database.transition(...args),
-      },
-      viewer,
-      policy,
+      ...pick(options, [
+        "viewer",
+        "policy",
+        "readKey",
+        "relayUrls",
+        "reread",
+        "rereadTimeoutMs",
+        "evictionLeases",
+        "report",
+      ]),
+      database: repair,
       isCurrent,
-      readKey: options.readKey,
-      relayUrls: options.relayUrls,
-      reread: options.reread,
-      rereadTimeoutMs: options.rereadTimeoutMs,
-      evictionLeases: options.evictionLeases,
-      held: new ChannelHeldRepair({
-        database: {
-          envelopes: (...args) => database.envelopes(...args),
-          transition: (...args) => database.transition(...args),
-        },
-        clock: this.clock,
-        now,
-      }),
-      report,
+      held: new ChannelHeldRepair({ database: repair, clock: this.clock, now }),
       now,
     });
     const expired$ = this.clock.due$.pipe(
@@ -128,19 +127,10 @@ export class ChannelAccess {
       map(({ channelId, lease }) => identity(lease, channelId)),
     );
     this.reader = new ChannelVisibilityReader({
-      database: {
-        get changes$() {
-          return database.changes$;
-        },
-        envelopes: (...args) => database.envelopes(...args),
-        rumors: (...args) => database.rumors(...args),
-      },
-      viewer,
-      policy,
+      ...pick(options, ["viewer", "policy", "proveRetainedPinScrub", "clock$", "report"]),
+      // Bounded windows are read projections: ordinary foreground reads, re-read on the store's change feed.
+      database: channelAccessPort(store, {}),
       isCurrent,
-      proveRetainedPinScrub: options.proveRetainedPinScrub,
-      clock$: options.clock$,
-      report,
       active: () => !this.disposed,
       changed$: merge(this.takeBack.changed$, expired$),
       stopped$: this.stopped$,
@@ -250,7 +240,7 @@ export class ChannelAccess {
       envelope.sources.length > MAX_SOURCE_ASSOCIATIONS || chatExpired(envelope, this.now()) ||
       chatTooEarly(envelope, this.now())
     ) return "drop";
-    const db = this.options.database;
+    const db = this.database;
     try {
       for (let attempt = 0; attempt < 3 && !this.disposed; attempt++) {
         const policy = this.options.policy(id);
@@ -376,7 +366,7 @@ export class ChannelAccess {
   private async holdUnprojected(envelope: Envelope, lease: PartitionLease): Promise<ChannelAdmission> {
     if (this.disposed) return "retry";
     const channelId = envelope.plane.channelId!;
-    const db = this.options.database;
+    const db = this.database;
     const [row] = (await db.envelopes({ wrapIds: [envelope.wrapId] }, scope(lease, channelId), { limit: 1 })).rows;
     // Do not replace an existing source judgment while a competing admission is settling.
     if (row) return "retry";

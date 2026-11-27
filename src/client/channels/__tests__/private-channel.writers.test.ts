@@ -159,7 +159,7 @@ async function fixture(options: {
   let revision = 0;
   const readCapability: ConcordPrivateChannel["readCapability"] = (source) => engine.readCapability(source);
   const access = new ChannelAccess({
-    database,
+    store: storage,
     viewer: myKey,
     now: () => policy.nowMs,
     policy: () => {

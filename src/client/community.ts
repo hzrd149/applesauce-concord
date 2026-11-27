@@ -925,7 +925,7 @@ export class ConcordCommunity {
       // `this.pinning` are read late, only once admission runs after construction. Built before the host so the host
       // takes it directly.
       const channelAccess = this.channelAccess = new ChannelAccess({
-        database: this.envelopeDatabase,
+        store: this.envelopes,
         viewer: this.pubkey,
         proveRetainedPinScrub: (row, source) => {
           const read = this.writeRoute.channelReadCapability(row, source);

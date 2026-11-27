@@ -19,6 +19,7 @@ import type {
   TakeBackObligation,
 } from "../../storage/envelopes/database.ts";
 import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
+import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
 import {
   createMemoryEnvelopeDatabaseFactory,
   MemoryEnvelopeDatabase,
@@ -100,7 +101,7 @@ async function scenario(database?: MemoryEnvelopeDatabase) {
   };
   const access = (viewer = reader) =>
     new ChannelAccess({
-      database: db,
+      store: new ConcordEnvelopeStore(db),
       viewer,
       policy: () => policy,
       readKey: () => keys ? read : undefined,
@@ -212,7 +213,6 @@ function latch<T = void>(): { ready: Promise<T>; release: (value: T) => void } {
 /** Exercise the real memory adapter's transaction serialization, not just its Promise acknowledgment. */
 class GatedChatDatabase extends MemoryEnvelopeDatabase {
   afterAdmissionGuard?: () => Promise<void>;
-  beforeAdmission?: () => Promise<void>;
   afterFirstScanPage?: () => Promise<void>;
   scanPageCount = 0;
   private watchedGuard = false;
@@ -234,12 +234,7 @@ class GatedChatDatabase extends MemoryEnvelopeDatabase {
 
   override async transition(...args: Parameters<MemoryEnvelopeDatabase["transition"]>) {
     const [change]: [RetentionTransition, ...unknown[]] = args;
-    if (change.put?.length) {
-      const before = this.beforeAdmission;
-      this.beforeAdmission = undefined;
-      if (before) await before();
-      this.watchedGuard = true;
-    }
+    if (change.put?.length) this.watchedGuard = true;
     return await super.transition(...args);
   }
 
@@ -257,7 +252,7 @@ it("holds authenticated arrivals until the local policy exists, then promotes wi
   const s = await scenario();
   let policy: ChannelVisibilityPolicy | undefined;
   const access = new ChannelAccess({
-    database: s.db,
+    store: new ConcordEnvelopeStore(s.db),
     viewer: s.reader,
     policy: () => policy,
     readKey: () => read,
@@ -444,14 +439,49 @@ it("a returned reread cannot commit under a newer policy; a newly arriving page 
   }
 });
 
+it("starts an admission's row read only after an earlier write to its partition settles", async () => {
+  class CountingDatabase extends GatedChatDatabase {
+    readonly reads: string[] = [];
+    override async envelopes(query: EnvelopeQuery, scope: EnvelopeScope, page: Page) {
+      for (const id of query.wrapIds ?? []) this.reads.push(id);
+      return await super.envelopes(query, scope, page);
+    }
+  }
+  const db = new CountingDatabase();
+  const s = await scenario(db);
+  const access = s.access();
+  const written = latch();
+  const commit = latch();
+  try {
+    const [first, second] = await Promise.all([s.post(start + 1), s.post(start + 2)]);
+    db.afterAdmissionGuard = async () => {
+      written.release();
+      await commit.ready;
+    };
+    const firstResult = access.admit(first, s.lease);
+    await written.ready;
+    const secondResult = access.admit(second, s.lease);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // The first admission's write is physically in flight; the second's read waits behind it in the store scheduler.
+    expect(db.reads).not.toContain(second.wrapId);
+    commit.release();
+    expect(await firstResult).toBe("history");
+    expect(await secondResult).toBe("history");
+    expect(db.reads).toContain(second.wrapId);
+  } finally {
+    commit.release();
+    access.dispose();
+    await access.drain();
+    await s.db.close();
+  }
+});
+
 it("old admitted history is within the restart scan; queued/new source arrivals during pagination use the newer policy", async () => {
   const db = new GatedChatDatabase();
   const s = await scenario(db);
   const access = s.access();
   const passedLastGuard = latch();
   const commitOld = latch();
-  const queued = latch();
-  const submitQueued = latch();
   const firstPage = latch();
   const resumeScan = latch();
   try {
@@ -461,18 +491,15 @@ it("old admitted history is within the restart scan; queued/new source arrivals 
     const physical = await s.post(start + 100);
     const notSubmitted = await s.post(start + 101);
     const newDuringScan = await s.post(start + 102);
-    db.beforeAdmission = async () => {
-      queued.release();
-      await submitQueued.ready;
-    };
-    const queuedResult = access.admit(notSubmitted, s.lease);
-    await queued.ready;
     db.afterAdmissionGuard = async () => {
       passedLastGuard.release();
       await commitOld.ready;
     };
     const raced = access.admit(physical, s.lease);
     await passedLastGuard.ready;
+    // The store scheduler queues this admission behind the gated partition write, so it never reaches the adapter
+    // under the old policy.
+    const queuedResult = access.admit(notSubmitted, s.lease);
     db.afterFirstScanPage = async () => {
       firstPage.release();
       await resumeScan.ready;
@@ -484,7 +511,6 @@ it("old admitted history is within the restart scan; queued/new source arrivals 
     commitOld.release();
     expect(await raced).toBe("silent");
     await firstPage.ready;
-    submitQueued.release();
     expect(await queuedResult).toBe("held");
     expect(await access.admit(newDuringScan, s.lease)).toBe("held");
     // Both a fresh exact source on an existing wrap and unrelated relay churn behind the cursor.
@@ -507,7 +533,6 @@ it("old admitted history is within the restart scan; queued/new source arrivals 
     expect(s.errors).toEqual([]);
   } finally {
     commitOld.release();
-    submitQueued.release();
     resumeScan.release();
     access.dispose();
     await access.drain();

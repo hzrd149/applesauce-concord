@@ -15,7 +15,7 @@ async function fixture(material$?: Parameters<typeof writerFixture>[0]) {
   const f = await writerFixture(material$);
   let selfDelete = false;
   const channelAccess = new ChannelAccess({
-    database: f.database,
+    store: f.store,
     viewer: f.runtime.self,
     policy: (channel) => route.visibilityPolicy(channel),
     readKey: (row, source) => route.channelReadCapability(row, source),

@@ -8,6 +8,7 @@ import { openChannelChat } from "../client/channels/writer-chat.ts";
 import { envelopeFromDecoded } from "../client/storage/envelopes/evidence.ts";
 import { MemoryEnvelopeDatabase } from "../client/storage/envelopes/memory/database.ts";
 import { channelGroupKey } from "../helpers/crypto.ts";
+import { ConcordEnvelopeStore } from "../client/storage/envelopes/store.ts";
 import { giftWrap } from "../operations/gift-wrap.ts";
 
 it("retention rechecks a verified Edit's signed expiry at admission", async () => {
@@ -24,7 +25,7 @@ it("retention rechecks a verified Edit's signed expiry at admission", async () =
   const sentAt = Math.floor(Date.now() / 1000);
   let now = (sentAt + 60) * 1000 - 1;
   const access = new ChannelAccess({
-    database,
+    store: new ConcordEnvelopeStore(database),
     viewer: owner,
     now: () => now,
     policy: () => ({

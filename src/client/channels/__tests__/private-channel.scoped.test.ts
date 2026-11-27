@@ -279,7 +279,7 @@ it("a scoped writer hold survives restart and joins ordinary history silently on
   const open = (settled: boolean) => {
     const current: ChannelChatJudgment = { ...judgment, ledger: settled ? undefined : "unavailable" };
     const access: ChannelAccess = new ChannelAccess({
-      database: f.database,
+      store: f.storage,
       viewer: f.options.pubkey,
       policy: () => ({
         revision: settled ? "open" : "unavailable",
