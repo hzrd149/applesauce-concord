@@ -250,7 +250,10 @@ class EnvelopeRefoundingProof implements RefoundingProof {
 
   private async readControlStamps(watch: NonNullable<EnvelopeRefoundingProof["controlWatch"]>): Promise<void> {
     const budget = { rows: CONTROL_ROWS, bytes: CONTROL_BYTES, pages: CONTROL_ROWS };
+    const same = (a: Map<string, string>, b: Map<string, string>) =>
+      a.size === b.size && [...a].every(([id, value]) => b.get(id) === value);
     partitionLoop: for (const partition of CONTROL_PARTITIONS) {
+      let unsettled: Map<string, string> | undefined;
       for (let attempt = 0; attempt < 8; attempt++) {
         const revision = await this.revision(partition);
         const previous = watch.stamps.get(partition);
@@ -273,11 +276,20 @@ class EnvelopeRefoundingProof implements RefoundingProof {
         }
         // Retried races might be relay-only observations or the operation's own
         // expected compaction. Compare only exact authority evidence after it settles.
-        if (await this.revision(partition) !== revision) continue;
-        if (
-          previous && (rows.size !== previous.rows.size ||
-            [...rows].some(([id, value]) => previous.rows.get(id) !== value))
-        ) this.invalidate();
+        if (await this.revision(partition) !== revision) {
+          // Sustained own compaction or judgment writes can keep moving the revision. Two consecutive complete
+          // reads with the same exact evidence still prove it; other inserts and removals abort through changes$.
+          // Stamp no revision, so the next validation always reads again.
+          if (!unsettled || !same(unsettled, rows)) {
+            unsettled = rows;
+            continue;
+          }
+          if (previous && !same(rows, previous.rows)) this.invalidate();
+          this.assertCurrent();
+          watch.stamps.set(partition, { revision: -1, rows });
+          continue partitionLoop;
+        }
+        if (previous && !same(rows, previous.rows)) this.invalidate();
         this.assertCurrent();
         watch.stamps.set(partition, { revision, rows });
         continue partitionLoop;
