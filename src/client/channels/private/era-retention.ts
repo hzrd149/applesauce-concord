@@ -28,6 +28,7 @@ export interface PrivateEraRetentionOptions {
  * A held key counts as a private era only once its channel was seen private, since a Public->Private rotation can
  * deliver a key before its sealed edition folds. A key restored with the material is trusted as private-era for the
  * first live pass only (and any retry of the attempt that pass started), the same window media access used to give it.
+ * A conversion from a restored key that fails without new evidence is therefore not retried until the next restart.
  */
 export class PrivateEraRetention {
   readonly #options: PrivateEraRetentionOptions;
