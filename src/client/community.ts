@@ -70,7 +70,12 @@ import { HistorySync } from "./sync/history-sync.ts";
 import { ChannelCutoffs, ChannelSourceRetirements } from "./sync/channel-retirement.ts";
 import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource, readEnvelopeSource } from "./sync/history-evidence.ts";
 import { historicalSigner, type HistoryProofEvidence } from "./sync/history-proof.ts";
-import { RootRotation, type RootRotationProof, sameMaterialCoordinate } from "./sync/root-rotation.ts";
+import {
+  RootRotation,
+  rootRotationInputs,
+  type RootRotationProof,
+  sameMaterialCoordinate,
+} from "./sync/root-rotation.ts";
 import { CoordinateChangedError, coordinateSignal } from "./sync/coordinate-signal.ts";
 import type { EpochResult } from "./sync/epoch-selection.ts";
 import {
@@ -550,6 +555,8 @@ export class ConcordCommunity {
    *  removal and the publications already sent have settled, so their failures still arrive here. */
   readonly diagnostics$: Observable<ConcordDiagnostic>;
   private readonly rotation: RootRotation;
+  /** Rekeys the routing funnel retained; one of root rotation's evidence inputs. */
+  private readonly routedRekeys = new Subject<DecodedEvent>();
   private materialFailureReported = false;
   /** Active/sealed/disposed state, the abort signal every sync job runs under, and every service's teardown. */
   private readonly lifecycle: CommunityLifecycle;
@@ -1417,6 +1424,19 @@ export class ConcordCommunity {
         runtime: this.runtime,
         keys: () => this.keys,
         predecessors: () => this.currentSync.predecessors,
+        ...rootRotationInputs({
+          state$: this.state$,
+          envelopeChanges$: this.envelopes.changes$,
+          routedRekeys$: this.routedRekeys,
+          historyChanges$: history.changes$,
+          controlEvidence$: this.authority.evidence$,
+          authoritative$: this.currentSync.authoritative$,
+          active: () => this.lifecycle.active,
+          live: () => this.authorityPhase() === "live",
+          hydrated: () => this.authority.hydrated,
+          predecessors: () => this.currentSync.predecessors,
+          until$: this.disposed$,
+        }),
         diagnostics: this.rotationDiagnosticSink,
         readEvidence: (keys, limit, signal) => this.durableRekeys(keys, limit, signal),
         admittedEvidence: (keys) => this.admittedRekeys(keys),
@@ -1470,7 +1490,6 @@ export class ConcordCommunity {
       });
       this.rotation.latch(this.material.root_epoch, hexToBytes(this.material.community_root));
       this.envelopes.changes$.pipe(takeUntil(this.disposed$)).subscribe((change) => {
-        if (change.partition === "rekey" && change.evidenceChanged !== false) this.rotation.notify();
         const plane = change.partition ? parsePartition(change.partition)?.type : undefined;
         if (
           change.partition && (plane === "channels" || plane === "channel") &&
@@ -1480,10 +1499,7 @@ export class ConcordCommunity {
           this.membershipHydrator.invalidateActivity(change.partition);
         }
       });
-      this.history.changes$.pipe(takeUntil(this.disposed$)).subscribe(() => {
-        this.rotation.notify();
-        this.refreshWriterTakeBack();
-      });
+      this.history.changes$.pipe(takeUntil(this.disposed$)).subscribe(() => this.refreshWriterTakeBack());
       this.promotion = new PromotionScheduler({
         runtime: this.runtime,
         signer: this.signer,
@@ -1867,7 +1883,6 @@ export class ConcordCommunity {
     this.reconcileLive(this.state$.value.channels);
     this.refreshWriterTakeBack();
     this.promotion.schedule();
-    this.rotation.notify();
     void this.history.replayLocalPredecessor().catch((cause) => this.failMaterialTransition(cause));
     for (const { channel_id } of this.state$.value.channels) {
       this.writerBackstop.notifyWriterBackstop(channel_id);
@@ -2459,15 +2474,11 @@ export class ConcordCommunity {
     });
     merge(settledEvidence$, projection$.pipe(filter(() => !this.currentSync.authorityPending)))
       .subscribe(() => this.duties.reevaluate());
-    settledEvidence$.subscribe(() => this.rotation.notify());
     // An own Grant can already be painted before its exact Control source becomes durable.
     // Hydration-only progress intentionally does not rebuild/re-emit the folded state.
     merge(projection$, evidence$.pipe(filter(() => this.authority.controlEvidenceReady)))
       .subscribe(() => this.promotion.schedule());
-    projection$.pipe(filter(() => this.authorityPhase() === "live")).subscribe(() => {
-      this.rotation.viewChanged();
-      this.history.start();
-    });
+    projection$.pipe(filter(() => this.authorityPhase() === "live")).subscribe(() => this.history.start());
     projection$.subscribe((state) => {
       if (this.phase$.value === "live" || this.currentSync.readReady) this.reconcileLive(state.channels);
     });
@@ -2643,9 +2654,7 @@ export class ConcordCommunity {
       else if (info.type === "channel-bootstrap") await this.writerIngest.applyChannelBootstrap(info, wire.pubkey);
       else if (info.type === "rekey") {
         if (this.currentSync.authorityPending) this.currentSync.observeRekey(decoded);
-        if (this.authorityPhase() === "live" || this.currentSync.predecessors.has(decoded.wrapAuthor ?? "")) {
-          this.rotation.notify();
-        }
+        this.routedRekeys.next(decoded);
       } else if (info.type === "control") {
         if (incoming && this.currentSync.authorityPending) {
           this.currentSync.markProjection();

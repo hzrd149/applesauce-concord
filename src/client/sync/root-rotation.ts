@@ -2,7 +2,7 @@ import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import { logger } from "applesauce-core";
-import { type Observable, type Observer, Subject, type Subscription } from "rxjs";
+import { filter, merge, type Observable, type Observer, Subject, Subscription, takeUntil } from "rxjs";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { foldControl } from "../../helpers/control.ts";
 import { epochKeyCommitment, grantLocator } from "../../helpers/crypto.ts";
@@ -22,6 +22,7 @@ import {
   type JoinMaterial,
   PERM,
 } from "../../types.ts";
+import type { EnvelopeChange } from "../storage/envelopes/database.ts";
 import type { RotationDiagnostic } from "../runtime/rotation-diagnostic.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import { sharedSyncScheduler } from "./budget.ts";
@@ -73,7 +74,13 @@ export interface RootRotationOptions {
   keys: () => ConcordKeys;
   /** Predecessor sources the current sync attempt already acquired. */
   predecessors: () => ReadonlySet<string>;
+  /** View assertions: each emission re-reads the {@link RootRotationView} and re-evaluates only when its material
+   *  coordinate, history authority, pending barrier or acquired predecessors moved. */
   changes$?: Observable<unknown>;
+  /** Evidence and progress that can change a decision without moving the view (retained or routed rekeys, history
+   *  progress, settled Control evidence, startup settlement): each emission schedules one serialized re-evaluation,
+   *  coalesced with any already pending. */
+  evidence$?: Observable<unknown>;
   /** One exact predecessor source; return up to limit (including overflow sentinel). */
   readEvidence: (
     keys: ConcordKeys,
@@ -110,6 +117,51 @@ export interface RootRotationOptions {
   maxEvidenceRecords?: number;
 }
 
+/** The community streams root rotation reacts to; {@link rootRotationInputs} composes them. */
+export interface RootRotationSources {
+  /** The accepted Control projection. */
+  state$: Observable<unknown>;
+  /** Envelope database invalidations. */
+  envelopeChanges$: Observable<Pick<EnvelopeChange, "partition" | "evidenceChanged">>;
+  /** Rekeys the community's routing funnel retained. */
+  routedRekeys$: Observable<Pick<DecodedEvent, "wrapAuthor">>;
+  /** Historical read progress. */
+  historyChanges$: Observable<unknown>;
+  /** Control evidence arrivals. */
+  controlEvidence$: Observable<unknown>;
+  /** Current sync's startup authority settlement. */
+  authoritative$: Observable<boolean>;
+  active: () => boolean;
+  /** Whether the community's authority phase is live. */
+  live: () => boolean;
+  /** Whether authority has hydrated its durable evidence. */
+  hydrated: () => boolean;
+  /** Predecessor sources the current sync attempt already acquired. */
+  predecessors: () => ReadonlySet<string>;
+  /** Ends every input. */
+  until$: Observable<unknown>;
+}
+
+/** Compose root rotation's declared inputs: the live projection as view assertions, and changed retained rekeys, routed
+ *  live or predecessor rekeys, history progress, settled Control evidence and startup settlement as evidence. */
+export function rootRotationInputs(
+  sources: RootRotationSources,
+): Required<Pick<RootRotationOptions, "changes$" | "evidence$">> {
+  const { active, live, until$ } = sources;
+  return {
+    changes$: sources.state$.pipe(filter(() => active() && live()), takeUntil(until$)),
+    evidence$: merge(
+      sources.envelopeChanges$.pipe(
+        filter((change) => change.partition === "rekey" && change.evidenceChanged !== false),
+      ),
+      sources.routedRekeys$.pipe(filter((rekey) => live() || sources.predecessors().has(rekey.wrapAuthor ?? ""))),
+      sources.historyChanges$,
+      sources.controlEvidence$.pipe(filter(() => active() && sources.hydrated())),
+      sources.authoritative$.pipe(filter(Boolean)),
+    ).pipe(takeUntil(until$)),
+  };
+}
+
 export interface RootRecovery {
   context: StreamSyncContext;
   authors: string[];
@@ -141,7 +193,7 @@ export class RootRotation {
   readonly #diagnostics = new Subject<RotationDiagnostic>();
   /** This engine's decisions; completes on {@link dispose}. */
   readonly diagnostics$: Observable<RotationDiagnostic> = this.#diagnostics.asObservable();
-  readonly #changes?: Subscription;
+  readonly #inputs = new Subscription();
   readonly #diagnosed = new Set<string>();
   readonly #latches = new Map<number, Uint8Array>();
   #replacementRevision = 0;
@@ -159,10 +211,12 @@ export class RootRotation {
   #predecessor?: { material: JoinMaterial; keys?: ConcordKeys };
 
   constructor(private readonly options: RootRotationOptions) {
-    this.#changes = options.changes$?.subscribe({
-      next: () => this.viewChanged(),
-      error: options.onFailure,
-    });
+    if (options.changes$) {
+      this.#inputs.add(options.changes$.subscribe({ next: () => this.viewChanged(), error: options.onFailure }));
+    }
+    if (options.evidence$) {
+      this.#inputs.add(options.evidence$.subscribe({ next: () => this.notify(), error: options.onFailure }));
+    }
   }
 
   #snapshot(): RootRotationView {
@@ -185,7 +239,7 @@ export class RootRotation {
     return this.#predecessor.keys ? [this.#predecessor.keys, keys] : [keys];
   }
 
-  /** Subscribe this to state assertions; call notify directly for newly retained evidence or staged proof readiness. */
+  /** Re-evaluate if the view moved; {@link RootRotationOptions.changes$} drives it. */
   viewChanged(): void {
     if (this.#abort.signal.aborted) return;
     const view = this.#snapshot();
@@ -202,6 +256,8 @@ export class RootRotation {
     this.notify();
   }
 
+  /** Schedule one serialized re-evaluation; {@link RootRotationOptions.evidence$} and this engine's own proof
+   *  progress drive it. */
   notify(): void {
     if (this.#abort.signal.aborted) return;
     this.#pending = true;
@@ -253,7 +309,7 @@ export class RootRotation {
     this.#fetch?.scope.abort();
     this.#controlFetch?.scope.abort();
     this.#pending = false;
-    this.#changes?.unsubscribe();
+    this.#inputs.unsubscribe();
     this.#diagnostics.complete();
   }
 
