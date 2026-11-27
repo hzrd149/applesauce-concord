@@ -30,6 +30,7 @@ import type {
   EnvelopeViewOptions,
   EnvelopeWindowOptions,
 } from "../view-cache.ts";
+import { sourceKey } from "../evidence.ts";
 import { isSettledHydration } from "../view-cache.ts";
 import { fixture } from "./conformance.ts";
 
@@ -854,6 +855,69 @@ describe("ConcordEnvelopeStore", () => {
       await partition.remove([first.wrapId]);
       expect(states.slice(removed).some((state) => state.status === "provisional" && !isSettledHydration(state)))
         .toBe(true);
+    } finally {
+      readGate.open();
+      sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("stops covering a read after a new source or a take-back judgment that may narrow held rows", async () => {
+    const origin = { rootId: "root", rootEpoch: 1, controlAddress: "control" };
+    const readGate = gate();
+    let parkReads = false;
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async envelopes(
+        query: EnvelopeQuery,
+        scope: EnvelopeScope,
+        page: Page,
+      ): Promise<PageResult<StoredEnvelope>> {
+        if (parkReads) await readGate.promise;
+        return await super.envelopes(query, scope, page);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("control");
+    const lease = partition.lease;
+    const states: EnvelopeHydration[] = [];
+    const view = partition.view$({}, { ...budget, mode: "evidence" });
+    const sub = view.subscribe(({ hydration }) => states.push(hydration));
+    const judged = (disposition: "history" | "held", revision: number) => ({
+      disposition,
+      judgmentRevision: revision,
+      sourceAdmissions: [{ sourceKey: sourceKey(origin), disposition }],
+    });
+    const settledAfter = async (change: () => Promise<unknown>) => {
+      await firstValueFrom(view.pipe(filter(({ hydration }) => hydration.status === "ready")));
+      parkReads = true;
+      const mark = states.length;
+      await change();
+      const after = states.slice(mark);
+      parkReads = false;
+      return after.length > 0 && after.every(isSettledHydration);
+    };
+    try {
+      const row = fixture("control", 1, { source: origin });
+      await db.transition({
+        put: [row],
+        mark: [{ wrapId: row.wrapId, expectedRevision: 0, projection: judged("history", 1) }],
+      }, lease);
+      // Control: a relay-only observation still covers the read.
+      expect(
+        await settledAfter(() => db.put([{ ...row, relays: [{ url: "wss://two.example", type: "returned" }] }], lease)),
+      )
+        .toBe(true);
+      readGate.open();
+      expect(await settledAfter(() => db.put([{ ...row, sources: [{ ...origin, branch: "b", beforeMs: 1 }] }], lease)))
+        .toBe(false);
+      expect(
+        await settledAfter(() =>
+          db.transition({ mark: [{ wrapId: row.wrapId, expectedRevision: 1, projection: judged("held", 2) }] }, lease)
+        ),
+      ).toBe(false);
     } finally {
       readGate.open();
       sub.unsubscribe();

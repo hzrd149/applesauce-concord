@@ -465,6 +465,9 @@ export class EnvelopeViewCache {
         view.covered = undefined;
         view.destructiveRevision++;
       }
+      // Only a change that claims it cannot withdraw admitted history (a fresh insertion, relay-only or first
+      // judgment) keeps covering the last read; a new source or a take-back judgment may narrow held rows.
+      if (change.additive !== true) view.covered = undefined;
       this.refresh(view);
     }
   }
@@ -545,7 +548,8 @@ export class EnvelopeViewCache {
           }
         } catch (error) {
           if (signal.aborted || this.disposed) return;
-          // Churn moved the cursor; a view still covering its last read retries rather than failing.
+          // Churn moved the cursor; a view still covering its last read retries rather than failing. Under sustained
+          // additive inserts that retry is unbounded, but the restart guard below yields to storage every 3 restarts.
           if (error instanceof StaleEnvelopeCursorError && (restarts < 2 || view.covered !== undefined)) {
             view.dirty = true;
           } else if (version === view.revision) {
