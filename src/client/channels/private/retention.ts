@@ -6,10 +6,11 @@ import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts"
 import { projectSources } from "../channel-visibility.ts";
 import type { PrivateChannelBans } from "./bans.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 
 /** What a {@link PrivateChannelRetention} reads and reports through. */
-export interface PrivateChannelRetentionOptions {
+export interface PrivateChannelRetentionOptions extends Pick<PrivateChannelScope, "failed"> {
   /** The generation partition plain holds and expirations live in. */
   readonly partition: Pick<ConcordEnvelopePartition, "envelopes" | "remove" | "transition">;
   /** The engine's lifecycle flags and accepted key; a promotion is discarded when any of them moved. */
@@ -21,11 +22,9 @@ export interface PrivateChannelRetentionOptions {
   /** The ban snapshots holds are erased and promoted against. */
   readonly bans: Pick<PrivateChannelBans, "bans" | "settledBans" | "gated">;
   /** Resolves one exact, still-readable source. */
-  readonly reads: { readCapability(source: EnvelopeSource): ChannelChatReadKey | undefined };
+  readonly keys: { readCapability(source: EnvelopeSource): ChannelChatReadKey | undefined };
   /** Tracks retention passes so drain() awaits them. */
   readonly jobs: Pick<PrivateChannelJobs, "track">;
-  /** Report a non-fatal background failure. */
-  readonly failed: (cause: unknown) => void;
 }
 
 /**
@@ -93,7 +92,7 @@ export class PrivateChannelRetention {
             return [];
           }
           const permitted = row.sources.filter((origin) => {
-            const read = this.options.reads.readCapability(origin);
+            const read = this.options.keys.readCapability(origin);
             return read && row.ms < (read.beforeMs ?? Infinity);
           });
           if (!permitted.length) return [];

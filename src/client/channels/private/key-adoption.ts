@@ -1,6 +1,5 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import type { ISigner } from "applesauce-signers";
 import { GIFT_WRAP_KIND } from "../../../helpers/gift-wrap.ts";
 import {
   type ChannelRekeyOutcome,
@@ -11,15 +10,12 @@ import {
 } from "../../../helpers/keys.ts";
 import { checkContinuity, parseRekeyResult } from "../../../helpers/rekey.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../../types.ts";
-import type { ValueStream } from "../../runtime/value-stream.ts";
 import { valueBytes } from "../../storage/envelopes/query.ts";
+import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";
 import type { StreamBatch, StreamSyncContext } from "../../sync/sync-stream.ts";
-import type {
-  ConcordPrivateChannelOptions,
-  PrivateChannelAuthority,
-  PrivateChannelKeyCommit,
-} from "../private-channel.ts";
+import type { ConcordPrivateChannelOptions, PrivateChannelKeyCommit } from "../private-channel.ts";
 import { sameRekeySources } from "./planes.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import { PRIVATE_REKEY_BYTES, PRIVATE_REKEY_LIMIT, type PrivateRekeyLedger } from "./rekey-ledger.ts";
 import type { PrivateChannelKeyCell, PrivateChannelState } from "./state.ts";
 
@@ -66,16 +62,10 @@ export interface PrivateRekeyHistory {
 }
 
 /** What a {@link PrivateKeyAdoption} reads, commits through and reports to. */
-export interface PrivateKeyAdoptionOptions {
-  readonly channelId: string;
-  /** The exact durable generation a removal names. */
-  readonly generation: string;
-  /** The community authority; `.value` is read at every decision. */
-  readonly authority: ValueStream<PrivateChannelAuthority>;
-  /** The identity removal and retirement recovery are judged against. */
-  readonly identity: { readonly pubkey: string; readonly signer: ISigner };
-  /** `"off"` skips retirement recovery. */
-  readonly historySync?: "background" | "off";
+export interface PrivateKeyAdoptionOptions
+  extends Pick<PrivateChannelScope, "channelId" | "authority" | "pubkey" | "signer" | "historySync"> {
+  /** The partition whose exact durable generation a removal names. */
+  readonly partition: Pick<ConcordEnvelopePartition, "lease">;
   /** The engine's read-only lifecycle view. */
   readonly state: Pick<
     PrivateChannelState,
@@ -193,7 +183,7 @@ export class PrivateKeyAdoption {
     try {
       const committed = await this.options.commit.commitRemoval({
         channelId: this.options.channelId,
-        generation: this.options.generation,
+        generation: this.options.partition.lease.generation,
         evidence: {
           authority: scope,
           epoch: decision.epoch,
@@ -263,7 +253,7 @@ export class PrivateKeyAdoption {
       revision === state.authorityRevision &&
       sameRekeySources(scope, ledger.sources(key));
     const { isAuthorized, verifyVac } = this.options.authority.value;
-    const { pubkey, signer } = this.options.identity;
+    const { pubkey, signer } = this.options;
     let cutoff: number | undefined;
     for (const generation of generations.values()) {
       const outcome = await readChannelRekey(key, generation, isAuthorized, pubkey, signer, undefined, verifyVac);

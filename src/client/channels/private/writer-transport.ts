@@ -14,18 +14,17 @@ import {
 import type { PrivateChannelJobs } from "./jobs.ts";
 import type { PrivateReadKeys } from "./read-keys.ts";
 import type { PrivateRekeyLedger } from "./rekey-ledger.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 import type { PrivateSyncReads } from "./sync-workers.ts";
 import type { PrivateWriterCapability } from "./writer-capability.ts";
 import type { PrivateWriterQueue } from "./writer-queue.ts";
 
 /** What {@link PrivateWriterTransport} reads from relays with and admits through. */
-export interface PrivateWriterTransportOptions {
-  readonly channelId: string;
+export interface PrivateWriterTransportOptions
+  extends Pick<PrivateChannelScope, "channelId" | "historySync" | "failed"> {
   /** Roles v2 restricted Chat policy; the transport runs only when present. */
   readonly writerChat?: Pick<PrivateChannelWriterChat, "policy" | "readHistory" | "receiveDelivery">;
-  /** `"off"` limits writer reads to this session's capabilities. */
-  readonly historySync?: "background" | "off";
   readonly state: Readonly<
     Pick<PrivateChannelState, "disposed" | "historical" | "removalPending" | "started" | "readable">
   >;
@@ -40,8 +39,6 @@ export interface PrivateWriterTransportOptions {
   readonly reads: Pick<PrivateSyncReads, "context" | "transport">;
   /** The shared wrap store, for wraps a sync job routed by id. */
   readonly eventStore: Pick<EventStore, "getEvent">;
-  /** Report a non-fatal background failure. */
-  readonly failed: (cause: unknown) => void;
 }
 
 /**

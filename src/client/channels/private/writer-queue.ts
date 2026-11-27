@@ -1,6 +1,7 @@
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { EPHEMERAL_GIFT_WRAP_KIND } from "../../../helpers/gift-wrap.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 
 /** Most live writer wraps waiting for admission at once. */
@@ -9,7 +10,7 @@ const MAX_PENDING_WRAPS = 64;
 const MAX_PENDING_BYTES = 4 * 1024 * 1024;
 
 /** What {@link PrivateWriterQueue} tracks work through and recovers with. */
-export interface PrivateWriterQueueOptions {
+export interface PrivateWriterQueueOptions extends Pick<PrivateChannelScope, "failed"> {
   readonly state: Readonly<Pick<PrivateChannelState, "disposed">>;
   readonly jobs: Pick<PrivateChannelJobs, "track">;
   /**
@@ -17,8 +18,6 @@ export interface PrivateWriterQueueOptions {
    * from relays.
    */
   readonly resync: () => void;
-  /** Report a non-fatal background failure. */
-  readonly failed: (cause: unknown) => void;
 }
 
 /**

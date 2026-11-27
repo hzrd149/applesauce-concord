@@ -1,14 +1,12 @@
 import type { PlaneInfo } from "../../../helpers/keys.ts";
 import { deriveChannelKeys } from "../../../helpers/keys.ts";
 import type { ChannelKey, JoinMaterial } from "../../../types.ts";
-import type { ValueStream } from "../../runtime/value-stream.ts";
 import { type ChannelSyncContext, syncChannelMessages, syncChannelRekeys } from "../../sync/channel-sync.ts";
 import type { StreamBatch, StreamSyncContext } from "../../sync/sync-stream.ts";
-import type { PrivateChannelAuthority } from "../private-channel.ts";
-import type { PrivateHistoryActivity } from "./history-activity.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
 import { sameRekeySources } from "./planes.ts";
 import type { PrivateRekeyLedger } from "./rekey-ledger.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 
 /** Forward-session continuations kept for cancelled current reads before coverage is declared incomplete. */
@@ -27,29 +25,20 @@ export interface PrivateSyncReads {
 }
 
 /** What {@link PrivateChannelSyncWorkers} read, schedule through and report to. */
-export interface PrivateChannelSyncWorkersOptions {
-  readonly channelId: string;
-  /** The community authority; message gaps derive held capabilities from its material. */
-  readonly authority: ValueStream<PrivateChannelAuthority>;
-  /** `"off"` skips pre-session held history; admitted-current continuations still run. */
-  readonly historySync?: "background" | "off";
+export interface PrivateChannelSyncWorkersOptions
+  extends Pick<PrivateChannelScope, "channelId" | "authority" | "historySync" | "activity" | "reads" | "failed"> {
   /** The engine's lifecycle flags and accepted key. */
   readonly state: Readonly<Pick<PrivateChannelState, "disposed" | "historical" | "channelKey" | "keys" | "readable">>;
   /** Tracked jobs, the shared scheduler and the renewable cancellation. */
   readonly jobs: Pick<PrivateChannelJobs, "track" | "schedule" | "signal" | "cancellation">;
   /** Forward authority addresses for the accepted key. */
   readonly ledger: Pick<PrivateRekeyLedger, "material" | "sources">;
-  /** Keeps `historySyncing$` true while the history worker runs. */
-  readonly activity: PrivateHistoryActivity;
-  readonly reads: PrivateSyncReads;
   /** Recover a held edge's missing retirement cutoff before reading its history. */
   readonly hydrateRetirement: (key: ChannelKey, signal: AbortSignal) => Promise<void>;
   /** Settle live arrivals already received, before a gap is re-read. */
   readonly settleLive: () => Promise<void>;
   /** Settle in-flight rotation decisions, before forward authority is re-checked. */
   readonly settleRotation: () => Promise<void>;
-  /** Report a non-fatal background failure. */
-  readonly failed: (cause: unknown) => void;
 }
 
 const coordinateOf = (key: ChannelKey): string => `${key.epoch}:${key.key}`;

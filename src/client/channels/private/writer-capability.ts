@@ -3,12 +3,12 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import { channelAccessGroupKey, writerGroupKey } from "../../../helpers/crypto.ts";
 import { deriveChannelKeys } from "../../../helpers/keys.ts";
 import type { StreamSigners } from "../../runtime/auth.ts";
-import type { ValueStream } from "../../runtime/value-stream.ts";
 import type { SyncSigners } from "../../sync/context.ts";
 import type { ChannelAccessPlane } from "../access-delivery.ts";
-import type { PrivateChannelAuthority, PrivateChannelWriterChat } from "../private-channel.ts";
+import type { PrivateChannelWriterChat } from "../private-channel.ts";
 import { channelKindMoves, routeChannelChat, type RoutedChannelChat, writerPostingAllowed } from "../writer-chat.ts";
 import type { PrivateRekeyLedger } from "./rekey-ledger.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 import type { PrivateSyncReads } from "./sync-workers.ts";
 
@@ -19,14 +19,10 @@ export interface PrivateAccessPlane {
 }
 
 /** What {@link PrivateWriterCapability} judges and signs with. */
-export interface PrivateWriterCapabilityOptions {
-  readonly channelId: string;
-  /** The logged-in account. */
-  readonly pubkey: string;
+export interface PrivateWriterCapabilityOptions
+  extends Pick<PrivateChannelScope, "channelId" | "pubkey" | "authority" | "signers"> {
   /** Roles v2 restricted Chat policy; absent for a plain channel. */
   readonly writerChat?: Pick<PrivateChannelWriterChat, "policy" | "postingMaterial" | "receiveDelivery">;
-  /** The community authority; `.value` is read at every decision. */
-  readonly authority: ValueStream<PrivateChannelAuthority>;
   /** Rekey authority material: the root writer and access planes key on. */
   readonly ledger: Pick<PrivateRekeyLedger, "material">;
   /** The engine's lifecycle flags. */
@@ -35,8 +31,6 @@ export interface PrivateWriterCapabilityOptions {
   >;
   /** The plane a sync author currently opens under, so a pending revoke still answers rekey AUTH. */
   readonly reads: Pick<PrivateSyncReads, "plane">;
-  /** The engine's live signer registry; renewed when the engine converts to history. */
-  readonly signers: () => StreamSigners;
 }
 
 /**

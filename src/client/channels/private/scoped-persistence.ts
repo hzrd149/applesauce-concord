@@ -3,20 +3,16 @@ import { getSeenRelays } from "applesauce-core/helpers/relays";
 import { rumorExpiration } from "../../../helpers/expiration.ts";
 import type { PlaneInfo } from "../../../helpers/keys.ts";
 import type { DecodedEvent } from "../../../types.ts";
-import type { ValueStream } from "../../runtime/value-stream.ts";
 import { envelopeFromDecoded, sourceKey } from "../../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";
 import { projectSources, sourceAdmission } from "../channel-visibility.ts";
-import type { PrivateChannelAuthority } from "../private-channel.ts";
 import type { PrivateChannelBans } from "./bans.ts";
 import { envelopeSources } from "./planes.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 
 /** What {@link PrivateScopedPersistence} stores into and judges holds against. */
-export interface PrivateScopedPersistenceOptions {
-  readonly channelId: string;
-  /** The community authority; envelope sources are derived from `.value` at each write. */
-  readonly authority: ValueStream<PrivateChannelAuthority>;
+export interface PrivateScopedPersistenceOptions extends Pick<PrivateChannelScope, "channelId" | "authority"> {
   /** The generation partition scoped evidence is persisted in. */
   readonly partition: Pick<ConcordEnvelopePartition, "lease" | "add" | "envelopes" | "transition">;
   readonly state: Readonly<Pick<PrivateChannelState, "readable">>;

@@ -1,18 +1,15 @@
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { deriveChannelKeys, type PlaneInfo } from "../../../helpers/keys.ts";
 import type { JoinMaterial } from "../../../types.ts";
-import type { ValueStream } from "../../runtime/value-stream.ts";
 import type { EnvelopeSource, StoredEnvelope } from "../../storage/envelopes/database.ts";
 import { sourceAdmission } from "../channel-visibility.ts";
-import type { PrivateChannelAuthority, PrivateChannelWriterChat } from "../private-channel.ts";
+import type { PrivateChannelWriterChat } from "../private-channel.ts";
 import type { ChannelChatReadKey, ChannelChatSource } from "../writer-chat.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 
 /** What {@link PrivateReadKeys} derives read capabilities from. */
-export interface PrivateReadKeysOptions {
-  readonly channelId: string;
-  /** The community authority; `.value` is read at every resolution. */
-  readonly authority: ValueStream<PrivateChannelAuthority>;
+export interface PrivateReadKeysOptions extends Pick<PrivateChannelScope, "channelId" | "authority"> {
   /** Roles v2 writer policy and delivered decryption-only history; absent for a plain channel. */
   readonly writerChat?: Pick<PrivateChannelWriterChat, "policy" | "readHistory">;
   /** The engine's mode and accepted key. */

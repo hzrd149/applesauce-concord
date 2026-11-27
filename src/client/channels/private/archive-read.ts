@@ -9,16 +9,14 @@ import { bindOpenedChannelChat, type ChannelChatSource, type OpenChannelChat } f
 import type { PrivateHistoryActivity } from "./history-activity.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
 import type { PrivateReadKeys } from "./read-keys.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 import type { PrivateSyncReads } from "./sync-workers.ts";
 
 /** What {@link PrivateArchiveRead} reads with and admits through. */
-export interface PrivateArchiveReadOptions {
-  readonly channelId: string;
+export interface PrivateArchiveReadOptions extends Pick<PrivateChannelScope, "channelId" | "historySync" | "failed"> {
   /** Roles v2 restricted Chat policy; its writer windows are read too once the engine is historical. */
   readonly writerChat?: Pick<PrivateChannelWriterChat, "policy">;
-  /** `"off"` disables the archive read. */
-  readonly historySync?: "background" | "off";
   readonly state: Readonly<Pick<PrivateChannelState, "disposed" | "historical" | "removalPending">>;
   readonly keys: Pick<PrivateReadKeys, "archived" | "refresh" | "sourceInfo">;
   /** Admit an archived arrival: through writer admission when the channel has writer policy, else plain retention. */
@@ -30,8 +28,6 @@ export interface PrivateArchiveReadOptions {
   /** Keeps `historySyncing$` true while the archive read runs. */
   readonly activity: Pick<PrivateHistoryActivity, "begin" | "end">;
   readonly reads: Pick<PrivateSyncReads, "context" | "transport">;
-  /** Report a non-fatal background failure. */
-  readonly failed: (cause: unknown) => void;
 }
 
 /**

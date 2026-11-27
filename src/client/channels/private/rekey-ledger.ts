@@ -5,13 +5,12 @@ import type { ChannelRekeyOutcome, PlaneInfo } from "../../../helpers/keys.ts";
 import { deriveChannelKeys } from "../../../helpers/keys.ts";
 import { checkContinuity, groupRotations, parseRekeyResult } from "../../../helpers/rekey.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../../types.ts";
-import type { ValueStream } from "../../runtime/value-stream.ts";
 import { type EnvelopeSource, StaleEnvelopeCursorError } from "../../storage/envelopes/database.ts";
 import { decodedFromEnvelope } from "../../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";
-import type { PrivateChannelAuthority } from "../private-channel.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
 import { channelPlane, envelopeSources, rekeyAuthorityCoordinate, rekeyMaterial, rekeySources } from "./planes.ts";
+import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 
 /** Resident retained Rekey evidence: at most this many wraps... */
@@ -24,10 +23,7 @@ const INCOMING_REKEY_LIMIT = 128;
 const REKEY_ROOT_LIMIT = 64;
 
 /** What a {@link PrivateRekeyLedger} reads and reports through. */
-export interface PrivateRekeyLedgerOptions {
-  readonly channelId: string;
-  /** The community authority; `.value` is read at every decision. */
-  readonly authority: ValueStream<PrivateChannelAuthority>;
+export interface PrivateRekeyLedgerOptions extends Pick<PrivateChannelScope, "channelId" | "authority" | "failed"> {
   /** The generation partition durable Rekey evidence is replayed from. */
   readonly partition: Pick<ConcordEnvelopePartition, "envelopes">;
   /** The engine's lifecycle flags and accepted key. */
@@ -36,8 +32,6 @@ export interface PrivateRekeyLedgerOptions {
   readonly jobs: Pick<PrivateChannelJobs, "track">;
   /** Retry the rotation decision; retained evidence changed. */
   readonly notify: () => void;
-  /** Report a non-fatal background failure. */
-  readonly failed: (cause: unknown) => void;
 }
 
 /**
