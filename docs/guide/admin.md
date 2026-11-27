@@ -144,9 +144,11 @@ community.admin.deleteChannel(general); // permanent; the id is never reused
 Use `editChannel` to rename or move a channel. On Roles v2, use `createCategory` and `setChannelSync` to share a
 category's access rules, and `setChannelOverwrite` to allow or deny bits for everyone, one Role or one member. Use
 `setChannelPrivacy` to switch between public and private without replacing the channel. The switch does not make
-previously public messages secret. `community.channelPermissions(channelId, member)` resolves policy; confirm local
-accessibility separately before offering private reads or writes. Access changes trigger key delivery or rotation.
-Restricted posting also needs a writer key and certificate.
+previously public messages secret, and making a channel public keeps its private-era history readable to members who
+held its key. Making a channel private proceeds from the relays that answer, waiting out a silent one, and refuses only
+when none could be read. `community.channelPermissions(channelId, member)` resolves policy; confirm local accessibility
+separately before offering private reads or writes. Access changes trigger key delivery or rotation. Restricted posting
+also needs a writer key and certificate.
 
 Messaging in channels is covered in [messaging](./messaging), and invite links that include private channels in
 [invites](./invites).

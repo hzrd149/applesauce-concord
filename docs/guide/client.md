@@ -168,7 +168,8 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 ### Read community state
 
 - `view$`: material, folded state and channel routes from one revision.
-- `usable$` and `authoritative$`: current data can be usable before durable authority is settled.
+- `usable$` and `authoritative$`: current data can be usable before durable authority is settled. Once settled,
+  `authoritative$` stays true across your own admin writes, so consecutive `community.admin` calls need no waiting.
 
 - `metadata$`: name, description, relays, icon, banner.
 - `channels$`: stable channel objects for the live channels. See [Messaging](./messaging).

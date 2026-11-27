@@ -70,7 +70,8 @@ community.inviteLinks$.subscribe(links => showPublic(links.size > 0))  // every 
 
 What the manager offers:
 
-- `entries$`, `live$` and `revoked$`: all links, links not revoked, and revoked links.
+- `entries$`, `live$` and `revoked$`: all links, links not revoked, and revoked links. These and `event$`/`dirty$` are
+  read-only `ValueStream`s: subscribe, or read `.value`.
 - `get(token)` and `forCommunity(communityId)`: lookups.
 - `create(communityId, options)` and `revoke(tokenOrLink)`.
 - `unlock()` and `refresh()`: decrypt the list, or fetch it again from relays.
