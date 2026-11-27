@@ -20,7 +20,8 @@ import {
   scope,
   type SourceAdmission,
 } from "./channel-access-scope.ts";
-import { canPromoteHeld, ChannelTakeBackWorker } from "./channel-take-back-worker.ts";
+import { canPromoteHeld, ChannelHeldRepair } from "./channel-held-repair.ts";
+import { ChannelTakeBackWorker } from "./channel-take-back-worker.ts";
 import { ChannelVisibilityClock } from "./channel-visibility-clock.ts";
 import { ChannelVisibilityReader } from "./channel-visibility-reader.ts";
 import {
@@ -111,7 +112,14 @@ export class ChannelAccess {
       reread: options.reread,
       rereadTimeoutMs: options.rereadTimeoutMs,
       evictionLeases: options.evictionLeases,
-      clock: this.clock,
+      held: new ChannelHeldRepair({
+        database: {
+          envelopes: (...args) => database.envelopes(...args),
+          transition: (...args) => database.transition(...args),
+        },
+        clock: this.clock,
+        now,
+      }),
       report,
       now,
     });

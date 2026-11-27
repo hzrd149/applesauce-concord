@@ -1,6 +1,7 @@
 import type { Filter } from "applesauce-core/helpers/filter";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { Observable, Subject } from "rxjs";
+import { CoalescedJobPool } from "./coalesced-job-pool.ts";
 import {
   type Envelope,
   EnvelopeConflictError,
@@ -16,16 +17,14 @@ import {
   type ChannelAccessDatabase,
   conflict,
   identity,
-  type Mark,
   mark,
   MAX_JOBS,
   MAX_WINDOW_BYTES,
   PAGE,
   policyToken,
   scope,
-  type SourceAdmission,
 } from "./channel-access-scope.ts";
-import type { ChannelVisibilityClock } from "./channel-visibility-clock.ts";
+import type { ChannelHeldRepair } from "./channel-held-repair.ts";
 import {
   type ChannelVisibilityPolicy,
   chatAuthorBanned,
@@ -49,15 +48,12 @@ import {
 import type { ChannelChatReadKey } from "./writer-chat.ts";
 
 const MAX_WORKERS = 4;
+/** Further runs a job gets after losing an optimistic storage race. */
+const MAX_CONFLICT_RETRIES = 2;
 
 interface Work {
   channelId: string;
   lease: PartitionLease;
-  dirty: boolean;
-  working: boolean;
-  revision?: string;
-  controller?: AbortController;
-  conflicts?: number;
 }
 
 /** What {@link ChannelTakeBackWorker} reads, judges and re-reads relays with. */
@@ -73,20 +69,19 @@ export interface ChannelTakeBackWorkerOptions {
   readonly reread: (relay: string, filter: Filter) => Observable<NostrEvent | "EOSE">;
   readonly rereadTimeoutMs?: number;
   readonly evictionLeases?: () => readonly PartitionLease[];
-  /** Held rows' promotion and expiry deadlines. */
-  readonly clock: Pick<ChannelVisibilityClock, "schedule" | "expiry">;
+  /** Re-judges the channel's held rows before each take-back scan. */
+  readonly held: Pick<ChannelHeldRepair, "repair">;
   readonly report?: (error: unknown) => void;
   readonly now: () => number;
 }
 
 /**
- * Generation- and revision-fenced CORD-03 §1 take-back and held-row repair, one coalesced job per channel within a
- * bounded worker pool. A policy change aborts and restarts a channel's job; durable scan records let an interrupted
- * scan resume rather than restart.
+ * Generation- and revision-fenced CORD-03 §1 take-back, one coalesced job per channel within a bounded
+ * {@link CoalescedJobPool}; each job first runs {@link ChannelHeldRepair}. A policy change aborts and restarts a
+ * channel's job; durable scan records let an interrupted scan resume rather than restart.
  */
 export class ChannelTakeBackWorker {
-  private readonly jobs = new Map<string, Work>();
-  private readonly running = new Set<Promise<void>>();
+  private readonly pool: CoalescedJobPool<Work>;
   // This is a bounded readiness cache, not the source of truth for restart or retention.
   private readonly clean = new Map<string, string>();
   private readonly changed = new Subject<string>();
@@ -96,7 +91,19 @@ export class ChannelTakeBackWorker {
   readonly changed$: Observable<string> = this.changed.asObservable();
 
   /** @param options What the worker reads, judges and re-reads relays with. */
-  constructor(private readonly options: ChannelTakeBackWorkerOptions) {}
+  constructor(private readonly options: ChannelTakeBackWorkerOptions) {
+    this.pool = new CoalescedJobPool({
+      maxJobs: MAX_JOBS,
+      maxWorkers: MAX_WORKERS,
+      run: (key, work, signal) => this.work(work, key, signal),
+      retry: (error, retries, signal) =>
+        error instanceof EnvelopeConflictError && !signal.aborted && retries < MAX_CONFLICT_RETRIES,
+      expected: conflict,
+      settled: (key) => this.changed.next(key),
+      exhausted: "Channel visibility work budget exhausted; refresh remains due",
+      report: options.report,
+    });
+  }
 
   /** Whether the channel's take-back is not yet known complete under `policy`. */
   pending(lease: PartitionLease, channelId: string, policy: ChannelVisibilityPolicy): boolean {
@@ -111,42 +118,7 @@ export class ChannelTakeBackWorker {
     const revision = policy && policyToken(policy);
     this.clean.delete(key);
     this.changed.next(key);
-    const existing = this.jobs.get(key);
-    if (existing) {
-      existing.dirty = true;
-      if (existing.revision !== revision) existing.controller?.abort();
-      existing.revision = revision;
-    } else if (this.jobs.size < MAX_JOBS) {
-      this.jobs.set(key, { channelId, lease, dirty: true, working: false, revision });
-    } else this.options.report?.(new Error("Channel visibility work budget exhausted; refresh remains due"));
-    this.pump();
-  }
-
-  private pump(): void {
-    if (this.disposed) return;
-    for (const [key, job] of this.jobs) {
-      if (this.running.size >= MAX_WORKERS) break;
-      if (job.working || !job.dirty) continue;
-      job.dirty = false;
-      job.working = true;
-      const controller = new AbortController();
-      job.controller = controller;
-      const running = this.work(job, key, controller.signal).catch((error) => {
-        if (error instanceof EnvelopeConflictError && !controller.signal.aborted && (job.conflicts ?? 0) < 2) {
-          job.conflicts = (job.conflicts ?? 0) + 1;
-          job.dirty = true;
-        }
-        if (!conflict(error)) this.options.report?.(error);
-      }).finally(() => {
-        this.running.delete(running);
-        job.working = false;
-        job.controller = undefined;
-        if (!job.dirty || this.disposed) this.jobs.delete(key);
-        if (!this.disposed) this.changed.next(key);
-        this.pump();
-      });
-      this.running.add(running);
-    }
+    this.pool.schedule(key, { channelId, lease }, revision);
   }
 
   private async work({ channelId, lease }: Work, key: string, signal: AbortSignal): Promise<void> {
@@ -168,7 +140,7 @@ export class ChannelTakeBackWorker {
       );
       scan = next;
     }
-    await this.repairHeld(target, lease, policy, current);
+    await this.options.held.repair(target, lease, policy, current);
     if (!scan || !policy.settled || policy.judgment.ledger === "unavailable" || !current()) return;
     while (!scan.complete && current()) {
       // Reconcile retains the original insertion boundary. All new source arrivals are judged through guarded
@@ -262,62 +234,6 @@ export class ChannelTakeBackWorker {
       this.clean.set(key, policyToken(policy));
       if (this.clean.size > MAX_JOBS) this.clean.delete(this.clean.keys().next().value!);
     }
-  }
-
-  private async repairHeld(
-    target: EnvelopeScope,
-    lease: PartitionLease,
-    policy: ChannelVisibilityPolicy,
-    current: () => boolean,
-  ): Promise<void> {
-    const now = this.options.now();
-    let cursor: string | undefined;
-    do {
-      if (!current()) return;
-      const page = await this.options.database.envelopes({}, { ...target, hasHeldSource: true }, {
-        limit: PAGE,
-        cursor,
-        consistency: "reconcile",
-      });
-      const marks: Mark[] = [];
-      const remove: string[] = [];
-      for (const row of page.rows) {
-        // The dedicated Expiry service owns historical physical purge. Held-budget cleanup is local to holds.
-        if (row.projection.disposition === "held" && chatExpired(row, now)) {
-          marks.push(mark(row, row.projection));
-          remove.push(row.wrapId);
-          continue;
-        }
-        const promotions: SourceAdmission[] = [];
-        const discard = (policy.settled && chatAuthorBanned(row, policy)) || chatTooEarly(row, now);
-        if (!discard) {
-          this.options.clock.schedule(target.channelId!, lease, row.ms);
-          this.options.clock.expiry(target.channelId!, lease, row.expiresAt);
-        }
-        for (const source of row.sources) {
-          const old = sourceAdmission(row, source);
-          if (old?.disposition === "held" && discard) promotions.push({ ...old, disposition: "hidden" });
-          else if (
-            old?.disposition === "held" && canPromoteHeld(old, policy, chatVerdict(row, source, policy, now))
-          ) {
-            promotions.push({
-              ...old,
-              disposition: "history",
-              admittedHistory: true,
-              admissionPolicy: policy.revision,
-              silent: true,
-            });
-          }
-        }
-        if (promotions.length) {
-          const projection = projectSources(row, promotions);
-          marks.push(mark(row, projection));
-          if (projection.disposition === "hidden") remove.push(row.wrapId);
-        }
-      }
-      if (marks.length) await this.options.database.transition({ mark: marks, remove }, lease, current);
-      cursor = page.cursor;
-    } while (cursor);
   }
 
   private async finish(
@@ -433,30 +349,18 @@ export class ChannelTakeBackWorker {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const job of this.jobs.values()) job.controller?.abort();
-    this.jobs.clear();
+    this.pool.dispose();
     this.clean.clear();
     this.changed.complete();
   }
 
   /** Whether any job is running. */
   get busy(): boolean {
-    return this.running.size > 0;
+    return this.pool.busy;
   }
 
   /** Await running jobs, including any they start while settling. */
-  async drain(): Promise<void> {
-    while (this.running.size) await Promise.allSettled([...this.running]);
+  drain(): Promise<void> {
+    return this.pool.drain();
   }
-}
-
-/** Whether a held source may be promoted on this verdict. */
-export function canPromoteHeld(
-  source: SourceAdmission,
-  policy: ChannelVisibilityPolicy,
-  verdict: ReturnType<typeof chatVerdict>,
-): boolean {
-  // First admission uses the currently held positive evidence, just like a direct arrival. A source that
-  // was already taken back must not undo that settled judgment on provisional authority.
-  return verdict === "standing" && (policy.settled || !source.admittedHistory);
 }
