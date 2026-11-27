@@ -1322,6 +1322,8 @@ describe("ConcordCommunity pin edit refresh after restart and in private channel
           filter((edits) => edits.length > 0),
         ),
       );
+      // Authority can go live before the Edit is synced; the upkeep duty arms once the Edit proof reaches its inputs.
+      await waitFor(() => pinEditionRumors(engine!, netB, a.generalId).length > 0);
       await dutiesSettled(engine);
       // One refresh edition, built from an Edit proof that engine B recovered itself while syncing.
       const refreshed = pinEditionRumors(engine, netB, a.generalId);

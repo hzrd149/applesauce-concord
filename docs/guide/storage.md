@@ -242,7 +242,8 @@ await database.close();
 
 To read a store directly, subscribe to `partition.view$(filters, { mode: "window", limit, maxRows, maxBytes })` (the
 newest `limit` rumors) or `{ mode: "resident", maxRows, maxBytes }`: it emits bounded rows together with their
-`hydration`, and only `hydration.status === "ready"` means the rows are complete.
+`hydration`, and only `hydration.status === "ready"` means the rows are complete. A `provisional` view with `covers` is
+re-reading after new durable rows and still holds every row of that earlier complete read.
 
 ### When history is deleted
 

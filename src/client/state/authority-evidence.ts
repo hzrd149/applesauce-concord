@@ -7,6 +7,7 @@ import type { DecodedEvent, JoinMaterial } from "../../types.ts";
 import type { Envelope, EnvelopeSource } from "../storage/envelopes/database.ts";
 import { decodedFromEnvelope, preferredEnvelope, sourceKey } from "../storage/envelopes/evidence.ts";
 import { scheduleEnvelopeTimer } from "../storage/envelopes/scheduler.ts";
+import { isSettledHydration } from "../storage/envelopes/view-cache.ts";
 import type { ConcordEnvelopeStore, EnvelopeEvidenceView, EnvelopeResidentBudget } from "../storage/envelopes/store.ts";
 import { explicitAncestors } from "../sync/historical.ts";
 import { CORRECTION_CONTROL_PARTITION, historyEnvelopeSource } from "../sync/history-evidence.ts";
@@ -99,7 +100,12 @@ export function observeControlEvidence(
         previousCorrection = correction;
         subscriber.next({
           rows: union,
-          hydration: ordinary.hydration.status !== "ready" ? ordinary.hydration : correction.hydration,
+          // Report the less settled plane: either one still reading, else either one only re-reading.
+          hydration: !isSettledHydration(ordinary.hydration)
+            ? ordinary.hydration
+            : !isSettledHydration(correction.hydration) || ordinary.hydration.status === "ready"
+            ? correction.hydration
+            : ordinary.hydration,
         });
       },
       error: (cause) => subscriber.error(cause),

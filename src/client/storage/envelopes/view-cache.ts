@@ -30,9 +30,13 @@ export interface EnvelopeWindowOptions extends EnvelopeResidentBudget {
   limit: number;
 }
 
-/** Read coverage, never implied by the presence or absence of rows. */
+/**
+ * Read coverage, never implied by the presence or absence of rows. A `provisional` view with `covers` is re-reading
+ * after a non-destructive change: its rows still include every row of the `ready` read at that revision, and no
+ * not-yet-durable row is among them.
+ */
 export type EnvelopeHydration =
-  | { status: "provisional" }
+  | { status: "provisional"; covers?: number }
   | { status: "ready"; revision: number }
   | { status: "incomplete"; reason: "budget" | "refill" | "storage" | "write"; error?: unknown; revision?: number }
   | { status: "error"; error: unknown };
@@ -99,6 +103,11 @@ export interface EnvelopeViewSource {
   ): Promise<PageResult<StoredEnvelope>>;
 }
 
+/** Whether a view still holds a complete durable read: `ready`, or re-reading without dropping or adding to it. */
+export function isSettledHydration(hydration: EnvelopeHydration): boolean {
+  return hydration.status === "ready" || (hydration.status === "provisional" && hydration.covers !== undefined);
+}
+
 /** Projection shape of a live envelope view. */
 export type EnvelopeViewMode = EnvelopeViewOptions["mode"];
 
@@ -135,6 +144,8 @@ interface View {
   writeLosses: Map<string, unknown>;
   writeLossOverflow: boolean;
   hydration: EnvelopeHydration;
+  /** Revision of the last ready read that `base` still holds, until a destructive or uncertain change. */
+  covered?: number;
 }
 
 function positive(value: number, name: string): number {
@@ -356,11 +367,16 @@ export class EnvelopeViewCache {
     let pending = false;
     let unknown = this.overlay.uncertain(view.opts.scope.partition);
     const rows = [...view.base];
+    let held: Map<string, ViewRow> | undefined;
     for (const entry of this.overlay.entries()) {
       const row = this.pendingFor(view, entry);
       if (!row) continue;
-      pending = true;
       unknown ||= entry.unknown;
+      // Re-admitting an already held row (a relay echo of an own write, say) adds no evidence.
+      held ??= new Map(view.base.map((known) => [readKey(known), known]));
+      const known = held.get(readKey(row));
+      if (known && ("rumor" in row ? "rumor" in known && known.wrapId === row.wrapId : true)) continue;
+      pending = true;
       rows.push(row);
     }
     const result = collectRows(view.opts, rows);
@@ -372,7 +388,7 @@ export class EnvelopeViewCache {
       ? { status: "incomplete", reason: "write" }
       : lost && view.hydration.status !== "error"
       ? { status: "incomplete", reason: "write", error: view.writeLosses.values().next().value }
-      : pending && view.hydration.status === "ready"
+      : pending && isSettledHydration(view.hydration)
       ? { status: "provisional" }
       : view.hydration;
     const cold = coldPage && !stable && !pending && !unknown && !lost && hydration.status === "provisional";
@@ -397,7 +413,12 @@ export class EnvelopeViewCache {
   }
 
   private refreshPartition(partition: string): void {
-    for (const view of this.views.values()) if (view.opts.scope.partition === partition) this.refresh(view);
+    for (const view of this.views.values()) {
+      if (view.opts.scope.partition !== partition) continue;
+      // An unknown-outcome mutation may have removed held rows.
+      view.covered = undefined;
+      this.refresh(view);
+    }
   }
 
   private settled(entry: PendingWrite, success: boolean, error: unknown): void {
@@ -441,6 +462,7 @@ export class EnvelopeViewCache {
         (change.type === "updated" && view.opts.scope.disposition)
       ) {
         view.base = [];
+        view.covered = undefined;
         view.destructiveRevision++;
       }
       this.refresh(view);
@@ -450,7 +472,10 @@ export class EnvelopeViewCache {
   private refresh(view: View): void {
     view.revision++;
     view.dirty = true;
-    view.hydration = { status: "provisional" };
+    // A non-destructive refill keeps every held row, so it does not retract a completed read.
+    view.hydration = view.covered === undefined
+      ? { status: "provisional" }
+      : { status: "provisional", covers: view.covered };
     this.emit(view);
     if (view.running || view.controller.signal.aborted || this.disposed) return;
     view.running = true;
@@ -515,16 +540,20 @@ export class EnvelopeViewCache {
             view.hydration = complete
               ? { status: "ready", revision }
               : { status: "incomplete", reason: overflow ? "budget" : "refill", revision };
+            view.covered = complete ? revision : undefined;
             this.emit(view);
           }
         } catch (error) {
           if (signal.aborted || this.disposed) return;
-          if (error instanceof StaleEnvelopeCursorError && restarts < 2) view.dirty = true;
-          else if (version === view.revision) {
+          // Churn moved the cursor; a view still covering its last read retries rather than failing.
+          if (error instanceof StaleEnvelopeCursorError && (restarts < 2 || view.covered !== undefined)) {
+            view.dirty = true;
+          } else if (version === view.revision) {
             view.firstRefill = false;
             if (error instanceof EnvelopeOperationError && error.reason === "capacity") {
               this.waitingForCapacity.add(view);
             }
+            view.covered = undefined;
             view.hydration = error instanceof EnvelopePageBudgetError
               ? { status: "incomplete", reason: "budget", error }
               : error instanceof EnvelopeOperationError
@@ -534,7 +563,10 @@ export class EnvelopeViewCache {
           }
         }
         if (++restarts > 2 && view.dirty) {
-          view.hydration = { status: "incomplete", reason: "refill" };
+          // Steady inserts never drop held rows, so a covering view stays settled while it catches up.
+          view.hydration = view.covered === undefined
+            ? { status: "incomplete", reason: "refill" }
+            : { status: "provisional", covers: view.covered };
           this.emit(view);
           // Give other scopes a turn under steady mutation and retry from the head.
           await yieldToStorage(signal);
@@ -549,6 +581,7 @@ export class EnvelopeViewCache {
   /** Report an adapter change-stream failure on every live view. */
   fail(error: unknown): void {
     for (const view of this.views.values()) {
+      view.covered = undefined;
       view.hydration = { status: "error", error };
       this.emit(view);
     }

@@ -22,6 +22,7 @@ import type { MaterialSnapshot } from "../runtime/material-ledger.ts";
 import type { Envelope } from "../storage/envelopes/database.ts";
 import { sourceKey } from "../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopeStore, EnvelopeEvidenceView, EnvelopeResidentBudget } from "../storage/envelopes/store.ts";
+import { isSettledHydration } from "../storage/envelopes/view-cache.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import { asValueStream, deriveValueStream, type ValueStream } from "../runtime/value-stream.ts";
 import {
@@ -215,7 +216,9 @@ export class Authority {
         const bookChanged = previousGuestbook !== rows;
         const refreshed = checkpoint !== checkpointRevision;
         const evidenceChanged = controlChanged || bookChanged || switched;
-        const ready = control.hydration.status === "ready" && rows.hydration.status === "ready";
+        // A durable re-read after an own write settles keeps the completed read; new non-durable evidence does not.
+        const bookReady = isSettledHydration(rows.hydration);
+        const ready = isSettledHydration(control.hydration) && bookReady;
         const staged = switched ? options.stagedState?.(snapshot) : undefined;
         if (staged?.controlVerification) {
           stagedVerification = {
@@ -228,7 +231,7 @@ export class Authority {
           stagedVerification && (stagedVerification.root !== material.community_root ||
             stagedVerification.epoch !== material.root_epoch || stagedVerification.control !== baseKeys.control.pk)
         ) stagedVerification = undefined;
-        this.evidenceReady = control.hydration.status === "ready";
+        this.evidenceReady = isSettledHydration(control.hydration);
         if (controlChanged && this.evidenceReady) this.durableControl = control.rows;
         if (!ready && this.hydrated) this.setHydrated(false);
         if (this.stopped) return;
@@ -258,8 +261,8 @@ export class Authority {
         if (bookChanged || materialChanged) {
           membership.replaceGuestbook(
             guestbookPartition(material.root_epoch),
-            rows.hydration.status === "ready" ? rows.rows : [],
-            rows.hydration.status === "ready",
+            bookReady ? rows.rows : [],
+            bookReady,
           );
           if (materialChanged || !sameEvidenceRows(previousGuestbook, rows)) {
             const read = readEnvelopeSource(

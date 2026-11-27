@@ -82,6 +82,9 @@
 
 ### Fixed
 
+- `community.authoritative$` no longer briefly drops to `false` after each of your own Control writes or relay echoes of
+  them, so back-to-back `community.admin` calls (and `admin.refound()` right after other admin changes) no longer fail
+  with "community authority is still synchronizing".
 - `community.admin.setChannelPrivacy(channelId, true)` no longer fails with "private channel rotation history is
   incomplete" when one configured relay is offline or silent; it proceeds from the relays that answered once the
   unresponsive one times out, and still refuses when no relay could be read.

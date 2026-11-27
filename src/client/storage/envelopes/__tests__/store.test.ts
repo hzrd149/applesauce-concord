@@ -30,6 +30,7 @@ import type {
   EnvelopeViewOptions,
   EnvelopeWindowOptions,
 } from "../view-cache.ts";
+import { isSettledHydration } from "../view-cache.ts";
 import { fixture } from "./conformance.ts";
 
 function gate(): { promise: Promise<void>; open: () => void } {
@@ -804,6 +805,57 @@ describe("ConcordEnvelopeStore", () => {
       expect(states.at(-1)).toEqual(["ready", 1]);
     } finally {
       writeGate.open();
+      sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("keeps a completed read settled across durable re-reads and re-admitted rows, not new or removed ones", async () => {
+    const readGate = gate();
+    let parkReads = false;
+    class Adapter extends MemoryEnvelopeDatabase {
+      override async envelopes(
+        query: EnvelopeQuery,
+        scope: EnvelopeScope,
+        page: Page,
+      ): Promise<PageResult<StoredEnvelope>> {
+        if (parkReads) await readGate.promise;
+        return await super.envelopes(query, scope, page);
+      }
+    }
+    const db = new Adapter();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("control");
+    const states: EnvelopeHydration[] = [];
+    const view = partition.view$({}, { ...budget, mode: "evidence" });
+    const sub = view.subscribe(({ hydration }) => states.push(hydration));
+    const ready = () => firstValueFrom(view.pipe(filter(({ hydration }) => hydration.status === "ready")));
+    try {
+      await ready();
+      const first = fixture("control", 1);
+      expect((await partition.add(first)).status).toBe("durable");
+      await ready();
+      // While the durable re-read is parked, the view says so but still covers its last ready read.
+      parkReads = true;
+      const mark = states.length;
+      expect((await partition.add(fixture("control", 2))).status).toBe("durable");
+      expect(states.at(-1)).toMatchObject({ status: "provisional", covers: expect.any(Number) });
+      // New, not yet durable evidence is never reported as covered.
+      expect(states.slice(mark).some((state) => !isSettledHydration(state))).toBe(true);
+      const settledFrom = states.length;
+      expect((await partition.add(first)).status).toBe("durable");
+      expect(states.slice(settledFrom).every(isSettledHydration)).toBe(true);
+      parkReads = false;
+      readGate.open();
+      await ready();
+      const removed = states.length;
+      await partition.remove([first.wrapId]);
+      expect(states.slice(removed).some((state) => state.status === "provisional" && !isSettledHydration(state)))
+        .toBe(true);
+    } finally {
+      readGate.open();
       sub.unsubscribe();
       store.dispose();
       await store.drain();

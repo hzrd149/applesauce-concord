@@ -181,6 +181,34 @@ describe("Authority", () => {
     }
   });
 
+  it("stays settled while a completed read only re-reads, and unsettles for new non-durable evidence", async () => {
+    const f = await setup();
+    const readiness: boolean[] = [];
+    f.authority.authority$.subscribe((value) => readiness.push(value));
+    try {
+      f.start();
+      f.operational$.next(true);
+      f.ready("control", f.envelopes);
+      f.ready(CORRECTION_CONTROL_PARTITION);
+      f.ready("guestbook@0");
+      expect(readiness).toEqual([false, true]);
+      const covered = { status: "provisional", covers: 1 } as const;
+      f.emit("control", { rows: f.envelopes, hydration: covered });
+      f.emit(CORRECTION_CONTROL_PARTITION, { rows: [], hydration: covered });
+      f.emit("guestbook@0", { rows: [], hydration: covered });
+      expect(readiness).toEqual([false, true]);
+      expect(f.authority.controlEvidenceReady).toBe(true);
+      // Either Control plane holding new, not-yet-durable evidence still withdraws settled authority.
+      f.provisional(CORRECTION_CONTROL_PARTITION, f.envelopes.slice(0, 1));
+      expect(f.authority.controlEvidenceReady).toBe(false);
+      expect(readiness).toEqual([false, true, false]);
+      f.ready(CORRECTION_CONTROL_PARTITION);
+      expect(readiness).toEqual([false, true, false, true]);
+    } finally {
+      f.dispose();
+    }
+  });
+
   it("unions duplicate Control bytes across partitions before selecting their exact source; retracts provisional state", async () => {
     const f = await setup();
     try {
