@@ -978,9 +978,9 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-05.forged-outer-revive",
     verdict: "killed",
     mutation: "exp-ingest-accepts-expired",
-    digest: "954f5aea25fa8bde5cee66fb925c2658501098855e177dbcbf50e8c4875a4627",
+    digest: "75250cc7852dd8f07123fb31b06d1bcb659e65c3634842129083f9838ccd4e5e",
     failing: "the receive boundary refuses an already-expired Chat rumor whatever its outer tag says (CORD-08 §2, §3)",
-    sweptAt: "c0326d525f6da23ac1708bbc2254e58b58a0cdeb",
+    sweptAt: "914d5725938c883ea2f40f6f75c60b83ad33b9c8",
   },
   // Rechecked the purge guard in an isolated working-tree snapshot over this base: the unmodified test
   // passed, and applying the timer to older Chat removed the unstamped message.
