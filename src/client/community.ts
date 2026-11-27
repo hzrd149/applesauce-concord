@@ -146,6 +146,7 @@ import { WriterDeliveryService } from "./channels/writer-delivery-service.ts";
 import { WriterLedger, type WriterLedgerOutbox } from "./channels/writer-ledger.ts";
 import { ChannelAccessEvidence, channelAccessPlane, WriterSnapshots } from "./channels/writer-snapshot.ts";
 import { WriterWork } from "./channels/writer-work.ts";
+import type { WriterContext } from "./channels/writer-context.ts";
 import { WriterWriteRoute } from "./channels/writer-write-route.ts";
 import { WriterEvidenceReread } from "./sync/writer-evidence-reread.ts";
 import { WriterCapabilityStore } from "./channels/writer-capabilities.ts";
@@ -1264,99 +1265,79 @@ export class ConcordCommunity {
         relays: () => this.transport(),
         echo: (wrap, relays) => this.onWrap(wrap, relays, true),
       };
-      // Sync phase, authority readiness or data coverage moved.
-      const writerChanges$ = combineLatest([this.phase$, this.authoritative$, this.syncCoverage$]);
-      const snapshots = new WriterSnapshots({
+      // The context every writer service shares; each reads only the Pick of it its options declare.
+      const writer: WriterContext = {
         runtime: this.runtime,
         keys: () => this.keys,
-        coverage: this.syncCoverage$,
-        membership: this.membership,
         work: writerWork,
         policy: postingPolicy,
         capabilities: writerCapabilities,
+        membership: this.membership,
+        // Sync phase, authority readiness or data coverage moved.
+        changes$: combineLatest([this.phase$, this.authoritative$, this.syncCoverage$]),
+        waitForAuthorityView: (material) => this.waitForAuthorityView(material),
+        outbox: writerOutbox,
+        history,
+        channelAccess,
+        log: this.syncLog,
+      };
+      const snapshots = new WriterSnapshots({
+        ...writer,
+        coverage: this.syncCoverage$,
         evidence: accessEvidence,
         privateChannels: this.privateChannelHost,
       });
       const ingest = this.writerIngest = new ChannelAccessIngest({
-        runtime: this.runtime,
+        ...writer,
         signer: this.signer,
-        work: writerWork,
-        policy: postingPolicy,
         snapshots,
-        capabilities: writerCapabilities,
         evidence: accessEvidence,
-        channelAccess,
         channels: {
           ...writerChannels,
           adoptDeliveredKey: (key, branch) => this.privateChannelHost.adoptDeliveredKey(key, branch),
         },
-        history,
         accessPartition: () => this.partition("access"),
-        log: this.syncLog,
       });
       const reread = new WriterEvidenceReread({
+        ...writer,
         source: { scheduler: sharedSyncScheduler(this.eventStore), sync: this.syncTransport, wraps: this.eventStore },
         ingress: {
           retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
           route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
         },
-        runtime: this.runtime,
-        work: writerWork,
         evidence: {
           planes: () => ingest.rolesV2Planes(),
           open: (wrap, channelId) => openChannelAccess(wrap, channelAccessPlane(this.material, channelId)),
           record: (opened) => accessEvidence.record(opened.accessAddress, opened.delivery),
           snapshot: (id) => snapshots.writerBackstopSnapshot(id, true),
         },
-        keys: () => this.keys,
-        changes$: writerChanges$,
-        waitForAuthorityView: (material) => this.waitForAuthorityView(material),
       });
       const writerLedger = this.writerLedger = new WriterLedger({
-        runtime: this.runtime,
-        keys: () => this.keys,
-        membership: this.membership,
-        changes$: writerChanges$,
-        work: writerWork,
+        ...writer,
         snapshots,
         reread,
         editions,
-        outbox: writerOutbox,
         partition: (name) => this.partition(name),
       });
       const delivery = this.writerDelivery = new WriterDeliveryService({
-        runtime: this.runtime,
-        waitForAuthorityView: (material) => this.waitForAuthorityView(material),
-        work: writerWork,
-        policy: postingPolicy,
+        ...writer,
         snapshots,
-        capabilities: writerCapabilities,
         ingest,
         ledger: writerLedger,
         channelAdministration,
-        outbox: writerOutbox,
-        log: this.syncLog,
       });
       const writeRoute = this.writeRoute = new WriterWriteRoute({
-        runtime: this.runtime,
-        keys: () => this.keys,
-        work: writerWork,
-        policy: postingPolicy,
-        capabilities: writerCapabilities,
+        ...writer,
         delivery,
-        channelAccess,
         channels: {
           ...writerChannels,
           assertPrivateWrite: (id) => this.privateChannelHost.assertPrivateWrite(id),
         },
-        history,
-        membership: this.membership,
         cleanup: this.cleanupCoordinator,
         selfDeleteProof: (info, rumor) => pinning.isHistoricalSelfDelete(info, rumor),
       });
       this.writerBackstop = new WriterBackstopService({
-        runtime: this.runtime,
-        policy: postingPolicy,
+        ...writer,
         snapshots,
         reread,
         delivery,

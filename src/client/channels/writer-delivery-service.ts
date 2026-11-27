@@ -1,4 +1,3 @@
-import type { Debugger } from "applesauce-core";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import { getPublicKey } from "applesauce-core/helpers/keys";
 import type { ISigner } from "applesauce-signers";
@@ -21,6 +20,7 @@ import type { PrivateChannelMaterialStage } from "./private-channel-host.ts";
 import { writerDeliveryCoverage } from "./writer-backstop.ts";
 import { writerPostingAllowed } from "./writer-chat.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
+import type { WriterContext } from "./writer-context.ts";
 import type { WriterLedger } from "./writer-ledger.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
 import { channelAccessPlane, type WriterSnapshots } from "./writer-snapshot.ts";
@@ -31,11 +31,9 @@ import type { WriterOutbox, WriterRuntime, WriterWork } from "./writer-work.ts";
  * capabilities, re-admits retained evidence through the ingest, and edits the writer ledger or rotates a channel when
  * a policy write requires it.
  */
-export interface WriterDeliveryServiceOptions {
+export interface WriterDeliveryServiceOptions extends Pick<WriterContext, "waitForAuthorityView" | "log"> {
   /** Who acts, committed material, the accepted view, the authority phase (replays run only live) and the effect gate. */
   readonly runtime: Pick<WriterRuntime, "self" | "material" | "authority" | "authorityPhase" | "assertEffect">;
-  /** Resolves once the accepted authority view matches `material`. */
-  waitForAuthorityView(material: JoinMaterial): Promise<void>;
   /** The writers' shared lifecycle and budget. */
   readonly work: Pick<WriterWork, "disposed" | "sealed" | "track">;
   readonly policy: Pick<WriterPolicy, "writerPolicy">;
@@ -49,8 +47,6 @@ export interface WriterDeliveryServiceOptions {
   readonly channelAdministration: Pick<ChannelAdministration<PrivateChannelMaterialStage>, "rotateChannel">;
   /** Signs and sends deliveries. */
   readonly outbox: WriterOutbox;
-  /** Logs background replay failures. */
-  readonly log: Debugger;
 }
 
 /**

@@ -2,7 +2,7 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import type { ChannelDelivery } from "../../helpers/channel-access.ts";
 import { channelRestrictionRequired } from "../../helpers/channel-permissions.ts";
 import { channelAccessGroupKey } from "../../helpers/crypto.ts";
-import { type ConcordKeys, controlPairScope } from "../../helpers/keys.ts";
+import { controlPairScope } from "../../helpers/keys.ts";
 import { resolveStanding } from "../../helpers/permissions.ts";
 import type { ConcordPlaneSyncCoverage, JoinMaterial } from "../../types.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
@@ -12,6 +12,7 @@ import type { ChannelAccessPlane } from "./access-delivery.ts";
 import type { PrivateChannelHost } from "./private-channel-host.ts";
 import { type WriterBackstopSnapshot, writerClosingStops } from "./writer-backstop.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
+import type { WriterContext } from "./writer-context.ts";
 import type { WriterPolicy } from "./writer-policy.ts";
 import type { WriterRuntime, WriterWork } from "./writer-work.ts";
 
@@ -93,11 +94,9 @@ export class ChannelAccessEvidence {
  * reads the accepted coordinate, keys and coverage, membership, the posting policy, held capabilities, Access evidence
  * and the private engines' known writer posts.
  */
-export interface WriterSnapshotsOptions {
+export interface WriterSnapshotsOptions extends Pick<WriterContext, "keys"> {
   /** Who acts, committed material and the accepted authority view. */
   readonly runtime: Pick<WriterRuntime, "self" | "material" | "authority">;
-  /** The current composed keys. */
-  keys(): ConcordKeys;
   /** Per-author current-lane sync coverage. */
   readonly coverage: ValueStream<ReadonlyMap<string, ConcordPlaneSyncCoverage>>;
   /** Membership, departures and whether the writer Guestbook read is complete. */

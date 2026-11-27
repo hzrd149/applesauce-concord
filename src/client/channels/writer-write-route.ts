@@ -32,6 +32,7 @@ import {
   type RoutedChannelChat,
 } from "./writer-chat.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
+import type { WriterContext } from "./writer-context.ts";
 import type { WriterDeliveryService } from "./writer-delivery-service.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";
 import type { WriterRuntime, WriterWork } from "./writer-work.ts";
@@ -108,7 +109,7 @@ export type RouteChannels = Pick<PrivateChannelHost, "get" | "assertPrivateWrite
  * accepted coordinate and gates, the posting policy and held posting material, the public and private routers, and the
  * retirement and departure facts that bound reads.
  */
-export interface WriterWriteRouteOptions {
+export interface WriterWriteRouteOptions extends Pick<WriterContext, "keys"> {
   /**
    * Who acts, committed material, the accepted view and its durability, the authority phase, terminal proof and the
    * gates. The community lifecycle is read directly, not through the writers' work: sealing disposes the writers but
@@ -125,8 +126,6 @@ export interface WriterWriteRouteOptions {
     | "assertActive"
     | "assertEffect"
   >;
-  /** The current composed keys. */
-  keys(): ConcordKeys;
   /** The writers' shared lifecycle. */
   readonly work: Pick<WriterWork, "disposed" | "sealed">;
   readonly policy: Pick<WriterPolicy, "writerPolicy">;
