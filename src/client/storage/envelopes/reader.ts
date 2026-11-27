@@ -22,7 +22,12 @@ export interface EnvelopeWorkOptions {
   priority?: EnvelopeLane | "live" | "history";
   signal?: AbortSignal;
   timeoutMs?: number;
-  /** A read that starts only after every earlier-submitted write to its partition has settled. */
+  /**
+   * Start this read only after every earlier-submitted write to its own partition has physically settled. It does not
+   * wait for community-wide work (generation binding, partition reset or lifecycle writes); lease and generation
+   * fencing cover those. A write whose outcome went unknown keeps its partition blocked until it physically settles,
+   * so such a read waits until its own timeout or until the store is replaced.
+   */
   afterWrites?: boolean;
 }
 
