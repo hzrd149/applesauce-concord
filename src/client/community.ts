@@ -150,7 +150,7 @@ import type { WriterLedger } from "./channels/writer-ledger.ts";
 import { WriterWork } from "./channels/writer-work.ts";
 import { buildWriterServices } from "./channels/writer-services.ts";
 import { type LateBound, lateBound } from "./runtime/late-bound.ts";
-import { buildCommunityProjections } from "./state/community-projections.ts";
+import { buildCommunityProjections, type CommunityProjections } from "./state/community-projections.ts";
 import type { WriterWriteRoute } from "./channels/writer-write-route.ts";
 import { writerTakeBackRefreshes } from "./channels/writer-take-back-inputs.ts";
 import { WriterCapabilityStore } from "./channels/writer-capabilities.ts";
@@ -352,24 +352,40 @@ export class ConcordCommunity {
   /** Whether locally durable authority and the current sync barrier are both settled. */
   readonly authoritative$: Observable<boolean>;
   /** The community's metadata (name, description, icon, banner, relays). */
-  readonly metadata$: Observable<CommunityMetadata | undefined>;
+  get metadata$(): Observable<CommunityMetadata | undefined> {
+    return this.projections.metadata$;
+  }
   /** The community's live (non-deleted) channels, enriched with the client-local
    *  `accessible` flag (CHAN-06). Reacts to both a control-plane fold AND an
    *  out-of-band key grant/drop, with no simultaneous control-plane fold
    *  required — the reactivity gap this stream exists to close. */
-  readonly channelViews$: Observable<ChannelView[]>;
+  get channelViews$(): Observable<ChannelView[]> {
+    return this.projections.channelViews$;
+  }
   /** Stable channel objects; metadata and access changes emit on each object's metadata$. */
-  readonly channels$: Observable<ConcordChannel[]>;
+  get channels$(): Observable<ConcordChannel[]> {
+    return this.projections.channels$;
+  }
   /** The community's roles, ordered by position (highest authority first). */
-  readonly roles$: Observable<Role[]>;
+  get roles$(): Observable<Role[]> {
+    return this.projections.roles$;
+  }
   /** member → role_ids. */
-  readonly grants$: Observable<Map<string, string[]>>;
+  get grants$(): Observable<Map<string, string[]>> {
+    return this.projections.grants$;
+  }
   /** The banned pubkeys. */
-  readonly banlist$: Observable<Set<string>>;
+  get banlist$(): Observable<Set<string>> {
+    return this.projections.banlist$;
+  }
   /** Live invite-link coordinates; non-empty ⇒ the community is Public (CORD-05 §5). */
-  readonly inviteLinks$: Observable<Set<string>>;
+  get inviteLinks$(): Observable<Set<string>> {
+    return this.projections.inviteLinks$;
+  }
   /** The community's members. */
-  readonly members$: Observable<Set<string>>;
+  get members$(): Observable<Set<string>> {
+    return this.projections.members$;
+  }
   /** The community's sync-lifecycle phase (idle → syncing → live; removed/error). */
   readonly phase$: ValueStream<ConcordSyncPhase>;
   /** {@link phase$} held at `"syncing"` until the startup authority barrier settles; authority-dependent actions
@@ -409,23 +425,31 @@ export class ConcordCommunity {
   /** The last sync error message, or null. */
   readonly error$: ValueStream<string | null> = asValueStream(this.error);
   /** Whether the owner has dissolved the community. */
-  readonly dissolved$: Observable<boolean>;
+  get dissolved$(): Observable<boolean> {
+    return this.projections.dissolved$;
+  }
   /** Whether any of the community's relays (plus any configured `extraRelays`) has
    *  an open socket — derived from the merged transport set, re-deriving on every
    *  later `extraRelays` emission (D-08). Because this is an any-of check, an
    *  always-up app-local extra keeps this reporting connected even while every
    *  community relay is down; UI reading "live" may be reading the local cache —
    *  an accepted, documented consequence (D-07), not a defect. */
-  readonly connected$: Observable<boolean>;
+  get connected$(): Observable<boolean> {
+    return this.projections.connected$;
+  }
   /** A flat snapshot of the community's status, for UI to react to as one value. */
-  readonly status$: Observable<ConcordCommunityStatus>;
+  get status$(): Observable<ConcordCommunityStatus> {
+    return this.projections.status$;
+  }
   /** Status of spawned private-channel engines, keyed by channel id; not a complete held-key inventory.
    * Empty before metadata and keys spawn engines; entries disappear on deletion, removal or key drop.
    * Completes on community disposal. */
   readonly privateChannelStatus$: Observable<ReadonlyMap<string, ConcordPrivateChannelStatus>>;
   /** The relays this community currently dials: its protocol relays (or the client defaults)
    *  merged with `extraRelays` and session-local migration overlap; never written into content. */
-  readonly relays$: Observable<string[]>;
+  get relays$(): Observable<string[]> {
+    return this.projections.relays$;
+  }
 
   /** Every action that requires authority — metadata, channels, roles, members,
    *  invites, refounding, dissolution — as one intent-shaped surface. This is the
@@ -547,6 +571,8 @@ export class ConcordCommunity {
    *  removal and the publications already sent have settled, so their failures still arrive here. */
   readonly diagnostics$: Observable<ConcordDiagnostic>;
   private readonly rotation: RootRotation;
+  /** The derived public reads ({@link metadata$}, {@link channels$}, {@link status$}, …), built once. */
+  private readonly projections: CommunityProjections<ConcordChannel>;
   /** Rekeys the routing funnel retained; one of root rotation's evidence inputs. */
   private readonly routedRekeys = new Subject<DecodedEvent>();
   private materialFailureReported = false;
@@ -659,20 +685,19 @@ export class ConcordCommunity {
         signal: this.lifecycle.signal,
       };
       this.planeIngress = { route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire) };
-      // Genuine construction cycles: each holder is bound once its service is built below and throws if read earlier.
-      // Current sync's startup reads the floors, which read the runtime built over current sync's phase.
+      // Each holder is bound once its service is built below and throws if read earlier. Genuine cycles first:
+      // current sync's startup reads the floors, which read the runtime built over current sync's phase.
       const lateFloors = lateBound<ControlFloorTracker>("control floor tracker");
       // Channel access resolves read capabilities and visibility through the writers' write route and proves pin scrubs
       // through Pins, both built over the private engines that admit through channel access.
       const lateWriteRoute = lateBound<WriterWriteRoute>("writer write route");
       const latePins = lateBound<CommunityPins>("community pins");
-      // The private engines fence and forget channel media, which is built after them to keep subscription order.
-      const lateMediaAccess = lateBound<CommunityMediaAccess>("community media access");
-      // A policy write reconciles channel access through the writers' delivery service, whose ledger effects publish
-      // through the edition writer.
+      // Genuine cycle: a policy write reconciles channel access through the writers' delivery service, whose ledger
+      // effects publish through the edition writer.
       const lateDelivery = lateBound<WriterDeliveryService>("writer delivery service");
-      // The refounding initiator finishes root writers through the writer ledger, built after Pins (which must subscribe
-      // after the Banlist that needs the initiator).
+      // Subscription order, not a cycle: the Banlist subscribes to the authority gate and view$ before Pins does, and it
+      // needs the refounding initiator, so the initiator is built before Pins and the writers built over Pins; it reads
+      // the writer ledger only while a Refounding runs.
       const lateWriterLedger = lateBound<WriterLedger>("writer ledger");
       this.currentSync = this.buildCurrentSync(lateFloors);
       // Completes when the engine is disposed with this community.
@@ -824,7 +849,7 @@ export class ConcordCommunity {
       this.material$.pipe(distinctUntilChanged(sameMaterialCoordinate), skip(1), takeUntil(this.disposed$))
         .subscribe((material) => this.epoch.next(material.root_epoch));
 
-      const projections = buildCommunityProjections({
+      this.projections = buildCommunityProjections({
         state$: this.state$,
         view$: this.view$,
         pubkey: this.pubkey,
@@ -838,18 +863,6 @@ export class ConcordCommunity {
         error$: this.error$,
         disposed$: this.disposed$,
       });
-      this.dissolved$ = projections.dissolved$;
-      this.metadata$ = projections.metadata$;
-      this.channelViews$ = projections.channelViews$;
-      this.channels$ = projections.channels$;
-      this.roles$ = projections.roles$;
-      this.grants$ = projections.grants$;
-      this.banlist$ = projections.banlist$;
-      this.inviteLinks$ = projections.inviteLinks$;
-      this.members$ = projections.members$;
-      this.relays$ = projections.relays$;
-      this.connected$ = projections.connected$;
-      this.status$ = projections.status$;
       // Writer capabilities and posting policy come first: private engines read both, and channel access, the
       // private engines and the community writers all share them.
       const writerCapabilities = new WriterCapabilityStore();
@@ -886,26 +899,25 @@ export class ConcordCommunity {
         evictionLeases: () => [...this.channelLeases.values()].map(({ lease }) => lease),
         report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
       });
+      // Channel media has no dependency on the private engines; they fence and forget it.
+      this.mediaAccess = new CommunityMediaAccess({
+        communityId: options.material.community_id,
+        factory: mediaFactory,
+        transport: environment.mediaTransport,
+        runtime: this.runtime,
+        cleanup: this.cleanupCoordinator,
+        lifecycle: this.lifecycle,
+      });
+      this.media = this.mediaAccess.community;
       const privateChannelHost = this.privateChannelHost = this.buildPrivateChannelHost(
         { policy: postingPolicy, capabilities: writerCapabilities, scopedAccess: channelAccess },
-        lateMediaAccess,
+        this.mediaAccess,
       );
       this.channelAdmissions = new ChannelAdmissions(
         privateChannelHost.admission$,
         (error) => this.log("channel admission consumer threw; the input is retained anyway: %O", error),
       );
       this.privateChannelStatus$ = this.privateChannelHost.status$.pipe(takeUntil(this.disposed$));
-      this.mediaAccess = lateMediaAccess.set(
-        new CommunityMediaAccess({
-          communityId: options.material.community_id,
-          factory: mediaFactory,
-          transport: environment.mediaTransport,
-          runtime: this.runtime,
-          cleanup: this.cleanupCoordinator,
-          lifecycle: this.lifecycle,
-        }),
-      );
-      this.media = this.mediaAccess.community;
 
       // Control editions are written first: every service that writes Control documents takes this writer, and the
       // public admin facade composed last only delegates to it.
@@ -1359,14 +1371,14 @@ export class ConcordCommunity {
   }
 
   /** The private-channel engines, sharing the writers' posting policy, capabilities and scoped channel access; they
-   *  fence and forget channel media once it is bound. */
+   *  fence and forget channel media. */
   private buildPrivateChannelHost(
     writerChat: {
       policy: WriterPolicy;
       capabilities: WriterCapabilityStore;
       scopedAccess: ChannelAccess;
     },
-    media: LateBound<CommunityMediaAccess>,
+    media: Pick<CommunityMediaAccess, "fence" | "forget">,
   ): PrivateChannelHost {
     return new PrivateChannelHost({
       now: this.clock,
@@ -1395,10 +1407,10 @@ export class ConcordCommunity {
       storageEffects: {
         opened: (_id, partition) => this.channelLeases.set(partition.lease.partition, partition),
         pendingOpen: (id) => this.authorityPartitions.get(channelPartition(id)),
-        fence: (id) => media.value.fence(id),
+        fence: (id) => media.fence(id),
         removed: (id) => {
           writerChat.capabilities.removePrivateCapabilities(id);
-          media.value.forget(id);
+          media.forget(id);
           this.channelLeases.delete(channelPartition(id));
           this.authorityPartitions.delete(channelPartition(id));
         },
@@ -2048,6 +2060,7 @@ export class ConcordCommunity {
       dispose: () => {
         this.disposedSignal.next();
         this.disposedSignal.complete();
+        this.routedRekeys.complete();
         // A removal announces itself after disposal (see handleRemoved); any other disposal ends the stream here.
         if (!this.removed.value) this.removedSignal.complete();
       },
