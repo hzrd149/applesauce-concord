@@ -10,6 +10,7 @@ import { channelGroupKey, writerGroupKey } from "../../../helpers/crypto.ts";
 import type { WritersEdition, WritersLedgerState } from "../../../helpers/writers.ts";
 import { giftWrap } from "../../../operations/gift-wrap.ts";
 import type {
+  ConcordEnvelopeDatabase,
   Envelope,
   EnvelopeQuery,
   EnvelopeScope,
@@ -99,9 +100,21 @@ async function scenario(database?: MemoryEnvelopeDatabase) {
     version: 2n,
     ledger: [...minted.ledger, { kind: "open", at: now + 1000, raw: { at: now + 1000, open: true } }],
   };
+  const stores: ConcordEnvelopeStore[] = [];
+  const storeFor = (database: ConcordEnvelopeDatabase) => {
+    const store = new ConcordEnvelopeStore(database);
+    stores.push(store);
+    return store;
+  };
+  const closeStores = async () => {
+    for (const store of stores.splice(0)) {
+      store.dispose();
+      await store.drain();
+    }
+  };
   const access = (viewer = reader) =>
     new ChannelAccess({
-      store: new ConcordEnvelopeStore(db),
+      store: storeFor(db),
       viewer,
       policy: () => policy,
       readKey: () => keys ? read : undefined,
@@ -158,7 +171,14 @@ async function scenario(database?: MemoryEnvelopeDatabase) {
         },
       };
     },
+    storeFor,
+    /** Dispose and drain every store opened over the database, then close it. */
+    async close() {
+      await closeStores();
+      await db.close();
+    },
     async reconnect() {
+      await closeStores();
       await db.close();
       db = factory(reader, communityId);
       expect(await db.openPartition(lease.partition)).toEqual(lease);
@@ -252,7 +272,7 @@ it("holds authenticated arrivals until the local policy exists, then promotes wi
   const s = await scenario();
   let policy: ChannelVisibilityPolicy | undefined;
   const access = new ChannelAccess({
-    store: new ConcordEnvelopeStore(s.db),
+    store: s.storeFor(s.db),
     viewer: s.reader,
     policy: () => policy,
     readKey: () => read,
@@ -271,7 +291,7 @@ it("holds authenticated arrivals until the local policy exists, then promotes wi
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -309,7 +329,7 @@ it("does not retain banned new posts or disallowed transient signals; only 9/111
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -347,7 +367,7 @@ it("retains history on incomplete reads and pays the obligation after restart fr
   } finally {
     second.dispose();
     await second.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -369,7 +389,7 @@ it("persists own-post, missing-key and everywhere-absent exceptions without conv
     } finally {
       access.dispose();
       await access.drain();
-      await s.db.close();
+      await s.close();
     }
   }
 });
@@ -403,7 +423,7 @@ it("does not take back an appended open, never trusts a sibling root, and lets g
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -435,7 +455,7 @@ it("a returned reread cannot commit under a newer policy; a newly arriving page 
     await access.drain();
     sent.complete();
     pending.complete();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -472,7 +492,67 @@ it("starts an admission's row read only after an earlier write to its partition 
     commit.release();
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
+  }
+});
+
+it("rejects a queued admission write at run time when the policy changed after its reads", async () => {
+  const readArrived = latch();
+  const resumeRead = latch();
+  class ReadGatedDatabase extends GatedChatDatabase {
+    gatedRead?: string;
+    readonly committed: string[] = [];
+    override async transition(...args: Parameters<MemoryEnvelopeDatabase["transition"]>) {
+      const result = await super.transition(...args);
+      for (const { wrapId, projection } of args[0].mark ?? []) {
+        this.committed.push(`${wrapId}:${projection.disposition}`);
+      }
+      return result;
+    }
+    override async envelopes(query: EnvelopeQuery, scope: EnvelopeScope, page: Page) {
+      if (this.gatedRead && query.rumorId === this.gatedRead) {
+        this.gatedRead = undefined;
+        readArrived.release();
+        await resumeRead.ready;
+      }
+      return await super.envelopes(query, scope, page);
+    }
+  }
+  const db = new ReadGatedDatabase();
+  const s = await scenario(db);
+  const access = s.access();
+  const written = latch();
+  const commit = latch();
+  try {
+    const [blocking, queued] = await Promise.all([s.post(start + 1), s.post(start + 2)]);
+    // Hold its last read (unread-activity deduplication), after which it submits its write.
+    db.gatedRead = queued.rumorId;
+    const queuedResult = access.admit(queued, s.lease);
+    await readArrived.ready;
+    db.afterAdmissionGuard = async () => {
+      written.release();
+      await commit.ready;
+    };
+    const blockingResult = access.admit(blocking, s.lease);
+    await written.ready;
+    // The queued admission judged history under the open policy; its write now waits behind the in-flight one.
+    resumeRead.release();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    s.restrict();
+    commit.release();
+    // It committed under the open policy, then saw the change; it is confirmed again later, as in the restart scan.
+    expect(await blockingResult).toBe("silent");
+    // At run time its stillCurrent fence fails, so it is judged again under the restricted policy.
+    expect(await queuedResult).toBe("held");
+    expect((await s.retained(queued))?.projection.disposition).toBe("held");
+    // Its old-policy history write never committed.
+    expect(db.committed).not.toContain(`${queued.wrapId}:history`);
+  } finally {
+    resumeRead.release();
+    commit.release();
+    access.dispose();
+    await access.drain();
+    await s.close();
   }
 });
 
@@ -536,7 +616,7 @@ it("old admitted history is within the restart scan; queued/new source arrivals 
     resumeScan.release();
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -563,7 +643,7 @@ it("reconfirmation does not report a raced durable source that the new branch re
     commit.release();
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -596,7 +676,7 @@ it("checks atomic holding capacity before a non-manager lets verified history go
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -633,7 +713,7 @@ it("a departure takes back only that member's affected writer-address history, n
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -659,7 +739,7 @@ it("removing one exact wrap cannot hide another admitted wrap of the same rumor"
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -688,7 +768,7 @@ it("starts the ledger scan but defers take-back when an incomplete memberlist ca
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -721,7 +801,7 @@ it("indexes signed expiry in seconds and promotes a near-future post silently af
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -765,7 +845,7 @@ it("only a proven own pin scrub can retain a new banned kind-5 as targeted delet
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
 
@@ -801,6 +881,6 @@ it("a provisional ban hides a held post without letting it go before the ban set
   } finally {
     access.dispose();
     await access.drain();
-    await s.db.close();
+    await s.close();
   }
 });
