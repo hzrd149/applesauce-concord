@@ -63,6 +63,8 @@
 - `shouldAdoptRotation(existing, candidate)` in `/helpers` reports whether a rekey should replace the held key, using
   the same rule the client applies to root and channel rotations.
 - `ConcordPrivateChannelOptions.rotationDiagnostics` accepts any object with `next`, not only a `Subject`.
+- `ConcordPrivateChannelOptions.now` lets a standalone private channel judge time-limited evidence against your own
+  clock instead of the wall clock.
 
 ### Changed
 
@@ -82,20 +84,6 @@
 
 ### Fixed
 
-- `community.authoritative$` no longer briefly drops to `false` after each of your own Control writes or relay echoes of
-  them, so back-to-back `community.admin` calls (and `admin.refound()` right after other admin changes) no longer fail
-  with "community authority is still synchronizing".
-- `community.admin.setChannelPrivacy(channelId, true)` no longer fails with "private channel rotation history is
-  incomplete" when one configured relay is offline or silent; it proceeds from the relays that answered once the
-  unresponsive one times out, and still refuses when no relay could be read.
-- A private channel made public keeps its private-era history readable even when the change arrives while the community
-  is still starting up or is quickly followed by another channel edit.
-- Private channel key rotation no longer re-reads without limit while rekey evidence keeps changing; it backs off, stops
-  on disposal, and waits for the next change instead of spinning.
-- Communities holding more than 64 private channels now open every one of them at startup instead of leaving the extra
-  channels closed until a later Control change.
-- A `ConcordCommunity` whose construction throws now closes its envelope database handle and stops the services it had
-  already started, so a client retrying a failed join or restore no longer leaks storage connections.
 - Channel timelines (`timeline$`, `timelineWindow$`, `messages$`) keep emitting while new messages arrive continuously
   and show retained messages much sooner after a community starts or catches up.
 - Open channel `messages$` and chat timeline models no longer recompute every second; they re-check only when a held
