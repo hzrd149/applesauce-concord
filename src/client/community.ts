@@ -14,7 +14,6 @@ import {
   type Observable,
   type Observer,
   ReplaySubject,
-  shareReplay,
   skip,
   startWith,
   Subject,
@@ -40,7 +39,7 @@ import {
 import type { CommunityRuntime } from "./runtime/community-runtime.ts";
 import { RekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import { metadataRelays } from "./state/metadata-relays.ts";
-import { connectedRelays$, StreamSigners } from "./runtime/auth.ts";
+import { StreamSigners } from "./runtime/auth.ts";
 import { CommunityExpiration, type ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";
 import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "./sync/receive.ts";
 import { type ExtraRelaysOption, sameRelaySet } from "../helpers/relays.ts";
@@ -125,7 +124,7 @@ import {
   type Rumor,
   VSK,
 } from "../types.ts";
-import { type ChannelView, channelViews, sameChannelViews } from "./channels/channel-view.ts";
+import type { ChannelView } from "./channels/channel-view.ts";
 import { syncAuthorityAuthors } from "./sync/sync.ts";
 import { streamControlDependencies } from "./sync/current-authority-read.ts";
 import { controlDependencyRoots, explicitAncestors } from "./sync/historical.ts";
@@ -144,18 +143,16 @@ import { banlistControlEvidence, CommunityBanlist } from "./administration/banli
 import { RefoundingActivity } from "./administration/refounding-activity.ts";
 import { PrivateChannelHost } from "./channels/private-channel-host.ts";
 import { ChannelAdmissions } from "./channels/channel-admissions.ts";
-import { openChannelAccess } from "./channels/access-delivery.ts";
-import { ChannelAccessIngest } from "./channels/channel-access-ingest.ts";
-import { WriterBackstopService } from "./channels/writer-backstop-service.ts";
-import { WriterDeliveryService } from "./channels/writer-delivery-service.ts";
-import { WriterLedger } from "./channels/writer-ledger.ts";
-import { ChannelAccessEvidence, channelAccessPlane, WriterSnapshots } from "./channels/writer-snapshot.ts";
-import { type WriterLedgerOutbox, WriterWork } from "./channels/writer-work.ts";
-import type { WriterContext } from "./channels/writer-context.ts";
-import { pick } from "./runtime/pick.ts";
-import { WriterWriteRoute } from "./channels/writer-write-route.ts";
+import type { ChannelAccessIngest } from "./channels/channel-access-ingest.ts";
+import type { WriterBackstopService } from "./channels/writer-backstop-service.ts";
+import type { WriterDeliveryService } from "./channels/writer-delivery-service.ts";
+import type { WriterLedger } from "./channels/writer-ledger.ts";
+import { WriterWork } from "./channels/writer-work.ts";
+import { buildWriterServices } from "./channels/writer-services.ts";
+import { type LateBound, lateBound } from "./runtime/late-bound.ts";
+import { buildCommunityProjections } from "./state/community-projections.ts";
+import type { WriterWriteRoute } from "./channels/writer-write-route.ts";
 import { writerTakeBackRefreshes } from "./channels/writer-take-back-inputs.ts";
-import { WriterEvidenceReread } from "./sync/writer-evidence-reread.ts";
 import { WriterCapabilityStore } from "./channels/writer-capabilities.ts";
 import { WriterPolicy } from "./channels/writer-policy.ts";
 import { ChannelAccess } from "./channels/channel-access.ts";
@@ -191,9 +188,11 @@ import { decodedFromEnvelope, preferredEnvelope } from "./storage/envelopes/evid
 import { type GuestbookEpochs, GuestbookRetention } from "./storage/guestbook-retention.ts";
 import {
   type AccountCleanupCoordinator,
+  type CleanupDecision,
   type CleanupIntent,
   createAccountCleanup,
 } from "./storage/cleanup-coordinator.ts";
+import type { CleanupRollbackJournal } from "./storage/cleanup-rollback.ts";
 import type { CommunityHost } from "./runtime/community-host.ts";
 import { type CommunityClock, wallClock } from "./runtime/clock.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
@@ -294,14 +293,6 @@ export type ConcordCommunityDrain = { status: "settled" } | { status: "incomplet
 /** Let promise chains that report a few await-hops after their work settled run first (no timer). */
 async function trailingHops(): Promise<void> {
   for (let hop = 0; hop < 32; hop++) await Promise.resolve();
-}
-
-/** Content equality for the member/ban sets, which are rebuilt on every fold. */
-function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  if (a === b) return true;
-  if (a.size !== b.size) return false;
-  for (const value of a) if (!b.has(value)) return false;
-  return true;
 }
 
 export type { ChannelView } from "./channels/channel-view.ts";
@@ -617,6 +608,28 @@ export class ConcordCommunity {
       // diagnostic paths. Preventing transient AUTH from entering fatal UI state
       // is stronger than latching it here and trying to clear it later.
       this.signers = new StreamSigners();
+      // The foundations every closure below reads: the event store, the lent environment, the material ledger (the only
+      // material writer), the composed keys and the accepted authority view.
+      this.userOnAuthRequired = options.userOnAuthRequired;
+      this.eventStore = options.eventStore ?? new EventStore();
+      this.historySync = environment.historySync(options.material);
+      this.uploader = environment.uploader;
+      this.draftStore = environment.draftStore;
+      this.defaultRelays = environment.defaultRelays;
+      this.storage = environment.storage;
+      this.ledger = new MaterialLedger(options.material, {
+        save: (material, context) => options.onMaterialChange?.(material, context),
+        install: (snapshot) => snapshot.staged?.install(snapshot.material),
+      });
+      this.onRemoved = options.onRemoved;
+      this.onRefounded = options.onRefounded;
+      // Seed extras before deriving status observables.
+      this.extras = environment.extras;
+      this.keyCache = new KeysCache(options.material);
+      this.authority = new Authority(this.ledger.current);
+      this.state$ = this.authority.state$;
+      this.view$ = this.authority.view$;
+      this.authoritative$ = this.authority.authority$;
       this.materialInstalls = new BehaviorSubject(options.material);
       this.material$ = valueStream(() => this.material, this.materialInstalls.asObservable());
       this.publisher = new Publisher({
@@ -633,9 +646,6 @@ export class ConcordCommunity {
         report: (plane, error) => this.diagnostics.report({ stage: "plane-publish", plane, error }),
         requiredError: inviteAwarePublishError,
       });
-      this.userOnAuthRequired = options.userOnAuthRequired;
-      this.eventStore = options.eventStore ?? new EventStore();
-      this.historySync = environment.historySync(options.material);
       const relays = () => this.transport();
       this.syncTransport = {
         pool: this.pool,
@@ -649,62 +659,22 @@ export class ConcordCommunity {
         signal: this.lifecycle.signal,
       };
       this.planeIngress = { route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire) };
-      this.currentSync = new CurrentSync({
-        terminalReady: () => this.startupReady,
-        transport: this.syncTransport,
-        ingress: this.planeIngress,
-        walkInputs: () => this.epochWalkInputs(),
-        material$: this.material$,
-        routes: () => this.currentRoutes(),
-        startupSigner: (signal) => historicalSigner(this.rekeySigner, signal),
-        startup: {
-          prepare: () => {
-            this.error.next(null);
-            this.floors.restoreScoped();
-          },
-          opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
-          keys: (keys) => {
-            this.keyCache.advance(this.material, this.state$.value.channels, { prior: keys });
-          },
-          adopted: () => this.afterRootChange(false),
-          settled: () => this.finishStartup(),
-        },
-        resolveControl: (material, pending) => this.resolveControlDependencies(material, pending),
-        onEpoch: (epoch, initial, fastOwner) => this.installStartupEpoch(epoch, initial, fastOwner),
-        routeIncoming: (info, event, report, wire) => this.route(info, event, report, true, wire),
-        ingestLive: (event) => this.ingestLive(event),
-        forwardHistory: (author, info) => {
-          if (this.dataPlane(author)?.type === info.type) {
-            void this.readHistory([author], new Map([[author, info]])).catch((cause) =>
-              this.syncLog("outgoing current data incomplete: %O", cause)
-            );
-          }
-        },
-        migration: {
-          protocolRelays: () => this.relays(),
-          metadataVersion: () => this.state$.value.metadata,
-          adopt: (initial, relays, current, installed) =>
-            this.proposeMaterial(
-              initial,
-              (held) => sameRelaySet(relays, held.relays) ? undefined : { ...held, relays },
-              {
-                validate: () => current() && this.authorityStorageReady && !this.floors.unresolved,
-                install: () => installed(),
-              },
-            ),
-          controlEvidence: () => this.controlRecords(),
-          publish: async (decoded, relays) => {
-            const wire = this.authority.controlRows.find(({ wrapId }) => wrapId === decoded.wrapId)?.wrap ??
-              this.eventStore.getEvent(decoded.wrapId);
-            if (!wire || !this.lifecycle.active) return;
-            await reportUnacknowledgedPublish(
-              "relay-migration",
-              this.publisher.sendUnchanged(relays, wire),
-              (error) => this.diagnostics.report({ stage: "plane-publish", plane: "control", error }),
-            );
-          },
-        },
-      });
+      // Genuine construction cycles: each holder is bound once its service is built below and throws if read earlier.
+      // Current sync's startup reads the floors, which read the runtime built over current sync's phase.
+      const lateFloors = lateBound<ControlFloorTracker>("control floor tracker");
+      // Channel access resolves read capabilities and visibility through the writers' write route and proves pin scrubs
+      // through Pins, both built over the private engines that admit through channel access.
+      const lateWriteRoute = lateBound<WriterWriteRoute>("writer write route");
+      const latePins = lateBound<CommunityPins>("community pins");
+      // The private engines fence and forget channel media, which is built after them to keep subscription order.
+      const lateMediaAccess = lateBound<CommunityMediaAccess>("community media access");
+      // A policy write reconciles channel access through the writers' delivery service, whose ledger effects publish
+      // through the edition writer.
+      const lateDelivery = lateBound<WriterDeliveryService>("writer delivery service");
+      // The refounding initiator finishes root writers through the writer ledger, built after Pins (which must subscribe
+      // after the Banlist that needs the initiator).
+      const lateWriterLedger = lateBound<WriterLedger>("writer ledger");
+      this.currentSync = this.buildCurrentSync(lateFloors);
       // Completes when the engine is disposed with this community.
       this.currentSync.events$.subscribe((event) => {
         if (event.type === "live-error") this.syncLog("current live transport incomplete: %O", event.cause);
@@ -757,31 +727,18 @@ export class ConcordCommunity {
         undefined,
         (author, recoverable, cause) => this.currentSync.observeDataGap(author, recoverable, cause),
       );
-      this.uploader = environment.uploader;
-      this.draftStore = environment.draftStore;
-      this.defaultRelays = environment.defaultRelays;
       const envelopeFactory = environment.envelopeDatabaseFactory;
       this.envelopeDatabase = envelopeFactory(
         this.pubkey,
         options.material.community_id,
       );
       this.envelopes = new ConcordEnvelopeStore(this.envelopeDatabase);
-      this.storage = environment.storage;
       this.cleanupCoordinator = host.cleanup ?? this.ownCleanup(createAccountCleanup({
         account: this.pubkey,
         storage: this.storage,
         envelopeDatabaseFactory: envelopeFactory,
         mediaFactory,
-        resolvePrepared: async (intent, rollback) => {
-          if (intent.communityId !== options.material.community_id) return "unresolved";
-          if (intent.channelId !== undefined) {
-            const known = privateCapabilityCleanupFingerprint(this.material, intent.channelId);
-            if (known === intent.transition.before) return "restored";
-            if (known !== intent.transition.after) return "unresolved";
-            if (intent.reason === "leave") return "committed";
-          }
-          return await rollback.approved(intent) ? "committed" : "unresolved";
-        },
+        resolvePrepared: (intent, rollback) => this.resolvePreparedCleanup(intent, rollback),
       }));
       this.pendingRefounding = new PendingRefoundingStore(
         this.storage,
@@ -791,10 +748,6 @@ export class ConcordCommunity {
         undefined,
         this.clock,
       );
-      this.ledger = new MaterialLedger(options.material, {
-        save: (material, context) => options.onMaterialChange?.(material, context),
-        install: (snapshot) => snapshot.staged?.install(snapshot.material),
-      });
       const guestbookEpochs = (material: JoinMaterial): GuestbookEpochs => ({
         current: material.root_epoch,
         held: material.held_roots?.map(({ epoch }) => epoch) ?? [],
@@ -811,16 +764,7 @@ export class ConcordCommunity {
         },
         report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
       });
-      this.onRemoved = options.onRemoved;
-      this.onRefounded = options.onRefounded;
-      // Seed extras before deriving status observables.
-      this.extras = environment.extras;
-      this.keyCache = new KeysCache(options.material);
-      this.authority = new Authority(this.ledger.current);
-      this.state$ = this.authority.state$;
       this.membership = new MembershipProjections(this.membershipAuthority(this.state$.value));
-      this.view$ = this.authority.view$;
-      this.authoritative$ = this.authority.authority$;
       this.runtime = {
         self: this.pubkey,
         lifecycle: this.lifecycle,
@@ -840,13 +784,15 @@ export class ConcordCommunity {
         assertActive: () => this.assertActive(),
         assertEffect: () => this.assertAuthorityEffect(),
       };
-      this.floors = new ControlFloorTracker({
-        restored: options.controlVerification,
-        runtime: this.runtime,
-        envelopes: this.envelopes,
-        authority: this.authority,
-        log: this.syncLog,
-      });
+      this.floors = lateFloors.set(
+        new ControlFloorTracker({
+          restored: options.controlVerification,
+          runtime: this.runtime,
+          envelopes: this.envelopes,
+          authority: this.authority,
+          log: this.syncLog,
+        }),
+      );
       this.membershipHydrator = new MembershipHydrator({
         runtime: this.runtime,
         membership: this.membership,
@@ -878,48 +824,32 @@ export class ConcordCommunity {
       this.material$.pipe(distinctUntilChanged(sameMaterialCoordinate), skip(1), takeUntil(this.disposed$))
         .subscribe((material) => this.epoch.next(material.root_epoch));
 
-      this.dissolved$ = this.state$.pipe(
-        map((s) => s.dissolved),
-        distinctUntilChanged(),
-      );
-
-      // Membership-only updates reuse the selected Control slices.
-      const slice = <T>(select: (s: CommunityState) => T): Observable<T> =>
-        this.state$.pipe(map(select), distinctUntilChanged());
-      this.metadata$ = slice((s) => s.metadata);
-      // CHAN-06: key delivery alone can change accessibility without a Control edit.
-      this.channelViews$ = this.view$
-        .pipe(
-          map(({ state, material }) =>
-            channelViews(state.channels, (c) =>
-              (!state.everyone ||
-                ((communityChannelPermissions(state, c.channel_id, this.pubkey) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n) &&
-              (!c.private || hasChannelKey(material, c.channel_id)))
-          ),
-          distinctUntilChanged(sameChannelViews),
-          takeUntil(this.disposed$),
-        );
-      this.channels$ = this.channelViews$.pipe(
-        map((channels) => channels.map((channel) => this.getChannel(channel.channel_id)!)),
-        distinctUntilChanged((a, b) => a.length === b.length && a.every((channel, i) => channel === b[i])),
-      );
-      this.roles$ = slice((s) => s.roles);
-      this.grants$ = slice((s) => s.grants);
-      this.banlist$ = slice((s) => s.banlist);
-      this.inviteLinks$ = slice((s) => s.inviteLinks);
-      // `members` is rebuilt by every guestbook/presence fold, so compare by content.
-      this.members$ = this.state$.pipe(
-        map((s) => s.members),
-        distinctUntilChanged((before, after) => sameSet(before, after)),
-      );
-
-      // The epoch covers a Refounding's new relay set; material$ covers other material writes.
-      this.relays$ = combineLatest([this.extras.relays$, this.epoch$, this.material$]).pipe(
-        map(() => this.transport()),
-        distinctUntilChanged(sameRelaySet),
-        takeUntil(this.disposed$),
-        shareReplay({ bufferSize: 1, refCount: true }),
-      );
+      const projections = buildCommunityProjections({
+        state$: this.state$,
+        view$: this.view$,
+        pubkey: this.pubkey,
+        channel: (id) => this.getChannel(id)!,
+        extraRelays$: this.extras.relays$,
+        epoch$: this.epoch$,
+        material$: this.material$,
+        transport: () => this.transport(),
+        pool: this.pool,
+        phase$: this.phase$,
+        error$: this.error$,
+        disposed$: this.disposed$,
+      });
+      this.dissolved$ = projections.dissolved$;
+      this.metadata$ = projections.metadata$;
+      this.channelViews$ = projections.channelViews$;
+      this.channels$ = projections.channels$;
+      this.roles$ = projections.roles$;
+      this.grants$ = projections.grants$;
+      this.banlist$ = projections.banlist$;
+      this.inviteLinks$ = projections.inviteLinks$;
+      this.members$ = projections.members$;
+      this.relays$ = projections.relays$;
+      this.connected$ = projections.connected$;
+      this.status$ = projections.status$;
       // Writer capabilities and posting policy come first: private engines read both, and channel access, the
       // private engines and the community writers all share them.
       const writerCapabilities = new WriterCapabilityStore();
@@ -928,17 +858,14 @@ export class ConcordCommunity {
         material: this.material$,
         membership: this.membership,
       });
-      // Channel access judges rows by read capabilities and visibility the writers' write route resolves through the
-      // private engines, which admit through this access service in turn (genuine cycle): `this.writeRoute` and
-      // `this.pinning` are read late, only once admission runs after construction. Built before the host so the host
-      // takes it directly.
+      // Built before the host so the host takes it directly; the write route and Pins are late-bound (see above).
       const channelAccess = this.channelAccess = new ChannelAccess({
         store: this.envelopes,
         viewer: this.pubkey,
         proveRetainedPinScrub: (row, source) => {
-          const read = this.writeRoute.channelReadCapability(row, source);
+          const read = lateWriteRoute.value.channelReadCapability(row, source);
           return read && row.plane.channelId
-            ? this.pinning.isHistoricalSelfDelete({
+            ? latePins.value.isHistoricalSelfDelete({
               type: "channel",
               channelId: row.plane.channelId,
               readAddress: read.address,
@@ -948,8 +875,8 @@ export class ConcordCommunity {
             }, row.rumor)
             : Promise.resolve(false);
         },
-        policy: (channel) => this.writeRoute.visibilityPolicy(channel),
-        readKey: (row, source) => this.writeRoute.channelReadCapability(row, source),
+        policy: (channel) => lateWriteRoute.value.visibilityPolicy(channel),
+        readKey: (row, source) => lateWriteRoute.value.channelReadCapability(row, source),
         relayUrls: () => this.transport(),
         reread: (relay, filter) =>
           this.pool.relay(relay).subscription(filter, {
@@ -959,78 +886,26 @@ export class ConcordCommunity {
         evictionLeases: () => [...this.channelLeases.values()].map(({ lease }) => lease),
         report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
       });
-      const privateChannelHost = this.privateChannelHost = new PrivateChannelHost({
-        now: this.clock,
-        pubkey: this.pubkey,
-        pool: this.pool,
-        signer: this.signer,
-        eventStore: this.eventStore,
-        log: this.log,
-        historySync: this.historySync,
-        protocolRelays: () => this.relays(),
-        transportRelays: this.relays$,
-        bans: this.banlist$,
-        rotationDiagnostics: this.rotationDiagnosticSink,
-        ledger: this.ledger,
-        runtime: this.runtime,
-        store: this.envelopes,
-        cleanup: this.cleanupCoordinator,
-        writeProofs: new PrivateWriteProofIndex(this.storage),
-        diagnostics: this.diagnostics,
-        signals: this.signals,
-        writerChat: { policy: postingPolicy, capabilities: writerCapabilities, scopedAccess: channelAccess },
-        installMaterial: (material, install) => {
-          this.keyCache.advance(material, this.state$.value.channels);
-          install();
-        },
-        storageEffects: {
-          opened: (_id, partition) => this.channelLeases.set(partition.lease.partition, partition),
-          pendingOpen: (id) => this.authorityPartitions.get(channelPartition(id)),
-          // Late-bound: media access is built next.
-          fence: (id) => this.mediaAccess.fence(id),
-          removed: (id) => {
-            writerCapabilities.removePrivateCapabilities(id);
-            this.mediaAccess.forget(id);
-            this.channelLeases.delete(channelPartition(id));
-            this.authorityPartitions.delete(channelPartition(id));
-          },
-        },
-      });
+      const privateChannelHost = this.privateChannelHost = this.buildPrivateChannelHost(
+        { policy: postingPolicy, capabilities: writerCapabilities, scopedAccess: channelAccess },
+        lateMediaAccess,
+      );
       this.channelAdmissions = new ChannelAdmissions(
         privateChannelHost.admission$,
         (error) => this.log("channel admission consumer threw; the input is retained anyway: %O", error),
       );
       this.privateChannelStatus$ = this.privateChannelHost.status$.pipe(takeUntil(this.disposed$));
-      this.mediaAccess = new CommunityMediaAccess({
-        communityId: options.material.community_id,
-        factory: mediaFactory,
-        transport: environment.mediaTransport,
-        runtime: this.runtime,
-        cleanup: this.cleanupCoordinator,
-        lifecycle: this.lifecycle,
-      });
+      this.mediaAccess = lateMediaAccess.set(
+        new CommunityMediaAccess({
+          communityId: options.material.community_id,
+          factory: mediaFactory,
+          transport: environment.mediaTransport,
+          runtime: this.runtime,
+          cleanup: this.cleanupCoordinator,
+          lifecycle: this.lifecycle,
+        }),
+      );
       this.media = this.mediaAccess.community;
-      this.connected$ = this.relays$.pipe(
-        switchMap((relays) => connectedRelays$(this.pool, relays)),
-        takeUntil(this.disposed$),
-      );
-      this.status$ = combineLatest({
-        phase: this.phase$,
-        epoch: this.epoch$,
-        dissolved: this.dissolved$,
-        connected: this.connected$,
-        error: this.error$,
-      }).pipe(
-        map(({ dissolved, ...s }): ConcordCommunityStatus => ({
-          ...s,
-          phase: dissolved ? "dissolved" : s.phase,
-        })),
-        distinctUntilChanged(
-          (a, b) => a.phase === b.phase && a.epoch === b.epoch && a.connected === b.connected && a.error === b.error,
-        ),
-        takeUntil(this.disposed$),
-        shareReplay(1),
-      );
 
       // Control editions are written first: every service that writes Control documents takes this writer, and the
       // public admin facade composed last only delegates to it.
@@ -1052,10 +927,8 @@ export class ConcordCommunity {
             requiredAckStage: stage ?? "invite registry unregister",
           });
         },
-        // Late-bound (genuine cycle): a policy write reconciles channel access through the writers' delivery service,
-        // whose ledger effects publish through this edition writer. Awaited after publication, never during
-        // construction.
-        reconcileAccess: (before) => this.writerDelivery.reconcileChannelAccess(before),
+        // Late-bound (see above): awaited after publication, never during construction.
+        reconcileAccess: (before) => lateDelivery.value.reconcileChannelAccess(before),
       };
       const editions = this.editions = new ControlEditionWriter(editionOptions);
       const controlPorts: ControlOperationPorts = {
@@ -1075,91 +948,11 @@ export class ConcordCommunity {
         // Late-bound to keep subscription order: Pins subscribes to view$ and the authority gate in its constructor and
         // must keep doing so after the Banlist re-healer, which needs these operations (role strips). Only createChannel
         // calls it, after construction.
-        seedChannelPins: (id, isPrivate) => this.pinning.seedChannel(id, isPrivate),
+        seedChannelPins: (id, isPrivate) => latePins.value.seedChannel(id, isPrivate),
       };
       const control = new ControlAdministration(editions, controlPorts);
 
-      this.refounding = new RefoundingInitiator({
-        now: this.clock,
-        proofs: createRefoundingProofPort(this.envelopes),
-        actor: this.pubkey,
-        signer: this.signer,
-        rekeySigner: this.rekeySigner,
-        store: this.pendingRefounding,
-        diagnostics: this.diagnostics,
-        authority: {
-          ready: this.runtime.ready,
-          assertActive: this.runtime.assertActive,
-          material: this.runtime.material,
-          waitHydrated: async (signal) => {
-            signal.throwIfAborted();
-            this.assertActive();
-            const material = this.material;
-            const matches = (view: ConcordCommunityView) => sameMaterialCoordinate(material, view.material);
-            if (!this.currentSync.started || (this.authorityStorageReady && matches(this.authority.current))) return;
-            const ready = await firstValueFrom(
-              combineLatest([this.authority.hydration$, this.view$]).pipe(
-                filter(([hydrated, view]) => hydrated && matches(view)),
-                takeUntil(merge(
-                  this.disposed$,
-                  fromEvent(signal, "abort"),
-                  this.ledger.committed$.pipe(filter((view) => !sameMaterialCoordinate(material, view.material))),
-                )),
-                timeout({ first: 5_000 }),
-              ),
-              { defaultValue: undefined },
-            );
-            signal.throwIfAborted();
-            this.assertActive();
-            if (!ready) throw new Error("community authority is still synchronizing");
-          },
-          current: () => ({ keys: this.keys, state: this.state$.value }),
-          vacFor: (actor) => editions.vacFor(actor),
-          assertPrivateWrite: (id) => this.assertPrivateWrite(id),
-          restoreControl: (keys, predecessor, signal) => this.restoreRefoundingControl(keys, predecessor, signal),
-        },
-        publisher: {
-          protocolRelays: () => this.relays(),
-          transportRelays: () => this.transport(),
-          register: (keys) => this.signers.register(keys),
-          publish: (relays, wrap, assertCurrent) => this.publisher.sendUnchanged(relays, wrap, assertCurrent),
-        },
-        ledger: {
-          propose: ({ kind, initial, next, assertCurrent }) => {
-            assertCurrent();
-            const proof = {
-              current: () => {
-                assertCurrent();
-                return true;
-              },
-            };
-            return kind === "root"
-              ? this.adoptRefounding(next, initial, proof)
-              : this.commitMaterial(next, initial, proof);
-          },
-        },
-        hooks: {
-          // Late-bound to keep subscription order: the Banlist (built next) needs this initiator and must subscribe
-          // before Pins, which the writers need. Only a running Refounding calls it.
-          finishWriter: (channel, assertCurrent) => this.writerLedger.finishRootWriter(channel, assertCurrent),
-          ingestRepair: (id, wrap) => this.privateChannelHost.get(id)?.ingest(wrap),
-          retainSnapshot: async (material, wraps) => {
-            const current = () => this.lifecycle.active && sameMaterialCoordinate(material, this.material);
-            const keys = deriveBaseKeys(material);
-            const info = keys.planes.get(keys.guestbook.pk)!;
-            for (const wrap of wraps) {
-              if (!current()) throw new Error("snapshot material changed before local retention");
-              const decoded = wrap.pubkey === keys.guestbook.pk && decodeReceivedWrap(wrap, info);
-              if (!decoded || !await this.retainAuthorityEnvelope(wrap, info)) {
-                throw new Error("published snapshot was not durably retained");
-              }
-              if (!current()) throw new Error("snapshot material changed during local retention");
-            }
-          },
-          snapshotBasePublished: (material, identity) =>
-            this.membershipHydrator.publishSnapshotBase(material, identity),
-        },
-      });
+      this.refounding = this.buildRefounding(editions, lateWriterLedger);
       this.banlist = new CommunityBanlist({
         authority: this.authority,
         phase: this.runtime.authorityGate,
@@ -1186,17 +979,19 @@ export class ConcordCommunity {
       this.guestbookActions = new GuestbookActions(this.authority, editions, this.publisher);
 
       const sourceRetirements = new ChannelSourceRetirements();
-      const pinning = this.pinning = new CommunityPins({
-        authority: this.authority,
-        channels: { forChannel: (id) => this.channelProjection(id) },
-        editions,
-        phase: this.runtime.authorityGate,
-        privateWrites: privateChannelHost,
-        sourceRetirements$: sourceRetirements.retired$,
-        duties: this.duties,
-        diagnostics: this.diagnostics,
-        upkeep: environment.pinUpkeep,
-      });
+      const pinning = this.pinning = latePins.set(
+        new CommunityPins({
+          authority: this.authority,
+          channels: { forChannel: (id) => this.channelProjection(id) },
+          editions,
+          phase: this.runtime.authorityGate,
+          privateWrites: privateChannelHost,
+          sourceRetirements$: sourceRetirements.retired$,
+          duties: this.duties,
+          diagnostics: this.diagnostics,
+          upkeep: environment.pinUpkeep,
+        }),
+      );
 
       const history = this.history = new HistorySync({
         mode: this.historySync,
@@ -1262,21 +1057,7 @@ export class ConcordCommunity {
       // The writer parts share one WriterWork: its cancellation, in-flight budget and drain, and the teardown of each
       // part it owns, in the order they are built below.
       const writerWork = this.writerWork = new WriterWork(this.runtime);
-      const accessEvidence = new ChannelAccessEvidence();
-      const writerChannels = {
-        get: (id: string) => this.privateChannelHost.get(id),
-        fenced: (id: string) =>
-          this.privateChannelHost.fenced(id) || this.cleanupCoordinator.blocked(this.material.community_id, id),
-      };
-      const writerOutbox: WriterLedgerOutbox = {
-        signer: this.signer,
-        publisher: this.publisher,
-        signers: this.signers,
-        relays: () => this.transport(),
-        echo: (wrap, relays) => this.onWrap(wrap, relays, true),
-      };
-      // The context the writer services share; each is handed exactly the fields its options declare.
-      const writer: WriterContext = {
+      const writers = buildWriterServices({
         runtime: this.runtime,
         keys: () => this.keys,
         work: writerWork,
@@ -1286,92 +1067,40 @@ export class ConcordCommunity {
         // Sync phase, authority readiness or data coverage moved.
         changes$: combineLatest([this.phase$, this.authoritative$, this.syncCoverage$]),
         waitForAuthorityView: (material) => this.waitForAuthorityView(material),
-        outbox: writerOutbox,
+        outbox: {
+          signer: this.signer,
+          publisher: this.publisher,
+          signers: this.signers,
+          relays: () => this.transport(),
+          echo: (wrap, relays) => this.onWrap(wrap, relays, true),
+        },
         history,
         channelAccess,
         log: this.syncLog,
-      };
-      const snapshots = new WriterSnapshots({
-        ...pick(writer, ["runtime", "keys", "membership", "work", "policy", "capabilities"]),
-        coverage: this.syncCoverage$,
-        evidence: accessEvidence,
-        privateChannels: this.privateChannelHost,
-      });
-      const ingest = this.writerIngest = new ChannelAccessIngest({
-        ...pick(writer, ["runtime", "work", "policy", "capabilities", "channelAccess", "history", "log"]),
+      }, {
         signer: this.signer,
-        snapshots,
-        evidence: accessEvidence,
-        channels: {
-          ...writerChannels,
-          adoptDeliveredKey: (key, branch) => this.privateChannelHost.adoptDeliveredKey(key, branch),
-        },
-        accessPartition: () => this.partition("access"),
-      });
-      const reread = new WriterEvidenceReread({
-        ...pick(writer, ["runtime", "work", "keys", "changes$", "waitForAuthorityView"]),
+        coverage: this.syncCoverage$,
+        privateChannels: privateChannelHost,
+        cleanup: this.cleanupCoordinator,
         source: { scheduler: sharedSyncScheduler(this.eventStore), sync: this.syncTransport, wraps: this.eventStore },
         ingress: {
           retainAccess: (wrap, info) => this.retainAuthorityEnvelope(wrap, info),
           route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
         },
-        evidence: {
-          planes: () => ingest.rolesV2Planes(),
-          open: (wrap, channelId) => openChannelAccess(wrap, channelAccessPlane(this.material, channelId)),
-          record: (opened) => accessEvidence.record(opened.accessAddress, opened.delivery),
-          snapshot: (id) => snapshots.writerBackstopSnapshot(id, true),
-        },
-      });
-      const writerLedger = this.writerLedger = new WriterLedger({
-        ...pick(writer, ["runtime", "keys", "membership", "changes$", "work", "outbox"]),
-        snapshots,
-        reread,
-        editions,
         partition: (name) => this.partition(name),
-      });
-      const delivery = this.writerDelivery = new WriterDeliveryService({
-        ...pick(writer, ["runtime", "waitForAuthorityView", "work", "policy", "capabilities", "outbox", "log"]),
-        snapshots,
-        ingest,
-        ledger: writerLedger,
+        editions,
         channelAdministration,
-      });
-      const writeRoute = this.writeRoute = new WriterWriteRoute({
-        ...pick(writer, [
-          "runtime",
-          "keys",
-          "work",
-          "policy",
-          "capabilities",
-          "channelAccess",
-          "history",
-          "membership",
-        ]),
-        delivery,
-        channels: {
-          ...writerChannels,
-          assertPrivateWrite: (id) => this.privateChannelHost.assertPrivateWrite(id),
-        },
-        cleanup: this.cleanupCoordinator,
         selfDeleteProof: (info, rumor) => pinning.isHistoricalSelfDelete(info, rumor),
-      });
-      this.writerBackstop = new WriterBackstopService({
-        ...pick(writer, ["runtime", "policy"]),
-        snapshots,
-        reread,
-        delivery,
-        ledger: writerLedger,
-        events: { adopted$: ingest.adopted$, removed$: writerCapabilities.removed$ },
         backstop: {
           attempts: new WriterBackstopAttempts(this.storage),
           onError: (key, error) => this.diagnostics.report({ stage: "channel-grant-publish", key, error }),
         },
       });
-      // After cancelling the shared work, parts tear down in the order the writers always did: delivery, ledger
-      // effects, then the backstop.
-      writerWork.own(delivery);
-      writerWork.own(writerLedger);
-      writerWork.own(this.writerBackstop);
+      const delivery = this.writerDelivery = lateDelivery.set(writers.delivery);
+      this.writerIngest = writers.ingest;
+      this.writerLedger = lateWriterLedger.set(writers.ledger);
+      const writeRoute = this.writeRoute = lateWriteRoute.set(writers.writeRoute);
+      this.writerBackstop = writers.backstop;
       this.inviteService = new InviteService({
         actor: this.pubkey,
         signer: this.signer,
@@ -1421,57 +1150,7 @@ export class ConcordCommunity {
         diagnostics: this.diagnostics,
       });
       this.channelCutoffs.install();
-      this.rotation = new RootRotation({
-        now: this.clock,
-        runtime: this.runtime,
-        keys: () => this.keys,
-        predecessors: () => this.currentSync.predecessors,
-        ...rootRotationInputs({
-          state$: this.state$,
-          envelopeChanges$: this.envelopes.changes$,
-          routedRekeys$: this.routedRekeys,
-          historyChanges$: history.changes$,
-          controlEvidence$: this.authority.evidence$,
-          authoritative$: this.currentSync.authoritative$,
-          active: () => this.lifecycle.active,
-          live: () => this.authorityPhase() === "live",
-          hydrated: () => this.authority.hydrated,
-          predecessors: () => this.currentSync.predecessors,
-          until$: this.disposed$,
-        }),
-        diagnostics: this.rotationDiagnosticSink,
-        readEvidence: (keys, limit, signal) => this.durableRekeys(keys, limit, signal),
-        admittedEvidence: (keys) => this.admittedRekeys(keys),
-        controlEvidence: (keys, limit) => this.retainedControl(keys, limit),
-        recoverPredecessorControl: (keys, signal) => this.history.recoverPredecessorControl(keys, signal),
-        signer: this.rekeySigner,
-        self: this.pubkey,
-        predecessorReadable: (author) => this.history.predecessorPlane(author) !== undefined,
-        stageSibling: (...args) => this.history.prepareSibling(...args),
-        commit: (next, initial, proof) => this.commitMaterial(next, initial, proof),
-        retain: (material, initial, proof) => {
-          const held = this.material;
-          if (!sameMaterialCoordinate(initial, held)) return Promise.resolve(false);
-          const retained = this.reconcileMaterial({ ...held, held_roots: material.held_roots }, held, held);
-          if (this.sameMaterial(retained, held)) return Promise.resolve(false);
-          return this.commitMaterial(
-            deriveConcordKeys(retained, this.state$.value.channels, this.keys),
-            initial,
-            proof,
-          );
-        },
-        removed: () => this.handleRemoved(),
-        adopted: () => this.afterRootChange(true),
-        recovery: () => {
-          const listens = this.rotation.keys();
-          return {
-            context: { ...this.ingressContext(), relays: mergeRelaySets(this.relays()) },
-            authors: listens.map((keys) => keys.nextBaseRekey.key.pk),
-            planes: new Map(listens.flatMap((keys) => [...keys.planes])),
-          };
-        },
-        onFailure: (cause) => this.failMaterialTransition(cause),
-      });
+      this.rotation = this.buildRootRotation(history);
       // The public facade is composed last, over the writer, the operations and the feature services built above.
       this.admin = new ConcordCommunityAdmin({
         ...editionOptions,
@@ -1522,23 +1201,7 @@ export class ConcordCommunity {
         filter(() => this.lifecycle.active),
         takeUntil(this.disposed$),
       ).subscribe(() => this.publishCoverage());
-      void this.cleanupCoordinator.recover().catch((error) =>
-        this.diagnostics.report({ stage: "storage-cleanup", error })
-      );
-      const cleanup = this.cleanupCoordinator;
-      this.startupReady = cleanup.waitForCleanup(this.communityId);
-      const lifecycle = this.lifecycle;
-      this.terminalReady = (async () => {
-        await this.startupReady;
-        await Promise.all([this.restoreDissolution(), privateChannelHost.restoreWriteProofs()]);
-        if (lifecycle.active) this.terminalProof.next(true);
-      })();
-      void this.startupReady.then(async () => {
-        if (this.lifecycle.disposed) return;
-        this.guestbookRetention.start();
-        await this.membershipHydrator.start();
-      }).catch((error) => this.reportHydration(error));
-      void this.terminalReady.catch((cause) => this.failRotation(cause));
+      this.startStartupWork(privateChannelHost);
       this.transportSub = this.relays$.subscribe(() => {
         if (this.lifecycle.active) {
           this.currentSync.refresh();
@@ -1588,6 +1251,305 @@ export class ConcordCommunity {
     void this.envelopeDatabase?.close().catch((error) =>
       this.log("abandoned construction envelope database close failed: %O", error)
     );
+  }
+
+  /** Republish one accepted Control wrap, unchanged, to the relays a relay migration adds. */
+  private async republishMigratedControl(decoded: DecodedEvent, relays: string[]): Promise<void> {
+    const wire = this.authority.controlRows.find(({ wrapId }) => wrapId === decoded.wrapId)?.wrap ??
+      this.eventStore.getEvent(decoded.wrapId);
+    if (!wire || !this.lifecycle.active) return;
+    await reportUnacknowledgedPublish(
+      "relay-migration",
+      this.publisher.sendUnchanged(relays, wire),
+      (error) => this.diagnostics.report({ stage: "plane-publish", plane: "control", error }),
+    );
+  }
+
+  /** Decide a prepared cleanup intent left by an interrupted run against the held material. */
+  private async resolvePreparedCleanup(
+    intent: CleanupIntent,
+    rollback: CleanupRollbackJournal,
+  ): Promise<CleanupDecision> {
+    if (intent.communityId !== this.material.community_id) return "unresolved";
+    if (intent.channelId !== undefined) {
+      const known = privateCapabilityCleanupFingerprint(this.material, intent.channelId);
+      if (known === intent.transition.before) return "restored";
+      if (known !== intent.transition.after) return "unresolved";
+      if (intent.reason === "leave") return "committed";
+    }
+    return await rollback.approved(intent) ? "committed" : "unresolved";
+  }
+
+  /** Wait until the accepted authority view is hydrated at the current material, for a Refounding to plan from. */
+  private async waitRefoundingAuthority(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    this.assertActive();
+    const material = this.material;
+    const matches = (view: ConcordCommunityView) => sameMaterialCoordinate(material, view.material);
+    if (!this.currentSync.started || (this.authorityStorageReady && matches(this.authority.current))) return;
+    const ready = await firstValueFrom(
+      combineLatest([this.authority.hydration$, this.view$]).pipe(
+        filter(([hydrated, view]) => hydrated && matches(view)),
+        takeUntil(merge(
+          this.disposed$,
+          fromEvent(signal, "abort"),
+          this.ledger.committed$.pipe(filter((view) => !sameMaterialCoordinate(material, view.material))),
+        )),
+        timeout({ first: 5_000 }),
+      ),
+      { defaultValue: undefined },
+    );
+    signal.throwIfAborted();
+    this.assertActive();
+    if (!ready) throw new Error("community authority is still synchronizing");
+  }
+
+  /** Durably retain a Refounding's published Guestbook snapshot while its material is still current. */
+  private async retainPublishedSnapshot(material: JoinMaterial, wraps: readonly NostrEvent[]): Promise<void> {
+    const current = () => this.lifecycle.active && sameMaterialCoordinate(material, this.material);
+    const keys = deriveBaseKeys(material);
+    const info = keys.planes.get(keys.guestbook.pk)!;
+    for (const wrap of wraps) {
+      if (!current()) throw new Error("snapshot material changed before local retention");
+      const decoded = wrap.pubkey === keys.guestbook.pk && decodeReceivedWrap(wrap, info);
+      if (!decoded || !await this.retainAuthorityEnvelope(wrap, info)) {
+        throw new Error("published snapshot was not durably retained");
+      }
+      if (!current()) throw new Error("snapshot material changed during local retention");
+    }
+  }
+
+  /** Install a root rotation's retained archive roots as a material delta, not a rotation. */
+  private retainArchivedRoots(
+    material: JoinMaterial,
+    initial: JoinMaterial,
+    proof: RootRotationProof,
+  ): Promise<boolean> {
+    const held = this.material;
+    if (!sameMaterialCoordinate(initial, held)) return Promise.resolve(false);
+    const retained = this.reconcileMaterial({ ...held, held_roots: material.held_roots }, held, held);
+    if (this.sameMaterial(retained, held)) return Promise.resolve(false);
+    return this.commitMaterial(
+      deriveConcordKeys(retained, this.state$.value.channels, this.keys),
+      initial,
+      proof,
+    );
+  }
+
+  /** Recover account cleanup, then restore the terminal proof and start Guestbook retention and hydration once this
+   *  community's cleanup has settled. */
+  private startStartupWork(privateChannelHost: Pick<PrivateChannelHost, "restoreWriteProofs">): void {
+    void this.cleanupCoordinator.recover().catch((error) =>
+      this.diagnostics.report({ stage: "storage-cleanup", error })
+    );
+    const cleanup = this.cleanupCoordinator;
+    this.startupReady = cleanup.waitForCleanup(this.communityId);
+    const lifecycle = this.lifecycle;
+    this.terminalReady = (async () => {
+      await this.startupReady;
+      await Promise.all([this.restoreDissolution(), privateChannelHost.restoreWriteProofs()]);
+      if (lifecycle.active) this.terminalProof.next(true);
+    })();
+    void this.startupReady.then(async () => {
+      if (this.lifecycle.disposed) return;
+      this.guestbookRetention.start();
+      await this.membershipHydrator.start();
+    }).catch((error) => this.reportHydration(error));
+    void this.terminalReady.catch((cause) => this.failRotation(cause));
+  }
+
+  /** The private-channel engines, sharing the writers' posting policy, capabilities and scoped channel access; they
+   *  fence and forget channel media once it is bound. */
+  private buildPrivateChannelHost(
+    writerChat: {
+      policy: WriterPolicy;
+      capabilities: WriterCapabilityStore;
+      scopedAccess: ChannelAccess;
+    },
+    media: LateBound<CommunityMediaAccess>,
+  ): PrivateChannelHost {
+    return new PrivateChannelHost({
+      now: this.clock,
+      pubkey: this.pubkey,
+      pool: this.pool,
+      signer: this.signer,
+      eventStore: this.eventStore,
+      log: this.log,
+      historySync: this.historySync,
+      protocolRelays: () => this.relays(),
+      transportRelays: this.relays$,
+      bans: this.banlist$,
+      rotationDiagnostics: this.rotationDiagnosticSink,
+      ledger: this.ledger,
+      runtime: this.runtime,
+      store: this.envelopes,
+      cleanup: this.cleanupCoordinator,
+      writeProofs: new PrivateWriteProofIndex(this.storage),
+      diagnostics: this.diagnostics,
+      signals: this.signals,
+      writerChat,
+      installMaterial: (material, install) => {
+        this.keyCache.advance(material, this.state$.value.channels);
+        install();
+      },
+      storageEffects: {
+        opened: (_id, partition) => this.channelLeases.set(partition.lease.partition, partition),
+        pendingOpen: (id) => this.authorityPartitions.get(channelPartition(id)),
+        fence: (id) => media.value.fence(id),
+        removed: (id) => {
+          writerChat.capabilities.removePrivateCapabilities(id);
+          media.value.forget(id);
+          this.channelLeases.delete(channelPartition(id));
+          this.authorityPartitions.delete(channelPartition(id));
+        },
+      },
+    });
+  }
+
+  /** Current sync over this community's routes, startup hooks and relay migration; reads the floors once they are bound. */
+  private buildCurrentSync(floors: LateBound<ControlFloorTracker>): CurrentSync {
+    return new CurrentSync({
+      terminalReady: () => this.startupReady,
+      transport: this.syncTransport,
+      ingress: this.planeIngress,
+      walkInputs: () => this.epochWalkInputs(),
+      material$: this.material$,
+      routes: () => this.currentRoutes(),
+      startupSigner: (signal) => historicalSigner(this.rekeySigner, signal),
+      startup: {
+        prepare: () => {
+          this.error.next(null);
+          floors.value.restoreScoped();
+        },
+        opened: () => this.reconcilePrivateChannels(this.state$.value.channels, true),
+        keys: (keys) => {
+          this.keyCache.advance(this.material, this.state$.value.channels, { prior: keys });
+        },
+        adopted: () => this.afterRootChange(false),
+        settled: () => this.finishStartup(),
+      },
+      resolveControl: (material, pending) => this.resolveControlDependencies(material, pending),
+      onEpoch: (epoch, initial, fastOwner) => this.installStartupEpoch(epoch, initial, fastOwner),
+      routeIncoming: (info, event, report, wire) => this.route(info, event, report, true, wire),
+      ingestLive: (event) => this.ingestLive(event),
+      forwardHistory: (author, info) => {
+        if (this.dataPlane(author)?.type === info.type) {
+          void this.readHistory([author], new Map([[author, info]])).catch((cause) =>
+            this.syncLog("outgoing current data incomplete: %O", cause)
+          );
+        }
+      },
+      migration: {
+        protocolRelays: () => this.relays(),
+        metadataVersion: () => this.state$.value.metadata,
+        adopt: (initial, relays, current, installed) =>
+          this.proposeMaterial(
+            initial,
+            (held) => sameRelaySet(relays, held.relays) ? undefined : { ...held, relays },
+            {
+              validate: () => current() && this.authorityStorageReady && !floors.value.unresolved,
+              install: () => installed(),
+            },
+          ),
+        controlEvidence: () => this.controlRecords(),
+        publish: (decoded, relays) => this.republishMigratedControl(decoded, relays),
+      },
+    });
+  }
+
+  /** The Refounding initiator over the edition writer, the material ledger and the writer ledger once it is bound. */
+  private buildRefounding(editions: ControlEditionWriter, writerLedger: LateBound<WriterLedger>): RefoundingInitiator {
+    return new RefoundingInitiator({
+      now: this.clock,
+      proofs: createRefoundingProofPort(this.envelopes),
+      actor: this.pubkey,
+      signer: this.signer,
+      rekeySigner: this.rekeySigner,
+      store: this.pendingRefounding,
+      diagnostics: this.diagnostics,
+      authority: {
+        ready: this.runtime.ready,
+        assertActive: this.runtime.assertActive,
+        material: this.runtime.material,
+        waitHydrated: (signal) => this.waitRefoundingAuthority(signal),
+        current: () => ({ keys: this.keys, state: this.state$.value }),
+        vacFor: (actor) => editions.vacFor(actor),
+        assertPrivateWrite: (id) => this.assertPrivateWrite(id),
+        restoreControl: (keys, predecessor, signal) => this.restoreRefoundingControl(keys, predecessor, signal),
+      },
+      publisher: {
+        protocolRelays: () => this.relays(),
+        transportRelays: () => this.transport(),
+        register: (keys) => this.signers.register(keys),
+        publish: (relays, wrap, assertCurrent) => this.publisher.sendUnchanged(relays, wrap, assertCurrent),
+      },
+      ledger: {
+        propose: ({ kind, initial, next, assertCurrent }) => {
+          assertCurrent();
+          const proof = {
+            current: () => {
+              assertCurrent();
+              return true;
+            },
+          };
+          return kind === "root"
+            ? this.adoptRefounding(next, initial, proof)
+            : this.commitMaterial(next, initial, proof);
+        },
+      },
+      hooks: {
+        // Late-bound (see above): only a running Refounding calls it.
+        finishWriter: (channel, assertCurrent) => writerLedger.value.finishRootWriter(channel, assertCurrent),
+        ingestRepair: (id, wrap) => this.privateChannelHost.get(id)?.ingest(wrap),
+        retainSnapshot: (material, wraps) => this.retainPublishedSnapshot(material, wraps),
+        snapshotBasePublished: (material, identity) => this.membershipHydrator.publishSnapshotBase(material, identity),
+      },
+    });
+  }
+
+  /** Root rotation over its declared inputs, the retained rekey evidence and the material ledger. */
+  private buildRootRotation(history: HistorySync): RootRotation {
+    return new RootRotation({
+      now: this.clock,
+      runtime: this.runtime,
+      keys: () => this.keys,
+      predecessors: () => this.currentSync.predecessors,
+      ...rootRotationInputs({
+        state$: this.state$,
+        envelopeChanges$: this.envelopes.changes$,
+        routedRekeys$: this.routedRekeys,
+        historyChanges$: history.changes$,
+        controlEvidence$: this.authority.evidence$,
+        authoritative$: this.currentSync.authoritative$,
+        active: () => this.lifecycle.active,
+        live: () => this.authorityPhase() === "live",
+        hydrated: () => this.authority.hydrated,
+        predecessors: () => this.currentSync.predecessors,
+        until$: this.disposed$,
+      }),
+      diagnostics: this.rotationDiagnosticSink,
+      readEvidence: (keys, limit, signal) => this.durableRekeys(keys, limit, signal),
+      admittedEvidence: (keys) => this.admittedRekeys(keys),
+      controlEvidence: (keys, limit) => this.retainedControl(keys, limit),
+      recoverPredecessorControl: (keys, signal) => this.history.recoverPredecessorControl(keys, signal),
+      signer: this.rekeySigner,
+      self: this.pubkey,
+      predecessorReadable: (author) => this.history.predecessorPlane(author) !== undefined,
+      stageSibling: (...args) => this.history.prepareSibling(...args),
+      commit: (next, initial, proof) => this.commitMaterial(next, initial, proof),
+      retain: (material, initial, proof) => this.retainArchivedRoots(material, initial, proof),
+      removed: () => this.handleRemoved(),
+      adopted: () => this.afterRootChange(true),
+      recovery: () => {
+        const listens = this.rotation.keys();
+        return {
+          context: { ...this.ingressContext(), relays: mergeRelaySets(this.relays()) },
+          authors: listens.map((keys) => keys.nextBaseRekey.key.pk),
+          planes: new Map(listens.flatMap((keys) => [...keys.planes])),
+        };
+      },
+      onFailure: (cause) => this.failMaterialTransition(cause),
+    });
   }
 
   /** The community's current membership/key material. Replaced wholesale on each adopted
