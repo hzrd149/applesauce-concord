@@ -1,9 +1,11 @@
+import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
 import type { JoinMaterial } from "../../types.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
+import type { EnvelopeRelay } from "../storage/envelopes/database.ts";
 import type { ConcordCommunityView } from "../state/authority.ts";
 import { coordinateSignal } from "../sync/coordinate-signal.ts";
 
@@ -40,6 +42,12 @@ export interface WriterOutbox {
   readonly signers: Pick<StreamSigners, "register">;
   /** The community transport relays. */
   relays(): string[];
+}
+
+/** Signs and sends writer deliveries, then echoes each acknowledged wrap into local retention. */
+export interface WriterLedgerOutbox extends WriterOutbox {
+  /** Retain a published delivery as if received from the relays that acknowledged it. */
+  echo(wrap: NostrEvent, relays: EnvelopeRelay[]): Promise<void>;
 }
 
 /** A writer part's teardown, run by {@link WriterWork.dispose} and awaited by {@link WriterWork.drain}. */

@@ -6,9 +6,8 @@ import type { MembershipProjections } from "../state/membership-projections.ts";
 import type { HistorySync } from "../sync/history-sync.ts";
 import type { ChannelAccess } from "./channel-access.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
-import type { WriterLedgerOutbox } from "./writer-ledger.ts";
 import type { WriterPolicy } from "./writer-policy.ts";
-import type { WriterRuntime, WriterWork } from "./writer-work.ts";
+import type { WriterLedgerOutbox, WriterRuntime, WriterWork } from "./writer-work.ts";
 
 /**
  * The context the community writer services share, built once where they are wired. Each service declares the `Pick`

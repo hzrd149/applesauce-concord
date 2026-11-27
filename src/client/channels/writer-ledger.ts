@@ -1,4 +1,3 @@
-import type { NostrEvent } from "applesauce-core/helpers/event";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { filter, firstValueFrom, fromEvent, map, merge, type Observable, takeUntil, timeout } from "rxjs";
 import { hasChannelKey } from "../../helpers/community.ts";
@@ -9,20 +8,13 @@ import { type CommunityState, type JoinMaterial, PERM, VSK } from "../../types.t
 import type { ControlEditionWriter } from "../administration/edition-writer.ts";
 import { requirePublishAck } from "../runtime/required-publish.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
-import type { EnvelopeRelay } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { WriterBackstopSnapshot } from "./writer-backstop.ts";
 import { WriterLedgerEffects, type WriterLedgerEffectSnapshot } from "./writer-ledger-effects.ts";
 import { channelAccessPlane, type WriterSnapshots } from "./writer-snapshot.ts";
-import type { WriterOutbox, WriterRuntime, WriterWork, WriterWorkResource } from "./writer-work.ts";
+import type { WriterLedgerOutbox, WriterRuntime, WriterWork, WriterWorkResource } from "./writer-work.ts";
 import { channelPartition, CHANNELS_PARTITION } from "../storage/envelopes/partitions.ts";
-
-/** Signs and sends writer deliveries, then echoes each acknowledged wrap into local retention. */
-export interface WriterLedgerOutbox extends WriterOutbox {
-  /** Retain a published delivery as if received from the relays that acknowledged it. */
-  echo(wrap: NostrEvent, relays: EnvelopeRelay[]): Promise<void>;
-}
 
 /**
  * Inputs and ports a {@link WriterLedger} reads live. A ledger edit is judged from the backstop snapshot, confirmed by
