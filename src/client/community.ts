@@ -154,6 +154,7 @@ import { type WriterLedgerOutbox, WriterWork } from "./channels/writer-work.ts";
 import type { WriterContext } from "./channels/writer-context.ts";
 import { pick } from "./runtime/pick.ts";
 import { WriterWriteRoute } from "./channels/writer-write-route.ts";
+import { writerTakeBackRefreshes } from "./channels/writer-take-back-inputs.ts";
 import { WriterEvidenceReread } from "./sync/writer-evidence-reread.ts";
 import { WriterCapabilityStore } from "./channels/writer-capabilities.ts";
 import { WriterPolicy } from "./channels/writer-policy.ts";
@@ -1225,10 +1226,11 @@ export class ConcordCommunity {
         runtime: this.runtime,
         history,
         partition: (name) => this.partition(name),
-        refresh: () => this.refreshWriterTakeBack(),
         pending: this.pendingRouteWrites,
         report: (error) => this.diagnostics.report({ stage: "storage-cleanup", error }),
       });
+      // Before the first cutoff install, which is one of its inputs.
+      this.bindWriterTakeBack();
       const channelAdministration = new ChannelAdministration({
         actor: this.pubkey,
         signer: this.signer,
@@ -1499,7 +1501,6 @@ export class ConcordCommunity {
           this.membershipHydrator.invalidateActivity(change.partition);
         }
       });
-      this.history.changes$.pipe(takeUntil(this.disposed$)).subscribe(() => this.refreshWriterTakeBack());
       this.promotion = new PromotionScheduler({
         runtime: this.runtime,
         signer: this.signer,
@@ -1881,7 +1882,6 @@ export class ConcordCommunity {
     this.duties.reevaluate();
     this.expiry.live();
     this.reconcileLive(this.state$.value.channels);
-    this.refreshWriterTakeBack();
     this.promotion.schedule();
     void this.history.replayLocalPredecessor().catch((cause) => this.failMaterialTransition(cause));
     for (const { channel_id } of this.state$.value.channels) {
@@ -2433,14 +2433,10 @@ export class ConcordCommunity {
     this.authority.verification$.subscribe((verification) => {
       this.floors.observe(verification);
     });
-    this.authority.membership$.subscribe(() => {
-      if (active() && this.authority.current.state.everyone) this.refreshWriterTakeBack();
-    });
     settledEvidence$.subscribe(() => {
       if (!this.currentSync.authorityPending) this.floors.settleCurrent();
     });
     settledEvidence$.subscribe(() => {
-      this.refreshWriterTakeBack();
       for (const channel of this.authority.current.state.channels) {
         this.writerBackstop.notifyWriterBackstop(channel.channel_id);
       }
@@ -2562,6 +2558,22 @@ export class ConcordCommunity {
       return;
     }
     return nickname?.name || undefined;
+  }
+
+  /** Re-read each channel's writer take-back whenever an input it judges moved, one refresh per synchronous burst. */
+  private bindWriterTakeBack(): void {
+    writerTakeBackRefreshes({
+      cutoffsInstalled$: this.channelCutoffs.installed$,
+      historyChanges$: this.history.changes$,
+      authoritative$: this.currentSync.authoritative$,
+      membership$: this.authority.membership$,
+      controlEvidence$: this.authority.evidence$,
+      syncEvents$: this.currentSync.events$,
+      active: () => this.lifecycle.active,
+      hydrated: () => this.authority.hydrated,
+      everyone: () => Boolean(this.authority.current.state.everyone),
+      until$: this.disposed$,
+    }).subscribe(() => this.refreshWriterTakeBack());
   }
 
   private refreshWriterTakeBack(): void {
@@ -3065,7 +3077,6 @@ export class ConcordCommunity {
   }
 
   private onRelayRecovered(): void {
-    this.refreshWriterTakeBack();
     this.membershipHydrator.retryArchives();
   }
 

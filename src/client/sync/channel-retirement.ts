@@ -145,8 +145,6 @@ export interface ChannelCutoffsOptions {
   history: Pick<HistorySync, "channelCutoffRevision" | "channelCutoffs" | "retiredPublicRoots">;
   /** Opens the public channel partition the retirement sweep reads. */
   partition(name: typeof CHANNELS_PARTITION): Promise<ConcordEnvelopePartition>;
-  /** Re-reads the cutoff-filtered channel inputs; runs on every install, after retirements are announced. */
-  refresh(): void;
   /** Holds each sweep while it runs, so the community's drain waits for it. */
   pending: Pick<Set<Promise<unknown>>, "add" | "delete">;
   /** Reports a sweep that failed while still current. */
@@ -161,6 +159,10 @@ export interface ChannelCutoffsOptions {
  */
 export class ChannelCutoffs {
   readonly #options: ChannelCutoffsOptions;
+  readonly #installed = new Subject<void>();
+  /** Emits on every {@link install}, after retirements are announced, so consumers re-read the cutoff-filtered channel
+   *  inputs. Completes with the retirements' teardown. */
+  readonly installed$: Observable<void> = this.#installed.asObservable();
   #revision?: string;
   #read?: AbortController;
   #work?: Promise<undefined>;
@@ -169,7 +171,12 @@ export class ChannelCutoffs {
   /** @param options The accepted cutoff inputs and the sweep's storage and drain ports. */
   constructor(options: ChannelCutoffsOptions) {
     this.#options = options;
-    options.lifecycle.own("source-retirements", { dispose: () => options.retirements.dispose() });
+    options.lifecycle.own("source-retirements", {
+      dispose: () => {
+        options.retirements.dispose();
+        this.#installed.complete();
+      },
+    });
   }
 
   /** Install the current accepted cutoffs, then sweep if their revision changed. */
@@ -184,7 +191,7 @@ export class ChannelCutoffs {
         (id) => history.channelCutoffs(id),
       );
     }
-    this.#options.refresh();
+    this.#installed.next();
     if (!lifecycle.active) return;
     const revision = history.channelCutoffRevision();
     if (this.#revision === revision) return;

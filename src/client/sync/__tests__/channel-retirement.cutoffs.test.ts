@@ -58,10 +58,10 @@ async function harness() {
       retiredPublicRoots: () => [{ epoch: 0, key: "00".repeat(32), retired_at: 10 }],
     },
     partition: () => Promise.resolve(partition),
-    refresh: () => order.push("refresh"),
     pending,
     report: (error) => reports.push(error),
   });
+  cutoffs.installed$.subscribe(() => order.push("refresh"));
   const setRevision = (next: string, at: number) => {
     revision = next;
     retiredAt = at;
