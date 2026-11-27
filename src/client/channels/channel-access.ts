@@ -96,14 +96,43 @@ export class ChannelAccess {
     const isCurrent = (channelId: string, policy: ChannelVisibilityPolicy) => this.isCurrent(channelId, policy);
     this.deliveries = new WriterDeliveryCollector(options.report);
     this.clock = new ChannelVisibilityClock(now, options.report);
-    this.takeBack = new ChannelTakeBackWorker({ ...options, isCurrent, clock: this.clock, now });
+    const { database, viewer, policy, report } = options;
+    this.takeBack = new ChannelTakeBackWorker({
+      database: {
+        envelopes: (...args) => database.envelopes(...args),
+        takeBack: (...args) => database.takeBack(...args),
+        transition: (...args) => database.transition(...args),
+      },
+      viewer,
+      policy,
+      isCurrent,
+      readKey: options.readKey,
+      relayUrls: options.relayUrls,
+      reread: options.reread,
+      rereadTimeoutMs: options.rereadTimeoutMs,
+      evictionLeases: options.evictionLeases,
+      clock: this.clock,
+      report,
+      now,
+    });
     const expired$ = this.clock.due$.pipe(
       filter(({ promote }) => !promote),
       map(({ channelId, lease }) => identity(lease, channelId)),
     );
     this.reader = new ChannelVisibilityReader({
-      ...options,
+      database: {
+        get changes$() {
+          return database.changes$;
+        },
+        envelopes: (...args) => database.envelopes(...args),
+        rumors: (...args) => database.rumors(...args),
+      },
+      viewer,
+      policy,
       isCurrent,
+      proveRetainedPinScrub: options.proveRetainedPinScrub,
+      clock$: options.clock$,
+      report,
       active: () => !this.disposed,
       changed$: merge(this.takeBack.changed$, expired$),
       stopped$: this.stopped$,
