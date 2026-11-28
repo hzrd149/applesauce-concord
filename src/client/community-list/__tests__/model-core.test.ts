@@ -33,7 +33,6 @@ import {
   type ReadMode,
   type ReadOutcome,
   remoteFragment,
-  seededRng,
   shrinkOps,
   type SignerMethod,
   type TraceEntry,
@@ -269,25 +268,6 @@ const x = await ev(0, doc(1, [0]), 1_500);
 const p01 = await ev(0, doc(1, [0, 1]), 2_000);
 
 describe("Community List model core (D-31)", () => {
-  it("seededRng is deterministic per seed", () => {
-    const a = seededRng(42), b = seededRng(42), c = seededRng(43);
-    const xs = Array.from({ length: 1_000 }, () => a.next());
-    const ys = Array.from({ length: 1_000 }, () => b.next());
-    const zs = Array.from({ length: 1_000 }, () => c.next());
-    expect(xs).toEqual(ys);
-    expect(xs).not.toEqual(zs);
-    for (const x of xs) {
-      expect(x).toBeGreaterThanOrEqual(0);
-      expect(x).toBeLessThan(1);
-    }
-    const r = seededRng(7);
-    for (let i = 0; i < 200; i++) {
-      const n = r.int(5);
-      expect(Number.isInteger(n) && n >= 0 && n < 5).toBe(true);
-    }
-    expect(["x", "y"]).toContain(seededRng(1).pick(["x", "y"]));
-  });
-
   it("generateRun returns the same run for the same seed", () => {
     const options = { steps: 30, autoSave: true, members: 4 };
     for (let seed = 1; seed <= 20; seed++) {

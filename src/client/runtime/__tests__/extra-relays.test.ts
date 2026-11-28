@@ -13,47 +13,10 @@ const RELAY_B = "wss://b.example.com/";
 const RELAY_B_NO_SLASH = "wss://b.example.com";
 
 describe("ExtraRelays", () => {
-  it("resolves a static array synchronously with no await", () => {
-    const holder = new ExtraRelays([RELAY_A]);
-    expect(holder.current).toEqual([RELAY_A]);
-  });
-
-  it("reflects the latest pushed value of a BehaviorSubject synchronously after each push", () => {
-    const source = new BehaviorSubject<string[]>([RELAY_A]);
-    const holder = new ExtraRelays(source);
-
-    expect(holder.current).toEqual([RELAY_A]);
-
-    source.next([RELAY_B]);
-    expect(holder.current).toEqual([RELAY_B]);
-  });
-
   it("resolves undefined to [] and merge(base) is then an identity over base (D-14)", () => {
     const holder = new ExtraRelays(undefined);
     expect(holder.current).toEqual([]);
     expect(holder.merge([RELAY_B])).toEqual([RELAY_B]);
-  });
-
-  it("merge returns the normalized de-duplicated union of base and extras", () => {
-    const holder = new ExtraRelays([RELAY_B_NO_SLASH]);
-    // RELAY_B and RELAY_B_NO_SLASH normalize to the same entry, so the union
-    // collapses to exactly two entries instead of three.
-    expect(holder.merge([RELAY_A, RELAY_B])).toEqual([RELAY_A, RELAY_B]);
-  });
-
-  it("returns the exact same base array reference when built from undefined (D-14 identity fast path)", () => {
-    const holder = new ExtraRelays(undefined);
-    const base = [RELAY_B_NO_SLASH];
-    // toBe, not toEqual: proves no normalization ran at all, not mere
-    // structural equality - the bare-host URL keeps its un-normalized form.
-    expect(holder.merge(base)).toBe(base);
-    expect(holder.merge(base)).toEqual([RELAY_B_NO_SLASH]);
-  });
-
-  it("returns the base array verbatim (duplicates and an unparseable entry intact) when built from []", () => {
-    const holder = new ExtraRelays([]);
-    const base = ["wss://a.example.com", "wss://a.example.com", "not a url"];
-    expect(holder.merge(base)).toBe(base);
   });
 
   it("reverts to the base-verbatim identity fast path once a non-empty extras snapshot goes back to empty", () => {

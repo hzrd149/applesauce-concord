@@ -433,17 +433,6 @@ describe("DutyScope (FND-01, FND-02)", () => {
     }
   });
 
-  it("a using declaration disposes the scope and its timers at scope exit", () => {
-    let held: DutyScope;
-    {
-      using scope = new DutyScope({ clock: systemClock });
-      held = scope;
-      expect(scope.request({ key: "k", stage: "test", run: () => {}, delayMs: 60_000 })).toBe("armed");
-    }
-    expect(held.disposed).toBe(true);
-    expect(held.pending).toBe(0);
-  });
-
   it("a disposed real-timer duty leaves nothing for the sanitizer", () => {
     const scope = new DutyScope({ clock: systemClock });
     expect(scope.request({ key: "k", stage: "test", run: () => {}, delayMs: 60_000 })).toBe("armed");

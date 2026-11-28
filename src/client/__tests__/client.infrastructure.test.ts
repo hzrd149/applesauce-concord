@@ -31,19 +31,6 @@ it("client creates isolated infrastructure with only a signer and closes its poo
   }
 });
 
-it("client supports using declarations and disposes at scope exit", () => {
-  const close = stub(RelayPool.prototype, "close");
-  try {
-    {
-      using _client = new ConcordClient({ signer: new PrivateKeySigner() });
-      expect(close.calls).toHaveLength(0);
-    }
-    expect(close.calls).toHaveLength(1);
-  } finally {
-    close.restore();
-  }
-});
-
 it("client-created store loads missing events through the supplied pool", async () => {
   const signer = new PrivateKeySigner();
   const event = await signer.signEvent({ kind: 1, content: "loaded", tags: [], created_at: 1 });

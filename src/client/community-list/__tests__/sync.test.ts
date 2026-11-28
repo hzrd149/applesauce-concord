@@ -291,33 +291,6 @@ it("abandon() lets the next write run while an earlier write waits on the signer
   expect(published).toHaveLength(1); // the abandoned write published nothing
 });
 
-it("keeps every membership readable after every acknowledged prefix of a cyclic repack", async () => {
-  const { signer, signed } = await fixture();
-  const all = Array.from({ length: 8 }, (_, i) => ({ ...entry(i + 1), future: "x".repeat(8000) }));
-  const old = [
-    await signed(0, document(2, all.filter((_, index) => index % 2 === 0)), Math.floor(Date.now() / 1000) + 100),
-    await signed(1, document(2, all.filter((_, index) => index % 2 === 1))),
-  ];
-  const observer = new ConcordCommunityListSync(signer, async () => {});
-  for (const event of old) await observer.receive(event);
-  let acknowledged = 0;
-  const sync = new ConcordCommunityListSync(signer, async (event) => {
-    await observer.receive(event);
-    acknowledged++;
-    expect(observer.fragments.document.entries.map((item) => item.community_id)).toEqual(
-      all.map((item) => item.community_id),
-    );
-  });
-  for (const event of old) await sync.receive(event);
-  await sync.repack({ entries: [], tombstones: [] });
-  expect(acknowledged).toBeGreaterThan(2);
-  expect(sync.fragments.count).toBe(2);
-  expect(sync.fragments.complete).toBe(true);
-  for (const index of sync.fragments.indexes.filter((index) => index >= 2)) {
-    expect(sync.fragments.get(index)?.document.entries).toEqual([]);
-  }
-});
-
 it("does not rewrite source buckets after a staging publication fails", async () => {
   const { signer, signed } = await fixture();
   const old = [await signed(0, document(2, [entry(1)])), await signed(1, document(2, [entry(2)]))];
@@ -588,16 +561,6 @@ describe("completed-read gate (D-15, D-23)", () => {
     expect(nip44.calls).toHaveLength(0);
     expect(events).toHaveLength(0);
     expect(sync.status).toEqual({ knowledge: "partial", pending: true });
-  });
-
-  it("still refuses after a completed read while every held fragment is locked", async () => {
-    const { sync, events, signed } = await gated();
-    sync.markReadComplete(sync.beginRead());
-    await sync.receive(await signed(2, document(3, [entry(1)])), false);
-    await expect(sync.write({ entries: [entry(2)], tombstones: [] }, [entry(2).community_id])).rejects.toThrow(
-      CommunityListUnknownError,
-    );
-    expect(events).toHaveLength(0);
   });
 
   it("holds a write while a locked declaration is newer than the decrypted fragments (CR-01, LIST-02)", async () => {

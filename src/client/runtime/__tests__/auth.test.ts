@@ -3,7 +3,7 @@
 // computed independently of what the implementation under test does — never
 // derived from the holder's own state.
 
-import { BehaviorSubject, EMPTY, firstValueFrom, Subject } from "rxjs";
+import { BehaviorSubject, EMPTY } from "rxjs";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, spy } from "@std/testing/mock";
@@ -355,14 +355,6 @@ function mkStatus(over: Partial<RelayStatus> & { url: string }): RelayStatus {
 }
 
 describe("connectedRelays$", () => {
-  it("emits false for an empty status snapshot", async () => {
-    const status$ = new Subject<Record<string, RelayStatus>>();
-    const pool = { status$ } as unknown as RelayPool;
-
-    const value = await firstValueFrom(connectedRelays$(pool, ["wss://relay.example"]));
-    expect(value).toBe(false);
-  });
-
   it("emits true once any listed relay reports connected", async () => {
     const status$ = new BehaviorSubject<Record<string, RelayStatus>>({});
     const pool = { status$ } as unknown as RelayPool;

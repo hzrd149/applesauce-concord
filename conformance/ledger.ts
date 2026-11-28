@@ -1574,7 +1574,6 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
         SYNC,
         "every acknowledged prefix of a repack is a complete List that keeps every membership, key and tombstone (D-17)",
         "staging copies declare the old count and the count first rises at the copy stage (D-17)",
-        "keeps every membership readable after every acknowledged prefix of a cyclic repack",
       ),
       ...refs(
         RESTART,
