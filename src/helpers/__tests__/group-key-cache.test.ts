@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { schnorr } from "@noble/curves/secp256k1.js";
+import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { deriveGroupKeyDefault, groupKey } from "@/helpers/crypto.ts";
@@ -17,14 +17,28 @@ import {
 const SECRET = new Uint8Array(32).fill(7);
 const ID = new Uint8Array(32).fill(9);
 
+const LABELS = [
+  "concord/channel",
+  "concord/control",
+  "concord/guestbook",
+  "concord/control-signer",
+  "concord/dissolved",
+];
+
 describe("group key derivation", () => {
-  it("matches a schnorr pubkey and NIP-44 self conversation key", () => {
-    for (let epoch = 0; epoch < 64; epoch++) {
+  it("matches a schnorr pubkey and NIP-44 self conversation key for 2048 random inputs", () => {
+    const parities = new Set<number>();
+    for (let i = 0; i < 2048; i++) {
       const secret = crypto.getRandomValues(new Uint8Array(32));
-      const key = deriveGroupKeyDefault({ label: "concord/channel", secret, id: ID, epoch });
+      const id = crypto.getRandomValues(new Uint8Array(32));
+      const epoch = i % 8 === 0 ? undefined : crypto.getRandomValues(new Uint32Array(1))[0];
+      const key = deriveGroupKeyDefault({ label: LABELS[i % LABELS.length], secret, id, epoch });
+      // The sk² · G shortcut must hold whether sk · G has even or odd y.
+      parities.add(secp256k1.Point.BASE.multiply(secp256k1.Point.Fn.fromBytes(key.sk)).toBytes(true)[0]);
       expect(key.pk).toBe(bytesToHex(schnorr.getPublicKey(key.sk)));
       expect(bytesToHex(key.convKey)).toBe(bytesToHex(nip44.getConversationKey(key.sk, key.pk)));
     }
+    expect([...parities].sort()).toEqual([0x02, 0x03]);
   });
 });
 
