@@ -1,5 +1,5 @@
 import { Observable, Subject } from "rxjs";
-import { openDatabase, requestResult as result, transactionCommitted } from "../../indexeddb.ts";
+import { openDatabase, requestResult as result, transactionCommitted } from "../../helpers/indexeddb.ts";
 import { type Backend, compareKey, type Key, type Rows, schema, type Table, type Transaction } from "../backend.ts";
 import { ChangeFanout, type ChangeFanoutMember } from "../change-fanout.ts";
 import type { EnvelopeChange } from "../database.ts";

@@ -2,7 +2,7 @@ import {
   deleteDatabase as deleteIndexedDB,
   openDatabase as openIndexedDB,
   transactionCommitted,
-} from "../../indexeddb.ts";
+} from "../../helpers/indexeddb.ts";
 
 /** Opens a private media database without accessing IndexedDB at module evaluation time. */
 export async function openDatabase(name: string, registry = false): Promise<IDBDatabase> {

@@ -1,6 +1,6 @@
 import type { ConcordDraftStore } from "../types.ts";
 import { createLayeredDraftStore } from "../key-value.ts";
-import { openDatabase, requestResult, transactionCommitted } from "../../indexeddb.ts";
+import { openDatabase, requestResult, transactionCommitted } from "../../helpers/indexeddb.ts";
 
 /** Settings for {@link createIndexedDBDraftStore}. */
 export interface ConcordIndexedDBDraftStoreOptions {

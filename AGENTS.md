@@ -55,7 +55,8 @@
 - `src/client/storage/{key-value,envelopes,drafts,media}/` hold storage contracts at the folder root, with each
   database-specific implementation in its own subfolder (`envelopes/indexeddb/`, `drafts/sqlite/`); their `index.ts`
   barrels exist only for the public `KeyValue`/`Envelopes`/`Drafts`/`Media` namespaces, and every `concord:` storage key
-  is built in `storage/key-value/keys.ts`.
+  is built in `storage/key-value/keys.ts`. Database plumbing shared across stores (IndexedDB request/transaction/open
+  helpers) lives in `storage/helpers/`, never in the public `src/helpers/`.
 - Public imports are the six `deno.json` barrels: root, `/helpers`, `/operations`, `/factories`, `/casts`, `/client`. No
   public deep wildcard imports. Update `src/__tests__/index.test.ts` consciously when changing exports.
 - Root `src/index.ts` exposes layer namespaces plus types/client/logger. Preserve its `helpers/register.ts` side effect
