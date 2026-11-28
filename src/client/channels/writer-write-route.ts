@@ -1,6 +1,6 @@
 import type { EventTemplate, Rumor } from "applesauce-core/helpers/event";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "../../helpers/crypto-provider.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { channelGroupKey, type GroupKey } from "../../helpers/crypto.ts";
 import {

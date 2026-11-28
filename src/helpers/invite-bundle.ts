@@ -3,10 +3,10 @@
 // carries bootstrap relays and a 16-byte token deriving its decrypt key.
 
 import { assertEnvelopeCap, DESCRIPTION_MAX_BYTES } from "./caps.ts";
-import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { nip44, randomBytes } from "./crypto-provider.ts";
 import { base64urlnopad } from "@scure/base";
 import { getCachedValue, getOrComputeCachedValue } from "applesauce-core/helpers/cache";
-import { nip44 } from "applesauce-core/helpers/encryption";
 import { decodePointer, getAddressPointerForEvent, naddrEncode } from "applesauce-core/helpers/pointers";
 import { type AddressPointer, type KnownEvent, type NostrEvent, notifyEventUpdate } from "applesauce-core/helpers";
 import { isSafeRelayURL } from "applesauce-core/helpers/relays";

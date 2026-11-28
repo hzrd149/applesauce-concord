@@ -1,5 +1,5 @@
 import { type CommunityClock, foldAt } from "../runtime/clock.ts";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "../../helpers/crypto-provider.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";

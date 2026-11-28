@@ -20,7 +20,7 @@ import {
 import { type EventStore, mapEventsToStore } from "applesauce-core";
 import { onlyEvents } from "applesauce-relay/operators";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { verifyWrappedEvent } from "applesauce-core/helpers/event";
+import { verifyWrappedEvent } from "../../helpers/crypto-provider.ts";
 import {
   createSyncLoader,
   type SyncAuthHandler,

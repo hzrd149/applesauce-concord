@@ -12,9 +12,8 @@
 
 import { GiftWrap } from "applesauce-common/operations";
 import type { EventOperation, EventSigner } from "applesauce-core/factories";
-import { nip44 } from "applesauce-core/helpers/encryption";
-import { type EventTemplate, finalizeEvent, type NostrEvent, type UnsignedEvent } from "applesauce-core/helpers/event";
-import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { finalizeEvent, generateSecretKey, getPublicKey, nip44 } from "../helpers/crypto-provider.ts";
+import type { EventTemplate, NostrEvent, UnsignedEvent } from "applesauce-core/helpers/event";
 import { eventPipe } from "applesauce-core/helpers/pipeline";
 import { unixNow } from "applesauce-core/helpers/time";
 import { sign } from "applesauce-core/operations/event";

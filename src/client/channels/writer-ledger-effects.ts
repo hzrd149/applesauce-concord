@@ -1,6 +1,6 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { generateSecretKey, getPublicKey } from "../../helpers/crypto-provider.ts";
 import { channelDeliveryScope } from "../../helpers/channel-access.ts";
 import {
   channelAccessGroupKey,

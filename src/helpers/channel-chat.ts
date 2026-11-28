@@ -1,7 +1,7 @@
 // CORD-03 §1/§3: restricted Chat uses a writer address but the existing read encryption key.
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
-import { verifyWrappedEvent } from "applesauce-core/helpers/event";
+import { verifyWrappedEvent } from "./crypto-provider.ts";
 import { writerGroupKey } from "./crypto.ts";
 import { isRumorExpired } from "./expiration.ts";
 import { decodeWrap } from "./gift-wrap.ts";

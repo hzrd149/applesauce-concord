@@ -40,6 +40,9 @@
 
 ### Added
 
+- Added a shared crypto backend API in `/helpers` for selecting Concord's signing, verification, derivation and media
+  implementations while retaining independently configured group-key caches.
+
 - Observe current ingestion and expiration failures on communities and account-owned deletion barriers through
   `ingestionStatus$`, `expirationStatus$` and `cleanupStatus$`.
 - Community List status now distinguishes local persistence, restoration and publication failures from relay knowledge.

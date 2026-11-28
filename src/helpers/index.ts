@@ -18,6 +18,14 @@
 export * from "./stream.ts";
 export * from "./crypto.ts";
 export {
+  createCryptoBackend,
+  type CryptoBackend,
+  type CryptoBackendOverrides,
+  getCryptoBackend,
+  resetCryptoBackend,
+  setCryptoBackend,
+} from "./crypto-backend.ts";
+export {
   createGroupKeyCache,
   getGroupKeyCache,
   GROUP_KEY_CACHE_CAPACITY,

@@ -1,4 +1,4 @@
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "../../helpers/crypto-provider.ts";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import type { JoinMaterial } from "../../types.ts";

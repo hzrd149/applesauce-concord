@@ -1,7 +1,6 @@
-import { schnorr } from "@noble/curves/secp256k1.js";
+import { nip44, schnorr } from "./crypto-provider.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { base64 } from "@scure/base";
-import { nip44 } from "applesauce-core/helpers/encryption";
 import { assertByteCap, assertEnvelopeCap, ENVELOPE_MAX_BYTES, NAME_MAX_BYTES, utf8ByteLength } from "./caps.ts";
 import { groupKey } from "./crypto.ts";
 import type { EditionWire } from "./edition-wire.ts";

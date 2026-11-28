@@ -6,7 +6,7 @@ import { type CommunityClock, foldAt, wallClock } from "../runtime/clock.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { EditionFactory } from "../../factories/control.ts";
-import { getEventHash } from "applesauce-core/helpers/event";
+import { getEventHash } from "../../helpers/crypto-provider.ts";
 import { everyoneLocator, grantLocator, tenureLocator } from "../../helpers/crypto.ts";
 import { foldControl } from "../../helpers/control.ts";
 import {

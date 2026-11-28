@@ -1,13 +1,11 @@
 // Reactive NIP-42 auth with per-engine stream signers. User auth is separate;
 // scopes sharing a relay must never authenticate each other's keys.
 
-import { PrivateKeySigner } from "applesauce-signers";
 import type { ISigner } from "applesauce-signers";
 import { distinctUntilChanged, map, type Observable, startWith } from "rxjs";
 import { normalizeURL } from "applesauce-core/helpers";
 import type { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
-import { schnorr } from "@noble/curves/secp256k1.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
+import { finalizeEvent, getPublicKey } from "../../helpers/crypto-provider.ts";
 import type { RelayAuthHandler, RelayPool, RelayStatus } from "applesauce-relay";
 import type { SyncAuthHandler } from "applesauce-loaders/loaders";
 import type { GroupKey } from "../../helpers/crypto.ts";
@@ -16,6 +14,16 @@ import { logger } from "../../logger.ts";
 /** Module-level NIP-42 auth tracer (D-03). Derived once at module scope —
  *  never `.extend()`d again at an individual log call site (SEED-001/14-D-18). */
 const authLog = logger.extend("auth");
+
+type StreamSigner = Pick<ISigner, "getPublicKey" | "signEvent">;
+
+function streamSigner(secret: Uint8Array): StreamSigner {
+  const key = secret.slice();
+  return {
+    getPublicKey: async () => getPublicKey(key),
+    signEvent: async (event) => finalizeEvent(event, key),
+  };
+}
 
 /** Narrows an `authenticate()` response down to its `ok` flag. `StreamAuthContext.relay.authenticate`
  *  is declared `Promise<unknown>` (the shape both `RelayAuthContext`'s `Relay.authenticate` —
@@ -75,7 +83,7 @@ export class StreamSigners {
   /** pubkey (x-only hex) → the signer that NIP-42-authenticates it. Accumulates
    *  within its scope and is intentionally never pruned (D-07): a historical
    *  epoch re-walk still needs old keys. Do not add eviction or a shared/static map. */
-  private readonly registry = new Map<string, PrivateKeySigner>();
+  private readonly registry = new Map<string, StreamSigner>();
 
   /** Starts empty; keys arrive through {@link register} and {@link addSecretKey} as each
    *  epoch is derived. */
@@ -87,7 +95,7 @@ export class StreamSigners {
     const added: string[] = [];
     for (const k of keys) {
       if (this.registry.has(k.pk)) continue;
-      this.registry.set(k.pk, new PrivateKeySigner(k.sk));
+      this.registry.set(k.pk, streamSigner(k.sk));
       added.push(k.pk);
     }
     return added;
@@ -98,13 +106,13 @@ export class StreamSigners {
    *  restored from a stored `signerSk` (D-17). Idempotent; returns the x-only hex
    *  pubkey it was registered under. */
   addSecretKey(secretKey: Uint8Array): string {
-    const pubkey = bytesToHex(schnorr.getPublicKey(secretKey));
-    if (!this.registry.has(pubkey)) this.registry.set(pubkey, new PrivateKeySigner(secretKey));
+    const pubkey = getPublicKey(secretKey);
+    if (!this.registry.has(pubkey)) this.registry.set(pubkey, streamSigner(secretKey));
     return pubkey;
   }
 
   /** A plain map lookup — the only lookup shape the handler needs. */
-  get(pubkey: string): PrivateKeySigner | undefined {
+  get(pubkey: string): StreamSigner | undefined {
     return this.registry.get(pubkey);
   }
 
@@ -160,7 +168,7 @@ export class StreamSigners {
       if (allows && !allows(pk)) continue;
       requested++;
       const key = resolve?.(pk);
-      const signer = key?.pk === pk ? new PrivateKeySigner(key.sk) : this.registry.get(pk);
+      const signer = key?.pk === pk ? streamSigner(key.sk) : this.registry.get(pk);
       if (!signer) continue;
       answered++;
       authLog("stream-key auth requested pk=%s relay=%s", pk.slice(0, 8), ctx.url);

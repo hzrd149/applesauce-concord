@@ -9,7 +9,7 @@
 // and `rumorMs`).
 
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
-import { getEventHash } from "applesauce-core/helpers/event";
+import { getEventHash } from "./crypto-provider.ts";
 import { type EventPointer, getEventPointerFromETag } from "applesauce-core/helpers/pointers";
 import { isETag } from "applesauce-core/helpers/tags";
 import type { Rumor } from "../types.ts";

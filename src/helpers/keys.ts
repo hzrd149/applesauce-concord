@@ -9,12 +9,11 @@
 import { MessageAlreadyExpiredError, rumorExpiration, stampMessageExpiration } from "./expiration.ts";
 import { assertEnvelopeCap } from "./caps.ts";
 import { parseMs, rumorMs } from "./stream.ts";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { generateSecretKey, sha256, verifyWrappedEvent } from "./crypto-provider.ts";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
 import { unixNow } from "applesauce-core/helpers/time";
-import { type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
 
 import {

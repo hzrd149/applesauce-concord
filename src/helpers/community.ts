@@ -1,6 +1,7 @@
 // High-level community model: key derivation, owner verification, genesis.
 
-import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { randomBytes } from "./crypto-provider.ts";
 import {
   channelGroupKey,
   communityId,

@@ -5,10 +5,11 @@
 // Apps can swap the cache (bounded, persistent, disabled) or the derivation
 // itself (WASM or native secp256k1) without threading anything through helpers.
 
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "./crypto-provider.ts";
 import { bytesToHex, concatBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { numberToBytesBE } from "@noble/curves/utils.js";
-import type { GroupKey } from "./crypto.ts";
+import { deriveGroupKeyDefault, type GroupKey } from "./crypto.ts";
+import { getCryptoBackend, setCryptoBackend } from "./crypto-backend.ts";
 
 /** The inputs of one CORD-02 A.2 `group_key` derivation. */
 export interface GroupKeyInput {
@@ -68,7 +69,6 @@ export function createGroupKeyCache(capacity: number = GROUP_KEY_CACHE_CAPACITY)
 }
 
 let cache: GroupKeyCache | null = createGroupKeyCache();
-let deriver: GroupKeyDeriver | undefined;
 
 /** Replaces the process-wide group key cache; `null` disables caching so every call derives afresh. */
 export function setGroupKeyCache(next: GroupKeyCache | null): void {
@@ -80,9 +80,14 @@ export function getGroupKeyCache(): GroupKeyCache | null {
   return cache;
 }
 
-/** Replaces the group key derivation (e.g. with a WASM secp256k1); `undefined` restores the built-in one. */
+/** Replaces only the active provider's derivation; `undefined` restores composition from its current primitives. */
 export function setGroupKeyDeriver(next?: GroupKeyDeriver): void {
-  deriver = next;
+  const current = getCryptoBackend();
+  // Restore composition against the current primitives, not a closure bound to the original provider.
+  const { hkdf, getPublicKey, hkdfExtract } = current;
+  const primitives = { hkdf, getPublicKey, hkdfExtract };
+  const deriveGroupKey = next ?? ((input: GroupKeyInput) => deriveGroupKeyDefault(input, primitives));
+  setCryptoBackend({ ...current, deriveGroupKey });
 }
 
 /** The opaque cache id of `input`: a SHA-256 digest of every derivation input. */
@@ -94,8 +99,8 @@ export function groupKeyCacheId(input: GroupKeyInput): string {
 }
 
 /** Returns the cached key for `input`, deriving and caching it on a miss. Callers get fresh byte arrays. */
-export function cachedGroupKey(input: GroupKeyInput, fallback: GroupKeyDeriver): GroupKey {
-  const derive = deriver ?? fallback;
+export function cachedGroupKey(input: GroupKeyInput): GroupKey {
+  const derive = getCryptoBackend().deriveGroupKey;
   if (!cache) return derive(input);
   const id = groupKeyCacheId(input);
   let hit = cache.get(id);

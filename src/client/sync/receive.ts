@@ -1,5 +1,6 @@
 import type { EventStore } from "applesauce-core";
-import { type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import { verifyWrappedEvent } from "../../helpers/crypto-provider.ts";
 import { getExpirationTimestamp } from "applesauce-core/helpers/expiration";
 import { unixNow } from "applesauce-core/helpers/time";
 import { isRumorExpired } from "../../helpers/expiration.ts";

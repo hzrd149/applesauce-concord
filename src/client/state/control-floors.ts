@@ -1,5 +1,5 @@
 import type { Debugger } from "applesauce-core";
-import { getEventHash } from "applesauce-core/helpers/event";
+import { getEventHash } from "../../helpers/crypto-provider.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { resolveEditionPin } from "../../helpers/editions.ts";
 import {

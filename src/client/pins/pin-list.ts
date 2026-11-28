@@ -1,6 +1,6 @@
 // CORD-04 §7 Pins: the read and publication sides of one community's Pin Lists, shared by the explicit pin surface
 // (./pins.ts) and automatic upkeep (./pin-maintainer.ts). Internal: not exported from any barrel.
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "../../helpers/crypto-provider.ts";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 
 import { channelGroupKey, pinsLocator } from "../../helpers/crypto.ts";

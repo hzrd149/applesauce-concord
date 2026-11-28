@@ -12,7 +12,7 @@
 // rides as standard base64 inside pairwise NIP-44, whose signer API uses strings.
 
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { schnorr } from "@noble/curves/secp256k1.js";
+import { schnorr } from "./crypto-provider.ts";
 import { blankEventTemplate } from "applesauce-core/factories";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import { controlSignerGroupKey, epochKeyCommitment, recipientLocator } from "./crypto.ts";

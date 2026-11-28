@@ -6,7 +6,7 @@
 // owner (proven by community_id) and resolved outward, so the roster is folded
 // owner-first to break the apparent circularity (CORD-04 §1).
 
-import { getEventHash } from "applesauce-core/helpers/event";
+import { getEventHash } from "./crypto-provider.ts";
 import type { EditionVersion, Rumor } from "../types.ts";
 import { PERM, VSK } from "../types.ts";
 import type {

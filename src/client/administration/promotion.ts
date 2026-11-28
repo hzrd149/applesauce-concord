@@ -1,5 +1,5 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { getEventHash } from "applesauce-core/helpers/event";
+import { getEventHash } from "../../helpers/crypto-provider.ts";
 import { editionBinding, grantLocator } from "../../helpers/crypto.ts";
 import { readEditionWire } from "../../helpers/edition-wire.ts";
 import { compareEditionVersions } from "../../helpers/edition-version.ts";

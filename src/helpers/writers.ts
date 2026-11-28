@@ -1,9 +1,7 @@
 // CORD-03 §1: writer certificates, append-only Writers ledgers, and their windows.
-import { schnorr } from "@noble/curves/secp256k1.js";
+import { getEventHash, schnorr, sha256 } from "./crypto-provider.ts";
 import { numberToBytesBE } from "@noble/curves/utils.js";
-import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { getEventHash } from "applesauce-core/helpers/event";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import type { DecodedEvent } from "../types.ts";
 import { editionBinding, writersLocator } from "./crypto.ts";

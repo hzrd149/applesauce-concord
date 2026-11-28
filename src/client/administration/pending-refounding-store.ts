@@ -4,7 +4,7 @@ import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import { mergeRelaySets } from "applesauce-core/helpers/relays";
-import { getEventHash } from "applesauce-core/helpers/event";
+import { getEventHash } from "../../helpers/crypto-provider.ts";
 
 import type { PendingRefoundingRecord, PendingRefoundingStage } from "./refounding.ts";
 import { evaluateCommonRelayCoverage } from "./refounding.ts";

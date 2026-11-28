@@ -1,13 +1,13 @@
 // Concord cryptographic derivations (CORD-02 Appendix A).
 
-import { extract, hkdf } from "@noble/hashes/hkdf.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "./crypto-provider.ts";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { numberToBytesBE } from "@noble/curves/utils.js";
 import { parseEditionVersion } from "./edition-version.ts";
 import { base64 } from "@scure/base";
 import { cachedGroupKey, type GroupKeyInput } from "./group-key-cache.ts";
+import { type CryptoBackend, getCryptoBackend, getDefaultCryptoBackend } from "./crypto-backend.ts";
 
 /** A 32-byte all-zero id, used where a derivation label has no meaningful id. */
 const ZERO_32 = new Uint8Array(32);
@@ -40,12 +40,23 @@ export function concordHkdf(
   epoch?: number | bigint,
   extraInfo?: Uint8Array,
 ): Uint8Array {
+  return hkdfWithBackend(getCryptoBackend(), secret, label, id, epoch, extraInfo);
+}
+
+function hkdfWithBackend(
+  backend: Pick<CryptoBackend, "hkdf">,
+  secret: Uint8Array,
+  label: string,
+  id: Uint8Array,
+  epoch?: number | bigint,
+  extraInfo?: Uint8Array,
+): Uint8Array {
   if (id.length !== 32) throw new Error("hkdf id must be 32 bytes");
   const parts: Uint8Array[] = [utf8ToBytes(label), new Uint8Array([0x00]), id];
   if (epoch !== undefined) parts.push(numberToBytesBE(epoch, 8));
   if (extraInfo) parts.push(extraInfo);
   const info = concatBytes(...parts);
-  return hkdf(sha256, secret, new Uint8Array(0), info, 32);
+  return backend.hkdf(secret, new Uint8Array(0), info, 32);
 }
 
 /**
@@ -54,6 +65,7 @@ export function concordHkdf(
  * retry (counter from 0). The reject branch is ~2^-128 rare.
  */
 function scalarNormalize(
+  backend: Pick<CryptoBackend, "hkdf">,
   secret: Uint8Array,
   label: string,
   id: Uint8Array,
@@ -62,7 +74,7 @@ function scalarNormalize(
 ): Uint8Array {
   if (isValidScalar(firstSeed)) return firstSeed;
   for (let counter = 0; counter < 256; counter++) {
-    const seed = concordHkdf(secret, label, id, epoch, new Uint8Array([counter]));
+    const seed = hkdfWithBackend(backend, secret, label, id, epoch, new Uint8Array([counter]));
     if (isValidScalar(seed)) return seed;
   }
   throw new Error("scalar_normalize exhausted (astronomically unlikely)");
@@ -178,14 +190,18 @@ const NIP44_SALT = utf8ToBytes("nip44-v2");
 /**
  * The built-in A.2 group_key derivation. The NIP-44 conversation key of `sk` with its own x-only pubkey equals the
  * x-coordinate of `sk² · G` (`lift_x` only flips the sign, which keeps x), so both halves are fixed-base
- * multiplications instead of a variable-base ECDH.
+ * multiplications instead of a variable-base ECDH. An explicit provider supplies the three primitives; omitting it
+ * always uses built-in crypto, independently of the active provider and cache.
  */
-export function deriveGroupKeyDefault({ label, secret, id, epoch }: GroupKeyInput): GroupKey {
-  const sk = scalarNormalize(secret, label, id, epoch, concordHkdf(secret, label, id, epoch));
+export function deriveGroupKeyDefault(
+  { label, secret, id, epoch }: GroupKeyInput,
+  backend: Pick<CryptoBackend, "hkdf" | "getPublicKey" | "hkdfExtract"> = getDefaultCryptoBackend(),
+): GroupKey {
+  const sk = scalarNormalize(backend, secret, label, id, epoch, hkdfWithBackend(backend, secret, label, id, epoch));
   const d = Fn.fromBytes(sk);
-  const pk = bytesToHex(secp256k1.Point.BASE.multiply(d).toBytes(true).subarray(1));
-  const shared = secp256k1.Point.BASE.multiply(Fn.mul(d, d)).toBytes(true).subarray(1);
-  return { sk, pk, convKey: extract(sha256, shared, NIP44_SALT) };
+  const pk = backend.getPublicKey(sk);
+  const shared = hexToBytes(backend.getPublicKey(Fn.toBytes(Fn.mul(d, d))));
+  return { sk, pk, convKey: backend.hkdfExtract(shared, NIP44_SALT) };
 }
 
 /**
@@ -200,7 +216,7 @@ export function groupKey(
   id: Uint8Array = ZERO_32,
   epoch?: number | bigint,
 ): GroupKey {
-  return cachedGroupKey({ label, secret, id, epoch }, deriveGroupKeyDefault);
+  return cachedGroupKey({ label, secret, id, epoch });
 }
 
 /**

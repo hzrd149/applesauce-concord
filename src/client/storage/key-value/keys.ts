@@ -1,6 +1,6 @@
 // Every ConcordStorage key the client writes, in one place. Internal: never re-exported from a barrel.
 
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "../../../helpers/crypto-provider.ts";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 
 /** The `ConcordStorage` key of one user's local Community List mirror (plaintext membership material). */

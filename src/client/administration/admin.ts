@@ -2,7 +2,7 @@
 // actions requiring keys or cross-plane I/O use narrow service ports.
 
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { generateSecretKey } from "applesauce-core/helpers/keys";
+import { generateSecretKey } from "../../helpers/crypto-provider.ts";
 
 import { DissolutionFactory } from "../../factories/control.ts";
 import { KickFactory } from "../../factories/guestbook.ts";

@@ -27,6 +27,8 @@ Concord is built on the applesauce v7 packages. Add the ones your app constructs
 If you only need the protocol layer, import `/helpers`, `/operations`, `/factories` or `/casts`; those do not pull in
 the relay stack. See [Entrypoints](../reference/entrypoints).
 
+Apps can optionally configure a shared [crypto backend](./crypto) alongside their group-key cache.
+
 ## Start a client
 
 One `ConcordClient` per signed-in user owns the user's memberships and runs one `ConcordCommunity` per community. You

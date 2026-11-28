@@ -1,6 +1,6 @@
 import type { Debugger } from "applesauce-core";
 import type { EventTemplate } from "applesauce-core/helpers/event";
-import { getPublicKey } from "applesauce-core/helpers/keys";
+import { getPublicKey } from "../../helpers/crypto-provider.ts";
 import type { ISigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { Subscription } from "rxjs";

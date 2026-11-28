@@ -1,4 +1,4 @@
-import { getEventHash } from "applesauce-core/helpers/event";
+import { getEventHash } from "../../helpers/crypto-provider.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { editionBinding } from "../../helpers/crypto.ts";
 import { readEditionWire } from "../../helpers/edition-wire.ts";
