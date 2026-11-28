@@ -41,6 +41,9 @@ export interface LedgerEntry {
 const LIFECYCLE = "client/runtime/__tests__/lifecycle.test.ts";
 const WIRING = "../e2e/client/lifecycle.test.ts";
 const OFFLINE = "../e2e/community-list/offline.test.ts";
+const OFFLINE_LANE = "../e2e/community-list/lane-regressions.test.ts";
+const OFFLINE_JOINS = "../e2e/community-list/resumable-joins.test.ts";
+const OFFLINE_SYNC_API = "../e2e/community-list/sync-api.test.ts";
 const READ = "client/community-list/__tests__/read.test.ts";
 const SYNC = "client/community-list/__tests__/sync.test.ts";
 const DIAGNOSTICS = "../e2e/client/diagnostics.test.ts";
@@ -415,14 +418,14 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(
-        OFFLINE,
+        OFFLINE_LANE,
         "with auto-save on, a fragment that keeps failing to ingest exhausts the read retry once and then stays quiet (CR-02)",
-        "an exhausted list-read retry reports once and waits for a new key",
         "an explicit saveCommunityList() after an exhausted read retry arms a fresh retry",
         "an explicit saveCommunityList() with nothing to publish still renews an exhausted read (model seed 13)",
         "an app call that changes nothing still renews an exhausted read while the list is unknown (model seed 15)",
         "another device's fragment arriving after an exhausted read renews it (model seed 84)",
       ),
+      ...refs(OFFLINE, "an exhausted list-read retry reports once and waits for a new key"),
       ...refs(
         LANE,
         "the read duty key carries only the lifecycle, episode and relays and runs at most maxAttempts attempts",
@@ -442,7 +445,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(
-        OFFLINE,
+        OFFLINE_LANE,
         "a read that resumes after stop() never hides a stored fragment from the next start, so no frags: 1 is published over frags: 2 (CR-01)",
         "a membership change made while start()'s read is still open waits for that read instead of superseding it (IN-01)",
       ),
@@ -465,7 +468,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(
-        OFFLINE,
+        OFFLINE_LANE,
         "a failed unlock that withdraws the read evidence re-arms the read, so the held join is published (WR-01)",
         "a start() that fails leaves the client stopped, so membership changes reject and the next start() reads (model seed 386)",
         "a save retired by another device's fragment is retried, so the held join is published while relays answer (WR-01)",
@@ -511,7 +514,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(
-        OFFLINE,
+        OFFLINE_LANE,
         "a read that resumes after stop() never hides a stored fragment from the next start, so no frags: 1 is published over frags: 2 (CR-01)",
         "a save queued behind a parked unlock ingests the fragment that arrived while it waited and holds instead of publishing frags: 1 over frags: 2 (CR-01)",
         "with autoUnlock on, a save queued behind a parked unlock publishes under the arrived fragment's larger count, never frags: 1 (CR-01)",
@@ -535,11 +538,13 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     rule: "communityListDirty$ returns to false once the relay copy holds the local memberships.",
     phase: 1,
     status: "covered",
-    tests: refs(
-      OFFLINE,
-      "communityListDirty$ returns to false after a held save across three fragments is released",
-      "communityListDirty$ returns to false after an online createNewCommunity",
-    ),
+    tests: [
+      ...refs(
+        OFFLINE_LANE,
+        "communityListDirty$ returns to false after a held save across three fragments is released",
+        "communityListDirty$ returns to false after an online createNewCommunity",
+      ),
+    ],
   },
   {
     id: "LIST-01.save-view-current",
@@ -552,7 +557,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(
-        OFFLINE,
+        OFFLINE_LANE,
         "a save queued behind a parked unlock ingests the fragment that arrived while it waited and holds instead of publishing frags: 1 over frags: 2 (CR-01)",
         "with autoUnlock on, a save queued behind a parked unlock publishes under the arrived fragment's larger count, never frags: 1 (CR-01)",
         "a save retired by another device's fragment is retried, so the held join is published while relays answer (WR-01)",
@@ -577,10 +582,10 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(
-        OFFLINE,
+        OFFLINE_LANE,
         "with auto-save on, a save deferred by a locked kind-13302 list flags dirty once, does not loop, and runs after the unlock (WR-02)",
-        "a blocked offline save does not loop the auto-save pipeline",
       ),
+      ...refs(OFFLINE, "a blocked offline save does not loop the auto-save pipeline"),
       ...refs(LANE, "arrivals during a parked write retire it and re-queue exactly one save"),
     ],
   },
@@ -595,7 +600,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(
-        OFFLINE,
+        OFFLINE_JOINS,
         "a join rejected after it recorded the membership keeps it saved, and a retried join publishes exactly one Join and resolves (D-34, model seed 40)",
         "a createNewCommunity() rejected after it recorded the membership keeps it saved (D-34, model seed 40)",
         "a rejected join keeps an unrelated held change pending and holds its own membership with it (D-34, model seed 40)",
@@ -629,12 +634,15 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(
-        OFFLINE,
+        OFFLINE_SYNC_API,
         "client.communityListSync.repack() queued behind a parked lane step ingests the arrived fragment first and never erases its membership (D-35, 01-REVIEW-GAPS-2 CR-03)",
         "client.communityListSync.write() queued behind a parked lane step never publishes frags: 1 over the arrived frags: 2 (D-35, 01-REVIEW-GAPS-2 CR-03)",
+        "receive() on the client's view of a fragment that becomes the newest declaration can be unlocked and does not block later saves (WR-03)",
+      ),
+      ...refs(
+        OFFLINE,
         "the client's communityListSync view leaves read evidence to the client (IN-01)",
         "a released held save that finds the relay copy already matching clears pending",
-        "receive() on the client's view of a fragment that becomes the newest declaration can be unlocked and does not block later saves (WR-03)",
       ),
       ...refs(
         LANE,
@@ -652,16 +660,18 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       "client.communityListSync.write() and repack() never run outside a Community List lane: with no open lane (before start() finishes, after stop() or dispose()), or once the lane they queued on closed, they reject with ConcordClientNotStartedError, at once even behind a step or sync task that never settles, and a closed lane refuses every fragment they have not published, so a call that outlived its lifecycle cannot pass the next lifecycle's read gate and hide another device's fragment; a call refused before its sync task started signing never prompts the signer in a later lifecycle (D-30, D-35, 01-REVIEW-GAPS-3 CR-01, 01-REVIEW-GAPS-4 CR-01, 01-REVIEW-GAPS-5 CR-01).",
     phase: 1,
     status: "covered",
-    tests: refs(
-      OFFLINE,
-      "client.communityListSync.repack() queued on a lane that stop() closed rejects with ConcordClientNotStartedError and never publishes after the restart (D-30, D-35, 01-REVIEW-GAPS-3 CR-01)",
-      "client.communityListSync.write() queued on a lane that stop() closed rejects with ConcordClientNotStartedError and never publishes after the restart (D-30, D-35, 01-REVIEW-GAPS-3 CR-01)",
-      "client.communityListSync.write() called on a stopped client rejects with ConcordClientNotStartedError and never publishes after a restart (D-30, D-35, 01-REVIEW-GAPS-3 CR-01)",
-      "client.communityListSync.write() whose lane step started and waits on the sync behind a retired save rejects with ConcordClientNotStartedError and never prompts the signer or publishes in the next lifecycle (D-30, D-35, 01-REVIEW-GAPS-4 CR-01, 01-REVIEW-GAPS-5 CR-01)",
-      "client.communityListSync.write() queued behind a lane step that never settles rejects with ConcordClientNotStartedError as soon as stop() runs (D-30, D-35, 01-REVIEW-GAPS-4 CR-01)",
-      "client.communityListSync.write() that stop() rejected while it waited on the sync behind a retired save never prompts the signer in the next lifecycle, whose joins still save (D-30, D-35, 01-REVIEW-GAPS-5 CR-01)",
-      "client.communityListSync.repack() that stop() rejected while it waited on the sync behind a retired save never prompts the signer in the next lifecycle, whose joins still save (D-30, D-35, 01-REVIEW-GAPS-5 CR-01)",
-    ),
+    tests: [
+      ...refs(
+        OFFLINE_SYNC_API,
+        "client.communityListSync.repack() queued on a lane that stop() closed rejects with ConcordClientNotStartedError and never publishes after the restart (D-30, D-35, 01-REVIEW-GAPS-3 CR-01)",
+        "client.communityListSync.write() queued on a lane that stop() closed rejects with ConcordClientNotStartedError and never publishes after the restart (D-30, D-35, 01-REVIEW-GAPS-3 CR-01)",
+        "client.communityListSync.write() called on a stopped client rejects with ConcordClientNotStartedError and never publishes after a restart (D-30, D-35, 01-REVIEW-GAPS-3 CR-01)",
+        "client.communityListSync.write() whose lane step started and waits on the sync behind a retired save rejects with ConcordClientNotStartedError and never prompts the signer or publishes in the next lifecycle (D-30, D-35, 01-REVIEW-GAPS-4 CR-01, 01-REVIEW-GAPS-5 CR-01)",
+        "client.communityListSync.write() queued behind a lane step that never settles rejects with ConcordClientNotStartedError as soon as stop() runs (D-30, D-35, 01-REVIEW-GAPS-4 CR-01)",
+        "client.communityListSync.write() that stop() rejected while it waited on the sync behind a retired save never prompts the signer in the next lifecycle, whose joins still save (D-30, D-35, 01-REVIEW-GAPS-5 CR-01)",
+        "client.communityListSync.repack() that stop() rejected while it waited on the sync behind a retired save never prompts the signer in the next lifecycle, whose joins still save (D-30, D-35, 01-REVIEW-GAPS-5 CR-01)",
+      ),
+    ],
   },
   {
     id: "LIST-01.motions-in-call-order",
@@ -672,13 +682,15 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       "A community's own Join and Leave publications, with their Community List mutation and save, take effect in call order, so the newest guestbook motion (CORD-02 §5) and the list agree: a join called during a leave joins anew after it, a leave called during a join leaves after it, and a later join or leave always applies (D-34, 01-REVIEW-GAPS-3 CR-02).",
     phase: 1,
     status: "covered",
-    tests: refs(
-      OFFLINE,
-      "a join called while a leave is publishing, the newest prompt answered first: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)",
-      "a join called while a leave is publishing, both prompts answered in one tick: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)",
-      "a leave called while a first join is publishing, the newest prompt answered first: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)",
-      "after a join raced a leave, a later leave() and a later join still publish their motion and agree (D-34, 01-REVIEW-GAPS-3 CR-02)",
-    ),
+    tests: [
+      ...refs(
+        OFFLINE_JOINS,
+        "a join called while a leave is publishing, the newest prompt answered first: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)",
+        "a join called while a leave is publishing, both prompts answered in one tick: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)",
+        "a leave called while a first join is publishing, the newest prompt answered first: the motions and the list take effect in call order and agree (D-34, 01-REVIEW-GAPS-3 CR-02)",
+        "after a join raced a leave, a later leave() and a later join still publish their motion and agree (D-34, 01-REVIEW-GAPS-3 CR-02)",
+      ),
+    ],
   },
   {
     id: "FND-01.app-work-bound-to-lifecycle",
@@ -689,18 +701,20 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       "App work called in one client lifecycle never takes effect in a later lifecycle: a join, leave or create still queued when stop() or dispose() runs rejects at once with ConcordClientNotStartedError or ConcordClientDisposedError, even behind a signer prompt that never settles, and never blocks or queues on the next lifecycle's calls; a call already in progress settles when its own pending signer or relay step does, possibly with the engine's error, and records, tombstones, saves and prompts nothing after a restart, while a change it recorded before stop() stays and the next start() saves it (D-30, D-32, D-34, 01-REVIEW-GAPS-4 CR-02, 01-REVIEW-GAPS-5 WR-01, WR-02).",
     phase: 1,
     status: "covered",
-    tests: refs(
-      OFFLINE,
-      "after a Leave prompt that is never answered, stop() and start() let the same community's join and leave run (D-30, D-34, 01-REVIEW-GAPS-4 CR-02)",
-      "a join queued behind a Leave prompt that is never answered rejects with ConcordClientDisposedError as soon as dispose() runs (D-32, D-34, 01-REVIEW-GAPS-4 CR-02)",
-      "a leave() called before stop() and queued behind a slow join rejects with ConcordClientNotStartedError and publishes nothing after the restart (D-30, D-34, 01-REVIEW-GAPS-4 CR-02)",
-      "a join whose list mutation waits behind a slow mirror write when stop() and start() run rejects with ConcordClientNotStartedError and records nothing in the next lifecycle (D-30, D-34, 01-REVIEW-GAPS-4 audit)",
-      "a leave whose list mutation waits behind a slow mirror write when stop() and start() run rejects with ConcordClientNotStartedError and tombstones nothing in the next lifecycle (D-30, D-34, 01-REVIEW-GAPS-4 audit)",
-      "a leave whose own mirror write spans stop() and start() rejects with ConcordClientNotStartedError and the next lifecycle saves its tombstone (D-30, D-34, 01-REVIEW-GAPS-4 audit, 01-REVIEW-GAPS-5 WR-03)",
-      "a joinByLink() whose bundle fetch spans stop() and start() rejects with ConcordClientNotStartedError and joins nothing (D-30, 01-REVIEW-GAPS-4 audit)",
-      "a createNewCommunity() whose genesis spans stop() and start() rejects with ConcordClientNotStartedError and creates nothing (D-30, 01-REVIEW-GAPS-4 audit)",
-      "a joinByLink() whose bundle fetch spans stop() and start() rejects with ConcordClientNotStartedError at once, even behind a next-lifecycle leave of that community that never settles (D-30, 01-REVIEW-GAPS-5 WR-01)",
-    ),
+    tests: [
+      ...refs(
+        OFFLINE_JOINS,
+        "after a Leave prompt that is never answered, stop() and start() let the same community's join and leave run (D-30, D-34, 01-REVIEW-GAPS-4 CR-02)",
+        "a join queued behind a Leave prompt that is never answered rejects with ConcordClientDisposedError as soon as dispose() runs (D-32, D-34, 01-REVIEW-GAPS-4 CR-02)",
+        "a leave() called before stop() and queued behind a slow join rejects with ConcordClientNotStartedError and publishes nothing after the restart (D-30, D-34, 01-REVIEW-GAPS-4 CR-02)",
+        "a join whose list mutation waits behind a slow mirror write when stop() and start() run rejects with ConcordClientNotStartedError and records nothing in the next lifecycle (D-30, D-34, 01-REVIEW-GAPS-4 audit)",
+        "a leave whose list mutation waits behind a slow mirror write when stop() and start() run rejects with ConcordClientNotStartedError and tombstones nothing in the next lifecycle (D-30, D-34, 01-REVIEW-GAPS-4 audit)",
+        "a leave whose own mirror write spans stop() and start() rejects with ConcordClientNotStartedError and the next lifecycle saves its tombstone (D-30, D-34, 01-REVIEW-GAPS-4 audit, 01-REVIEW-GAPS-5 WR-03)",
+        "a joinByLink() whose bundle fetch spans stop() and start() rejects with ConcordClientNotStartedError and joins nothing (D-30, 01-REVIEW-GAPS-4 audit)",
+        "a createNewCommunity() whose genesis spans stop() and start() rejects with ConcordClientNotStartedError and creates nothing (D-30, 01-REVIEW-GAPS-4 audit)",
+        "a joinByLink() whose bundle fetch spans stop() and start() rejects with ConcordClientNotStartedError at once, even behind a next-lifecycle leave of that community that never settles (D-30, 01-REVIEW-GAPS-5 WR-01)",
+      ),
+    ],
   },
   // Phase 2: pin lifecycle (PIN-01..PIN-11, DEC-01, DEC-02).
   {

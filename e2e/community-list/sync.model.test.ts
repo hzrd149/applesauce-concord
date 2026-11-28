@@ -23,7 +23,7 @@ import { ModelHarnessError, modelUserSigner, runModel } from "@/client/community
 
 /**
  * Seeds per auto-save mode, sized for a fast default suite. Every seed that ever found a bug is pinned as its own
- * regression in e2e/community-list/offline.test.ts; raise this locally for a wider sweep after changing the lane.
+ * regression in e2e/community-list/lane-regressions.test.ts; raise this locally for a wider sweep after changing the lane.
  */
 const MODEL_SEEDS_PER_MODE = 25;
 /** Ops per generated run (floor 10). */
