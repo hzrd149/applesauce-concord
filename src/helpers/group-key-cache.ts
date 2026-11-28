@@ -42,7 +42,7 @@ export interface GroupKeyCache {
 }
 
 /** Default number of keys held by {@link createGroupKeyCache}. */
-export const GROUP_KEY_CACHE_CAPACITY = 4096;
+export const GROUP_KEY_CACHE_CAPACITY = 32768;
 
 /** Creates an in-memory group key cache that evicts the least recently used key beyond `capacity`. */
 export function createGroupKeyCache(capacity: number = GROUP_KEY_CACHE_CAPACITY): GroupKeyCache {

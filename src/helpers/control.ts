@@ -1470,6 +1470,7 @@ function foldControlMode(
     }
     return head;
   };
+  let controlAddress: string | undefined;
   for (const component of dependencyComponents(graph)) {
     const internal = new Set(component);
     for (const key of component) {
@@ -1522,7 +1523,7 @@ function foldControlMode(
       if (node.candidates[0].writers) {
         const entries = node.candidates.filter((c) => c.writers);
         const channel = entries[0].writers!.channelId;
-        const address = controlKeyFor(material).pk;
+        const address = controlAddress ??= controlKeyFor(material).pk;
         const ledger = foldWritersLedger(entries.map((c) => c.writers!), {
           nowMs,
           authorize: (edition) => eligible.some((entry) => entry.writers === edition),

@@ -742,6 +742,22 @@ export function rollForward(
   control?: { control_pk: string; control_root?: string },
   retiredAt?: number,
 ): ConcordKeys {
+  return deriveConcordKeys(
+    rollForwardMaterial(keys, newRoot, newEpoch, refounder, control, retiredAt),
+    channels,
+    keys,
+  );
+}
+
+/** Prepare the next material before deriving routes, including any held attribution. */
+function rollForwardMaterial(
+  keys: ConcordKeys,
+  newRoot: Uint8Array,
+  newEpoch: number,
+  refounder: string,
+  control?: { control_pk: string; control_root?: string },
+  retiredAt?: number,
+): JoinMaterial {
   const priorRoots = Array.isArray(keys.material.held_roots) ? keys.material.held_roots : [];
   const { control_pk: _priorPk, control_root: _priorRoot, ...priorMaterial } = keys.material;
   const material: JoinMaterial = {
@@ -777,7 +793,7 @@ export function rollForward(
       ...priorRoots,
     ],
   };
-  return deriveConcordKeys(material, channels, keys);
+  return material;
 }
 
 /** The wraps a Refounding must publish, plus the rolled-forward key state. */
@@ -1266,12 +1282,11 @@ export async function readRekey(
       candidate.key !== bytesToHex(scoped.newKey) ||
       candidate.control_pk !== (scoped.base?.control_pk ? bytesToHex(scoped.base.control_pk) : undefined)
     );
-    let next = rollForward(
+    let material = rollForwardMaterial(
       withEvidence(losing),
       scoped.newKey,
       scoped.epoch,
       scoped.rotator,
-      channels,
       scoped.base?.control_pk
         ? {
           control_pk: bytesToHex(scoped.base.control_pk),
@@ -1281,21 +1296,17 @@ export async function readRekey(
       scoped.publishedAt,
     );
     if (
-      heldNext && sameIdentity(heldNext) && heldNext.community_root === next.material.community_root &&
-      heldNext.control_pk === next.material.control_pk
+      heldNext && sameIdentity(heldNext) && heldNext.community_root === material.community_root &&
+      heldNext.control_pk === material.control_pk
     ) {
       // Matching enrichment preserves the held epoch's original attribution,
       // including absence on pre-field history, rather than inventing a minter.
-      const { refounder: _selectedActor, ...material } = next.material;
-      next = deriveConcordKeys(
-        { ...material, ...(heldNext.refounder !== undefined ? { refounder: heldNext.refounder } : {}) },
-        channels,
-        keys,
-      );
+      const { refounder: _selectedActor, ...rest } = material;
+      material = { ...rest, ...(heldNext.refounder !== undefined ? { refounder: heldNext.refounder } : {}) };
     }
     return {
       kind: "adopt",
-      next,
+      next: deriveConcordKeys(material, channels, keys),
       rotator: scoped.rotator,
       epoch: scoped.epoch,
       ...(scoped.diagnostics ? { diagnostics: scoped.diagnostics } : {}),

@@ -4,6 +4,11 @@
 
 ### Breaking Changes
 
+- Message and plane publication actions now await relay settlement and reject with `ConcordPublicationError` identifying
+  the originating rumor and wrap, while local echo remains immediate.
+- Explicit expiration purges, failed invite creation, dismissal persistence and non-durable unbans now reject to their
+  callers instead of reporting success after a failure.
+
 - Client `communities$`, `phase$`, `directInvites$` and `communityListDirty$`, community `phase$`, `epoch$`, `error$`
   and `syncCoverage$`, private-channel `phase$` and `epoch$`, and `ConcordInviteManager` `event$`, `entries$`, `live$`,
   `revoked$` and `dirty$` are now read-only `ValueStream`s (an `Observable` with `.value`) instead of
@@ -34,6 +39,10 @@
   unused `onRemoved` option is gone (watch `phase$` for `"removed"`).
 
 ### Added
+
+- Observe current ingestion and expiration failures on communities and account-owned deletion barriers through
+  `ingestionStatus$`, `expirationStatus$` and `cleanupStatus$`.
+- Community List status now distinguishes local persistence, restoration and publication failures from relay knowledge.
 
 - Derived plane keys are now cached process-wide, and `@applesauce/concord/helpers` exports `setGroupKeyCache()`,
   `createGroupKeyCache()` and `setGroupKeyDeriver()` so apps can resize, persist or disable that cache or plug in a
@@ -73,6 +82,8 @@
 
 ### Changed
 
+- The shared plane-key cache now holds 32,768 keys by default to reduce repeated derivation across communities and
+  epochs.
 - Deriving plane keys is about four times faster, which shortens fresh and warm client startup.
 - Community synchronization starts from accepted current keys and resolves required older control evidence without
   waiting for guestbook or message backfill, keeping current reads independent of gaps in older held keys.
@@ -90,6 +101,8 @@
 
 ### Fixed
 
+- Root rotation skips Guestbook-only evidence updates, and rekey reads and Control folds avoid redundant key resolution,
+  reducing background CPU use.
 - `syncEpoch()` and `syncEpochs()` route channel messages incrementally instead of collecting an entire channel read,
   and invite lookups retain only the newest authenticated editions.
 - Community List reads process fragments as they arrive, and private-channel capability recovery replays stored

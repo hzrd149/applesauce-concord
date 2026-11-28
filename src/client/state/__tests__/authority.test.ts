@@ -20,7 +20,7 @@ import {
   historyEnvelopeSource,
   readEnvelopeSource,
 } from "@/client/sync/history-evidence.ts";
-import { Authority, type ConcordCommunityView } from "@/client/state/authority.ts";
+import { Authority, type AuthorityEvidenceChange, type ConcordCommunityView } from "@/client/state/authority.ts";
 import { controlRecords } from "@/client/state/authority-evidence.ts";
 import {
   authorizesMembershipKick,
@@ -132,6 +132,49 @@ async function setup() {
 }
 
 describe("Authority", () => {
+  it("tags Guestbook-only notifications without hiding hydration recovery or late Control evidence", async () => {
+    const f = await setup();
+    const changes: AuthorityEvidenceChange[] = [];
+    const binding = f.authority.evidence$.subscribe((change) => changes.push(change));
+    try {
+      f.start();
+      f.ready("control", f.envelopes);
+      f.ready(CORRECTION_CONTROL_PARTITION);
+      f.ready("guestbook@0");
+      expect(changes.at(-1)?.control).toBe(true);
+      changes.length = 0;
+
+      // Guestbook consumers still receive their invalidations, even with unchanged membership.
+      f.ready("guestbook@0");
+      f.emit("guestbook@0", { rows: [], hydration: { status: "provisional", covers: 1 } });
+      expect(changes).toEqual([{ control: false }, { control: false }]);
+      f.provisional("guestbook@0");
+      expect(changes.at(-1)?.control).toBe(true);
+      expect(f.authority.hydrated).toBe(false);
+      f.ready("guestbook@0");
+      expect(changes.at(-1)?.control).toBe(true);
+      expect(f.authority.hydrated).toBe(true);
+
+      // Coverage-only Control progress, removal and a late replacement remain decision triggers.
+      changes.length = 0;
+      f.emit("control", { rows: f.envelopes, hydration: { status: "provisional", covers: 1 } });
+      f.ready("control");
+      expect(f.authority.current.state.metadata).toBeUndefined();
+      f.ready("control", f.envelopes);
+      expect(f.authority.current.state.metadata?.name).toBe("Current");
+      f.committed$.next(f.snapshot({ ...f.material, relays: ["wss://new"] }, 1));
+      expect(changes.length).toBeGreaterThanOrEqual(4);
+      expect(changes.every((change) => change.control)).toBe(true);
+      const count = changes.length;
+      f.authority.dispose();
+      f.ready("control");
+      expect(changes).toHaveLength(count);
+    } finally {
+      binding.unsubscribe();
+      f.dispose();
+    }
+  });
+
   it("switches only the changed Guestbook scope and never mixes material, routes or hydration", async () => {
     const f = await setup();
     const views: ConcordCommunityView[] = [];

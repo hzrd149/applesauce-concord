@@ -42,6 +42,12 @@ export type { ConcordCommunityView } from "../runtime/community-runtime.ts";
 /** Read-only observable with synchronous access to the same folded state. */
 export type AuthorityStateStream = ValueStream<CommunityState>;
 
+/** Evidence invalidation, with the boundary needed by Control-only consumers. */
+export interface AuthorityEvidenceChange {
+  /** Control changed, material switched, or combined hydration crossed its readiness boundary. */
+  control: boolean;
+}
+
 /** Bind the committed material ledger and bounded authority models. */
 interface AuthorityOptions<S> {
   committed$: Observable<MaterialSnapshot<S>>;
@@ -83,7 +89,7 @@ export class Authority {
   private readonly storageReady = new BehaviorSubject(false);
   private readonly authorityReady = new BehaviorSubject(false);
   private readonly membershipChanges = new Subject<MembershipProjectionView>();
-  private readonly evidenceChanges = new Subject<void>();
+  private readonly evidenceChanges = new Subject<AuthorityEvidenceChange>();
   private readonly verificationChanges = new Subject<ControlVerification | undefined>();
   private readonly refreshes = new Subject<void>();
   private readonly work = new Subscription();
@@ -99,7 +105,7 @@ export class Authority {
   readonly hydration$: Observable<boolean> = this.storageReady.asObservable();
   readonly authority$: Observable<boolean> = this.authorityReady.asObservable();
   readonly membership$: Observable<MembershipProjectionView> = this.membershipChanges.asObservable();
-  readonly evidence$: Observable<void> = this.evidenceChanges.asObservable();
+  readonly evidence$: Observable<AuthorityEvidenceChange> = this.evidenceChanges.asObservable();
   readonly verification$: Observable<ControlVerification | undefined> = this.verificationChanges.asObservable();
 
   constructor(initial: MaterialSnapshot<unknown>) {
@@ -219,6 +225,7 @@ export class Authority {
         // A durable re-read after an own write settles keeps the completed read; new non-durable evidence does not.
         const bookReady = isSettledHydration(rows.hydration);
         const ready = isSettledHydration(control.hydration) && bookReady;
+        const controlEvidenceChanged = controlChanged || switched || ready !== this.hydrated;
         const staged = switched ? options.stagedState?.(snapshot) : undefined;
         if (staged?.controlVerification) {
           stagedVerification = {
@@ -303,7 +310,7 @@ export class Authority {
         if (this.stopped) return;
         if (ready && !this.hydrated) this.setHydrated(true);
         if (membershipChanged) this.membershipChanges.next(members);
-        if (evidenceChanged && !this.stopped) this.evidenceChanges.next();
+        if (evidenceChanged && !this.stopped) this.evidenceChanges.next({ control: controlEvidenceChanged });
       }),
     );
   }

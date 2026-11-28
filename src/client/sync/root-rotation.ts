@@ -25,6 +25,7 @@ import {
 import type { EnvelopeChange } from "../storage/envelopes/database.ts";
 import type { RotationDiagnostic } from "../runtime/rotation-diagnostic.ts";
 import type { CommunityRuntime } from "../runtime/community-runtime.ts";
+import type { AuthorityEvidenceChange } from "../state/authority.ts";
 import { sharedSyncScheduler } from "./budget.ts";
 import { acceptedPredecessor } from "./capabilities.ts";
 import { type HistoryProofEvidence, sameHistoryAuthority } from "./history-proof.ts";
@@ -127,8 +128,8 @@ export interface RootRotationSources {
   routedRekeys$: Observable<Pick<DecodedEvent, "wrapAuthor">>;
   /** Historical read progress. */
   historyChanges$: Observable<unknown>;
-  /** Control evidence arrivals. */
-  controlEvidence$: Observable<unknown>;
+  /** Control evidence arrivals; tagged authority notifications distinguish Guestbook-only updates. */
+  controlEvidence$: Observable<AuthorityEvidenceChange | void>;
   /** Current sync's startup authority settlement. */
   authoritative$: Observable<boolean>;
   active: () => boolean;
@@ -156,7 +157,9 @@ export function rootRotationInputs(
       ),
       sources.routedRekeys$.pipe(filter((rekey) => live() || sources.predecessors().has(rekey.wrapAuthor ?? ""))),
       sources.historyChanges$,
-      sources.controlEvidence$.pipe(filter(() => active() && sources.hydrated())),
+      sources.controlEvidence$.pipe(
+        filter((change) => (change === undefined || change.control) && active() && sources.hydrated()),
+      ),
       sources.authoritative$.pipe(filter(Boolean)),
     ).pipe(takeUntil(until$)),
   };

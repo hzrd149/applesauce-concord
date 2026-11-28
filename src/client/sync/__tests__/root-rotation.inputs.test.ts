@@ -7,6 +7,7 @@ import { foldControl } from "@/helpers/control.ts";
 import { deriveConcordKeys } from "@/helpers/keys.ts";
 import { rotationReads } from "@/client/__tests__/test-utils.ts";
 import type { EnvelopeChange } from "@/client/storage/envelopes/database.ts";
+import type { AuthorityEvidenceChange } from "@/client/state/authority.ts";
 import { RootRotation, rootRotationInputs, type RootRotationView } from "@/client/sync/root-rotation.ts";
 
 function sources() {
@@ -17,7 +18,7 @@ function sources() {
     envelopeChanges$: new Subject<Pick<EnvelopeChange, "partition" | "evidenceChanged">>(),
     routedRekeys$: new Subject<{ wrapAuthor?: string }>(),
     historyChanges$: new Subject<void>(),
-    controlEvidence$: new Subject<void>(),
+    controlEvidence$: new Subject<AuthorityEvidenceChange | void>(),
     authoritative$: new Subject<boolean>(),
     until$: new Subject<void>(),
   };
@@ -35,6 +36,24 @@ function sources() {
 }
 
 describe("rootRotationInputs", () => {
+  it("ignores tagged Guestbook-only updates but resumes on combined hydration recovery", () => {
+    const { flags, subjects, counts } = sources();
+    subjects.controlEvidence$.next({ control: false });
+    subjects.controlEvidence$.next({ control: false });
+    expect(counts.evidence).toBe(0);
+    subjects.controlEvidence$.next({ control: true });
+    expect(counts.evidence).toBe(1);
+    flags.hydrated = false;
+    subjects.controlEvidence$.next({ control: true });
+    expect(counts.evidence).toBe(1);
+    flags.hydrated = true;
+    subjects.controlEvidence$.next({ control: true });
+    expect(counts.evidence).toBe(2);
+    subjects.until$.next();
+    subjects.controlEvidence$.next({ control: true });
+    expect(counts.evidence).toBe(2);
+  });
+
   it("re-evaluates on each former trigger and only under its former condition", () => {
     const { flags, predecessors, subjects, counts } = sources();
     // Changed retained rekey evidence.

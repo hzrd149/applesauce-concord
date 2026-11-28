@@ -48,11 +48,13 @@ decrypted remote list to identify unpublished changes.
 ## Caching plane keys
 
 Every plane address and its encryption key is derived from a community root with secp256k1 math, which is the most
-expensive thing the library does. Derived keys are kept in a process-wide cache (4096 keys by default) that every
-community and client shares. Apps can swap it from `@applesauce/concord/helpers`:
+expensive thing the library does. Derived keys are kept in a process-wide cache (32,768 keys by default) that every
+community and client shares. Public channels share the community root but each channel and root epoch uses a separate
+derived key, so size the cache for the channels and epochs held across all communities. Apps can swap it from
+`@applesauce/concord/helpers`:
 
 ```ts
-setGroupKeyCache(createGroupKeyCache(20_000)); // larger in-memory cache
+setGroupKeyCache(createGroupKeyCache(65_536)); // larger in-memory cache
 setGroupKeyCache(myPersistentCache); // { get, set, clear }: preload entries, write behind
 setGroupKeyCache(null); // derive every time
 setGroupKeyDeriver(wasmGroupKey); // bring your own secp256k1; must match deriveGroupKeyDefault
@@ -271,11 +273,17 @@ Cleanup is recorded before erasure and resumes on account startup even if the co
 `client.retryStorageCleanup()` retries failed work. Rejoining waits for cleanup to finish and gets a fresh generation;
 an old channel handle cannot write into it.
 
+Observe `client.cleanupStatus$` for current fenced scopes, including removed communities; a completed retry can still
+leave failed scopes listed. Live admission failures belong to `community.ingestionStatus$`, not deletion cleanup.
+
 ### Expired messages
 
 `community.purgeExpiredMessages()` removes expired messages from the stores of every channel the community still lists,
 and from the cached wraps it can still decrypt. See [Messaging](./messaging) for disappearing messages and scheduled
 purges.
+
+`community.expirationStatus$` tracks the current sweep separately from sync; an explicit purge rejects if any partition
+fails, and a later successful full sweep clears that failure.
 
 What your app must sweep itself:
 

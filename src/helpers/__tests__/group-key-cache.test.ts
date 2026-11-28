@@ -80,6 +80,38 @@ describe("group key cache", () => {
     expect(groupKeyCacheId(base)).not.toContain(bytesToHex(SECRET));
   });
 
+  it("keeps 10 communities with 100 channels across 5 epochs warm at production capacity", () => {
+    // Explicitly replace the preload's unbounded cache with the production default.
+    setGroupKeyCache(createGroupKeyCache());
+    setGroupKeyDeriver((input) => {
+      calls.push(input);
+      return { sk: input.secret.slice(), pk: groupKeyCacheId(input), convKey: input.id.slice() };
+    });
+    const workload = () => {
+      const addresses: string[] = [];
+      for (let community = 1; community <= 10; community++) {
+        const cid = new Uint8Array(32).fill(community);
+        for (let epoch = 0; epoch < 5; epoch++) {
+          const root = new Uint8Array(32).fill(community * 5 + epoch);
+          for (const label of ["concord/control", "concord/control-signer", "concord/guestbook"]) {
+            addresses.push(groupKey(label, root, cid, epoch).pk);
+          }
+          for (let channel = 1; channel <= 100; channel++) {
+            const id = new Uint8Array(32).fill(channel);
+            addresses.push(groupKey("concord/channel", root, id, epoch).pk);
+          }
+        }
+      }
+      return addresses;
+    };
+    const cold = workload();
+    expect(calls).toHaveLength(5150);
+    expect(new Set(cold).size).toBe(5150);
+    expect(workload()).toEqual(cold);
+    expect(workload()).toEqual(cold);
+    expect(calls).toHaveLength(5150);
+  });
+
   it("evicts the least recently used key beyond capacity", () => {
     setGroupKeyCache(createGroupKeyCache(2));
     groupKey("l", SECRET, ID, 0);
