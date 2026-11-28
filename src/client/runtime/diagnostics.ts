@@ -1,6 +1,7 @@
 import { type Observable, Subject } from "rxjs";
 import type { Debugger } from "applesauce-core";
 import type { DutyReport } from "./lifecycle.ts";
+import type { PendingRefoundingRefusal } from "../administration/refounding.ts";
 
 /**
  * The stable stage labels a {@link ConcordDiagnostic} can carry, one per background failure site. Stages are stable
@@ -59,7 +60,6 @@ export interface ConcordDiagnosticBase {
  * `blocked` (the record was marked blocked), `other-epoch` (it belongs to another epoch) or `preparation-changed` (the
  * Control state it was prepared against has changed since).
  */
-export type PendingRefoundingRefusal = "blocked" | "other-epoch" | "preparation-changed";
 
 /**
  * A typed background failure reported on `ConcordClient.diagnostics$` and `ConcordCommunity.diagnostics$`, instead of

@@ -32,7 +32,7 @@ import {
   ListRelayPublishError,
 } from "@/client/community-list/read.ts";
 import { ConcordCommunityListSync } from "@/client/community-list/sync.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
+import { DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
 import { DutyScope } from "@/client/runtime/lifecycle.ts";
 import { valueStream } from "@/client/runtime/value-stream.ts";
 import { fakeRelayPool, Gate, gatedSigner, ManualClock, type SignerGates } from "@/client/__tests__/test-utils.ts";
@@ -84,9 +84,8 @@ async function fixture(
     if (attempts.refuse) throw new ListRelayPublishError("No relay accepted the Community List fragment", true);
     published.push(event);
   }, { requireCompletedRead: true });
-  const diagnostics: ConcordDiagnostic[] = [];
   const log = logger.extend("lane-test");
-  const sink = new DiagnosticsSink(log, (diagnostic) => diagnostics.push(diagnostic));
+  const sink = new DiagnosticsSink(log);
   const clock = new ManualClock();
   const duties = new DutyScope({ clock, report: (report) => sink.reportDuty(report) });
   const state = {
@@ -181,7 +180,6 @@ async function fixture(
     published,
     attempts,
     sync,
-    diagnostics,
     clock,
     duties,
     state,
@@ -605,6 +603,8 @@ describe("CommunityListLane (D-31)", () => {
       const lane = f.lane();
       lane.requestRead();
       expect(f.duties.pending).toBe(1);
+      expect(dutyKeys(f)[0]).toMatch(/^community-list-read:\d+:\d+:wss:\/\/fake$/);
+      expect(dutyKeys(f)[0]).not.toContain(entry(7).community_id);
       for (const ms of [6_000, 6_000, 11_000, 60_000]) {
         f.clock.tick(ms);
         await f.duties.idle();
@@ -612,10 +612,7 @@ describe("CommunityListLane (D-31)", () => {
         await f.duties.idle();
       }
       expect(reads).toBe(COMMUNITY_LIST_READ_RETRY.maxAttempts);
-      const exhausted = f.diagnostics.filter((d) => d.stage === "duty-exhausted");
-      expect(exhausted).toHaveLength(1);
-      expect(exhausted[0].key).toMatch(/^community-list-read:\d+:\d+:wss:\/\/fake$/);
-      expect(exhausted[0].key).not.toContain(entry(7).community_id);
+      expect(f.sync.status.readError).toBeInstanceOf(Error);
       expect(f.duties.pending).toBe(0);
     } finally {
       await f.teardown();
@@ -632,8 +629,8 @@ describe("CommunityListLane (D-31)", () => {
       await lane.save();
       expect(f.calls.filter((call) => call === "flagHeld")).toHaveLength(1);
       await lane.save();
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-write-blocked")).toHaveLength(1);
       expect(f.sync.status).toEqual({ knowledge: "unknown", pending: true });
+      expect(f.sync.status.publicationError).toBeUndefined();
 
       // Retired: a newer document arrives while the save is parked in signing.
       expect((await lane.read()).recorded).toBe(true);
@@ -652,7 +649,7 @@ describe("CommunityListLane (D-31)", () => {
       expect(f.published).toHaveLength(1);
       expect(await documentOf(f, f.published[0])).toEqual([entry(1).community_id, entry(2).community_id]);
       expect(signEvent.calls).toHaveLength(2);
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-save")).toHaveLength(0);
+      expect(f.sync.status.publicationError).toBeUndefined();
     } finally {
       await f.teardown();
     }
@@ -837,7 +834,7 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
         [entry(1).community_id, entry(2).community_id].sort(),
       );
       expect(f.duties.pending).toBe(0);
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-repair")).toHaveLength(0);
+      expect(f.sync.status.repairError).toBeUndefined();
     } finally {
       await f.teardown();
     }
@@ -853,10 +850,11 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await run(f, [60_000]);
       expect(f.published).toHaveLength(0);
       expect(f.duties.pending).toBe(0);
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-residue")).toHaveLength(1);
+      expect(f.sync.fragments.residue).toBe(true);
       await lane.unlock(); // the same held state is not reported again
       await settle();
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-residue")).toHaveLength(1);
+      expect(f.sync.fragments.residue).toBe(true);
+      expect(f.duties.pending).toBe(0);
 
       await lane.save({ explicit: true });
       expect(f.duties.pending).toBe(1);
@@ -877,7 +875,7 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await settle();
       expect(locked.sync.locked).toBe(true);
       expect(locked.duties.pending).toBe(0);
-      expect(locked.diagnostics.filter((d) => d.stage === "community-list-residue")).toHaveLength(0);
+      expect(locked.published).toHaveLength(0);
     } finally {
       await locked.teardown();
     }
@@ -890,7 +888,7 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await settle();
       expect(partial.sync.status.knowledge).toBe("partial");
       expect(partial.duties.pending).toBe(0);
-      expect(partial.diagnostics.filter((d) => d.stage === "community-list-residue")).toHaveLength(0);
+      expect(partial.published).toHaveLength(0);
     } finally {
       await partial.teardown();
     }
@@ -908,10 +906,8 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await run(f, [3_500, 6_000, 11_000, 60_000, 60_000]);
       // One publication attempt per duty attempt: the first fragment of the first stage is refused.
       expect(f.attempts.publish).toBe(COMMUNITY_LIST_REPAIR_RETRY.maxAttempts);
-      const exhausted = f.diagnostics.filter((d) => d.stage === "duty-exhausted");
-      expect(exhausted).toHaveLength(1);
-      expect(exhausted[0].duty).toBe("community-list-repair");
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-repair").length).toBeGreaterThan(0);
+      expect(f.sync.status.repairError).toBeInstanceOf(ListRelayPublishError);
+      const failure = f.sync.status.repairError;
       expect(f.duties.pending).toBe(0);
       // The same held state, a later unlock and a non-explicit save stay quiet.
       await lane.unlock();
@@ -920,6 +916,7 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await run(f, [60_000]);
       expect(f.attempts.publish).toBe(COMMUNITY_LIST_REPAIR_RETRY.maxAttempts);
       expect(f.duties.pending).toBe(0);
+      expect(f.sync.status.repairError).toBe(failure);
     } finally {
       await f.teardown();
     }
@@ -935,14 +932,13 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await settle();
       f.clock.tick(3_500);
       const parked = await signEvent.next();
-      parked.fail(new Error("user declined"));
+      const declined = new Error("user declined");
+      parked.fail(declined);
       await f.duties.idle();
       await settle();
       await run(f, [60_000, 60_000]);
       expect(signEvent.calls).toHaveLength(1);
-      const reports = f.diagnostics.filter((d) => d.stage === "community-list-repair");
-      expect(reports).toHaveLength(1);
-      expect(f.diagnostics.filter((d) => d.stage === "duty-exhausted")).toHaveLength(0);
+      expect(f.sync.status.repairError).toBe(declined);
       expect(f.published).toHaveLength(0);
       expect(f.duties.pending).toBe(0);
     } finally {

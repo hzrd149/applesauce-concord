@@ -403,10 +403,6 @@ describe("Community List sync API on the lane (D-35)", () => {
     const h = harness();
     try {
       const client = h.client(signer, net.pool, storage, { eventStore: store, autoUnlock: false });
-      const residue: unknown[] = [];
-      client.diagnostics$.subscribe((diagnostic) => {
-        if (diagnostic.stage === "community-list-residue") residue.push(diagnostic);
-      });
       await client.start();
       await settle();
       await client.unlockCommunityListFragments();
@@ -464,7 +460,7 @@ describe("Community List sync API on the lane (D-35)", () => {
       expect(await liveIds(real, relayState())).not.toContain(b.community_id);
       expect(client.memberships().locked).toBe(false);
       expect(client.communityListSync.fragments.dormantResidue).toEqual([1]);
-      expect(residue.length).toBeGreaterThan(0);
+      expect(client.communityListSync.fragments.residue).toBe(true);
       // The next explicit save repairs it: the repack merges the dormant copy before emptying it (D-19, D-20).
       const published = listPublishes(net.published).length;
       await client.saveCommunityList();

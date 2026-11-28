@@ -15,10 +15,9 @@ import {
 } from "../../helpers/permissions.ts";
 import { groupRotations, type ParsedRekey, parseRekeyResult } from "../../helpers/rekey.ts";
 import { type ChannelKey, type CommunityState, type JoinMaterial, PERM, VSK } from "../../types.ts";
-import { reportUnacknowledgedPublish, requirePublishAck } from "../runtime/required-publish.ts";
+import { requirePublishAck } from "../runtime/required-publish.ts";
 import { type ActionAuthority, sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
-import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import { explicitAncestors } from "../sync/historical.ts";
@@ -27,6 +26,7 @@ import { syncAuthorBatch, type SyncBatch } from "../sync/sync-batch.ts";
 import type { SyncRead } from "../sync/context.ts";
 
 interface ConversionEvidence {
+  evidenceRecoveryKey?: string;
   persistEvidence(): Promise<void>;
   install(): void;
 }
@@ -48,7 +48,6 @@ interface ChannelAdministrationOptions<S> {
     ): Promise<void>;
   };
   publisher: Pick<Publisher, "sendUnchanged">;
-  diagnostics: Pick<DiagnosticsSink, "report">;
   transport(): string[];
   disposed$: Observable<unknown>;
   channelKeys: {
@@ -61,7 +60,12 @@ interface ChannelAdministrationOptions<S> {
   proposeMaterial(
     initial: JoinMaterial,
     reconcile: (held: JoinMaterial) => JoinMaterial | undefined,
-    proof: { validate(held: JoinMaterial): boolean; persistEvidence?: () => Promise<void>; install?: () => void },
+    proof: {
+      validate(held: JoinMaterial): boolean;
+      persistEvidence?: () => Promise<void>;
+      evidenceRecoveryKey?: string;
+      install?: () => void;
+    },
   ): Promise<boolean>;
   /** The held community sync transport. */
   syncTransport: SyncRead;
@@ -201,6 +205,7 @@ export class ChannelAdministration<S = never> {
           return canonicalJson(held.channels.find(({ id }) => id === channelId)) === knownKey;
         },
         persistEvidence: evidence?.persistEvidence,
+        evidenceRecoveryKey: evidence?.evidenceRecoveryKey,
         install: evidence?.install,
       })
     ) throw new Error("private conversion superseded");
@@ -223,7 +228,7 @@ export class ChannelAdministration<S = never> {
 
   /** CORD-06 §2: rotate a private channel; excluded targets require strict rank. */
   async rotateChannel(channelId: string, opts: { keep: string[]; exclude?: string[] }): Promise<void> {
-    const { actor, authority, ledger, channelKeys, editions, publisher, diagnostics } = this.#o;
+    const { actor, authority, ledger, channelKeys, editions, publisher } = this.#o;
     const keep = [...opts.keep];
     const excluded = new Set(opts.exclude);
     await authority.ready();
@@ -284,14 +289,7 @@ export class ChannelAdministration<S = never> {
     for (const wrap of plan.rekeyWraps) {
       check();
       const published = publisher.sendUnchanged(relays, wrap, check);
-      if (modern) requirePublishAck("private channel rotation", await published);
-      else {
-        await reportUnacknowledgedPublish(
-          "channel-rekey-publish",
-          published,
-          (error) => diagnostics.report({ stage: "channel-rekey-publish", key: channelId, error }),
-        );
-      }
+      requirePublishAck("private channel rotation", await published);
     }
     const isSelected = () => {
       const held = selected();

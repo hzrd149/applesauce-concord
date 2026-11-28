@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
+import { firstValueFrom } from "rxjs";
 import { deferred } from "@/client/__tests__/test-utils.ts";
 import {
   AccountCleanupCoordinator,
@@ -50,6 +51,35 @@ function fixture() {
 }
 
 describe("account cleanup", () => {
+  it("retains failed absent-community scopes across repeated recovery and clears only the recovered deletion", async () => {
+    const f = fixture();
+    const failed = new Set(["first", "second"]);
+    const cause = new Error("disk unavailable");
+    const erase = f.options.database.erase;
+    f.options.database.erase = (intent) => failed.has(intent.communityId) ? Promise.reject(cause) : erase(intent);
+    const owner = new AccountCleanupCoordinator(f.options);
+    await owner.load();
+    for (const id of failed) {
+      await expect(owner.remove(await f.community(id), () => Promise.resolve("committed"))).rejects.toBe(cause);
+    }
+    await owner.recover();
+    let status = await firstValueFrom(owner.status$);
+    expect(status.operations).toHaveLength(2);
+    expect(status.operations.every(({ state, error, fenced }) => state === "failed" && error === cause && fenced)).toBe(
+      true,
+    );
+    failed.delete("first");
+    await owner.recover();
+    status = await firstValueFrom(owner.status$);
+    expect(status.operations).toHaveLength(1);
+    expect(status.operations[0]).toMatchObject({ communityId: "second", state: "failed", error: cause, fenced: true });
+    expect(owner.blocked("first")).toBe(false);
+    expect(owner.blocked("second")).toBe(true);
+    failed.clear();
+    await owner.recover();
+    expect((await firstValueFrom(owner.status$)).operations).toEqual([]);
+    owner.close();
+  });
   it("fences synchronously, persists prepare before removal, and erases only the private generation", async () => {
     const f = fixture();
     const db = f.database(f.account, "community");

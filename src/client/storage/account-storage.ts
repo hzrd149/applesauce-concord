@@ -8,8 +8,10 @@ import {
   type CleanupIntent,
   CleanupPendingError,
   type CleanupRequest,
+  type ConcordCleanupStatus,
   createAccountCleanup,
 } from "./cleanup-coordinator.ts";
+import { BehaviorSubject, type Observable } from "rxjs";
 import { CleanupRollbackJournal } from "./cleanup-rollback.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "./envelopes/database.ts";
 import type { NormalizedConcordStorage } from "./key-value/storage.ts";
@@ -49,6 +51,9 @@ export interface AccountStorageLifecycleOptions {
  * an ongoing deletion only holds back its own community's reopening.
  */
 export class AccountStorageLifecycle {
+  private readonly status = new BehaviorSubject<ConcordCleanupStatus>({ journalReady: false, operations: [] });
+  /** Account-owned current deletion state, available before any community exists. */
+  readonly status$: Observable<ConcordCleanupStatus> = this.status.asObservable();
   private owner?: AccountCleanupCoordinator;
   private journal?: CleanupRollbackJournal;
   /** Retired engines per community: a pending drain, or `undefined` once a drain failed and must be retried. */
@@ -103,6 +108,7 @@ export class AccountStorageLifecycle {
       }
     };
     owner.errors$.subscribe(({ error, intent }) => report(error, intent));
+    owner.status$.subscribe((status) => this.status.next(status));
     owner.settled$.subscribe((intent) => {
       try {
         this.options.onSettled(intent);

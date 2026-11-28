@@ -432,6 +432,70 @@ describe("ConcordEnvelopeStore", () => {
     }
   });
 
+  it("recovers a slow initial binding without rebinding and keeps concurrent startup work bounded", async () => {
+    using time = new FakeTime();
+    const release = gate();
+    const db = new MemoryEnvelopeDatabase();
+    const state = await db.communityState();
+    let bindings = 0;
+    db.communityState = async () => {
+      bindings++;
+      await release.promise;
+      return state;
+    };
+    const store = new ConcordEnvelopeStore(db, { timeoutMs: 100, maxOperations: 4, concurrency: 2 });
+    try {
+      const startup = Array.from({ length: 20 }, (_, i) => store.partition(`startup-${i}`).catch((error) => error));
+      await time.tickAsync(101);
+      const outcomes = await Promise.all(startup);
+      expect(outcomes.some(({ reason }) => reason === "capacity")).toBe(true);
+      expect(outcomes.some(({ reason }) => reason === "timeout")).toBe(true);
+      expect((await store.drain(Date.now())).status).toBe("incomplete");
+      release.open();
+      await store.drain();
+      const partition = await store.partition("channels");
+      expect((await partition.add(fixture("channels", 1))).status).toBe("durable");
+      expect(bindings).toBe(1);
+      await db.drop(state.generation);
+      await db.reopenCommunity(state.generation);
+      await expect(store.partition("channels", true)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+      expect(bindings).toBe(1);
+    } finally {
+      release.open();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+
+  it("requires a replacement owner after a rejected initial generation read", async () => {
+    const db = new MemoryEnvelopeDatabase();
+    const read = db.communityState.bind(db);
+    const failure = new Error("database open failed");
+    let attempts = 0;
+    db.communityState = () => ++attempts === 1 ? Promise.reject(failure) : read();
+    const failed = new ConcordEnvelopeStore(db);
+    try {
+      await expect(failed.partition("channels")).rejects.toBe(failure);
+      await expect(failed.partition("channels")).rejects.toBe(failure);
+      expect(attempts).toBe(1);
+      const replacement = new ConcordEnvelopeStore(db);
+      try {
+        const partition = await replacement.partition("channels");
+        expect((await partition.add(fixture("channels", 1))).status).toBe("durable");
+        expect(attempts).toBe(2);
+        await expect(failed.partition("channels")).rejects.toBe(failure);
+      } finally {
+        replacement.dispose();
+        await replacement.drain();
+      }
+    } finally {
+      failed.dispose();
+      await failed.drain();
+      await db.close();
+    }
+  });
+
   it("cannot resurrect a partition when an unknown write finishes after drop", async () => {
     const entered = gate();
     const release = gate();

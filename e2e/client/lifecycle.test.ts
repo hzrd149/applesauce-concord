@@ -26,7 +26,6 @@ import type { DutyReport, DutyScope } from "@/client/runtime/lifecycle.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { COMMUNITY_LIST_KIND } from "@/helpers/community-list.ts";
 import { INVITE_LIST_KIND } from "@/helpers/invite-list.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   decodeCommunityListFragment,
@@ -365,8 +364,6 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
     const clock = new ManualClock();
     const { client, store } = build(signer, net.pool);
     const internals = injectClock(client, clock);
-    const diagnostics: ConcordDiagnostic[] = [];
-    client.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
     try {
       const starting = client.start();
       // The import-only 13302 read runs beside the 33302 fragment read.
@@ -380,7 +377,7 @@ describe("owned duty lifecycle (FND-01, FND-05)", () => {
       await settle();
       expect(legacyReads).toBe(1);
       expect(fragmentReads).toBe(1);
-      expect(diagnostics.filter((d) => d.stage === "community-list-read")).toHaveLength(0);
+      expect(client.communityListSync.status.readError).toBeUndefined();
       expect(internals.document.duties.pending).toBe(0);
       expect(client.communityListSync.status.knowledge).toBe("unknown");
     } finally {
@@ -548,6 +545,11 @@ describe("ConcordClient after dispose() (D-32, 01-REVIEW-GAPS WR-03)", () => {
         pubkey: () => expect(typeof client.pubkey).toBe("string"),
         communityList$: async () => void await firstValueFrom(client.communityList$),
         communityListStatus$: async () => void await firstValueFrom(client.communityListStatus$),
+        directInviteStatus$: async () =>
+          void expect(await firstValueFrom(client.directInviteStatus$, { defaultValue: "completed" })).toBe(
+            "completed",
+          ),
+        cleanupStatus$: async () => void await firstValueFrom(client.cleanupStatus$),
         inviteList$: async () => void await firstValueFrom(client.inviteList$),
         memberships$: async () => void await firstValueFrom(client.memberships$),
         memberships: () => expect(client.memberships().entries).toEqual([]), // a pure read: starts no work

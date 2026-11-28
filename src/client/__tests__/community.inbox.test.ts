@@ -62,7 +62,6 @@ async function lookup(events: unknown[], fail = false, silent?: FakeTime): Promi
     protocolRelays: () => transport,
     userOnAuthRequired: undefined,
     store: { add: () => {} },
-    diagnostics: { report: () => {} },
     relay: {
       request: (relays, filters) => {
         requested = true;

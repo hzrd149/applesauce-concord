@@ -4,12 +4,7 @@ import type { PublishOptions, PublishResponse, RelayPool } from "applesauce-rela
 import type { ISigner } from "applesauce-signers";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { type ConcordKeys, planeKeyFor, wrapForTarget, type WrapTarget } from "../../helpers/keys.ts";
-import {
-  reportUnacknowledgedPublish,
-  requiredPublishError,
-  type RequiredPublishErrorFactory,
-  requirePublishAck,
-} from "./required-publish.ts";
+import { requiredPublishError, type RequiredPublishErrorFactory, requirePublishAck } from "./required-publish.ts";
 import type { RoutedChannelChat } from "../../helpers/channel-chat.ts";
 import type { StreamSigners } from "./auth.ts";
 import { getExpirationTimestamp } from "applesauce-core/helpers/expiration";
@@ -83,6 +78,24 @@ export class PublishedLocalEchoError extends Error {
   }
 }
 
+/** Failure of one signed publication, including its independently settling relay outcome. */
+export class ConcordPublicationError extends Error {
+  /** False when local echo, expiry or authority checks failed before any relay dispatch. */
+  readonly dispatched: boolean;
+  constructor(
+    readonly rumorId: string,
+    readonly wrapId: string,
+    readonly target: Readonly<WrapTarget>,
+    cause: unknown,
+    /** Resolves only on relay acceptance; remains owned after a send-first local echo failure. */
+    readonly completion: Promise<readonly PublishResponse[]> | undefined = undefined,
+  ) {
+    super("Publication failed", { cause });
+    this.name = "ConcordPublicationError";
+    this.dispatched = completion !== undefined;
+  }
+}
+
 /** Owns signing admission, the final capability check, NIP-42 selection and local echo. */
 export class Publisher {
   private closed = false;
@@ -145,6 +158,7 @@ export class Publisher {
       result.reject(new Error("community disposed during publication preparation"));
     });
     // Install ownership before invoking callbacks that could synchronously reenter publication.
+    let signed: { rumorId: string; wrapId: string } | undefined;
     const work = Promise.resolve().then(async () => {
       const assertAdmitted = () => {
         if (this.closed || timedOut) throw new Error("plane publication is no longer active");
@@ -178,6 +192,8 @@ export class Publisher {
           assertCurrent,
         },
       );
+      signed = { rumorId, wrapId: wrap.id };
+      this.preparing.delete(id);
       clearTimeout(timer);
       assertCurrent();
       this.options.signers.register([signedWith]);
@@ -211,24 +227,33 @@ export class Publisher {
         if (expiry !== undefined && expiry <= Date.now() / 1000) {
           throw new Error("channel publication expired before sending");
         }
-        const sent = reportUnacknowledgedPublish(
-          "plane-publish",
-          this.options.pool.publish(this.options.relays(), wrap, this.streamOptions(wrap)),
-          (error) => this.options.report(target.plane, error),
-        );
+        const sent = (async () => {
+          const responses = await this.options.pool.publish(this.options.relays(), wrap, this.streamOptions(wrap));
+          requirePublishAck("plane-publish", responses);
+          return responses;
+        })();
+        // The action, rather than a global diagnostic feed, owns late rejection.
+        void sent.catch(() => {});
         try {
           if (!options.ephemeral && sendFirst) await echo();
           if (target.plane === "dissolved") await this.options.terminalSettled();
+          await sent;
           result.resolve(rumorId);
         } catch (error) {
-          result.reject(error);
+          result.reject(new ConcordPublicationError(rumorId, wrap.id, { ...target }, error, sent));
         }
-        await sent;
+        await sent.catch(() => {});
         return;
       }
       if (target.plane === "dissolved") await this.options.terminalSettled();
       result.resolve(rumorId);
-    }).catch(result.reject).finally(() => {
+    }).catch((error) => {
+      result.reject(
+        signed && !options.requiredAckStage && !(error instanceof ConcordPublicationError)
+          ? new ConcordPublicationError(signed.rumorId, signed.wrapId, { ...target }, error)
+          : error,
+      );
+    }).finally(() => {
       clearTimeout(timer);
       this.preparing.delete(id);
       this.pending.delete(id);

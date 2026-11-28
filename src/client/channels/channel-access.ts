@@ -18,7 +18,6 @@ import {
   type ChannelAccessDatabase,
   channelAccessPort,
   type ChannelAccessStore,
-  conflict,
   identity,
   samePolicy,
   scope,
@@ -224,7 +223,7 @@ export class ChannelAccess {
     if (this.disposed || this.admission.size >= MAX_ADMISSIONS) return Promise.resolve("retry");
     const work = this.admitCurrent(envelope, lease, proveSelfScrub);
     this.admission.add(work);
-    void work.finally(() => this.admission.delete(work));
+    void work.then(() => this.admission.delete(work), () => this.admission.delete(work));
     return work;
   }
 
@@ -240,125 +239,120 @@ export class ChannelAccess {
       chatTooEarly(envelope, this.now())
     ) return "drop";
     const db = this.database;
-    try {
-      for (let attempt = 0; attempt < 3 && !this.disposed; attempt++) {
-        const policy = this.options.policy(id);
-        if (!policy) return await this.holdUnprojected(envelope, lease);
-        const [row] = (await db.envelopes({ wrapIds: [envelope.wrapId] }, scope(lease, id), { limit: 1 })).rows;
-        const current = () => this.isCurrent(id, policy);
-        if (!current()) continue;
-        // CORD-04 §7 (also CORD-02 §9): the separately verified author's own deletion is still evidence.
-        // Do not treat a generic kind-5, an asserted flag, or a foreign source as proof of a pin scrub.
-        const selfScrub = envelope.rumor.kind === 5 && !!proveSelfScrub && await proveSelfScrub(envelope);
-        if (!current()) continue;
-        if (!selfScrub && chatAuthorBanned(envelope, policy.judgment)) return "drop";
-        const now = this.now();
-        const sources = new Map<string, EnvelopeSource>();
-        const admissions: EnvelopeSourceAdmission[] = [];
-        let newHistory = false;
-        let eligible = false;
-        const previousSources = new Map(row?.sources.map((source) => [sourceKey(source), source]));
-        for (const incoming of envelope.sources) {
-          const key = sourceKey(incoming);
-          const old = sources.get(key);
-          if (!old || (incoming.beforeMs ?? Infinity) < (old.beforeMs ?? Infinity)) sources.set(key, incoming);
-        }
-        let changedSources = false;
-        for (const [key, incoming] of sources) {
-          const previous = previousSources.get(key);
-          const source = (previous?.beforeMs ?? Infinity) < (incoming.beforeMs ?? Infinity) ? previous! : incoming;
-          const normal = chatVerdict(envelope, source, policy, now);
-          const effectOnly = normal !== "standing" && selfScrub && policy.acceptsSource(envelope, source) &&
-            envelope.ms < (source.beforeMs ?? Infinity) && !!channelChatEvidence(envelope, source);
-          const verdict = effectOnly ? "standing" : normal;
-          // A verified tightened cutoff is retained even if it invalidates an older, less restrictive observation.
-          if (verdict === "drop" && !previous) {
-            sources.delete(key);
-            continue;
-          }
-          changedSources ||= !previous || (source.beforeMs ?? Infinity) < (previous.beforeMs ?? Infinity);
-          if (verdict === "drop") continue;
-          eligible = true;
-          const old = row && sourceAdmission(row, source);
-          if (old?.effectOnly === "pin-self-scrub") continue;
-          if (old?.disposition === "history") continue;
-          if (old?.disposition === "held" && !canPromoteHeld(old, policy, verdict)) continue;
-          const standing = verdict === "standing";
-          const silent = !!old || effectOnly;
-          newHistory ||= standing && !silent;
-          admissions.push({
-            sourceKey: sourceKey(source),
-            disposition: effectOnly ? "hidden" : standing ? "history" : "held",
-            admittedHistory: (standing && !effectOnly) || old?.admittedHistory,
-            admissionPolicy: standing ? policy.revision : old?.admissionPolicy,
-            effectOnly: effectOnly ? "pin-self-scrub" : old?.effectOnly,
-            silent,
-          });
-        }
-        if (!sources.size) return "drop";
-        const mergedKeys = new Set([...previousSources.keys(), ...sources.keys()]);
-        if (mergedKeys.size > MAX_SOURCE_ASSOCIATIONS) return "retry";
-        const put = [{ ...envelope, expiresAt: envelopeChatExpiration(envelope), sources: [...sources.values()] }];
-        let notify = newHistory && !selfScrub && !row?.projection.admittedHistory && !policy.hidden?.(envelope);
-        let expectedPartitionRevision: number | undefined;
-        if (notify && attempt < 2) {
-          const related = await db.envelopes({ rumorId: envelope.rumorId }, scope(lease, id), { limit: 2 });
-          // Re-wraps do not create unread activity. Never claim a first arrival from incomplete deduplication evidence.
-          notify = !related.cursor && !related.rows.some((other) => other.projection.admittedHistory);
-          if (notify) expectedPartitionRevision = related.revision;
-        } else notify = false;
-        const projection = projectSources(
-          row,
-          notify
-            ? admissions
-            : admissions.map((state) => state.disposition === "history" ? { ...state, silent: true } : state),
-        );
-        try {
-          const result = await db.transition(
-            {
-              put,
-              expectedPartitionRevision,
-              mark: admissions.length
-                ? [{
-                  wrapId: envelope.wrapId,
-                  projection,
-                  expectedRevision: row?.projection.judgmentRevision ?? 0,
-                  expectedSourceRevision: (row?.sourceRevision ?? 0) + Number(!!row && changedSources),
-                }]
-                : undefined,
-              nowMs: now,
-              evictionLeases: this.options.evictionLeases?.(),
-            },
-            lease,
-            current,
-          );
-          if (
-            result.status === "capacity" ||
-            result.evicted.some(({ partition, wrapId }) => partition === lease.partition && wrapId === envelope.wrapId)
-          ) return "drop";
-          this.clock.schedule(id, lease, envelope.ms);
-          this.clock.expiry(id, lease, put[0].expiresAt);
-          if (!current()) {
-            // A transaction that had already committed belongs to the old revision; the next scan treats it as
-            // existing history. Confirm this exact arrival again under the new policy before claiming retention.
-            this.refresh(id, lease);
-            continue;
-          }
-          if (!eligible) return "drop";
-          if (projection.disposition === "history") {
-            return notify ? "history" : "silent";
-          }
-          if (projection.sourceAdmissions?.some(({ effectOnly }) => effectOnly === "pin-self-scrub")) return "silent";
-          return "held";
-        } catch (error) {
-          if (!(error instanceof EnvelopeConflictError)) throw error;
-        }
+    for (let attempt = 0; attempt < 3 && !this.disposed; attempt++) {
+      const policy = this.options.policy(id);
+      if (!policy) return await this.holdUnprojected(envelope, lease);
+      const [row] = (await db.envelopes({ wrapIds: [envelope.wrapId] }, scope(lease, id), { limit: 1 })).rows;
+      const current = () => this.isCurrent(id, policy);
+      if (!current()) continue;
+      // CORD-04 §7 (also CORD-02 §9): the separately verified author's own deletion is still evidence.
+      // Do not treat a generic kind-5, an asserted flag, or a foreign source as proof of a pin scrub.
+      const selfScrub = envelope.rumor.kind === 5 && !!proveSelfScrub && await proveSelfScrub(envelope);
+      if (!current()) continue;
+      if (!selfScrub && chatAuthorBanned(envelope, policy.judgment)) return "drop";
+      const now = this.now();
+      const sources = new Map<string, EnvelopeSource>();
+      const admissions: EnvelopeSourceAdmission[] = [];
+      let newHistory = false;
+      let eligible = false;
+      const previousSources = new Map(row?.sources.map((source) => [sourceKey(source), source]));
+      for (const incoming of envelope.sources) {
+        const key = sourceKey(incoming);
+        const old = sources.get(key);
+        if (!old || (incoming.beforeMs ?? Infinity) < (old.beforeMs ?? Infinity)) sources.set(key, incoming);
       }
-      return await this.holdUnprojected(envelope, lease);
-    } catch (error) {
-      if (!conflict(error)) this.options.report?.(error);
-      return "retry";
+      let changedSources = false;
+      for (const [key, incoming] of sources) {
+        const previous = previousSources.get(key);
+        const source = (previous?.beforeMs ?? Infinity) < (incoming.beforeMs ?? Infinity) ? previous! : incoming;
+        const normal = chatVerdict(envelope, source, policy, now);
+        const effectOnly = normal !== "standing" && selfScrub && policy.acceptsSource(envelope, source) &&
+          envelope.ms < (source.beforeMs ?? Infinity) && !!channelChatEvidence(envelope, source);
+        const verdict = effectOnly ? "standing" : normal;
+        // A verified tightened cutoff is retained even if it invalidates an older, less restrictive observation.
+        if (verdict === "drop" && !previous) {
+          sources.delete(key);
+          continue;
+        }
+        changedSources ||= !previous || (source.beforeMs ?? Infinity) < (previous.beforeMs ?? Infinity);
+        if (verdict === "drop") continue;
+        eligible = true;
+        const old = row && sourceAdmission(row, source);
+        if (old?.effectOnly === "pin-self-scrub") continue;
+        if (old?.disposition === "history") continue;
+        if (old?.disposition === "held" && !canPromoteHeld(old, policy, verdict)) continue;
+        const standing = verdict === "standing";
+        const silent = !!old || effectOnly;
+        newHistory ||= standing && !silent;
+        admissions.push({
+          sourceKey: sourceKey(source),
+          disposition: effectOnly ? "hidden" : standing ? "history" : "held",
+          admittedHistory: (standing && !effectOnly) || old?.admittedHistory,
+          admissionPolicy: standing ? policy.revision : old?.admissionPolicy,
+          effectOnly: effectOnly ? "pin-self-scrub" : old?.effectOnly,
+          silent,
+        });
+      }
+      if (!sources.size) return "drop";
+      const mergedKeys = new Set([...previousSources.keys(), ...sources.keys()]);
+      if (mergedKeys.size > MAX_SOURCE_ASSOCIATIONS) return "retry";
+      const put = [{ ...envelope, expiresAt: envelopeChatExpiration(envelope), sources: [...sources.values()] }];
+      let notify = newHistory && !selfScrub && !row?.projection.admittedHistory && !policy.hidden?.(envelope);
+      let expectedPartitionRevision: number | undefined;
+      if (notify && attempt < 2) {
+        const related = await db.envelopes({ rumorId: envelope.rumorId }, scope(lease, id), { limit: 2 });
+        // Re-wraps do not create unread activity. Never claim a first arrival from incomplete deduplication evidence.
+        notify = !related.cursor && !related.rows.some((other) => other.projection.admittedHistory);
+        if (notify) expectedPartitionRevision = related.revision;
+      } else notify = false;
+      const projection = projectSources(
+        row,
+        notify
+          ? admissions
+          : admissions.map((state) => state.disposition === "history" ? { ...state, silent: true } : state),
+      );
+      try {
+        const result = await db.transition(
+          {
+            put,
+            expectedPartitionRevision,
+            mark: admissions.length
+              ? [{
+                wrapId: envelope.wrapId,
+                projection,
+                expectedRevision: row?.projection.judgmentRevision ?? 0,
+                expectedSourceRevision: (row?.sourceRevision ?? 0) + Number(!!row && changedSources),
+              }]
+              : undefined,
+            nowMs: now,
+            evictionLeases: this.options.evictionLeases?.(),
+          },
+          lease,
+          current,
+        );
+        if (
+          result.status === "capacity" ||
+          result.evicted.some(({ partition, wrapId }) => partition === lease.partition && wrapId === envelope.wrapId)
+        ) return "drop";
+        this.clock.schedule(id, lease, envelope.ms);
+        this.clock.expiry(id, lease, put[0].expiresAt);
+        if (!current()) {
+          // A transaction that had already committed belongs to the old revision; the next scan treats it as
+          // existing history. Confirm this exact arrival again under the new policy before claiming retention.
+          this.refresh(id, lease);
+          continue;
+        }
+        if (!eligible) return "drop";
+        if (projection.disposition === "history") {
+          return notify ? "history" : "silent";
+        }
+        if (projection.sourceAdmissions?.some(({ effectOnly }) => effectOnly === "pin-self-scrub")) return "silent";
+        return "held";
+      } catch (error) {
+        if (!(error instanceof EnvelopeConflictError)) throw error;
+      }
     }
+    return await this.holdUnprojected(envelope, lease);
   }
 
   /** Keep authenticated arrivals bounded while their local projection is being installed. */

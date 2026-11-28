@@ -125,7 +125,12 @@ it("rejects a known local admission failure before a non-ack publication reaches
       attempted = input;
       throw new Error("database write refused");
     };
-    await expect(f.publish()).rejects.toThrow(/not durable|refused/);
+    await expect(f.publish()).rejects.toMatchObject({
+      dispatched: false,
+      rumorId: expect.any(String),
+      wrapId: expect.any(String),
+      cause: { status: "rejected", cause: { message: "database write refused" } },
+    });
     expect(attempted).toBeDefined();
     expect(f.published).toEqual([]);
     expect(await f.db.has([attempted!.wrapId], scope)).toEqual(new Set());
@@ -151,10 +156,17 @@ for (const required of [false, true]) {
       const error = await failure;
       if (required) {
         expect(error).toBeInstanceOf(PublishedLocalEchoError);
-        expect(error).toMatchObject({ wrapId: envelope.wrapId, cause: { message: expect.stringMatching(/unknown/) } });
+        expect(error).toMatchObject({
+          wrapId: envelope.wrapId,
+          cause: { status: "unknown", reason: "timeout", phase: "dispatched" },
+        });
         expect(f.published.map((wrap) => wrap.id)).toEqual([envelope.wrapId]);
       } else {
-        expect(error).toMatchObject({ message: expect.stringMatching(/unknown/) });
+        expect(error).toMatchObject({
+          wrapId: envelope.wrapId,
+          dispatched: false,
+          cause: { status: "unknown", reason: "timeout", phase: "dispatched" },
+        });
         expect(f.published).toEqual([]);
       }
       expect(await f.db.has([envelope.wrapId], scope)).toEqual(new Set());

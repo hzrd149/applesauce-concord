@@ -28,7 +28,6 @@ import { type CommunityState, type DecodedEvent, PERM, VSK } from "../../types.t
 import { offsetEditionVersion } from "../../helpers/edition-version.ts";
 import type { EditionGuard, EditionHead } from "./edition-writer.ts";
 import { BanlistReHealError } from "./banlist-reheal.ts";
-import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
 import type { RefoundingResult } from "./refounding.ts";
 
@@ -171,8 +170,6 @@ export interface BanlistContext {
   epoch(): number;
   /** The accepted Control lineage's retained history. */
   readonly evidence: BanlistControlEvidence;
-  /** Typed background diagnostics sink. */
-  readonly diagnostics: { report(diagnostic: ConcordDiagnostic): void };
 }
 
 /** What the writer alone needs from its community; wired by the internal Banlist facade. */
@@ -242,7 +239,7 @@ export class BanlistWriter {
   readonly intents$: Observable<number> = this.revision.asObservable();
 
   /**
-   * @param context What the writer shares with the re-healer: identity, state, epoch, Control evidence, diagnostics.
+   * @param context What the writer shares with the re-healer: identity, state, epoch and Control evidence.
    * @param host What the writer alone writes through.
    */
   constructor(context: BanlistContext, host: BanlistWriterHost) {
@@ -316,8 +313,8 @@ export class BanlistWriter {
    * the same way without rank over it. A member not banned at all needs no edition, unless this client's newest own
    * Banlist edition at the current epoch still adds the member, in which case the head content is republished unchanged
    * so a restart cannot revive the ban. When that republish would carry a ban this account cannot vouch for (D-19),
-   * nothing is published, the call still resolves, and a `BanlistReHealError` (`unban-not-durable`) on `diagnostics$`
-   * reports that a restart may re-apply the ban.
+   * nothing is published and the call rejects with `BanlistReHealError` (`unban-not-durable`), while this session's
+   * suppression of re-healing remains in place.
    */
   async unban(member: string): Promise<void> {
     if (typeof member !== "string" || !isHexKey(member)) {
@@ -334,7 +331,7 @@ export class BanlistWriter {
       if (!refoundAuthority(context.state.value, PERM.BAN)(context.self)) {
         throw new Error("missing current permission or verified authority");
       }
-      const edition = await this.commit(slot, (base, eid, headHash) => {
+      const edition = await this.commit(slot, (base, eid) => {
         const inHead = base.some((entry) => entry.toLowerCase() === key);
         // An honored ban missing from the base was carried forward under a rank this client does not outrank.
         if (!inHead && context.state.value.banlist.has(key)) {
@@ -352,9 +349,7 @@ export class BanlistWriter {
         if (force && plan.kind === "blocked") {
           // The member is not banned, so there is nothing to lift; the unban intent recorded at the call keeps this
           // session from re-healing it (D-12), and only a restart could still revive it (D-21).
-          const error = new BanlistReHealError("unban-not-durable", [key]);
-          context.diagnostics.report({ stage: "banlist-reheal", key: headHash ?? eid, error });
-          return { kind: "unchanged" };
+          throw new BanlistReHealError("unban-not-durable", [key]);
         }
         return this.planned(plan);
       });

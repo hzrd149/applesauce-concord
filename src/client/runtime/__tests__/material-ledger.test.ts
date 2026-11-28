@@ -29,6 +29,67 @@ const draft = (initial: JoinMaterial, name: string): MaterialProposal<Stage> => 
   reconcile: (held) => ({ material: { ...held.material, name }, staged: { name, evidence: 1 } }),
 });
 
+it("material recovery requires the failed evidence phase, not an unrelated same-material install", async () => {
+  const held = material();
+  const ledger = new MaterialLedger<Stage>(held, { save: () => {} });
+  let status: MaterialLedgerStatus = { kind: "idle" };
+  const sub = ledger.status$.subscribe((value) => status = value);
+  try {
+    expect(
+      (await ledger.propose({
+        ...draft(held, "next"),
+        evidenceRecoveryKey: "proof-A",
+        persistEvidence: () => "not-applied",
+      })).kind,
+    ).toBe("failed");
+    const failed = status.failure;
+    expect(failed?.phase).toBe("evidence");
+    await ledger.propose(draft(held, "next"));
+    expect(status.failure).toBe(failed);
+    await ledger.propose({ ...draft(held, "next"), evidenceRecoveryKey: "proof-B", persistEvidence: () => "applied" });
+    expect(status.failure).toBe(failed);
+    await ledger.propose({ ...draft(held, "next"), evidenceRecoveryKey: "proof-A", persistEvidence: () => "applied" });
+    expect(status.failure).toBeUndefined();
+  } finally {
+    sub.unsubscribe();
+    ledger.dispose();
+  }
+});
+
+it("a successful matching removal preparation clears its earlier known failed phase", async () => {
+  const held = material();
+  const ledger = new MaterialLedger<Stage>(held, { save: () => {} });
+  let status: MaterialLedgerStatus = { kind: "idle" };
+  const sub = ledger.status$.subscribe((value) => status = value);
+  let fail = true;
+  const proposal: MaterialProposal<Stage> = {
+    initial: held,
+    validate: () => true,
+    reconcile: ({ material }) => ({ material, staged: { name: material.name, evidence: 1 } }),
+    capability: {
+      kind: "remove-private-channel",
+      channelId: CHANNEL_ID,
+      reason: "leave",
+      cleanup: {
+        fence: () => {},
+        prepare: () => fail ? "not-applied" : "applied",
+        commit: () => {},
+        abort: () => {},
+      },
+    },
+  };
+  try {
+    expect((await ledger.propose(proposal)).kind).toBe("failed");
+    expect(status.failure?.phase).toBe("prepare-removal");
+    fail = false;
+    expect((await ledger.propose(proposal)).kind).toBe("installed");
+    expect(status.failure).toBeUndefined();
+  } finally {
+    sub.unsubscribe();
+    ledger.dispose();
+  }
+});
+
 it("bounded admission, concurrent delta rebase, evidence durability and atomic staged install", async () => {
   const held = material();
   const firstSave = deferred();

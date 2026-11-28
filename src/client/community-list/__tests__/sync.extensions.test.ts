@@ -7,7 +7,6 @@ import { CommunityListFragments } from "@/client/community-list/fragments.ts";
 import { type CommunityListFragment, decodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
 import { canonicalJson, type ParsedCommunityList } from "@/helpers/community-list.ts";
 import type { CommunityListCommunity } from "@/types.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import { signFragment } from "./prefix.ts";
 
 function entry(index: number): CommunityListCommunity {
@@ -40,17 +39,16 @@ function leave(id: string, extras: Record<string, unknown> = {}): ParsedCommunit
 async function fixture(options: { publish?: (event: NostrEvent) => Promise<void> } = {}) {
   const signer = new PrivateKeySigner(new Uint8Array(32).fill(1));
   const events: NostrEvent[] = [];
-  const diagnostics: ConcordDiagnostic[] = [];
   const sync = new ConcordCommunityListSync(signer, async (event) => {
     await options.publish?.(event);
     events.push(event);
-  }, { onDiagnostic: (diagnostic) => diagnostics.push(diagnostic) });
+  });
   const hold = async (index: number, document: CommunityListFragment, created_at = 1) =>
     await sync.receive(await signFragment(signer, index, document, created_at));
   const open = async (event: NostrEvent): Promise<CommunityListFragment> =>
     decodeCommunityListFragment(await signer.nip44!.decrypt(await signer.getPublicKey(), event.content));
   const dTag = (event: NostrEvent): string => event.tags.find((tag) => tag[0] === "d")![1];
-  return { signer, events, diagnostics, sync, hold, open, dTag };
+  return { signer, events, sync, hold, open, dTag };
 }
 
 describe("fragment-level extension placement (LIST-06)", () => {
@@ -80,35 +78,29 @@ describe("fragment-level extension placement (LIST-06)", () => {
     expect(sync.fragments.document.zero).toBe("z");
   });
 
-  it("a scoped write to fragment 1 keeps its fields and reports fragment-extension-retained when fragment 0 is not held (D-18)", async () => {
-    const { sync, events, diagnostics, hold, open, dTag } = await fixture();
+  it("a scoped write to fragment 1 retains its extension fields when fragment 0 is not held (D-18)", async () => {
+    const { sync, events, hold, open, dTag } = await fixture();
     await hold(1, doc(2, [B], { foreign: { a: 1 } }));
     await sync.write(leave(B.community_id), [B.community_id]);
     expect(events.map(dTag)).toEqual(["1"]);
     expect((await open(events[0])).foreign).toEqual({ a: 1 });
-    const retained = diagnostics.filter((d) => d.stage === "fragment-extension-retained");
-    expect(retained).toHaveLength(1);
-    expect(retained[0].key).toBe("1");
-    // Field names and values are decrypted content: the diagnostic never carries them.
-    expect(String((retained[0].error as Error).message)).not.toContain("foreign");
+    expect(sync.fragments.get(1)?.document.foreign).toEqual({ a: 1 });
+    expect(sync.status.publicationError).toBeUndefined();
   });
 
-  it("the retention is reported once per fragment, and a throwing diagnostic callback never stops the write (IN-01)", async () => {
+  it("successive writes preserve stranded extension fields until fragment zero is available (IN-01)", async () => {
     const signer = new PrivateKeySigner(new Uint8Array(32).fill(1));
     const events: NostrEvent[] = [];
-    let reports = 0;
-    const sync = new ConcordCommunityListSync(signer, async (event) => void events.push(event), {
-      onDiagnostic: (diagnostic) => {
-        if (diagnostic.stage !== "fragment-extension-retained") return;
-        reports++;
-        throw new Error("consumer bug");
-      },
-    });
+    const sync = new ConcordCommunityListSync(signer, async (event) => void events.push(event));
     await sync.receive(await signFragment(signer, 1, doc(2, [A, B], { foreign: { a: 1 } }), 1));
     await sync.write(leave(B.community_id), [B.community_id]);
     await sync.write(leave(A.community_id), [A.community_id]);
     expect(events).toHaveLength(2);
-    expect(reports).toBe(1);
+    for (const event of events) {
+      const document = decodeCommunityListFragment(await signer.nip44!.decrypt(event.pubkey, event.content));
+      expect(document.foreign).toEqual({ a: 1 });
+    }
+    expect(sync.status.publicationError).toBeUndefined();
   });
 
   it("a scoped write never adds the writer's own list-level fields to a fragment above zero (D-09)", async () => {

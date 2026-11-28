@@ -7,7 +7,7 @@ import { EventStore } from "applesauce-core";
 import { getEventHash, type NostrEvent, type Rumor } from "applesauce-core/helpers/event";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
-import { map, Subject } from "rxjs";
+import { map } from "rxjs";
 
 import { EditionFactory } from "@/factories/control.ts";
 import { JoinLeaveFactory } from "@/factories/guestbook.ts";
@@ -16,11 +16,10 @@ import { computeEditionHash } from "@/helpers/editions.ts";
 import { decodeWrap } from "@/helpers/gift-wrap.ts";
 import { type ConcordKeys, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
-import { logger } from "@/logger.ts";
 import { sealRumor, toRumor, wrapSeal } from "@/operations/gift-wrap.ts";
 import { type DecodedEvent, type JoinMaterial, type VerifiedControlHead, VSK } from "@/types.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "@/client/community.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
+import type { BanlistReHealStatus } from "@/client/administration/banlist-reheal.ts";
 import { DutyScope } from "@/client/runtime/lifecycle.ts";
 import { decodeReceivedWrap } from "@/client/sync/receive.ts";
 import type { StoredEnvelope } from "@/client/storage/envelopes/database.ts";
@@ -30,7 +29,7 @@ import { liveFixture, signedPlaneFixture, testEnvelopes } from "../../../../e2e/
 import { PendingRefoundingStore } from "@/client/administration/pending-refounding-store.ts";
 import { CommunityBanlist } from "@/client/administration/banlist-wiring.ts";
 import { RefoundingActivity } from "@/client/administration/refounding-activity.ts";
-import { valueStream } from "@/client/runtime/value-stream.ts";
+import { type ValueStream, valueStream } from "@/client/runtime/value-stream.ts";
 import { deriveBaseKeys, deriveChannelPlanes } from "@/helpers/keys.ts";
 
 import { settle } from "@/client/__tests__/settle.ts";
@@ -61,7 +60,6 @@ const serviceFixtures = new WeakMap<ConcordCommunity, {
   net: FakeRelayPool;
   signer: ISigner;
   received: NostrEvent[];
-  diagnostics: Subject<ConcordDiagnostic>;
   manual?: { clock: ManualClock; duties: DutyScope; service: CommunityBanlist; refoundingActivity: RefoundingActivity };
 }>();
 
@@ -71,7 +69,7 @@ function registerFixture(
   deliver: (wrap: NostrEvent) => void,
   signer: ISigner,
 ): void {
-  const fixture = { net, signer, received: [] as NostrEvent[], diagnostics: new Subject<ConcordDiagnostic>() };
+  const fixture = { net, signer, received: [] as NostrEvent[] };
   serviceFixtures.set(community, fixture);
   incoming.set(community, (wrap) => {
     fixture.received.push(wrap);
@@ -386,14 +384,14 @@ export async function retainedControl(community: ConcordCommunity): Promise<Stor
 }
 
 /** Drive an explicitly constructed Banlist service with a manual clock, independently of the public facade. */
-export function useDutyClock(community: ConcordCommunity): { clock: ManualClock; duties: DutyScope } {
+export function useDutyClock(
+  community: ConcordCommunity,
+): { clock: ManualClock; duties: DutyScope; service: CommunityBanlist } {
   const fixture = serviceFixtures.get(community);
   if (!fixture) throw new Error("missing Banlist service fixture");
   if (fixture.manual) return fixture.manual;
   const clock = new ManualClock({ now: Date.now() });
-  const diagnostics = new DiagnosticsSink(logger);
-  const reports = diagnostics.diagnostics$.subscribe(fixture.diagnostics);
-  const duties = new DutyScope({ clock, report: (report) => diagnostics.reportDuty(report) });
+  const duties = new DutyScope({ clock });
   let closed = false;
   const retained = new Map<string, DecodedEvent>();
   const retainedControl = () => {
@@ -439,14 +437,11 @@ export function useDutyClock(community: ConcordCommunity): { clock: ManualClock;
       refound: (options) => community.admin.refound(options),
     },
     refoundingActivity,
-    diagnostics,
   });
   community.disposed$.subscribe(() => {
     closed = true;
     service.dispose();
     duties.dispose();
-    reports.unsubscribe();
-    fixture.diagnostics.complete();
   });
   fixture.manual = { clock, duties, service, refoundingActivity };
   return fixture.manual;
@@ -534,23 +529,9 @@ export async function relayInto(source: FakeRelayPool, target: ConcordCommunity,
   return source.published.length;
 }
 
-/** Collect every diagnostic the engine reports until `stop()` is called. */
-export function diagnosticsOf(community: ConcordCommunity): { seen: ConcordDiagnostic[]; stop(): void } {
-  const seen: ConcordDiagnostic[] = [];
-  const fixture = serviceFixtures.get(community);
-  const subscription = community.diagnostics$.subscribe((diagnostic) => {
-    const heal = diagnostic.stage === "banlist-reheal" ||
-      diagnostic.stage === "duty-exhausted" && diagnostic.duty === "banlist-reheal";
-    if (!heal || !fixture?.manual) seen.push(diagnostic);
-  });
-  const service = fixture?.diagnostics.subscribe((diagnostic) => seen.push(diagnostic));
-  return {
-    seen,
-    stop: () => {
-      subscription.unsubscribe();
-      service?.unsubscribe();
-    },
-  };
+/** The selected Banlist service's current re-heal status, including manually clocked services. */
+export function banlistStatusOf(community: ConcordCommunity): ValueStream<BanlistReHealStatus> {
+  return serviceFixtures.get(community)?.manual?.service.status$ ?? community.banlistStatus$;
 }
 
 /** What {@link lostBan} set up. */

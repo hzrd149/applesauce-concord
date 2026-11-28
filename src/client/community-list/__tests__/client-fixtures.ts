@@ -9,12 +9,13 @@ import { EventStore } from "applesauce-core";
 import type { RelayPool } from "applesauce-relay";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { ConcordClient } from "@/client/client.ts";
+import type { ConcordCommunityListStatus } from "@/client/community-list/sync.ts";
 import type { JoinMaterial } from "@/types.ts";
 import type { CommunityListCommunity } from "@/types.ts";
 import type { ConcordStorage } from "@/client/storage/key-value/storage.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import type { ManualClock } from "@/client/__tests__/test-utils.ts";
-import type { DutyReport, DutyScope } from "@/client/runtime/lifecycle.ts";
+import type { DutyScope } from "@/client/runtime/lifecycle.ts";
 import { anchoredLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 
@@ -172,7 +173,7 @@ export async function fragmentOf(signer: PrivateKeySigner, event: NostrEvent): P
 }
 
 /** The client's current Community List status. */
-export const statusOf = (client: ConcordClient): Promise<{ knowledge: string; pending: boolean }> =>
+export const statusOf = (client: ConcordClient): Promise<ConcordCommunityListStatus> =>
   firstValueFrom(client.communityListStatus$);
 
 /** The `d` tag of a fragment event. */
@@ -181,7 +182,6 @@ export const dTag = (event: NostrEvent): string | undefined => event.tags.find((
 /** The client internals a test swaps to drive the read duty by hand. */
 export interface DutyInternals {
   document: { readonly duties: DutyScope; useClock(clock: ManualClock): DutyScope };
-  diagnostics: { reportDuty(report: DutyReport): void };
 }
 
 /** Replace the constructor-created scope with a ManualClock-driven one before `start()` (the real-time hydration wait is unaffected). */

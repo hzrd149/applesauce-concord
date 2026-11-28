@@ -238,9 +238,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/client.ts",
-        find: "    assertLive();\n    await this.saveCommunityList().catch((error) => {",
+        find: "    assertLive();\n    await this.listLane?.save({ explicit: true }).catch((error) => {",
         replace:
-          "    const rethrow = (result: { error: unknown } | undefined): void => { if (result) throw result.error; };\n    rethrow(failure);\n    assertLive();\n    await this.saveCommunityList().catch((error) => {",
+          "    const rethrow = (result: { error: unknown } | undefined): void => { if (result) throw result.error; };\n    rethrow(failure);\n    assertLive();\n    await this.listLane?.save({ explicit: true }).catch((error) => {",
       },
     ],
     note:
@@ -1805,8 +1805,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/pins/pin-maintainer.ts",
-        find: "          check: () => context.assertAlive(),\n        });",
-        replace: "          check: () => {},\n        });",
+        find: "            check: () => context.assertAlive(),\n          });",
+        replace: "            check: () => {},\n          });",
       },
     ],
     note:
@@ -1909,7 +1909,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       {
         file: "helpers/pins.ts",
         find:
-          "    if (!equalBytes(hmac(sha256, keys.subarray(44), concatBytes(nonce, ciphertext)), mac)) return undefined;",
+          "    if (!equalBytes(backend.hmac(keys.subarray(44), concatBytes(nonce, ciphertext)), mac)) return undefined;",
         replace:
           "    if (false && !equalBytes(hmac(sha256, keys.subarray(44), concatBytes(nonce, ciphertext)), mac)) return undefined;",
       },
@@ -2225,9 +2225,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: '            host.diagnostics.report({ stage: "expiration-purge", key: name, error });\n          }',
-        replace:
-          '            host.diagnostics.report({ stage: "expiration-purge", key: name, error });\n            break;\n          }',
+        find: "            failures.push({ partition: name, error });",
+        replace: "            failures.push({ partition: name, error });\n            break;",
       },
     ],
     note:
@@ -2240,7 +2239,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: '            host.diagnostics.report({ stage: "expiration-purge", key: name, error });',
+        find: "            failures.push({ partition: name, error });",
         replace: "            void error;",
       },
     ],
@@ -2254,12 +2253,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "    if (this.host.duties.disposed) return Promise.resolve(0);",
-        replace: "    if (false && this.host.duties.disposed) return Promise.resolve(0);",
+        find: "    if (this.disposed || this.host.duties.disposed) return Promise.resolve(0);",
+        replace: "    if (false) return Promise.resolve(0);",
       },
       {
         file: "client/channels/expiration-purge.ts",
-        find: "this.sweep(Math.floor(now), () => alive() && !this.host.duties.disposed)",
+        find: "this.sweep(Math.floor(now), () => alive() && !this.disposed && !this.host.duties.disposed)",
         replace: "this.sweep(Math.floor(now), alive)",
       },
     ],
@@ -2438,8 +2437,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "        eligible: () => this.activeSchedule === id && !host.duties.disposed,",
-        replace: "        eligible: () => !host.duties.disposed,",
+        find: "        eligible: () => !this.disposed && this.activeSchedule === id && !host.duties.disposed,",
+        replace: "        eligible: () => !this.disposed && !host.duties.disposed,",
       },
     ],
     note:
@@ -2509,10 +2508,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find:
-          "    this.running ??= this.sweep(Math.floor(now), () => alive() && !this.host.duties.disposed).finally(() => {",
-        replace:
-          "    this.running = this.sweep(Math.floor(now), () => alive() && !this.host.duties.disposed).finally(() => {",
+        find: "    if (!this.running) {",
+        replace: "    if (true) {",
       },
     ],
     note:
@@ -2525,8 +2522,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find: "            if (fresh) await this.running;",
-        replace: "            arm(interval);\n            if (fresh) await this.running;",
+        find: "            if (fresh) await this.running?.catch(() => {});",
+        replace: "            arm(interval);\n            if (fresh) await this.running?.catch(() => {});",
       },
     ],
     note:
@@ -2539,13 +2536,12 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/expiration-purge.ts",
-        find:
-          '            host.diagnostics.report({ stage: "expiration-purge", error });\n          }\n          if (context.alive()) arm(interval);',
-        replace: "            void error;\n          }\n          if (context.alive()) arm(interval);",
+        find: "      this.status.next({ running: true, failures: current });",
+        replace: "      this.status.next({ running: true, failures: [] });",
       },
     ],
     note:
-      "A failed scheduled sweep is reported as expiration-purge instead of thrown from the timer (D-09); swallowing it hides a purge that keeps failing.",
+      "A failed scheduled sweep remains visible on its expiration owner (D-09); replacing its failures with an empty status hides a purge that keeps failing.",
   },
   {
     id: "exp-client-schedule-misses-later-joined",
@@ -3097,8 +3093,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
       {
         file: "client/channels/expiration-purge.ts",
-        find: "return state.channels.some(({ channel_id, deleted }) => channel_id === id && !deleted) &&",
-        replace: "return state.channels.some(({ channel_id }) => channel_id === id) &&",
+        find: "const present = state.channels.some(({ channel_id, deleted }) => channel_id === id && !deleted) &&",
+        replace: "const present = state.channels.some(({ channel_id }) => channel_id === id) &&",
       },
     ],
     note:
@@ -4235,8 +4231,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/administration/banlist-reheal.ts",
-        find: "    if (this.reported.has(once)) return;",
-        replace: "    if (false && this.reported.has(once)) return;",
+        find: "          ...(this.status.value.failures ?? []).filter((failure) => !members.includes(failure.member)),",
+        replace: "          ...(this.status.value.failures ?? []),",
       },
       {
         file: "client/administration/banlist-reheal.ts",
@@ -4245,7 +4241,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
     ],
     note:
-      "A member given up on is reported once and never planned again (D-15): the report is deduplicated and the planner skips exhausted members; both are disabled together.",
+      "A member given up on has one current scoped failure and is never planned again (D-15): replacing its prior status and skipping exhausted members are disabled together.",
   },
   {
     id: "ban-pinner-edition-kept-after-ban",

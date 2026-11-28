@@ -222,8 +222,8 @@ class TraceBuilder {
     return this;
   }
 
-  diagnostic(stage: string, duty?: string): this {
-    this.push({ type: "diagnostic", stage, ...(duty ? { duty, key: "list" } : {}) });
+  status(operation: "publication" | "read" | "reconciliation", failed = true): this {
+    this.push({ type: "operation-status", operation, failed });
     return this;
   }
 
@@ -733,16 +733,18 @@ describe("Community List model core (D-31)", () => {
       setup(b);
       return b.probe("liveness-healed", { knowledge }).check();
     };
-    const exhausted = (b: TraceBuilder, reads: number, diagnostic: boolean) => {
+    const exhausted = (b: TraceBuilder, reads: number, failedStatus: boolean) => {
       for (let i = 0; i < reads; i++) b.read(i % 2 ? "partial" : "error");
-      if (diagnostic) b.diagnostic("duty-exhausted", "community-list-read");
+      if (failedStatus) b.status("read");
     };
     expectOnly(await healed(() => {}, "unknown"), 5);
-    // The residual needs both the diagnostic and maxAttempts non-complete reads.
+    // The residual needs both current failure status and maxAttempts non-complete reads.
     expect(await healed((b) => exhausted(b, 3, true), "unknown")).toEqual([]);
     expectOnly(await healed((b) => exhausted(b, 1, true), "unknown"), 5);
     expectOnly(await healed((b) => exhausted(b, 3, false), "unknown"), 5);
-    // A diagnostic before the last input does not count.
+    // Recovered read state no longer excuses stranded evidence.
+    expectOnly(await healed((b) => (exhausted(b, 3, true), b.status("read", false)), "unknown"), 5);
+    // A status before the last input does not count.
     expectOnly(await healed((b) => (exhausted(b, 3, true), b.op({ kind: "join", member: 0 }, "ok")), "unknown"), 5);
     // The client's claim cannot excuse missing evidence.
     expectOnly(await healed(() => {}, "complete"), 5);
@@ -776,7 +778,7 @@ describe("Community List model core (D-31)", () => {
         b.read("complete", [e0]);
         if (failure !== "none") b.ingest(e0, failure);
       }
-      b.diagnostic("duty-exhausted", "community-list-read");
+      b.status("read");
       return b.probe("liveness-healed", { knowledge: "unknown" }).check();
     };
     expect(await healed("auth-failed")).toEqual([]);
@@ -787,7 +789,7 @@ describe("Community List model core (D-31)", () => {
     // Attempts from before a stop and restart never corroborate the new lifecycle's exhaustion.
     const b = new TraceBuilder().start();
     for (let i = 0; i < 3; i++) b.read("error");
-    b.stop().start().diagnostic("duty-exhausted", "community-list-read");
+    b.stop().start().status("read");
     expectOnly(await b.probe("liveness-healed", { knowledge: "unknown" }).check(), 5);
   });
 
@@ -833,7 +835,7 @@ describe("Community List model core (D-31)", () => {
     // E1, the exhausted read retry, still excuses every healed problem.
     const exhausted = new TraceBuilder().start();
     for (let i = 0; i < 3; i++) exhausted.read("error");
-    exhausted.diagnostic("duty-exhausted", "community-list-read");
+    exhausted.status("read");
     exhausted.probe("liveness-healed", { knowledge: "unknown", localLive: [ids[1]], pending: true });
     expect(await exhausted.check()).toEqual([]);
     // Not checked while the runner's model is stopped.
@@ -872,35 +874,50 @@ describe("Community List model core (D-31)", () => {
       setup(b);
       return b.probe("liveness-healed", { ...differ, storeIds: [e0.id] }).check();
     };
-    // A community-list-save diagnostic with no runner-recorded failure.
-    expectOnly(await reported((b) => b.diagnostic("community-list-save")), 5);
-    // The diagnostic after a publish the runner refused, after the latest accepted publish.
+    // A publication failure status with no runner-recorded failure.
+    expectOnly(await reported((b) => b.status("publication")), 5);
+    // A current error after a publish the runner refused, after the latest accepted publish.
     expect(
       await reported((b) => {
         b.publish(p01, [e0]);
         b.publish(q, [e0, p01], "complete", "refused-transient");
-        b.diagnostic("community-list-save");
+        b.status("publication");
+      }),
+    ).toEqual([]);
+    // A recovered publication cannot excuse an unsaved membership, even though its historical failure is traced.
+    expectOnly(
+      await reported((b) => {
+        b.publish(q, [e0], "complete", "refused-transient");
+        b.status("publication").status("publication", false);
+      }),
+      5,
+    );
+    // Recovery of an unrelated operation must not erase the qualifying publication failure.
+    expect(
+      await reported((b) => {
+        b.publish(q, [e0], "complete", "refused-transient");
+        b.status("publication").status("read", false);
       }),
     ).toEqual([]);
     // A refusal before a later accepted publish is outside the window.
     expectOnly(
       await reported((b) => {
         b.publish(q, [e0], "complete", "refused-permanent");
-        b.diagnostic("community-list-save");
+        b.status("publication");
         b.publish(p01, [e0]);
       }),
       5,
     );
     // D-34: a rejected join that recorded its membership keeps it, so the membership must be saved. Unsaved, it is
-    // excused only by a reported failure of a save that carried it, never by the declined seal or another diagnostic.
+    // excused only by a current failure of a save that carried it, never by the declined seal or another operation.
     const rejectedJoin = (outcome: "unsaved" | "unrelated" | "refused" | "rolled-back") => {
       const b = new TraceBuilder().start().hydrate(e0);
       const join = b.op({ kind: "join", member: 1 }, "pending", { cid: ids[1] });
       b.signer("signEvent", "fail", { kind: 20013 }); // the join's guestbook seal
-      if (outcome === "unrelated") b.diagnostic("join"); // whatever the client reports for the join itself
+      if (outcome === "unrelated") b.status("reconciliation");
       if (outcome === "refused") {
         b.signer("signEvent", "fail", { kind: COMMUNITY_LIST_FRAGMENT_KIND, carries: [ids[0], ids[1]].sort() });
-        b.diagnostic("community-list-save");
+        b.status("publication");
       }
       b.settle(join, "rejected", "Error");
       const live = outcome === "rolled-back" ? { localLive: [ids[0]], storeLive: [ids[0]] } : differ;
@@ -1001,7 +1018,7 @@ describe("Community List model core (D-31)", () => {
           b.op({ kind: "signer", method: "encrypt", mode: "fail" });
           b.op({ kind: "save" });
           b.signer("encrypt", "fail", { carries: carried(0) });
-          b.diagnostic("community-list-save");
+          b.status("publication");
           b.op({ kind: "signer", method: "encrypt", mode: "ok" });
         },
       ),
@@ -1011,14 +1028,14 @@ describe("Community List model core (D-31)", () => {
     expect(
       await stranded((b) => {
         b.signer("signEvent", "fail", { kind: COMMUNITY_LIST_FRAGMENT_KIND, carries: carried(0, 1) });
-        b.diagnostic("community-list-save");
+        b.status("publication");
       }),
     ).toEqual([]);
     // The same failure for a fragment carrying only another membership excuses nothing here.
     expectOnly(
       await stranded((b) => {
         b.signer("signEvent", "fail", { kind: COMMUNITY_LIST_FRAGMENT_KIND, carries: carried(2) });
-        b.diagnostic("community-list-save");
+        b.status("publication");
       }),
       5,
     );
@@ -1026,21 +1043,21 @@ describe("Community List model core (D-31)", () => {
     expect(
       await stranded((b) => {
         b.signer("getPublicKey", "fail");
-        b.diagnostic("community-list-save");
+        b.status("publication");
       }),
     ).toEqual([]);
     // A publish the runner refused whose fragment carries the membership, reported: excused.
     expect(
       await stranded((b) => {
         b.publish(p01, [e0], "complete", "refused-transient");
-        b.diagnostic("community-list-save");
+        b.status("publication");
       }),
     ).toEqual([]);
     // Another device's write naming the membership reopens the window only once it reaches the store (model seed 40).
     const refusedThen = (delivery: "relay" | "store") =>
       stranded((b) => {
         b.signer("signEvent", "fail", { kind: COMMUNITY_LIST_FRAGMENT_KIND, carries: carried(0, 1) });
-        b.diagnostic("community-list-save");
+        b.status("publication");
         b.op({ kind: "remote", action: "remove", member: 1, delivery }, "ok", { cid: ids[1] });
       });
     expect(await refusedThen("relay")).toEqual([]);
@@ -1049,7 +1066,7 @@ describe("Community List model core (D-31)", () => {
     expectOnly(
       await stranded((b) => {
         b.signer("signEvent", "fail", { kind: SEAL });
-        b.diagnostic("community-list-save");
+        b.status("publication");
       }),
       5,
     );
@@ -1074,7 +1091,7 @@ describe("Community List model core (D-31)", () => {
     b.signer("encrypt").signer("signEvent");
     b.publish(p01, [e0]);
     b.settle(join, "ok").op({ kind: "advance", ms: 6_000 });
-    b.diagnostic("community-list-read");
+    b.status("read");
     const live = [ids[0], ids[1]].sort();
     b.probe("quiescence-start", { reads: 1, signerCalls: 4 })
       .probe("quiescence-end", { reads: 1, signerCalls: 4 })

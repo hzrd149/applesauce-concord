@@ -4,15 +4,15 @@
 // DutyScope; this module creates no timer of its own and stores no duty. Duties are derived from verified state each
 // time the head, the channel inputs or the authority change, keyed by channel, selected head hash and cutoff revision,
 // so a new head or a cutoff revision supersedes old work. Internal: not exported from any barrel.
-import { distinctUntilChanged, map, merge, type Observable, type Subscription } from "rxjs";
+import { BehaviorSubject, distinctUntilChanged, map, merge, type Observable, type Subscription } from "rxjs";
 import type { Rumor } from "applesauce-core/helpers/event";
 
 import { describePinList, encodePinList, type PinListRead, type PinProof } from "../../helpers/pins.ts";
 import { type PinUpkeepPlan, planPinUpkeep } from "../../helpers/pin-upkeep.ts";
 import type { CommunityState, ConcordSyncPhase } from "../../types.ts";
-import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
+import { logger } from "../../logger.ts";
 import { DutyCancelledError, type DutyOptions, type DutyScope } from "../runtime/lifecycle.ts";
-import type { ValueStream } from "../runtime/value-stream.ts";
+import { asValueStream, type ValueStream } from "../runtime/value-stream.ts";
 import type { ChannelEffects } from "../channels/envelope-timeline.ts";
 import type { PinListPublisher, PinListReader, PinListSealKey } from "./pin-list.ts";
 
@@ -34,8 +34,7 @@ const MAX_PINNED_IDS = 25;
 const MAX_PINNED_CHANNELS = 256;
 /** The most channels {@link PinMaintainer.noteRotation} keeps a mark for; the oldest channel is dropped first. */
 const MAX_ROTATED_CHANNELS = 256;
-/** The most skip reports remembered, so a long-lived community cannot grow the set without bound. */
-const MAX_REPORTED_SKIPS = 256;
+const log = logger.extend("pin-upkeep");
 
 /** Options an app passes to turn automatic Pin List upkeep off. */
 export interface ConcordPinUpkeepOptions {
@@ -47,12 +46,24 @@ export interface ConcordPinUpkeepOptions {
   pinUpkeep?: boolean;
 }
 
+/** Unresolved automatic upkeep for a channel's selected head; absence means no known obstacle. */
+export type ConcordPinUpkeepStatus =
+  & {
+    readonly channelId: string;
+    readonly headHash: string;
+  }
+  & (
+    | { readonly status: "deferred"; readonly reason: "rate-limited"; readonly retryAt: number }
+    | { readonly status: "blocked"; readonly reason: "private-era-list" }
+    | { readonly status: "skipped"; readonly reason: "over-cap" }
+    /** The last failed publication; the duty's bounded retry budget may already be exhausted. */
+    | { readonly status: "error"; readonly error: unknown }
+  );
+
 /** Pin-domain inputs and the duty scope used by the upkeep worker. */
 export interface PinMaintainerHost {
   /** The community's duty scope: the only owner of timers and retries. */
   duties(): DutyScope;
-  /** Typed background diagnostics sink. */
-  diagnostics: { report(diagnostic: ConcordDiagnostic): void };
   /** The local user's pubkey. */
   self: string;
   /** The coherent projection; every revision, including a key-only one, re-derives the watched set. */
@@ -99,6 +110,27 @@ interface Watch {
  * pinned message (CORD-04 §7).
  */
 export class PinMaintainer {
+  private readonly status = new BehaviorSubject<readonly ConcordPinUpkeepStatus[]>([]);
+  /** Current channel/head obstacles, never an event history; retryAt uses Unix milliseconds. */
+  readonly status$: ValueStream<readonly ConcordPinUpkeepStatus[]> = asValueStream(this.status);
+
+  private clearFailure(channelId: string, headHash?: string): void {
+    const failures = this.status.value.filter((failure) =>
+      failure.channelId !== channelId || (headHash !== undefined && failure.headHash !== headHash)
+    );
+    if (failures.length !== this.status.value.length) this.status.next(failures);
+  }
+
+  private clearDeferral(channelId: string, headHash: string): void {
+    if (this.status.value.some((value) => value.channelId === channelId && value.status === "deferred")) {
+      this.clearFailure(channelId, headHash);
+    }
+  }
+
+  private fail(failure: ConcordPinUpkeepStatus): void {
+    if (this.disposed) return;
+    this.status.next([...this.status.value.filter((value) => value.channelId !== failure.channelId), failure]);
+  }
   private readonly watched = new Map<string, Watch>();
   private readonly subscription: Subscription;
   private readonly reader: PinMaintainerHost["reader"];
@@ -110,8 +142,6 @@ export class PinMaintainer {
   private readonly published = new Map<string, number[]>();
   /** Channels this client just rekeyed, insertion ordered; the mark makes the next reseal of the channel immediate. */
   private readonly rotated = new Set<string>();
-  /** Skip reports already made, as `<reason>:<channel>:<head>`, so each head is reported once. */
-  private readonly reported = new Set<string>();
   private cutoffRevision = 0;
   private disposed = false;
 
@@ -131,12 +161,15 @@ export class PinMaintainer {
    * the scope drops them at once.
    */
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
     this.subscription.unsubscribe();
     for (const watch of this.watched.values()) watch.sub?.unsubscribe();
     this.watched.clear();
     this.rotated.clear();
     this.host.duties().reevaluate();
+    this.status.next([]);
+    this.status.complete();
   }
 
   /** Calls {@link dispose} so `using` declarations release this at scope exit. */
@@ -155,6 +188,7 @@ export class PinMaintainer {
     if (!watch) return;
     watch.cutoffRevision = ++this.cutoffRevision;
     watch.waitingForInputs = true;
+    this.clearDeferral(channelId, watch.head);
     this.host.duties().reevaluate();
   }
 
@@ -203,22 +237,16 @@ export class PinMaintainer {
     return this.pinned.size;
   }
 
-  /** Report a deliberate skip once per reason, channel and head. Diagnostics carry the channel id and reason only. */
-  private reportSkip(reason: "rate-limited" | "over-cap" | "private-era-list", channelId: string, head: string): void {
-    const id = `${reason}:${channelId}:${head}`;
-    if (this.reported.has(id)) return;
-    this.reported.add(id);
-    while (this.reported.size > MAX_REPORTED_SKIPS) {
-      const oldest = this.reported.values().next().value;
-      if (oldest === undefined) break;
-      this.reported.delete(oldest);
-    }
-    const message = reason === "rate-limited"
-      ? "pin upkeep postponed: per-channel rate limit reached"
-      : reason === "over-cap"
-      ? "pin upkeep skipped: the rewritten Pin List exceeds the content ceiling"
-      : "pin upkeep skipped: the Pin List is a private-era list on a public channel";
-    this.host.diagnostics.report({ stage: "pin-upkeep-skipped", reason, key: channelId, error: new Error(message) });
+  /** A terminal skip or blocked plan, retained only for this selected head. */
+  private reportSkip(reason: "over-cap" | "private-era-list", channelId: string, headHash: string): void {
+    const previous = this.status.value.find((value) => value.channelId === channelId);
+    if (previous?.headHash === headHash && "reason" in previous && previous.reason === reason) return;
+    this.fail(
+      reason === "over-cap"
+        ? { channelId, headHash, status: "skipped", reason }
+        : { channelId, headHash, status: "blocked", reason },
+    );
+    log("Pin upkeep %s for channel %s", reason, channelId);
   }
 
   /** When the next upkeep publication may run for a channel, as a delay from now: 0 while the window has room. */
@@ -237,7 +265,6 @@ export class PinMaintainer {
    */
   private signature(): string {
     const live = this.host.phase.value === "live" && this.host.canWrite();
-    if (!live) return "idle";
     const state = this.host.view.value.state;
     const channels = state.channels.map(({ channel_id: id, private: isPrivate }) => {
       const keys = isPrivate
@@ -245,11 +272,18 @@ export class PinMaintainer {
         : "public";
       return [id, this.reader.headHash(id) ?? "", keys].join(":");
     }).join("|");
-    return `${channels}#${[...state.banlist].sort().join(",")}`;
+    return `${live}:${channels}#${[...state.banlist].sort().join(",")}`;
   }
 
   private reconcile(): void {
     if (this.disposed) return;
+    // Superseded/removed resources are obsolete, not a successful recovery of another channel.
+    for (const status of this.status.value) {
+      if (
+        !this.host.view.value.state.channels.some((channel) => channel.channel_id === status.channelId) ||
+        this.reader.headHash(status.channelId) !== status.headHash
+      ) this.clearFailure(status.channelId, status.headHash);
+    }
     const wanted = new Set<string>();
     if (this.host.phase.value === "live" && this.host.canWrite()) {
       for (const channel of this.host.view.value.state.channels) {
@@ -265,6 +299,7 @@ export class PinMaintainer {
       ) continue;
       watch.sub?.unsubscribe();
       this.watched.delete(channelId);
+      this.clearDeferral(channelId, watch.head);
     }
     for (const channelId of wanted) {
       if (this.watched.has(channelId)) continue;
@@ -280,7 +315,10 @@ export class PinMaintainer {
         watch.rumors = complete ? rumors : [];
         watch.editProofs = complete ? editProofs : undefined;
         watch.waitingForInputs = !complete;
-        if (!complete) this.host.duties().reevaluate();
+        if (!complete) {
+          this.clearDeferral(channelId, watch.head);
+          this.host.duties().reevaluate();
+        }
         this.evaluate(channelId);
       });
     }
@@ -318,10 +356,16 @@ export class PinMaintainer {
     const cutoffRevision = watch.cutoffRevision;
     const headHash = this.reader.headHash(channelId);
     if (headHash === undefined) return;
-    const { plan, list } = this.plan(channelId);
+    const { plan, list, key } = this.plan(channelId);
     // A blocked plan (a sealed head on a now-public channel) is never re-formed as public: no duty is requested.
     if (plan.kind === "blocked") return this.reportSkip(plan.reason, channelId, headHash);
-    if (plan.kind !== "rewrite") return;
+    if (plan.kind !== "rewrite") {
+      // The planner also returns none when a private channel lacks its current sealing key; that is not recovery.
+      const missingSealKey = !key &&
+        this.host.view.value.state.channels.some((channel) => channel.channel_id === channelId && channel.private);
+      if (plan.kind === "none" && !missingSealKey) this.clearFailure(channelId, headHash);
+      return;
+    }
     // The pinner is an entry's proven author or the client that pinned it through setPins (D-08).
     const recorded = this.pinned.get(channelId);
     const own = list.available && list.entries.some((entry) => {
@@ -352,6 +396,7 @@ export class PinMaintainer {
         currentHead() && this.watched.get(channelId) === watch && !watch.waitingForInputs &&
         watch.cutoffRevision === cutoffRevision,
       run: async (context) => {
+        this.clearDeferral(channelId, headHash);
         // Nothing to publish at fire time (an Edit expired or lost its seal, a key went missing) is a cancellation,
         // not a success: settling would make every later request for this head answer quiet and drop new due work.
         const current = this.plan(channelId);
@@ -369,10 +414,19 @@ export class PinMaintainer {
           return this.reportSkip("over-cap", channelId, headHash);
         }
         context.assertAlive();
-        await this.host.publisher.publish(channelId, content, rewrite.stage, {
-          expectedHead: headHash,
-          check: () => context.assertAlive(),
-        });
+        try {
+          await this.host.publisher.publish(channelId, content, rewrite.stage, {
+            expectedHead: headHash,
+            check: () => context.assertAlive(),
+          });
+          if (context.alive()) this.clearFailure(channelId, headHash);
+        } catch (error) {
+          if (context.alive() && !(error instanceof DutyCancelledError)) {
+            this.fail({ channelId, headHash, status: "error", error });
+            log("Pin upkeep publication failed for channel %s: %O", channelId, error);
+          }
+          throw error;
+        }
         const stamps = this.published.get(channelId) ?? [];
         stamps.push(duties.clock.now());
         this.published.set(channelId, stamps);
@@ -383,6 +437,14 @@ export class PinMaintainer {
     const result = duties.request(request);
     // The mark covers one reseal request, whether it armed a duty or coalesced into an armed one.
     if (rotating) this.rotated.delete(channelId);
-    if (result === "armed" && limitDelayMs > 0) this.reportSkip("rate-limited", channelId, headHash);
+    if (result === "armed" && limitDelayMs > 0) {
+      this.fail({
+        channelId,
+        headHash,
+        status: "deferred",
+        reason: "rate-limited",
+        retryAt: duties.clock.now() + delayMs,
+      });
+    }
   }
 }

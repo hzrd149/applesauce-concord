@@ -340,8 +340,8 @@ function gatedTransport(f: Awaited<ReturnType<typeof sparseEpochFixture>>) {
         if (authors.some((author) => historicalAuthors.has(author))) historicalRequested.resolve();
         return live;
       }),
-    // Never publish or echo a fixture message through the live path.
-    publish: async () => [],
+    // Acknowledge writes without injecting fixture history through the live path.
+    publish: async (relays: string[]) => relays.map((from) => ({ from, ok: true })),
   };
   return {
     pool: pool as unknown as RelayPool,

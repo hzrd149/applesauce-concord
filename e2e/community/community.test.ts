@@ -508,7 +508,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const published: NostrEvent[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
       published.push(event);
-      return [];
+      return _relays.map((from) => ({ from, ok: true }));
     };
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
@@ -580,7 +580,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const published: NostrEvent[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
       published.push(event);
-      return [];
+      return _relays.map((from) => ({ from, ok: true }));
     };
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
 
@@ -830,8 +830,6 @@ describe("ConcordCommunity (DI, no network)", () => {
       relays: ["wss://fake"],
       onMaterialChange: () => (rejectPersistence ? "not-applied" : undefined),
     });
-    const diagnostics: { stage: string; key?: string; error: unknown }[] = [];
-    const sub = community.diagnostics$.subscribe((d) => diagnostics.push(d));
     await community.start();
     for (const rumor of genesis.controlRumors) {
       await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
@@ -858,9 +856,11 @@ describe("ConcordCommunity (DI, no network)", () => {
     await expect(community.receiveChannelKeys([received])).rejects.toThrow("material persistence failed");
     expect(community.material.channels).toContainEqual(key);
     expect(community.material.channels).not.toContainEqual(received);
-    expect(diagnostics.filter((d) => d.stage === "material-persist")).toEqual([]);
+    expect((await firstValueFrom(community.materialStatus$)).failure).toMatchObject({
+      phase: "save",
+      outcome: "failed",
+    });
 
-    sub.unsubscribe();
     community.dispose();
     store.dispose();
   });
@@ -1034,7 +1034,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const published: NostrEvent[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
       published.push(event);
-      return [];
+      return _relays.map((from) => ({ from, ok: true }));
     };
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
     const store = new EventStore();
@@ -1283,7 +1283,7 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const pool = fakePool();
     const calls: NostrEvent[] = [];
-    let responses: PublishResponse[] = [];
+    let responses: PublishResponse[] = okResponses(threshold);
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
       calls.push(event);
       return responses;
@@ -1761,7 +1761,7 @@ describe("ConcordCommunity (DI, no network)", () => {
     const published: NostrEvent[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
       published.push(event);
-      return [];
+      return _relays.map((from) => ({ from, ok: true }));
     };
     const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
 
@@ -2928,7 +2928,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
     const published: NostrEvent[] = [];
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], event: NostrEvent) => {
       published.push(event);
-      return [];
+      return _relays.map((from) => ({ from, ok: true }));
     };
     const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
 
@@ -3465,7 +3465,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    let responses: PublishResponse[] = [];
+    let responses: PublishResponse[] = REFOUND_PROTOCOL_RELAYS.map((from) => ({ from, ok: true }));
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
@@ -3557,7 +3557,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const pubkey = await signer.getPublicKey();
     const relays = [REFOUND_PROTOCOL_A, MALFORMED_RELAY, REFOUND_PROTOCOL_B];
     const pool = fakePool();
-    let responses: PublishResponse[] = [];
+    let responses: PublishResponse[] = REFOUND_PROTOCOL_RELAYS.map((from) => ({ from, ok: true }));
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
@@ -3596,7 +3596,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const pubkey = await signer.getPublicKey();
     const relays = [MALFORMED_RELAY, MALFORMED_RELAY_2];
     const pool = fakePool();
-    let responses: PublishResponse[] = [];
+    let responses: PublishResponse[] = REFOUND_PROTOCOL_RELAYS.map((from) => ({ from, ok: true }));
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
@@ -3632,7 +3632,7 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
     const pool = fakePool();
-    let responses: PublishResponse[] = [];
+    let responses: PublishResponse[] = REFOUND_PROTOCOL_RELAYS.map((from) => ({ from, ok: true }));
     (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
 
     const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });

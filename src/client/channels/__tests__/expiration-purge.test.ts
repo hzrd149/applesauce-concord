@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
+import { firstValueFrom } from "rxjs";
 import { deferred, ManualClock } from "@/client/__tests__/test-utils.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { deriveBaseKeys, deriveChannelPlanes } from "@/helpers/keys.ts";
@@ -77,12 +78,24 @@ async function harness(timeoutMs?: number) {
   };
   const expiry = new CommunityExpiration(host);
   const close = async () => {
+    expiry.dispose();
     duties.dispose();
     store.dispose();
     await store.drain();
     await database.close();
   };
-  return { store, database, duties, owned, deletedChannels, diagnostics, expiry, host, close };
+  return {
+    store,
+    database,
+    duties,
+    owned,
+    deletedChannels,
+    diagnostics,
+    expiry,
+    host,
+    close,
+    rotate: () => material.root_epoch++,
+  };
 }
 
 function row(partition: string, n: number, signed = 20, index = signed, kind = 9): Envelope {
@@ -93,6 +106,58 @@ function row(partition: string, n: number, signed = 20, index = signed, kind = 9
     rumor: { ...original.rumor, kind, tags: [["expiration", String(signed)]] },
   };
 }
+
+it("an interrupted coordinate sweep cannot clear failures and terminal disposal suppresses late status", async () => {
+  const h = await harness();
+  const entered = deferred();
+  const release = deferred();
+  const read = h.host.store.envelopes.bind(h.host.store);
+  let mode: "fail" | "park" | "good" = "fail";
+  const failure = new Error("expiry read failed");
+  h.host.store.envelopes = async (...args) => {
+    if (mode === "fail") throw failure;
+    if (mode === "park") {
+      entered.resolve();
+      await release.promise;
+    }
+    return read(...args);
+  };
+  try {
+    await h.store.partition("channels");
+    await expect(h.expiry.purge()).rejects.toBeInstanceOf(AggregateError);
+    mode = "park";
+    const retry = h.expiry.purge();
+    await entered.promise;
+    h.rotate();
+    release.resolve();
+    await retry;
+    expect((await firstValueFrom(h.expiry.status$)).failures).toEqual([{ partition: "channels", error: failure }]);
+    mode = "good";
+    await h.expiry.purge();
+    expect((await firstValueFrom(h.expiry.status$)).failures).toEqual([]);
+    const finish = deferred();
+    const started = deferred();
+    h.host.store.envelopes = async (...args) => {
+      started.resolve();
+      await finish.promise;
+      return read(...args);
+    };
+    let emissions = 0;
+    let completed = false;
+    h.expiry.status$.subscribe({ next: () => emissions++, complete: () => completed = true });
+    const pending = h.expiry.purge();
+    await started.promise;
+    h.expiry.dispose();
+    expect(completed).toBe(true);
+    const before = emissions;
+    finish.resolve();
+    await pending;
+    expect(emissions).toBe(before);
+  } finally {
+    release.resolve();
+    await h.close();
+  }
+});
 
 it("expiry reconciles its own batch deletes and keeps newer inserts outside that sweep", async () => {
   const h = await harness();
@@ -232,8 +297,15 @@ it("expiry reports a partition enumeration failure without counting an unswept l
     h.host.store.partitionState = () => {
       throw error;
     };
+    await expect(h.expiry.purge()).rejects.toBeInstanceOf(AggregateError);
+    await expect(h.expiry.purge()).rejects.toBeInstanceOf(AggregateError);
+    expect(await firstValueFrom(h.expiry.status$)).toEqual({
+      running: false,
+      failures: [{ partition: "channels", error }],
+    });
+    h.host.store.partitionState = h.store.partitionState.bind(h.store);
     expect(await h.expiry.purge()).toBe(0);
-    expect(h.diagnostics).toEqual([{ stage: "expiration-purge", key: "channels", error }]);
+    expect(await firstValueFrom(h.expiry.status$)).toEqual({ running: false, failures: [] });
   } finally {
     await h.close();
   }
@@ -254,17 +326,51 @@ it("expiry reports unknown removal outcomes and never counts or duplicates a tim
       await release.promise;
       return remove(...args);
     };
-    expect(await h.expiry.purge()).toBe(0);
+    await expect(h.expiry.purge()).rejects.toBeInstanceOf(AggregateError);
     expect(submitted).toBe(1);
-    expect(h.diagnostics[0]).toMatchObject({ stage: "expiration-purge", key: "channels" });
-    expect(h.diagnostics[0].error).toBeInstanceOf(EnvelopeOperationError);
-    expect(h.diagnostics[0].error).toMatchObject({ status: "unknown" });
+    const status = await firstValueFrom(h.expiry.status$);
+    expect(status.failures[0]).toMatchObject({ partition: "channels" });
+    expect(status.failures[0].error).toBeInstanceOf(EnvelopeOperationError);
+    expect(status.failures[0].error).toMatchObject({ status: "unknown", reason: "timeout", phase: "dispatched" });
     expect((await h.store.drain(Date.now())).status).toBe("incomplete");
     release.resolve();
     expect((await h.store.drain()).status).toBe("settled");
     expect(await h.expiry.purge()).toBe(0);
+    expect(await firstValueFrom(h.expiry.status$)).toEqual({ running: false, failures: [] });
     expect(submitted).toBe(1);
     expect(await partition.has([expired.wrapId])).toEqual(new Set());
+  } finally {
+    release.resolve();
+    await h.close();
+  }
+});
+
+it("a coordinate change during the final removal counts its commit without claiming a complete recovery", async () => {
+  const h = await harness();
+  const entered = deferred();
+  const release = deferred();
+  try {
+    const partition = await h.store.partition("channels");
+    await h.database.put([row("channels", 1)], partition.lease);
+    const read = h.host.store.envelopes;
+    const failure = new Error("prior scan failure");
+    h.host.store.envelopes = () => Promise.reject(failure);
+    await expect(h.expiry.purge()).rejects.toBeInstanceOf(AggregateError);
+    h.host.store.envelopes = read;
+    const remove = h.host.store.remove;
+    h.host.store.remove = async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return remove(...args);
+    };
+    const retry = h.expiry.purge();
+    await entered.promise;
+    h.rotate();
+    release.resolve();
+    expect(await retry).toBe(1);
+    expect((await firstValueFrom(h.expiry.status$)).failures).toEqual([{ partition: "channels", error: failure }]);
+    expect(await h.expiry.purge()).toBe(0);
+    expect((await firstValueFrom(h.expiry.status$)).failures).toEqual([]);
   } finally {
     release.resolve();
     await h.close();
@@ -302,13 +408,14 @@ it("expiry skips a generation fenced between page and removal and continues past
       },
       remove: privateLane.remove.bind(privateLane),
     }, publicLane);
-    const removed = await h.expiry.purge();
+    await expect(h.expiry.purge()).rejects.toBeInstanceOf(AggregateError);
     // A row gone from the later public lane proves the sweep continued after the failed read.
     expect(await publicLane.has([expired.wrapId])).toEqual(new Set());
     expect(fresh).toBeDefined();
     expect(await fresh?.has([old.wrapId])).toEqual(new Set([old.wrapId]));
-    expect(removed).toBe(1);
-    expect(h.diagnostics.map(({ key }) => key)).toEqual([brokenPartition]);
+    expect((await firstValueFrom(h.expiry.status$)).failures.map(({ partition }) => partition)).toEqual([
+      brokenPartition,
+    ]);
   } finally {
     await h.close();
   }

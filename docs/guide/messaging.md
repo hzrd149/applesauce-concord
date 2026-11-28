@@ -179,7 +179,8 @@ it, and its `sendMessage` takes one object `{ text, replyTo, files, emojis, subj
 
 Good to know:
 
-- Sends show up in the local timeline at once and publish in the background; `diagnostics$` reports background failures.
+- Sends appear locally before relay settlement; await the action to catch publication failures, whose
+  `ConcordPublicationError` identifies the rumor and wrap.
 - Sending to a private channel you hold no key for throws `MissingChannelKeyError` before anything is uploaded.
 - If the community's message timer has already run out by the time a send is signed, it throws
   `MessageAlreadyExpiredError` and publishes nothing.

@@ -49,7 +49,8 @@ generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
   [storage](./guide/storage#when-history-is-deleted).
 - **Do** keep composer text in `channel.draft()` and send it with `draft.send()`, which keeps edits made while sending;
   pass a `draftStore` to keep drafts across reloads. See [drafts](./guide/messaging#drafts).
-- **Do** watch `client.diagnostics$` for background failures instead of the console.
+- **Do** await action rejections and observe resource-owned current statuses for background failures; use the logger for
+  developer tracing.
 - **Don't** equate `start()` or `"live"` with complete messages: inspect community `syncCoverage$` for per-author
   data-plane attempts and relay outcomes; terminal coverage awaits admitted writes and can retain partial results
   despite failures. See [sync](./guide/client#how-sync-works).

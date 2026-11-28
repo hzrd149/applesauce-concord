@@ -96,7 +96,6 @@ async function fixture(options: {
     protocolRelays: () => [],
     transportRelays: of([]),
     bans: of(new Set<string>()),
-    rotationDiagnostics: undefined,
     ledger,
     runtime: options.phase
       ? testRuntime(state, {

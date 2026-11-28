@@ -45,6 +45,9 @@ export interface CommunityListDocumentOptions {
   sync: Pick<ConcordCommunityListSync, "status" | "status$" | "locked" | "locked$">;
   /** Background failures. */
   diagnostics: Pick<DiagnosticsSink, "report" | "reportDuty">;
+  /** Current account mirror outcomes, separate from relay-list knowledge. */
+  onMirrorRead?: (error?: unknown) => void;
+  onMirrorWrite?: (error?: unknown) => void;
 }
 
 /**
@@ -87,6 +90,9 @@ export class CommunityListDocument {
   /** Serializes material refreshes so each persistence snapshot starts from the latest committed list. */
   private tail: Promise<void> = Promise.resolve();
   private documentRevision = 0;
+  private mirrorWrite = 0;
+  private mirrorRead = 0;
+  private disposed = false;
   /** Aborted and replaced on each invalidation, retiring the saves started under it. */
   private publication = new AbortController();
   private signalHydrated?: () => void;
@@ -282,13 +288,20 @@ export class CommunityListDocument {
    *
    * @param account The signed-in account.
    */
-  persist(
+  async persist(
     account: string,
     entries: CommunityListCommunity[] = this.entries,
     tombstones: CommunityTombstone[] = this.tombstones,
     extras: Record<string, unknown> = this.extras,
   ): Promise<void> {
-    return writeMirrorDocument(this.options.storage, account, extras, entries, tombstones);
+    const attempt = ++this.mirrorWrite;
+    try {
+      await writeMirrorDocument(this.options.storage, account, extras, entries, tombstones);
+      if (!this.disposed && attempt === this.mirrorWrite) this.options.onMirrorWrite?.();
+    } catch (error) {
+      if (!this.disposed && attempt === this.mirrorWrite) this.options.onMirrorWrite?.(error);
+      throw error;
+    }
   }
 
   /** Write the mirror while already holding the document lane; failures are reported, never thrown. */
@@ -310,6 +323,7 @@ export class CommunityListDocument {
    *  the identical CORD-02 §8 primitives — a mirror can contribute an unpublished join but can
    *  never clobber a tombstone another device wrote. */
   async restoreMirror(account: string): Promise<void> {
+    const attempt = ++this.mirrorRead;
     try {
       await this.mutate(async () => {
         // A restart must read after any accepted obsolete save is compensated.
@@ -322,7 +336,9 @@ export class CommunityListDocument {
           extras: { ...this.extras, ...mirror },
         });
       }, false);
+      if (!this.disposed && attempt === this.mirrorRead) this.options.onMirrorRead?.();
     } catch (error) {
+      if (!this.disposed && attempt === this.mirrorRead) this.options.onMirrorRead?.(error);
       this.options.diagnostics.report({ stage: "mirror-read", error });
     }
   }
@@ -388,6 +404,7 @@ export class CommunityListDocument {
 
   /** Complete {@link memberships$}: the client is disposed (IN-03). */
   dispose(): void {
+    this.disposed = true;
     this.changed$.complete();
   }
 }

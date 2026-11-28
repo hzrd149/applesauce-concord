@@ -4,6 +4,11 @@
 
 ### Breaking Changes
 
+- Public diagnostic streams and callbacks are removed; handle action rejections and observe Community List, invite,
+  ingestion, material, cleanup and maintenance owners for current failure and recovery state.
+- Explicit `saveCommunityList()` and `refreshInviteBundles()` now reject failed work, while optional membership-list
+  synchronization remains inspectable on `communityListStatus$`.
+
 - Message and plane publication actions now await relay settlement and reject with `ConcordPublicationError` identifying
   the originating rumor and wrap, while local echo remains immediate.
 - Explicit expiration purges, failed invite creation, dismissal persistence and non-durable unbans now reject to their
@@ -79,7 +84,6 @@
   can stop at the first anchor.
 - `shouldAdoptRotation(existing, candidate)` in `/helpers` reports whether a rekey should replace the held key, using
   the same rule the client applies to root and channel rotations.
-- `ConcordPrivateChannelOptions.rotationDiagnostics` accepts any object with `next`, not only a `Subject`.
 - `ConcordPrivateChannelOptions.now` lets a standalone private channel judge time-limited evidence against your own
   clock instead of the wall clock.
 

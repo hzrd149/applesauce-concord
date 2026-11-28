@@ -68,7 +68,7 @@ describe("ConcordClient teardown", () => {
       after<{ all: unknown[] }>(client.directInvites$, (invites) => `direct-invites:${invites?.all.length}`);
       after<boolean>(client.communityListDirty$, (dirty) => `dirty:${dirty}`);
       subscriptions.push(client.memberships$.subscribe({ complete: () => trace.push("memberships:complete") }));
-      subscriptions.push(client.diagnostics$.subscribe({ complete: () => trace.push("diagnostics:complete") }));
+      subscriptions.push(client.invites.status$.subscribe({ complete: () => trace.push("invite-status:complete") }));
 
       client.dispose();
 
@@ -83,11 +83,13 @@ describe("ConcordClient teardown", () => {
         "dirty:false",
         "phase:idle",
         "purge.clear",
+        "receiver.stop",
+        "direct-invites:0",
         "receiver.dispose",
         "receiver.stop",
         "invites.dispose",
         "invites.stop",
-        "diagnostics:complete",
+        "invite-status:complete",
         "memberships:complete",
       ]);
     } finally {

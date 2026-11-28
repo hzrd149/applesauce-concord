@@ -6,14 +6,12 @@ import { expect } from "@std/expect";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { BehaviorSubject, Subject } from "rxjs";
 import { PrivateKeySigner } from "applesauce-signers";
-import type { Debugger } from "applesauce-core";
 import { getEventHash } from "applesauce-core/helpers/event";
 
 import { pinsLocator } from "@/helpers/crypto.ts";
 import { createPinProof, encodePinList, type PinEntry } from "@/helpers/pins.ts";
 import { sealRumor } from "@/operations/gift-wrap.ts";
 import { VSK } from "@/types.ts";
-import { DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
 import { DutyScope } from "@/client/runtime/lifecycle.ts";
 import { valueStream } from "@/client/runtime/value-stream.ts";
 import type { ChannelSourceRetirement } from "@/client/sync/channel-retirement.ts";
@@ -42,9 +40,7 @@ async function foreignEntry(): Promise<PinEntry> {
 
 it("a source retirement on a watched list with no verifiable targets re-emits its channel inputs", async () => {
   const clock = new ManualClock({ now: 1_700_000_000_000, random: 0 });
-  const log = Object.assign(() => {}, { extend: () => log }) as unknown as Debugger;
-  const sink = new DiagnosticsSink(log, () => {});
-  const duties = new DutyScope({ clock, report: (report) => sink.reportDuty(report) });
+  const duties = new DutyScope({ clock });
   const eid = pinsLocator(hexToBytes(COMMUNITY), CHANNEL);
   const view = {
     material: { community_id: COMMUNITY, channels: [] },
@@ -81,7 +77,6 @@ it("a source retirement on a watched list with no verifiable targets re-emits it
       privateWrites: { assertPrivateWrite: () => {} },
       sourceRetirements$: retirements,
       duties,
-      diagnostics: sink,
       upkeep: true,
     } as unknown as ConstructorParameters<typeof CommunityPins>[0],
   );

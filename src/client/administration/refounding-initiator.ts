@@ -23,7 +23,7 @@ import {
 } from "../../helpers/permissions.ts";
 import { parseWritersEdition } from "../../helpers/writers.ts";
 import { type CommunityState, type JoinMaterial, PERM } from "../../types.ts";
-import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
+import type { Debugger } from "applesauce-core";
 import { readMembershipSnapshotChunk, type SnapshotIdentity } from "../state/membership-projections.ts";
 import { foldControl } from "../../helpers/control.ts";
 import { acceptedPredecessor } from "../sync/capabilities.ts";
@@ -101,7 +101,8 @@ export interface RefoundingInitiatorOptions {
     /** Retains ownership through persistence and any restoration. Runs the check at commit boundaries. */
     propose(proposal: RefoundingProposal): Promise<boolean>;
   };
-  readonly diagnostics: { report(diagnostic: ConcordDiagnostic): void };
+  /** Optional developer logger for discarded pending work. */
+  readonly log?: Debugger;
   readonly proofs: RefoundingProofPort;
   readonly hooks: {
     /** Repair writer delivery when the bundled rotation needs a writer for the installed root. */
@@ -158,7 +159,7 @@ export class RefoundingInitiator {
     return this.enqueue(async () => {
       await this.wait(this.options.authority.ready());
       this.assertActive();
-      const { store, diagnostics } = this.options;
+      const { store, log } = this.options;
       const proof = this.options.proofs.open(this.scope.signal);
       try {
         let verify = () => {};
@@ -181,7 +182,7 @@ export class RefoundingInitiator {
             };
             return reason;
           },
-          diagnostics,
+          log,
         });
       } finally {
         proof.close();

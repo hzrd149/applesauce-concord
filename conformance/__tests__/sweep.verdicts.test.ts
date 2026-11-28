@@ -20,6 +20,9 @@
 // Envelope-store cutover: refreshed entries tagged with the 58320c9, 221e3bc or 98f43c1 bases are from isolated
 // working-tree snapshots.
 // Each cited test passed the typed baseline and failed with an assertion in two typed mutant runs.
+// Operation-status migration: entries at 3e01dc553dc538ddfca43c088a1228582f3e3455 were measured by sweep.ts
+// with confirmation in an authorized clean scratch commit based on 358920e48112b7108871c6bf123338bd6007a599
+// (including 6baedc7). This is actual scratch provenance, not a claim that the shared checkout had been committed.
 
 /// <reference lib="deno.ns" />
 // Test-only: see ledger.test.ts for why this guard opts into the Deno namespace.
@@ -60,11 +63,10 @@ const SUPPLEMENTAL_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "EXP-01.every-folded-channel",
     verdict: "killed",
-    mutation: "exp-purge-opened-stores-only",
-    digest: "f6fc0e4c1f45026494c87b5e76c16204d08bde2812d383d1c0922315e5e33221",
-    failing:
-      "community envelope expiry (CORD-08 §§2–3) > purge sweeps a persistent channel store never opened this session",
-    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
+    mutation: "exp-purge-opens-deleted-private-generation",
+    digest: "3083d3101107529042aadc07021c62763dda03be2ad3e97cdbf9a9d9362ba33a",
+    failing: "expiry never visits a deleted channel whose key and open generation are still held",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "EXP-01.private-and-held-epochs",
@@ -155,10 +157,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "LIST-01.resumable-join",
     verdict: "killed",
     mutation: "list-join-save-skipped-after-failed-publish",
-    digest: "58a21afdb9fa2fececf21feb552540bdc6d3cceffb330f153f18d7b89f7de1fe",
+    digest: "9454366046f46110d95d7f7ffa7e0ce557b1410645dde9497e29c3e2520364de",
     failing:
       "Resumable joins (D-34) > a join rejected after it recorded the membership keeps it saved, and a retried join publishes exactly one Join and resolves (D-34, model seed 40)",
-    sweptAt: "609d35641267a661546bc5b187488c39608ec121",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "LIST-01.save-view-current",
@@ -641,8 +643,8 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     verdict: "killed",
     mutation: "pin-rate-limit-never-defers",
     digest: "36372d6b2cdba4a41cc0538322a84ca430daa6ceb2d310f7917dab28a8bdae6a",
-    failing: "PinMaintainer upkeep > rate limiting defers upkeep and reports pin-upkeep-skipped",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    failing: "PinMaintainer upkeep > rate limiting exposes scheduled deferral and clears it after publication",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "PIN-03.opt-out",
@@ -775,10 +777,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "PIN-08.stops-on-authority-loss",
     verdict: "killed",
-    mutation: "pin-duty-eligible-ignores-write-authority",
-    digest: "fcac9585fa9597effd7850871241f671ac4282bbb72f170d283329e171c132ae",
+    mutation: "pin-publication-ignores-authority-loss",
+    digest: "721806edeb31c2614fe0cb929bb4325c10b626cfb8040a03aad466e2b32d87d5",
     failing: "PinMaintainer upkeep > demotion during publication aborts before the edition is published",
-    sweptAt: "d161ea992e47454a728482b2ce8dd4cd50b605ba",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "PIN-09.reactive-pins",
@@ -808,10 +810,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "PIN-10.demotion",
     verdict: "killed",
-    mutation: "pin-duty-eligible-ignores-write-authority",
-    digest: "fcac9585fa9597effd7850871241f671ac4282bbb72f170d283329e171c132ae",
+    mutation: "pin-publication-ignores-authority-loss",
+    digest: "721806edeb31c2614fe0cb929bb4325c10b626cfb8040a03aad466e2b32d87d5",
     failing: "PinMaintainer upkeep > demotion during publication aborts before the edition is published",
-    sweptAt: "d161ea992e47454a728482b2ce8dd4cd50b605ba",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "PIN-10.fresh-post-rotation-reader",
@@ -859,11 +861,11 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "REL-01.pin-invalid-entry-dropped",
     verdict: "killed",
-    mutation: "pin-collapse-stops-at-invalid-entry",
-    digest: "948520a3615a3e05051e6923629ffcb16b5e1928113fffed2de177bd8f0f375b",
+    mutation: "pin-proof-mac-unchecked",
+    digest: "fced2f1bb6aa01bbdab65d97976aeded7254e43a4db7200235a0323af39dc98d",
     failing:
       "pin verifier steps (CORD-04 §7 proof bundle) > an entry failing any verifier step is invalid and dropped alone (CORD-04 §7 proof bundle)",
-    sweptAt: "cd17076bc0818e6200e38696215648177e6e46c7",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "REL-01.pin-violating-edition-empty-list",
@@ -895,10 +897,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "EXP-01.bounded-sweep",
     verdict: "killed",
-    mutation: "exp-purge-wall-clock",
-    digest: "5d86800517d297378cb3b0389e47ef75ad912111a0670dd397cdb938eaee3380",
-    failing: "expiry reconciles its own batch deletes and keeps newer inserts outside that sweep",
-    sweptAt: "f9c5bb7e4d03bb7ef465afb499739c2200db6e77",
+    mutation: "exp-purge-failure-aborts",
+    digest: "3669ec298e1cfe0c439e723657060246339881a49d62a829f8c8e100b662fca1",
+    failing: "expiry skips a generation fenced between page and removal and continues past a failing partition",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "EXP-02.never-displayed",
@@ -919,10 +921,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "EXP-03.bounded",
     verdict: "killed",
-    mutation: "exp-schedule-never-rearms",
-    digest: "90da0fefe0b76248128ce6ed52a20009fba95f4d6104602094fee17918db6d71",
+    mutation: "exp-schedule-overlaps",
+    digest: "84db9a6b458f836c3ce551d6a2555a0bb1ee3e354bc9ecdc87a1dbf822a636f6",
     failing: "community.schedulePurge (EXP-03, D-09..D-12) > a scheduled sweep never overlaps another sweep",
-    sweptAt: "5f3b586e195d3214ac176b96a71557f5a7dfe3e6",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "EXP-03.client-fan-out",
@@ -936,10 +938,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "EXP-03.opt-in-owned",
     verdict: "killed",
-    mutation: "exp-schedule-default-on",
-    digest: "25713355d0af0de47b5d386540aba2e409d1ebabcb7e248b1503b63d9ecef3e5",
-    failing: "community.schedulePurge (EXP-03, D-09..D-12) > no purge is scheduled by default",
-    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
+    mutation: "exp-schedule-ignores-replacement",
+    digest: "06bcb63e1051ed3d6d8e66ebda71977c4ca327da4ad3094e14ad17673935f987",
+    failing: "community.schedulePurge (EXP-03, D-09..D-12) > schedulePurge sweeps at once, then once per interval",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "EXP-03.options-type-only",
@@ -1279,11 +1281,11 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
   {
     row: "BAN-04.typed-non-convergence",
     verdict: "killed",
-    mutation: "ban-heal-never-gives-up",
-    digest: "341186cae9030a2ff2c98b4e1ae93b12e49c2a3282e0a7670fae8c4fbfe60661",
+    mutation: "ban-non-convergence-reported-repeatedly",
+    digest: "72b85479886120470b4c9302dd104c5aa09f924ed5a362714e9cbb7c6d0c9764",
     failing:
       "ban re-heal (BAN-03, BAN-04, D-11..D-15) > three heal publications without convergence report BanlistReHealError non-convergence once (D-15)",
-    sweptAt: "2591e500a8c1b786b0974c2174b752e097916a07",
+    sweptAt: "3e01dc553dc538ddfca43c088a1228582f3e3455",
   },
   {
     row: "BAN-05.devices",

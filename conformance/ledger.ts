@@ -46,7 +46,7 @@ const OFFLINE_JOINS = "../e2e/community-list/resumable-joins.test.ts";
 const OFFLINE_SYNC_API = "../e2e/community-list/sync-api.test.ts";
 const READ = "client/community-list/__tests__/read.test.ts";
 const SYNC = "client/community-list/__tests__/sync.test.ts";
-const DIAGNOSTICS = "../e2e/client/diagnostics.test.ts";
+const OPERATION_STATUS = "../e2e/client/operation-status.test.ts";
 const REQUIRED = "../e2e/publishing/required-stages.test.ts";
 const LINEAGE = "helpers/__tests__/edition-lineage.test.ts";
 const LANE = "client/community-list/__tests__/lane.test.ts";
@@ -259,25 +259,21 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     id: "FND-04.typed-diagnostics",
     requirement: "FND-04",
     level: "MUST",
-    rule: "Background failures are reported as typed, stage-labelled diagnostics and never printed to the console.",
+    rule:
+      "Background failures remain current on their typed operation owner until matching recovery; action failures reject their caller, without exposing secrets or printing to the console.",
     phase: 1,
     status: "covered",
     tests: [
       ...refs(
-        DIAGNOSTICS,
-        "client diagnostics$ reports a failed community list save with its stage",
-        "community diagnostics$ reports a failed plane publish with its plane",
-        "community diagnostics$ reports a plane publish that no relay accepted (D-22)",
-        "background invite bundle and Invite List publishes that no relay accepted are reported (D-22)",
-        "the token-leak walk finds a secret in an error's responses, transport errors and cause",
-        "a channel rekey wrap the pool rejects is reported as channel-rekey-publish",
-        "a channel rekey wrap the pool refuses is reported as channel-rekey-publish",
-        "a channel grant the pool rejects is reported as channel-grant-publish",
-        "a channel grant the pool refuses is reported as channel-grant-publish",
-        "a bundle re-post the pool rejects is reported as invite-bundle-refresh-publish",
-        "a bundle re-post the pool refuses is reported as invite-bundle-refresh-publish",
-        "diagnostics never carry invite tokens",
-        "no background failure is printed to the console",
+        OPERATION_STATUS,
+        "operation-owned failures through client and community",
+        "failed Community List publication remains current until the matching save succeeds",
+        "mint failure rejects before recording an invite and private list failure stays on the manager",
+        "the secret walk reaches relay responses, transport errors, nested causes and byte arrays",
+        "incomplete startup read and blocked writes remain current on the Community List",
+        "invalid refresh status never exposes invite tokens or signer secrets",
+        "owner statuses are read-only, complete on disposal, and replace public diagnostic streams",
+        "action failures reject without printing warnings to the console",
       ),
       ...refs(
         REQUIRED,
@@ -955,13 +951,13 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     requirement: "PIN-03",
     level: "MUST",
     rule:
-      "Upkeep is bounded: rate limiting defers work and reports pin-upkeep-skipped, and a failed acknowledgment retries a bounded number of times before duty-exhausted.",
+      "Upkeep is bounded: rate limiting exposes a scheduled deferral, and failed acknowledgments retain a current error after bounded attempts.",
     phase: 2,
     status: "covered",
     tests: refs(
       MAINTAINER,
-      "rate limiting defers upkeep and reports pin-upkeep-skipped",
-      "a failed acknowledgment retries within bounded attempts and then reports duty-exhausted",
+      "rate limiting exposes scheduled deferral and clears it after publication",
+      "repeated failed acknowledgments replace the current error and stop at the attempt budget",
     ),
   },
   {
@@ -1500,7 +1496,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ),
       ...refs(
         RESTART,
-        "a corrupt or forged stored record is dropped with a fragment-restore diagnostic and start() still resolves (D-03)",
+        "a corrupt or forged stored record exposes a restoration error and start() still resolves (D-03)",
       ),
     ],
   },
@@ -1791,7 +1787,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(
         EXTENSIONS,
         "a scoped write to fragment 1 writes fragment 0 first with stranded fields, then fragment 1 without them (D-18)",
-        "a scoped write to fragment 1 keeps its fields and reports fragment-extension-retained when fragment 0 is not held (D-18)",
+        "a scoped write to fragment 1 retains its extension fields when fragment 0 is not held (D-18)",
         "a write interrupted after fragment 0 still holds every stranded field (D-18)",
         "fragment-level fields union lowest index wins onto fragment 0 (D-10)",
         "strandedExtensionKeys names the list-level fields that only fragment 0 may carry",
@@ -3123,7 +3119,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     spec: "CORD-06 §3",
     level: "SHOULD",
     rule:
-      "discardPendingRefounding() removes a stored Refounding only when refound() refuses to finish it (blocked, from another epoch, or prepared against a since-changed state), reports the removal on diagnostics$ as refounding-discarded and resolves true, after which refound() runs again; a record refound() can still finish is kept and the call resolves false.",
+      "discardPendingRefounding() removes a stored Refounding only when refound() refuses to finish it (blocked, from another epoch, or prepared against a since-changed state) and resolves true, after which refound() runs again; a record refound() can still finish is kept and the call resolves false.",
     phase: 5,
     status: "covered",
     tests: refs(
@@ -3325,7 +3321,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     requirement: "BAN-04",
     level: "MUST",
     rule:
-      "After three heal publications for one ban without it holding, the member is given up and a BanlistReHealError with reason non-convergence is reported once on diagnostics$ (D-15).",
+      "After three heal publications for one ban without it holding, the member is given up and retains one current scoped BanlistReHealError with reason non-convergence (D-15).",
     phase: 5,
     status: "covered",
     tests: refs(

@@ -69,6 +69,8 @@ export interface MaterialProposal<S> {
   readonly capability?: MaterialCapabilityChange;
   /** Persist supporting evidence before material. This must not perform network or signer work. */
   persistEvidence?(candidate: MaterialCandidate<S>, context: MaterialWriteContext): WriteResult;
+  /** Stable identity of the evidence resource being repaired; callbacks recreated for retries share this identity. */
+  evidenceRecoveryKey?: string;
   /** Install any coupled child state synchronously. Must not throw or perform asynchronous work. */
   install?(snapshot: MaterialSnapshot<S>): void;
 }
@@ -82,9 +84,20 @@ export type MaterialCommitResult =
 
 /** An operational status stream, separate from the last committed view. */
 export type MaterialLedgerStatus =
-  | { kind: "idle" | "disposed" }
-  | { kind: "busy"; operationId: string }
-  | { kind: "degraded"; operationId: string; phase: MaterialWriteContext["phase"] };
+  & (
+    | { kind: "idle" | "disposed" }
+    | { kind: "busy"; operationId: string }
+    | { kind: "degraded"; operationId: string; phase: MaterialWriteContext["phase"] }
+  )
+  & {
+    /** Current failed material operation; idle alone is not proof its requested material became durable. */
+    readonly failure?: {
+      readonly operationId: string;
+      readonly phase: MaterialWriteContext["phase"];
+      readonly outcome: "failed" | "unknown";
+      readonly error?: unknown;
+    };
+  };
 
 /** A drain never cancels a pending durable write. An unresolved phase may survive a failed adapter call. */
 export type MaterialDrainResult = { kind: "settled" } | { kind: "incomplete"; operationIds: string[] };
@@ -137,6 +150,9 @@ export class MaterialLedger<S = never> {
   #active?: Pending<S>;
   #blocked?: { operationId: string; phase: MaterialWriteContext["phase"] };
   #disposed = false;
+  #failure?: MaterialLedgerStatus["failure"];
+  #failedMaterial?: string;
+  #failedEvidenceKey?: string;
 
   /** Consistent material and staged state; completes on disposal. Initial material is only a seed. */
   readonly committed$: Observable<MaterialSnapshot<S>>;
@@ -227,10 +243,11 @@ export class MaterialLedger<S = never> {
   }
 
   #notify(): void {
-    if (this.#blocked) this.#status.next({ kind: "degraded", ...this.#blocked });
+    const failure = this.#failure ? { failure: this.#failure } : {};
+    if (this.#blocked) this.#status.next({ kind: "degraded", ...this.#blocked, ...failure });
     else if (this.#active) {
-      if (!this.#active.timedOut) this.#status.next({ kind: "busy", operationId: this.#active.id });
-    } else this.#status.next({ kind: this.#disposed ? "disposed" : "idle" });
+      if (!this.#active.timedOut) this.#status.next({ kind: "busy", operationId: this.#active.id, ...failure });
+    } else this.#status.next({ kind: this.#disposed ? "disposed" : "idle", ...failure });
   }
 
   #pump(): void {
@@ -247,6 +264,7 @@ export class MaterialLedger<S = never> {
       if (!this.#active) this.#notify();
     };
     void this.#run(pending).then(finish, (error: unknown) => {
+      this.#failure = { outcome: "unknown", phase: "save", operationId: pending.id, error };
       this.#lock(pending, "save");
       finish({ kind: "unknown", phase: "save", operationId: pending.id, error });
     });
@@ -266,7 +284,8 @@ export class MaterialLedger<S = never> {
     const cancelTimeout = this.#clock.schedule(this.#timeoutMs, () => {
       pending.timedOut = true;
       this.#cancelQueue("blocked");
-      this.#status.next({ kind: "degraded", operationId: pending.id, phase });
+      this.#failure = { outcome: "unknown", operationId: pending.id, phase };
+      this.#status.next({ kind: "degraded", operationId: pending.id, phase, failure: this.#failure });
       pending.finish({ kind: "unknown", phase, operationId: pending.id });
     });
     try {
@@ -295,6 +314,7 @@ export class MaterialLedger<S = never> {
     const capability = proposal.capability;
     const cleanup = capability?.kind === "remove-private-channel" ? capability.cleanup : undefined;
     let invalid: { kind: "invalid"; error: unknown } | undefined;
+    const completedPhases = new Set<MaterialWriteContext["phase"]>();
     const valid = (): boolean => {
       try {
         return !this.#disposed && !pending.timedOut && sameCoordinate(proposal.initial, held.material) &&
@@ -310,6 +330,14 @@ export class MaterialLedger<S = never> {
       result: WriteSettlement,
       mustResolve = false,
     ): MaterialCommitResult => {
+      this.#failedMaterial = desiredMaterial;
+      this.#failedEvidenceKey = phase === "evidence" ? proposal.evidenceRecoveryKey : undefined;
+      this.#failure = {
+        operationId,
+        phase,
+        outcome: result.outcome === "unknown" ? "unknown" : "failed",
+        ...(Object.hasOwn(result, "error") ? { error: result.error } : {}),
+      };
       if (result.outcome === "unknown" || mustResolve) this.#lock(pending, phase);
       if (
         cleanup && (phase === "save" && result.outcome === "unknown" || phase === "restore" ||
@@ -350,15 +378,23 @@ export class MaterialLedger<S = never> {
       return { kind: "invalid", error };
     }
     if (!valid()) return stale();
+    // Kept only inside this owner, never exposed: matching recovery must install the failed requested material,
+    // rather than clear its failure because an unrelated proposal succeeded.
+    const desiredMaterial = JSON.stringify(candidate.material);
     if (proposal.persistEvidence) {
       const result = await this.#write(pending, "evidence", (context) => proposal.persistEvidence!(candidate, context));
-      if (result.outcome !== "applied") return failure("evidence", result);
+      if (result.outcome !== "applied") {
+        this.#failedMaterial = desiredMaterial;
+        return failure("evidence", result);
+      }
+      completedPhases.add("evidence");
       if (!valid()) return stale();
     }
     const abort = async (): Promise<MaterialCommitResult | undefined> => {
       if (!cleanup) return undefined;
       const result = await this.#write(pending, "abort-removal", (context) => cleanup.abort(context));
       if (result.outcome !== "applied") return failure("abort-removal", result, true);
+      completedPhases.add("abort-removal");
       return undefined;
     };
     if (cleanup) {
@@ -368,20 +404,28 @@ export class MaterialLedger<S = never> {
         (context) => cleanup.prepare(context, held.material, candidate.material),
       );
       if (result.outcome !== "applied") return failure("prepare-removal", result);
+      completedPhases.add("prepare-removal");
       if (!valid()) return await abort() ?? stale();
     }
     const saved = candidate.material !== held.material;
     if (saved) {
       const result = await this.#write(pending, "save", (context) => this.#options.save(candidate.material, context));
+      if (result.outcome !== "applied") this.#failedMaterial = desiredMaterial;
       if (result.outcome === "unknown") return failure("save", result);
       if (result.outcome === "not-applied") return await abort() ?? failure("save", result);
+      completedPhases.add("save");
     }
     if (!valid()) {
       if (saved) {
         const result = await this.#write(pending, "restore", (context) => this.#options.save(held.material, context));
         if (result.outcome !== "applied") return failure("restore", result, true);
       }
-      return await abort() ?? stale();
+      const aborted = await abort();
+      if (!aborted && this.#failure?.operationId === operationId && !this.#blocked) {
+        this.#failure = undefined;
+        this.#failedMaterial = undefined;
+      }
+      return aborted ?? stale();
     }
     // No await between revalidation, assignment and notification. A coupled install hook is synchronous.
     this.#current = snapshot;
@@ -397,6 +441,17 @@ export class MaterialLedger<S = never> {
     if (cleanup) {
       const result = await this.#write(pending, "commit-removal", (context) => cleanup.commit(context));
       if (result.outcome !== "applied") return failure("commit-removal", result, true);
+      completedPhases.add("commit-removal");
+    }
+    if (
+      this.#failure?.operationId === operationId ||
+      (this.#failure && this.#failedMaterial === desiredMaterial && completedPhases.has(this.#failure.phase) &&
+        (this.#failure.phase !== "evidence" ||
+          (this.#failedEvidenceKey !== undefined && this.#failedEvidenceKey === proposal.evidenceRecoveryKey)))
+    ) {
+      this.#failure = undefined;
+      this.#failedMaterial = undefined;
+      this.#failedEvidenceKey = undefined;
     }
     return { kind: "installed", revision: snapshot.revision };
   }

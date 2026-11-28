@@ -840,9 +840,6 @@ describe("ConcordClient community list (DI, no network)", () => {
     const { pool, published } = fakePool();
     const client = new ConcordClient({ signer, pool, eventStore: store, storage: memoryStorage(), autoUnlock: true });
     try {
-      const diagnostics: unknown[] = [];
-      client.invites.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
-
       await client.start();
       await settle();
       expect(client.invites.entries$.value.map((invite) => invite.token)).toEqual([entry.token]);
@@ -852,11 +849,9 @@ describe("ConcordClient community list (DI, no network)", () => {
       await settle();
 
       expect(client.invites.entries$.value[0]?.signerSk).toBe(entry.signer_sk);
-      expect(diagnostics).toEqual([
-        expect.objectContaining({ status: "quarantined", field: "signer_sk", reason: "invalid" }),
-      ]);
-      expect(JSON.stringify(diagnostics)).not.toContain(entry.token);
-      expect(JSON.stringify(diagnostics)).not.toContain("not-a-secret");
+      expect(client.invites.status$.value).toEqual({});
+      expect(JSON.stringify(client.invites.status$.value)).not.toContain(entry.token);
+      expect(JSON.stringify(client.invites.status$.value)).not.toContain("not-a-secret");
       expect(client.invites.dirty$.value).toBe(false);
       expect(inviteListPublishes(published)).toEqual([]);
       client.stop();
@@ -894,10 +889,8 @@ describe("ConcordClient community list (DI, no network)", () => {
     const { pool, published } = fakePool();
     const client = new ConcordClient({ signer, pool, eventStore: store, storage: memoryStorage(), autoUnlock: true });
     try {
-      const diagnostics: Record<string, unknown>[] = [];
       let completed = false;
-      client.invites.diagnostics$.subscribe({
-        next: (diagnostic) => diagnostics.push(diagnostic as unknown as Record<string, unknown>),
+      client.invites.status$.subscribe({
         complete: () => (completed = true),
       });
 
@@ -906,7 +899,7 @@ describe("ConcordClient community list (DI, no network)", () => {
       expect(client.invites.entries$.value.map((invite) => invite.token)).toEqual([sibling.token]);
       expect(client.invites.live$.value.map((invite) => invite.token)).toEqual([sibling.token]);
       expect(client.invites.revoked$.value).toEqual([]);
-      expect(Object.keys(diagnostics[0]!).sort()).toEqual(["entryIndex", "field", "reason", "sourceId", "status"]);
+      expect(client.invites.status$.value).toEqual({});
       published.length = 0;
 
       store.add(await eventFor([recovered, sibling], 2));
@@ -1457,7 +1450,7 @@ function asyncServingPool(events: NostrEvent[]): RelayPool {
     relay: () => relay,
     subscription: () => NEVER,
     request: (_relays: string[], filters: unknown) => serve(filters),
-    publish: async () => [],
+    publish: async (relays: string[]) => relays.map((from) => ({ from, ok: true })),
   } as unknown as RelayPool;
 }
 
@@ -1485,7 +1478,7 @@ function unfilteredServingPool(events: NostrEvent[]): RelayPool {
     relay: () => relay,
     subscription: () => NEVER,
     request: () => serve(),
-    publish: async () => [],
+    publish: async (relays: string[]) => relays.map((from) => ({ from, ok: true })),
   } as unknown as RelayPool;
 }
 
@@ -2500,7 +2493,7 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
       // via the public API exactly as the plan's fix-shape rationale requires.
       expect(client.getCommunity(cid)).toBeDefined();
 
-      await client.saveCommunityList();
+      await expect(client.saveCommunityList()).rejects.toThrow("One Community List record exceeds the event ceiling");
       expect(client.communityListDirty$.value).toBe(true);
       expect(listPublishes(published).length).toBe(0);
 
@@ -2871,7 +2864,7 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
       await client.start();
       await settle();
 
-      await client.saveCommunityList();
+      await expect(client.saveCommunityList()).rejects.toThrow("Expected a hex Community List key");
       expect(client.communityListDirty$.value).toBe(true);
       expect(listPublishes(published).length).toBe(0);
 
@@ -2949,7 +2942,7 @@ describe("ConcordClient saveCommunityList — CORD plaintext ceiling", () => {
     try {
       await client.start();
       await settle();
-      await client.saveCommunityList();
+      await expect(client.saveCommunityList()).rejects.toThrow("Expected a hex Community List key");
       expect(client.communityListDirty$.value).toBe(true);
 
       expect(listPublishes(published).length).toBe(0);

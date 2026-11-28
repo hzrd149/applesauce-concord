@@ -1,5 +1,5 @@
 import { utf8ToBytes } from "@noble/hashes/utils.js";
-import { Observable, Subject } from "rxjs";
+import { BehaviorSubject, Observable, Subject } from "rxjs";
 import type { ConcordEnvelopeDatabaseFactory } from "./envelopes/database.ts";
 import type { ConcordMediaStoreFactory } from "./media/store.ts";
 import { CleanupRollbackJournal } from "./cleanup-rollback.ts";
@@ -69,6 +69,26 @@ export interface AccountCleanupOptions {
 export interface CleanupError {
   readonly error: unknown;
   readonly intent?: CleanupIntent;
+}
+
+/** Current fenced deletion work; retry with `retryStorageCleanup()`. */
+export interface ConcordCleanupOperation {
+  readonly id: string;
+  readonly communityId: string;
+  readonly channelId?: string;
+  readonly generation?: string;
+  readonly phase: "prepared" | "committed";
+  readonly completed: readonly CleanupSurface[];
+  readonly fenced: true;
+  readonly state: "pending" | "running" | "failed";
+  readonly error?: unknown;
+}
+
+/** Account-owned deletion state, including scopes without a community facade. */
+export interface ConcordCleanupStatus {
+  readonly journalReady: boolean;
+  readonly journalError?: unknown;
+  readonly operations: readonly ConcordCleanupOperation[];
 }
 
 /**
@@ -244,6 +264,11 @@ export function envelopeCleanupDatabase(factory: ConcordEnvelopeDatabaseFactory)
  * envelope transactions independently fence stale handles across database connections.
  */
 export class AccountCleanupCoordinator {
+  private readonly status = new BehaviorSubject<ConcordCleanupStatus>({ journalReady: false, operations: [] });
+  /** Current deletion barriers and matching failures; never an ingestion error feed. */
+  readonly status$: Observable<ConcordCleanupStatus> = this.status.asObservable();
+  private readonly failures = new Map<string, unknown>();
+  private journalError?: unknown;
   private readonly storage;
   private readonly key;
   private entries = new Map<string, CleanupIntent>();
@@ -283,6 +308,8 @@ export class AccountCleanupCoordinator {
     return this.loading ??= this.readJournal().then((entries) => {
       this.entries = entries;
       this.ready = true;
+      this.journalError = undefined;
+      this.refreshStatus();
     }).catch((error: unknown) => {
       this.report(error);
       throw error;
@@ -352,6 +379,12 @@ export class AccountCleanupCoordinator {
   /** The owner handed an active operation's decision off as unresolved; a later attempt may retry it. */
   handOff(id: string): void {
     if (this.active.has(id)) this.handedOff.add(id);
+  }
+
+  /** Confirm a durable operation after an uncertain preparation write before accepting its handoff. */
+  async accepted(id: string): Promise<boolean> {
+    if (this.preparing.has(id)) await this.update();
+    return this.entries.has(id);
   }
 
   private startRemoval(
@@ -440,8 +473,10 @@ export class AccountCleanupCoordinator {
       const intent = this.notices.get(id);
       this.notices.delete(id);
       if (intent) this.settled.next(intent);
+      this.refreshStatus();
     });
     this.active.set(id, operation);
+    this.refreshStatus();
     return operation;
   }
 
@@ -458,6 +493,7 @@ export class AccountCleanupCoordinator {
       this.preparing.delete(id); // A missing row means there was no accepted prepare or completion was durable.
       if (!entry) {
         this.decisions.delete(id);
+        this.failures.delete(id);
         return "restored";
       }
       const decision = entry.phase === "committed"
@@ -524,6 +560,7 @@ export class AccountCleanupCoordinator {
     const intent = this.entries.get(id);
     await this.update((entries) => entries.delete(id));
     this.decisions.delete(id);
+    this.failures.delete(id);
     if (intent) this.notices.set(id, intent);
   }
 
@@ -539,6 +576,7 @@ export class AccountCleanupCoordinator {
         } else await this.storage.removeItem(this.key);
       }
       this.entries = entries;
+      this.refreshStatus();
     });
     this.tail = operation.catch(() => {});
     return operation;
@@ -577,7 +615,32 @@ export class AccountCleanupCoordinator {
   }
 
   private report(error: unknown, intent?: CleanupIntent): void {
+    if (intent) this.failures.set(intent.id, error);
+    else if (!this.ready) this.journalError = error;
+    this.refreshStatus();
     this.errors.next(intent ? { error, intent } : { error });
+  }
+
+  private refreshStatus(): void {
+    this.status.next({
+      journalReady: this.ready,
+      journalError: this.journalError,
+      operations: Array.from(this.pending(), (intent) => ({
+        id: intent.id,
+        communityId: intent.communityId,
+        channelId: intent.channelId,
+        generation: intent.generation,
+        phase: intent.phase,
+        completed: [...intent.completed],
+        fenced: true as const,
+        state: this.active.has(intent.id)
+          ? "running" as const
+          : this.failures.has(intent.id)
+          ? "failed" as const
+          : "pending" as const,
+        error: this.failures.get(intent.id),
+      })),
+    });
   }
 }
 

@@ -59,7 +59,11 @@ export function errorStatus(error: unknown): "rejected" | "unknown" {
 /** Community-generation-bound facade submitting every database call through the bounded scheduler. */
 export class ScheduledEnvelopeReader {
   /** Settles with the community generation the store bound at construction. */
-  readonly generation: Promise<string>;
+  private initialGeneration: Promise<string>;
+  private boundGeneration?: string;
+  get generation(): Promise<string> {
+    return this.boundGeneration === undefined ? this.initialGeneration : Promise.resolve(this.boundGeneration);
+  }
   /** Emits when released capacity lets work refused for capacity be retried. */
   readonly capacity$: Observable<void>;
   private readonly scheduler: EnvelopeScheduler;
@@ -73,7 +77,7 @@ export class ScheduledEnvelopeReader {
   ) {
     this.scheduler = new EnvelopeScheduler(options);
     this.capacity$ = this.scheduler.capacity$;
-    this.generation = this.scheduler.submit({
+    this.initialGeneration = this.scheduler.submit({
       id: crypto.randomUUID(),
       lane: "authority",
       bytes: 0,
@@ -85,6 +89,9 @@ export class ScheduledEnvelopeReader {
       run: async () => {
         const state = await database.communityState();
         if (state.state !== "open") throw new StalePartitionLeaseError();
+        // A caller deadline cannot invalidate the original binding. Accept its
+        // late success, never issue a fresh bind that could cross an erase fence.
+        this.boundGeneration = state.generation;
         return state.generation;
       },
     }).result;

@@ -1,5 +1,6 @@
 // CORD-08 §§2–4: physical expiry of verified Chat evidence, the opt-in duty schedule, and timer notices.
 import type { EventTemplate } from "applesauce-core/helpers/event";
+import { BehaviorSubject, type Observable } from "rxjs";
 
 import { isRumorExpired, messageExpiration, TIMER_NOTICE_KIND } from "../../helpers/expiration.ts";
 import { hasChannelKey } from "../../helpers/community.ts";
@@ -16,6 +17,12 @@ import type { CommunityMessaging } from "./messaging.ts";
 import { channelPartition, CHANNELS_PARTITION, parsePartition } from "../storage/envelopes/partitions.ts";
 
 const sweepBatch = 64;
+
+/** Current expiration sweep; failures are independent from sync and deletion barriers. */
+export interface ConcordExpirationStatus {
+  readonly running: boolean;
+  readonly failures: readonly { readonly partition?: string; readonly error: unknown }[];
+}
 
 /** Direct lower-layer dependencies of the expiry sweep and timer notices. */
 export interface CommunityExpirationOptions {
@@ -129,13 +136,25 @@ export class PurgeSchedules {
 
 /** The expired-Chat purge and the CORD-08 §4 timer change of one community. */
 export class CommunityExpiration {
+  private readonly status = new BehaviorSubject<ConcordExpirationStatus>({ running: false, failures: [] });
+  /** A full successful sweep clears the preceding sweep failure. */
+  readonly status$: Observable<ConcordExpirationStatus> = this.status.asObservable();
   private running?: Promise<number>;
   private schedules = 0;
   private activeSchedule = 0;
   /** Arms a fresh sweep of the active schedule; set by {@link CommunityExpiration.schedule}. */
   private sweepNow?: () => void;
+  private disposed = false;
 
   constructor(private readonly host: CommunityExpirationOptions) {}
+  /** Terminal teardown; already submitted storage operations may settle without changing this owner's status. */
+  dispose(): void {
+    this.disposed = true;
+    this.activeSchedule = 0;
+    this.sweepNow = undefined;
+    this.host.duties.reevaluate();
+    this.status.complete();
+  }
 
   /** Sweep at the duty clock and return the number of removed envelopes. */
   purge(alive?: () => boolean): Promise<number> {
@@ -148,13 +167,19 @@ export class CommunityExpiration {
    * belong to a future sweep. Once stopped, no new batch starts; a submitted batch may still settle.
    */
   sweepExpired(now: number, alive: () => boolean = () => true): Promise<number> {
-    if (this.host.duties.disposed) return Promise.resolve(0);
+    if (this.disposed || this.host.duties.disposed) return Promise.resolve(0);
     if (!Number.isFinite(now) || now < 0 || now > Number.MAX_SAFE_INTEGER) {
       return Promise.reject(new RangeError("Invalid expiry sweep clock"));
     }
-    this.running ??= this.sweep(Math.floor(now), () => alive() && !this.host.duties.disposed).finally(() => {
-      this.running = undefined;
-    });
+    if (!this.running) {
+      this.status.next({ ...this.status.value, running: true });
+      this.running = this.sweep(Math.floor(now), () => alive() && !this.disposed && !this.host.duties.disposed).finally(
+        () => {
+          this.running = undefined;
+          if (!this.disposed) this.status.next({ ...this.status.value, running: false });
+        },
+      );
+    }
     return this.running;
   }
 
@@ -183,12 +208,12 @@ export class CommunityExpiration {
         // The default publication semantics stay on, so dissolution cancels and refuses the schedule (D-10).
         delayMs,
         maxAttempts: 1,
-        eligible: () => this.activeSchedule === id && !host.duties.disposed,
+        eligible: () => !this.disposed && this.activeSchedule === id && !host.duties.disposed,
         run: async (context) => {
           try {
             // A fresh sweep waits out one that began earlier, which may have seen fewer channels, then runs its own
             // only if no disposer, replacement or dissolution stopped the schedule during the wait.
-            if (fresh) await this.running;
+            if (fresh) await this.running?.catch(() => {});
             if (!context.alive()) return;
             await this.purge(() => context.alive());
           } catch (error) {
@@ -271,7 +296,9 @@ export class CommunityExpiration {
 
   private async sweep(now: number, alive: () => boolean): Promise<number> {
     const host = this.host;
+    const failures: { partition?: string; error: unknown }[] = [];
     let removed = 0;
+    let interrupted = false;
     if (!alive()) return removed;
     const initial = host.authority.current;
     try {
@@ -280,12 +307,17 @@ export class CommunityExpiration {
         try {
           const eligible = () => {
             const { state, material } = host.authority.current;
-            if (state.dissolved || !alive() || !sameActionCoordinate(initial.material, material)) return false;
+            if (state.dissolved || !alive() || !sameActionCoordinate(initial.material, material)) {
+              interrupted = true;
+              return false;
+            }
             if (name === CHANNELS_PARTITION) return true;
             const parsed = parsePartition(name);
             const id = parsed?.type === "channel" ? parsed.channelId : "";
-            return state.channels.some(({ channel_id, deleted }) => channel_id === id && !deleted) &&
+            const present = state.channels.some(({ channel_id, deleted }) => channel_id === id && !deleted) &&
               (hasChannelKey(material, id) || material.private_history?.some(({ channel_id }) => channel_id === id));
+            if (!present) interrupted = true;
+            return present;
           };
           if (!eligible()) continue;
           const generation = await host.store.partitionState(name, { priority: "background" });
@@ -306,17 +338,29 @@ export class CommunityExpiration {
             // The index is candidate evidence only; neither a wrap's relay hint nor a mutable timer is authority.
             const ids = page.rows.filter(({ rumor }) => isRumorExpired(rumor, now)).map(({ wrapId }) => wrapId);
             if (ids.length) removed += await host.store.remove(ids, lease, { priority: "background" });
+            if (!eligible()) break;
           } while (cursor);
         } catch (error) {
           // Closing/erased/reopened generations own their cleanup; never reacquire a lease to finish this sweep.
           if (alive() && !(error instanceof StalePartitionLeaseError)) {
-            host.diagnostics.report({ stage: "expiration-purge", key: name, error });
-          }
+            failures.push({ partition: name, error });
+          } else interrupted = true;
         }
         if (!alive()) break;
       }
     } catch (error) {
-      if (alive()) host.diagnostics.report({ stage: "expiration-purge", error });
+      if (alive()) failures.push({ error });
+    }
+    if (!sameActionCoordinate(initial.material, host.authority.current.material)) interrupted = true;
+    if (alive()) {
+      const current = interrupted
+        ? [
+          ...this.status.value.failures.filter((prior) => !failures.some((next) => next.partition === prior.partition)),
+          ...failures,
+        ]
+        : failures;
+      this.status.next({ running: true, failures: current });
+      if (failures.length) throw new AggregateError(failures.map(({ error }) => error), "Expiration sweep failed");
     }
     return removed;
   }

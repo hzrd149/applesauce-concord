@@ -164,15 +164,42 @@ describe("metadata relay migration", () => {
     const f = await fixture();
     try {
       f.rejected.add(NEW);
-      const errors: unknown[] = [];
-      f.owner.diagnostics$.subscribe((diagnostic) => errors.push(diagnostic));
       await f.owner.admin.editMetadata({ relays: [NEW] });
       await settle();
-      expect(errors.length).toBeGreaterThan(0);
+      expect((await firstValueFrom(f.owner.relayMigrationStatus$)).mirrorError).toBeInstanceOf(Error);
       expect((await firstValueFrom(f.owner.status$)).phase).toBe("live");
       expect(await firstValueFrom(f.owner.relays$)).toEqual(expect.arrayContaining([OLD, NEW]));
       expect(f.database(NEW).getByFilters([{}])).toHaveLength(0);
+      f.rejected.delete(NEW);
+      await f.owner.admin.editMetadata({ relays: [NEW, "wss://third.test/"] });
+      await settle();
+      expect((await firstValueFrom(f.owner.relayMigrationStatus$)).mirrorError).toBeUndefined();
+      expect(f.database(NEW).getByFilters([{}]).length).toBeGreaterThan(0);
     } finally {
+      f.dispose();
+    }
+  });
+
+  it("a thrown Control-copy transport error remains owned until a successful complete replay", async () => {
+    const f = await fixture();
+    const publish = f.pool.publish;
+    const failure = new Error("migration socket closed");
+    let fail = true;
+    f.pool.publish =
+      ((relays: string[], ...args: Parameters<typeof publish> extends [unknown, ...infer R] ? R : never) =>
+        fail && relays.length === 1 && relays[0] === NEW
+          ? Promise.reject(failure)
+          : publish(relays, ...args)) as typeof publish;
+    try {
+      await f.owner.admin.editMetadata({ relays: [NEW] });
+      await settle();
+      expect((await firstValueFrom(f.owner.relayMigrationStatus$)).mirrorError).toBe(failure);
+      fail = false;
+      await f.owner.admin.editMetadata({ relays: [NEW, "wss://third.test/"] });
+      await settle();
+      expect((await firstValueFrom(f.owner.relayMigrationStatus$)).mirrorError).toBeUndefined();
+    } finally {
+      f.pool.publish = publish;
       f.dispose();
     }
   });

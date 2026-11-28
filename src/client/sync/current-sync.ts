@@ -9,6 +9,7 @@ import {
   firstValueFrom,
   map,
   type Observable,
+  of,
   ReplaySubject,
   skip,
   Subject,
@@ -211,6 +212,10 @@ export class CurrentSync {
 
   get started(): boolean {
     return this.#started;
+  }
+  /** Current relay migration owner, independent of usable reads and authority. */
+  get migrationStatus$(): Observable<import("./relay-migration.ts").ConcordRelayMigrationStatus> {
+    return this.#migration?.status$ ?? of({});
   }
   get readReady(): boolean {
     return this.#readReady;

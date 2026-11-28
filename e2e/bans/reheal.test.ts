@@ -11,7 +11,6 @@ import { PERM } from "@/types.ts";
 import { BanlistRateLimitError } from "@/client/administration/banlist.ts";
 import { BanlistReHealError } from "@/client/administration/banlist-reheal.ts";
 import type { ConcordCommunity } from "@/client/community.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import { PublishedLocalEchoError } from "@/client/index.ts";
 import { RequiredPublishError } from "@/client/runtime/required-publish.ts";
 import { deriveBaseKeys } from "@/helpers/keys.ts";
@@ -19,8 +18,8 @@ import {
   banlistActions,
   banlistEditions,
   banlistHead,
+  banlistStatusOf,
   deliverFixture,
-  diagnosticsOf,
   disposeAll,
   dutiesSettled,
   injectBanlist,
@@ -58,11 +57,6 @@ async function advance(community: ConcordCommunity, clock: ManualClock, ms: numb
 /** The rejection of a promise, or undefined when it resolved. */
 async function rejection(promise: Promise<unknown>): Promise<unknown> {
   return await promise.then(() => undefined, (error) => error);
-}
-
-/** The diagnostics of one stage. */
-function ofStage(seen: ConcordDiagnostic[], stage: ConcordDiagnostic["stage"]): ConcordDiagnostic[] {
-  return seen.filter((diagnostic) => diagnostic.stage === stage);
 }
 
 type SignArgs = Parameters<ISigner["signEvent"]>;
@@ -440,9 +434,9 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // app would never learn the heal gave up.
   it("a rejected heal acknowledgment retries with backoff, then reports duty-exhausted", async () => {
     const owner = await ownerEngine();
-    const reports = diagnosticsOf(owner.community);
     try {
       const { clock } = useDutyClock(owner.community);
+      const status = banlistStatusOf(owner.community);
       const { sibling } = await lostBan(owner);
       let attempts = 0;
       owner.net.setPublishOutcome(() => {
@@ -461,20 +455,15 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       await advance(owner.community, clock, 1);
       expect(attempts).toBe(3);
 
-      const exhausted = ofStage(reports.seen, "duty-exhausted");
-      expect(exhausted).toHaveLength(1);
-      expect(exhausted[0]).toMatchObject({
-        stage: "duty-exhausted",
-        duty: SLOT,
-        key: `banlist-reheal:${sibling.hash}`,
-      });
+      expect(status.value.failures?.[0].headHash).toBe(sibling.hash);
+      expect(status.value.failures?.[0].error).toBeInstanceOf(Error);
+      const failed = status.value;
       owner.net.setPublishOutcome();
       await advance(owner.community, clock, 120_000);
       expect(attempts).toBe(3);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(1);
-      expect(ofStage(reports.seen, "duty-exhausted")).toHaveLength(1);
+      expect(status.value).toBe(failed);
     } finally {
-      reports.stop();
       await disposeAll(owner);
     }
   });
@@ -483,9 +472,9 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // forever; the cap stops it at three and the typed report says why.
   it("three heal publications without convergence report BanlistReHealError non-convergence once (D-15)", async () => {
     const owner = await ownerEngine();
-    const reports = diagnosticsOf(owner.community);
     try {
       const { clock } = useDutyClock(owner.community);
+      const status = banlistStatusOf(owner.community);
       const { lost, winner } = await lostBan(owner);
 
       for (let round = 1; round <= 3; round++) {
@@ -507,14 +496,11 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       await advance(owner.community, clock, 120_000);
 
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(4);
-      const given = ofStage(reports.seen, "banlist-reheal");
-      expect(given).toHaveLength(1);
-      expect(given[0].error).toBeInstanceOf(BanlistReHealError);
-      const error = given[0].error as BanlistReHealError;
+      expect(status.value.failures?.[0].error).toBeInstanceOf(BanlistReHealError);
+      const error = status.value.failures?.[0].error as BanlistReHealError;
       expect(error.reason).toBe("non-convergence");
       expect(error.members).toEqual([lost]);
     } finally {
-      reports.stop();
       await disposeAll(owner);
     }
   });
@@ -780,9 +766,9 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // deferred to the first free slot instead and nothing is published before that.
   it("a heal waits for the Banlist rate-limit window instead of rejecting (D-11)", async () => {
     const owner = await ownerEngine();
-    const reports = diagnosticsOf(owner.community);
     try {
       const { clock, duties } = useDutyClock(owner.community);
+      const status = banlistStatusOf(owner.community);
       const members = Array.from({ length: 10 }, () => randomMember());
       for (const member of members.slice(0, 9)) await banlistActions(owner.community).ban(member);
       const head = banlistHead(owner.community)!;
@@ -807,10 +793,8 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       expect(editions).toHaveLength(11);
       expect(editions[10].version).toBe(11);
       expect(JSON.parse(editions[10].content)).toEqual([...members.slice(0, 9), winner, members[9]]);
-      expect(reports.seen.some((diagnostic) => diagnostic.error instanceof BanlistRateLimitError)).toBe(false);
-      expect(ofStage(reports.seen, "duty-exhausted")).toHaveLength(0);
+      expect(status.value.failures ?? []).toEqual([]);
     } finally {
-      reports.stop();
       await disposeAll(owner);
     }
   });
@@ -819,9 +803,9 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // the heal re-arming forever with no report; the per-ban deferral bound gives up and reports rate-limited once.
   it("a heal the rate window keeps deferring gives up after a bound and reports rate-limited once (D-11)", async () => {
     const owner = await ownerEngine();
-    const reports = diagnosticsOf(owner.community);
     try {
       const { clock, duties } = useDutyClock(owner.community);
+      const status = banlistStatusOf(owner.community);
       const { lost } = await lostBan(owner);
       const full = stub(
         writerOf(owner.community),
@@ -834,16 +818,14 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
         full.restore();
       }
       expect(duties.pending).toBe(0);
-      const limited = ofStage(reports.seen, "banlist-reheal");
-      expect(limited).toHaveLength(1);
-      expect((limited[0].error as BanlistReHealError).reason).toBe("rate-limited");
-      expect((limited[0].error as BanlistReHealError).members).toEqual([lost]);
+      const limited = status.value;
+      expect((limited.failures?.[0].error as BanlistReHealError).reason).toBe("rate-limited");
+      expect((limited.failures?.[0].error as BanlistReHealError).members).toEqual([lost]);
 
       await advance(owner.community, clock, 120_000);
       expect(banlistEditions(owner.community, owner.net)).toHaveLength(1);
-      expect(ofStage(reports.seen, "banlist-reheal")).toHaveLength(1);
+      expect(status.value).toBe(limited);
     } finally {
-      reports.stop();
       await disposeAll(owner);
     }
   });
@@ -852,9 +834,9 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
   // successful heal gave the ban up as rate-limited although neither spell lasted five waits.
   it("the deferral bound restarts after a successful heal (D-11)", async () => {
     const owner = await ownerEngine();
-    const reports = diagnosticsOf(owner.community);
     try {
       const { clock, duties } = useDutyClock(owner.community);
+      const status = banlistStatusOf(owner.community);
       const { lost, winner } = await lostBan(owner);
       const writer = writerOf(owner.community);
       const deferThrice = async () => {
@@ -884,10 +866,9 @@ describe("ban re-heal (BAN-03, BAN-04, D-11..D-15)", () => {
       const editions = banlistEditions(owner.community, owner.net);
       expect(editions).toHaveLength(3);
       expect(JSON.parse(editions[2].content)).toContain(lost);
-      expect(ofStage(reports.seen, "banlist-reheal")).toHaveLength(0);
+      expect(status.value.failures ?? []).toEqual([]);
       expect(duties.pending).toBe(0);
     } finally {
-      reports.stop();
       await disposeAll(owner);
     }
   });
@@ -1160,9 +1141,9 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     const junior = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
     const mid = await staffMember(owner.community, { position: 3, permissions: PERM.PIN_MESSAGES });
     const healer = await memberEngine(owner, junior);
-    const reports = diagnosticsOf(healer.community);
     try {
       const { clock, duties } = useDutyClock(healer.community);
+      const status = banlistStatusOf(healer.community);
       const by = randomMember();
       await banlistActions(healer.community).ban(by);
       await dutiesSettled(healer.community);
@@ -1178,14 +1159,11 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
       await advance(healer.community, clock, 120_000);
       expect(banlistEditions(healer.community, healer.net)).toHaveLength(1);
       expect(duties.slotPending(SLOT)).toBe(false);
-      const blocked = ofStage(reports.seen, "banlist-reheal");
-      expect(blocked).toHaveLength(1);
-      expect(blocked[0].error).toBeInstanceOf(BanlistReHealError);
-      const error = blocked[0].error as BanlistReHealError;
+      expect(status.value.failures?.[0].error).toBeInstanceOf(BanlistReHealError);
+      const error = status.value.failures?.[0].error as BanlistReHealError;
       expect(error.reason).toBe("blocked");
       expect(error.members).toEqual([mid.pubkey]);
     } finally {
-      reports.stop();
       await disposeAll(owner, healer);
     }
   });
@@ -1197,35 +1175,30 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
     const junior = await staffMember(owner.community, { position: 4, permissions: BAN_STAFF });
     const mid = await staffMember(owner.community, { position: 3, permissions: PERM.PIN_MESSAGES });
     const healer = await memberEngine(owner, junior);
-    const reports = diagnosticsOf(healer.community);
     try {
       const { clock } = useDutyClock(healer.community);
       const by = randomMember();
       await banlistActions(healer.community).ban(by);
       await dutiesSettled(healer.community);
       const own = banlistEditions(healer.community, healer.net)[0];
-      const head = await injectBanlist(healer.community, { signer: owner.signer, pubkey: owner.pubkey }, {
+      await injectBanlist(healer.community, { signer: owner.signer, pubkey: owner.pubkey }, {
         content: JSON.stringify([mid.pubkey]),
         version: 1,
         beat: getEventHash(own.rumor),
       });
 
-      await expect(banlistActions(healer.community).unban(by)).resolves.toBeUndefined();
+      await expect(banlistActions(healer.community).unban(by)).rejects.toMatchObject({
+        reason: "unban-not-durable",
+        members: [by],
+      });
       await dutiesSettled(healer.community);
       expect(banlistEditions(healer.community, healer.net)).toHaveLength(1);
       expect(writerOf(healer.community).intents().get(by)?.action).toBe("unban");
-      const durable = ofStage(reports.seen, "banlist-reheal").filter((diagnostic) =>
-        (diagnostic.error as BanlistReHealError).reason === "unban-not-durable"
-      );
-      expect(durable).toHaveLength(1);
-      expect(durable[0].key).toBe(head.hash);
-      expect((durable[0].error as BanlistReHealError).members).toEqual([by]);
 
       await advance(healer.community, clock, 120_000);
       expect(banlistEditions(healer.community, healer.net)).toHaveLength(1);
       expect(healer.community.state$.value.banlist.has(by)).toBe(false);
     } finally {
-      reports.stop();
       await disposeAll(owner, healer);
     }
   });

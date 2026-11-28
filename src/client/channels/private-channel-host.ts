@@ -1,8 +1,7 @@
 import type { Debugger, EventStore } from "applesauce-core";
-import { generateSecretKey } from "applesauce-core/helpers/keys";
+import { generateSecretKey, sha256 } from "../../helpers/crypto-provider.ts";
 import type { RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
-import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import {
   BehaviorSubject,
@@ -48,7 +47,6 @@ import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
 import type { ChannelEphemerals } from "./ephemerals.ts";
 import {
   ConcordPrivateChannel,
-  type ConcordPrivateChannelOptions,
   type PrivateChannelAuthority,
   type PrivateChannelKeyCommit,
   type PrivateChannelRemoval,
@@ -134,7 +132,6 @@ interface PrivateChannelHostOptions {
   protocolRelays(): string[];
   transportRelays: Observable<string[]>;
   bans: Observable<Set<string>>;
-  rotationDiagnostics: ConcordPrivateChannelOptions["rotationDiagnostics"];
   ledger: MaterialLedger<PrivateChannelMaterialStage>;
   runtime: PrivateChannelRuntime;
   store: Pick<ConcordEnvelopeStore, "partition" | "partitionState">;
@@ -164,6 +161,7 @@ interface CapabilityChange {
   validate?(held: JoinMaterial): boolean;
   capability?: MaterialCapabilityChange;
   persistEvidence?(): Promise<void>;
+  evidenceRecoveryKey?: string;
   install?(): void;
 }
 
@@ -368,7 +366,6 @@ export class PrivateChannelHost {
       pool,
       pubkey,
       signer,
-      rotationDiagnostics,
       transportRelays,
     } = this.options;
     const protocolRelays = this.options.protocolRelays;
@@ -383,7 +380,6 @@ export class PrivateChannelHost {
       eventStore,
       bans,
       logger: log.extend("channel").extend(id.slice(0, 8)),
-      rotationDiagnostics,
       transportRelays,
       get relays() {
         return protocolRelays();
@@ -574,6 +570,7 @@ export class PrivateChannelHost {
       },
       capability: change.capability,
       persistEvidence: change.persistEvidence,
+      evidenceRecoveryKey: change.evidenceRecoveryKey,
     });
     if (result.kind === "installed") return true;
     if ("error" in result && result.error !== undefined) throw result.error;
@@ -663,6 +660,7 @@ export class PrivateChannelHost {
             return true;
           },
           persistEvidence: proof?.persistEvidence,
+          evidenceRecoveryKey: proof?.evidenceRecoveryKey,
           install: proof?.install,
         },
       )
@@ -719,6 +717,7 @@ export class PrivateChannelHost {
         canonicalJson(held.channels.find((channel) => channel.id === key.id)) === canonicalJson(original) &&
         guards.validate(),
       persistEvidence: proof?.persistEvidence,
+      evidenceRecoveryKey: proof?.evidenceRecoveryKey,
       install: () => {
         proof?.install();
         guards.install();
@@ -739,6 +738,7 @@ export class PrivateChannelHost {
         ((communityChannelPermissions(this.#authority.current, key.id, this.options.pubkey) ?? 0n) &
             PERM.VIEW_CHANNEL) !== 0n,
       persistEvidence: proof?.persistEvidence,
+      evidenceRecoveryKey: proof?.evidenceRecoveryKey,
       install: () => {
         proof?.install();
         const engine = this.#engines.get(key.id);
@@ -834,11 +834,12 @@ export class PrivateChannelHost {
   prepareWriteEvidence(
     material: JoinMaterial,
     key: ChannelKey,
-  ): { persistEvidence(): Promise<void>; install(): void } | undefined {
+  ): { evidenceRecoveryKey: string; persistEvidence(): Promise<void>; install(): void } | undefined {
     const scope = controlBranchScope(material);
     if (!scope) return;
     const proof = writeProof(scope, key);
     return {
+      evidenceRecoveryKey: `private-write:${proof}`,
       persistEvidence: () => this.#saveProof(proof),
       install: () => {
         this.#proofs.add(proof);

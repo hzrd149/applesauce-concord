@@ -11,7 +11,6 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { EventStore } from "applesauce-core";
 import type { ConcordClient } from "@/client/client.ts";
 import type { ConcordCommunityListSync } from "@/client/community-list/sync.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import type { ConcordStorage } from "@/client/storage/key-value/storage.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { CommunityListFragmentStore } from "@/client/community-list/store.ts";
@@ -72,15 +71,6 @@ const lists = (store: EventStore): NostrEvent[] => store.getTimeline([{ kinds: [
 const syncOf = (client: ConcordClient): ConcordCommunityListSync =>
   (client as unknown as { listSync: ConcordCommunityListSync }).listSync;
 
-/** Collect the diagnostics of one stage from a client that has not started yet. */
-function collect(client: ConcordClient, stage: ConcordDiagnostic["stage"]): ConcordDiagnostic[] {
-  const found: ConcordDiagnostic[] = [];
-  client.diagnostics$.subscribe((diagnostic) => {
-    if (diagnostic.stage === stage) found.push(diagnostic);
-  });
-  return found;
-}
-
 describe("Community List restart recovery (LIST-03)", () => {
   it("a restarted client restores its stored fragments before any relay answers and unlocks them on request (LIST-03)", async () => {
     const { signer, pubkey, events, storage } = await vault();
@@ -134,7 +124,11 @@ describe("Community List restart recovery (LIST-03)", () => {
       await second.createNewCommunity("B", "joined while offline", ["wss://fake"]);
       await settle();
       expect(listPublishes(net.published)).toHaveLength(0);
-      expect(await statusOf(second)).toEqual({ knowledge: "unknown", pending: true });
+      expect(await statusOf(second)).toMatchObject({
+        knowledge: "unknown",
+        pending: true,
+        readError: expect.any(Error),
+      });
     } finally {
       await h.teardown();
     }
@@ -169,16 +163,15 @@ describe("Community List restart recovery (LIST-03)", () => {
     }
   });
 
-  it("a corrupt or forged stored record is dropped with a fragment-restore diagnostic and start() still resolves (D-03)", async () => {
+  it("a corrupt or forged stored record exposes a restoration error and start() still resolves (D-03)", async () => {
     const { signer, pubkey, events, storage } = await vault();
     const h = harness();
     try {
       await storage.setItem(recordKey(pubkey), "{not json");
       const broken = h.client(signer, fakeRelayPool({ online: false, events: [] }).pool, storage);
-      const brokenDiagnostics = collect(broken, "fragment-restore");
       await broken.start();
       await settle();
-      expect(brokenDiagnostics).toHaveLength(1);
+      expect((await statusOf(broken)).restoration).toMatchObject({ blocked: false, error: expect.any(Error) });
       expect(lists(h.stores[0])).toHaveLength(0);
       broken.dispose();
 
@@ -186,10 +179,9 @@ describe("Community List restart recovery (LIST-03)", () => {
       const forged = { ...one, content: one.content.slice(0, -1) + (one.content.endsWith("A") ? "B" : "A") };
       await storage.setItem(recordKey(pubkey), JSON.stringify({ version: 1, pubkey, fragments: [zero, forged, one] }));
       const mixed = h.client(signer, fakeRelayPool({ online: false, events: [] }).pool, storage);
-      const mixedDiagnostics = collect(mixed, "fragment-restore");
       await mixed.start();
       await settle();
-      expect(mixedDiagnostics).toHaveLength(1);
+      expect((await statusOf(mixed)).restoration).toMatchObject({ blocked: false, error: expect.any(Error) });
       expect(lists(h.stores[1]).map((event) => event.id).sort()).toEqual([zero.id, one.id].sort());
     } finally {
       await h.teardown();
@@ -211,10 +203,9 @@ describe("Community List restart recovery (LIST-03)", () => {
     try {
       // The relays serve only fragment 0: fragment 1 survives only in the stored record.
       const client = h.client(signer, fakeRelayPool({ events: [events[0]] }).pool, storage, { autoUnlock: true });
-      const restore = collect(client, "fragment-restore");
       await client.start();
       await settle();
-      expect(restore).toHaveLength(1);
+      expect((await statusOf(client)).restoration).toMatchObject({ blocked: true, error: expect.any(Error) });
       expect(await base.getItem(recordKey(pubkey))).toBe(original);
       client.stop();
       failReads = false;
@@ -222,6 +213,7 @@ describe("Community List restart recovery (LIST-03)", () => {
       await settle();
       expect(lists(h.stores[0]).map((event) => event.id).sort()).toEqual(events.map((event) => event.id).sort());
       expect(client.communityListSync.fragments.indexes).toEqual([0, 1]);
+      expect((await statusOf(client)).restoration).toBeUndefined();
     } finally {
       await h.teardown();
     }
@@ -239,7 +231,6 @@ describe("Community List restart recovery (LIST-03)", () => {
     try {
       const net = fakeRelayPool({ events });
       const client = h.client(signer, net.pool, storage, { autoUnlock: true });
-      const persist = collect(client, "fragment-persist");
       await client.start();
       await settle();
       await client.leave(material.community_id);
@@ -247,7 +238,7 @@ describe("Community List restart recovery (LIST-03)", () => {
       const documents = await Promise.all(listPublishes(net.published).map((event) => fragmentOf(signer, event)));
       expect(documents.some((doc) => doc.tombstones.some((t) => t.community_id === material.community_id))).toBe(true);
       expect(client.memberships().entries).toHaveLength(0);
-      expect(persist).toHaveLength(1);
+      expect((await statusOf(client)).persistence).toMatchObject({ pending: true, error: expect.any(Error) });
       expect(await base.getItem(recordKey(pubkey))).toBeNull();
     } finally {
       await h.teardown();
@@ -272,7 +263,6 @@ describe("Community List restart recovery (LIST-03)", () => {
       const client = h.client(signer, net.pool, storage, { autoUnlock: true });
       const clock = new ManualClock();
       const internals = injectClock(client, clock);
-      const persist = collect(client, "fragment-persist");
       await client.start();
       await settle();
       hang = true;
@@ -282,11 +272,12 @@ describe("Community List restart recovery (LIST-03)", () => {
       await until(() => listPublishes(net.published).length > 0 && parked.length > 0);
       await settle();
       expect(left).toBe(false);
-      expect(persist).toHaveLength(0);
+      expect((await statusOf(client)).persistence).toMatchObject({ pending: true });
+      expect((await statusOf(client)).persistence?.error).toBeUndefined();
       await advance(internals, clock, 10_000); // the bound runs on the client's duty clock
       await until(() => left);
       await leaving;
-      expect(persist).toHaveLength(1);
+      expect((await statusOf(client)).persistence).toMatchObject({ pending: true, error: expect.any(Error) });
       const documents = await Promise.all(listPublishes(net.published).map((event) => fragmentOf(signer, event)));
       expect(documents.some((doc) => doc.tombstones.some((t) => t.community_id === material.community_id))).toBe(true);
     } finally {
@@ -508,17 +499,16 @@ describe("interrupted repack recovery across restarts (LIST-04, LIST-05, LIST-08
     const h = harness();
     try {
       const { client, net, clock, internals } = await restarted(h, signer, pubkey, relay, { autoSave: false });
-      const residue = collect(client, "community-list-residue");
       await client.start();
       await settle();
       await advance(internals, clock, 60_000);
       expect(listPublishes(net.published)).toHaveLength(0);
-      expect(residue).toHaveLength(1);
+      expect(client.communityListSync.fragments.residue).toBe(true);
 
       await client.saveCommunityList();
       await advance(internals, clock, 10_000);
       await advance(internals, clock, 10_000);
-      expect(residue).toHaveLength(1);
+      expect(client.communityListSync.fragments.residue).toBe(false);
       expect(listPublishes(net.published).length).toBeGreaterThan(0);
       await expectClean(signer, [...relay, ...listPublishes(net.published)], all);
     } finally {
@@ -578,16 +568,13 @@ describe("interrupted repack recovery across restarts (LIST-04, LIST-05, LIST-08
     const h = harness();
     try {
       const { client, net, clock, internals } = await restarted(h, signer, pubkey, relay);
-      const exhausted = collect(client, "duty-exhausted");
       let attempts = 0;
       net.setPublishOutcome(() => (attempts++, new Error("relay down")));
       await client.start();
       await settle();
       for (const ms of [3_500, 7_000, 12_000, 60_000, 60_000]) await advance(internals, clock, ms);
       expect(attempts).toBe(COMMUNITY_LIST_REPAIR_RETRY.maxAttempts);
-      expect(exhausted.filter((d) => d.stage === "duty-exhausted" && d.duty === "community-list-repair")).toHaveLength(
-        1,
-      );
+      expect((await statusOf(client)).repairError).toBeInstanceOf(Error);
       expect(listPublishes(net.published)).toHaveLength(0);
       expect(internals.document.duties.pending).toBe(0);
     } finally {
@@ -694,17 +681,19 @@ describe("interrupted repack recovery across restarts (LIST-04, LIST-05, LIST-08
     const h = harness();
     try {
       const { client, net, clock, internals } = await restarted(h, signer, pubkey, relay, { autoSave: true, storage });
-      const persist = collect(client, "fragment-persist");
       await client.start();
       await settle();
       failing = true;
       await advance(internals, clock, 3_500); // the first attempt publishes one fragment, then halts
       expect(listPublishes(net.published)).toHaveLength(1);
-      expect(persist).toHaveLength(1);
+      expect((await statusOf(client)).persistence).toMatchObject({ pending: true, error: expect.any(Error) });
+      expect((await statusOf(client)).repairError).toBeInstanceOf(Error);
       failing = false;
       await advance(internals, clock, 7_000);
       await advance(internals, clock, 12_000);
-      expect(persist).toHaveLength(1);
+      expect((await statusOf(client)).persistence?.error).toBeUndefined();
+      expect((await statusOf(client)).persistence).toBeUndefined();
+      expect((await statusOf(client)).repairError).toBeUndefined();
       await expectClean(signer, [...relay, ...listPublishes(net.published)], all);
     } finally {
       await h.teardown();
@@ -727,16 +716,12 @@ describe("interrupted repack recovery across restarts (LIST-04, LIST-05, LIST-08
     const h = harness();
     try {
       const { client, net, clock, internals } = await restarted(h, signer, pubkey, relay, { autoSave: true, storage });
-      const repair = collect(client, "community-list-repair");
-      const exhausted = collect(client, "duty-exhausted");
-      const persist = collect(client, "fragment-persist");
       await client.start();
       await settle();
       for (const ms of [3_500, 7_000, 12_000, 60_000, 60_000]) await advance(internals, clock, ms);
-      expect(repair).toHaveLength(1);
-      expect((repair[0].error as Error).name).toBe("FragmentRecordUnreadableError");
-      expect(exhausted).toHaveLength(0);
-      expect(persist).toHaveLength(1);
+      expect(((await statusOf(client)).repairError as Error).name).toBe("FragmentRecordUnreadableError");
+      expect((await statusOf(client)).restoration).toMatchObject({ blocked: true, error: expect.any(Error) });
+      expect((await statusOf(client)).persistence).toMatchObject({ pending: true, error: expect.any(Error) });
       expect(listPublishes(net.published)).toHaveLength(0);
       expect(internals.document.duties.pending).toBe(0);
     } finally {

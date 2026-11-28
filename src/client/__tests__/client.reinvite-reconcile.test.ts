@@ -10,7 +10,6 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { filter, firstValueFrom, Subject, timeout } from "rxjs";
 import { ConcordClient } from "@/client/client.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "@/client/community.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import { readMirrorDocument, writeMirrorDocument } from "@/client/community-list/mirror.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
@@ -470,8 +469,8 @@ it("reconciliation preserves an adopting engine, whose later current-epoch remov
 
 it("a rejected removal mirror write detaches the disposed engine and preserves data until an explicit restart", async () => {
   const f = await fixture(false);
-  const diagnostics: ConcordDiagnostic[] = [];
-  const sub = f.client.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
+  let mirrorError: unknown;
+  const sub = f.client.communityListStatus$.subscribe((status) => mirrorError = status.mirrorWriteError);
   try {
     await f.client.start();
     const old = f.client.getCommunity(f.current.community_id)!;
@@ -502,14 +501,14 @@ it("a rejected removal mirror write detaches the disposed engine and preserves d
       await write(key, value);
     };
     for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
-    await waitFor(() => diagnostics.some((diagnostic) => diagnostic.stage === "mirror-write"));
+    await waitFor(() => mirrorError !== undefined);
     expect(f.client.getCommunity(f.current.community_id)).toBeUndefined();
     expect((await readMirrorDocument(f.storage, f.pubkey))?.entries[0]?.current.root_epoch).toBe(1);
     expect((await readMirrorDocument(f.storage, f.pubkey))?.tombstones).toEqual([]);
     expect(await f.durableContents()).toEqual(["retained through failed removal"]);
     expect(f.drops).toEqual([]);
     expect(f.removedKeys).toEqual([]);
-    expect(diagnostics.find((diagnostic) => diagnostic.stage === "mirror-write")?.error).toBe(failure);
+    expect(mirrorError).toBe(failure);
     await settle();
     expect(attempts).toBe(1); // no automatic recreate/remove/write-fail loop
     failing = false;
@@ -630,7 +629,6 @@ it("standalone removal reports synchronous throws and rejected legacy callbacks 
   for (const synchronous of [true, false]) {
     const f = await fixture(false);
     const failure = new Error(synchronous ? "synchronous callback failure" : "asynchronous callback failure");
-    const diagnostics: ConcordDiagnostic[] = [];
     const community = new ConcordCommunity({
       material: f.oldKeys.material,
       signer: f.reader,
@@ -640,25 +638,26 @@ it("standalone removal reports synchronous throws and rejected legacy callbacks 
       storage: f.storage,
       envelopeDatabaseFactory: f.envelopeDatabaseFactory,
       relays: [RELAY],
-      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
       onRemoved: () => {
         if (synchronous) throw failure;
         return Promise.reject(failure);
       },
     });
-    // The removal disposes the engine before its cleanup reports: diagnostics$ must stay open for that report.
+    // Removal has its own lifetime, extending beyond disposal of the community facade.
     const streamed: string[] = [];
-    community.diagnostics$.subscribe({
-      next: (diagnostic) => streamed.push(diagnostic.stage),
+    community.removalStatus$.subscribe({
+      next: (status) => {
+        if (status.error) streamed.push("failed");
+      },
       complete: () => streamed.push("complete"),
     });
     try {
       await community.start();
       for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
-      await waitFor(() => diagnostics.some((diagnostic) => diagnostic.stage === "storage-cleanup"));
-      expect(diagnostics.find((diagnostic) => diagnostic.stage === "storage-cleanup")?.error).toBe(failure);
+      await waitFor(() => community.removalStatus$.value.error !== undefined);
+      expect(community.removalStatus$.value.error).toBe(failure);
       await waitFor(() => streamed.includes("complete"));
-      expect(streamed.slice(-2)).toEqual(["storage-cleanup", "complete"]);
+      expect(streamed.slice(-2)).toEqual(["failed", "complete"]);
       expect(community.phase$.value).toBe("removed");
       expect(f.drops).toEqual([]);
     } finally {
@@ -669,3 +668,148 @@ it("standalone removal reports synchronous throws and rejected legacy callbacks 
     }
   }
 });
+
+it("removal retains generation-read failures before cleanup accepts an operation", async () => {
+  const f = await fixture(false);
+  const failure = new Error("generation unavailable");
+  let fail = false;
+  const community = new ConcordCommunity({
+    material: f.oldKeys.material,
+    signer: f.reader,
+    pubkey: f.pubkey,
+    pool: f.net.pool,
+    eventStore: f.store,
+    storage: f.storage,
+    envelopeDatabaseFactory: (account, id) => {
+      const db = f.envelopeDatabaseFactory(account, id);
+      const read = db.communityState.bind(db);
+      db.communityState = () => fail ? Promise.reject(failure) : read();
+      return db;
+    },
+    relays: [RELAY],
+    onRemoved: () => {
+      fail = true;
+    },
+  });
+  let operations = -1;
+  const subscription = community.cleanupStatus$.subscribe((status) => operations = status.operations.length);
+  try {
+    await community.start();
+    for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+    await waitFor(() => community.removalStatus$.value.error === failure);
+    expect(community.removalStatus$.value).toEqual({ pending: false, error: failure });
+    expect(operations).toBe(0);
+  } finally {
+    subscription.unsubscribe();
+    community.dispose();
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+it("a successful removal callback leaves deletion failure and recovery solely with cleanup", async () => {
+  const f = await fixture(false);
+  const failure = new Error("erase unavailable");
+  let fail = true;
+  const community = new ConcordCommunity({
+    material: f.oldKeys.material,
+    signer: f.reader,
+    pubkey: f.pubkey,
+    pool: f.net.pool,
+    eventStore: f.store,
+    storage: f.storage,
+    envelopeDatabaseFactory: (account, id) => {
+      const db = f.envelopeDatabaseFactory(account, id);
+      const drop = db.drop.bind(db);
+      db.drop = (generation) => fail ? Promise.reject(failure) : drop(generation);
+      return db;
+    },
+    relays: [RELAY],
+    onRemoved: () => {},
+  });
+  let cleanupFailed = false;
+  const subscription = community.cleanupStatus$.subscribe((status) => {
+    cleanupFailed = status.operations.some((operation) => operation.error === failure);
+  });
+  try {
+    await community.start();
+    for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+    await waitFor(() => cleanupFailed && !community.removalStatus$.value.pending);
+    expect(community.removalStatus$.value.error).toBeUndefined();
+    fail = false;
+    await community.retryStorageCleanup();
+    expect(cleanupFailed).toBe(false);
+    expect(community.removalStatus$.value).toEqual({ pending: false });
+  } finally {
+    subscription.unsubscribe();
+    community.dispose();
+    f.client.dispose();
+    f.store.dispose();
+    await settle();
+  }
+});
+
+for (const applied of [false, true]) {
+  it(`removal reconciles uncertain cleanup preparation (applied=${applied})`, async () => {
+    const f = await fixture(false);
+    const failure = new Error("journal write uncertain");
+    const save = f.storage.setItem.bind(f.storage);
+    let fail = false;
+    f.storage.setItem = async (key, value) => {
+      if (fail && key === accountCleanupJournalKey(f.pubkey)) {
+        fail = false;
+        if (applied) await save(key, value);
+        throw failure;
+      }
+      await save(key, value);
+    };
+    let deleted = false;
+    let notified = false;
+    const community = new ConcordCommunity({
+      material: f.oldKeys.material,
+      signer: f.reader,
+      pubkey: f.pubkey,
+      pool: f.net.pool,
+      eventStore: f.store,
+      storage: f.storage,
+      envelopeDatabaseFactory: (account, id) => {
+        const db = f.envelopeDatabaseFactory(account, id);
+        const drop = db.drop.bind(db);
+        db.drop = async (generation) => {
+          await drop(generation);
+          deleted = true;
+        };
+        return db;
+      },
+      relays: [RELAY],
+      onRemoved: () => {
+        fail = true;
+        notified = true;
+      },
+    });
+    try {
+      await community.start();
+      for (const wrap of f.exclusion.rekeyWraps) f.live.next(wrap);
+      await waitFor(() => notified && !community.removalStatus$.value.pending);
+      await community.retryStorageCleanup();
+      if (applied) {
+        // Preparation persisted, but the commit callback never ran: recovery must keep its barrier unresolved.
+        expect(deleted).toBe(false);
+        expect((await firstValueFrom(community.cleanupStatus$)).operations).toEqual([
+          expect.objectContaining({ state: "failed", fenced: true }),
+        ]);
+        expect(community.removalStatus$.value.error).toBeUndefined();
+      } else {
+        expect(deleted).toBe(false);
+        expect(community.removalStatus$.value.error).toBe(failure);
+      }
+    } finally {
+      community.dispose();
+      f.client.dispose();
+      f.store.dispose();
+      await settle();
+    }
+  });
+}
+import { accountCleanupJournalKey } from "@/client/storage/key-value/keys.ts";

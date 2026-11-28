@@ -199,7 +199,11 @@ describe("Resumable joins (D-34)", () => {
       await client.joinByBundle(buildInviteBundle(a, { name: "A" }));
       await settle();
       expect(client.communityListDirty$.value).toBe(true);
-      expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
+      expect(await statusOf(client)).toMatchObject({
+        knowledge: "unknown",
+        pending: true,
+        readError: expect.any(Error),
+      });
 
       fail(true);
       await expect(client.joinByBundle(buildInviteBundle(c, { name: "C" }))).rejects.toThrow("signer declined");
@@ -208,7 +212,11 @@ describe("Resumable joins (D-34)", () => {
       expect(client.getCommunity(c.community_id)).toBeDefined();
       expect((await mirrorIds(storage, pubkey)).sort()).toEqual([a.community_id, c.community_id].sort());
       expect(client.communityListDirty$.value).toBe(true);
-      expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
+      expect(await statusOf(client)).toMatchObject({
+        knowledge: "unknown",
+        pending: true,
+        readError: expect.any(Error),
+      });
       expect(listPublishes(net.published)).toHaveLength(0);
     } finally {
       await h.teardown();
@@ -454,7 +462,11 @@ describe("Resumable joins (D-34)", () => {
       await settleFlush();
       expect(client.getCommunity(c.community_id)).toBeDefined();
       expect(await mirrorIds(storage, pubkey)).toContain(c.community_id);
-      expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
+      expect(await statusOf(client)).toMatchObject({
+        knowledge: "unknown",
+        pending: true,
+        readError: expect.any(Error),
+      });
       expect(client.communityListDirty$.value).toBe(true);
       expect(listPublishes(net.published)).toHaveLength(0);
 

@@ -4,7 +4,7 @@ import { BehaviorSubject } from "rxjs";
 
 import { logger } from "@/logger.ts";
 import type { CommunityListCommunity } from "@/types.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
+import { DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
 import { CleanupPendingError } from "@/client/storage/cleanup-coordinator.ts";
 import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
@@ -31,14 +31,13 @@ function fixture() {
     },
     locked$,
   };
-  const diagnostics: ConcordDiagnostic[] = [];
   const storage = memoryStorage();
   const document = new CommunityListDocument({
     storage: normalizeStorage(storage),
     sync: sync as never,
-    diagnostics: new DiagnosticsSink(logger.extend("document-test"), (diagnostic) => diagnostics.push(diagnostic)),
+    diagnostics: new DiagnosticsSink(logger.extend("document-test")),
   });
-  return { document, storage, diagnostics, status$ };
+  return { document, storage, status$ };
 }
 
 describe("CommunityListDocument", () => {

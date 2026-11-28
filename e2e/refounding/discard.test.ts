@@ -14,7 +14,6 @@ import { deriveConcordKeys } from "@/helpers/keys.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import {
   banlistEditions,
-  diagnosticsOf,
   disposeAll,
   joinedHistory,
   type OwnerEngine,
@@ -43,10 +42,10 @@ async function changeControlState(owner: OwnerEngine): Promise<void> {
 describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
   it("removes a record prepared against a since-changed state, reports it, and refound() works again", async () => {
     const owner = await ownerEngine();
-    const diagnostics = diagnosticsOf(owner.community);
     try {
       await strandRefounding(owner);
       const stored = await owner.pending.load();
+      expect(stored?.rotationId).toBeDefined();
       await changeControlState(owner);
       await expect(owner.community.admin.refound({ keep: [owner.pubkey] })).rejects.toThrow(
         /pending operation blocked/,
@@ -54,22 +53,18 @@ describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
 
       expect(await owner.community.admin.discardPendingRefounding()).toBe(true);
       expect(await owner.pending.load()).toBeNull();
-      const discarded = diagnostics.seen.filter((d) => d.stage === "refounding-discarded");
-      expect(discarded).toHaveLength(1);
-      expect(discarded[0]).toMatchObject({ reason: "preparation-changed", key: stored!.rotationId });
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
 
       const epoch = owner.community.material.root_epoch;
       await owner.community.admin.refound({ keep: [owner.pubkey] });
       expect(owner.community.material.root_epoch).toBe(epoch + 1);
     } finally {
-      diagnostics.stop();
       await disposeAll(owner);
     }
   });
 
   it("removes a record marked blocked, and refound() works again", async () => {
     const owner = await ownerEngine();
-    const diagnostics = diagnosticsOf(owner.community);
     try {
       await strandRefounding(owner);
       const store = owner.pending;
@@ -80,13 +75,12 @@ describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
 
       expect(await owner.community.admin.discardPendingRefounding()).toBe(true);
       expect(await store.load()).toBeNull();
-      expect(diagnostics.seen.filter((d) => d.stage === "refounding-discarded")).toMatchObject([{ reason: "blocked" }]);
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
 
       const epoch = owner.community.material.root_epoch;
       await owner.community.admin.refound({ keep: [owner.pubkey] });
       expect(owner.community.material.root_epoch).toBe(epoch + 1);
     } finally {
-      diagnostics.stop();
       await disposeAll(owner);
     }
   });
@@ -94,7 +88,6 @@ describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
   it("removes a record left from another epoch, and refound() works again", async () => {
     const storage = memoryStorage();
     const owner = await ownerEngine({ storage });
-    const diagnostics = diagnosticsOf(owner.community);
     try {
       await strandRefounding(owner);
       // Set the stranded record aside while two other Refoundings move the community two epochs on, then restore it.
@@ -108,15 +101,12 @@ describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
 
       expect(await owner.community.admin.discardPendingRefounding()).toBe(true);
       expect(await storage.getItem(key)).toBeNull();
-      expect(diagnostics.seen.filter((d) => d.stage === "refounding-discarded")).toMatchObject([
-        { reason: "other-epoch" },
-      ]);
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
 
       const epoch = owner.community.material.root_epoch;
       await owner.community.admin.refound({ keep: [owner.pubkey] });
       expect(owner.community.material.root_epoch).toBe(epoch + 1);
     } finally {
-      diagnostics.stop();
       await disposeAll(owner);
     }
   });
@@ -124,7 +114,6 @@ describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
   // Non-vacuity: a discard that removed every stored record would drop signed work refound() could still finish.
   it("keeps a record refound() can still finish and returns false; refound() then resumes it", async () => {
     const owner = await ownerEngine();
-    const diagnostics = diagnosticsOf(owner.community);
     try {
       expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
       await strandRefounding(owner);
@@ -132,7 +121,7 @@ describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
 
       expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
       expect(await owner.pending.load()).toEqual(stored);
-      expect(diagnostics.seen.filter((d) => d.stage === "refounding-discarded")).toHaveLength(0);
+      expect((await owner.pending.load())?.rotationId).toBe(stored!.rotationId);
 
       const from = owner.net.published.length;
       const result = await owner.community.admin.refound({ keep: [owner.pubkey] });
@@ -140,7 +129,6 @@ describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
       expect(owner.net.published.slice(from, from + stored!.plan.rekeyWraps.length)).toEqual(stored!.plan.rekeyWraps);
       expect(await owner.pending.load()).toBeNull();
     } finally {
-      diagnostics.stop();
       await disposeAll(owner);
     }
   });

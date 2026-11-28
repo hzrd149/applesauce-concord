@@ -10,7 +10,7 @@ import { deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
 import { logger } from "@/logger.ts";
 import { deferred } from "@/client/__tests__/test-utils.ts";
 import { StreamSigners } from "@/client/runtime/auth.ts";
-import { PublishedLocalEchoError, Publisher } from "@/client/runtime/publisher.ts";
+import { ConcordPublicationError, PublishedLocalEchoError, Publisher } from "@/client/runtime/publisher.ts";
 
 const relays = ["wss://relay.example/"];
 const target = { plane: "control" } as const;
@@ -183,13 +183,22 @@ it("rechecks Guestbook permission after the local durable echo and never sends a
     },
   }));
   const publish = f.publisher.publish({ plane: "guestbook" }, { kind: 3306, content: "join", tags: [] });
-  const rejected = expect(publish).rejects.toThrow("writer was demoted");
+  const rejected = publish.catch((error: unknown) => error);
   await echoStarted.promise;
   expect(f.echoed).toHaveLength(1);
   expect(f.sent).toEqual([]);
   mayWrite = false;
   commit.resolve();
-  await rejected;
+  const error = await rejected;
+  expect(error).toBeInstanceOf(ConcordPublicationError);
+  expect(error).toMatchObject({
+    wrapId: f.echoed[0].id,
+    rumorId: expect.any(String),
+    target: { plane: "guestbook" },
+    dispatched: false,
+    completion: undefined,
+    cause: { message: "writer was demoted" },
+  });
   expect(f.sent).toEqual([]);
   expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
 });
@@ -275,11 +284,20 @@ it("does not send timed chat when the signed expiration passes while the local e
     content: "Timed durable chat",
     tags: [["channel", f.channelId]],
   });
-  const rejected = expect(publish).rejects.toThrow("expired");
+  const rejected = publish.catch((error: unknown) => error);
   await echoStarted.promise;
   await time.tickAsync(1_000);
   commit.resolve();
-  await rejected;
+  const error = await rejected;
+  expect(error).toBeInstanceOf(ConcordPublicationError);
+  expect(error).toMatchObject({
+    wrapId: f.echoed[0].id,
+    rumorId: expect.any(String),
+    target: { plane: "channel", channelId: f.channelId },
+    dispatched: false,
+    completion: undefined,
+    cause: { message: expect.stringContaining("expired") },
+  });
   expect(f.sent).toEqual([]);
   expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
 });
@@ -341,18 +359,33 @@ it("owns a required-ack publication through an accepted relay and a failing echo
   expect(f.sent).toHaveLength(1);
 });
 
-it("reports unacknowledged relay work in drain even after the caller receives a rumor ID", async () => {
+it("keeps the action pending after local echo and rejects its exact rumor on late zero acknowledgment", async () => {
   using time = new FakeTime(1_700_000_000_000);
   const ack = deferred<PublishResponse[]>();
-  const f = await fixture(() => ({ maxPending: 1, pool: { publish: () => ack.promise } }));
-  const rumorId = await f.publisher.publish(target, f.draft);
-  expect(rumorId).toEqual(decodeWrap(f.sent[0].wire, f.keys.control.convKey)?.rumor.id);
+  const echoed = deferred();
+  const f = await fixture(() => ({
+    maxPending: 1,
+    pool: { publish: () => ack.promise },
+    echo: async () => echoed.resolve(),
+  }));
+  let settled = false;
+  const publishing = f.publisher.publish(target, f.draft).catch((error) => {
+    settled = true;
+    return error as ConcordPublicationError;
+  });
+  await echoed.promise;
+  expect(settled).toBe(false);
   await expect(f.publisher.publish(target, f.draft)).rejects.toThrow("capacity exhausted");
   f.publisher.dispose();
   expect(await drainAtDeadline(f.publisher, time)).toEqual({ kind: "incomplete", operations: ["publish:1"] });
   ack.resolve([{ from: relays[0], ok: false }]);
   expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
-  expect(f.reports).toHaveLength(1);
+  const error = await publishing;
+  expect(error).toBeInstanceOf(ConcordPublicationError);
+  expect((error as ConcordPublicationError).rumorId).toEqual(
+    decodeWrap(f.sent[0].wire, f.keys.control.convKey)?.rumor.id,
+  );
+  expect(f.reports).toHaveLength(0);
 });
 
 for (const plane of ["control", "dissolved"] as const) {
@@ -376,7 +409,8 @@ for (const plane of ["control", "dissolved"] as const) {
     const result = f.publisher.publish({ plane }, f.draft).catch((error: unknown) => error);
     await sendStarted.promise;
     const error = await result;
-    expect(error).toBe(echoCause);
+    expect(error).toBeInstanceOf(ConcordPublicationError);
+    expect((error as ConcordPublicationError).cause).toBe(echoCause);
     expect(error).not.toBeInstanceOf(PublishedLocalEchoError);
     expect(f.sent).toHaveLength(1);
     expect(f.echoed).toEqual([f.sent[0].wire]);
@@ -389,7 +423,8 @@ for (const plane of ["control", "dissolved"] as const) {
     // neither proved acceptance nor canceled the already-dispatched send.
     relayAck.resolve([{ from: relays[0], ok: false }]);
     expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
-    expect(f.reports).toHaveLength(1);
+    await expect((error as ConcordPublicationError).completion).rejects.toThrow();
+    expect(f.reports).toHaveLength(0);
     expect(f.sent).toHaveLength(1);
   });
 }

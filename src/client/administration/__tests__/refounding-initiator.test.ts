@@ -16,7 +16,6 @@ import { GIFT_WRAP_KIND } from "@/helpers/gift-wrap.ts";
 import { buildRefounding, type ConcordKeys, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
 import { refoundAuthority } from "@/helpers/permissions.ts";
 import { type JoinMaterial, PERM, type RumorTemplate, VSK } from "@/types.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import type { SnapshotIdentity } from "@/client/state/membership-projections.ts";
 import type { EnvelopeChange, EnvelopeSource } from "@/client/storage/envelopes/database.ts";
 import { envelopeFromDecoded, sourceKey } from "@/client/storage/envelopes/evidence.ts";
@@ -143,7 +142,6 @@ async function fixture(mode?: "staff" | "private") {
   const sent: NostrEvent[] = [];
   const repairs: NostrEvent[] = [];
   const proposals: RefoundingProposal[] = [];
-  const diagnostics: ConcordDiagnostic[] = [];
   const snapshotBases: { material: JoinMaterial; identity: SnapshotIdentity }[] = [];
   const response = (relays = [A, B, EXTRA]): PublishResponse[] => relays.map((from) => ({ ok: true, from }));
   let publish = (_wrap: NostrEvent): PublishResponse[] | Promise<PublishResponse[]> => response();
@@ -202,7 +200,6 @@ async function fixture(mode?: "staff" | "private") {
         return Promise.resolve(true);
       },
     },
-    diagnostics: { report: (diagnostic) => diagnostics.push(diagnostic) },
     proofs: createProofs(),
     hooks: {
       finishWriter: () => Promise.resolve(),
@@ -227,7 +224,6 @@ async function fixture(mode?: "staff" | "private") {
     wires,
     repairs,
     proposals,
-    diagnostics,
     snapshotBases,
     response,
     genesis,
@@ -389,7 +385,7 @@ it("A cold installed successor reloads scoped Control before retrying signed com
   expect(await f.store.load()).toBeNull();
 });
 
-it("Discard preserves resumable signed work and reports removal only after preparation changes", async () => {
+it("Discard preserves resumable signed work and removes it only after preparation changes", async () => {
   const f = await fixture();
   const initiator = new RefoundingInitiator(f.options);
   f.setPublish(() => []);
@@ -397,16 +393,10 @@ it("Discard preserves resumable signed work and reports removal only after prepa
   const saved = (await f.store.load())!;
   expect(await initiator.discardPendingRefounding()).toBe(false);
   expect((await f.store.load())?.rotationId).toBe(saved.rotationId);
-  expect(f.diagnostics).toEqual([]);
   const { keys, state } = f.current();
   f.install(deriveConcordKeys({ ...keys.material, name: "Edited locally" }, state.channels, keys));
   expect(await initiator.discardPendingRefounding()).toBe(true);
   expect(await f.store.load()).toBeNull();
-  expect(f.diagnostics).toMatchObject([{
-    stage: "refounding-discarded",
-    reason: "preparation-changed",
-    key: saved.rotationId,
-  }]);
 });
 
 it("Refounding revalidates a staff actor's actual signed Grant after a signer stalls", async () => {

@@ -7,6 +7,8 @@
 // per logged-in user.
 
 import {
+  communityListStatusOwner,
+  CommunityListUnknownError,
   ConcordClientDisposedError,
   ConcordClientNotStartedError,
   type ConcordCommunityListStatus,
@@ -24,7 +26,8 @@ import { assertBundleMatchesHeld, authenticateCommunityRoot } from "./invites/ro
 import { BehaviorSubject, filter, lastValueFrom, map, type Observable, of, reduce, switchMap } from "rxjs";
 import { type Debugger, EventStore } from "applesauce-core";
 import { castUser, type User } from "applesauce-core/casts";
-import { isEvent, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
+import { isEvent, type NostrEvent } from "applesauce-core/helpers/event";
+import { verifyWrappedEvent } from "../helpers/crypto-provider.ts";
 import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
 import { unixNow } from "applesauce-core/helpers/time";
 import { type RelayAuthHandler, RelayPool } from "applesauce-relay";
@@ -39,7 +42,7 @@ import type { ConcordUploader } from "./media/uploader.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import type { ConcordMediaTransport } from "./media/types.ts";
 import { type OwnedCommunityEnvironment, resolveCommunityEnvironment } from "./runtime/environment.ts";
-import { type CleanupIntent, CleanupPendingError } from "./storage/cleanup-coordinator.ts";
+import { type CleanupIntent, CleanupPendingError, type ConcordCleanupStatus } from "./storage/cleanup-coordinator.ts";
 import { AccountStorageLifecycle } from "./storage/account-storage.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "./storage/envelopes/database.ts";
 // Side-effect import: registers the `User.concord*List$` getters used below (the named
@@ -83,7 +86,7 @@ import { clientStatus$, communityStates$ } from "./runtime/client-status.ts";
 import type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 import { type ConcordPurgeScheduleOptions, PurgeSchedules } from "./channels/expiration-purge.ts";
 import { valueStream } from "./runtime/value-stream.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
+import { DiagnosticsSink } from "./runtime/diagnostics.ts";
 import { RekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 
 /** Options for constructing the multi-community {@link ConcordClient} manager. */
@@ -142,7 +145,7 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
    *  ({@link joinByLink}, {@link leave}, {@link createNewCommunity}) always publish regardless
    *  of this flag — they are the sanctioned points to encrypt + sign the list. When `true` the client also
    *  repairs residue an interrupted repack left (duplicate or dormant fragments) once the List is complete and decrypted;
-   *  otherwise residue is reported on {@link diagnostics$} and repaired by the next save, join or leave. */
+   *  otherwise residue is retained on {@link communityListStatus$} and repaired by the next save, join or leave. */
   autoSaveCommunityList?: boolean;
   /** Start reading the user's inbox for CORD-05 Direct Invites (community + private-channel invites) during
    *  {@link start}. Defaults to `true`. Reading never decrypts unless {@link autoUnlock} is on; otherwise invites stay
@@ -167,6 +170,14 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
  * and the direct-invite watcher. One instance per signed-in session.
  */
 export class ConcordClient {
+  /** Current account Direct Invite reception, dismissal and grant-application failures. */
+  get directInviteStatus$(): ValueStream<import("./invites/direct-invite-inbox.ts").DirectInviteInboxStatus> {
+    return this.inbox.status$;
+  }
+  /** Current account deletion barriers, including removed or unopened communities; retry with `retryStorageCleanup()`. */
+  get cleanupStatus$(): Observable<ConcordCleanupStatus> {
+    return this.accountStorage.status$;
+  }
   /** The signed-in user's signer, shared with every community engine this client owns. */
   readonly signer: ISigner;
   /** The client's debug logger — `options.logger` when injected, otherwise the
@@ -176,10 +187,6 @@ export class ConcordClient {
   /** The `:invite` sub-logger, derived ONCE in the constructor and handed to the invite manager. */
   private readonly inviteLog: Debugger;
   private readonly diagnostics: DiagnosticsSink;
-  /** Typed background failures from this client, its invite manager and Direct Invite watcher, and every community
-   *  engine it owns (those carry `communityId`). Completes on {@link dispose}, not {@link stop}. These failures are no
-   *  longer printed to the console; enable the `applesauce:concord` logger for text output. */
-  readonly diagnostics$: Observable<ConcordDiagnostic>;
   /** The `:publish` sub-logger (D-03 light operational tracing), derived ONCE
    *  in the constructor and reused at every community-list publish trace/
    *  dual-emit site — never re-`.extend()`d per call. */
@@ -280,7 +287,6 @@ export class ConcordClient {
     this.inviteLog = this.log.extend("invite");
     this.publishLog = this.log.extend("publish");
     this.diagnostics = new DiagnosticsSink(this.log);
-    this.diagnostics$ = this.diagnostics.diagnostics$;
     this.signer = options.signer;
     this.decryptionCache = options.decryptionCache;
     this.listSync = new ConcordCommunityListSync(this.signer, async (event) => {
@@ -296,7 +302,7 @@ export class ConcordClient {
         const pubkey = this.user$.value?.pubkey;
         return pubkey ? this.fragmentStore.save(pubkey, snapshot) : Promise.resolve();
       },
-      onDiagnostic: (diagnostic) => this.diagnostics.report(diagnostic),
+      logger: this.log,
     });
     this.communityListSync = laneRoutedSync(this.listSync, () => this.listLane, {
       eventStore: () => this.eventStore,
@@ -313,6 +319,8 @@ export class ConcordClient {
       storage: environment.storage,
       sync: this.listSync,
       diagnostics: this.diagnostics,
+      onMirrorRead: (error) => communityListStatusOwner(this.listSync).recordMirrorRead(error),
+      onMirrorWrite: (error) => communityListStatusOwner(this.listSync).recordMirrorWrite(error),
     });
     this.communityListDirty$ = this.document.dirty$;
     this.fragmentStore = new CommunityListFragmentStore(environment.storage, {
@@ -365,7 +373,6 @@ export class ConcordClient {
       watch: options.watchDirectInvites ?? true,
       receiver: options.giftWrapReceiver,
       receiverOptions: options.giftWrapReceiverOptions,
-      diagnostics: this.diagnostics,
       community: (communityId) => this.communities.get(communityId),
     });
     this.directInvites$ = this.inbox.directInvites$;
@@ -382,7 +389,6 @@ export class ConcordClient {
       userOnAuthRequired: this.userOnAuthRequired,
       decryptionCache: options.decryptionCache,
       getCommunity: (communityId) => this.getCommunity(communityId),
-      onDiagnostic: (diagnostic) => this.diagnostics.emit(diagnostic),
       logger: this.inviteLog,
     }, { extras });
 
@@ -523,7 +529,9 @@ export class ConcordClient {
     if (!live()) return;
     this.watchLists();
     // The Invite List read is independent of the Community List: run it beside the lane rather than after it.
-    const invitesStarted = this.invites.start(this.requireUser());
+    const invitesStarted = this.invites.start(this.requireUser()).catch((error) => {
+      this.inviteLog("initial invite refresh failed: %O", error);
+    });
     void invitesStarted.catch(() => {}); // awaited below; observed now in case start() returns early
     // D-31: this lifecycle's lane ingests stored fragments, reads both list kinds and records the read evidence; only
     // its completed, fully ingested read lets a gated write publish (CR-01). The duty scope is read now (tests swap it).
@@ -673,7 +681,7 @@ export class ConcordClient {
   /**
    * Hides a Direct Invite locally by its wrap, wrap id, invite or invite id, and persists that choice. Nothing is
    * deleted from any relay, and dismissing an invite also hides copies of it in other wraps. A failed write is
-   * reported on {@link diagnostics$} as `direct-invite-dismissed-persist`.
+   * retained on {@link directInviteStatus$} until a successful matching persistence operation.
    * @throws {ConcordClientNotStartedError} before {@link start} or after {@link stop}
    */
   async dismissDirectInvite(target: string | { id: string }): Promise<void> {
@@ -957,20 +965,20 @@ export class ConcordClient {
     });
     // Leaving is an explicit mutation — always publish the tombstoned list, in this lifecycle only.
     assertLive();
-    await this.saveCommunityList();
+    await this.listLane?.save({ explicit: true });
     this.log("left community=%s", cid.slice(0, 8));
   }
 
   /**
    * D-34 (CORD-02 §8): run a join's or create's publication, then request the normal Community List save whether it
    * resolved or rejected, so a recorded membership is never left unsaved; then rethrow the publication's original
-   * error. The save reports its own failures through `diagnostics$` and never replaces that error. `assertLive` refuses
+   * error. The save retains its own failures on `communityListStatus$` and never replaces that error. `assertLive` refuses
    * the save once the call's lifecycle ended (D-30): the next lifecycle publishes the held membership itself.
    */
   private async publishThenSave(publish: () => Promise<void>, assertLive: () => void): Promise<void> {
     const failure = await publish().then(() => undefined, (error: unknown) => ({ error }));
     assertLive();
-    await this.saveCommunityList().catch((error) => {
+    await this.listLane?.save({ explicit: true }).catch((error) => {
       if (!failure) throw error;
     });
     if (failure) throw failure.error;
@@ -1006,7 +1014,6 @@ export class ConcordClient {
     // engine until its replacement has been constructed successfully.
     if (this.communities.has(material.community_id)) this.removeCommunity(material.community_id);
     // The engine logged each failure already. Its stream completes only after disposal's cleanup settles.
-    community.diagnostics$.subscribe((diagnostic) => this.diagnostics.emit(diagnostic));
     community.removed$.subscribe(() => {
       void this.membership.handleRemoved(material.community_id, community).catch((error) =>
         this.diagnostics.report({ stage: "storage-cleanup", communityId: material.community_id, error })
@@ -1154,6 +1161,9 @@ export class ConcordClient {
           (knowledge === "confirmed-empty" && !this.eventStore.getReplaceable(COMMUNITY_LIST_KIND, this.pubkey)))
       ) {
         this.document.adoptPublished(remote.entries, remote.tombstones);
+        if (this.document.fingerprint() === this.document.published) {
+          communityListStatusOwner(this.listSync).recordPublication();
+        }
       }
     }, false);
     if (live()) await this.reconcileCommunities();
@@ -1280,6 +1290,9 @@ export class ConcordClient {
   async saveCommunityList(): Promise<void> {
     if (!this.signer.nip44 || !this.started) return; // D-30: a stopped client holds nothing for later
     await this.listLane?.save({ explicit: true }); // an explicit save renews an exhausted read retry
+    const status = this.listSync.status;
+    if (status.publicationError !== undefined) throw status.publicationError;
+    if (status.pending) throw new CommunityListUnknownError();
   }
 
   /** The id of the selected kind-13302 edition, if the store holds one. */

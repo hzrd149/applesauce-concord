@@ -8,7 +8,6 @@ import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 import { waitFor } from "@/client/__tests__/settle.ts";
 import { harness } from "@/client/community-list/__tests__/client-fixtures.ts";
 import type { ConcordCommunity } from "@/client/community.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import {
   type ConcordEnvelopeDatabase,
   type ConcordEnvelopeDatabaseFactory,
@@ -268,50 +267,44 @@ it("reports a failed database erase, completes leave, and retries cleanup on res
   };
   try {
     const client = h.client(signer, net.pool, storage, { envelopeDatabaseFactory, mediaFactory, pinUpkeep: false });
-    const diagnostics: ConcordDiagnostic[] = [];
-    const events = client.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
+    await client.start();
+    const community = await client.createNewCommunity("Left", "", relay);
+    const cid = community.communityId;
+    const db = open(account, cid);
+    const media = mediaFactory(cid, communityMedia);
     try {
-      await client.start();
-      const community = await client.createNewCommunity("Left", "", relay);
-      const cid = community.communityId;
-      const db = open(account, cid);
-      const media = mediaFactory(cid, communityMedia);
-      try {
-        const generation = (await db.communityState()).generation;
-        await media.put("blob", bytes);
-        await storage.setItem(pendingRefoundingStorageKey(account, cid), "erase on recovery");
-        await client.leave(cid);
-        expect(client.getCommunity(cid)).toBeUndefined();
-        expect(diagnostics.filter(({ stage }) => stage === "storage-cleanup")).toEqual([
-          expect.objectContaining({ communityId: cid, error: failure }),
-        ]);
-        expect(await db.communityState()).toMatchObject({ generation, state: "closing" });
-        await expect(db.openPartition("late", false, generation)).rejects.toBeInstanceOf(StalePartitionLeaseError);
-        expect(await media.get("blob")).toEqual(bytes);
-        expect(await storage.getItem(accountCleanupJournalKey(account))).not.toBeNull();
-        client.dispose();
-        await community.drain();
+      const generation = (await db.communityState()).generation;
+      await media.put("blob", bytes);
+      await storage.setItem(pendingRefoundingStorageKey(account, cid), "erase on recovery");
+      await client.leave(cid);
+      expect(client.getCommunity(cid)).toBeUndefined();
+      expect((await firstValueFrom(client.cleanupStatus$)).operations).toEqual([
+        expect.objectContaining({ communityId: cid, error: failure, fenced: true, state: "failed" }),
+      ]);
+      expect(await db.communityState()).toMatchObject({ generation, state: "closing" });
+      await expect(db.openPartition("late", false, generation)).rejects.toBeInstanceOf(StalePartitionLeaseError);
+      expect(await media.get("blob")).toEqual(bytes);
+      expect(await storage.getItem(accountCleanupJournalKey(account))).not.toBeNull();
+      client.dispose();
+      await community.drain();
 
-        failErase = false;
-        const restarted = h.client(signer, fakeRelayPool().pool, storage, {
-          envelopeDatabaseFactory,
-          mediaFactory,
-          pinUpkeep: false,
-        });
-        await restarted.start();
-        await waitFor(async () =>
-          (await db.communityState()).state === "erased" &&
-          (await storage.getItem(accountCleanupJournalKey(account))) === null
-        );
-        expect(await db.communityState()).toMatchObject({ generation, state: "erased" });
-        expect(restarted.getCommunity(cid)).toBeUndefined();
-        expect(await storage.getItem(pendingRefoundingStorageKey(account, cid))).toBeNull();
-        await expect(media.get("blob")).rejects.toThrow("retired");
-      } finally {
-        await db.close();
-      }
+      failErase = false;
+      const restarted = h.client(signer, fakeRelayPool().pool, storage, {
+        envelopeDatabaseFactory,
+        mediaFactory,
+        pinUpkeep: false,
+      });
+      await restarted.start();
+      await waitFor(async () =>
+        (await db.communityState()).state === "erased" &&
+        (await storage.getItem(accountCleanupJournalKey(account))) === null
+      );
+      expect(await db.communityState()).toMatchObject({ generation, state: "erased" });
+      expect(restarted.getCommunity(cid)).toBeUndefined();
+      expect(await storage.getItem(pendingRefoundingStorageKey(account, cid))).toBeNull();
+      await expect(media.get("blob")).rejects.toThrow("retired");
     } finally {
-      events.unsubscribe();
+      await db.close();
     }
   } finally {
     await h.teardown();

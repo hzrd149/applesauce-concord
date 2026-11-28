@@ -26,7 +26,7 @@
 // enqueues without awaiting, otherwise the lane deadlocks. After every await inside a step, a closed lane returns
 // without effect.
 
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "../../helpers/crypto-provider.ts";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import { defer, distinctUntilChanged, map, of, Subject, type Subscription } from "rxjs";
 import type { Debugger, EventStore } from "applesauce-core";
@@ -259,10 +259,12 @@ export class CommunityListLane {
     try {
       loaded = await store.load(pubkey);
     } catch (error) {
+      if (!this.isClosed) communityListStatusOwner(sync).recordRestoration(error, store.unreadable(pubkey));
       diagnostics.report({ stage: "fragment-restore", error });
       return;
     }
     if (this.isClosed) return;
+    communityListStatusOwner(sync).recordRestoration();
     if (loaded.dropped > 0) {
       const error = new Error(`${loaded.dropped} stored Community List record entries were malformed or over the cap`);
       diagnostics.report({ stage: "fragment-restore", error });
@@ -482,7 +484,10 @@ export class CommunityListLane {
         // D-22: adopt the repaired document in this step, so memberships() shows what the repair brought back into
         // range. Every held copy was decrypted (repairDue), and the merge only adds; only a tombstone subtracts.
         await host.adopt(sync.fragments.document).catch((error) => {
-          if (!this.isClosed) diagnostics.report({ stage: "fragment-reconcile", error });
+          if (!this.isClosed) {
+            communityListStatusOwner(sync).recordReconciliation(error);
+            diagnostics.report({ stage: "fragment-reconcile", error });
+          }
         });
         if (this.isClosed) return;
         // WR-01: the adoption marks the document dirty against the pre-repair fingerprint, but the relays now hold
@@ -492,6 +497,7 @@ export class CommunityListLane {
           this.options.document.markPublished(this.options.document.fingerprint());
         }
       });
+      if (!this.isClosed) communityListStatusOwner(sync).recordRepair();
     } catch (error) {
       if (
         this.isClosed || !duty.alive() || error instanceof ConcordClientNotStartedError ||
@@ -501,6 +507,7 @@ export class CommunityListLane {
         throw new DutyCancelledError("Community List repair cancelled");
       }
       diagnostics.report({ stage: "community-list-repair", error });
+      communityListStatusOwner(sync).recordRepair(error);
       if (retriesListSave(error)) throw new ReportedDutyFailure(error);
     }
   }
@@ -581,6 +588,7 @@ export class CommunityListLane {
     if (this.isClosed) return;
     this.known.delete(event.id);
     this.failing.add(event.id);
+    communityListStatusOwner(this.options.sync).recordReconciliation(error);
     this.options.diagnostics.report({ stage: "fragment-reconcile", error });
     this.requestRead();
   }
@@ -650,9 +658,14 @@ export class CommunityListLane {
     } else {
       result = { recorded: true, cancelled: false, superseded: false };
     }
+    if (result.error !== undefined) communityListStatusOwner(sync).recordRead(result.error);
+    else if (result.recorded) communityListStatusOwner(sync).recordRead();
     if ((autoUnlock || sync.status.knowledge === "confirmed-empty") && ingested) {
       await this.unlockBody().catch((error) => {
-        if (!this.isClosed) this.options.diagnostics.report({ stage: "fragment-reconcile", error });
+        if (!this.isClosed) {
+          communityListStatusOwner(sync).recordReconciliation(error);
+          this.options.diagnostics.report({ stage: "fragment-reconcile", error });
+        }
       });
     }
     return this.isClosed ? CANCELLED : result;
@@ -673,6 +686,7 @@ export class CommunityListLane {
     }
     await host.adopt(sync.fragments.document);
     if (this.isClosed) return;
+    communityListStatusOwner(sync).recordReconciliation();
     // D-15/D-26: release a save held over locked fragments unless start() or the read duty will (WR-03: a declined or
     // refused release is never prompted twice in one attempt). Only the read slot counts: a pending repair does not.
     if (host.ready() && host.held() && !this.options.duties.slotPending("community-list-read")) this.queueSave();
@@ -773,6 +787,7 @@ export class CommunityListLane {
           (!entries.length && !tombstones.length))
       ) {
         sync.clearPending();
+        communityListStatusOwner(sync).recordPublication();
         document.markPublished(fingerprint);
         return "unchanged";
       }
@@ -791,6 +806,7 @@ export class CommunityListLane {
       });
       if (!current()) return "retired";
       document.markPublished(fingerprint);
+      communityListStatusOwner(sync).recordPublication();
       return "published";
     } catch (error) {
       if (this.isClosed) return "closed";
@@ -807,6 +823,7 @@ export class CommunityListLane {
       }
       // An attempted save remains visibly owed if validation, signing or publication fails.
       document.flagHeld();
+      communityListStatusOwner(sync).recordPublication(error);
       diagnostics.report({ stage: "community-list-save", error });
       // The read duty retries only a transient failure; a deterministic or declined one settles with this report.
       if (mode.strict && !this.isClosed && revision === document.revision && retriesListSave(error)) {
@@ -927,3 +944,4 @@ export async function unlockStoredFragments(
   }
   return sync.fragments.document;
 }
+import { communityListStatusOwner } from "./sync.ts";

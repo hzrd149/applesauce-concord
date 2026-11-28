@@ -1,9 +1,10 @@
-import { finalizeEvent, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
-import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyWrappedEvent } from "../../helpers/crypto-provider.ts";
 import type { PublishOptions, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import {
+  BehaviorSubject,
   combineLatest,
   filter,
   firstValueFrom,
@@ -17,6 +18,7 @@ import {
   timer,
 } from "rxjs";
 import { DirectInviteFactory } from "../../factories/direct-invite.ts";
+import { logger } from "../../logger.ts";
 import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import {
@@ -31,11 +33,11 @@ import { DM_RELAYS_KIND, inboxRelaysFrom, inviteDeliveryRelays, RELAY_LIST_KIND 
 import { type ChannelKey, type JoinMaterial, PERM } from "../../types.ts";
 import { type ActionAuthority, sameActionCoordinate } from "../runtime/community-runtime.ts";
 import type { StreamSigners } from "../runtime/auth.ts";
-import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
+import { asValueStream, type ValueStream } from "../runtime/value-stream.ts";
 import type { MaterialLedger } from "../runtime/material-ledger.ts";
 import type { Publisher } from "../runtime/publisher.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "./invite-manager.ts";
-import { reportUnacknowledgedPublish, requirePublishAck } from "../runtime/required-publish.ts";
+import { requirePublishAck } from "../runtime/required-publish.ts";
 import { inviteAwarePublishError, InviteRevocationPublishError } from "./revocation.ts";
 import { newestAtCoordinate } from "./invite-coordinate.ts";
 
@@ -66,16 +68,31 @@ interface InviteServiceOptions<S> {
   userOnAuthRequired: PublishOptions["onAuthRequired"];
   disposed$?: Observable<unknown>;
   store: { add(event: NostrEvent): unknown };
-  diagnostics: Pick<DiagnosticsSink, "report">;
   onCreated?: (link: ConcordInviteLink) => void | Promise<void>;
   onRevoked?: (link: ConcordInviteLink) => void | Promise<void>;
 }
 
+/** Current failed bundle refreshes, indexed by public link identity rather than private tokens. */
+export interface InviteBundleRefreshStatus {
+  /** A successful refresh clears only that link's failure. */
+  readonly failures: readonly { readonly signerPubkey: string; readonly error: unknown }[];
+}
+
 /** Owns member-side link issuance, refresh and revocation, and access delivery. */
 export class InviteService<S = never> {
+  readonly #refreshStatus = new BehaviorSubject<InviteBundleRefreshStatus>({ failures: [] });
+  /** Current background refresh failures for this community's invite links. */
+  readonly refreshStatus$: ValueStream<InviteBundleRefreshStatus> = asValueStream(this.#refreshStatus);
+  readonly #refreshAttempts = new Map<string, symbol>();
+  #disposed = false;
   readonly #o: InviteServiceOptions<S>;
   constructor(options: InviteServiceOptions<S>) {
     this.#o = options;
+    options.disposed$?.subscribe(() => {
+      this.#disposed = true;
+      this.#refreshAttempts.clear();
+      this.#refreshStatus.complete();
+    });
   }
 
   #guard(initial: JoinMaterial, ids: string[], permission: bigint, reason: string): () => void {
@@ -102,7 +119,7 @@ export class InviteService<S = never> {
 
   /** CORD-05 §§1–2, 5: publish a new bundle and register its public coordinate. */
   async createInvite(options: CreateInviteOptions): Promise<ConcordInviteLink> {
-    const { actor, authority, ledger, registry, publisher, signers, diagnostics, store } = this.#o;
+    const { actor, authority, ledger, registry, publisher, signers, store } = this.#o;
     const { base, expiresAt, label, channels } = options;
     const ids = [...new Set(channels)];
     await authority.ready();
@@ -139,10 +156,9 @@ export class InviteService<S = never> {
     check();
     signers.addSecretKey(secret);
     store.add(wire);
-    void reportUnacknowledgedPublish(
+    requirePublishAck(
       "invite-bundle-publish",
-      publisher.sendUnchanged(this.#o.transport(), wire, check),
-      (error) => diagnostics.report({ stage: "invite-bundle-publish", key: signerPubkey, error }),
+      await publisher.sendUnchanged(this.#o.transport(), wire, check),
     );
     check();
     await registry.registerInviteLink(signerPubkey);
@@ -150,9 +166,18 @@ export class InviteService<S = never> {
     return invite;
   }
 
-  /** CORD-05 §2: refresh viable links independently, using only current shareable capabilities. */
+  /** CORD-05 §2: refresh viable links independently; reject with an AggregateError after attempting the batch if any fail. */
   async refreshInviteBundles(links: ConcordInviteLink[]): Promise<void> {
-    const { actor, authority, ledger, publisher, signers, diagnostics, store } = this.#o;
+    const { actor, authority, ledger, publisher, signers, store } = this.#o;
+    const current = () => !this.#disposed && sameActionCoordinate(scope, ledger.current.material);
+    if (this.#disposed) return;
+    const revoked = new Set(links.filter((link) => link.revoked).map((link) => link.signerPubkey));
+    if (revoked.size) {
+      for (const key of revoked) this.#refreshAttempts.delete(key);
+      this.#refreshStatus.next({
+        failures: this.#refreshStatus.value.failures.filter((failure) => !revoked.has(failure.signerPubkey)),
+      });
+    }
     if (!links.some(({ revoked }) => !revoked)) return;
     const scope = ledger.current.material;
     const ready = await firstValueFrom(
@@ -169,10 +194,19 @@ export class InviteService<S = never> {
       ),
       { defaultValue: false },
     );
-    if (!ready) return;
+    if (!ready || !current()) return;
+    const errors: unknown[] = [];
     for (const link of links) {
-      if (!sameActionCoordinate(scope, ledger.current.material)) return;
-      if (link.revoked) continue;
+      if (!current()) break;
+      if (link.revoked) {
+        this.#refreshStatus.next({
+          failures: this.#refreshStatus.value.failures.filter((failure) => failure.signerPubkey !== link.signerPubkey),
+        });
+        continue;
+      }
+      const attempt = Symbol();
+      this.#refreshAttempts.set(link.signerPubkey, attempt);
+      const linkCurrent = () => current() && this.#refreshAttempts.get(link.signerPubkey) === attempt;
       try {
         const initial = ledger.current.material;
         const ids = [...new Set(link.channels)];
@@ -194,15 +228,35 @@ export class InviteService<S = never> {
         check();
         signers.addSecretKey(secret);
         store.add(wire);
-        void reportUnacknowledgedPublish(
+        requirePublishAck(
           "invite-bundle-refresh-publish",
-          publisher.sendUnchanged(this.#o.transport(), wire, check),
-          (error) => diagnostics.report({ stage: "invite-bundle-refresh-publish", key: wire.pubkey, error }),
+          await publisher.sendUnchanged(this.#o.transport(), wire, () => {
+            if (!linkCurrent()) throw new Error("invite refresh superseded");
+            check();
+          }),
         );
+        if (linkCurrent()) {
+          this.#refreshStatus.next({
+            failures: this.#refreshStatus.value.failures.filter((failure) =>
+              failure.signerPubkey !== link.signerPubkey
+            ),
+          });
+        }
       } catch (error) {
-        diagnostics.report({ stage: "invite-bundle-refresh-skipped", key: link.signerPubkey, error });
+        errors.push(error);
+        if (linkCurrent()) {
+          this.#refreshStatus.next({
+            failures: [
+              ...this.#refreshStatus.value.failures.filter((failure) => failure.signerPubkey !== link.signerPubkey),
+              { signerPubkey: link.signerPubkey, error },
+            ],
+          });
+        }
+      } finally {
+        if (this.#refreshAttempts.get(link.signerPubkey) === attempt) this.#refreshAttempts.delete(link.signerPubkey);
       }
     }
+    if (errors.length) throw new AggregateError(errors, "Invite bundle refresh failed");
   }
 
   /** CORD-05 §§2, 5: tombstone with the link's own key before unregistering its coordinate. */
@@ -235,7 +289,7 @@ export class InviteService<S = never> {
 
   /** CORD-05 §6 / CORD-03 §5: deliver a selected channel capability, not unrelated history. */
   async grantChannelAccess(channels: string | string[], member: string): Promise<void> {
-    const { actor, authority, ledger, publisher, signer, store, diagnostics } = this.#o;
+    const { actor, authority, ledger, publisher, signer, store } = this.#o;
     const ids = [...new Set(Array.isArray(channels) ? channels : [channels])];
     await authority.ready();
     if (!ids.length) throw new Error("no channels to grant");
@@ -286,13 +340,12 @@ export class InviteService<S = never> {
     store.add(wire);
     const targets = [...new Set([...inviteDeliveryRelays(inbox), ...this.#o.transport()])];
     // The ephemeral NIP-59 wrap has no retained author key for NIP-42.
-    await reportUnacknowledgedPublish(
+    requirePublishAck(
       "channel-grant-publish",
-      publisher.sendUnchanged(targets, wire, checkLegacy, {
+      await publisher.sendUnchanged(targets, wire, checkLegacy, {
         waitForAuth: true,
         onAuthRequired: this.#o.userOnAuthRequired,
       }),
-      (error) => diagnostics.report({ stage: "channel-grant-publish", error }),
     );
   }
 
@@ -302,7 +355,7 @@ export class InviteService<S = never> {
       const secret = hexToBytes(link.signerSk);
       if (getPublicKey(secret) === link.signerPubkey) return secret;
     } catch {
-      // Never forward parsing errors for link secrets to diagnostics.
+      // Parsing errors may contain secret input; expose only the sanitized failure below.
     }
     throw new Error("invalid invite signer");
   }
@@ -329,7 +382,10 @@ export class InviteService<S = never> {
           return [...winners.filter((candidate) => candidate.kind !== event.kind), winner];
         }, []),
       ),
-    ).catch(() => [] as NostrEvent[]);
+    ).catch((error) => {
+      logger("invite inbox relay discovery failed; using delivery fallbacks: %O", error);
+      return [] as NostrEvent[];
+    });
     return inboxRelaysFrom(received);
   }
 }

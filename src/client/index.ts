@@ -95,12 +95,18 @@ export {
 export * from "./community.ts";
 export * from "./administration/refounding.ts";
 // Only rotation types are public; rotation and revocation runtime helpers stay internal.
-export type { RotationDiagnostic, RotationDiagnosticReason } from "./runtime/rotation-diagnostic.ts";
 /** Thrown when no relay accepts a required stage; `RequiredPublishError` is the base class for required-acknowledgment
  *  publication failures and `InviteRevocationPublishError` is its invite-revocation subclass; catch with `instanceof`. */
 export { RequiredPublishError } from "./runtime/required-publish.ts";
 export { InviteRevocationPublishError } from "./invites/revocation.ts";
 export { PublishedLocalEchoError } from "./runtime/publisher.ts";
+export type { ConcordPinUpkeepStatus } from "./pins/pin-maintainer.ts";
+export type { BanlistReHealStatus } from "./administration/banlist-reheal.ts";
+export type { InviteBundleRefreshStatus } from "./invites/invite-service.ts";
+export type { InviteManagerStatus } from "./invites/invite-manager.ts";
+export type { DirectInviteInboxStatus } from "./invites/direct-invite-inbox.ts";
+export type { MaterialLedgerStatus } from "./runtime/material-ledger.ts";
+export type { ConcordRelayMigrationStatus } from "./sync/relay-migration.ts";
 /** Thrown when a join cannot authenticate the delivered root, or a bundle would move a held Community's base (CORD-05 §1). */
 export {
   bundleMatchesHeld,
@@ -121,8 +127,7 @@ export {
   type BanMembersResult,
 } from "./administration/banlist.ts";
 /**
- * Reported on `diagnostics$` (stage `banlist-reheal`) when a Banlist re-heal gives up or is blocked, or an unban only
- * holds for this session; see `reason`.
+ * Retained in `banlistStatus$` when a member's Banlist re-heal gives up or is blocked; see `reason`.
  */
 export { BanlistReHealError } from "./administration/banlist-reheal.ts";
 export type { BanTargetFailure, BanTargetFailureReason } from "../helpers/banlist.ts";
@@ -139,13 +144,24 @@ export * from "./client.ts";
 export type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 /** The schedulePurge options that ConcordClient and ConcordCommunity accept; type only, the purge engine stays internal. */
 export type { ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";
-/** Typed background failures reported on `diagnostics$`; the sink that emits them stays internal. */
-export type { ConcordDiagnostic, ConcordDiagnosticBase, ConcordDiagnosticStage } from "./runtime/diagnostics.ts";
 /** The read-only stream-with-`.value` type of client and community state such as `phase$` and `communities$`. */
 export type { ValueStream } from "./runtime/value-stream.ts";
 
-export * from "./community-list/sync.ts";
+export {
+  COMMUNITY_LIST_EVENT_MAX_BYTES,
+  type CommunityListKnowledge,
+  CommunityListUnknownError,
+  ConcordClientDisposedError,
+  ConcordClientNotStartedError,
+  type ConcordCommunityListStatus,
+  ConcordCommunityListSync,
+  type ConcordCommunityListSyncOptions,
+} from "./community-list/sync.ts";
 /** The shape `ConcordClient.memberships$` and `memberships()` report; type only, the builders stay internal. */
 export type { ConcordMemberships } from "./community-list/memberships.ts";
 
 export * from "./community-list/fragments.ts";
+export type { ConcordCleanupOperation, ConcordCleanupStatus } from "./storage/cleanup-coordinator.ts";
+export type { ConcordExpirationStatus } from "./channels/expiration-purge.ts";
+export { ConcordPublicationError } from "./runtime/publisher.ts";
+export type { ConcordIngestionFailure, ConcordIngestionStatus } from "./sync/live-receive.ts";

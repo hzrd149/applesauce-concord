@@ -8,10 +8,9 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
 import "applesauce-common/casts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 
-import { ConcordClientNotStartedError } from "@/client/community-list/sync.ts";
+import { CommunityListUnknownError, ConcordClientNotStartedError } from "@/client/community-list/sync.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { fakeRelayPool, Gate, gatedSigner, ManualClock } from "@/client/__tests__/test-utils.ts";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "@/helpers/community-list-wire.ts";
@@ -141,37 +140,35 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
         eventStore: store,
       });
       const internals = injectClock(client, clock);
-      const diagnostics: ConcordDiagnostic[] = [];
-      client.diagnostics$.subscribe((d) => diagnostics.push(d));
       await client.start();
       await settle();
       expect(await statusOf(client)).toEqual({ knowledge: "complete", pending: false });
 
       failNext(1);
       store.add(d1);
-      await until(() => diagnostics.some((d) => d.stage === "fragment-reconcile"));
+      await until(() => client.communityListSync.status.reconciliationError !== undefined);
       expect((await statusOf(client)).knowledge).toBe("unknown");
       const d = await client.createNewCommunity("D", "held while a fragment keeps failing", ["wss://fake"]);
       failNext(1e6); // the bunker stays down
       await settleFlush();
       expect(listPublishes(net.published)).toHaveLength(0);
 
-      const exhausted = () => diagnostics.filter((diagnostic) => diagnostic.stage === "duty-exhausted");
       const round = async () => {
         await advance(internals, clock, 11_000);
         await settleFlush();
       };
-      for (let i = 0; i < 6 && exhausted().length === 0; i++) await round();
-      expect(exhausted()).toHaveLength(1);
+      const keys = [...(internals.document.duties as unknown as { entries: Map<string, unknown> }).entries.keys()];
+      expect(keys).toHaveLength(1);
+      expect(keys[0]).toMatch(/^community-list-read:\d+:\d+:/);
+      for (const id of [material.community_id, b.community_id, d.communityId]) expect(keys[0]).not.toContain(id);
+      for (let i = 0; i < 6 && internals.document.duties.pending > 0; i++) await round();
+      const failure = (await statusOf(client)).readError;
+      expect(failure).toBeInstanceOf(Error);
       const readsAtExhaustion = listReads;
       const callsAtExhaustion = keyCalls;
       for (let i = 0; i < 4; i++) await round();
 
-      expect(exhausted()).toHaveLength(1);
-      const [report] = exhausted();
-      expect(report.stage === "duty-exhausted" && report.duty).toBe("community-list-read");
-      expect(report.key).toMatch(/^community-list-read:\d+:\d+:/);
-      for (const id of [material.community_id, b.community_id, d.communityId]) expect(report.key).not.toContain(id);
+      expect((await statusOf(client)).readError).toBe(failure);
       expect(listReads).toBe(readsAtExhaustion);
       expect(keyCalls).toBe(callsAtExhaustion);
       expect(internals.document.duties.pending).toBe(0);
@@ -233,8 +230,6 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
     try {
       const client = h.client(signer, net.pool, storage, { autoUnlock: true });
       const internals = injectClock(client, clock);
-      const diagnostics: ConcordDiagnostic[] = [];
-      client.diagnostics$.subscribe((d) => diagnostics.push(d));
       const started = client.start();
       await until(() => reads.length === 1);
       await settle();
@@ -257,7 +252,7 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
         expect.arrayContaining([material.community_id, joined.communityId]),
       );
       expect(reads).toHaveLength(1);
-      expect(diagnostics.filter((d) => d.stage === "community-list-read")).toHaveLength(0);
+      expect((await statusOf(client)).readError).toBeUndefined();
     } finally {
       await h.teardown();
     }
@@ -284,7 +279,11 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
       for (const member of members) await client.leave(member.community_id);
       await settle();
       expect(listPublishes(net.published)).toHaveLength(0);
-      expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
+      expect(await statusOf(client)).toMatchObject({
+        knowledge: "unknown",
+        pending: true,
+        readError: expect.any(Error),
+      });
 
       net.setOnline(true);
       await advance(internals, clock, 6_000);
@@ -345,7 +344,7 @@ describe("Community List lane regressions (D-31, REVIEW-FOCUSED-2)", () => {
       expect(listPublishes(net.published)).toHaveLength(0);
 
       net.setRequest();
-      await client.saveCommunityList();
+      await expect(client.saveCommunityList()).rejects.toThrow(CommunityListUnknownError);
       expect(internals.document.duties.pending).toBe(1);
       await advance(internals, clock, 6_000);
       const lists = listPublishes(net.published);
@@ -380,7 +379,7 @@ describe("Community List model-found regressions (D-31)", () => {
 
       net.setRequest();
       const published = listPublishes(net.published).length;
-      await client.saveCommunityList();
+      await expect(client.saveCommunityList()).rejects.toThrow(CommunityListUnknownError);
       expect(listPublishes(net.published)).toHaveLength(published);
       expect(internals.document.duties.pending).toBe(1);
       await advance(internals, clock, 6_000);
@@ -592,8 +591,6 @@ describe("Community List gap regressions (01-REVIEW-GAPS)", () => {
     const h = harness();
     try {
       const client = h.client(parking, net.pool, storage, { eventStore: store }); // autoUnlock off
-      const diagnostics: ConcordDiagnostic[] = [];
-      client.diagnostics$.subscribe((d) => diagnostics.push(d));
       await client.start();
       await client.unlockCommunityListFragments();
       await settle();
@@ -618,7 +615,7 @@ describe("Community List gap regressions (01-REVIEW-GAPS)", () => {
       expect(client.communityListDirty$.value).toBe(false);
       expect((client as unknown as DutyInternals).document.duties.pending).toBe(0);
       expect((client as unknown as { heldSaveDue(): boolean }).heldSaveDue()).toBe(false);
-      expect(diagnostics.filter((d) => d.stage === "community-list-save")).toHaveLength(0);
+      expect((await statusOf(client)).publicationError).toBeUndefined();
     } finally {
       await h.teardown();
       store.dispose();

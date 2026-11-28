@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
+import { firstValueFrom } from "rxjs";
 import { stub } from "@std/testing/mock";
 import { EventStore } from "applesauce-core";
 import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
@@ -343,6 +344,56 @@ it("authenticates Chat before routing without canonical insertion", async () => 
   }
 });
 
+it("unverified overflow cannot fill admission failures and disposed owners ignore late retention", async () => {
+  const { store, wraps, planes } = await fixture(1);
+  const entered = deferred();
+  const release = deferred();
+  const failure = new Error("durable admission failed");
+  let block = false;
+  const live = new LiveReceive(
+    store,
+    (author) => planes.get(author),
+    async () => {
+      if (block) {
+        entered.resolve();
+        await release.promise;
+      }
+      throw failure;
+    },
+    new AbortController().signal,
+    () => {},
+  );
+  try {
+    const content = "x".repeat(4 * 1024 * 1024 + 1);
+    for (let index = 0; index < 300; index++) {
+      live.ingest({ ...wraps[0], id: index.toString(16).padStart(64, "0"), content });
+    }
+    expect((await firstValueFrom(live.status$)).failures).toEqual([]);
+    live.ingest(wraps[0]);
+    await live.drain();
+    expect((await firstValueFrom(live.status$)).failures).toEqual([
+      { author: wraps[0].pubkey, wrapId: wraps[0].id, error: failure },
+    ]);
+    block = true;
+    live.ingest(wraps[0]);
+    await entered.promise;
+    let emissions = 0;
+    let completed = false;
+    live.status$.subscribe({ next: () => emissions++, complete: () => completed = true });
+    live.dispose();
+    expect(completed).toBe(true);
+    const before = emissions;
+    release.resolve();
+    await live.drain();
+    expect(emissions).toBe(before);
+  } finally {
+    release.resolve();
+    live.dispose();
+    await live.drain();
+    store.dispose();
+  }
+});
+
 it("processes a reentrant arrival without restarting a worker", async () => {
   const { store, wraps, planes } = await fixture();
   const saved: string[] = [];
@@ -368,15 +419,16 @@ it("processes a reentrant arrival without restarting a worker", async () => {
 });
 
 it("reports failed retention without suppressing a later verified delivery", async () => {
-  const { store, wraps, planes } = await fixture(1);
+  const { store, wraps, planes } = await fixture(2);
   const errors: unknown[] = [];
   const failure = new Error("storage unavailable");
   let attempts = 0;
   const live = new LiveReceive(
     store,
     (author) => planes.get(author),
-    async () => {
-      if (++attempts === 1) throw failure;
+    async (_info, _decoded, wire) => {
+      if (wire.id === wraps[0].id && ++attempts < 3) throw failure;
+      if (wire.id !== wraps[0].id || attempts > 3) live.retained(wire);
     },
     new AbortController().signal,
     (error) => errors.push(error),
@@ -388,10 +440,23 @@ it("reports failed retention without suppressing a later verified delivery", asy
     expect(store.hasEvent(wraps[0].id)).toBe(false);
     live.ingest(wraps[0]);
     await live.drain();
-    expect(attempts).toBe(2);
+    live.ingest(wraps[1]);
+    await live.drain();
+    expect((await firstValueFrom(live.status$)).failures).toEqual([
+      { author: wraps[0].pubkey, wrapId: wraps[0].id, error: failure },
+    ]);
+    live.ingest(wraps[0]);
+    await live.drain();
+    expect(attempts).toBe(3);
+    expect((await firstValueFrom(live.status$)).failures).toHaveLength(1); // resolved drop is not durable recovery
+    live.ingest(wraps[0]);
+    await live.drain();
+    expect(attempts).toBe(4);
+    expect((await firstValueFrom(live.status$)).failures).toEqual([]);
   } finally {
     live.cancel();
     await live.drain();
     store.dispose();
   }
 });
+import { deferred } from "@/client/__tests__/test-utils.ts";

@@ -2,7 +2,7 @@
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
 import { decryptListContent } from "../../helpers/list-decryption.ts";
-import { nip44 } from "applesauce-core/helpers/encryption";
+import { nip44 } from "../../helpers/crypto-provider.ts";
 import type { ISigner } from "applesauce-signers";
 import { BehaviorSubject, type Observable } from "rxjs";
 import { CommunityListFragments } from "./fragments.ts";
@@ -15,6 +15,8 @@ import {
 } from "../../helpers/community-list-wire.ts";
 import { canonicalJson, type ParsedCommunityList } from "../../helpers/community-list.ts";
 import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
+import type { Debugger } from "applesauce-core";
+import { logger } from "../../logger.ts";
 
 /** Fully encoded fragment event ceiling, including encryption and signature. */
 export const COMMUNITY_LIST_EVENT_MAX_BYTES = 65_536;
@@ -35,6 +37,40 @@ export interface ConcordCommunityListStatus {
   readonly knowledge: CommunityListKnowledge;
   /** Whether a write was refused and is waiting for a completed read. */
   readonly pending: boolean;
+  /** Latest local snapshot is not yet known durable; independent of relay knowledge. */
+  readonly persistence?: { readonly pending: boolean; readonly error?: unknown };
+  /** A local record read failed; relay reads cannot release its write fence. Retry by restarting the client. */
+  readonly restoration?: { readonly error: unknown; readonly blocked: boolean };
+  /** Last incomplete relay read; cleared only by a completed current read. */
+  readonly readError?: unknown;
+  /** Failure to decrypt and adopt the held document; cleared by a complete reconciliation. */
+  readonly reconciliationError?: unknown;
+  /** Failure of the current interrupted-repack repair. */
+  readonly repairError?: unknown;
+  /** Local membership mirror read failure, independent of the encrypted fragment record. */
+  readonly mirrorReadError?: unknown;
+  /** Local membership mirror write failure; only a matching successful write recovers it. */
+  readonly mirrorWriteError?: unknown;
+  /** Most recent publication failure of the current local document, cleared by its successful publication. */
+  readonly publicationError?: unknown;
+}
+
+/** Internal mutation port for the account's list lane and mirror owner; not exported by package barrels. */
+export interface CommunityListStatusOwner {
+  recordPublication(error?: unknown): void;
+  recordRestoration(error?: unknown, blocked?: boolean): void;
+  recordRead(error?: unknown): void;
+  recordReconciliation(error?: unknown): void;
+  recordRepair(error?: unknown): void;
+  recordMirrorRead(error?: unknown): void;
+  recordMirrorWrite(error?: unknown): void;
+}
+const statusOwners = new WeakMap<ConcordCommunityListSync, CommunityListStatusOwner>();
+/** Internal access for the account's operation owners; consumers observe `status$`. */
+export function communityListStatusOwner(sync: ConcordCommunityListSync): CommunityListStatusOwner {
+  const owner = statusOwners.get(sync);
+  if (!owner) throw new Error("Community List status owner is unavailable");
+  return owner;
 }
 
 /** Options for {@link ConcordCommunityListSync}. */
@@ -57,8 +93,8 @@ export interface ConcordCommunityListSyncOptions {
    * `fragment-persist`.
    */
   persist?: (snapshot: { readonly events: readonly NostrEvent[]; readonly count?: number }) => Promise<void>;
-  /** Receives background diagnostics such as dropped restored fragments; it never receives decrypted content. */
-  onDiagnostic?: (diagnostic: ConcordDiagnostic) => void;
+  /** Optional developer logger, separate from current operation status. */
+  logger?: Debugger;
 }
 
 /**
@@ -123,12 +159,55 @@ export class ConcordCommunityListSync {
   readonly locked$: Observable<boolean> = this.lockedSubject.asObservable();
   private readonly persist: ConcordCommunityListSyncOptions["persist"];
   private readonly decryptionCache: EncryptedContentCache | undefined;
-  private readonly onDiagnostic: ConcordCommunityListSyncOptions["onDiagnostic"];
+  private readonly log: Debugger;
   /** The newest persist call, awaited before a fragment is published (D-08). */
   private persisted: Promise<void> = Promise.resolve();
   /** Identifies the last snapshot handed to persist, so an unchanged one is not handed over again. */
   private handed = "";
   private persistFailed = false;
+  private persistence?: ConcordCommunityListStatus["persistence"];
+  private restoration?: ConcordCommunityListStatus["restoration"];
+  private publicationError?: unknown;
+  private readError?: unknown;
+  private reconciliationError?: unknown;
+  private repairError?: unknown;
+  private mirrorReadError?: unknown;
+  private mirrorWriteError?: unknown;
+  /** Record the local membership mirror's read result. */
+  private recordMirrorRead(error?: unknown): void {
+    this.mirrorReadError = error;
+    this.refreshStatus();
+  }
+  /** Record the local membership mirror's write result. */
+  private recordMirrorWrite(error?: unknown): void {
+    this.mirrorWriteError = error;
+    this.refreshStatus();
+  }
+  /** Record a current lane read result, independently of local record restoration. */
+  private recordRead(error?: unknown): void {
+    this.readError = error;
+    this.refreshStatus();
+  }
+  /** Record a full held-document reconciliation result. */
+  private recordReconciliation(error?: unknown): void {
+    this.reconciliationError = error;
+    this.refreshStatus();
+  }
+  /** Record the current interrupted-repack repair result. */
+  private recordRepair(error?: unknown): void {
+    this.repairError = error;
+    this.refreshStatus();
+  }
+  /** Record a current document's publication result; callers must fence superseded attempts. */
+  private recordPublication(error?: unknown): void {
+    this.publicationError = error;
+    this.refreshStatus();
+  }
+  /** Record only the local record owner's restoration outcome, never a relay-read outcome. */
+  private recordRestoration(error?: unknown, blocked = false): void {
+    this.restoration = error === undefined ? undefined : { error, blocked };
+    this.refreshStatus();
+  }
   /** Indexes whose kept list-level fields were reported since fragment 0 was last readable: each is reported once. */
   private readonly retainedReported = new Set<number>();
 
@@ -141,9 +220,18 @@ export class ConcordCommunityListSync {
     this.requireCompletedRead = options.requireCompletedRead ?? false;
     this.persist = options.persist;
     this.decryptionCache = options.decryptionCache;
-    this.onDiagnostic = options.onDiagnostic;
+    this.log = options.logger ?? logger;
     this.statusSubject = new BehaviorSubject(this.status);
     this.status$ = this.statusSubject.asObservable();
+    statusOwners.set(this, {
+      recordPublication: (error) => this.recordPublication(error),
+      recordRestoration: (error, blocked) => this.recordRestoration(error, blocked),
+      recordRead: (error) => this.recordRead(error),
+      recordReconciliation: (error) => this.recordReconciliation(error),
+      recordRepair: (error) => this.recordRepair(error),
+      recordMirrorRead: (error) => this.recordMirrorRead(error),
+      recordMirrorWrite: (error) => this.recordMirrorWrite(error),
+    });
   }
 
   /** Current knowledge and pending state (minimal and extensible, D-16). */
@@ -155,7 +243,18 @@ export class ConcordCommunityListSync {
       : this.requireCompletedRead && !this.readComplete
       ? "unknown"
       : (this.fragments.complete && !this.newestDeclarationUnread() ? "complete" : "partial");
-    return { knowledge, pending: this.pending };
+    return {
+      knowledge,
+      pending: this.pending,
+      ...(this.persistence ? { persistence: this.persistence } : {}),
+      ...(this.restoration ? { restoration: this.restoration } : {}),
+      ...(this.readError !== undefined ? { readError: this.readError } : {}),
+      ...(this.reconciliationError !== undefined ? { reconciliationError: this.reconciliationError } : {}),
+      ...(this.repairError !== undefined ? { repairError: this.repairError } : {}),
+      ...(this.mirrorReadError !== undefined ? { mirrorReadError: this.mirrorReadError } : {}),
+      ...(this.mirrorWriteError !== undefined ? { mirrorWriteError: this.mirrorWriteError } : {}),
+      ...(this.publicationError !== undefined ? { publicationError: this.publicationError } : {}),
+    };
   }
 
   /**
@@ -202,7 +301,13 @@ export class ConcordCommunityListSync {
   private refreshStatus(): void {
     const next = this.status;
     const prior = this.statusSubject.value;
-    if (next.knowledge !== prior.knowledge || next.pending !== prior.pending) this.statusSubject.next(next);
+    if (
+      next.knowledge !== prior.knowledge || next.pending !== prior.pending || next.persistence !== prior.persistence ||
+      next.restoration !== prior.restoration || next.publicationError !== prior.publicationError ||
+      next.readError !== prior.readError || next.reconciliationError !== prior.reconciliationError ||
+      next.repairError !== prior.repairError ||
+      next.mirrorReadError !== prior.mirrorReadError || next.mirrorWriteError !== prior.mirrorWriteError
+    ) this.statusSubject.next(next);
     const locked = this.locked;
     if (locked !== this.lockedSubject.value) this.lockedSubject.next(locked);
   }
@@ -311,6 +416,7 @@ export class ConcordCommunityListSync {
     this.refreshStatus();
     this.kickPersist();
     if (dropped > 0) this.diagnose(new Error(`${dropped} stored Community List fragment(s) were dropped`));
+    else this.recordRestoration();
     const restored = [...this.seen].filter(([, event]) => offered.has(event.id)).sort(([a], [b]) => a - b);
     return { restored: restored.map(([, event]) => event), dropped };
   }
@@ -331,15 +437,12 @@ export class ConcordCommunityListSync {
   }
 
   private diagnose(error: unknown): void {
+    this.recordRestoration(error);
     this.report({ stage: "fragment-restore", error });
   }
 
   private report(diagnostic: ConcordDiagnostic): void {
-    try {
-      this.onDiagnostic?.(diagnostic);
-    } catch {
-      // A consumer callback must never break restoring or a write.
-    }
+    this.log("%s: %s", diagnostic.stage, diagnostic.error);
   }
 
   /**
@@ -358,8 +461,17 @@ export class ConcordCommunityListSync {
     const promise = (async () => await persist({ events, count }))();
     this.persisted = promise;
     this.persistFailed = false;
-    promise.catch(() => {
-      if (this.persisted === promise) this.persistFailed = true;
+    this.persistence = { pending: true, error: this.persistence?.error };
+    this.refreshStatus();
+    void promise.then(() => {
+      if (this.persisted !== promise) return;
+      this.persistence = undefined;
+      this.refreshStatus();
+    }, (error: unknown) => {
+      if (this.persisted !== promise) return;
+      this.persistFailed = true;
+      this.persistence = { pending: true, error };
+      this.refreshStatus();
     });
   }
 

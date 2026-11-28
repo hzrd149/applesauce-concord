@@ -12,7 +12,7 @@ import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { type ConcordKeys, deriveBaseKeys, deriveChannelPlanes } from "@/helpers/keys.ts";
 import { foldControl } from "@/helpers/control.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "@/client/community.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
+import { firstValueFrom } from "rxjs";
 import { CommunityExpiration, type CommunityExpirationOptions } from "@/client/channels/expiration-purge.ts";
 import { type DutyReport, DutyScope } from "@/client/runtime/lifecycle.ts";
 import type { ConcordEnvelopeDatabase, ConcordEnvelopeDatabaseFactory } from "@/client/storage/envelopes/database.ts";
@@ -432,12 +432,10 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
     const stores = hookedStores();
     const { community, store, pubkey } = await ownerCommunity({ envelopeDatabaseFactory: stores.factory });
     const database = stores.factory(pubkey, community.communityId);
-    const seen: ConcordDiagnostic[] = [];
-    const subscription = community.diagnostics$.subscribe((d) => seen.push(d));
     try {
       await database.openPartition("channels");
       const { clock, duties } = useDutyClock(community);
-      const purge = watchPurge(community, (call) => (call === 2 ? new Error("purge blew up") : undefined));
+      const purge = watchPurge(community);
 
       // A partition whose read rejects: reported with its partition id, never thrown from the timer.
       let failOnce = true;
@@ -448,22 +446,21 @@ describe("community.schedulePurge (EXP-03, D-09..D-12)", () => {
       };
       const stop = community.schedulePurge({ intervalMs: 60_000 });
       await advance(clock, duties, 0);
-      const storeFailure = seen.find((d) => d.stage === "expiration-purge" && d.key === "channels");
+      const storeFailure = (await firstValueFrom(community.expirationStatus$)).failures.find((d) =>
+        d.partition === "channels"
+      );
       expect(storeFailure).toBeDefined();
       expect((storeFailure!.error as Error).message).toBe("disk read failed");
 
-      // The internal purge itself rejects: also reported as expiration-purge, and the schedule keeps going.
+      // A later complete sweep recovers this maintenance owner.
       await advance(clock, duties, 60_000);
       expect(purge.calls).toBe(2);
-      expect(seen.some((d) => d.stage === "expiration-purge" && (d.error as Error).message === "purge blew up")).toBe(
-        true,
-      );
+      expect((await firstValueFrom(community.expirationStatus$)).failures).toEqual([]);
       await advance(clock, duties, 60_000);
       expect(purge.calls).toBe(3);
       expect(duties.slotPending(SLOT)).toBe(true);
       stop();
     } finally {
-      subscription.unsubscribe();
       await database.close();
       await finish(community, store);
     }

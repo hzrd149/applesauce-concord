@@ -7,6 +7,23 @@ import type { DecodedEvent } from "../../types.ts";
 import { addWrap, decodeReceivedWrap } from "./receive.ts";
 import { ProcessingLane } from "./processing-lane.ts";
 import { proofWireSize } from "./wire-bounds.ts";
+import { BehaviorSubject, type Observable } from "rxjs";
+
+/** Current incomplete live admissions, recovered only by successful redelivery of the same authenticated wrap. */
+export interface ConcordIngestionFailure {
+  readonly author: string;
+  readonly wrapId: string;
+  readonly error: unknown;
+}
+
+/** Live ingestion state is independent from deletion barriers and relay connectivity. */
+export interface ConcordIngestionStatus {
+  /** Observations could not resume after cleanup; this does not assert a remaining deletion fence. */
+  readonly resumeError?: unknown;
+  readonly failures: readonly ConcordIngestionFailure[];
+  /** Failure tracking reached its bound; restart sync to establish complete coverage. */
+  readonly incomplete: boolean;
+}
 
 /** Explicitly incomplete live ingestion; canonical replay may still be possible later. */
 export class LiveReceiveError extends Error {
@@ -19,6 +36,17 @@ export class LiveReceiveError extends Error {
  * finite readers, so its backlog cannot occupy either live processor.
  */
 export class LiveReceive {
+  private readonly status = new BehaviorSubject<ConcordIngestionStatus>({ failures: [], incomplete: false });
+  /** Current unresolved admissions, bounded with the live receive work. */
+  readonly status$: Observable<ConcordIngestionStatus> = this.status.asObservable();
+  /** Record only the current owner's observation-resume result. */
+  recordResume(error?: unknown): void {
+    if (!this.active()) return;
+    if (error === this.status.value.resumeError) return;
+    const { resumeError: _prior, ...status } = this.status.value;
+    this.status.next(error === undefined ? status : { ...status, resumeError: error });
+  }
+  private readonly failures = new Map<string, ConcordIngestionFailure>();
   private readonly authority: ProcessingLane<() => Promise<void>>;
   private readonly data: ProcessingLane<() => Promise<void>>;
   private readonly pending = new WeakSet<NostrEvent>();
@@ -58,11 +86,13 @@ export class LiveReceive {
       if (bytes === undefined || !lane.push(() => this.retain(wire, authority), bytes)) {
         this.pending.delete(wire);
         const error = new LiveReceiveError("Live memory budget exhausted; ingestion incomplete");
+        this.status.next({ ...this.status.value, incomplete: true });
         this.report(error, authority);
         this.gap(wire, error);
       }
     } catch (error) {
       this.pending.delete(wire);
+      if (this.active()) this.status.next({ ...this.status.value, incomplete: true });
       this.report(error);
     }
   }
@@ -74,6 +104,11 @@ export class LiveReceive {
       this.authority.close();
       this.data.close();
     }
+  }
+  /** Terminal teardown: accepted writes still drain, but cannot mutate this owner's completed status. */
+  dispose(): void {
+    this.cancel();
+    this.status.complete();
   }
 
   /** Wait for both processing lanes before partition cleanup. */
@@ -97,12 +132,32 @@ export class LiveReceive {
     }
   }
 
+  private failed(wire: NostrEvent, error: unknown): void {
+    if (!this.active()) return;
+    const key = `${wire.pubkey}:${wire.id}`;
+    if (!this.failures.has(key) && this.failures.size >= 256) {
+      this.status.next({ ...this.status.value, incomplete: true });
+      return;
+    }
+    this.failures.set(key, { author: wire.pubkey, wrapId: wire.id, error });
+    this.status.next({ ...this.status.value, failures: [...this.failures.values()] });
+  }
+
+  /** A matching live or finite replay durably settled this exact wrap. */
+  retained(wire: NostrEvent): void {
+    if (this.active() && this.failures.delete(`${wire.pubkey}:${wire.id}`)) {
+      this.status.next({ ...this.status.value, failures: [...this.failures.values()] });
+    }
+  }
+
   private async retain(wire: NostrEvent, authority: boolean): Promise<void> {
+    let authenticated = false;
     try {
       if (!this.active()) return;
       const info = this.resolve(wire.pubkey);
       const verified = info && decodeReceivedWrap(wire, info);
       if (!info || !verified) return;
+      authenticated = true;
       // Deduplicate only authenticated input: a forged wire with a real ID cannot poison the queue.
       const key = JSON.stringify([wire.id, [...getSeenRelays(wire) ?? []].sort()]);
       if (this.completed.has(key)) return;
@@ -119,11 +174,14 @@ export class LiveReceive {
         this.onAdmission?.(current, decoded, wire);
         await this.route(current, decoded, canonical);
       }
-      this.completed.add(key);
+      // Only the routing owner can attest durable retention (via retained()). A resolved route may instead drop,
+      // reject or fence this wire, and must not clear or deduplicate an unresolved admission.
+      if (!this.failures.has(`${wire.pubkey}:${wire.id}`)) this.completed.add(key);
       if (this.completed.size > 256) this.completed.delete(this.completed.values().next().value!);
     } catch (error) {
+      if (authenticated) this.failed(wire, error);
       this.report(error, authority);
-      this.gap(wire, new LiveReceiveError("Live retention failed; ingestion incomplete"));
+      this.gap(wire, new LiveReceiveError("Live retention failed; ingestion incomplete", { cause: error }));
     } finally {
       this.pending.delete(wire);
     }

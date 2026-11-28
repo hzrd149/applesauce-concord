@@ -10,7 +10,7 @@ import type { ControlEditionWriter } from "./edition-writer.ts";
 import type { RefoundingInitiator } from "./refounding-initiator.ts";
 import type { Authority } from "../state/authority.ts";
 import { controlRecords } from "../state/authority-evidence.ts";
-import { BanlistReHealer } from "./banlist-reheal.ts";
+import { BanlistReHealer, type BanlistReHealStatus } from "./banlist-reheal.ts";
 import {
   type BanlistContext,
   type BanlistControlEvidence,
@@ -18,7 +18,6 @@ import {
   type BanMembersOptions,
   type BanMembersResult,
 } from "./banlist.ts";
-import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
 import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
@@ -55,7 +54,6 @@ interface CommunityBanlistOptions {
   pending: Pick<PendingRefoundingStore, "load">;
   refounding: Pick<RefoundingInitiator, "refound" | "refusal">;
   refoundingActivity: RefoundingActivity;
-  diagnostics: { report(diagnostic: ConcordDiagnostic): void };
 }
 
 /** The Banlist writer wired to one community. */
@@ -63,6 +61,10 @@ export class CommunityBanlist {
   /** The serial, rate-limited writer; also holds the session intent ledger. */
   readonly writer: BanlistWriter;
   private readonly reHealer: BanlistReHealer;
+  /** Current background Banlist re-heal failure, separate from explicit ban/unban actions. */
+  get status$(): ValueStream<BanlistReHealStatus> {
+    return this.reHealer.status$;
+  }
 
   constructor(host: CommunityBanlistOptions) {
     const { authority, phase, duties, editions, evidence, refoundingActivity } = host;
@@ -73,7 +75,6 @@ export class CommunityBanlist {
       state: valueStream(() => authority.current.state, authority.view$.pipe(map(({ state }) => state))),
       epoch,
       evidence,
-      diagnostics: host.diagnostics,
     };
     this.writer = new BanlistWriter(context, {
       now: () => duties.clock.now(),

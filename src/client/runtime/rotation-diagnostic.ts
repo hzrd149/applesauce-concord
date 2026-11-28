@@ -10,8 +10,7 @@ export type RotationDiagnosticReason =
   | "reconciliation-exhausted"
   | "transition-failed";
 
-/** One non-adoption decision, emitted on a rotation coordinator's `diagnostics$` and the community's
- *  `rotationDiagnostics$`.
+/** One internal non-adoption decision, emitted by a rotation coordinator and traced through the developer logger.
  *  Rotation reads are total, so an unusable candidate is reported here instead of
  *  throwing — one bad candidate must never abort the fold. */
 export interface RotationDiagnostic {

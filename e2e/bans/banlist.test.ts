@@ -705,7 +705,6 @@ describe("the session intent ledger bound (D-12)", () => {
       state: valueStream(() => state, of(state)),
       epoch: () => 0,
       evidence: { retained: () => retained, current: () => true },
-      diagnostics: { report: () => {} },
     }, {
       now: () => 0,
       latestEdition: () => Promise.resolve(undefined),

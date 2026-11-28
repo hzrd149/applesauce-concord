@@ -11,20 +11,20 @@ import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-co
 import { type Debugger, type EventStore, mapEventsToStore } from "applesauce-core";
 import {
   BehaviorSubject,
+  filter,
   ignoreElements,
   lastValueFrom,
   map,
-  type Observable,
   of,
   Subject,
   type Subscription,
   switchMap,
+  takeUntil,
   timeout,
 } from "rxjs";
 import type { User } from "applesauce-core/casts";
 import { setHiddenContentCache } from "applesauce-core/helpers";
-import { finalizeEvent } from "applesauce-core/helpers/event";
-import { getPublicKey } from "applesauce-core/helpers/keys";
+import { finalizeEvent, getPublicKey } from "../../helpers/crypto-provider.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { PublishResponse, RelayAuthHandler, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
@@ -41,34 +41,27 @@ import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
 import {
   getInviteList,
   INVITE_LIST_KIND,
-  type InviteListInviteField,
   liveInviteEntries,
   mergeInvites,
   mergeTombstones,
   validateInviteListInvite,
 } from "../../helpers/invite-list.ts";
 import type { InviteListInvite, InviteListTombstone } from "../../types.ts";
-import { reportUnacknowledgedPublish } from "../runtime/required-publish.ts";
+import { requirePublishAck } from "../runtime/required-publish.ts";
 import { InviteRevocationPublishError, requireInviteRevocationAck } from "./revocation.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "../runtime/diagnostics.ts";
 import { asValueStream, type ValueStream } from "../runtime/value-stream.ts";
 import type { ConcordInviteLink } from "./types.ts";
 
 export type { ConcordInviteLink };
 
-/** One Invite List entry that failed validation and was quarantined. Emitted rather than
- *  thrown so a single malformed entry cannot cost the user every other invite in the list. */
-export interface InviteListDiagnostic {
-  /** Event id of the Invite List that carried the bad entry. */
-  sourceId: string;
-  /** Position of the entry within that document's `entries` array. */
-  entryIndex: number;
-  /** Quarantined entries are skipped, never repaired or republished. */
-  status: "quarantined";
-  /** Which field failed validation. */
-  field: InviteListInviteField;
-  /** Whether the field was absent or present but unusable. */
-  reason: "missing" | "invalid";
+/** Current Invite List failures; each is cleared only by its matching successful operation. */
+export interface InviteManagerStatus {
+  /** The most recent failed list refresh. */
+  readonly refreshError?: unknown;
+  /** The current list could not be decrypted. */
+  readonly unlockError?: { readonly eventId: string; readonly error: unknown };
+  /** The most recent failed list save; local changes remain dirty. */
+  readonly publishError?: unknown;
 }
 
 /** Construction options for {@link ConcordInviteManager}. */
@@ -81,9 +74,6 @@ export interface ConcordInviteManagerOptions {
   pool: RelayPool;
   /** Shared store the read Invite List events land in. */
   eventStore: EventStore;
-  /** Receives background failures such as a failed Invite List publish; the owning client forwards them to its
-   *  `diagnostics$`. */
-  onDiagnostic?: (diagnostic: ConcordDiagnostic) => void;
   /** Default transport relays for this manager's own requests and publishes. */
   relays: string[];
   /** Decrypt the list as soon as it arrives instead of waiting for {@link
@@ -159,16 +149,17 @@ export class ConcordInviteManager {
    *  to the relays or finds nothing to publish. */
   readonly dirty$: ValueStream<boolean>;
   readonly #dirty = new BehaviorSubject<boolean>(false);
-  /** Quarantined entries, emitted once per distinct problem — re-reading the same bad list
-   *  does not re-report it. */
-  readonly diagnostics$: Observable<InviteListDiagnostic>;
-  private readonly diagnostics = new Subject<InviteListDiagnostic>();
+  private readonly status = new BehaviorSubject<InviteManagerStatus>({});
+  /** Current failures belonging to this account's Invite List. */
+  readonly status$: ValueStream<InviteManagerStatus> = asValueStream(this.status);
+  private generation = 0;
+  private refreshAttempt = 0;
+  private readonly stopped = new Subject<void>();
 
   /** The invite manager's debug logger — `options.logger` when threaded from
    *  {@link ConcordClient}, otherwise the `applesauce:concord:invite` module base
    *  (D-01/D-02). */
   private readonly log: Debugger;
-  private readonly backgroundFailures: DiagnosticsSink;
   private readonly signer: ISigner;
   private readonly pool: RelayPool;
   private readonly eventStore: EventStore;
@@ -218,7 +209,6 @@ export class ConcordInviteManager {
   /** The `created_at` of the newest Invite List this manager signed; the next one is dated after it. */
   private lastSignedAt = 0;
   private readonly autoUnlocked = new Set<string>();
-  private readonly diagnosed = new Set<string>();
 
   /** Wires up state and this manager's own signer scope but performs no I/O — nothing is
    *  read or published until {@link start}.
@@ -226,14 +216,12 @@ export class ConcordInviteManager {
    * @param host @internal A managing client lends its shared extras holder, which this manager then never releases;
    *   `options.extraRelays` is ignored. Omitted, the manager subscribes to `options.extraRelays` itself. */
   constructor(options: ConcordInviteManagerOptions, host: { extras?: ExtraRelays } = {}) {
-    this.diagnostics$ = this.diagnostics.asObservable();
     this.event$ = asValueStream(this.#event);
     this.entries$ = asValueStream(this.#entries);
     this.live$ = asValueStream(this.#live);
     this.revoked$ = asValueStream(this.#revoked);
     this.dirty$ = asValueStream(this.#dirty);
     this.log = options.logger ?? logger.extend("invite");
-    this.backgroundFailures = new DiagnosticsSink(this.log, options.onDiagnostic);
     // Reports a rejected/erroring invite-LINK AUTH on this manager's own logger
     // (D-13's remedy for this scope: no error$ equivalent exists here, and D-10
     // deliberately removed the standing status surface — a log line on :invite
@@ -267,12 +255,16 @@ export class ConcordInviteManager {
   /** Begins tracking `user`'s Invite List: subscribes to their list cast, then fetches it.
    *  Re-callable after {@link stop}; a second live subscription never accumulates. */
   async start(user: User): Promise<void> {
+    this.stop();
     this.log("starting invite manager for %s", user.pubkey.slice(0, 8));
     this.pubkey = user.pubkey;
     this.sub?.unsubscribe();
     this.sub = (user as ConcordInviteListUser).concordInviteList$
       .pipe(switchMap((cast) => (cast ? cast.invites$.pipe(map(() => cast)) : of(undefined))))
       .subscribe((cast) => {
+        if (this.status.value.unlockError?.eventId !== cast?.id && this.status.value.unlockError) {
+          this.status.next({ ...this.status.value, unlockError: undefined });
+        }
         this.#event.next(cast);
         if (!cast) return;
         if (this.autoUnlock && !cast.unlocked) {
@@ -289,6 +281,8 @@ export class ConcordInviteManager {
    *  restartable via {@link start}. To actually release the app's extras
    *  source, call {@link dispose} instead. */
   stop(): void {
+    this.generation++;
+    this.stopped.next();
     this.sub?.unsubscribe();
     this.sub = undefined;
     this.pubkey = undefined;
@@ -298,7 +292,8 @@ export class ConcordInviteManager {
     this.documentExtras = {};
     this.publishedFingerprint = canonicalJson({ entries: [], tombstones: [] });
     this.inFlight = undefined;
-    this.diagnosed.clear();
+    this.autoUnlocked.clear();
+    this.status.next({});
     this.emit();
     this.#dirty.next(false);
   }
@@ -309,8 +304,8 @@ export class ConcordInviteManager {
   dispose(): void {
     this.stop();
     if (this.ownsExtras) this.extras.dispose();
-    this.diagnostics.complete();
-    this.backgroundFailures.complete();
+    this.status.complete();
+    this.stopped.complete();
   }
 
   /** Calls {@link dispose} so `using` declarations release this at scope exit. */
@@ -318,30 +313,50 @@ export class ConcordInviteManager {
     this.dispose();
   }
 
-  /** One-shot re-read of the user's Invite List. Resolves even when no relay answers: a
-   *  failed refresh leaves existing state alone rather than clearing it. */
+  /** One-shot re-read of the user's Invite List. Failure rejects and leaves existing entries intact. */
   async refresh(): Promise<void> {
-    this.log("refreshing invite list");
-    if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
-    // Arrivals are stored (and reconciled by the cast subscription) as they come; nothing is buffered here.
-    await lastValueFrom(
-      this.pool
-        .request(this.transport(), [{ kinds: [INVITE_LIST_KIND], authors: [this.pubkey] }], {
-          waitForAuth: [this.pubkey],
-          onAuthRequired: this.userOnAuthRequired,
-        })
-        .pipe(mapEventsToStore(this.eventStore), ignoreElements(), timeout(8000)),
-      { defaultValue: undefined },
-    ).catch(() => {});
+    const generation = this.generation;
+    const attempt = ++this.refreshAttempt;
+    const current = () => generation === this.generation && attempt === this.refreshAttempt;
+    try {
+      this.log("refreshing invite list");
+      const pubkey = this.pubkey ?? await this.signer.getPublicKey();
+      if (!current()) throw new Error("invite refresh superseded");
+      this.pubkey = pubkey;
+      // Arrivals are stored (and reconciled by the cast subscription) as they come; nothing is buffered here.
+      await lastValueFrom(
+        this.pool
+          .request(this.transport(), [{ kinds: [INVITE_LIST_KIND], authors: [this.pubkey] }], {
+            waitForAuth: [this.pubkey],
+            onAuthRequired: this.userOnAuthRequired,
+          })
+          .pipe(
+            filter(current),
+            mapEventsToStore(this.eventStore),
+            ignoreElements(),
+            timeout(8000),
+            takeUntil(this.stopped),
+          ),
+        { defaultValue: undefined },
+      );
+      if (!current()) throw new Error("invite refresh superseded");
+      if (current()) this.status.next({ ...this.status.value, refreshError: undefined });
+    } catch (error) {
+      if (current()) this.status.next({ ...this.status.value, refreshError: error });
+      throw error;
+    }
   }
 
   /** Decrypts the held list with the user's signer, then folds it in. The deliberate
    *  decryption entry point when `autoUnlock` is off; a no-op if nothing is locked. */
   async unlock(): Promise<void> {
     const event = this.#event.value;
-    if (!event || event.unlocked) return;
-    await event.unlock(this.signer, this.decryptionCache);
-    this.reconcile(event);
+    if (!event) return;
+    if (event.unlocked) {
+      this.reconcile(event);
+      return;
+    }
+    await this.unlockCast(event);
   }
 
   /** Looks up one link by its unlock token, the Invite List merge key. */
@@ -433,20 +448,34 @@ export class ConcordInviteManager {
   /** Publishes the Invite List, but only when the plaintext differs from the last list a relay
    *  accepted — the fingerprint check keeps repeated saves from minting pointless replaceable
    *  versions, and a save while the same content is still in flight publishes nothing. The
-   *  publish itself is fire-and-forget: a pool error or no accepting relay is reported as
-   *  `invite-list-publish`, not thrown, and turns {@link dirty$} back to `true`, so the next
+   *  call waits for relay acceptance and rejects on failure, leaving {@link dirty$} true so the next
    *  `save()` republishes the same entries and tombstones. Nothing is retried automatically.
    *  Concurrent calls run one after another, and each signed list is dated after the last. */
   save(): Promise<void> {
-    const run = this.saveTail.then(() => this.saveStep());
+    const generation = this.generation;
+    const run = this.saveTail.then(async () => {
+      if (generation !== this.generation) throw new Error("invite manager stopped");
+      try {
+        await this.saveStep(generation);
+        if (generation === this.generation) this.status.next({ ...this.status.value, publishError: undefined });
+      } catch (error) {
+        if (generation === this.generation) {
+          this.#dirty.next(true);
+          this.status.next({ ...this.status.value, publishError: error });
+        }
+        throw error;
+      }
+    });
     this.saveTail = run.catch(() => {});
     return run;
   }
 
   /** One serialized {@link save}: reads the current entries when it runs, not when it was queued. */
-  private async saveStep(): Promise<void> {
-    if (!this.signer.nip44) return;
-    if (!this.pubkey) this.pubkey = await this.signer.getPublicKey();
+  private async saveStep(generation: number): Promise<void> {
+    if (!this.signer.nip44) throw new Error("NIP-44 is required to save invites");
+    const pubkey = this.pubkey ?? await this.signer.getPublicKey();
+    if (generation !== this.generation) throw new Error("invite manager stopped");
+    this.pubkey = pubkey;
     const fingerprint = canonicalJson({ entries: this.invites, tombstones: this.tombstones });
     if (fingerprint === this.publishedFingerprint || fingerprint === this.inFlight?.fingerprint) {
       this.#dirty.next(false);
@@ -465,6 +494,7 @@ export class ConcordInviteManager {
       this.lastSignedAt + 1,
     );
     const signed = await this.signer.signEvent({ kind: INVITE_LIST_KIND, content, tags: [], created_at: createdAt });
+    if (generation !== this.generation) throw new Error("invite manager stopped");
     this.lastSignedAt = Math.max(this.lastSignedAt, signed.created_at);
     setHiddenContentCache(signed, plaintext);
     // Registered before the store add: adding our own list re-runs `reconcile`, which must not
@@ -475,34 +505,28 @@ export class ConcordInviteManager {
     this.eventStore.add(signed);
     // D-17: this is D-17's OTHER user-signed publish — not in a loop, so a prompting
     // signer is asked at most once per save.
-    let publication: Promise<PublishResponse[]>;
     try {
-      publication = this.pool.publish(this.transport(), signed, {
+      const responses = await this.pool.publish(this.transport(), signed, {
         waitForAuth: [this.pubkey],
         onAuthRequired: this.userOnAuthRequired,
       });
+      requirePublishAck("invite-list-publish", responses);
+      this.settlePublish(attempt, true);
+      if (generation === this.generation) {
+        this.#dirty.next(canonicalJson({ entries: this.invites, tombstones: this.tombstones }) !== fingerprint);
+      }
     } catch (error) {
       this.settlePublish(attempt, false);
       throw error;
     }
-    let refused = false;
-    void reportUnacknowledgedPublish("invite-list-publish", publication, (error) => {
-      refused = true;
-      // Settle before reporting, so a diagnostic subscriber already sees the list as unpublished.
-      this.settlePublish(attempt, false);
-      this.backgroundFailures.report({ stage: "invite-list-publish", error });
-    }).then(() => {
-      if (!refused) this.settlePublish(attempt, true);
-    });
-    this.#dirty.next(false);
   }
 
   /** Records a {@link save} publish outcome. An accepted list becomes the published fingerprint; a refused one leaves
    *  the last accepted fingerprint in place and marks the list dirty, so the next save republishes it. An outcome for
    *  a publish a newer save replaced, or that settles after {@link stop}, changes nothing. */
   private settlePublish(attempt: { id: string; fingerprint: string }, accepted: boolean): void {
-    if (accepted && this.unacknowledgedId === attempt.id) this.unacknowledgedId = undefined;
     if (this.inFlight !== attempt) return;
+    if (accepted && this.unacknowledgedId === attempt.id) this.unacknowledgedId = undefined;
     this.inFlight = undefined;
     if (accepted) this.publishedFingerprint = attempt.fingerprint;
     else this.#dirty.next(true);
@@ -514,6 +538,9 @@ export class ConcordInviteManager {
   private reconcile(cast: ConcordInviteList): void {
     const invites = cast.invites;
     if (!invites) return;
+    if (this.#event.value?.id === cast.id && this.status.value.unlockError?.eventId === cast.id) {
+      this.status.next({ ...this.status.value, unlockError: undefined });
+    }
     let nextInvites = this.invites;
     invites.forEach((raw, entryIndex) => {
       const result = validateInviteListInvite(raw);
@@ -521,18 +548,13 @@ export class ConcordInviteManager {
         nextInvites = mergeInvites(nextInvites, [result.value]);
         return;
       }
-      const diagnostic: InviteListDiagnostic = {
-        sourceId: cast.id,
+      this.log(
+        "quarantined invite entry event=%s index=%d field=%s reason=%s",
+        cast.id,
         entryIndex,
-        status: "quarantined",
-        field: result.field,
-        reason: result.reason,
-      };
-      const key = `${diagnostic.sourceId}:${entryIndex}:${diagnostic.field}:${diagnostic.reason}`;
-      if (!this.diagnosed.has(key)) {
-        this.diagnosed.add(key);
-        this.diagnostics.next(diagnostic);
-      }
+        result.field,
+        result.reason,
+      );
     });
     const nextTombstones = mergeTombstones(this.tombstones, cast.tombstones ?? []);
     // Snapshot the document's top-level keys (WIRE-09/D-23), INCLUDING its own `entries`/
@@ -558,11 +580,26 @@ export class ConcordInviteManager {
   }
 
   /** Attempts one unprompted decryption per list event when `autoUnlock` is on. Tried once
-   *  per cast id and failures are swallowed, so a signer that refuses is not asked in a loop. */
+   *  per cast id, so a signer that refuses is not asked in a loop. */
   private autoUnlockCast(cast: ConcordInviteList): void {
     if (!this.signer.nip44 || this.autoUnlocked.has(cast.id)) return;
     this.autoUnlocked.add(cast.id);
-    void cast.unlock(this.signer, this.decryptionCache).catch(() => {});
+    void this.unlockCast(cast).catch((error) => this.log("invite list unlock failed: %O", error));
+  }
+
+  private async unlockCast(cast: ConcordInviteList): Promise<void> {
+    const generation = this.generation;
+    try {
+      await cast.unlock(this.signer, this.decryptionCache);
+      if (generation !== this.generation || this.#event.value?.id !== cast.id) return;
+      this.reconcile(cast);
+      this.status.next({ ...this.status.value, unlockError: undefined });
+    } catch (error) {
+      if (generation === this.generation && this.#event.value?.id === cast.id) {
+        this.status.next({ ...this.status.value, unlockError: { eventId: cast.id, error } });
+      }
+      throw error;
+    }
   }
 
   /** Re-emits derived state and flags the list as having unpublished local changes. */

@@ -148,7 +148,6 @@ async function fixture(privateChannel: boolean, options: FixtureOptions = {}) {
         return [{ ok: true, from: relay }];
       },
     },
-    diagnostics: { report: () => {} },
     transport: () => [relay],
     disposed$: EMPTY,
     proposeMaterial: async (initial, reconcile, proof) => {
@@ -160,6 +159,7 @@ async function fixture(privateChannel: boolean, options: FixtureOptions = {}) {
           return next && { material: next };
         },
         persistEvidence: proof.persistEvidence,
+        evidenceRecoveryKey: proof.evidenceRecoveryKey,
         install: proof.install,
       });
       return result.kind === "installed";

@@ -426,14 +426,14 @@ export async function runModel(run: ModelRun, env: ModelEnv): Promise<ModelTrace
     const message = publishMode === "refuse-transient" ? "error: busy" : "blocked: test";
     return [{ ok: false, from: "wss://fake", message }];
   });
-  subscriptions.push(client.diagnostics$.subscribe((diagnostic) => {
-    const extra = diagnostic as { duty?: string; key?: string };
-    record({
-      type: "diagnostic",
-      stage: diagnostic.stage,
-      ...(extra.duty !== undefined ? { duty: extra.duty } : {}),
-      ...(extra.key !== undefined ? { key: extra.key } : {}),
-    });
+  const currentFailures = new Map<string, unknown>();
+  subscriptions.push(client.communityListStatus$.subscribe((status) => {
+    for (const operation of ["publication", "read", "reconciliation"] as const) {
+      const error = status[`${operation}Error`];
+      if (currentFailures.get(operation) === error) continue;
+      currentFailures.set(operation, error);
+      record({ type: "operation-status", operation, failed: error !== undefined });
+    }
   }));
   // The client's own sync, which the lane calls directly; its public view routes receive() through the lane (WR-03).
   const sync = (client as unknown as { listSync: { receive(event: NostrEvent, unlock?: boolean): Promise<boolean> } })

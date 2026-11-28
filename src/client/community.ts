@@ -40,7 +40,11 @@ import type { CommunityRuntime } from "./runtime/community-runtime.ts";
 import { RekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import { metadataRelays } from "./state/metadata-relays.ts";
 import { StreamSigners } from "./runtime/auth.ts";
-import { CommunityExpiration, type ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";
+import {
+  CommunityExpiration,
+  type ConcordExpirationStatus,
+  type ConcordPurgeScheduleOptions,
+} from "./channels/expiration-purge.ts";
 import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "./sync/receive.ts";
 import { type ExtraRelaysOption, sameRelaySet } from "../helpers/relays.ts";
 import type { ExtraRelays } from "./runtime/extra-relays.ts";
@@ -135,7 +139,7 @@ import { DataSync } from "./sync/data-sync.ts";
 import { LiveReceive } from "./sync/live-receive.ts";
 import type { ConcordPlaneSyncCoverage, ControlPendingEvidence } from "../types.ts";
 import type { RotationDiagnostic } from "./runtime/rotation-diagnostic.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "./runtime/diagnostics.ts";
+import { DiagnosticsSink } from "./runtime/diagnostics.ts";
 import { PromotionScheduler } from "./administration/promotion-scheduler.ts";
 import { ConcordCommunityAdmin, ControlAdministration, type ControlOperationPorts } from "./administration/admin.ts";
 import { ControlEditionWriter, type ControlEditionWriterOptions } from "./administration/edition-writer.ts";
@@ -184,7 +188,11 @@ import type {
   EnvelopeRelay,
   EnvelopeSource,
 } from "./storage/envelopes/database.ts";
-import { type ConcordEnvelopePartition, ConcordEnvelopeStore } from "./storage/envelopes/store.ts";
+import {
+  type ConcordEnvelopePartition,
+  ConcordEnvelopeStore,
+  EnvelopeOperationError,
+} from "./storage/envelopes/store.ts";
 import { decodedFromEnvelope, preferredEnvelope } from "./storage/envelopes/evidence.ts";
 import { type GuestbookEpochs, GuestbookRetention } from "./storage/guestbook-retention.ts";
 import {
@@ -198,7 +206,7 @@ import type { CommunityHost } from "./runtime/community-host.ts";
 import { type CommunityClock, wallClock } from "./runtime/clock.ts";
 import { privateCapabilityCleanupFingerprint } from "./runtime/material-cleanup.ts";
 import type { ConcordInviteLink } from "./invites/invite-manager.ts";
-import { reportUnacknowledgedPublish } from "./runtime/required-publish.ts";
+import { requirePublishAck } from "./runtime/required-publish.ts";
 import { inviteAwarePublishError } from "./invites/revocation.ts";
 import {
   channelPartition,
@@ -271,11 +279,6 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   /** Called after this engine adopts a Refounding that rolled the community_root (CORD-05 §2); pass the links to
    *  {@link ConcordCommunity.refreshInviteBundles} to keep their URLs working. */
   onRefounded?: (communityId: string) => void;
-  /** Receives every {@link ConcordDiagnostic} this engine reports, including any reported after `diagnostics$`
-   *  completed.
-   *  @deprecated Subscribe to {@link ConcordCommunity.diagnostics$}, which stays open until disposal's background
-   *  cleanup and sent publications settle. */
-  onDiagnostic?: (diagnostic: ConcordDiagnostic) => void;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
   logger?: Debugger;
   /** The user's own auth handler (built ONCE by `ConcordClient`, D-08) — used ONLY by the
@@ -316,6 +319,13 @@ function sameStanding(a: Standing, b: Standing): boolean {
  * stores this engine fills.
  */
 export class ConcordCommunity {
+  private readonly removalStatus = new BehaviorSubject<{ readonly pending: boolean; readonly error?: unknown }>({
+    pending: false,
+  });
+  /** Current removal notification and cleanup-initiation outcome; settles even after this facade is disposed. */
+  readonly removalStatus$: ValueStream<{ readonly pending: boolean; readonly error?: unknown }> = asValueStream(
+    this.removalStatus,
+  );
   /** Verified icon and banner reads; apps own display object URLs. */
   readonly media: ConcordCommunityMedia;
   /** Channel media tokens, access reconciliation and the resolver behind {@link media}. */
@@ -326,7 +336,7 @@ export class ConcordCommunity {
   private readonly removedSignal = new ReplaySubject<void>(1);
   /** Emits once, after the engine disposed itself because a Refounding excluded the user (CORD-06), then completes;
    *  completes without emitting when the engine is disposed for any other reason. Replays to late subscribers. A
-   *  standalone engine then deletes its local data in the background, reporting failures on {@link diagnostics$}. */
+   *  standalone engine then deletes its local data in the background, retaining failures on {@link cleanupStatus$}. */
   readonly removed$: Observable<void> = this.removedSignal.asObservable();
   /** Who deletes local data after a removal: this engine, or the owning client inside its membership commit. */
   private readonly removalCleanup: "automatic" | "owner";
@@ -550,6 +560,38 @@ export class ConcordCommunity {
   private readonly pinning: CommunityPins;
   /** Expired-Chat purge and the CORD-08 §4 timer change (CORD-08 §3). */
   private readonly expiry: CommunityExpiration;
+  /** Current expiration maintenance failures; a successful complete sweep recovers this owner. */
+  get expirationStatus$(): Observable<ConcordExpirationStatus> {
+    return this.expiry.status$;
+  }
+  /** Current automatic Pin List upkeep failures, scoped by channel and selected head. */
+  get pinMaintenanceStatus$(): ValueStream<readonly import("./pins/pin-maintainer.ts").ConcordPinUpkeepStatus[]> {
+    return this.pinning.upkeep$;
+  }
+  /** Current automatic Banlist reconciliation outcome. */
+  get banlistStatus$(): ValueStream<import("./administration/banlist-reheal.ts").BanlistReHealStatus> {
+    return this.banlist.status$;
+  }
+  /** Current bundle refresh failures, owned independently by each invite link. */
+  get inviteRefreshStatus$(): ValueStream<import("./invites/invite-service.ts").InviteBundleRefreshStatus> {
+    return this.inviteService.refreshStatus$;
+  }
+  /** Current serialized material persistence state, including unresolved write outcomes and their original cause. */
+  get materialStatus$(): Observable<import("./runtime/material-ledger.ts").MaterialLedgerStatus> {
+    return this.ledger.status$;
+  }
+  /** Current protocol relay adoption and Control history mirroring failures. */
+  get relayMigrationStatus$(): Observable<import("./sync/relay-migration.ts").ConcordRelayMigrationStatus> {
+    return this.currentSync.migrationStatus$;
+  }
+  /** Failed live admissions, separate from cleanup; successful redelivery clears only the matching wrap. */
+  get ingestionStatus$(): Observable<import("./sync/live-receive.ts").ConcordIngestionStatus> {
+    return this.liveReceive.status$;
+  }
+  /** Current account deletion barriers, retained independently of this facade's lifetime. */
+  get cleanupStatus$(): Observable<import("./storage/cleanup-coordinator.ts").ConcordCleanupStatus> {
+    return this.cleanupCoordinator.status$;
+  }
   /** planeKey ("control"|"guestbook"|"dissolved"|"rekey"|`channel:<id>`) → store. */
   /** channelId → the sub-community engine for each private channel we hold a key for. */
   /** Byte-keyed decode memo for held planes that authority guards and folds re-read repeatedly. A hit is the same
@@ -561,21 +603,13 @@ export class ConcordCommunity {
 
   /** Reopens live subscriptions when the shared transport stream changes. */
   private transportSub: Subscription;
-  private readonly rotationDiagnostics = new Subject<RotationDiagnostic>();
-  /** The only write access children get to {@link rotationDiagnostics$}. */
+  /** Typed internal rotation decisions remain available to the rotation engines and developer logger. */
   private readonly rotationDiagnosticSink: Pick<Observer<RotationDiagnostic>, "next"> = {
-    next: (diagnostic) => this.rotationDiagnostics.next(diagnostic),
+    next: (diagnostic) => this.log("rotation %s: %s", diagnostic.reason, diagnostic),
   };
-  /** Rotation decisions for this community's root and for every private channel it spawns,
-   *  on one stream. Emits as each non-adopted candidate is parked or rejected. */
-  readonly rotationDiagnostics$: Observable<RotationDiagnostic> = this.rotationDiagnostics.asObservable();
   private readonly diagnostics: DiagnosticsSink;
   /** Owns this community's background timers and retries; suspended on dissolution, disposed with the engine. */
   private readonly duties: DutyScope = new DutyScope({ report: (report) => this.diagnostics.reportDuty(report) });
-  /** Typed background failures of this engine (failed fire-and-forget publishes, skipped invite refreshes), distinct
-   *  from {@link rotationDiagnostics$}. Completes after {@link dispose}, once the local-data cleanup of a leave or
-   *  removal and the publications already sent have settled, so their failures still arrive here. */
-  readonly diagnostics$: Observable<ConcordDiagnostic>;
   private readonly rotation: RootRotation;
   /** The derived public reads ({@link metadata$}, {@link channels$}, {@link status$}, …), built once. */
   private readonly projections: CommunityProjections<ConcordChannel>;
@@ -624,10 +658,9 @@ export class ConcordCommunity {
       this.decodeLog = this.syncLog.extend("decode");
       this.publishLog = this.log.extend("publish");
       this.foldLog = this.log.extend("fold");
-      this.diagnostics = new DiagnosticsSink(this.log, options.onDiagnostic, {
+      this.diagnostics = new DiagnosticsSink(this.log, undefined, {
         communityId: options.material.community_id,
       });
-      this.diagnostics$ = this.diagnostics.diagnostics$;
       const mediaFactory = environment.mediaFactory;
       this.signer = options.signer;
       this.pubkey = options.pubkey;
@@ -765,7 +798,7 @@ export class ConcordCommunity {
             wire,
           ),
         this.lifecycle.signal,
-        (cause) => this.diagnostics.report({ stage: "storage-cleanup", error: cause }),
+        (cause) => this.log("live ingestion failed: %O", cause),
         undefined,
         (author, recoverable, cause) => this.currentSync.observeDataGap(author, recoverable, cause),
         this.routeLanes,
@@ -995,7 +1028,6 @@ export class ConcordCommunity {
         pending: this.pendingRefounding,
         refounding: this.refounding,
         refoundingActivity: this.refoundingActivity,
-        diagnostics: this.diagnostics,
       });
 
       this.messaging = new CommunityMessaging({
@@ -1018,7 +1050,6 @@ export class ConcordCommunity {
           privateWrites: privateChannelHost,
           sourceRetirements$: sourceRetirements.retired$,
           duties: this.duties,
-          diagnostics: this.diagnostics,
           upkeep: environment.pinUpkeep,
         }),
       );
@@ -1064,7 +1095,6 @@ export class ConcordCommunity {
         authority: this.runtime,
         editions,
         publisher: this.publisher,
-        diagnostics: this.diagnostics,
         transport: () => this.transport(),
         disposed$: this.disposed$,
         channelKeys: {
@@ -1156,7 +1186,6 @@ export class ConcordCommunity {
         userOnAuthRequired: this.userOnAuthRequired,
         disposed$: this.disposed$,
         store: this.eventStore,
-        diagnostics: this.diagnostics,
         onCreated: options.onInviteCreated,
         onRevoked: options.onInviteRevoked,
       });
@@ -1287,12 +1316,12 @@ export class ConcordCommunity {
   private async republishMigratedControl(decoded: DecodedEvent, relays: string[]): Promise<void> {
     const wire = this.authority.controlRows.find(({ wrapId }) => wrapId === decoded.wrapId)?.wrap ??
       this.eventStore.getEvent(decoded.wrapId);
-    if (!wire || !this.lifecycle.active) return;
-    await reportUnacknowledgedPublish(
-      "relay-migration",
-      this.publisher.sendUnchanged(relays, wire),
-      (error) => this.diagnostics.report({ stage: "plane-publish", plane: "control", error }),
-    );
+    if (!this.lifecycle.active) throw new Error("relay migration owner is inactive");
+    if (!wire) throw new Error("accepted Control wrap is unavailable for relay migration");
+    const responses = await this.publisher.sendUnchanged(relays, wire);
+    for (const relay of relays) {
+      requirePublishAck("relay-migration", responses.filter(({ from }) => from === relay));
+    }
   }
 
   /** Decide a prepared cleanup intent left by an interrupted run against the held material. */
@@ -1409,7 +1438,6 @@ export class ConcordCommunity {
       protocolRelays: () => this.relays(),
       transportRelays: this.relays$,
       bans: this.banlist$,
-      rotationDiagnostics: this.rotationDiagnosticSink,
       ledger: this.ledger,
       runtime: this.runtime,
       store: this.envelopes,
@@ -1498,7 +1526,7 @@ export class ConcordCommunity {
       signer: this.signer,
       rekeySigner: this.rekeySigner,
       store: this.pendingRefounding,
-      diagnostics: this.diagnostics,
+      log: this.log,
       authority: {
         ready: this.runtime.ready,
         assertActive: this.runtime.assertActive,
@@ -1602,6 +1630,7 @@ export class ConcordCommunity {
     options: {
       validate?: (held: JoinMaterial) => boolean;
       persistEvidence?: (next: JoinMaterial, context: MaterialWriteContext) => void | Promise<void>;
+      evidenceRecoveryKey?: string;
       install?: (next: ConcordKeys) => void;
       channels?: CommunityState["channels"];
       correctionState?: CommunityState;
@@ -1639,6 +1668,7 @@ export class ConcordCommunity {
       capability: options.capability,
       persistEvidence: options.persistEvidence &&
         (({ material }, context) => options.persistEvidence!(material, context)),
+      evidenceRecoveryKey: options.evidenceRecoveryKey,
     });
     if (result.kind === "installed") return true;
     // Invalid/superseded evidence is an expected replan, not a storage failure.
@@ -1719,24 +1749,35 @@ export class ConcordCommunity {
     });
   }
 
-  /** Delete the community's local data; failures it reports keep {@link diagnostics$} open until it settles. */
+  /** Delete local data while retaining accepted asynchronous work until it settles. */
   private dropPersistence(): Promise<void> {
     return this.diagnostics.hold(this.erase());
   }
 
-  private async erase(): Promise<void> {
+  private async erase(retainOwnedFailure = false): Promise<void> {
     const account = this.pubkey;
     const communityId = this.communityId;
     const generation = (await this.envelopeDatabase.communityState()).generation;
     const transition = { before: `${account}:${generation}:held`, after: `${account}:${generation}:removed` };
-    const result = await this.cleanupCoordinator.remove(
+    const id = crypto.randomUUID();
+    const work = this.cleanupCoordinator.begin(
       { communityId, generation, reason: "leave", transition },
       async () => {
         const drained = await this.drain();
         if (drained.status === "incomplete") return "unresolved";
         return "committed";
       },
+      { id },
     );
+    let result;
+    try {
+      result = await work;
+    } catch (error) {
+      if (!retainOwnedFailure || !await this.cleanupCoordinator.accepted(id)) throw error;
+      this.log("owned removal deletion remains pending: %O", error);
+      return;
+    }
+    if (retainOwnedFailure && await this.cleanupCoordinator.accepted(id)) return;
     if (result !== "committed") throw new Error("community cleanup remains unresolved");
   }
 
@@ -1772,6 +1813,7 @@ export class ConcordCommunity {
       try {
         this.resumeAfterStorageCleanup();
       } catch (error) {
+        this.liveReceive?.recordResume(error);
         try {
           report(error, intent);
         } catch {
@@ -1785,7 +1827,13 @@ export class ConcordCommunity {
   /** @internal Refresh observations after the owning client's shared cleanup attempt. */
   resumeAfterStorageCleanup(): void {
     if (!this.lifecycle.disposed) {
-      this.privateChannelHost.resumeAfterCleanup();
+      try {
+        this.privateChannelHost.resumeAfterCleanup();
+        this.liveReceive?.recordResume();
+      } catch (error) {
+        this.liveReceive?.recordResume(error);
+        throw error;
+      }
     }
   }
 
@@ -2083,6 +2131,7 @@ export class ConcordCommunity {
         this.routedRekeys.complete();
         // A removal announces itself after disposal (see handleRemoved); any other disposal ends the stream here.
         if (!this.removed.value) this.removedSignal.complete();
+        if (!this.removed.value) this.removalStatus.complete();
       },
     });
     own("channel-handles", {
@@ -2098,11 +2147,12 @@ export class ConcordCommunity {
     own("live-receive", {
       seal: () => this.liveReceive.cancel(),
       dispose: () => {
-        this.liveReceive.cancel();
+        this.liveReceive.dispose();
         for (const lane of Object.values(this.routeLanes)) lane.close();
       },
     });
     own("pins", { dispose: () => this.pinning.dispose() });
+    own("expiration", { dispose: () => this.expiry.dispose() });
     own("banlist", { dispose: () => this.banlist.dispose() });
     own("duties", {
       seal: () => this.duties.suspend("dissolved"),
@@ -2112,7 +2162,6 @@ export class ConcordCommunity {
     own("transport", { dispose: () => this.transportSub.unsubscribe() });
     own("extras", { dispose: () => this.ownedEnvironment?.dispose() });
     own("rotation", { seal: () => this.rotation?.dispose(), dispose: () => this.rotation.dispose() });
-    own("rotation-diagnostics", { dispose: () => this.rotationDiagnostics.complete() });
     own("diagnostics", {
       dispose: () => {
         // Work already accepted (publications, writer deliveries, private channels, hydration) may still report a
@@ -2239,13 +2288,12 @@ export class ConcordCommunity {
     // A standing Join whose wrap we no longer hold still stands: publish nothing rather than a second Join.
     if (!wrap) return true;
     this.assertActive(true);
-    void reportUnacknowledgedPublish(
+    requirePublishAck(
       "plane-publish",
-      this.publisher.sendUnchanged(this.transport(), wrap, () => {
+      await this.publisher.sendUnchanged(this.transport(), wrap, () => {
         this.assertActive(true);
         if (!sameMaterialCoordinate(material, this.material)) throw new Error("standing Join route changed");
       }),
-      (error) => this.diagnostics.report({ stage: "plane-publish", plane: "guestbook", error }),
     );
     return true;
   }
@@ -2717,6 +2765,7 @@ export class ConcordCommunity {
     if (info.type === "guestbook") this.trackGuestbookWork(guestbookPartition(info.epoch!), write);
     try {
       const outcome = await write;
+      if (outcome === "retained" && wire) this.liveReceive.retained(wire);
       if (local && outcome !== "retained") {
         throw new Error("local publication was not durably retained");
       }
@@ -2801,7 +2850,7 @@ export class ConcordCommunity {
         : undefined,
     );
     if (result === "drop") return "rejected";
-    if (result === "retry") return "unclassified";
+    if (result === "retry") throw new Error("Channel admission incomplete; replay required");
     if (result === "history" || result === "silent") {
       const admission = { channelId, info, decoded: input.decoded };
       this.channelAdmissions.admit(admission);
@@ -2957,7 +3006,16 @@ export class ConcordCommunity {
       const result = await partition.add(target === name ? input.envelope : { ...input.envelope, partition: target }, {
         priority: "authority",
       });
-      if (result.status !== "durable") throw new Error(`authority envelope was not durable: ${result.status}`);
+      if (result.status !== "durable") {
+        throw new EnvelopeOperationError(
+          result.status,
+          result.operationId,
+          "Authority envelope persistence failed",
+          { cause: result.error },
+          result.error instanceof EnvelopeOperationError ? result.error.reason : undefined,
+          result.error instanceof EnvelopeOperationError ? result.error.phase : undefined,
+        );
+      }
     };
     const work = persist();
     if (info.type === "dissolved") {
@@ -3272,6 +3330,9 @@ export class ConcordCommunity {
         sameMaterialCoordinate(initial, held) &&
         (proof?.current?.() ?? true) && (correction?.proofCurrent() ?? true),
       persistEvidence: correction?.evidence ? () => this.persistCorrectionEvidence(correction.evidence!) : undefined,
+      evidenceRecoveryKey: correction?.evidence
+        ? `root-correction:${correction.evidence.map(({ wrap }) => wrap.id).sort().join(",")}`
+        : undefined,
       install: (next) => {
         const material = next.material;
         if (correction) {
@@ -3302,7 +3363,7 @@ export class ConcordCommunity {
   }
 
   /** Moves the community into its terminal error state and stops listening. For fatal
-   *  rotation failures only — routine per-candidate rejections go to `rotationDiagnostics$`. */
+   *  rotation failures only — routine per-candidate rejections use developer logging. */
   private failRotation(cause: unknown): void {
     if (this.lifecycle.disposed) return;
     this.error.next(cause instanceof Error ? cause.message : String(cause));
@@ -3316,7 +3377,7 @@ export class ConcordCommunity {
     this.error.next("material transition failed");
     if (this.materialFailureReported) return;
     this.materialFailureReported = true;
-    this.rotationDiagnostics.next({
+    this.rotationDiagnosticSink.next({
       scopeId: "root",
       candidateId: "material",
       status: "parked",
@@ -3349,18 +3410,25 @@ export class ConcordCommunity {
     const cid = this.communityId;
     this.log("community removed cid=%s", cid.slice(0, 8));
     this.removed.next(true);
+    this.removalStatus.next({ pending: true });
     const cleanup = () => this.dropPersistence();
     // An owning client serializes cleanup with its membership commit. Standalone communities, and legacy callbacks
-    // that do not return exactly false, clean up here. Held before disposal, so diagnostics$ completes only after
-    // this reports.
+    // that do not return exactly false, clean up here. The removal owner completes after notification and handoff.
     void this.diagnostics.hold(
       Promise.resolve().then(() => {
         this.removedSignal.next();
         this.removedSignal.complete();
         return this.onRemoved?.(cid, cleanup);
       }).then(async (automatic) => {
-        if (this.removalCleanup === "automatic" && automatic !== false) await cleanup();
-      }).catch((error) => this.diagnostics.report({ stage: "storage-cleanup", error })),
+        if (this.removalCleanup === "automatic" && automatic !== false) {
+          await this.erase(true);
+        }
+      }).then(() => {
+        this.removalStatus.next({ pending: false });
+      }, (error) => {
+        this.removalStatus.next({ pending: false, error });
+        this.log("removal cleanup initiation failed: %O", error);
+      }).finally(() => this.removalStatus.complete()),
     );
     this.dispose();
   }

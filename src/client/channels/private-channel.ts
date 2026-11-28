@@ -15,7 +15,6 @@ import {
   map,
   merge,
   type Observable,
-  type Observer,
   of,
   ReplaySubject,
   shareReplay,
@@ -62,7 +61,6 @@ import { type ChannelSyncContext, syncChannelRekeys } from "../sync/channel-sync
 import type { StreamSyncContext } from "../sync/sync-stream.ts";
 import { LiveReceive } from "../sync/live-receive.ts";
 import { RotationCoordinator } from "../administration/rotation.ts";
-import type { RotationDiagnostic } from "../runtime/rotation-diagnostic.ts";
 import type { ReceivedChannelDelivery } from "./access-delivery.ts";
 import type { ChannelAccess } from "./channel-access.ts";
 import type { ChannelVisibilityQuery, ChannelVisibilityWindow, ChannelVisibleRow } from "./channel-visibility.ts";
@@ -251,9 +249,6 @@ interface PrivateChannelOptions {
   onKeyChange?: (channelKey: ChannelKey) => void | Promise<void>;
   /** A custom debug logger (defaults to the "applesauce:concord" namespace). */
   logger?: Debugger;
-  /** Receives every rotation decision, so a parent community can surface every channel's decisions on one stream
-   *  it owns. A `Subject` works; the channel only calls `next`. */
-  rotationDiagnostics?: Pick<Observer<RotationDiagnostic>, "next">;
   /** The parent community's clock, so this channel's sync folds judge time-bounded evidence at the same time as the
    *  community's; defaults to the wall clock. */
   now?: () => number;
@@ -568,7 +563,7 @@ export class ConcordPrivateChannel {
       this.epoch$ = asValueStream(this.epoch);
       this.rotation = new RotationCoordinator({
         scopeId: this.id,
-        diagnostics: options.rotationDiagnostics,
+        diagnostics: { next: (decision) => this.log("rotation decision: %O", decision) },
         read: () => this.readRotation(),
         keyOf: (next) => hexToBytes(next.key),
         adopt: async (next) => {

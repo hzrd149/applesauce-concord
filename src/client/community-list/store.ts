@@ -86,6 +86,10 @@ interface Slot {
  * restores, so there is a single verification path.
  */
 export class CommunityListFragmentStore {
+  /** Whether storage reads failed and replacing this account's local record remains prohibited. */
+  unreadable(pubkey: string): boolean {
+    return this.slots.get(pubkey)?.unreadable ?? false;
+  }
   private readonly storage: NormalizedConcordStorage;
   private readonly slots = new Map<string, Slot>();
   private readonly report: ((error: FragmentPersistError) => void) | undefined;

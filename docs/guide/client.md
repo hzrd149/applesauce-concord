@@ -124,7 +124,8 @@ or read `.value` for the latest one. Only the client writes them.
 - `communityListDirty$`: `true` when the local Community List differs from the last published copy.
 - `inviteList$`: the user's Invite List. `client.invites` manages it; see [Invites](./invites).
 - `directInvites$`: pending, decrypted and dismissed Direct Invites.
-- `diagnostics$`: reports background failures from the client and every community it runs.
+- `cleanupStatus$`: account-owned deletion barriers, including communities no longer open.
+- `directInviteStatus$` and `invites.status$`: current reception, dismissal and Invite List failures.
 
 To get the engine for a snapshot, look it up by id:
 
@@ -145,7 +146,8 @@ client.communities$.subscribe((states) => {
 - `joinByBundle(bundle)`: joins from an invite bundle, for example from a Direct Invite.
 - `leave(communityId)`: leaves and records the leave for the user's other devices.
 - `getCommunity(communityId)`: the running engine, or `undefined`.
-- `saveCommunityList()`: publishes the Community List if it changed. It never throws; failures go to `diagnostics$`.
+- `saveCommunityList()`: publishes changed membership state, rejecting if publication fails or unread remote state
+  blocks it.
 
 Call these after `start()` resolves; before that they reject.
 
@@ -155,7 +157,8 @@ Good to know:
 - Retrying a join is safe and finishes a join that failed part-way, for example when the signer declined.
 - Always leave with `client.leave(id)`, not `community.leave()`, so the leave reaches your other devices.
 - Leaving drops the community's keys. To keep reading old history, save `community.material` yourself first.
-- Joins and leaves made offline apply locally at once; their Community List save is held until relays answer.
+- Membership actions await their required local durable changes and action publications; optional remote Community List
+  synchronization can remain pending or failed in `communityListStatus$`, so a successful leave need not be repeated.
 
 ## The Community List
 
@@ -205,13 +208,30 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `syncCoverage$`: finite data-read outcomes keyed by the outer plane author, with epoch, current/history lane,
   ingestion counts and per-relay outcomes. It is separate from lifecycle and connection status.
 - `removed$`: emits once when a Refounding excluded you and the engine has shut itself down.
-- `diagnostics$`: this community's background failures (the client merges them into its own). After `dispose()` it
-  completes only once leave or removal cleanup and already accepted work have settled.
+- `ingestionStatus$` and `materialStatus$`: current admission and material-persistence failures, separate from relay
+  coverage.
+- `expirationStatus$`, `pinMaintenanceStatus$`, `banlistStatus$` and `inviteRefreshStatus$`: current maintenance
+  failures on their owning resources.
+- `relayMigrationStatus$`: relay-set adoption and Control-history copying failures.
+- `removalStatus$`: removal notification/handoff completion, including a failed legacy removal callback; it settles
+  after removal work even though the community facade has already disposed.
 
 The client does not retry an engine in `"error"`. Show `error$` and offer a retry that calls `community.start()`.
 
 For Control or Dissolution sends without a required relay acknowledgment, a local echo failure can occur after dispatch.
 `PublishedLocalEchoError` specifically means a relay accepted the event but the local echo failed.
+
+### Handle operation failures
+
+Await actions and show their rejection beside the action. For background work, observe the relevant owner above:
+repeated failures replace current state, and matching successful recovery clears it. A connected relay or an unrelated
+successful operation does not establish recovery. `cleanupStatus$` belongs to the account and survives community
+removal; its retry is `retryStorageCleanup()`, which does not retry message ingestion.
+
+The former `diagnostics$`, rotation diagnostic stream and diagnostic callbacks have been removed. Developer tracing uses
+the existing logger. Message publication failures carry `ConcordPublicationError` with rumor and wrap identity:
+`dispatched: false` means no send occurred; a dispatched send-first echo failure also exposes `completion` for the
+independently settling relay result.
 
 ### Act
 

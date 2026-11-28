@@ -261,7 +261,8 @@ Good to know:
   start a new Refounding.
 - When another admin refounds, your client follows automatically. If the Refounding leaves you out, the community's
   `removed$` emits once and the client drops the membership.
-- `rotationDiagnostics$` reports root or channel rotations that were seen but not adopted.
+- `materialStatus$` reports current material-write failures; rejected rotation candidates are available through
+  developer logging.
 
 ```ts
 if (await community.admin.discardPendingRefounding()) {

@@ -108,7 +108,8 @@ export type PendingRefoundingStage =
   | "adopted"
   | "snapshot-attempted";
 
-export type { PendingRefoundingRefusal } from "../runtime/diagnostics.ts";
+/** Why a persisted Refounding can no longer be resumed. */
+export type PendingRefoundingRefusal = "blocked" | "other-epoch" | "preparation-changed";
 
 /** Complete, signed Refounding operation persisted between process lifetimes. */
 export interface PendingRefoundingRecord {

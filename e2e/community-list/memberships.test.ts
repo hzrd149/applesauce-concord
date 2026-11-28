@@ -184,7 +184,11 @@ describe("ConcordClient memberships (LIST-07, D-13)", () => {
       expect(idsOf(memberships)).toContain(created.communityId);
       expect(memberships.knowledge).toBe("unknown");
       expect(memberships.pending).toBe(true);
-      expect(await statusOf(client)).toEqual({ knowledge: "unknown", pending: true });
+      expect(await statusOf(client)).toMatchObject({
+        knowledge: "unknown",
+        pending: true,
+        readError: expect.any(Error),
+      });
     } finally {
       await h.teardown();
     }

@@ -22,7 +22,9 @@ export class EnvelopeOperationError extends Error {
     readonly operationId: string,
     message: string,
     options?: ErrorOptions,
-    readonly reason?: "capacity",
+    readonly reason?: "capacity" | "timeout" | "canceled" | "disposed",
+    /** Whether the adapter had started when waiting stopped. */
+    readonly phase?: "queued" | "dispatched",
   ) {
     super(message, options);
     this.name = "EnvelopeOperationError";
@@ -189,7 +191,8 @@ export class EnvelopeScheduler {
               ? "Envelope operation canceled"
               : "Envelope scheduler is full",
             undefined,
-            this.disposed || signal?.aborted ? undefined : "capacity",
+            this.disposed ? "disposed" : signal?.aborted ? "canceled" : "capacity",
+            "queued",
           ),
         ),
       };
@@ -214,9 +217,12 @@ export class EnvelopeScheduler {
       this.ordinaryOperations++;
       this.ordinaryBytes += bytes;
     }
-    task.cancelTimer = scheduleEnvelopeTimer(() => this.stopWaiting(task, "Envelope operation timed out"), timeout);
+    task.cancelTimer = scheduleEnvelopeTimer(
+      () => this.stopWaiting(task, "Envelope operation timed out", "timeout"),
+      timeout,
+    );
     if (signal) {
-      task.abort = () => this.stopWaiting(task, "Envelope operation canceled");
+      task.abort = () => this.stopWaiting(task, "Envelope operation canceled", "canceled");
       signal.addEventListener("abort", task.abort, { once: true });
     }
     if (work.immediate) this.pump();
@@ -224,8 +230,15 @@ export class EnvelopeScheduler {
     return { admitted: true, result };
   }
 
-  private stopWaiting(task: Task, message: string): void {
-    const error = new EnvelopeOperationError(task.started && task.writeKey ? "unknown" : "rejected", task.id, message);
+  private stopWaiting(task: Task, message: string, reason: "timeout" | "canceled" | "disposed" = "disposed"): void {
+    const error = new EnvelopeOperationError(
+      task.started && task.writeKey ? "unknown" : "rejected",
+      task.id,
+      message,
+      undefined,
+      reason,
+      task.started ? "dispatched" : "queued",
+    );
     this.report(task, false, error);
     if (!task.started) {
       const index = this.queue.indexOf(task);

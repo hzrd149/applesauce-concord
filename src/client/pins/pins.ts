@@ -28,11 +28,10 @@ import { rumorMs } from "../../helpers/stream.ts";
 import { observePins, type PinDisplayOptions } from "./observe.ts";
 import { type CommunityState, type ConcordSyncPhase, type DecodedEvent, PERM } from "../../types.ts";
 import type { ControlEditionWriter } from "../administration/edition-writer.ts";
-import type { DiagnosticsSink } from "../runtime/diagnostics.ts";
 import type { DutyScope } from "../runtime/lifecycle.ts";
-import type { ValueStream } from "../runtime/value-stream.ts";
+import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import { sameActionCoordinate } from "../runtime/community-runtime.ts";
-import { PinMaintainer } from "./pin-maintainer.ts";
+import { type ConcordPinUpkeepStatus, PinMaintainer } from "./pin-maintainer.ts";
 import { PinListNotReadyError, PinListPublisher, PinListReader } from "./pin-list.ts";
 import type { ChannelEffects, ChannelEvidenceQueries } from "../channels/envelope-timeline.ts";
 import type { ChannelSourceRetirement } from "../sync/channel-retirement.ts";
@@ -78,12 +77,16 @@ interface CommunityPinsOptions {
   /** Accepted source cutoffs, emitted before the cutoff-filtered channel inputs are re-read. */
   readonly sourceRetirements$: Observable<ChannelSourceRetirement>;
   readonly duties: DutyScope;
-  readonly diagnostics: DiagnosticsSink;
   readonly upkeep: boolean;
 }
 
 /** Pin reads and the explicit replacement write for one community. */
 export class CommunityPins {
+  /** Current automatic upkeep obstacles, scoped to each channel's selected head. */
+  get upkeep$(): ValueStream<readonly ConcordPinUpkeepStatus[]> {
+    return this.maintainer?.status$ ?? this.disabledUpkeep$;
+  }
+  private readonly disabledUpkeep$: ValueStream<readonly ConcordPinUpkeepStatus[]> = valueStream(() => [], of([]));
   private readonly reader: PinListReader;
   private readonly publisher: PinListPublisher;
   private readonly maintainer?: PinMaintainer;
@@ -102,7 +105,6 @@ export class CommunityPins {
     if (!host.upkeep) return;
     const maintainer = this.maintainer = new PinMaintainer({
       duties: () => host.duties,
-      diagnostics: host.diagnostics,
       self: host.editions.pubkey,
       view: host.authority.view$,
       phase: host.phase,

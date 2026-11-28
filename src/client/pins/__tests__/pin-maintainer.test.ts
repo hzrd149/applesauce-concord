@@ -1,18 +1,16 @@
 // Bounded witness upkeep (CORD-04 §7 Interaction with deletion; Phase 2 D-07..D-09). The maintainer runs on a fake
-// host with a ManualClock-driven DutyScope over a real DiagnosticsSink, so every delay, retry and stop condition is
+// host with a ManualClock-driven DutyScope, so every delay, retry and stop condition is
 // exercised without a relay or real time.
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { BehaviorSubject, map, merge, Subject } from "rxjs";
 import { PrivateKeySigner } from "applesauce-signers";
-import type { Debugger } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 
 import { sealRumor } from "@/operations/gift-wrap.ts";
 import type { CommunityState, ConcordSyncPhase } from "@/types.ts";
 import { createPinProof, encodePinList, type PinEntry, type PinProof, verifyPinEntry } from "@/helpers/pins.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
 import { DutyScope } from "@/client/runtime/lifecycle.ts";
 import { valueStream } from "@/client/runtime/value-stream.ts";
 import { PinMaintainer, type PinMaintainerHost, type PinMaintainerOptions } from "@/client/pins/pin-maintainer.ts";
@@ -91,10 +89,7 @@ interface HarnessOptions extends PinMaintainerOptions {
 /** A fake host with mutable head, entries and authority, and a recording publish that honors its check. */
 function harness(initial: Pinned[], options: HarnessOptions = {}) {
   const clock = new ManualClock({ now: NOW_MS, random: options.random ?? 0 });
-  const diagnostics: ConcordDiagnostic[] = [];
-  const log = Object.assign(() => {}, { extend: () => log }) as unknown as Debugger;
-  const sink = new DiagnosticsSink(log, (diagnostic) => diagnostics.push(diagnostic));
-  const scope = new DutyScope({ clock, report: (report) => sink.reportDuty(report) });
+  const scope = new DutyScope({ clock });
 
   const channels = { live: true };
   const live = {
@@ -119,7 +114,7 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
   const control: {
     hold?: Deferred<void>;
     entered?: Deferred<void>;
-    failWith?: () => Error;
+    failWith?: (channelId: string) => Error | undefined;
   } = {};
 
   function stateOf(present: boolean, isPrivate: boolean): CommunityState {
@@ -131,7 +126,6 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
 
   const host: PinMaintainerHost = {
     duties: () => scope,
-    diagnostics: sink,
     self: SELF,
     view: valueStream(
       () => ({ state: state$.value }),
@@ -154,7 +148,8 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
       publish: async (channelId, content, stage, guard) => {
         control.entered?.resolve();
         if (control.hold) await control.hold.promise;
-        if (control.failWith) throw control.failWith();
+        const error = control.failWith?.(channelId);
+        if (error) throw error;
         guard?.check?.();
         calls.push({ channelId, content, expectedHead: String(guard?.expectedHead), stage: String(stage) });
       },
@@ -168,7 +163,9 @@ function harness(initial: Pinned[], options: HarnessOptions = {}) {
   return {
     clock,
     scope,
-    diagnostics,
+    get status() {
+      return maintainer?.status$.value ?? [];
+    },
     calls,
     control,
     live,
@@ -402,7 +399,7 @@ describe("PinMaintainer upkeep", () => {
       expect(h.scope.pending).toBe(0);
       await h.tick(60_000);
       expect(h.calls).toHaveLength(0);
-      expect(h.diagnostics).toEqual([]);
+      expect(h.status).toEqual([]);
     } finally {
       h.dispose();
     }
@@ -425,7 +422,7 @@ describe("PinMaintainer upkeep", () => {
       await h.scope.idle();
       expect(h.calls).toHaveLength(0);
       // A cancelled attempt is silent: no failure and no exhaustion is reported.
-      expect(h.diagnostics).toEqual([]);
+      expect(h.status).toEqual([]);
       await h.tick(60_000);
       expect(h.calls).toHaveLength(0);
     } finally {
@@ -453,7 +450,7 @@ describe("PinMaintainer upkeep", () => {
       h.control.hold.resolve();
       await h.scope.idle();
       expect(h.calls).toHaveLength(0);
-      expect(h.diagnostics).toEqual([]);
+      expect(h.status).toEqual([]);
       await h.tick(0);
       expect(h.calls).toHaveLength(1);
       const [entry] = JSON.parse(h.calls[0].content).entries;
@@ -517,7 +514,7 @@ describe("PinMaintainer upkeep", () => {
     }
   });
 
-  it("a failed acknowledgment retries within bounded attempts and then reports duty-exhausted", async () => {
+  it("repeated failed acknowledgments replace the current error and stop at the attempt budget", async () => {
     const mine = await pinned("mine", selfSigner);
     const keep = await pinned("keep");
     const h = harness([mine, keep]);
@@ -530,6 +527,7 @@ describe("PinMaintainer upkeep", () => {
       h.delete(mine);
       await h.tick(0);
       expect(attempts).toBe(1);
+      const firstError = h.status[0];
       await h.tick(999);
       expect(attempts).toBe(1);
       await h.tick(1);
@@ -538,12 +536,11 @@ describe("PinMaintainer upkeep", () => {
       expect(attempts).toBe(2);
       await h.tick(1);
       expect(attempts).toBe(3);
-      const exhausted = h.diagnostics.filter((d) => d.stage === "duty-exhausted");
-      expect(exhausted).toHaveLength(1);
-      const [report] = exhausted;
-      if (report.stage !== "duty-exhausted") throw new Error("unreachable");
-      expect(report.duty).toBe("pin-omission");
-      expect(report.key).toContain(CHANNEL);
+      expect(h.status).toHaveLength(1);
+      expect(h.status[0]).not.toBe(firstError);
+      expect(h.status[0]).toMatchObject({ status: "error", channelId: CHANNEL, headHash: "h1" });
+      if (h.status[0].status !== "error") throw new Error("unreachable");
+      expect(h.status[0].error).toBeInstanceOf(RequiredPublishError);
       // Settled: nothing retries and nothing else is reported.
       await h.tick(600_000);
       expect(attempts).toBe(3);
@@ -553,7 +550,7 @@ describe("PinMaintainer upkeep", () => {
     }
   });
 
-  it("rate limiting defers upkeep and reports pin-upkeep-skipped", async () => {
+  it("rate limiting exposes scheduled deferral and clears it after publication", async () => {
     const first = await pinned("first", selfSigner);
     const second = await pinned("second", selfSigner);
     const keep = await pinned("keep");
@@ -570,20 +567,156 @@ describe("PinMaintainer upkeep", () => {
       await h.tick(0);
       expect(h.calls).toHaveLength(1);
       expect(h.scope.pending).toBe(1);
-      const skipped = h.diagnostics.filter((d) => d.stage === "pin-upkeep-skipped");
-      expect(skipped).toHaveLength(1);
-      if (skipped[0].stage !== "pin-upkeep-skipped") throw new Error("unreachable");
-      expect(skipped[0].reason).toBe("rate-limited");
-      expect(skipped[0].key).toBe(CHANNEL);
+      expect(h.status).toEqual([{
+        channelId: CHANNEL,
+        headHash: "h2",
+        status: "deferred",
+        reason: "rate-limited",
+        retryAt: NOW_MS + 60_000,
+      }]);
+      // Retired inputs cancel the timer; a deferral must not advertise a retry until fresh inputs re-arm it.
+      h.maintainer.invalidateChannelInputSource(CHANNEL);
+      expect(h.scope.pending).toBe(0);
+      expect(h.status).toEqual([]);
+      h.inputs$.next([...h.inputs$.value]);
+      expect(h.status[0]).toMatchObject({ status: "deferred", retryAt: NOW_MS + 60_000 });
       await h.tick(49_999);
       expect(h.calls).toHaveLength(1);
       await h.tick(1);
       expect(h.calls).toHaveLength(2);
       expect(h.calls[1].expectedHead).toBe("h2");
-      expect(h.diagnostics.filter((d) => d.stage === "pin-upkeep-skipped")).toHaveLength(1);
+      expect(h.status).toEqual([]);
     } finally {
       h.dispose();
     }
+  });
+
+  it("successful retry clears only its channel and retains the other channel's original cause", async () => {
+    const mine = await pinned("mine", selfSigner);
+    const h = harness([mine]);
+    const otherChannel = "cd".repeat(32);
+    const first = new Error("first");
+    const other = new Error("other");
+    // Both fake channel readers serve a proven pin; publication remains independently scoped.
+    h.host.reader.verify = (entry) => verifyPinEntry(entry, CHANNEL);
+    h.state$.next({
+      ...h.state$.value,
+      channels: [...h.state$.value.channels, { ...h.state$.value.channels[0], channel_id: otherChannel }],
+    });
+    h.control.failWith = (id) => id === CHANNEL ? first : other;
+    try {
+      h.delete(mine);
+      await h.tick(0);
+      expect(h.status).toHaveLength(2);
+      expect(h.status.find((value) => value.channelId === CHANNEL)).toMatchObject({ error: first });
+      h.control.failWith = (id) => id === otherChannel ? other : undefined;
+      await h.tick(1_000);
+      expect(h.status).toEqual([{ channelId: otherChannel, headHash: "h1", status: "error", error: other }]);
+      expect("next" in h.maintainer.status$).toBe(false);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("a missing current sealing key retains readable private-head failures until matching recovery", async () => {
+    const mine = await pinned("mine", selfSigner);
+    const keep = await pinned("keep");
+    const sealKey = { epoch: 2, convKey: CONV_KEY };
+    const options: HarnessOptions = {
+      autoStart: false,
+      channelPrivate: true,
+      headContent: encodePinList([mine.entry, keep.entry], { epoch: 1, convKey: CONV_KEY }),
+      sealKey,
+    };
+    const h = harness([mine, keep], options);
+    const otherChannel = "cd".repeat(32);
+    const first = new Error("first");
+    const other = new Error("other");
+    h.host.reader.verify = (entry) => verifyPinEntry(entry, CHANNEL);
+    h.live.keyEpochs = "1,2";
+    h.state$.next({
+      ...h.state$.value,
+      channels: [...h.state$.value.channels, { ...h.state$.value.channels[0], channel_id: otherChannel }],
+    });
+    h.control.failWith = (id) => id === CHANNEL ? first : other;
+    try {
+      h.delete(mine);
+      void h.maintainer;
+      await h.tick(0);
+      expect(h.status).toHaveLength(2);
+      const failures = h.status;
+      expect(failures.find((value) => value.channelId === CHANNEL)).toMatchObject({
+        headHash: "h1",
+        status: "error",
+        error: first,
+      });
+
+      // Historical readability and Control authority survive loss of the current channel sealing key.
+      options.sealKey = undefined;
+      h.live.keyEpochs = "1";
+      h.keysChanged$.next();
+      expect(h.host.reader.pinList(CHANNEL).available).toBe(true);
+      expect(h.host.canWrite()).toBe(true);
+      expect(h.status).toEqual(failures);
+      await h.tick(1_000);
+      expect(h.calls).toHaveLength(0);
+      expect(h.status).toEqual(failures);
+
+      options.sealKey = sealKey;
+      h.live.keyEpochs = "1,2";
+      h.control.failWith = (id) => id === otherChannel ? other : undefined;
+      h.keysChanged$.next();
+      expect(h.status).toEqual(failures);
+      await h.tick(5_000);
+      expect(h.calls).toHaveLength(1);
+      expect(h.calls[0]).toMatchObject({ channelId: CHANNEL, expectedHead: "h1" });
+      expect(h.status).toEqual([{ channelId: otherChannel, headHash: "h1", status: "error", error: other }]);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("head replacement and channel removal retire only obsolete failures, even while sync is paused", async () => {
+    const mine = await pinned("mine", selfSigner);
+    const h = harness([mine]);
+    h.control.failWith = () => new Error("offline");
+    try {
+      h.delete(mine);
+      await h.tick(0);
+      expect(h.status).toHaveLength(1);
+      h.live.phase = "syncing";
+      h.phase$.next("syncing");
+      expect(h.status).toHaveLength(1);
+      h.moveHead("h2", [mine.entry]);
+      expect(h.status).toEqual([]);
+      h.live.phase = "live";
+      h.phase$.next("live");
+      await h.tick(0);
+      expect(h.status[0].headHash).toBe("h2");
+      h.setChannelPresent(false);
+      expect(h.status).toEqual([]);
+    } finally {
+      h.dispose();
+    }
+  });
+
+  it("late failed publication after disposal cannot repopulate the completed status", async () => {
+    const mine = await pinned("mine", selfSigner);
+    const h = harness([mine]);
+    h.control.hold = deferred<void>();
+    h.control.entered = deferred<void>();
+    h.control.failWith = () => new Error("late");
+    h.delete(mine);
+    h.clock.tick(0);
+    await h.control.entered.promise;
+    let completed = false;
+    h.maintainer.status$.subscribe({ complete: () => completed = true });
+    h.maintainer.dispose();
+    h.control.hold.resolve();
+    await h.scope.idle();
+    expect(completed).toBe(true);
+    expect(h.status).toEqual([]);
+    h.dispose();
   });
 
   it("the default rate limit allows four upkeep publications per channel and defers the fifth", async () => {
@@ -598,8 +731,8 @@ describe("PinMaintainer upkeep", () => {
         await h.tick(1_000);
       }
       expect(h.calls).toHaveLength(4);
-      const skipped = h.diagnostics.filter((d) => d.stage === "pin-upkeep-skipped");
-      expect(skipped).toHaveLength(1);
+      expect(h.status).toHaveLength(1);
+      expect(h.status[0].status).toBe("deferred");
       // The fifth publishes once the window since the first has passed.
       await h.tick(600_000);
       expect(h.calls).toHaveLength(5);
@@ -644,15 +777,17 @@ describe("PinMaintainer upkeep", () => {
       await h.tick(60_000);
       expect(h.calls).toHaveLength(0);
       expect(h.scope.pending).toBe(0);
-      const skipped = h.diagnostics.filter((d) => d.stage === "pin-upkeep-skipped");
-      expect(skipped).toHaveLength(1);
-      if (skipped[0].stage !== "pin-upkeep-skipped") throw new Error("unreachable");
-      expect(skipped[0].reason).toBe("private-era-list");
-      expect(skipped[0].key).toBe(CHANNEL);
+      expect(h.status).toEqual([{
+        channelId: CHANNEL,
+        headHash: "h1",
+        status: "blocked",
+        reason: "private-era-list",
+      }]);
       // A new head is a new report.
       h.moveHead("h2", [mine.entry, keep.entry]);
       await h.tick(0);
-      expect(h.diagnostics.filter((d) => d.stage === "pin-upkeep-skipped")).toHaveLength(2);
+      expect(h.status).toHaveLength(1);
+      expect(h.status[0].headHash).toBe("h2");
     } finally {
       h.dispose();
     }
@@ -673,12 +808,13 @@ describe("PinMaintainer upkeep", () => {
       h.inputs$.next([...h.inputs$.value]);
       await h.tick(60_000);
       expect(h.calls).toHaveLength(0);
-      const skipped = h.diagnostics.filter((d) => d.stage === "pin-upkeep-skipped");
-      expect(skipped).toHaveLength(1);
-      if (skipped[0].stage !== "pin-upkeep-skipped") throw new Error("unreachable");
-      expect(skipped[0].reason).toBe("over-cap");
+      expect(h.status).toEqual([{
+        channelId: CHANNEL,
+        headHash: "h1",
+        status: "skipped",
+        reason: "over-cap",
+      }]);
       // The key settled: no retry and no duty-exhausted.
-      expect(h.diagnostics.filter((d) => d.stage === "duty-exhausted")).toEqual([]);
       expect(h.scope.pending).toBe(0);
     } finally {
       h.dispose();

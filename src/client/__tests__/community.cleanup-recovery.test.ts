@@ -7,7 +7,6 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { ConcordCommunity } from "@/client/community.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import type { CleanupIntent } from "@/client/storage/cleanup-coordinator.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
 import {
@@ -133,17 +132,14 @@ it("a standalone community reports a throwing cleanup-settled refresh as one sto
     throw failure;
   });
   const community = f.community();
-  const seen: ConcordDiagnostic[] = [];
-  community.diagnostics$.subscribe((diagnostic) => seen.push(diagnostic));
   try {
     await firstValueFrom(
-      community.diagnostics$.pipe(filter(({ stage }) => stage === "storage-cleanup"), timeout(2_000)),
+      community.ingestionStatus$.pipe(filter(({ resumeError }) => resumeError !== undefined), timeout(2_000)),
     );
     await settle();
     expect(await f.storage.getItem(f.journal)).toBeNull();
-    const cleanup = seen.filter(({ stage }) => stage === "storage-cleanup");
-    expect(cleanup).toHaveLength(1);
-    expect(cleanup[0]).toMatchObject({ communityId: f.cid, key: channelId, error: failure });
+    expect((await firstValueFrom(community.ingestionStatus$)).resumeError).toBe(failure);
+    expect((await firstValueFrom(community.cleanupStatus$)).operations).toEqual([]);
   } finally {
     community.dispose();
     f.eventStore.dispose();

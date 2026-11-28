@@ -46,7 +46,6 @@ import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { type ChannelKey, PERM, VSK } from "@/types.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "@/client/community.ts";
 import { CommunityPins, PinListNotReadyError, PinVerificationCache } from "@/client/pins/pins.ts";
-import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import { DutyScope } from "@/client/runtime/lifecycle.ts";
 import { ConcordClient } from "@/client/client.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
@@ -1616,10 +1615,7 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
   // with a public-form rewrite. A Pin List edition is then published and no private-era-list diagnostic is reported,
   // so the "no new edition" and "exactly one skipped" assertions fail.
   it("a private-to-public conversion never re-forms the sealed Pin List as public, even with upkeep due", async () => {
-    const diagnostics: ConcordDiagnostic[] = [];
-    const { community, net, store } = await ownerCommunity((s) => s, {
-      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
-    });
+    const { community, net, store } = await ownerCommunity((s) => s);
     let sub: Subscription | undefined;
     try {
       const { id, messageId } = await pinnedPrivate(community, net, "secret era");
@@ -1650,11 +1646,12 @@ describe("ConcordCommunity pin conversion, missing keys and rekey safety", () =>
       await dutiesSettled(community);
       expect(pinEditions(community, net, id)).toBe(before);
       expect(pinHead(community, id).edition.rumor.content).toContain('"sealed"');
-      const skipped = diagnostics.filter((d) => d.stage === "pin-upkeep-skipped");
+      const skipped = community.pinMaintenanceStatus$.value;
       expect(skipped).toHaveLength(1);
-      if (skipped[0].stage !== "pin-upkeep-skipped") throw new Error("unreachable");
+      expect(skipped[0].status).toBe("blocked");
+      if (skipped[0].status !== "blocked") throw new Error("unreachable");
       expect(skipped[0].reason).toBe("private-era-list");
-      expect(skipped[0].key).toBe(id);
+      expect(skipped[0].channelId).toBe(id);
       // The local projection still hides the deleted pin.
       expect(watching.seen.at(-1)).toEqual([]);
       expect(await community.getChannel(id)!.getPins()).toEqual([]);
