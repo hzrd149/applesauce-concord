@@ -8,6 +8,7 @@ import { numberToBytesBE } from "@noble/curves/utils.js";
 import { parseEditionVersion } from "./edition-version.ts";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { base64 } from "@scure/base";
+import { memoGroupKey } from "./group-key-cache.ts";
 
 /** A 32-byte all-zero id, used where a derivation label has no meaningful id. */
 const ZERO_32 = new Uint8Array(32);
@@ -181,11 +182,16 @@ export function groupKey(
   id: Uint8Array = ZERO_32,
   epoch?: number | bigint,
 ): GroupKey {
-  const seed = concordHkdf(secret, label, id, epoch);
-  const sk = scalarNormalize(secret, label, id, epoch, seed);
-  const pk = bytesToHex(schnorr.getPublicKey(sk));
-  const convKey = nip44.getConversationKey(sk, pk);
-  return { sk, pk, convKey };
+  return memoGroupKey(
+    () => `${label}:${bytesToHex(secret)}:${bytesToHex(id)}:${epoch ?? ""}`,
+    () => {
+      const seed = concordHkdf(secret, label, id, epoch);
+      const sk = scalarNormalize(secret, label, id, epoch, seed);
+      const pk = bytesToHex(schnorr.getPublicKey(sk));
+      const convKey = nip44.getConversationKey(sk, pk);
+      return { sk, pk, convKey };
+    },
+  );
 }
 
 /**

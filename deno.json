@@ -33,8 +33,8 @@
     "@scure/base": "npm:@scure/base@^2.4.0"
   },
   "tasks": {
-    "test": "DENO_JOBS=4 deno test --parallel --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
-    "test:serial": "deno test --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
+    "test": "DENO_JOBS=4 deno test --parallel --preload=src/__tests__/preload.ts --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
+    "test:serial": "deno test --preload=src/__tests__/preload.ts --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
     "test:unit": "deno task test src/",
     "test:e2e": "deno task test e2e/",
     "test:conformance": "deno task test conformance/",
