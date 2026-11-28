@@ -1,11 +1,11 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { AccountStorageLifecycle, type AccountStorageLifecycleOptions } from "../account-storage.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../envelopes/memory/database.ts";
-import { memoryStorage } from "../key-value/memory.ts";
-import { normalizeStorage } from "../key-value/storage.ts";
-import { createMemoryMediaStoreFactory } from "../media/memory.ts";
+import { AccountStorageLifecycle, type AccountStorageLifecycleOptions } from "@/client/storage/account-storage.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { normalizeStorage } from "@/client/storage/key-value/storage.ts";
+import { createMemoryMediaStoreFactory } from "@/client/storage/media/memory.ts";
 
 function lifecycle(notices: Partial<Pick<AccountStorageLifecycleOptions, "report" | "onSettled">> = {}) {
   return new AccountStorageLifecycle({

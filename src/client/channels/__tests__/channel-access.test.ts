@@ -5,10 +5,10 @@ import type { Filter } from "applesauce-core/helpers/filter";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, filter, firstValueFrom, NEVER, type Observable, of, Subject } from "rxjs";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { channelGroupKey, writerGroupKey } from "../../../helpers/crypto.ts";
-import type { WritersEdition, WritersLedgerState } from "../../../helpers/writers.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { channelGroupKey, writerGroupKey } from "@/helpers/crypto.ts";
+import type { WritersEdition, WritersLedgerState } from "@/helpers/writers.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
 import type {
   ConcordEnvelopeDatabase,
   Envelope,
@@ -18,15 +18,15 @@ import type {
   Page,
   RetentionTransition,
   TakeBackObligation,
-} from "../../storage/envelopes/database.ts";
-import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
+} from "@/client/storage/envelopes/database.ts";
+import { envelopeFromDecoded } from "@/client/storage/envelopes/evidence.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import {
   createMemoryEnvelopeDatabaseFactory,
   MemoryEnvelopeDatabase,
-} from "../../storage/envelopes/memory/database.ts";
-import { ChannelAccess, type ChannelVisibilityPolicy } from "../channel-access.ts";
-import { openChannelChat } from "../writer-chat.ts";
+} from "@/client/storage/envelopes/memory/database.ts";
+import { ChannelAccess, type ChannelVisibilityPolicy } from "@/client/channels/channel-access.ts";
+import { openChannelChat } from "@/client/channels/writer-chat.ts";
 
 const channelId = "aa".repeat(32);
 const communityId = "bb".repeat(32);

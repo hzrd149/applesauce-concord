@@ -2,7 +2,7 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
-import { communityId, editionHash, epochKeyCommitment, groupKey } from "../crypto.ts";
+import { communityId, editionHash, epochKeyCommitment, groupKey } from "@/helpers/crypto.ts";
 
 const SECRET = new Uint8Array(32).fill(7);
 const CID = new Uint8Array(32).fill(9);

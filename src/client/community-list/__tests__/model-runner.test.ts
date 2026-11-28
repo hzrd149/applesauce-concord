@@ -4,7 +4,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "../../../helpers/community-list-wire.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
 import {
   buildMemberPool,
   fragmentView,

@@ -1,11 +1,11 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { BehaviorSubject } from "rxjs";
-import { logger } from "../../../logger.ts";
-import type { CommunityState, ConcordSyncPhase, JoinMaterial } from "../../../types.ts";
-import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
-import { asValueStream } from "../../runtime/value-stream.ts";
-import { PromotionScheduler } from "../promotion-scheduler.ts";
+import { logger } from "@/logger.ts";
+import type { CommunityState, ConcordSyncPhase, JoinMaterial } from "@/types.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import { asValueStream } from "@/client/runtime/value-stream.ts";
+import { PromotionScheduler } from "@/client/administration/promotion-scheduler.ts";
 
 function harness(options: { phase?: ConcordSyncPhase; nip44?: boolean; signing?: boolean } = {}) {
   const lifecycle = new CommunityLifecycle();

@@ -1,23 +1,23 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { grantLocator } from "../../../helpers/crypto.ts";
-import { foldMembers } from "../../../helpers/guestbook.ts";
-import type { Standing } from "../../../helpers/permissions.ts";
-import { type CommunityState, type DecodedEvent, PERM, type VerifiedControlHead, VSK } from "../../../types.ts";
-import { foldWriterDepartures } from "../../channels/writer-chat.ts";
-import { fixture } from "../../storage/envelopes/__tests__/conformance.ts";
-import type { Envelope, Page, PageResult, StoredEnvelope } from "../../storage/envelopes/database.ts";
-import { decodedFromEnvelope } from "../../storage/envelopes/evidence.ts";
-import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { grantLocator } from "@/helpers/crypto.ts";
+import { foldMembers } from "@/helpers/guestbook.ts";
+import type { Standing } from "@/helpers/permissions.ts";
+import { type CommunityState, type DecodedEvent, PERM, type VerifiedControlHead, VSK } from "@/types.ts";
+import { foldWriterDepartures } from "@/client/channels/writer-chat.ts";
+import { fixture } from "@/client/storage/envelopes/__tests__/conformance.ts";
+import type { Envelope, Page, PageResult, StoredEnvelope } from "@/client/storage/envelopes/database.ts";
+import { decodedFromEnvelope } from "@/client/storage/envelopes/evidence.ts";
+import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import {
   type AcceptedGuestbook,
   authorizesMembershipKick,
   type MembershipAuthority,
   MembershipProjections,
-} from "../membership-projections.ts";
+} from "@/client/state/membership-projections.ts";
 
 const MEMBER = "11".repeat(32);
 const MOD = "22".repeat(32);

@@ -1,17 +1,17 @@
 import { expect } from "@std/expect";
-import { rotationReads } from "../../__tests__/test-utils.ts";
+import { rotationReads } from "@/client/__tests__/test-utils.ts";
 import { it } from "@std/testing/bdd";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { createLegacyCommunity, historicalBaseRotation } from "../../../helpers/__tests__/test-utils.ts";
-import { type ConcordKeys, deriveConcordKeys, readRekey } from "../../../helpers/keys.ts";
-import { parseRekeyResult, type RekeyBlob, rekeyLocator, ROOT_SCOPE_HEX } from "../../../helpers/rekey.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import { includeRekeyChunk } from "../../../operations/rekey.ts";
-import { decodeReceivedWrap } from "../receive.ts";
-import { RootRotation } from "../root-rotation.ts";
-import { readIncomingOwnerSuccessor } from "../epoch-selection.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "@/helpers/__tests__/test-utils.ts";
+import { type ConcordKeys, deriveConcordKeys, readRekey } from "@/helpers/keys.ts";
+import { parseRekeyResult, type RekeyBlob, rekeyLocator, ROOT_SCOPE_HEX } from "@/helpers/rekey.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { includeRekeyChunk } from "@/operations/rekey.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
+import { RootRotation } from "@/client/sync/root-rotation.ts";
+import { readIncomingOwnerSuccessor } from "@/client/sync/epoch-selection.ts";
 
 async function fixture() {
   const owner = new PrivateKeySigner(new Uint8Array(32).fill(4));

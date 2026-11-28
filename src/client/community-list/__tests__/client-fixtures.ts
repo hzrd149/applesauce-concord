@@ -8,15 +8,15 @@ import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
 import type { RelayPool } from "applesauce-relay";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { ConcordClient } from "../../client.ts";
-import type { JoinMaterial } from "../../../types.ts";
-import type { CommunityListCommunity } from "../../../types.ts";
-import type { ConcordStorage } from "../../storage/key-value/storage.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import type { ManualClock } from "../../__tests__/test-utils.ts";
-import type { DutyReport, DutyScope } from "../../runtime/lifecycle.ts";
-import { anchoredLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { communityListMirrorKey } from "../../storage/key-value/keys.ts";
+import { ConcordClient } from "@/client/client.ts";
+import type { JoinMaterial } from "@/types.ts";
+import type { CommunityListCommunity } from "@/types.ts";
+import type { ConcordStorage } from "@/client/storage/key-value/storage.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import type { ManualClock } from "@/client/__tests__/test-utils.ts";
+import type { DutyReport, DutyScope } from "@/client/runtime/lifecycle.ts";
+import { anchoredLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 
 /** Genesis anchors of every fixture community, seeded into each harness store so joins authenticate the delivered
  *  root offline (CORD-05 §1). */
@@ -33,10 +33,10 @@ import {
   type CommunityListFragment,
   decodeCommunityListFragment,
   encodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
-import { mergeCommunities } from "../../../helpers/community-list.ts";
+} from "@/helpers/community-list-wire.ts";
+import { mergeCommunities } from "@/helpers/community-list.ts";
 
-import { settle, waitFor } from "../../__tests__/settle.ts";
+import { settle, waitFor } from "@/client/__tests__/settle.ts";
 export { settle };
 /** A longer pause that outlasts the auto-save debounce. */
 export const settleFlush: () => Promise<unknown> = () => new Promise((r) => setTimeout(r, 700));

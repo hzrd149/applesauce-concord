@@ -6,7 +6,7 @@ import { expect } from "@std/expect";
 import { ReactionFactory } from "applesauce-common/factories";
 
 import { kinds } from "applesauce-core/helpers/event";
-import { bindToChannel } from "../channel.ts";
+import { bindToChannel } from "@/operations/channel.ts";
 
 const target = { id: "e", pubkey: "a", kind: kinds.ChatMessage };
 

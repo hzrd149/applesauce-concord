@@ -5,9 +5,9 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
 
-import { communityId } from "../crypto.ts";
-import { createCommunity } from "../community.ts";
-import * as InviteBundleModule from "../invite-bundle.ts";
+import { communityId } from "@/helpers/crypto.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import * as InviteBundleModule from "@/helpers/invite-bundle.ts";
 import {
   BLOB_POINTER_FIELD_RULES,
   buildInviteBundle,
@@ -21,8 +21,8 @@ import {
   INVITE_BUNDLE_MAX_RELAY_URL_LENGTH,
   INVITE_BUNDLE_MAX_TEXT_LENGTH,
   validateInviteBundle,
-} from "../invite-bundle.ts";
-import type { BlobPointer, ChannelKey, InviteBundle } from "../../types.ts";
+} from "@/helpers/invite-bundle.ts";
+import type { BlobPointer, ChannelKey, InviteBundle } from "@/types.ts";
 
 // ── Layer 1: a baseline fixture whose owner proof genuinely passes, with
 // EVERY optional field populated, so every probe below mutates a bundle that

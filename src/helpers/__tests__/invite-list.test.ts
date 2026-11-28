@@ -17,11 +17,11 @@ import {
   parseInviteList,
   unlockInviteList,
   validateInviteListInvite,
-} from "../invite-list.ts";
-import { buildInviteLink } from "../invite-bundle.ts";
-import { InviteListFactory } from "../../factories/invite-list.ts";
-import type { InviteListInvite } from "../../types.ts";
-import { CORD_ROUND_TRIP_SENTENCE } from "../../__tests__/cord-wire-fixtures.ts";
+} from "@/helpers/invite-list.ts";
+import { buildInviteLink } from "@/helpers/invite-bundle.ts";
+import { InviteListFactory } from "@/factories/invite-list.ts";
+import type { InviteListInvite } from "@/types.ts";
+import { CORD_ROUND_TRIP_SENTENCE } from "@/__tests__/cord-wire-fixtures.ts";
 
 describe("invite-list CRDT", () => {
   const mkEntry = (token: string, id = "c") => ({

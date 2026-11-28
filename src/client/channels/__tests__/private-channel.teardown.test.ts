@@ -4,13 +4,13 @@ import { EventStore } from "applesauce-core";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, finalize, from, NEVER, Subject } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import type { ChannelKey } from "../../../types.ts";
-import { testAuthority } from "../../__tests__/test-utils.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { ConcordPrivateChannel } from "../private-channel.ts";
-import type { PrivateChannelTeardown } from "../private/teardown.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import type { ChannelKey } from "@/types.ts";
+import { testAuthority } from "@/client/__tests__/test-utils.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { ConcordPrivateChannel } from "@/client/channels/private-channel.ts";
+import type { PrivateChannelTeardown } from "@/client/channels/private/teardown.ts";
 
 // The order dispose() and drain() released and awaited the engine's parts in before it was split into modules.
 const DISPOSE = [

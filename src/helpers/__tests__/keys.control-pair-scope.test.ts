@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
-import { controlKeyFor, type ControlKeyMaterial, controlSignerGroupKey } from "../crypto.ts";
-import { controlPairScope, createControlPairScope } from "../keys.ts";
+import { controlKeyFor, type ControlKeyMaterial, controlSignerGroupKey } from "@/helpers/crypto.ts";
+import { controlPairScope, createControlPairScope } from "@/helpers/keys.ts";
 
 const hex = () => bytesToHex(randomBytes(32));
 

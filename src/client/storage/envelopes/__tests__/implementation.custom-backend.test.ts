@@ -7,7 +7,7 @@ import {
   createMemoryEnvelopeDatabaseFactory,
   envelopeTableSchema,
   type TableSchema,
-} from "../index.ts";
+} from "@/client/storage/envelopes/index.ts";
 import { envelopeDatabaseConformance, fixture } from "./conformance.ts";
 import { naiveBackendFactory } from "./naive-backend.ts";
 

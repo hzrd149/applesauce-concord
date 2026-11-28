@@ -1,4 +1,4 @@
-import type { JoinMaterial } from "../../types.ts";
+import type { JoinMaterial } from "@/types.ts";
 
 export function material(id: string): JoinMaterial {
   return {

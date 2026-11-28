@@ -7,7 +7,7 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import type { Rumor } from "applesauce-core/helpers/event";
-import { hasMalformedMs, parseMs, rumorMs, splitTime } from "../stream.ts";
+import { hasMalformedMs, parseMs, rumorMs, splitTime } from "@/helpers/stream.ts";
 
 const rumor = (created_at: number, msTag?: string): Rumor => ({
   id: "id",

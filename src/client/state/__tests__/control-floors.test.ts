@@ -3,15 +3,15 @@ import { expect } from "@std/expect";
 import { BehaviorSubject } from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
-import { anchoredLegacyCommunity, createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { deriveConcordKeys } from "../../../helpers/keys.ts";
-import { decodeReceivedWrap } from "../../sync/receive.ts";
-import { logger } from "../../../logger.ts";
-import { type ControlVerification, type JoinMaterial, type VerifiedControlHead, VSK } from "../../../types.ts";
-import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
-import { asValueStream } from "../../runtime/value-stream.ts";
-import { ControlFloorTracker } from "../control-floors.ts";
+import { anchoredLegacyCommunity, createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { deriveConcordKeys } from "@/helpers/keys.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
+import { logger } from "@/logger.ts";
+import { type ControlVerification, type JoinMaterial, type VerifiedControlHead, VSK } from "@/types.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import { asValueStream } from "@/client/runtime/value-stream.ts";
+import { ControlFloorTracker } from "@/client/state/control-floors.ts";
 
 async function tracker(restored?: (communityId: string) => ControlVerification) {
   const { material } = await createLegacyCommunity({ ownerPubkey: "aa".repeat(32), name: "Floors", relays: [] });

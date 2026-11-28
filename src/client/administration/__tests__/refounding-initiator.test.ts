@@ -7,32 +7,32 @@ import type { PublishResponse } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { PrivateKeySigner } from "applesauce-signers/signers/private-key-signer";
 import { NEVER, Subject } from "rxjs";
-import { EditionFactory } from "../../../factories/control.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { grantLocator } from "../../../helpers/crypto.ts";
-import { computeEditionHash } from "../../../helpers/editions.ts";
-import { GIFT_WRAP_KIND } from "../../../helpers/gift-wrap.ts";
-import { buildRefounding, type ConcordKeys, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import { refoundAuthority } from "../../../helpers/permissions.ts";
-import { type JoinMaterial, PERM, type RumorTemplate, VSK } from "../../../types.ts";
-import type { ConcordDiagnostic } from "../../runtime/diagnostics.ts";
-import type { SnapshotIdentity } from "../../state/membership-projections.ts";
-import type { EnvelopeChange, EnvelopeSource } from "../../storage/envelopes/database.ts";
-import { envelopeFromDecoded, sourceKey } from "../../storage/envelopes/evidence.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { historyEnvelopeSource } from "../../sync/history-evidence.ts";
-import { decodeReceivedWrap } from "../../sync/receive.ts";
-import { PendingRefoundingStore } from "../pending-refounding-store.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { grantLocator } from "@/helpers/crypto.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
+import { GIFT_WRAP_KIND } from "@/helpers/gift-wrap.ts";
+import { buildRefounding, type ConcordKeys, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { refoundAuthority } from "@/helpers/permissions.ts";
+import { type JoinMaterial, PERM, type RumorTemplate, VSK } from "@/types.ts";
+import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
+import type { SnapshotIdentity } from "@/client/state/membership-projections.ts";
+import type { EnvelopeChange, EnvelopeSource } from "@/client/storage/envelopes/database.ts";
+import { envelopeFromDecoded, sourceKey } from "@/client/storage/envelopes/evidence.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { historyEnvelopeSource } from "@/client/sync/history-evidence.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
+import { PendingRefoundingStore } from "@/client/administration/pending-refounding-store.ts";
 import {
   createRefoundingProofPort,
   RefoundingInitiator,
   type RefoundingInitiatorOptions,
   type RefoundingProposal,
-} from "../refounding-initiator.ts";
-import { RefoundingPublicationError } from "../refounding.ts";
+} from "@/client/administration/refounding-initiator.ts";
+import { RefoundingPublicationError } from "@/client/administration/refounding.ts";
 
 const A = "wss://a.test/";
 const B = "wss://b.test/";

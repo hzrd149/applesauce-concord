@@ -5,12 +5,12 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { EditionFactory } from "../../factories/control.ts";
-import { sealRumor } from "../../operations/gift-wrap.ts";
-import { createCommunity } from "../community.ts";
-import { foldControl } from "../control.ts";
-import { banlistLocator, grantLocator, pinsLocator } from "../crypto.ts";
-import { computeEditionHash } from "../editions.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { sealRumor } from "@/operations/gift-wrap.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { banlistLocator, grantLocator, pinsLocator } from "@/helpers/crypto.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
 import {
   type CommunityState,
   type ControlVerification,
@@ -19,7 +19,7 @@ import {
   type Rumor,
   type VerifiedControlHead,
   VSK,
-} from "../../types.ts";
+} from "@/types.ts";
 import {
   canEditionEverVerify,
   isEditionRejectedByStanding,
@@ -28,7 +28,7 @@ import {
   type PinWriteReadinessInput,
   planPinUpkeep,
   rejectedChainBase,
-} from "../pin-upkeep.ts";
+} from "@/helpers/pin-upkeep.ts";
 import {
   createPinProof,
   encodePinList,
@@ -36,7 +36,7 @@ import {
   type PinListRead,
   type PinProof,
   verifyPinEntry,
-} from "../pins.ts";
+} from "@/helpers/pins.ts";
 import { decoded } from "./test-utils.ts";
 
 const EID = "ab".repeat(32);

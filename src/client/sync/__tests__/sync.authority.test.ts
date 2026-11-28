@@ -8,23 +8,23 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { from, Observable, Subject } from "rxjs";
 
-import { DissolutionFactory, EditionFactory } from "../../../factories/control.ts";
-import { createLegacyCommunity, historicalBaseRotation } from "../../../helpers/__tests__/test-utils.ts";
-import { grantLocator } from "../../../helpers/crypto.ts";
-import { computeEditionHash } from "../../../helpers/editions.ts";
-import { deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { type DecodedEvent, type JoinMaterial, PERM, VSK } from "../../../types.ts";
-import { settle } from "../../__tests__/settle.ts";
-import { deferred, fakeRelayPool, Gate, gatedSigner } from "../../__tests__/test-utils.ts";
-import { type TrackedAbort, trackedAbort } from "../../__tests__/abort-tracking.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { decodeReceivedWrap } from "../receive.ts";
-import { type ScheduledSyncTask, type SyncPriority, SyncScheduler } from "../scheduler.ts";
-import { syncAuthorityAuthors, syncAuthors, type SyncContext } from "../sync.ts";
-import { syncAuthorityEpoch } from "../current-authority-read.ts";
-import { syncEpoch } from "../epoch-walk.ts";
-import type { SyncRead } from "../context.ts";
+import { DissolutionFactory, EditionFactory } from "@/factories/control.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "@/helpers/__tests__/test-utils.ts";
+import { grantLocator } from "@/helpers/crypto.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
+import { deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { type DecodedEvent, type JoinMaterial, PERM, VSK } from "@/types.ts";
+import { settle } from "@/client/__tests__/settle.ts";
+import { deferred, fakeRelayPool, Gate, gatedSigner } from "@/client/__tests__/test-utils.ts";
+import { type TrackedAbort, trackedAbort } from "@/client/__tests__/abort-tracking.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
+import { type ScheduledSyncTask, type SyncPriority, SyncScheduler } from "@/client/sync/scheduler.ts";
+import { syncAuthorityAuthors, syncAuthors, type SyncContext } from "@/client/sync/sync.ts";
+import { syncAuthorityEpoch } from "@/client/sync/current-authority-read.ts";
+import { syncEpoch } from "@/client/sync/epoch-walk.ts";
+import type { SyncRead } from "@/client/sync/context.ts";
 
 // With no admitted queue, an authority job can only be admitted if it has a
 // transport slot. Capture admission so a regression fails without waiting for a

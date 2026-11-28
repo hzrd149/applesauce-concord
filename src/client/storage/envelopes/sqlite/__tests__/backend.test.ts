@@ -1,8 +1,8 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import type { ConcordSQLiteDatabase, ConcordSQLiteValue } from "../../../drafts/sqlite/store.ts";
-import type { Key, RumorRow } from "../../backend.ts";
-import { SqliteEnvelopeBackend } from "../backend.ts";
+import type { ConcordSQLiteDatabase, ConcordSQLiteValue } from "@/client/storage/drafts/sqlite/store.ts";
+import type { Key, RumorRow } from "@/client/storage/envelopes/backend.ts";
+import { SqliteEnvelopeBackend } from "@/client/storage/envelopes/sqlite/backend.ts";
 import { openSQLite } from "./driver.ts";
 
 const identity = { accountPubkey: "account", communityId: "community" };

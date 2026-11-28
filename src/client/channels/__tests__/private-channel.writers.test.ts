@@ -6,27 +6,27 @@ import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { EMPTY, firstValueFrom, from, type Observable, skip, Subject, timeout } from "rxjs";
-import { controlGroupKey, writerGroupKey } from "../../../helpers/crypto.ts";
-import { decodeWrap } from "../../../helpers/gift-wrap.ts";
-import { deriveChannelKeys } from "../../../helpers/keys.ts";
+import { controlGroupKey, writerGroupKey } from "@/helpers/crypto.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { deriveChannelKeys } from "@/helpers/keys.ts";
 import {
   buildWritersAppend,
   foldWritersLedger,
   parseWritersEdition,
   signWriterCertificate,
   type WritersEdition,
-} from "../../../helpers/writers.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import type { ChannelKey, JoinMaterial } from "../../../types.ts";
-import { deferred, testAuthority } from "../../__tests__/test-utils.ts";
-import { waitFor } from "../../__tests__/settle.ts";
-import type { ConcordEnvelopeDatabaseFactory } from "../../storage/envelopes/database.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { buildChannelAccessWraps } from "../access-delivery.ts";
-import { ChannelAccess } from "../channel-access.ts";
-import { ConcordPrivateChannel } from "../private-channel.ts";
-import type { ChannelChatJudgment, WriterPostingMaterial } from "../writer-chat.ts";
+} from "@/helpers/writers.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import type { ChannelKey, JoinMaterial } from "@/types.ts";
+import { deferred, testAuthority } from "@/client/__tests__/test-utils.ts";
+import { waitFor } from "@/client/__tests__/settle.ts";
+import type { ConcordEnvelopeDatabaseFactory } from "@/client/storage/envelopes/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { buildChannelAccessWraps } from "@/client/channels/access-delivery.ts";
+import { ChannelAccess } from "@/client/channels/channel-access.ts";
+import { ConcordPrivateChannel } from "@/client/channels/private-channel.ts";
+import type { ChannelChatJudgment, WriterPostingMaterial } from "@/client/channels/writer-chat.ts";
 
 const CHANNEL = "01".repeat(32);
 const CID = "02".repeat(32);

@@ -2,11 +2,11 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import { getEventHash } from "applesauce-core/helpers/event";
-import { sealRumor } from "../../operations/gift-wrap.ts";
-import type { Rumor } from "../../types.ts";
-import { EDIT_KIND } from "../edit.ts";
-import { projectPins } from "../pin-projection.ts";
-import { createPinProof, type PinEntry, type PinListRead } from "../pins.ts";
+import { sealRumor } from "@/operations/gift-wrap.ts";
+import type { Rumor } from "@/types.ts";
+import { EDIT_KIND } from "@/helpers/edit.ts";
+import { projectPins } from "@/helpers/pin-projection.ts";
+import { createPinProof, type PinEntry, type PinListRead } from "@/helpers/pins.ts";
 
 const channel = "ab".repeat(32);
 const key = new Uint8Array(32).fill(2);
@@ -281,7 +281,7 @@ describe("pin projection", () => {
 
   it("projectPins never mutates the verified pins it is given", async () => {
     const { original, list } = await pinned();
-    const { verifyPinEntry } = await import("../pins.ts");
+    const { verifyPinEntry } = await import("@/helpers/pins.ts");
     const shared = verifyPinEntry((list as { entries: PinEntry[] }).entries[0], channel)!;
     const snapshot = structuredClone(shared);
     const [pin] = projectPins(list, channel, {

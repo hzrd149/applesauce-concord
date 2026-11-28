@@ -11,24 +11,33 @@ import type { Filter } from "applesauce-core/helpers/filter";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { logger } from "../../../logger.ts";
-import { canonicalJson } from "../../../helpers/community-list.ts";
+import { logger } from "@/logger.ts";
+import { canonicalJson } from "@/helpers/community-list.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   decodeCommunityListFragment,
   encodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
-import type { CommunityListCommunity, CommunityTombstone } from "../../../types.ts";
-import { createUserAuthHandler } from "../../runtime/auth.ts";
-import { type CommunityListHost, CommunityListLane, type CommunityListLaneDocument, laneRoutedSync } from "../lane.ts";
-import { COMMUNITY_LIST_READ_RETRY, COMMUNITY_LIST_REPAIR_RETRY, ListRelayPublishError } from "../read.ts";
-import { ConcordCommunityListSync } from "../sync.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnostics.ts";
-import { DutyScope } from "../../runtime/lifecycle.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import { fakeRelayPool, Gate, gatedSigner, ManualClock, type SignerGates } from "../../__tests__/test-utils.ts";
+} from "@/helpers/community-list-wire.ts";
+import type { CommunityListCommunity, CommunityTombstone } from "@/types.ts";
+import { createUserAuthHandler } from "@/client/runtime/auth.ts";
+import {
+  type CommunityListHost,
+  CommunityListLane,
+  type CommunityListLaneDocument,
+  laneRoutedSync,
+} from "@/client/community-list/lane.ts";
+import {
+  COMMUNITY_LIST_READ_RETRY,
+  COMMUNITY_LIST_REPAIR_RETRY,
+  ListRelayPublishError,
+} from "@/client/community-list/read.ts";
+import { ConcordCommunityListSync } from "@/client/community-list/sync.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
+import { DutyScope } from "@/client/runtime/lifecycle.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import { fakeRelayPool, Gate, gatedSigner, ManualClock, type SignerGates } from "@/client/__tests__/test-utils.ts";
 
-import { settle, waitFor } from "../../__tests__/settle.ts";
+import { settle, waitFor } from "@/client/__tests__/settle.ts";
 
 /** Poll `ready` in real time (at most 2 s). */
 async function until(ready: () => boolean): Promise<void> {

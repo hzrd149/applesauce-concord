@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { Subject } from "rxjs";
-import { writerTakeBackRefreshes } from "../writer-take-back-inputs.ts";
+import { writerTakeBackRefreshes } from "@/client/channels/writer-take-back-inputs.ts";
 
 const microtask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 

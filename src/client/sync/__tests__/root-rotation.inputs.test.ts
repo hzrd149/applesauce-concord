@@ -2,12 +2,12 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { PrivateKeySigner } from "applesauce-signers";
 import { Subject } from "rxjs";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { deriveConcordKeys } from "../../../helpers/keys.ts";
-import { rotationReads } from "../../__tests__/test-utils.ts";
-import type { EnvelopeChange } from "../../storage/envelopes/database.ts";
-import { RootRotation, rootRotationInputs, type RootRotationView } from "../root-rotation.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { deriveConcordKeys } from "@/helpers/keys.ts";
+import { rotationReads } from "@/client/__tests__/test-utils.ts";
+import type { EnvelopeChange } from "@/client/storage/envelopes/database.ts";
+import { RootRotation, rootRotationInputs, type RootRotationView } from "@/client/sync/root-rotation.ts";
 
 function sources() {
   const flags = { active: true, live: true, hydrated: true };

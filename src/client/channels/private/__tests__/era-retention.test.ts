@@ -1,8 +1,8 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { BehaviorSubject } from "rxjs";
-import type { CommunityState, JoinMaterial, VerifiedControlHead } from "../../../../types.ts";
-import { PrivateEraRetention } from "../era-retention.ts";
+import type { CommunityState, JoinMaterial, VerifiedControlHead } from "@/types.ts";
+import { PrivateEraRetention } from "@/client/channels/private/era-retention.ts";
 
 const id = "12".repeat(32);
 

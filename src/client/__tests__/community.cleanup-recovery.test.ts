@@ -5,17 +5,17 @@ import { EventStore } from "applesauce-core";
 import { filter, firstValueFrom, timeout } from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import { ConcordCommunity } from "../community.ts";
-import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
-import type { CleanupIntent } from "../storage/cleanup-coordinator.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { ConcordCommunity } from "@/client/community.ts";
+import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
+import type { CleanupIntent } from "@/client/storage/cleanup-coordinator.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
 import {
   accountCleanupJournalKey,
   accountCleanupRollbackKey,
   communityKeyValueKeys,
-} from "../storage/key-value/keys.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
+} from "@/client/storage/key-value/keys.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { settle } from "./settle.ts";
 import { fakeRelayPool } from "./test-utils.ts";
 

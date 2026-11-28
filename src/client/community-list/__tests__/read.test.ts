@@ -12,7 +12,7 @@ import type { RelayPool } from "applesauce-relay";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 
-import { readUserList } from "../read.ts";
+import { readUserList } from "@/client/community-list/read.ts";
 
 const KIND = 33302;
 

@@ -1,9 +1,9 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import type { Rumor } from "../../types.ts";
+import type { Rumor } from "@/types.ts";
 import { getEventHash } from "applesauce-core/helpers/event";
-import { EDIT_KIND, getEditTarget, getEditText, isValidEdit, newestValidEdit } from "../edit.ts";
+import { EDIT_KIND, getEditTarget, getEditText, isValidEdit, newestValidEdit } from "@/helpers/edit.ts";
 
 const ID = "a".repeat(64);
 

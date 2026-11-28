@@ -2,11 +2,11 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { spy } from "@std/testing/mock";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
-import { createLegacyCommunity, historicalBaseRotation } from "../../../helpers/__tests__/test-utils.ts";
-import { decodeWrap } from "../../../helpers/gift-wrap.ts";
-import { deriveConcordKeys, readRekey } from "../../../helpers/keys.ts";
-import { deferred } from "../../__tests__/test-utils.ts";
-import { RekeyDecryptionCache } from "../rekey-decryption.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "@/helpers/__tests__/test-utils.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { deriveConcordKeys, readRekey } from "@/helpers/keys.ts";
+import { deferred } from "@/client/__tests__/test-utils.ts";
+import { RekeyDecryptionCache } from "@/client/runtime/rekey-decryption.ts";
 
 function fixture(open: (peer: string, ciphertext: string) => Promise<string>, capacity?: number) {
   let account = "account-a";

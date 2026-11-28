@@ -5,17 +5,17 @@ import { describe, it } from "@std/testing/bdd";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { finalizeEvent, getEventHash } from "applesauce-core/helpers/event";
 import { getPublicKey } from "applesauce-core/helpers/keys";
-import { rewrapSeal } from "../../operations/gift-wrap.ts";
-import type { Rumor } from "../../types.ts";
+import { rewrapSeal } from "@/operations/gift-wrap.ts";
+import type { Rumor } from "@/types.ts";
 import {
   deleteSealedChannelMetadataV2,
   openChannelMetadataV2,
   parseChannelMetadataV2,
   sealChannelMetadataV2,
-} from "../channel-metadata-v2.ts";
-import { editionBinding, groupKey } from "../crypto.ts";
-import { readEditionWire64 } from "../edition-wire.ts";
-import { decodeWrap, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
+} from "@/helpers/channel-metadata-v2.ts";
+import { editionBinding, groupKey } from "@/helpers/crypto.ts";
+import { readEditionWire64 } from "@/helpers/edition-wire.ts";
+import { decodeWrap, PLAINTEXT_SEAL_KIND } from "@/helpers/gift-wrap.ts";
 
 const cid = new Uint8Array(32).fill(1);
 const actor = new Uint8Array(32).fill(2);

@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { CONTROL_KIND } from "../../helpers/control.ts";
-import { includeEdition, setDissolution } from "../control.ts";
+import { CONTROL_KIND } from "@/helpers/control.ts";
+import { includeEdition, setDissolution } from "@/operations/control.ts";
 
 const blank = (kind: number) => ({ kind, content: "", tags: [] as string[][], created_at: 0 });
 

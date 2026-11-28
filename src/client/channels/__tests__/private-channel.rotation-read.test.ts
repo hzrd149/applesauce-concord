@@ -4,12 +4,12 @@ import { EventStore } from "applesauce-core";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, from, NEVER } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import type { ChannelKey } from "../../../types.ts";
-import { testAuthority } from "../../__tests__/test-utils.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { ConcordPrivateChannel } from "../private-channel.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import type { ChannelKey } from "@/types.ts";
+import { testAuthority } from "@/client/__tests__/test-utils.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { ConcordPrivateChannel } from "@/client/channels/private-channel.ts";
 
 type RotationReads = {
   readRotation(): Promise<{ kind: string }>;

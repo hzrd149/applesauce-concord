@@ -2,26 +2,26 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { PERM, VSK } from "../../types.ts";
-import { EditionFactory } from "../../factories/control.ts";
-import { computeEditionHash } from "../editions.ts";
-import { channelKeyFor, createCommunity } from "../community.ts";
+import { PERM, VSK } from "@/types.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
+import { channelKeyFor, createCommunity } from "@/helpers/community.ts";
 import {
   activePause,
   CHANNEL_KEY_STRIPPED_FIELDS,
   CHANNEL_METADATA_FOLD_RULES,
   foldControl,
   hasGenesisAnchor,
-} from "../control.ts";
-import { banlistLocator, grantLocator, inviteLinksLocator, pinsLocator, signalLocator } from "../crypto.ts";
-import { resolveStanding } from "../permissions.ts";
+} from "@/helpers/control.ts";
+import { banlistLocator, grantLocator, inviteLinksLocator, pinsLocator, signalLocator } from "@/helpers/crypto.ts";
+import { resolveStanding } from "@/helpers/permissions.ts";
 
-import type { Role } from "../../types.ts";
+import type { Role } from "@/types.ts";
 import { decoded } from "./test-utils.ts";
 import { FakeTime } from "@std/testing/time";
 import { getPublicKey } from "applesauce-core/helpers/keys";
-import { buildWritersAppend } from "../writers.ts";
-import { CORD_ROUND_TRIP_SENTENCE } from "../../__tests__/cord-wire-fixtures.ts";
+import { buildWritersAppend } from "@/helpers/writers.ts";
+import { CORD_ROUND_TRIP_SENTENCE } from "@/__tests__/cord-wire-fixtures.ts";
 
 const OWNER = "ab".repeat(32);
 const newCommunity = () => createCommunity({ ownerPubkey: OWNER, name: "Test", description: "d", relays: ["wss://r"] });

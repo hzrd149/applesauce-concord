@@ -1,4 +1,4 @@
-import type { ConcordCommunityAdminOptions } from "../admin.ts";
+import type { ConcordCommunityAdminOptions } from "@/client/administration/admin.ts";
 
 /** A Control-edition fixture must fail if it reaches an unrelated effect. */
 export function unusedAdminEffects(): Pick<

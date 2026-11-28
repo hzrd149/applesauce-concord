@@ -1,9 +1,9 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { Subject } from "rxjs";
-import type { PlaneInfo } from "../../../helpers/keys.ts";
-import type { DecodedEvent } from "../../../types.ts";
-import { type ChannelAdmission, ChannelAdmissions } from "../channel-admissions.ts";
+import type { PlaneInfo } from "@/helpers/keys.ts";
+import type { DecodedEvent } from "@/types.ts";
+import { type ChannelAdmission, ChannelAdmissions } from "@/client/channels/channel-admissions.ts";
 
 const admission = (channelId: string): ChannelAdmission => ({
   channelId,

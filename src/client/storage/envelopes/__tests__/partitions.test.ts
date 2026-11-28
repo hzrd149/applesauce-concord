@@ -1,6 +1,11 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { channelPartition, CHANNELS_PARTITION, guestbookPartition, parsePartition } from "../partitions.ts";
+import {
+  channelPartition,
+  CHANNELS_PARTITION,
+  guestbookPartition,
+  parsePartition,
+} from "@/client/storage/envelopes/partitions.ts";
 
 it("keeps the persisted partition spellings", () => {
   expect(CHANNELS_PARTITION).toBe("channels");

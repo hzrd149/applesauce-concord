@@ -8,15 +8,15 @@ import type {
   Page,
   PageResult,
   PartitionLease,
-} from "../database.ts";
+} from "@/client/storage/envelopes/database.ts";
 import {
   EnvelopeConflictError,
   EnvelopePageBudgetError,
   StaleEnvelopeCursorError,
   StalePartitionLeaseError,
-} from "../database.ts";
-import { decodedFromEnvelope, sourceKey } from "../evidence.ts";
-import { ConcordEnvelopeStore } from "../store.ts";
+} from "@/client/storage/envelopes/database.ts";
+import { decodedFromEnvelope, sourceKey } from "@/client/storage/envelopes/evidence.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 
 /** Common trusted-input fixture. Signature verification is performed by ingress, not these adapters. */
 export function fixture(

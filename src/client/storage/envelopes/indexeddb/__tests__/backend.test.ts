@@ -2,8 +2,8 @@ import "fake-indexeddb/auto";
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
-import { schema, type Table } from "../../backend.ts";
-import { IndexedDBEnvelopeBackend } from "../backend.ts";
+import { schema, type Table } from "@/client/storage/envelopes/backend.ts";
+import { IndexedDBEnvelopeBackend } from "@/client/storage/envelopes/indexeddb/backend.ts";
 
 function requestValue<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {

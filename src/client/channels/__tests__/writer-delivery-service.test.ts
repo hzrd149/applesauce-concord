@@ -2,15 +2,15 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, Subject } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { logger } from "../../../logger.ts";
-import { type CommunityState, type ConcordSyncPhase, PERM } from "../../../types.ts";
-import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
-import { MaterialLedger } from "../../runtime/material-ledger.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import type { PrivateChannelMaterialStage } from "../private-channel-host.ts";
-import { WriterDeliveryService } from "../writer-delivery-service.ts";
-import { WriterWork } from "../writer-work.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { logger } from "@/logger.ts";
+import { type CommunityState, type ConcordSyncPhase, PERM } from "@/types.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import type { PrivateChannelMaterialStage } from "@/client/channels/private-channel-host.ts";
+import { WriterDeliveryService } from "@/client/channels/writer-delivery-service.ts";
+import { WriterWork } from "@/client/channels/writer-work.ts";
 
 const channelId = "12".repeat(32);
 const neverExpected = (): never => {

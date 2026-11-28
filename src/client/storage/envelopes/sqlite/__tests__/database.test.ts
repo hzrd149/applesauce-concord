@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { createSqliteEnvelopeDatabaseFactory } from "../database.ts";
+import { createSqliteEnvelopeDatabaseFactory } from "@/client/storage/envelopes/sqlite/database.ts";
 import { openSQLite } from "./driver.ts";
 
 it("SQLite factory lazily opens account/community databases and does not own their connections", async () => {

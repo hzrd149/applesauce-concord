@@ -1,14 +1,14 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { EMPTY } from "rxjs";
-import type { JoinMaterial } from "../../../types.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
-import { readEnvelopeSource } from "../../sync/history-evidence.ts";
-import { decodeReceivedWrap } from "../../sync/receive.ts";
-import { ChannelAccess } from "../channel-access.ts";
-import { WriterWriteRoute } from "../writer-write-route.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { envelopeFromDecoded } from "@/client/storage/envelopes/evidence.ts";
+import { readEnvelopeSource } from "@/client/sync/history-evidence.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
+import { ChannelAccess } from "@/client/channels/channel-access.ts";
+import { WriterWriteRoute } from "@/client/channels/writer-write-route.ts";
 import { channelId, chat, neverExpected, writerFixture } from "./writer-fixture.ts";
 
 async function fixture(material$?: Parameters<typeof writerFixture>[0]) {

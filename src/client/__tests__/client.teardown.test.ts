@@ -4,10 +4,10 @@ import { EventStore } from "applesauce-core";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { Subscription } from "rxjs";
 
-import type { CommunityState } from "../../types.ts";
-import { ConcordClient } from "../client.ts";
-import type { ConcordCommunity } from "../community.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
+import type { CommunityState } from "@/types.ts";
+import { ConcordClient } from "@/client/client.ts";
+import type { ConcordCommunity } from "@/client/community.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { settle } from "./settle.ts";
 import { fakeRelayPool } from "./test-utils.ts";
 

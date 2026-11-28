@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { mintInvite, revokeInvite } from "../invite-list.ts";
-import type { InviteListInvite } from "../../types.ts";
+import { mintInvite, revokeInvite } from "@/operations/invite-list.ts";
+import type { InviteListInvite } from "@/types.ts";
 
 const entry = (token: string): InviteListInvite => ({
   token,

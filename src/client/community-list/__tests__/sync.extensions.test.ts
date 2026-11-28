@@ -2,12 +2,12 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { ConcordCommunityListSync } from "../sync.ts";
-import { CommunityListFragments } from "../fragments.ts";
-import { type CommunityListFragment, decodeCommunityListFragment } from "../../../helpers/community-list-wire.ts";
-import { canonicalJson, type ParsedCommunityList } from "../../../helpers/community-list.ts";
-import type { CommunityListCommunity } from "../../../types.ts";
-import type { ConcordDiagnostic } from "../../runtime/diagnostics.ts";
+import { ConcordCommunityListSync } from "@/client/community-list/sync.ts";
+import { CommunityListFragments } from "@/client/community-list/fragments.ts";
+import { type CommunityListFragment, decodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import { canonicalJson, type ParsedCommunityList } from "@/helpers/community-list.ts";
+import type { CommunityListCommunity } from "@/types.ts";
+import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
 import { signFragment } from "./prefix.ts";
 
 function entry(index: number): CommunityListCommunity {

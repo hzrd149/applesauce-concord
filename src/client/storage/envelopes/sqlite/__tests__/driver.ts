@@ -1,4 +1,4 @@
-import type { ConcordSQLiteDatabase, ConcordSQLiteValue } from "../../../drafts/sqlite/store.ts";
+import type { ConcordSQLiteDatabase, ConcordSQLiteValue } from "@/client/storage/drafts/sqlite/store.ts";
 
 interface Statement {
   all(...params: ConcordSQLiteValue[]): Record<string, unknown>[];

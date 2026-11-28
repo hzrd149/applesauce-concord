@@ -2,15 +2,15 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
-import { controlSignerGroupKey } from "../crypto.ts";
-import { mergeCommunities, mergeCommunityTombstones, reviseSnapshot } from "../community-list.ts";
-import type { CommunityListCommunity, JoinMaterial } from "../../types.ts";
+import { controlSignerGroupKey } from "@/helpers/crypto.ts";
+import { mergeCommunities, mergeCommunityTombstones, reviseSnapshot } from "@/helpers/community-list.ts";
+import type { CommunityListCommunity, JoinMaterial } from "@/types.ts";
 import {
   decodeCommunityListFragment,
   decodeLegacyCommunityList,
   encodeCommunityListFragment,
   encodeCommunityListSnapshot,
-} from "../community-list-wire.ts";
+} from "@/helpers/community-list-wire.ts";
 
 const material: JoinMaterial = {
   community_id: "00".repeat(32),

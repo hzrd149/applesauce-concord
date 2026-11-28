@@ -1,15 +1,15 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import type { ConcordEnvelopeDatabase } from "../database.ts";
+import type { ConcordEnvelopeDatabase } from "@/client/storage/envelopes/database.ts";
 import {
   createEnvelopeDatabase,
   DEFAULT_RETENTION_POLICY,
   EnvelopeDatabaseBase,
   type RetentionPolicy,
-} from "../implementation.ts";
-import { createIndexedDBEnvelopeDatabaseFactory } from "../indexeddb/database.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../memory/database.ts";
-import { createSqliteEnvelopeDatabaseFactory } from "../sqlite/database.ts";
+} from "@/client/storage/envelopes/implementation.ts";
+import { createIndexedDBEnvelopeDatabaseFactory } from "@/client/storage/envelopes/indexeddb/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { createSqliteEnvelopeDatabaseFactory } from "@/client/storage/envelopes/sqlite/database.ts";
 import { fixture } from "./conformance.ts";
 import { naiveBackendFactory } from "./naive-backend.ts";
 

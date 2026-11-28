@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import type { JoinMaterial } from "../../../types.ts";
-import { acceptedPredecessor } from "../capabilities.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { acceptedPredecessor } from "@/client/sync/capabilities.ts";
 
 const material: JoinMaterial = {
   name: "Sparse accepted epochs",

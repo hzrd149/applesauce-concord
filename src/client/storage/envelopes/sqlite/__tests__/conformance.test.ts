@@ -1,6 +1,6 @@
-import { envelopeDatabaseConformance } from "../../__tests__/conformance.ts";
-import type { ConcordEnvelopeDatabaseFactory } from "../../database.ts";
-import { SqliteEnvelopeDatabase } from "../database.ts";
+import { envelopeDatabaseConformance } from "@/client/storage/envelopes/__tests__/conformance.ts";
+import type { ConcordEnvelopeDatabaseFactory } from "@/client/storage/envelopes/database.ts";
+import { SqliteEnvelopeDatabase } from "@/client/storage/envelopes/sqlite/database.ts";
 import { openSQLite } from "./driver.ts";
 
 envelopeDatabaseConformance("SQLite", (): ConcordEnvelopeDatabaseFactory => {

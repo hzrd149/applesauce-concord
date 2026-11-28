@@ -1,13 +1,13 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import type { WritersEdition, WritersLedgerState } from "../../../helpers/writers.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import type { WritersEdition, WritersLedgerState } from "@/helpers/writers.ts";
 import {
   type ChannelChatJudgment,
   judgeChannelChat,
   type OpenChannelChat,
   writerTakeBackFrom,
-} from "../writer-chat.ts";
+} from "@/client/channels/writer-chat.ts";
 
 const owner = "01".repeat(32);
 const author = "02".repeat(32);

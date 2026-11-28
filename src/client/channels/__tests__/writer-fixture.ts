@@ -1,21 +1,21 @@
 // Shared fixture for the community writer parts' unit tests.
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { type ConcordKeys, deriveConcordKeys } from "../../../helpers/keys.ts";
-import { type CommunityState, type JoinMaterial, PERM } from "../../../types.ts";
-import { testRuntime } from "../../__tests__/test-utils.ts";
-import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
-import type { CommunityRuntime } from "../../runtime/community-runtime.ts";
-import type { ConcordEnvelopeDatabase } from "../../storage/envelopes/database.ts";
-import { type ValueStream, valueStream } from "../../runtime/value-stream.ts";
-import { MembershipProjections } from "../../state/membership-projections.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { WriterCapabilityStore } from "../writer-capabilities.ts";
-import { WriterPolicy } from "../writer-policy.ts";
-import { ChannelAccessEvidence, WriterSnapshots } from "../writer-snapshot.ts";
-import { WriterWork } from "../writer-work.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { type ConcordKeys, deriveConcordKeys } from "@/helpers/keys.ts";
+import { type CommunityState, type JoinMaterial, PERM } from "@/types.ts";
+import { testRuntime } from "@/client/__tests__/test-utils.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import type { CommunityRuntime } from "@/client/runtime/community-runtime.ts";
+import type { ConcordEnvelopeDatabase } from "@/client/storage/envelopes/database.ts";
+import { type ValueStream, valueStream } from "@/client/runtime/value-stream.ts";
+import { MembershipProjections } from "@/client/state/membership-projections.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { WriterCapabilityStore } from "@/client/channels/writer-capabilities.ts";
+import { WriterPolicy } from "@/client/channels/writer-policy.ts";
+import { ChannelAccessEvidence, WriterSnapshots } from "@/client/channels/writer-snapshot.ts";
+import { WriterWork } from "@/client/channels/writer-work.ts";
 
 export const channelId: string = "12".repeat(32);
 export const chat: { kind: number; content: string; tags: string[][]; created_at: number } = {

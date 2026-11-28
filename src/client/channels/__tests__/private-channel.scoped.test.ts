@@ -7,17 +7,17 @@ import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { BehaviorSubject, EMPTY, filter, firstValueFrom, from, NEVER, of, Subject, timeout } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { buildChannelRekey, deriveChannelKeys } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import type { ChannelKey } from "../../../types.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { ConcordPrivateChannel, type PrivateChannelRemoval } from "../private-channel.ts";
-import { ChannelAccess } from "../channel-access.ts";
-import type { ChannelChatJudgment } from "../writer-chat.ts";
-import { testAuthority } from "../../__tests__/test-utils.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { buildChannelRekey, deriveChannelKeys } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import type { ChannelKey } from "@/types.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { ConcordPrivateChannel, type PrivateChannelRemoval } from "@/client/channels/private-channel.ts";
+import { ChannelAccess } from "@/client/channels/channel-access.ts";
+import type { ChannelChatJudgment } from "@/client/channels/writer-chat.ts";
+import { testAuthority } from "@/client/__tests__/test-utils.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

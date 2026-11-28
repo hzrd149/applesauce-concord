@@ -5,8 +5,8 @@ import { EventStore } from "applesauce-core";
 import { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { from, lastValueFrom, of } from "rxjs";
-import { ConcordClient } from "../client.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
+import { ConcordClient } from "@/client/client.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { fakeRelayPool } from "./test-utils.ts";
 
 it("client creates isolated infrastructure with only a signer and closes its pool on disposal", () => {

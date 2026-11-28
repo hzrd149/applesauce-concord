@@ -9,16 +9,16 @@ import { PrivateKeySigner } from "applesauce-signers";
 import type { Debugger } from "applesauce-core";
 import { getEventHash } from "applesauce-core/helpers/event";
 
-import { pinsLocator } from "../../../helpers/crypto.ts";
-import { createPinProof, encodePinList, type PinEntry } from "../../../helpers/pins.ts";
-import { sealRumor } from "../../../operations/gift-wrap.ts";
-import { VSK } from "../../../types.ts";
-import { DiagnosticsSink } from "../../runtime/diagnostics.ts";
-import { DutyScope } from "../../runtime/lifecycle.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import type { ChannelSourceRetirement } from "../../sync/channel-retirement.ts";
-import { ManualClock } from "../../__tests__/test-utils.ts";
-import { CommunityPins } from "../pins.ts";
+import { pinsLocator } from "@/helpers/crypto.ts";
+import { createPinProof, encodePinList, type PinEntry } from "@/helpers/pins.ts";
+import { sealRumor } from "@/operations/gift-wrap.ts";
+import { VSK } from "@/types.ts";
+import { DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
+import { DutyScope } from "@/client/runtime/lifecycle.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import type { ChannelSourceRetirement } from "@/client/sync/channel-retirement.ts";
+import { ManualClock } from "@/client/__tests__/test-utils.ts";
+import { CommunityPins } from "@/client/pins/pins.ts";
 
 const COMMUNITY = "cd".repeat(32);
 const CHANNEL = "ab".repeat(32);

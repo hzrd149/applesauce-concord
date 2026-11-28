@@ -6,15 +6,15 @@ import type { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import "applesauce-common/casts";
-import "../../../casts/index.ts";
+import "@/casts/index.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
-import { type ConcordInviteLink, ConcordInviteManager } from "../invite-manager.ts";
-import { buildInviteLink, newInviteToken } from "../../../helpers/invite-bundle.ts";
-import { INVITE_LIST_KIND } from "../../../helpers/invite-list.ts";
-import { fakeRelayPool } from "../../__tests__/test-utils.ts";
+import { type ConcordInviteLink, ConcordInviteManager } from "@/client/invites/invite-manager.ts";
+import { buildInviteLink, newInviteToken } from "@/helpers/invite-bundle.ts";
+import { INVITE_LIST_KIND } from "@/helpers/invite-list.ts";
+import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 
-import { settle } from "../../__tests__/settle.ts";
+import { settle } from "@/client/__tests__/settle.ts";
 
 function link(): ConcordInviteLink {
   const linkSk = generateSecretKey();

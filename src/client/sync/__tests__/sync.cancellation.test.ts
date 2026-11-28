@@ -6,14 +6,14 @@ import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, Observable, type Subscriber } from "rxjs";
 
-import { createCommunity } from "../../../helpers/community.ts";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { channelEpochOf, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { trackedAbort } from "../../__tests__/abort-tracking.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { syncAuthors, type SyncContext } from "../sync.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { channelEpochOf, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { trackedAbort } from "@/client/__tests__/abort-tracking.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { syncAuthors, type SyncContext } from "@/client/sync/sync.ts";
 
 async function fixture() {
   let open = 0;

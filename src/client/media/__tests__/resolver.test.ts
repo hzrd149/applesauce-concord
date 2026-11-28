@@ -1,16 +1,20 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
-import { normalizeMediaAttachment } from "../../../helpers/media.ts";
-import type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "../../storage/media/store.ts";
+import { normalizeMediaAttachment } from "@/helpers/media.ts";
+import type {
+  ConcordMediaPartition,
+  ConcordMediaStore,
+  ConcordMediaStoreFactory,
+} from "@/client/storage/media/store.ts";
 import {
   ConcordMediaResolver,
   DEFAULT_MEDIA_MAX_BYTES,
   DEFAULT_MEDIA_TIMEOUT_MS,
   MediaInFlight,
   mediaLoadBounds,
-} from "../resolver.ts";
-import type { ConcordMediaResult, ConcordMediaTransport } from "../types.ts";
+} from "@/client/media/resolver.ts";
+import type { ConcordMediaResult, ConcordMediaTransport } from "@/client/media/types.ts";
 
 const partition = { kind: "community" } as const;
 const privatePartition = { kind: "private-channel", channelId: "private" } as const;

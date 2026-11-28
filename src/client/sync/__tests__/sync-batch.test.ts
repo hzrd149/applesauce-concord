@@ -5,13 +5,13 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
 import { EMPTY, Observable } from "rxjs";
 
-import { createCommunity } from "../../../helpers/community.ts";
-import { deriveConcordKeys } from "../../../helpers/keys.ts";
-import { trackedAbort } from "../../__tests__/abort-tracking.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { SyncScheduler } from "../scheduler.ts";
-import { syncAuthorBatch } from "../sync-batch.ts";
-import { streamAuthorBatch } from "../sync-stream.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { deriveConcordKeys } from "@/helpers/keys.ts";
+import { trackedAbort } from "@/client/__tests__/abort-tracking.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { SyncScheduler } from "@/client/sync/scheduler.ts";
+import { syncAuthorBatch } from "@/client/sync/sync-batch.ts";
+import { streamAuthorBatch } from "@/client/sync/sync-stream.ts";
 
 /** Record intervals this library's sync code arms; transport dependencies may keep their own. */
 function watchIntervals(): { owned: () => number; restore: () => void } {

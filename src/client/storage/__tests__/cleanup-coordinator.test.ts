@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
-import { deferred } from "../../__tests__/test-utils.ts";
+import { deferred } from "@/client/__tests__/test-utils.ts";
 import {
   AccountCleanupCoordinator,
   type AccountCleanupOptions,
@@ -8,11 +8,11 @@ import {
   type CleanupIntent,
   type CleanupRequest,
   envelopeCleanupDatabase,
-} from "../cleanup-coordinator.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../envelopes/memory/database.ts";
-import { accountCleanupJournalKey } from "../key-value/keys.ts";
-import type { ConcordStorage } from "../key-value/storage.ts";
-import { createMemoryMediaStoreFactory } from "../media/memory.ts";
+} from "@/client/storage/cleanup-coordinator.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { accountCleanupJournalKey } from "@/client/storage/key-value/keys.ts";
+import type { ConcordStorage } from "@/client/storage/key-value/storage.ts";
+import { createMemoryMediaStoreFactory } from "@/client/storage/media/memory.ts";
 
 function fixture() {
   const records = new Map<string, string>();

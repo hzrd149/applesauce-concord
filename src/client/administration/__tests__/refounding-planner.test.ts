@@ -2,11 +2,16 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
-import type { RefoundingPlan } from "../../../helpers/keys.ts";
-import { deriveConcordKeys } from "../../../helpers/keys.ts";
-import type { CommunityState, JoinMaterial } from "../../../types.ts";
-import { RefoundingPlanner, sameCoordinate, sameMaterial, stateIdentity } from "../refounding-planner.ts";
-import type { PendingRefoundingRecord } from "../refounding.ts";
+import type { RefoundingPlan } from "@/helpers/keys.ts";
+import { deriveConcordKeys } from "@/helpers/keys.ts";
+import type { CommunityState, JoinMaterial } from "@/types.ts";
+import {
+  RefoundingPlanner,
+  sameCoordinate,
+  sameMaterial,
+  stateIdentity,
+} from "@/client/administration/refounding-planner.ts";
+import type { PendingRefoundingRecord } from "@/client/administration/refounding.ts";
 
 const member = () => getPublicKey(generateSecretKey());
 

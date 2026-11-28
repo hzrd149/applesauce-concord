@@ -6,7 +6,7 @@ import {
   MediaAttachmentError,
   parseImeta,
   UnsupportedMediaAttachmentAlgorithmError,
-} from "../imeta.ts";
+} from "@/helpers/imeta.ts";
 
 const url = "https://x/1";
 const key = "A".repeat(64);

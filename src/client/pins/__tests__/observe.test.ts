@@ -5,16 +5,10 @@ import { RumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject } from "rxjs";
-import { EDIT_KIND } from "../../../helpers/edit.ts";
-import {
-  createPinProof,
-  type PinEntry,
-  type PinListRead,
-  type VerifiedPin,
-  verifyPinEntry,
-} from "../../../helpers/pins.ts";
-import { sealRumor } from "../../../operations/gift-wrap.ts";
-import { ConcordPinsModel, observePins } from "../observe.ts";
+import { EDIT_KIND } from "@/helpers/edit.ts";
+import { createPinProof, type PinEntry, type PinListRead, type VerifiedPin, verifyPinEntry } from "@/helpers/pins.ts";
+import { sealRumor } from "@/operations/gift-wrap.ts";
+import { ConcordPinsModel, observePins } from "@/client/pins/observe.ts";
 
 const channel = "ab".repeat(32);
 const key = new Uint8Array(32).fill(2);

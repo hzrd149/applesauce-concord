@@ -1,7 +1,11 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
-import type { ChannelKey } from "../../../../types.ts";
-import { PrivateChannelKeyCell, PrivateChannelLifecycle, PrivateChannelState } from "../state.ts";
+import type { ChannelKey } from "@/types.ts";
+import {
+  PrivateChannelKeyCell,
+  PrivateChannelLifecycle,
+  PrivateChannelState,
+} from "@/client/channels/private/state.ts";
 
 const key: ChannelKey = { id: "08".repeat(32), key: "09".repeat(32), epoch: 2, name: "Private" };
 

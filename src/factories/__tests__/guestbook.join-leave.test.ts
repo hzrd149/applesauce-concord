@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { JOIN_LEAVE_KIND } from "../../helpers/guestbook.ts";
-import { JoinLeaveFactory } from "../guestbook.ts";
+import { JOIN_LEAVE_KIND } from "@/helpers/guestbook.ts";
+import { JoinLeaveFactory } from "@/factories/guestbook.ts";
 
 describe("JoinLeaveFactory", () => {
   it("builds join with invite attribution and leave", async () => {

@@ -13,8 +13,8 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import type { Relay, RelayAuthContext, RelayPool, RelayStatus } from "applesauce-relay";
-import type { GroupKey } from "../../../helpers/crypto.ts";
-import { connectedRelays$, createUserAuthHandler, lookupRelayStatus, StreamSigners } from "../auth.ts";
+import type { GroupKey } from "@/helpers/crypto.ts";
+import { connectedRelays$, createUserAuthHandler, lookupRelayStatus, StreamSigners } from "@/client/runtime/auth.ts";
 
 // ---- fixtures ---------------------------------------------------------------
 

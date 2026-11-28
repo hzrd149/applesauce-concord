@@ -5,12 +5,16 @@ import {
   type CleanupIntent,
   type CleanupRequest,
   createAccountCleanup,
-} from "../cleanup-coordinator.ts";
-import { CleanupRollbackJournal } from "../cleanup-rollback.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../envelopes/memory/database.ts";
-import { accountCleanupJournalKey, accountCleanupRollbackKey, communityKeyValueKeys } from "../key-value/keys.ts";
-import type { NormalizedConcordStorage } from "../key-value/storage.ts";
-import { WriterBackstopAttempts } from "../key-value/writer-backstop-attempts.ts";
+} from "@/client/storage/cleanup-coordinator.ts";
+import { CleanupRollbackJournal } from "@/client/storage/cleanup-rollback.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import {
+  accountCleanupJournalKey,
+  accountCleanupRollbackKey,
+  communityKeyValueKeys,
+} from "@/client/storage/key-value/keys.ts";
+import type { NormalizedConcordStorage } from "@/client/storage/key-value/storage.ts";
+import { WriterBackstopAttempts } from "@/client/storage/key-value/writer-backstop-attempts.ts";
 
 const account = "alice";
 const communityId = "community";

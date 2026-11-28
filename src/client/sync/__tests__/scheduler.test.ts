@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { SyncScheduler } from "../scheduler.ts";
+import { SyncScheduler } from "@/client/sync/scheduler.ts";
 
 function gate() {
   let resolve!: () => void;

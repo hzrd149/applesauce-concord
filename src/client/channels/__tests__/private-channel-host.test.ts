@@ -1,31 +1,25 @@
-import { waitFor } from "../../__tests__/settle.ts";
-import { testRuntime } from "../../__tests__/test-utils.ts";
+import { waitFor } from "@/client/__tests__/settle.ts";
+import { testRuntime } from "@/client/__tests__/test-utils.ts";
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { EventStore } from "applesauce-core";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject, EMPTY, of } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { convertPrivateChannelMaterial } from "../../../helpers/keys.ts";
-import { logger } from "../../../logger.ts";
-import type {
-  ChannelKey,
-  CommunityState,
-  ConcordSyncPhase,
-  JoinMaterial,
-  VerifiedControlHead,
-} from "../../../types.ts";
-import { MaterialLedger } from "../../runtime/material-ledger.ts";
-import { asValueStream } from "../../runtime/value-stream.ts";
-import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "../../storage/cleanup-coordinator.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { PrivateWriteProofIndex } from "../../storage/key-value/private-write-proofs.ts";
-import { ChannelAccess } from "../channel-access.ts";
-import { ChannelEphemerals } from "../ephemerals.ts";
-import { PrivateChannelHost, type PrivateChannelMaterialStage } from "../private-channel-host.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { convertPrivateChannelMaterial } from "@/helpers/keys.ts";
+import { logger } from "@/logger.ts";
+import type { ChannelKey, CommunityState, ConcordSyncPhase, JoinMaterial, VerifiedControlHead } from "@/types.ts";
+import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
+import { asValueStream } from "@/client/runtime/value-stream.ts";
+import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "@/client/storage/cleanup-coordinator.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { PrivateWriteProofIndex } from "@/client/storage/key-value/private-write-proofs.ts";
+import { ChannelAccess } from "@/client/channels/channel-access.ts";
+import { ChannelEphemerals } from "@/client/channels/ephemerals.ts";
+import { PrivateChannelHost, type PrivateChannelMaterialStage } from "@/client/channels/private-channel-host.ts";
 
 const key: ChannelKey = { id: "12".repeat(32), key: "34".repeat(32), epoch: 1, name: "Private" };
 const name = `channel:${key.id}`;

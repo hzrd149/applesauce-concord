@@ -3,14 +3,18 @@ import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import { spy } from "@std/testing/mock";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { COMMUNITY_LIST_EVENT_MAX_BYTES, CommunityListUnknownError, ConcordCommunityListSync } from "../sync.ts";
-import { canonicalJson, isCommunityLive } from "../../../helpers/community-list.ts";
+import {
+  COMMUNITY_LIST_EVENT_MAX_BYTES,
+  CommunityListUnknownError,
+  ConcordCommunityListSync,
+} from "@/client/community-list/sync.ts";
+import { canonicalJson, isCommunityLive } from "@/helpers/community-list.ts";
 import { cyclicVault, recordRepack, restartedSync, signFragment, winners } from "./prefix.ts";
-import { CommunityListFragments } from "../fragments.ts";
-import { type CommunityListFragment, encodeCommunityListFragment } from "../../../helpers/community-list-wire.ts";
-import type { CommunityListCommunity } from "../../../types.ts";
-import type { ConcordDiagnostic } from "../../runtime/diagnostics.ts";
-import { deferred, Gate, gatedSigner } from "../../__tests__/test-utils.ts";
+import { CommunityListFragments } from "@/client/community-list/fragments.ts";
+import { type CommunityListFragment, encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import type { CommunityListCommunity } from "@/types.ts";
+import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
+import { deferred, Gate, gatedSigner } from "@/client/__tests__/test-utils.ts";
 
 function entry(index: number): CommunityListCommunity {
   const id = index.toString(16).padStart(64, "0");

@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { compareKey, type Key } from "../../backend.ts";
-import { decodeKey, encodeKey, prefixEnd } from "../keys.ts";
+import { compareKey, type Key } from "@/client/storage/envelopes/backend.ts";
+import { decodeKey, encodeKey, prefixEnd } from "@/client/storage/envelopes/sqlite/keys.ts";
 
 function compareBytes(a: Uint8Array, b: Uint8Array): number {
   for (let i = 0; i < Math.min(a.length, b.length); i++) {

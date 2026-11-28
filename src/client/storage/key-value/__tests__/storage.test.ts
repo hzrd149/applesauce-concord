@@ -6,11 +6,11 @@ import { expect } from "@std/expect";
 
 import type { ISigner } from "applesauce-signers";
 
-import { type ConcordStorage, normalizeStorage } from "../storage.ts";
-import { memoryStorage } from "../memory.ts";
-import { defaultStorage } from "../local-storage.ts";
-import { PendingRefoundingStore } from "../../../administration/pending-refounding-store.ts";
-import { CommunityListFragmentStore } from "../../../community-list/store.ts";
+import { type ConcordStorage, normalizeStorage } from "@/client/storage/key-value/storage.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { defaultStorage } from "@/client/storage/key-value/local-storage.ts";
+import { PendingRefoundingStore } from "@/client/administration/pending-refounding-store.ts";
+import { CommunityListFragmentStore } from "@/client/community-list/store.ts";
 
 /** A Map-backed store with keyv/idb-keyval semantics: `undefined` for a missing key, non-void write results. */
 function undefinedStore(): ConcordStorage & { map: Map<string, string> } {

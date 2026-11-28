@@ -6,15 +6,15 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { createLegacyCommunity, genesisControlWraps } from "../../../helpers/__tests__/test-utils.ts";
-import { buildInviteBundle } from "../../../helpers/invite-bundle.ts";
+import { createLegacyCommunity, genesisControlWraps } from "@/helpers/__tests__/test-utils.ts";
+import { buildInviteBundle } from "@/helpers/invite-bundle.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   type CommunityListFragment,
   encodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
-import { liveCommunities, mergeCommunities, mergeCommunityTombstones } from "../../../helpers/community-list.ts";
-import type { CommunityListCommunity, CommunityTombstone, InviteBundle, JoinMaterial } from "../../../types.ts";
+} from "@/helpers/community-list-wire.ts";
+import { liveCommunities, mergeCommunities, mergeCommunityTombstones } from "@/helpers/community-list.ts";
+import type { CommunityListCommunity, CommunityTombstone, InviteBundle, JoinMaterial } from "@/types.ts";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Seeded randomness
@@ -1547,7 +1547,7 @@ export function formatModelFailure(
 ): string {
   const lines = [
     `Community List model failure (D-31), seed ${run.seed}`,
-    `Replay: set the replay constant in e2e/community-list-sync.model.test.ts to ${run.seed}`,
+    `Replay: set the replay constant in e2e/community-list/sync.model.test.ts to ${run.seed}`,
     `flags: autoSave=${run.autoSave} autoUnlock=${run.autoUnlock}`,
     `template: ${run.template ?? "(none)"}`,
     `initial: fragments=${run.initial.fragments} remoteMembers=[${run.initial.remoteMembers.join(", ")}] ` +

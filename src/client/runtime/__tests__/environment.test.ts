@@ -5,13 +5,13 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { firstValueFrom, Observable, Subject } from "rxjs";
 
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { STOCK_RELAYS } from "../../../helpers/invite-bundle.ts";
-import type { JoinMaterial } from "../../../types.ts";
-import { fakeRelayPool } from "../../__tests__/test-utils.ts";
-import { ConcordCommunity } from "../../community.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { resolveCommunityEnvironment } from "../environment.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { STOCK_RELAYS } from "@/helpers/invite-bundle.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
+import { ConcordCommunity } from "@/client/community.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { resolveCommunityEnvironment } from "@/client/runtime/environment.ts";
 
 /** A source that counts its active subscribers. */
 function countingSource(): { source: Observable<string[]>; next(relays: string[]): void; count(): number } {

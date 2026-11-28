@@ -20,23 +20,23 @@ import {
   throwError,
   timeout,
 } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { decodeWrap } from "../../../helpers/gift-wrap.ts";
-import { buildChannelRekey, controlPairScope, deriveChannelKeys } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../../types.ts";
-import { ConcordPrivateChannel, type PrivateChannelRemoval } from "../private-channel.ts";
-import { type ChannelSyncRead, syncChannelHistory, syncChannelMessages } from "../../sync/channel-sync.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { SyncStreamError } from "../../sync/sync-stream.ts";
-import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { envelopeFromDecoded, sourceKey } from "../../storage/envelopes/evidence.ts";
-import { projectSources } from "../channel-visibility.ts";
-import { controlKeyFor } from "../../../helpers/crypto.ts";
-import type { PlaneInfo } from "../../../helpers/keys.ts";
-import { testAuthority } from "../../__tests__/test-utils.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { buildChannelRekey, controlPairScope, deriveChannelKeys } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import type { ChannelKey, DecodedEvent, JoinMaterial } from "@/types.ts";
+import { ConcordPrivateChannel, type PrivateChannelRemoval } from "@/client/channels/private-channel.ts";
+import { type ChannelSyncRead, syncChannelHistory, syncChannelMessages } from "@/client/sync/channel-sync.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { SyncStreamError } from "@/client/sync/sync-stream.ts";
+import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { envelopeFromDecoded, sourceKey } from "@/client/storage/envelopes/evidence.ts";
+import { projectSources } from "@/client/channels/channel-visibility.ts";
+import { controlKeyFor } from "@/helpers/crypto.ts";
+import type { PlaneInfo } from "@/helpers/keys.ts";
+import { testAuthority } from "@/client/__tests__/test-utils.ts";
 
 function gate() {
   let resolve!: () => void;

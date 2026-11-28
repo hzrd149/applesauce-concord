@@ -1,14 +1,14 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import type { PlaneInfo } from "../../../helpers/keys.ts";
-import { fixture } from "../../storage/envelopes/__tests__/conformance.ts";
-import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
+import type { PlaneInfo } from "@/helpers/keys.ts";
+import { fixture } from "@/client/storage/envelopes/__tests__/conformance.ts";
+import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import {
   type ChannelSourceRetirement,
   ChannelSourceRetirements,
   retirePublicChannelWraps,
-} from "../channel-retirement.ts";
+} from "@/client/sync/channel-retirement.ts";
 
 it("retires hidden channel wraps through bounded pages while preserving alternate exact sources", async () => {
   const db = new MemoryEnvelopeDatabase();

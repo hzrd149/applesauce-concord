@@ -2,8 +2,8 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, resolvesNext, spy } from "@std/testing/mock";
 import { firstValueFrom, take, toArray } from "rxjs";
-import { RotationCoordinator, type RotationOutcome } from "../rotation.ts";
-import type { RotationDiagnostic } from "../../runtime/rotation-diagnostic.ts";
+import { RotationCoordinator, type RotationOutcome } from "@/client/administration/rotation.ts";
+import type { RotationDiagnostic } from "@/client/runtime/rotation-diagnostic.ts";
 
 type Next = { key: Uint8Array };
 

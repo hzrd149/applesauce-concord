@@ -2,16 +2,16 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
-import { createCommunity } from "../community.ts";
-import { foldControl } from "../control.ts";
-import { type ConcordKeys, deriveConcordKeys, wrapForTarget, type WrapTarget } from "../keys.ts";
-import { decodeWrap } from "../gift-wrap.ts";
-import { EDIT_KIND } from "../edit.ts";
-import { WEBXDC_KIND } from "../webxdc.ts";
-import { TYPING_KIND } from "../typing.ts";
-import { VOICE_PRESENCE_KIND } from "../voice.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { type ConcordKeys, deriveConcordKeys, wrapForTarget, type WrapTarget } from "@/helpers/keys.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { EDIT_KIND } from "@/helpers/edit.ts";
+import { WEBXDC_KIND } from "@/helpers/webxdc.ts";
+import { TYPING_KIND } from "@/helpers/typing.ts";
+import { VOICE_PRESENCE_KIND } from "@/helpers/voice.ts";
 import { decoded } from "./test-utils.ts";
-import { createReceiveDecoder } from "../../client/sync/receive.ts";
+import { createReceiveDecoder } from "@/client/sync/receive.ts";
 import { FakeTime } from "@std/testing/time";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { BehaviorSubject, of } from "rxjs";
@@ -21,8 +21,8 @@ import {
   rumorExpiration,
   stampMessageExpiration,
   TIMER_NOTICE_KIND,
-} from "../expiration.ts";
-import { chatTimeline } from "../../client/channels/timeline.ts";
+} from "@/helpers/expiration.ts";
+import { chatTimeline } from "@/client/channels/timeline.ts";
 
 function rumor(kind = 9, expires = 2): Rumor {
   const event = {

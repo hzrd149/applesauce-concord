@@ -6,14 +6,14 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { setHiddenContentCache } from "applesauce-core/helpers";
 import { PrivateKeySigner } from "applesauce-signers";
-import { createCommunity } from "../../helpers/community.ts";
-import { ENCRYPTED_SEAL_KIND, getSealRumor, getWrapSeal, PLAINTEXT_SEAL_KIND } from "../../helpers/gift-wrap.ts";
-import { decryptBundle, encryptBundle } from "../../helpers/invite-bundle.ts";
-import type { Rumor } from "../../types.ts";
-import { rewrapSeal, sealRumor, wrapSeal } from "../gift-wrap.ts";
-import { wrapDirectInvite } from "../direct-invite.ts";
-import { modifyCommunityList } from "../community-list.ts";
-import { modifyInviteList } from "../invite-list.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { ENCRYPTED_SEAL_KIND, getSealRumor, getWrapSeal, PLAINTEXT_SEAL_KIND } from "@/helpers/gift-wrap.ts";
+import { decryptBundle, encryptBundle } from "@/helpers/invite-bundle.ts";
+import type { Rumor } from "@/types.ts";
+import { rewrapSeal, sealRumor, wrapSeal } from "@/operations/gift-wrap.ts";
+import { wrapDirectInvite } from "@/operations/direct-invite.ts";
+import { modifyCommunityList } from "@/operations/community-list.ts";
+import { modifyInviteList } from "@/operations/invite-list.ts";
 
 const bytes = (value: string) => new TextEncoder().encode(value).length;
 // Use astral Unicode so a UTF-16 length check would admit the invalid boundary.
@@ -121,8 +121,8 @@ it("caps encrypted invite bundle plaintext on write and read", async () => {
   const signer = new PrivateKeySigner(generateSecretKey());
   const { material } = await createCommunity({ ownerPubkey: await signer.getPublicKey(), name: "test", relays: [] });
   const token = generateSecretKey().slice(0, 16);
-  const { buildInviteBundle } = await import("../../helpers/invite-bundle.ts");
-  const { inviteBundleKey } = await import("../../helpers/crypto.ts");
+  const { buildInviteBundle } = await import("@/helpers/invite-bundle.ts");
+  const { inviteBundleKey } = await import("@/helpers/crypto.ts");
   const base = buildInviteBundle(material);
   for (const size of [65535, 65536]) {
     const bundle = { ...base, relays: [""] };

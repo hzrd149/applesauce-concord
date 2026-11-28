@@ -3,12 +3,12 @@ import { expect } from "@std/expect";
 import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
-import { assertEnvelopeCap } from "../caps.ts";
+import { assertEnvelopeCap } from "@/helpers/caps.ts";
 import { blankEventTemplate } from "applesauce-core/factories";
 
-import type { RumorTemplate } from "../../types.ts";
-import { epochKeyCommitment, grantLocator } from "../crypto.ts";
-import { includeRekeyChunk } from "../../operations/rekey.ts";
+import type { RumorTemplate } from "@/types.ts";
+import { epochKeyCommitment, grantLocator } from "@/helpers/crypto.ts";
+import { includeRekeyChunk } from "@/operations/rekey.ts";
 import {
   buildRekeyRumors,
   checkContinuity,
@@ -22,7 +22,7 @@ import {
   type RekeyRotation,
   rekeyScopeId,
   shouldAdoptRotation,
-} from "../rekey.ts";
+} from "@/helpers/rekey.ts";
 import { decoded } from "./test-utils.ts";
 
 describe("rekey codec", () => {

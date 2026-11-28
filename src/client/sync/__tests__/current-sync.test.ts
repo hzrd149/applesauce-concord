@@ -6,14 +6,14 @@ import type { Filter } from "applesauce-core/helpers/filter";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject, EMPTY, filter, firstValueFrom, from, Observable, Subject, timeout } from "rxjs";
-import { createLegacyCommunity, decoded, historicalBaseRotation } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import type { ConcordPlaneSyncCoverage, JoinMaterial } from "../../../types.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import { type CurrentRoutes, CurrentSync } from "../current-sync.ts";
+import { createLegacyCommunity, decoded, historicalBaseRotation } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import type { ConcordPlaneSyncCoverage, JoinMaterial } from "@/types.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import { type CurrentRoutes, CurrentSync } from "@/client/sync/current-sync.ts";
 
 it("exposes healthy current data and follows owner proof while slow and silent peers remain unsettled", async () => {
   const signer = new PrivateKeySigner(new Uint8Array(32).fill(8));

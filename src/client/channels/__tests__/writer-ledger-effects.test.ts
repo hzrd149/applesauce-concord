@@ -3,24 +3,19 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
-import type { ChannelDeliveryAuthority } from "../../../helpers/channel-access.ts";
-import { controlGroupKey } from "../../../helpers/crypto.ts";
-import { decodeWrap } from "../../../helpers/gift-wrap.ts";
-import {
-  buildWritersAppend,
-  foldWritersLedger,
-  parseWritersEdition,
-  type WritersEdition,
-} from "../../../helpers/writers.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import { openChannelAccess } from "../access-delivery.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { WriterDeliveryCollector } from "../writer-delivery.ts";
+import type { ChannelDeliveryAuthority } from "@/helpers/channel-access.ts";
+import { controlGroupKey } from "@/helpers/crypto.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { buildWritersAppend, foldWritersLedger, parseWritersEdition, type WritersEdition } from "@/helpers/writers.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { openChannelAccess } from "@/client/channels/access-delivery.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { WriterDeliveryCollector } from "@/client/channels/writer-delivery.ts";
 import {
   type WriterLedgerEffectOptions,
   WriterLedgerEffects,
   type WriterLedgerEffectSnapshot,
-} from "../writer-ledger-effects.ts";
+} from "@/client/channels/writer-ledger-effects.ts";
 
 const cid = "11".repeat(32);
 const channel = "22".repeat(32);

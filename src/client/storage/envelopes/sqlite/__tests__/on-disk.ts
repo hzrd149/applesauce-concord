@@ -2,14 +2,14 @@
 // deno bundle src/client/storage/envelopes/sqlite/__tests__/on-disk.ts -o /tmp/opencode/concord-envelope-on-disk.mjs
 // node /tmp/opencode/concord-envelope-on-disk.mjs
 import { expect } from "@std/expect";
-import { fixture } from "../../__tests__/conformance.ts";
+import { fixture } from "@/client/storage/envelopes/__tests__/conformance.ts";
 import {
   type ConcordEnvelopeDatabase,
   EnvelopeOperationUnknownError,
   type PartitionLease,
   StalePartitionLeaseError,
-} from "../../database.ts";
-import { SqliteEnvelopeDatabase } from "../database.ts";
+} from "@/client/storage/envelopes/database.ts";
+import { SqliteEnvelopeDatabase } from "@/client/storage/envelopes/sqlite/database.ts";
 import { openSQLite } from "./driver.ts";
 
 interface NativeProcess {

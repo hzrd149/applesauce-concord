@@ -4,20 +4,20 @@ import { EventStore } from "applesauce-core";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import type { CommunityListCommunity } from "../../types.ts";
-import { ConcordClient } from "../client.ts";
-import { readMirrorDocument, writeMirrorDocument } from "../community-list/mirror.ts";
-import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "../storage/cleanup-coordinator.ts";
-import { materialCleanupFingerprint, privateCapabilityCleanupFingerprint } from "../runtime/material-cleanup.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import type { CommunityListCommunity } from "@/types.ts";
+import { ConcordClient } from "@/client/client.ts";
+import { readMirrorDocument, writeMirrorDocument } from "@/client/community-list/mirror.ts";
+import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "@/client/storage/cleanup-coordinator.ts";
+import { materialCleanupFingerprint, privateCapabilityCleanupFingerprint } from "@/client/runtime/material-cleanup.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
 import {
   accountCleanupJournalKey,
   accountCleanupRollbackKey,
   pendingRefoundingStorageKey,
-} from "../storage/key-value/keys.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
-import { createMemoryMediaStoreFactory } from "../storage/media/memory.ts";
+} from "@/client/storage/key-value/keys.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { createMemoryMediaStoreFactory } from "@/client/storage/media/memory.ts";
 import { settle, waitFor } from "./settle.ts";
 import { deferred, fakeRelayPool } from "./test-utils.ts";
 

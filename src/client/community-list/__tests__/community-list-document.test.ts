@@ -2,16 +2,16 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { BehaviorSubject } from "rxjs";
 
-import { logger } from "../../../logger.ts";
-import type { CommunityListCommunity } from "../../../types.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnostics.ts";
-import { CleanupPendingError } from "../../storage/cleanup-coordinator.ts";
-import { communityListMirrorKey } from "../../storage/key-value/keys.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { normalizeStorage } from "../../storage/key-value/storage.ts";
-import { CommunityListDocument } from "../community-list-document.ts";
-import type { ConcordMemberships } from "../memberships.ts";
-import type { ConcordCommunityListStatus } from "../sync.ts";
+import { logger } from "@/logger.ts";
+import type { CommunityListCommunity } from "@/types.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
+import { CleanupPendingError } from "@/client/storage/cleanup-coordinator.ts";
+import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { normalizeStorage } from "@/client/storage/key-value/storage.ts";
+import { CommunityListDocument } from "@/client/community-list/community-list-document.ts";
+import type { ConcordMemberships } from "@/client/community-list/memberships.ts";
+import type { ConcordCommunityListStatus } from "@/client/community-list/sync.ts";
 
 function entry(id: string, added_at = 1): CommunityListCommunity {
   const material = { community_id: id, relays: [], channels: [] } as unknown as CommunityListCommunity["current"];

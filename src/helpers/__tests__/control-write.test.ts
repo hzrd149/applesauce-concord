@@ -2,17 +2,17 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { createCommunity } from "../community.ts";
-import { foldControl } from "../control.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
 import {
   assertControlWrite,
   controlCanDo,
   controlStanding,
   type ControlWriteView,
   selectedControlHead,
-} from "../control-write.ts";
-import { banlistLocator, grantLocator } from "../crypto.ts";
-import { type CommunityState, PERM, type RumorTemplate, VSK } from "../../types.ts";
+} from "@/helpers/control-write.ts";
+import { banlistLocator, grantLocator } from "@/helpers/crypto.ts";
+import { type CommunityState, PERM, type RumorTemplate, VSK } from "@/types.ts";
 import { decoded } from "./test-utils.ts";
 
 const OWNER = "12".repeat(32);

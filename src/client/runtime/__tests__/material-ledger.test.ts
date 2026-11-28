@@ -1,14 +1,14 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import type { JoinMaterial } from "../../../types.ts";
-import { deferred, ManualClock } from "../../__tests__/test-utils.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { deferred, ManualClock } from "@/client/__tests__/test-utils.ts";
 import {
   MaterialLedger,
   type MaterialLedgerStatus,
   type MaterialProposal,
   type MaterialWriteContext,
   type MaterialWriteOutcome,
-} from "../material-ledger.ts";
+} from "@/client/runtime/material-ledger.ts";
 
 const CHANNEL_ID = "56".repeat(32);
 const material = (): JoinMaterial => ({

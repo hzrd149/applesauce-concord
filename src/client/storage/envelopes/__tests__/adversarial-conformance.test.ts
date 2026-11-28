@@ -1,19 +1,19 @@
 import "fake-indexeddb/auto";
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
-import type { Backend, Key, Rows, Table, Transaction } from "../backend.ts";
+import type { Backend, Key, Rows, Table, Transaction } from "@/client/storage/envelopes/backend.ts";
 import {
   type ConcordEnvelopeDatabase,
   type Envelope,
   type EnvelopeChange,
   EnvelopePageBudgetError,
   type PartitionLease,
-} from "../database.ts";
-import { createIndexedDBEnvelopeDatabaseFactory } from "../indexeddb/database.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../memory/database.ts";
-import { MAX_VALUE_BYTES, SCAN_BUDGET, valueBytes } from "../query.ts";
-import { openSQLite } from "../sqlite/__tests__/driver.ts";
-import { SqliteEnvelopeDatabase } from "../sqlite/database.ts";
+} from "@/client/storage/envelopes/database.ts";
+import { createIndexedDBEnvelopeDatabaseFactory } from "@/client/storage/envelopes/indexeddb/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { MAX_VALUE_BYTES, SCAN_BUDGET, valueBytes } from "@/client/storage/envelopes/query.ts";
+import { openSQLite } from "@/client/storage/envelopes/sqlite/__tests__/driver.ts";
+import { SqliteEnvelopeDatabase } from "@/client/storage/envelopes/sqlite/database.ts";
 import { fixture } from "./conformance.ts";
 
 type Handle = ConcordEnvelopeDatabase;

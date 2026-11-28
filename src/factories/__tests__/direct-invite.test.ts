@@ -4,11 +4,11 @@ import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { getGiftWrapSeal, unlockGiftWrap } from "applesauce-common/helpers/gift-wrap";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { createCommunity } from "../../helpers/community.ts";
-import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
-import { DIRECT_INVITE_INDEX, getDirectInviteBundle } from "../../helpers/direct-invite.ts";
-import { GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
-import { DirectInviteFactory } from "../direct-invite.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { buildInviteBundle } from "@/helpers/invite-bundle.ts";
+import { DIRECT_INVITE_INDEX, getDirectInviteBundle } from "@/helpers/direct-invite.ts";
+import { GIFT_WRAP_KIND } from "@/helpers/gift-wrap.ts";
+import { DirectInviteFactory } from "@/factories/direct-invite.ts";
 
 describe("DirectInviteFactory", () => {
   it("round-trips: standard NIP-59 wrap → inviter-sealed 3313 rumor → validated bundle", async () => {

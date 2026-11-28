@@ -6,10 +6,10 @@ import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { unlockGiftWrap } from "applesauce-common/helpers/gift-wrap";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { createCommunity } from "../../helpers/community.ts";
-import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
-import { DirectInviteFactory } from "../../factories/direct-invite.ts";
-import { ConcordDirectInvite } from "../direct-invite.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { buildInviteBundle } from "@/helpers/invite-bundle.ts";
+import { DirectInviteFactory } from "@/factories/direct-invite.ts";
+import { ConcordDirectInvite } from "@/casts/direct-invite.ts";
 
 async function directInviteRumor(opts?: { expires_at?: number }) {
   const inviterSk = generateSecretKey();

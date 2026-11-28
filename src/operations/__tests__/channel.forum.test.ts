@@ -3,8 +3,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { includeSubject } from "../channel.ts";
-import { includeEditTarget } from "../edit.ts";
+import { includeSubject } from "@/operations/channel.ts";
+import { includeEditTarget } from "@/operations/edit.ts";
 
 describe("forum operations (CORD-03 §3)", () => {
   it("includeSubject sets exactly one subject tag and keeps the title verbatim", async () => {

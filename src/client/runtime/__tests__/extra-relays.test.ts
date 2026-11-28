@@ -2,7 +2,7 @@ import { BehaviorSubject, Subject } from "rxjs";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { ExtraRelays } from "../extra-relays.ts";
+import { ExtraRelays } from "@/client/runtime/extra-relays.ts";
 
 // Bare-host wss:// URLs normalize with an explicit trailing slash (URL's own
 // pathname default), so these constants use the already-normalized form for

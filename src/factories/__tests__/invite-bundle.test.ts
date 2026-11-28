@@ -3,10 +3,10 @@ import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { INVITE_BUNDLE_KIND } from "../../helpers/invite-bundle.ts";
+import { INVITE_BUNDLE_KIND } from "@/helpers/invite-bundle.ts";
 
-import type { InviteBundle } from "../../types.ts";
-import { InviteBundleFactory } from "../invite-bundle.ts";
+import type { InviteBundle } from "@/types.ts";
+import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
 
 const bundle: InviteBundle = {
   community_id: "cid",

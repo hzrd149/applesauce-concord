@@ -1,13 +1,17 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { BehaviorSubject } from "rxjs";
-import type { PlaneInfo } from "../../../helpers/keys.ts";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import type { CommunityState, JoinMaterial } from "../../../types.ts";
-import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
-import { asValueStream } from "../../runtime/value-stream.ts";
-import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";
-import { ChannelCutoffs, type ChannelSourceRetirement, ChannelSourceRetirements } from "../channel-retirement.ts";
+import type { PlaneInfo } from "@/helpers/keys.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import type { CommunityState, JoinMaterial } from "@/types.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import { asValueStream } from "@/client/runtime/value-stream.ts";
+import type { ConcordEnvelopePartition } from "@/client/storage/envelopes/store.ts";
+import {
+  ChannelCutoffs,
+  type ChannelSourceRetirement,
+  ChannelSourceRetirements,
+} from "@/client/sync/channel-retirement.ts";
 
 /** A channels partition whose page reads stay open until released or aborted. */
 function blockingPartition() {

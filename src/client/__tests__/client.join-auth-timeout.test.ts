@@ -7,11 +7,11 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import { RelayPool, type RelayPoolOptions } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, NEVER } from "rxjs";
-import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
-import { communityId } from "../../helpers/crypto.ts";
-import { buildInviteLink, INVITE_BUNDLE_KIND, newInviteToken } from "../../helpers/invite-bundle.ts";
-import { ConcordClient } from "../client.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
+import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
+import { communityId } from "@/helpers/crypto.ts";
+import { buildInviteLink, INVITE_BUNDLE_KIND, newInviteToken } from "@/helpers/invite-bundle.ts";
+import { ConcordClient } from "@/client/client.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { deferred } from "./test-utils.ts";
 
 const RELAY = "wss://relay.damus.io";

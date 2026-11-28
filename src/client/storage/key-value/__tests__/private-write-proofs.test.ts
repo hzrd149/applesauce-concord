@@ -1,9 +1,9 @@
 import { it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { privateChannelWriteProofsKey } from "../keys.ts";
-import { memoryStorage } from "../memory.ts";
-import { PrivateWriteProofIndex } from "../private-write-proofs.ts";
+import { privateChannelWriteProofsKey } from "@/client/storage/key-value/keys.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { PrivateWriteProofIndex } from "@/client/storage/key-value/private-write-proofs.ts";
 
 const ACCOUNT = "aa".repeat(32);
 const COMMUNITY = "bb".repeat(32);

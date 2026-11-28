@@ -2,7 +2,7 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { BehaviorSubject, map } from "rxjs";
 
-import { asValueStream, deriveValueStream, valueStream } from "../value-stream.ts";
+import { asValueStream, deriveValueStream, valueStream } from "@/client/runtime/value-stream.ts";
 
 describe("ValueStream", () => {
   it("asValueStream replays the subject, reads it synchronously and cannot write it", () => {

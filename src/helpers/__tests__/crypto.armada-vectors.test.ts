@@ -25,7 +25,7 @@ import {
   voiceGroupKey,
   voiceMediaKey,
   voiceSenderKey,
-} from "../crypto.ts";
+} from "@/helpers/crypto.ts";
 
 const fill = (n: number) => new Uint8Array(32).fill(n);
 const hex = (n: number) => bytesToHex(fill(n));

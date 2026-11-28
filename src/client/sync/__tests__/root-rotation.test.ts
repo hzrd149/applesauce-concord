@@ -1,22 +1,22 @@
 import { expect } from "@std/expect";
-import { rotationReads } from "../../__tests__/test-utils.ts";
+import { rotationReads } from "@/client/__tests__/test-utils.ts";
 import { it } from "@std/testing/bdd";
 import { EventStore, logger } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, firstValueFrom, from, Observable, Subject, timeout } from "rxjs";
-import { createLegacyCommunity, historicalBaseRotation } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { deriveConcordKeys } from "../../../helpers/keys.ts";
-import { parseRekeyResult, type RekeyBlob, rekeyLocator, ROOT_SCOPE_HEX } from "../../../helpers/rekey.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import { includeRekeyChunk } from "../../../operations/rekey.ts";
-import type { DecodedEvent, JoinMaterial } from "../../../types.ts";
-import { MaterialLedger } from "../../runtime/material-ledger.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { decodeReceivedWrap } from "../receive.ts";
-import { RootRotation, type RootRotationView } from "../root-rotation.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { deriveConcordKeys } from "@/helpers/keys.ts";
+import { parseRekeyResult, type RekeyBlob, rekeyLocator, ROOT_SCOPE_HEX } from "@/helpers/rekey.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { includeRekeyChunk } from "@/operations/rekey.ts";
+import type { DecodedEvent, JoinMaterial } from "@/types.ts";
+import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
+import { RootRotation, type RootRotationView } from "@/client/sync/root-rotation.ts";
 
 function gate() {
   let release!: () => void;

@@ -3,7 +3,7 @@ import { it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { BehaviorSubject, filter, firstValueFrom, NEVER, of, Subject } from "rxjs";
-import { settle } from "../../__tests__/settle.ts";
+import { settle } from "@/client/__tests__/settle.ts";
 import type {
   Envelope,
   EnvelopeFilters,
@@ -12,17 +12,17 @@ import type {
   EnvelopeSource,
   Page,
   PartitionLease,
-} from "../../storage/envelopes/database.ts";
-import { sourceKey } from "../../storage/envelopes/evidence.ts";
-import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { ChannelAccess } from "../channel-access.ts";
-import type { ChannelVisibilityPolicy } from "../channel-visibility.ts";
+} from "@/client/storage/envelopes/database.ts";
+import { sourceKey } from "@/client/storage/envelopes/evidence.ts";
+import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { ChannelAccess } from "@/client/channels/channel-access.ts";
+import type { ChannelVisibilityPolicy } from "@/client/channels/channel-visibility.ts";
 import {
   type ChannelDisplayPolicy,
   type ChannelTimelineSource,
   EnvelopeChannelTimeline,
-} from "../envelope-timeline.ts";
+} from "@/client/channels/envelope-timeline.ts";
 
 const channel = "a".repeat(64);
 const other = "b".repeat(64);

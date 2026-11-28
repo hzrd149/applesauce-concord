@@ -1,8 +1,8 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import type { EnvelopeChange, EnvelopeProjection, EnvelopeSource } from "../database.ts";
-import { sourceKey } from "../evidence.ts";
-import { MemoryEnvelopeDatabase } from "../memory/database.ts";
+import type { EnvelopeChange, EnvelopeProjection, EnvelopeSource } from "@/client/storage/envelopes/database.ts";
+import { sourceKey } from "@/client/storage/envelopes/evidence.ts";
+import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
 import { fixture } from "./conformance.ts";
 
 const origin: EnvelopeSource = { rootId: "root", rootEpoch: 1, controlAddress: "control" };

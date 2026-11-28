@@ -2,7 +2,7 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { kinds } from "applesauce-core/helpers/event";
-import { includeChannelBinding, includeMediaEncryption, includeMs } from "../channel.ts";
+import { includeChannelBinding, includeMediaEncryption, includeMs } from "@/operations/channel.ts";
 
 const blank = (kind: number) => ({ kind, content: "", tags: [] as string[][], created_at: 0 });
 

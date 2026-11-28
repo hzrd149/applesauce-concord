@@ -6,10 +6,10 @@ import { EventStore } from "applesauce-core";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { logger } from "../../../logger.ts";
-import { anchoredLegacyCommunity, genesisControlWraps } from "../../../helpers/__tests__/test-utils.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { hasGenesisAnchor } from "../../../helpers/control.ts";
+import { logger } from "@/logger.ts";
+import { anchoredLegacyCommunity, genesisControlWraps } from "@/helpers/__tests__/test-utils.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { hasGenesisAnchor } from "@/helpers/control.ts";
 import { concat, from, NEVER } from "rxjs";
 import {
   assertBundleMatchesHeld,
@@ -17,10 +17,10 @@ import {
   bundleMatchesHeld,
   CommunityRootUnverifiedError,
   HeldCommunityMismatchError,
-} from "../root-authentication.ts";
-import { fakeRelayPool } from "../../__tests__/test-utils.ts";
+} from "@/client/invites/root-authentication.ts";
+import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import type { JoinMaterial } from "../../../types.ts";
+import type { JoinMaterial } from "@/types.ts";
 
 async function read(
   material: JoinMaterial,

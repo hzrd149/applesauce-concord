@@ -5,36 +5,36 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { filter, firstValueFrom, Subject, timeout } from "rxjs";
-import { EditionFactory } from "../../../factories/control.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { genesisControlWraps } from "../../../helpers/__tests__/test-utils.ts";
-import { COMMUNITY_LIST_FRAGMENT_KIND, encodeCommunityListFragment } from "../../../helpers/community-list-wire.ts";
-import { deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import { everyoneLocator } from "../../../helpers/crypto.ts";
-import { offsetEditionVersion } from "../../../helpers/edition-version.ts";
-import { mediaCacheKey, normalizeMediaAttachment } from "../../../helpers/media.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { genesisControlWraps } from "@/helpers/__tests__/test-utils.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND, encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import { deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { everyoneLocator } from "@/helpers/crypto.ts";
+import { offsetEditionVersion } from "@/helpers/edition-version.ts";
+import { mediaCacheKey, normalizeMediaAttachment } from "@/helpers/media.ts";
 import {
   deleteSealedChannelMetadataV2,
   parseChannelMetadataV2,
   sealChannelMetadataV2,
-} from "../../../helpers/channel-metadata-v2.ts";
-import { leaveCommunity } from "../../../operations/community-list.ts";
-import { ConcordClient } from "../../client.ts";
-import type { MediaAttachment } from "../../../helpers/imeta.ts";
-import { type BlobPointer, PERM, VSK } from "../../../types.ts";
-import { ConcordCommunity, type ConcordCommunityOptions } from "../../community.ts";
-import { fakeRelayPool } from "../../__tests__/test-utils.ts";
-import { seedChatHistory, signedChatEnvelope } from "../../__tests__/envelope-fixtures.ts";
-import { settle, waitFor } from "../../__tests__/settle.ts";
-import { writeMirrorDocument } from "../../community-list/mirror.ts";
-import type { ConcordEnvelopeDatabaseFactory } from "../../storage/envelopes/database.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { createMemoryMediaStoreFactory } from "../../storage/media/memory.ts";
-import type { ConcordMediaStoreFactory } from "../../storage/media/store.ts";
-import { ConcordMediaResolver } from "../resolver.ts";
-import { channelMedia, communityMedia } from "../services.ts";
-import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "../../storage/cleanup-coordinator.ts";
+} from "@/helpers/channel-metadata-v2.ts";
+import { leaveCommunity } from "@/operations/community-list.ts";
+import { ConcordClient } from "@/client/client.ts";
+import type { MediaAttachment } from "@/helpers/imeta.ts";
+import { type BlobPointer, PERM, VSK } from "@/types.ts";
+import { ConcordCommunity, type ConcordCommunityOptions } from "@/client/community.ts";
+import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
+import { seedChatHistory, signedChatEnvelope } from "@/client/__tests__/envelope-fixtures.ts";
+import { settle, waitFor } from "@/client/__tests__/settle.ts";
+import { writeMirrorDocument } from "@/client/community-list/mirror.ts";
+import type { ConcordEnvelopeDatabaseFactory } from "@/client/storage/envelopes/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { createMemoryMediaStoreFactory } from "@/client/storage/media/memory.ts";
+import type { ConcordMediaStoreFactory } from "@/client/storage/media/store.ts";
+import { ConcordMediaResolver } from "@/client/media/resolver.ts";
+import { channelMedia, communityMedia } from "@/client/media/services.ts";
+import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "@/client/storage/cleanup-coordinator.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

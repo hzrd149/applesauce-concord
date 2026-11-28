@@ -1,16 +1,20 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { BehaviorSubject } from "rxjs";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { logger } from "../../../logger.ts";
-import type { ConcordPlaneSyncCoverage, ConcordSyncPhase, JoinMaterial } from "../../../types.ts";
-import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
-import { asValueStream } from "../../runtime/value-stream.ts";
-import { MemoryEnvelopeDatabase } from "../../storage/envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { controlPairScope } from "../../../helpers/keys.ts";
-import { acceptedGuestbook, membershipActivityPartitions, MembershipHydrator } from "../membership-hydrator.ts";
-import type { MembershipCoverage, SnapshotIdentity } from "../membership-projections.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { logger } from "@/logger.ts";
+import type { ConcordPlaneSyncCoverage, ConcordSyncPhase, JoinMaterial } from "@/types.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import { asValueStream } from "@/client/runtime/value-stream.ts";
+import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { controlPairScope } from "@/helpers/keys.ts";
+import {
+  acceptedGuestbook,
+  membershipActivityPartitions,
+  MembershipHydrator,
+} from "@/client/state/membership-hydrator.ts";
+import type { MembershipCoverage, SnapshotIdentity } from "@/client/state/membership-projections.ts";
 
 async function harness(phase: ConcordSyncPhase = "syncing") {
   const genesis = await createLegacyCommunity({ ownerPubkey: "aa".repeat(32), name: "Hydrate", relays: [] });

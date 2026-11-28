@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { lateBound } from "../late-bound.ts";
+import { lateBound } from "@/client/runtime/late-bound.ts";
 
 it("throws a named error when read before it is bound, and binds exactly once", () => {
   const holder = lateBound<{ id: number }>("writer ledger");

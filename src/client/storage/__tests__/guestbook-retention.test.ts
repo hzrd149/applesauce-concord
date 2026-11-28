@@ -1,12 +1,12 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { deferred } from "../../__tests__/test-utils.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../envelopes/memory/database.ts";
-import { ConcordEnvelopeStore } from "../envelopes/store.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { deferred } from "@/client/__tests__/test-utils.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import { BehaviorSubject } from "rxjs";
-import { type GuestbookEpochs, GuestbookRetention } from "../guestbook-retention.ts";
+import { type GuestbookEpochs, GuestbookRetention } from "@/client/storage/guestbook-retention.ts";
 
 async function fixture() {
   const account = getPublicKey(generateSecretKey());

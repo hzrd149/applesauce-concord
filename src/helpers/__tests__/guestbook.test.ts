@@ -2,11 +2,11 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { PERM } from "../../types.ts";
-import type { CommunityState, JoinMaterial, Role } from "../../types.ts";
-import { grantLocator } from "../crypto.ts";
-import { foldMembers, snapshotAuthorities } from "../guestbook.ts";
-import { resolveStanding, vacVerifier } from "../permissions.ts";
+import { PERM } from "@/types.ts";
+import type { CommunityState, JoinMaterial, Role } from "@/types.ts";
+import { grantLocator } from "@/helpers/crypto.ts";
+import { foldMembers, snapshotAuthorities } from "@/helpers/guestbook.ts";
+import { resolveStanding, vacVerifier } from "@/helpers/permissions.ts";
 import { decoded } from "./test-utils.ts";
 
 describe("guestbook fold", () => {

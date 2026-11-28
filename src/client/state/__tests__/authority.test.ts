@@ -3,26 +3,30 @@ import { describe, it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject, Observable } from "rxjs";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { decodeWrap } from "../../../helpers/gift-wrap.ts";
-import { deriveBaseKeys, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import type { CommunityState, JoinMaterial } from "../../../types.ts";
-import type { MaterialSnapshot } from "../../runtime/material-ledger.ts";
-import type { Envelope, EnvelopeScope } from "../../storage/envelopes/database.ts";
-import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
-import type { ConcordEnvelopeStore, EnvelopeEvidenceView, EnvelopeViewOptions } from "../../storage/envelopes/store.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { deriveBaseKeys, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import type { CommunityState, JoinMaterial } from "@/types.ts";
+import type { MaterialSnapshot } from "@/client/runtime/material-ledger.ts";
+import type { Envelope, EnvelopeScope } from "@/client/storage/envelopes/database.ts";
+import { envelopeFromDecoded } from "@/client/storage/envelopes/evidence.ts";
+import type {
+  ConcordEnvelopeStore,
+  EnvelopeEvidenceView,
+  EnvelopeViewOptions,
+} from "@/client/storage/envelopes/store.ts";
 import {
   CORRECTION_CONTROL_PARTITION,
   historyEnvelopeSource,
   readEnvelopeSource,
-} from "../../sync/history-evidence.ts";
-import { Authority, type ConcordCommunityView } from "../authority.ts";
-import { controlRecords } from "../authority-evidence.ts";
+} from "@/client/sync/history-evidence.ts";
+import { Authority, type ConcordCommunityView } from "@/client/state/authority.ts";
+import { controlRecords } from "@/client/state/authority-evidence.ts";
 import {
   authorizesMembershipKick,
   type MembershipAuthority,
   MembershipProjections,
-} from "../membership-projections.ts";
+} from "@/client/state/membership-projections.ts";
 
 function authorityFixture(state: CommunityState): MembershipAuthority {
   const material = state.material;

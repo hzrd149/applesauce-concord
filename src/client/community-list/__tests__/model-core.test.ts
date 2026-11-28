@@ -10,8 +10,8 @@ import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   type CommunityListFragment,
   decodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
-import type { CommunityListCommunity, JoinMaterial } from "../../../types.ts";
+} from "@/helpers/community-list-wire.ts";
+import type { CommunityListCommunity, JoinMaterial } from "@/types.ts";
 import {
   buildMemberPool,
   checkModelTrace,

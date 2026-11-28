@@ -1,9 +1,13 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 
-import type { PlaneInfo } from "../../../helpers/keys.ts";
-import type { DecodedEvent } from "../../../types.ts";
-import { foldIncomingRead, type IncomingReadEvent, type IncomingReadState } from "../current-authority-read.ts";
+import type { PlaneInfo } from "@/helpers/keys.ts";
+import type { DecodedEvent } from "@/types.ts";
+import {
+  foldIncomingRead,
+  type IncomingReadEvent,
+  type IncomingReadState,
+} from "@/client/sync/current-authority-read.ts";
 
 const plane = (type: PlaneInfo["type"]) => ({ type, convKey: new Uint8Array(32) }) as PlaneInfo;
 const event = {} as DecodedEvent;

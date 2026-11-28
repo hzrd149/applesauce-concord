@@ -16,20 +16,20 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 import type { RelayPool } from "applesauce-relay";
 
-import { StreamSigners } from "../../runtime/auth.ts";
-import { createLegacyCommunity, historicalBaseRotation } from "../../../helpers/__tests__/test-utils.ts";
-import { EditionFactory } from "../../../factories/control.ts";
-import { channelEpochOf, deriveConcordKeys, planeKeyFor, rollForward, wrapForTarget } from "../../../helpers/keys.ts";
-import { grantLocator } from "../../../helpers/crypto.ts";
-import { computeEditionHash } from "../../../helpers/editions.ts";
-import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../../../helpers/gift-wrap.ts";
-import { sealRumor, toRumor, wrapSeal } from "../../../operations/gift-wrap.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "@/helpers/__tests__/test-utils.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { channelEpochOf, deriveConcordKeys, planeKeyFor, rollForward, wrapForTarget } from "@/helpers/keys.ts";
+import { grantLocator } from "@/helpers/crypto.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
+import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "@/helpers/gift-wrap.ts";
+import { sealRumor, toRumor, wrapSeal } from "@/operations/gift-wrap.ts";
+import { bindToChannel } from "@/operations/channel.ts";
 import { ChatMessageFactory } from "applesauce-common/factories";
-import { PERM, VSK } from "../../../types.ts";
-import type { JoinMaterial } from "../../../types.ts";
-import { syncAuthors, type SyncContext } from "../sync.ts";
-import { buildChain, syncEpochs } from "../epoch-walk.ts";
+import { PERM, VSK } from "@/types.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { syncAuthors, type SyncContext } from "@/client/sync/sync.ts";
+import { buildChain, syncEpochs } from "@/client/sync/epoch-walk.ts";
 
 /** A captured relay-level filter (the shape `servingPool`'s `request` receives). */
 type CapturedFilter = { kinds?: number[]; authors?: string[]; since?: number; until?: number };
@@ -523,7 +523,7 @@ describe("SyncContext.onAuthRequired type narrowing (WR-07 regression guard)", (
 });
 
 it("dissolution is an epoch barrier even when later epochs are already held", async () => {
-  const { DissolutionFactory } = await import("../../../factories/control.ts");
+  const { DissolutionFactory } = await import("@/factories/control.ts");
   const signer = new PrivateKeySigner(generateSecretKey());
   const pubkey = await signer.getPublicKey();
   const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
@@ -564,7 +564,7 @@ it("dissolution is an epoch barrier even when later epochs are already held", as
 });
 
 it("sync rejects wrong plane seals and oversized layers before retaining relay data", async () => {
-  const { giftWrap } = await import("../../../operations/gift-wrap.ts");
+  const { giftWrap } = await import("@/operations/gift-wrap.ts");
   const { finalizeEvent } = await import("applesauce-core/helpers/event");
   const { nip44 } = await import("applesauce-core/helpers/encryption");
   const signer = new PrivateKeySigner(generateSecretKey());

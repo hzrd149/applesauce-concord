@@ -2,8 +2,8 @@ import "fake-indexeddb/auto";
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { filter, firstValueFrom, timeout } from "rxjs";
-import { type EnvelopeChange, StalePartitionLeaseError } from "../../database.ts";
-import { createIndexedDBEnvelopeDatabaseFactory } from "../database.ts";
+import { type EnvelopeChange, StalePartitionLeaseError } from "@/client/storage/envelopes/database.ts";
+import { createIndexedDBEnvelopeDatabaseFactory } from "@/client/storage/envelopes/indexeddb/database.ts";
 
 const account = "ab".repeat(32);
 

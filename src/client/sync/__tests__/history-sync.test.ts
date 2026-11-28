@@ -5,24 +5,29 @@ import { EventStore, logger } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import { NEVER } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import type { JoinMaterial } from "../../../types.ts";
-import { settle, waitFor } from "../../__tests__/settle.ts";
-import { deferred, fakeRelayPool } from "../../__tests__/test-utils.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { MaterialLedger } from "../../runtime/material-ledger.ts";
-import { envelopeFromDecoded } from "../../storage/envelopes/evidence.ts";
-import { IndexedDBEnvelopeDatabase } from "../../storage/envelopes/indexeddb/database.ts";
-import { ConcordEnvelopeStore } from "../../storage/envelopes/store.ts";
-import { historyEnvelopeSource, historyProofPartition } from "../history-evidence.ts";
-import type { HistoryCorrectionStage, HistoryProofEvidence } from "../history-proof.ts";
-import { type HistoryRuntime, HistorySync, type HistorySyncOptions, type HistoryView } from "../history-sync.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import type { ConcordSyncPhase } from "../../../types.ts";
-import { decodeReceivedWrap } from "../receive.ts";
-import { SyncScheduler } from "../scheduler.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { buildRefounding, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { settle, waitFor } from "@/client/__tests__/settle.ts";
+import { deferred, fakeRelayPool } from "@/client/__tests__/test-utils.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
+import { envelopeFromDecoded } from "@/client/storage/envelopes/evidence.ts";
+import { IndexedDBEnvelopeDatabase } from "@/client/storage/envelopes/indexeddb/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { historyEnvelopeSource, historyProofPartition } from "@/client/sync/history-evidence.ts";
+import type { HistoryCorrectionStage, HistoryProofEvidence } from "@/client/sync/history-proof.ts";
+import {
+  type HistoryRuntime,
+  HistorySync,
+  type HistorySyncOptions,
+  type HistoryView,
+} from "@/client/sync/history-sync.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import type { ConcordSyncPhase } from "@/types.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
+import { SyncScheduler } from "@/client/sync/scheduler.ts";
 
 async function fixture() {
   const ownerSigner = new PrivateKeySigner(new Uint8Array(32).fill(1));

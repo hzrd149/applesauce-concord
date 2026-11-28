@@ -1,10 +1,22 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { assertControlWrite, controlCanDo, controlPermissionsAbove, type ControlWriteView } from "../control-write.ts";
-import { aclLocator, banlistLocator, grantLocator, syncLocator, tenureLocator, writersLocator } from "../crypto.ts";
-import { buildWritersAppend } from "../writers.ts";
-import { type CommunityState, PERM, VSK } from "../../types.ts";
+import {
+  assertControlWrite,
+  controlCanDo,
+  controlPermissionsAbove,
+  type ControlWriteView,
+} from "@/helpers/control-write.ts";
+import {
+  aclLocator,
+  banlistLocator,
+  grantLocator,
+  syncLocator,
+  tenureLocator,
+  writersLocator,
+} from "@/helpers/crypto.ts";
+import { buildWritersAppend } from "@/helpers/writers.ts";
+import { type CommunityState, PERM, VSK } from "@/types.ts";
 import {
   JUNIOR,
   JUNIOR_ROLE,

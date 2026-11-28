@@ -5,9 +5,9 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { BehaviorSubject, type Subscription } from "rxjs";
 
-import type { CommunityState, ConcordClientStatus, ConcordCommunityStatus } from "../../../types.ts";
-import { clientStatus$, communityStates$ } from "../client-status.ts";
-import { asValueStream } from "../value-stream.ts";
+import type { CommunityState, ConcordClientStatus, ConcordCommunityStatus } from "@/types.ts";
+import { clientStatus$, communityStates$ } from "@/client/runtime/client-status.ts";
+import { asValueStream } from "@/client/runtime/value-stream.ts";
 
 function status(patch: Partial<ConcordCommunityStatus> = {}): ConcordCommunityStatus {
   return { phase: "live", epoch: 0, connected: true, error: null, ...patch };

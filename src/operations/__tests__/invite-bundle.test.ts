@@ -1,9 +1,9 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { setInviteBundle, setRevocation } from "../invite-bundle.ts";
-import { decryptBundle, INVITE_BUNDLE_KIND, newInviteToken } from "../../helpers/invite-bundle.ts";
-import type { InviteBundle } from "../../types.ts";
+import { setInviteBundle, setRevocation } from "@/operations/invite-bundle.ts";
+import { decryptBundle, INVITE_BUNDLE_KIND, newInviteToken } from "@/helpers/invite-bundle.ts";
+import type { InviteBundle } from "@/types.ts";
 
 const blank = (kind: number) => ({ kind, content: "", tags: [] as string[][], created_at: 0 });
 

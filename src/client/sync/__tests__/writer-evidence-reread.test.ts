@@ -3,13 +3,13 @@ import { it } from "@std/testing/bdd";
 import { EventStore, logger } from "applesauce-core";
 import { RelayPool, type RelayPoolOptions } from "applesauce-relay";
 import { BehaviorSubject } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { deriveConcordKeys } from "../../../helpers/keys.ts";
-import type { ConcordSyncPhase, JoinMaterial } from "../../../types.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { asValueStream } from "../../runtime/value-stream.ts";
-import { SyncScheduler } from "../scheduler.ts";
-import { WriterEvidenceReread } from "../writer-evidence-reread.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { deriveConcordKeys } from "@/helpers/keys.ts";
+import type { ConcordSyncPhase, JoinMaterial } from "@/types.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { asValueStream } from "@/client/runtime/value-stream.ts";
+import { SyncScheduler } from "@/client/sync/scheduler.ts";
+import { WriterEvidenceReread } from "@/client/sync/writer-evidence-reread.ts";
 
 const channelId = "12".repeat(32);
 

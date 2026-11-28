@@ -1,11 +1,11 @@
 // Shared Roles v2 Control fixture for the pure write checks and the edition writer that delegates to them.
 import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { EditionFactory } from "../../factories/control.ts";
-import { createCommunity } from "../community.ts";
-import { foldControl } from "../control.ts";
-import { everyoneLocator, grantLocator } from "../crypto.ts";
-import { type CommunityState, PERM, type RumorTemplate, VSK } from "../../types.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { everyoneLocator, grantLocator } from "@/helpers/crypto.ts";
+import { type CommunityState, PERM, type RumorTemplate, VSK } from "@/types.ts";
 import { decoded } from "./test-utils.ts";
 
 export const OWNER: string = "12".repeat(32);

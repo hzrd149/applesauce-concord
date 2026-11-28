@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { proofWireSize, signedWire } from "../wire-bounds.ts";
+import { proofWireSize, signedWire } from "@/client/sync/wire-bounds.ts";
 
 it("charges signed UTF-8 JSON without looking at unsigned fields", () => {
   const wire = {

@@ -3,8 +3,8 @@ import { it } from "@std/testing/bdd";
 import { EventStore } from "applesauce-core";
 import { verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
-import { ConcordClient, Envelopes } from "../index.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
+import { ConcordClient, Envelopes } from "@/client/index.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { settle } from "./settle.ts";
 import { fakeRelayPool } from "./test-utils.ts";
 

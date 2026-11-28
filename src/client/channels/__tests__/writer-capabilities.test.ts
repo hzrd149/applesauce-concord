@@ -2,12 +2,12 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
 import { EMPTY } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { type CommunityState, PERM } from "../../../types.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import { MembershipProjections } from "../../state/membership-projections.ts";
-import { WriterCapabilityStore } from "../writer-capabilities.ts";
-import { WriterPolicy } from "../writer-policy.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { type CommunityState, PERM } from "@/types.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import { MembershipProjections } from "@/client/state/membership-projections.ts";
+import { WriterCapabilityStore } from "@/client/channels/writer-capabilities.ts";
+import { WriterPolicy } from "@/client/channels/writer-policy.ts";
 
 const channelId = "12".repeat(32);
 const other = "34".repeat(32);

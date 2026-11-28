@@ -3,10 +3,10 @@ import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { COMMUNITY_LIST_KIND } from "../../helpers/community-list.ts";
-import type { JoinMaterial } from "../../types.ts";
-import { CommunityListFactory } from "../community-list.ts";
-import { joinCommunity, leaveCommunity } from "../../operations/community-list.ts";
+import { COMMUNITY_LIST_KIND } from "@/helpers/community-list.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { CommunityListFactory } from "@/factories/community-list.ts";
+import { joinCommunity, leaveCommunity } from "@/operations/community-list.ts";
 
 const material = (id: string, epoch = 1): JoinMaterial => ({
   community_id: id,

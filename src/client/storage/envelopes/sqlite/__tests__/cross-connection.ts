@@ -3,8 +3,8 @@
 // deno bundle src/client/storage/envelopes/sqlite/__tests__/cross-connection.ts -o /tmp/opencode/envelope-race.mjs
 // node /tmp/opencode/envelope-race.mjs
 import { expect } from "@std/expect";
-import { StalePartitionLeaseError } from "../../database.ts";
-import { SqliteEnvelopeDatabase } from "../database.ts";
+import { StalePartitionLeaseError } from "@/client/storage/envelopes/database.ts";
+import { SqliteEnvelopeDatabase } from "@/client/storage/envelopes/sqlite/database.ts";
 import { openSQLite } from "./driver.ts";
 
 async function checkIndependentConnections(): Promise<void> {

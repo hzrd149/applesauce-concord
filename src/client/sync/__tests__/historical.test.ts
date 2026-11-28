@@ -3,18 +3,18 @@ import { it } from "@std/testing/bdd";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { anchoredLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { controlKeyFor, controlSignerGroupKey } from "../../../helpers/crypto.ts";
-import { controlPairScope } from "../../../helpers/keys.ts";
-import { decodeReceivedWrap } from "../receive.ts";
+import { anchoredLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { controlKeyFor, controlSignerGroupKey } from "@/helpers/crypto.ts";
+import { controlPairScope } from "@/helpers/keys.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
 import {
   archiveDisplacedTip,
   continuingControlVerification,
   controlBranchScope,
   controlDependencyRoots,
   explicitAncestors,
-} from "../historical.ts";
+} from "@/client/sync/historical.ts";
 
 it("scopes accepted same-epoch pair conflicts by exact public Control address, not field presence", async () => {
   const { material } = await anchoredLegacyCommunity(new PrivateKeySigner(generateSecretKey()), {

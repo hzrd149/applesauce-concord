@@ -15,23 +15,26 @@ import {
   type PartitionLease,
   StalePartitionLeaseError,
   type StoredEnvelope,
-} from "../database.ts";
-import { createMemoryEnvelopeDatabaseFactory, MemoryEnvelopeDatabase } from "../memory/database.ts";
-import { valueBytes } from "../query.ts";
+} from "@/client/storage/envelopes/database.ts";
+import {
+  createMemoryEnvelopeDatabaseFactory,
+  MemoryEnvelopeDatabase,
+} from "@/client/storage/envelopes/memory/database.ts";
+import { valueBytes } from "@/client/storage/envelopes/query.ts";
 import {
   type ConcordEnvelopePartition,
   ConcordEnvelopeStore,
   type EnvelopeEvidenceView,
   type EnvelopeHydration,
-} from "../store.ts";
+} from "@/client/storage/envelopes/store.ts";
 import type {
   EnvelopeResidentBudget,
   EnvelopeView,
   EnvelopeViewOptions,
   EnvelopeWindowOptions,
-} from "../view-cache.ts";
-import { sourceKey } from "../evidence.ts";
-import { isSettledHydration } from "../view-cache.ts";
+} from "@/client/storage/envelopes/view-cache.ts";
+import { sourceKey } from "@/client/storage/envelopes/evidence.ts";
+import { isSettledHydration } from "@/client/storage/envelopes/view-cache.ts";
 import { fixture } from "./conformance.ts";
 
 function gate(): { promise: Promise<void>; open: () => void } {

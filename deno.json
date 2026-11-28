@@ -14,6 +14,7 @@
   "workspace": ["./docs"],
   "minimumDependencyAge": 0,
   "imports": {
+    "@/": "./src/",
     "@std/expect": "jsr:@std/expect@^1.0.20",
     "@std/path": "jsr:@std/path@^1.1.6",
     "@std/testing": "jsr:@std/testing@^1.0.21",
@@ -32,11 +33,12 @@
     "@scure/base": "npm:@scure/base@^2.4.0"
   },
   "tasks": {
-    "test": "DENO_JOBS=4 deno test --parallel --allow-read=src,e2e --allow-env=DEBUG,TERM",
-    "test:serial": "deno test --allow-read=src,e2e --allow-env=DEBUG,TERM",
+    "test": "DENO_JOBS=4 deno test --parallel --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
+    "test:serial": "deno test --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
     "test:unit": "deno task test src/",
     "test:e2e": "deno task test e2e/",
-    "check": "deno check src/ e2e/",
+    "test:conformance": "deno task test conformance/",
+    "check": "deno check src/ e2e/ conformance/",
     "lint": "deno lint",
     "fmt": "deno fmt",
     "docs:dev": "deno task --cwd docs dev",

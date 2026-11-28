@@ -1,20 +1,20 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { deferred, ManualClock } from "../../__tests__/test-utils.ts";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { deriveBaseKeys, deriveChannelPlanes } from "../../../helpers/keys.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import type { ConcordDiagnostic } from "../../runtime/diagnostics.ts";
-import { DutyScope } from "../../runtime/lifecycle.ts";
-import { fixture } from "../../storage/envelopes/__tests__/conformance.ts";
-import type { Envelope } from "../../storage/envelopes/database.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
+import { deferred, ManualClock } from "@/client/__tests__/test-utils.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { deriveBaseKeys, deriveChannelPlanes } from "@/helpers/keys.ts";
+import { foldControl } from "@/helpers/control.ts";
+import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
+import { DutyScope } from "@/client/runtime/lifecycle.ts";
+import { fixture } from "@/client/storage/envelopes/__tests__/conformance.ts";
+import type { Envelope } from "@/client/storage/envelopes/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
 import {
   ConcordEnvelopePartition,
   ConcordEnvelopeStore,
   EnvelopeOperationError,
-} from "../../storage/envelopes/store.ts";
-import { CommunityExpiration, type CommunityExpirationOptions } from "../expiration-purge.ts";
+} from "@/client/storage/envelopes/store.ts";
+import { CommunityExpiration, type CommunityExpirationOptions } from "@/client/channels/expiration-purge.ts";
 
 type ExpiryPartition = Pick<ConcordEnvelopePartition, "lease" | "envelopes" | "remove">;
 const privatePartition = `channel:${"01".repeat(32)}`;

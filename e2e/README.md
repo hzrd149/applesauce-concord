@@ -1,0 +1,34 @@
+# End-to-end tests
+
+Workflow tests that drive `ConcordClient`, `ConcordCommunity` and channel handles against fake relay pools and in-memory
+storage. Each folder covers one feature area; module-level tests live in `src/**/__tests__/` instead.
+
+Run them all with `deno task test:e2e`, one area with `deno task test e2e/<area>/`, or one file with
+`deno task test e2e/<area>/<file>.test.ts --filter "text"`.
+
+## Areas
+
+- `authority/` — Control authority and Roles v2: readiness and durability of authority across re-reads and failed
+  writes, signed role snapshots and workflows, streaming writer verdicts and take-back, stale material references, and
+  safe material transitions.
+- `bans/` — Banlist writes: batch bans, serialized and rate-limited editions, rank checks, and re-healing bans lost to
+  concurrent heads across restarts and devices.
+- `channels/` — Channel handles: forum posts and view modes, private channels and their status, private history after a
+  channel goes public, typing/voice ephemerals, and pins.
+- `client/` — `ConcordClient` as a whole: community management and joins (`client.test.ts`), owned lifecycle and
+  disposal, background diagnostics, and per-account envelope storage and erasure.
+- `community/` — the broad `ConcordCommunity` suite: reads, permissions, wire conformance, relay extras, scoped AUTH and
+  publish answerability.
+- `community-list/` — the Community List: offline writes and retries, restart and repack recovery, mirror hydration,
+  memberships, and model-based interleaving tests (`sync.model.test.ts`).
+- `expiration/` — envelope expiry, purge timers and scheduled purges (CORD-08).
+- `invites/` — direct invites and re-invites across epochs.
+- `protocol/` — wire-level round trips: a full gift-wrap genesis-to-tamper walk and document conformance through the
+  client.
+- `publishing/` — guarded publication: local admission versus relay acceptance, and stage-labelled required publishes.
+- `refounding/` — Refounding: discarding stored records, repairing a losing Refounding on restart, and receive races.
+- `relays/` — relay sets: client extra relays and community metadata relay migration.
+- `sync/` — current-first and multi-epoch startup, deep correction, archive retries, membership replay, cold replay from
+  durable envelopes, and the cold Control benchmark (`control-cold.bench.ts`, run with `deno bench`).
+
+`fixtures/` holds shared envelope and plane fixtures; it contains no tests.

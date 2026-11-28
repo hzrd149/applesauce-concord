@@ -6,7 +6,7 @@ import {
   COMMUNITY_SEAL_ORDER,
   CommunityLifecycle,
   type CommunityLifecycleState,
-} from "../community-lifecycle.ts";
+} from "@/client/runtime/community-lifecycle.ts";
 
 describe("CommunityLifecycle", () => {
   it("runs registered teardown in the declared order, not registration order, aborting at its slot", () => {

@@ -1,15 +1,15 @@
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { channelGroupKey, controlKeyFor } from "../../helpers/crypto.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
-import { controlPairScope, deriveChannelKeys } from "../../helpers/keys.ts";
-import { sealRumor, toRumor, wrapSeal } from "../../operations/gift-wrap.ts";
-import type { JoinMaterial } from "../../types.ts";
-import { projectSources } from "../channels/channel-visibility.ts";
-import type { ConcordEnvelopeDatabase, Envelope, EnvelopeSource } from "../storage/envelopes/database.ts";
-import { envelopeFromDecoded, sourceKey } from "../storage/envelopes/evidence.ts";
-import { readEnvelopeSource } from "../sync/history-evidence.ts";
+import { channelGroupKey, controlKeyFor } from "@/helpers/crypto.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { controlPairScope, deriveChannelKeys } from "@/helpers/keys.ts";
+import { sealRumor, toRumor, wrapSeal } from "@/operations/gift-wrap.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { projectSources } from "@/client/channels/channel-visibility.ts";
+import type { ConcordEnvelopeDatabase, Envelope, EnvelopeSource } from "@/client/storage/envelopes/database.ts";
+import { envelopeFromDecoded, sourceKey } from "@/client/storage/envelopes/evidence.ts";
+import { readEnvelopeSource } from "@/client/sync/history-evidence.ts";
 
 /** Build genuine signed Chat evidence for a storage-boundary fixture. */
 export async function signedChatEnvelope(

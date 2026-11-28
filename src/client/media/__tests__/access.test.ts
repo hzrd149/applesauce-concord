@@ -1,13 +1,13 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { BehaviorSubject } from "rxjs";
-import type { MediaAttachment } from "../../../helpers/imeta.ts";
-import type { CommunityState, JoinMaterial } from "../../../types.ts";
-import { CommunityLifecycle } from "../../runtime/community-lifecycle.ts";
-import type { CommunityRuntime } from "../../runtime/community-runtime.ts";
-import { asValueStream } from "../../runtime/value-stream.ts";
-import { createMemoryMediaStoreFactory } from "../../storage/media/memory.ts";
-import { CommunityMediaAccess } from "../access.ts";
+import type { MediaAttachment } from "@/helpers/imeta.ts";
+import type { CommunityState, JoinMaterial } from "@/types.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import type { CommunityRuntime } from "@/client/runtime/community-runtime.ts";
+import { asValueStream } from "@/client/runtime/value-stream.ts";
+import { createMemoryMediaStoreFactory } from "@/client/storage/media/memory.ts";
+import { CommunityMediaAccess } from "@/client/media/access.ts";
 
 type Channel = { channel_id: string; private: boolean; deleted?: boolean };
 

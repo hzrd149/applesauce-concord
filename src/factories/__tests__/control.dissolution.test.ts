@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { CONTROL_KIND } from "../../helpers/control.ts";
-import { DissolutionFactory } from "../control.ts";
+import { CONTROL_KIND } from "@/helpers/control.ts";
+import { DissolutionFactory } from "@/factories/control.ts";
 
 describe("DissolutionFactory", () => {
   it("builds kind 3308 rumors", async () => {

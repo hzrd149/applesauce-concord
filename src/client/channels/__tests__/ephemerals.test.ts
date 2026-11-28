@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
-import { ChannelEphemerals } from "../ephemerals.ts";
+import { ChannelEphemerals } from "@/client/channels/ephemerals.ts";
 
 const now = 1_700_000_000_000;
 const channel = "a".repeat(64);

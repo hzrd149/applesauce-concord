@@ -3,14 +3,18 @@ import { expect } from "@std/expect";
 import { assertSpyCalls, spy, stub } from "@std/testing/mock";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 
-import { ConcordCommunityAdmin, type ConcordCommunityAdminOptions, ControlAdministration } from "../admin.ts";
-import { ControlEditionWriter } from "../edition-writer.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { type RumorTemplate, VSK } from "../../../types.ts";
-import { writersLocator } from "../../../helpers/crypto.ts";
-import { buildWritersAppend } from "../../../helpers/writers.ts";
-import { MOD, modern, NOW } from "../../../helpers/__tests__/control-write-fixtures.ts";
+import {
+  ConcordCommunityAdmin,
+  type ConcordCommunityAdminOptions,
+  ControlAdministration,
+} from "@/client/administration/admin.ts";
+import { ControlEditionWriter } from "@/client/administration/edition-writer.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { type RumorTemplate, VSK } from "@/types.ts";
+import { writersLocator } from "@/helpers/crypto.ts";
+import { buildWritersAppend } from "@/helpers/writers.ts";
+import { MOD, modern, NOW } from "@/helpers/__tests__/control-write-fixtures.ts";
 import { unusedAdminEffects } from "./admin-fixtures.ts";
 
 /** An admin over a fresh community whose current invite registry content is `registry`. */

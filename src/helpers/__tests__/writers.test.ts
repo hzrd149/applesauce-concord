@@ -3,9 +3,9 @@ import { describe, it } from "@std/testing/bdd";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
-import { giftWrap } from "../../operations/gift-wrap.ts";
-import { editionBinding, groupKey, writersLocator } from "../crypto.ts";
-import { decodeWrap } from "../gift-wrap.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { editionBinding, groupKey, writersLocator } from "@/helpers/crypto.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
 import {
   buildWritersAppend,
   foldWritersLedger,
@@ -14,7 +14,7 @@ import {
   verifyWriterCertificate,
   writerCertificateId,
   type WritersEdition,
-} from "../writers.ts";
+} from "@/helpers/writers.ts";
 
 const communityId = "01".repeat(32);
 const channelId = "02".repeat(32);

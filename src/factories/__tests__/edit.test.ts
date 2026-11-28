@@ -1,10 +1,10 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { EDIT_KIND } from "../../helpers/edit.ts";
-import { bindToChannel } from "../../operations/channel.ts";
-import { checkChatBinding } from "../../helpers/chat.ts";
-import { EditFactory } from "../edit.ts";
+import { EDIT_KIND } from "@/helpers/edit.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { checkChatBinding } from "@/helpers/chat.ts";
+import { EditFactory } from "@/factories/edit.ts";
 
 describe("EditFactory", () => {
   it("targets a message with new content", async () => {

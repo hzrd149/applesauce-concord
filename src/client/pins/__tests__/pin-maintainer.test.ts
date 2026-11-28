@@ -9,15 +9,15 @@ import { PrivateKeySigner } from "applesauce-signers";
 import type { Debugger } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 
-import { sealRumor } from "../../../operations/gift-wrap.ts";
-import type { CommunityState, ConcordSyncPhase } from "../../../types.ts";
-import { createPinProof, encodePinList, type PinEntry, type PinProof, verifyPinEntry } from "../../../helpers/pins.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnostics.ts";
-import { DutyScope } from "../../runtime/lifecycle.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import { PinMaintainer, type PinMaintainerHost, type PinMaintainerOptions } from "../pin-maintainer.ts";
-import { RequiredPublishError } from "../../runtime/required-publish.ts";
-import { type Deferred, deferred, ManualClock } from "../../__tests__/test-utils.ts";
+import { sealRumor } from "@/operations/gift-wrap.ts";
+import type { CommunityState, ConcordSyncPhase } from "@/types.ts";
+import { createPinProof, encodePinList, type PinEntry, type PinProof, verifyPinEntry } from "@/helpers/pins.ts";
+import { type ConcordDiagnostic, DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
+import { DutyScope } from "@/client/runtime/lifecycle.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import { PinMaintainer, type PinMaintainerHost, type PinMaintainerOptions } from "@/client/pins/pin-maintainer.ts";
+import { RequiredPublishError } from "@/client/runtime/required-publish.ts";
+import { type Deferred, deferred, ManualClock } from "@/client/__tests__/test-utils.ts";
 
 const CHANNEL = "ab".repeat(32);
 const CONV_KEY = new Uint8Array(32).fill(2);

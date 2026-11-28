@@ -7,16 +7,21 @@ import type { Filter } from "applesauce-core/helpers/filter";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, from, Observable, Subject } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { deriveConcordKeys, type PlaneInfo, wrapForTarget } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { DataSync } from "../data-sync.ts";
-import { SyncScheduler } from "../scheduler.ts";
-import type { EpochWalkInputs } from "../context.ts";
-import { type StreamBatch, type StreamSyncContext, SyncIngressOverflow, SyncStreamError } from "../sync-stream.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { deriveConcordKeys, type PlaneInfo, wrapForTarget } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { DataSync } from "@/client/sync/data-sync.ts";
+import { SyncScheduler } from "@/client/sync/scheduler.ts";
+import type { EpochWalkInputs } from "@/client/sync/context.ts";
+import {
+  type StreamBatch,
+  type StreamSyncContext,
+  SyncIngressOverflow,
+  SyncStreamError,
+} from "@/client/sync/sync-stream.ts";
 
 function gate() {
   let resolve!: () => void;

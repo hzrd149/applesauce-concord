@@ -1,11 +1,11 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { deriveBaseKeys, deriveChannelPlanes } from "../../../helpers/keys.ts";
-import type { JoinMaterial } from "../../../types.ts";
-import { deferred } from "../../__tests__/test-utils.ts";
-import { CommunityMessaging } from "../messaging.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { deriveBaseKeys, deriveChannelPlanes } from "@/helpers/keys.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { deferred } from "@/client/__tests__/test-utils.ts";
+import { CommunityMessaging } from "@/client/channels/messaging.ts";
 import { of } from "rxjs";
 
 it("an upload finished after rotation cannot publish under a new root or epoch", async () => {

@@ -2,12 +2,12 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { createLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "../../storage/cleanup-coordinator.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../../storage/envelopes/memory/database.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { materialRemovalHooks } from "../material-cleanup.ts";
-import { MaterialLedger } from "../material-ledger.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { AccountCleanupCoordinator, envelopeCleanupDatabase } from "@/client/storage/cleanup-coordinator.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { materialRemovalHooks } from "@/client/runtime/material-cleanup.ts";
+import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
 
 describe("material removal hooks", () => {
   it("hands off a settled but unknown ledger write for recovery without releasing the fence early", async () => {

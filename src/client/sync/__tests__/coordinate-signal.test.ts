@@ -2,11 +2,11 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { BehaviorSubject } from "rxjs";
 
-import { createCommunity } from "../../../helpers/community.ts";
-import type { JoinMaterial } from "../../../types.ts";
-import { trackedAbort } from "../../__tests__/abort-tracking.ts";
-import { valueStream } from "../../runtime/value-stream.ts";
-import { CoordinateChangedError, coordinateSignal } from "../coordinate-signal.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { trackedAbort } from "@/client/__tests__/abort-tracking.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import { CoordinateChangedError, coordinateSignal } from "@/client/sync/coordinate-signal.ts";
 
 async function fixture() {
   const { material } = await createCommunity({ ownerPubkey: "aa".repeat(32), name: "Test", relays: [] });

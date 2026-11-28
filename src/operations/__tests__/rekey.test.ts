@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { buildRekeyRumors, REKEY_BLOBS_PER_EVENT, REKEY_KIND } from "../../helpers/rekey.ts";
-import { includeRekeyChunk } from "../rekey.ts";
+import { buildRekeyRumors, REKEY_BLOBS_PER_EVENT, REKEY_KIND } from "@/helpers/rekey.ts";
+import { includeRekeyChunk } from "@/operations/rekey.ts";
 
 const blank = (kind: number) => ({ kind, content: "", tags: [] as string[][], created_at: 0 });
 

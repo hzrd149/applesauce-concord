@@ -6,13 +6,13 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject, EMPTY } from "rxjs";
 
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import type { ConcordKeys, PlaneInfo } from "../../helpers/keys.ts";
-import { ConcordCommunity } from "../community.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
-import type { SyncRead } from "../sync/context.ts";
-import type { DataSync } from "../sync/data-sync.ts";
-import type { StreamSyncContext } from "../sync/sync-stream.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import type { ConcordKeys, PlaneInfo } from "@/helpers/keys.ts";
+import { ConcordCommunity } from "@/client/community.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import type { SyncRead } from "@/client/sync/context.ts";
+import type { DataSync } from "@/client/sync/data-sync.ts";
+import type { StreamSyncContext } from "@/client/sync/sync-stream.ts";
 import { type FakeRelayPool, fakeRelayPool } from "./test-utils.ts";
 
 interface SyncInternals {

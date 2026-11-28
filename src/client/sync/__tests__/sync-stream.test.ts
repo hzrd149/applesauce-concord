@@ -7,14 +7,14 @@ import { getSeenRelays } from "applesauce-core/helpers/relays";
 import { RelayPool, type RelayPoolOptions } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY, from, Observable, Subject } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { channelEpochOf, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { trackedAbort } from "../../__tests__/abort-tracking.ts";
-import type { EpochWalkInputs } from "../context.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { channelEpochOf, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { trackedAbort } from "@/client/__tests__/abort-tracking.ts";
+import type { EpochWalkInputs } from "@/client/sync/context.ts";
 import {
   startOnSubscribe,
   streamAuthorBatch,
@@ -22,7 +22,7 @@ import {
   type StreamSyncContext,
   SyncIngressOverflow,
   SyncStreamError,
-} from "../sync-stream.ts";
+} from "@/client/sync/sync-stream.ts";
 
 function gate<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;

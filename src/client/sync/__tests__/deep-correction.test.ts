@@ -2,15 +2,15 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { PrivateKeySigner } from "applesauce-signers";
-import { DissolutionFactory } from "../../../factories/control.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { buildRefounding, deriveConcordKeys, readRekey, wrapForTarget } from "../../../helpers/keys.ts";
-import { refoundAuthority, vacVerifier } from "../../../helpers/permissions.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import { type JoinMaterial, PERM } from "../../../types.ts";
-import { acceptedForkEdges, type DeepCorrectionOptions, stageDeepCorrection } from "../deep-correction.ts";
-import { decodeReceivedWrap } from "../receive.ts";
+import { DissolutionFactory } from "@/factories/control.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { buildRefounding, deriveConcordKeys, readRekey, wrapForTarget } from "@/helpers/keys.ts";
+import { refoundAuthority, vacVerifier } from "@/helpers/permissions.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { type JoinMaterial, PERM } from "@/types.ts";
+import { acceptedForkEdges, type DeepCorrectionOptions, stageDeepCorrection } from "@/client/sync/deep-correction.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
 
 async function branchFixture() {
   const ownerSigner = new PrivateKeySigner(new Uint8Array(32).fill(1));

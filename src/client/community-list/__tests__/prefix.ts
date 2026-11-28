@@ -1,10 +1,10 @@
 // Test helper (not a test file): drive a Community List repack and restart a sync from any acknowledged prefix.
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { ISigner } from "applesauce-signers";
-import { ConcordCommunityListSync, type ConcordCommunityListSyncOptions } from "../sync.ts";
-import { type CommunityListFragment, encodeCommunityListFragment } from "../../../helpers/community-list-wire.ts";
-import type { ParsedCommunityList } from "../../../helpers/community-list.ts";
-import type { CommunityListCommunity } from "../../../types.ts";
+import { ConcordCommunityListSync, type ConcordCommunityListSyncOptions } from "@/client/community-list/sync.ts";
+import { type CommunityListFragment, encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import type { ParsedCommunityList } from "@/helpers/community-list.ts";
+import type { CommunityListCommunity } from "@/types.ts";
 
 /** The community that only a tombstone mentions in {@link cyclicVault}. */
 export const TOMBSTONED_COMMUNITY: string = "ff".repeat(32);

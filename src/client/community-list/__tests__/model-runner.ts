@@ -19,23 +19,23 @@ import { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import type { PublishResponse } from "applesauce-relay";
-import { ConcordClient } from "../../client.ts";
-import { COMMUNITY_LIST_READ_RETRY } from "../read.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { fakeRelayPool } from "../../__tests__/test-utils.ts";
+import { ConcordClient } from "@/client/client.ts";
+import { COMMUNITY_LIST_READ_RETRY } from "@/client/community-list/read.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   type CommunityListFragment,
   decodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
+} from "@/helpers/community-list-wire.ts";
 import {
   liveCommunities,
   mergeCommunities,
   mergeCommunityTombstones,
   parseCommunityList,
   type ParsedCommunityList,
-} from "../../../helpers/community-list.ts";
-import type { CommunityListCommunity, JoinMaterial } from "../../../types.ts";
+} from "@/helpers/community-list.ts";
+import type { CommunityListCommunity, JoinMaterial } from "@/types.ts";
 import {
   type EvidenceResetCause,
   fragmentView,
@@ -55,7 +55,7 @@ import {
   type SignerMethod,
   type TraceEntry,
 } from "./model-core.ts";
-import { communityListMirrorKey } from "../../storage/key-value/keys.ts";
+import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 
 /** What a run needs besides the run itself. */
 export interface ModelEnv {

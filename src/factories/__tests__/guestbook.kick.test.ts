@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { KICK_KIND } from "../../helpers/guestbook.ts";
-import { KickFactory } from "../guestbook.ts";
+import { KICK_KIND } from "@/helpers/guestbook.ts";
+import { KickFactory } from "@/factories/guestbook.ts";
 
 describe("KickFactory", () => {
   it("carries the vac proof", async () => {

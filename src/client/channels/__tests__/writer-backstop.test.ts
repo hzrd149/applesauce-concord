@@ -2,19 +2,19 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { PrivateKeySigner } from "applesauce-signers";
-import { controlGroupKey, writerGroupKey } from "../../../helpers/crypto.ts";
-import { decodeWrap } from "../../../helpers/gift-wrap.ts";
+import { controlGroupKey, writerGroupKey } from "@/helpers/crypto.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
 import {
   buildWritersAppend,
   foldWritersLedger,
   parseWritersEdition,
   signWriterCertificate,
-} from "../../../helpers/writers.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { normalizeStorage } from "../../storage/key-value/storage.ts";
-import { WriterBackstopAttempts } from "../../storage/key-value/writer-backstop-attempts.ts";
-import { buildChannelAccessWraps, openChannelAccess } from "../access-delivery.ts";
+} from "@/helpers/writers.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { normalizeStorage } from "@/client/storage/key-value/storage.ts";
+import { WriterBackstopAttempts } from "@/client/storage/key-value/writer-backstop-attempts.ts";
+import { buildChannelAccessWraps, openChannelAccess } from "@/client/channels/access-delivery.ts";
 import {
   planWriterBackstop,
   type WriterBackstopAction,
@@ -23,7 +23,7 @@ import {
   type WriterBackstopSnapshot,
   writerClosingStops,
   writerDeliveryCoverage,
-} from "../writer-backstop.ts";
+} from "@/client/channels/writer-backstop.ts";
 
 const CID = "01".repeat(32);
 const CHANNEL = "02".repeat(32);

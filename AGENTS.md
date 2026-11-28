@@ -19,18 +19,24 @@
 - `deno.json` is authoritative for `@applesauce/concord`: Deno-native TypeScript published directly to JSR. Do not
   introduce an npm/tsc build, `package.json`, or `dist/`.
 - Use `deno install` for the configured manual `nodeModulesDir`. Resolve dependency versions through `deno.json`; do not
-  assume sibling checkout links exist. Keep external source imports bare and relative imports suffixed `.ts`.
-- Library gates: `deno task check` (checks `src/` and `e2e/`), `deno task lint`, `deno fmt --check`, and
+  assume sibling checkout links exist. Keep external source imports bare and relative imports suffixed `.ts`. Test code
+  (`src/**/__tests__/`, `e2e/`, `conformance/`) imports library modules through the `@/` alias for `src/`
+  (`@/client/community.ts`); same-folder imports stay `./`. Library source keeps relative imports.
+- Library gates: `deno task check` (checks `src/`, `e2e/` and `conformance/`), `deno task lint`, `deno fmt --check`, and
   `deno task test`. Format only intended files with `deno fmt <paths>`; use `git diff --check` before committing.
 - Focus tests with `deno task test src/helpers/__tests__/invite-bundle.test.ts`, optionally `--filter "text"`. Tests use
   `@std/testing`/`@std/expect`; keep op/resource sanitizers enabled.
 - Put suites in `__tests__/` beside the tested module and name them `<module>.test.ts` or `<module>.<scenario>.test.ts`;
-  tests of shared test utilities stay beside those utilities in `__tests__/`; end-to-end workflows belong in root
-  `e2e/`.
-- Run module tests with `deno task test:unit`, end-to-end tests with `deno task test:e2e`, or both with
-  `deno task test`.
-- The test task grants only `--allow-read=src,e2e --allow-env=DEBUG,TERM`, with no network access. Fix leaks and
-  unintended I/O rather than broadening permissions or disabling sanitizers.
+  tests of shared test utilities stay beside those utilities in `__tests__/`; end-to-end workflows belong in a
+  feature-area folder of root `e2e/` (`e2e/<area>/<workflow>.test.ts`, shared fixtures in `e2e/fixtures/`); keep the
+  area list in `e2e/README.md` current.
+- Root `conformance/` holds the MUST/SHOULD conformance ledger (`ledger.ts`, rules mapped to the `src/`-relative tests
+  that prove them), the guard-mutation manifest (`mutations.ts`) and the scratch-clone sweep runner (`sweep.ts`), with
+  their guards in `conformance/__tests__/`. When renaming, moving or deleting a cited test, update its ledger row.
+- Run module tests with `deno task test:unit`, end-to-end tests with `deno task test:e2e`, conformance guards with
+  `deno task test:conformance`, or all of them with `deno task test`.
+- The test task grants only `--allow-read=src,e2e,conformance --allow-env=DEBUG,TERM`, with no network access. Fix leaks
+  and unintended I/O rather than broadening permissions or disabling sanitizers.
 - `docs/` is a VitePress workspace (`deno task docs:dev`, `deno task docs:build`). Update the matching guide or
   reference page when public API or behavior changes; the build fails on dead links.
 

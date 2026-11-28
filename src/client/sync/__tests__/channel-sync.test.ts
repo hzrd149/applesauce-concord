@@ -17,14 +17,14 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
 
-import { StreamSigners } from "../../runtime/auth.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { getWrapSeal } from "../../../helpers/gift-wrap.ts";
-import { buildChannelRekey, deriveChannelKeys } from "../../../helpers/keys.ts";
-import { wrapSeal } from "../../../operations/gift-wrap.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { getWrapSeal } from "@/helpers/gift-wrap.ts";
+import { buildChannelRekey, deriveChannelKeys } from "@/helpers/keys.ts";
+import { wrapSeal } from "@/operations/gift-wrap.ts";
 
-import type { ChannelKey } from "../../../types.ts";
-import { type ChannelSyncContext, syncChannelEpochs } from "../channel-sync.ts";
+import type { ChannelKey } from "@/types.ts";
+import { type ChannelSyncContext, syncChannelEpochs } from "@/client/sync/channel-sync.ts";
 
 // Same servingPool shape as client/sync/__tests__/sync.test.ts and
 // e2e/private-channel.test.ts.

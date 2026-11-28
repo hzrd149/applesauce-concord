@@ -3,10 +3,10 @@ import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { INVITE_LIST_KIND } from "../../helpers/invite-list.ts";
-import type { InviteListInvite } from "../../types.ts";
-import { InviteListFactory } from "../invite-list.ts";
-import { mintInvite, revokeInvite } from "../../operations/invite-list.ts";
+import { INVITE_LIST_KIND } from "@/helpers/invite-list.ts";
+import type { InviteListInvite } from "@/types.ts";
+import { InviteListFactory } from "@/factories/invite-list.ts";
+import { mintInvite, revokeInvite } from "@/operations/invite-list.ts";
 
 const entry = (token: string): InviteListInvite => ({
   token,

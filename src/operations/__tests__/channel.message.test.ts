@@ -11,12 +11,12 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
 import { kinds } from "applesauce-core/helpers/event";
-import { bindToChannel, includeMediaEncryption } from "../channel.ts";
-import { checkChatBinding } from "../../helpers/chat.ts";
-import { controlGroupKey } from "../../helpers/crypto.ts";
-import { parseImeta } from "../../helpers/imeta.ts";
-import { sealRumor, toRumor, wrapSeal } from "../gift-wrap.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
+import { bindToChannel, includeMediaEncryption } from "@/operations/channel.ts";
+import { checkChatBinding } from "@/helpers/chat.ts";
+import { controlGroupKey } from "@/helpers/crypto.ts";
+import { parseImeta } from "@/helpers/imeta.ts";
+import { sealRumor, toRumor, wrapSeal } from "@/operations/gift-wrap.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
 
 describe("channel message composition", () => {
   it("binds channel/epoch, p-tags mentions, emoji-tags shortcodes", async () => {

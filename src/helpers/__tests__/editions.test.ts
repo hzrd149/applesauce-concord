@@ -1,9 +1,9 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { EditionFactory } from "../../factories/control.ts";
+import { EditionFactory } from "@/factories/control.ts";
 
-import { VSK } from "../../types.ts";
+import { VSK } from "@/types.ts";
 import {
   aclLocator,
   editionBinding,
@@ -12,10 +12,10 @@ import {
   syncLocator,
   tenureLocator,
   writersLocator,
-} from "../crypto.ts";
-import { offsetEditionVersion, parseEditionVersion } from "../edition-version.ts";
-import { computeEditionHash, resolveEditionPin } from "../editions.ts";
-import type { DecodedEvent } from "../../types.ts";
+} from "@/helpers/crypto.ts";
+import { offsetEditionVersion, parseEditionVersion } from "@/helpers/edition-version.ts";
+import { computeEditionHash, resolveEditionPin } from "@/helpers/editions.ts";
+import type { DecodedEvent } from "@/types.ts";
 
 describe("edition builder", () => {
   it("preserves the exact successor across the JS integer boundary and refuses u64 overflow", async () => {

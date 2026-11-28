@@ -8,27 +8,27 @@ import { ChatMessageFactory } from "applesauce-common/factories";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { filter, firstValueFrom, Subject, timeout } from "rxjs";
-import { ConcordClient } from "../client.ts";
-import { ConcordCommunity, type ConcordCommunityOptions } from "../community.ts";
-import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
-import { readMirrorDocument, writeMirrorDocument } from "../community-list/mirror.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
-import { createMemoryMediaStoreFactory } from "../storage/media/memory.ts";
-import type { ConcordMediaStoreFactory } from "../storage/media/store.ts";
+import { ConcordClient } from "@/client/client.ts";
+import { ConcordCommunity, type ConcordCommunityOptions } from "@/client/community.ts";
+import type { ConcordDiagnostic } from "@/client/runtime/diagnostics.ts";
+import { readMirrorDocument, writeMirrorDocument } from "@/client/community-list/mirror.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { createMemoryMediaStoreFactory } from "@/client/storage/media/memory.ts";
+import type { ConcordMediaStoreFactory } from "@/client/storage/media/store.ts";
 import {
   communityListMirrorKey,
   pendingRefoundingStorageKey,
   privateChannelWriteProofsKey,
-} from "../storage/key-value/keys.ts";
-import { createLegacyCommunity, historicalBaseRotation } from "../../helpers/__tests__/test-utils.ts";
-import { controlSignerGroupKey } from "../../helpers/crypto.ts";
-import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
-import { COMMUNITY_LIST_KIND } from "../../helpers/community-list.ts";
-import { COMMUNITY_LIST_FRAGMENT_KIND, encodeCommunityListFragment } from "../../helpers/community-list-wire.ts";
-import { deriveConcordKeys, wrapForTarget } from "../../helpers/keys.ts";
-import { bindToChannel } from "../../operations/channel.ts";
-import type { JoinMaterial } from "../../types.ts";
+} from "@/client/storage/key-value/keys.ts";
+import { createLegacyCommunity, historicalBaseRotation } from "@/helpers/__tests__/test-utils.ts";
+import { controlSignerGroupKey } from "@/helpers/crypto.ts";
+import { buildInviteBundle } from "@/helpers/invite-bundle.ts";
+import { COMMUNITY_LIST_KIND } from "@/helpers/community-list.ts";
+import { COMMUNITY_LIST_FRAGMENT_KIND, encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import { deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import type { JoinMaterial } from "@/types.ts";
 import { fakeRelayPool, Gate, type GateCall } from "./test-utils.ts";
 import { seedChatHistory, signedChatEnvelope } from "./envelope-fixtures.ts";
 import { settle, waitFor } from "./settle.ts";

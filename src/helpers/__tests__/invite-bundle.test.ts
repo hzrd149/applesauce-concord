@@ -9,7 +9,7 @@ import { base64urlnopad } from "@scure/base";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import type { NostrEvent } from "applesauce-core/helpers";
 
-import { communityId } from "../crypto.ts";
+import { communityId } from "@/helpers/crypto.ts";
 import {
   buildInviteBundle,
   decodeFragment,
@@ -29,9 +29,9 @@ import {
   RELAY_DICTIONARY,
   STOCK_RELAYS,
   validateInviteBundle,
-} from "../invite-bundle.ts";
-import { getInviteBundleLocator } from "../invite-list.ts";
-import type { InviteBundle, InviteListInvite, JoinMaterial } from "../../types.ts";
+} from "@/helpers/invite-bundle.ts";
+import { getInviteBundleLocator } from "@/helpers/invite-list.ts";
+import type { InviteBundle, InviteListInvite, JoinMaterial } from "@/types.ts";
 
 // ── Shared valid owner triple, hand-derived from CORD-02 Appendix A.4 —
 // community_id = sha256("concord/community" || owner_xonly[32] || owner_salt[32]).
@@ -951,7 +951,7 @@ describe("getInviteBundleLocator coordinate (TEST-01/D-13)", () => {
 
 describe("Armada interop for invite links and bundles", () => {
   it("parses Armada-style links with an app scheme, a query or a bare naddr, and refuses other coordinates", async () => {
-    const { buildInviteLink, parseInviteLink, INVITE_BUNDLE_KIND } = await import("../invite-bundle.ts");
+    const { buildInviteLink, parseInviteLink, INVITE_BUNDLE_KIND } = await import("@/helpers/invite-bundle.ts");
     const { naddrEncode } = await import("applesauce-core/helpers/pointers");
     const signer = "ab".repeat(32);
     const token = new Uint8Array(16).fill(1);

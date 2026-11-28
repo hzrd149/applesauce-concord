@@ -8,7 +8,7 @@ import {
   type Rows,
   type Table,
   type Transaction,
-} from "../index.ts";
+} from "@/client/storage/envelopes/index.ts";
 
 type Row = Rows[Table];
 type Data = Map<Table, Map<string, Row>>;

@@ -1,6 +1,6 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { pick } from "../pick.ts";
+import { pick } from "@/client/runtime/pick.ts";
 
 describe("pick", () => {
   it("copies exactly the named fields, including undefined ones", () => {

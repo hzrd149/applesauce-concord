@@ -4,11 +4,11 @@ import { EventStore } from "applesauce-core";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import { ConcordCommunity } from "../community.ts";
-import { CommunityLifecycle, type CommunityTeardownPhase } from "../runtime/community-lifecycle.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
-import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { ConcordCommunity } from "@/client/community.ts";
+import { CommunityLifecycle, type CommunityTeardownPhase } from "@/client/runtime/community-lifecycle.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
 import { settle } from "./settle.ts";
 import { fakeRelayPool } from "./test-utils.ts";
 

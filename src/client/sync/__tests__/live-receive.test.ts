@@ -4,13 +4,13 @@ import { stub } from "@std/testing/mock";
 import { EventStore } from "applesauce-core";
 import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
 import { PrivateKeySigner } from "applesauce-signers";
-import { createCommunity } from "../../../helpers/community.ts";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { deriveConcordKeys, type PlaneInfo, wrapForTarget } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { sealRumor, toRumor, type WrapOptions, wrapSeal } from "../../../operations/gift-wrap.ts";
-import { LiveReceive, LiveReceiveError } from "../live-receive.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { deriveConcordKeys, type PlaneInfo, wrapForTarget } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { sealRumor, toRumor, type WrapOptions, wrapSeal } from "@/operations/gift-wrap.ts";
+import { LiveReceive, LiveReceiveError } from "@/client/sync/live-receive.ts";
 
 function gate() {
   let resolve!: () => void;

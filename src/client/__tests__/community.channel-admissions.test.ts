@@ -5,13 +5,13 @@ import { EventStore } from "applesauce-core";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import type { PlaneInfo } from "../../helpers/keys.ts";
-import type { DecodedEvent } from "../../types.ts";
-import type { ChannelAdmission } from "../channels/channel-admissions.ts";
-import { ConcordCommunity } from "../community.ts";
-import type { StoredEnvelope } from "../storage/envelopes/database.ts";
-import { memoryStorage } from "../storage/key-value/memory.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import type { PlaneInfo } from "@/helpers/keys.ts";
+import type { DecodedEvent } from "@/types.ts";
+import type { ChannelAdmission } from "@/client/channels/channel-admissions.ts";
+import { ConcordCommunity } from "@/client/community.ts";
+import type { StoredEnvelope } from "@/client/storage/envelopes/database.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { settle } from "./settle.ts";
 import { fakeRelayPool } from "./test-utils.ts";
 

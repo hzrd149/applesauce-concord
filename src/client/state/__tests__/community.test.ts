@@ -2,18 +2,22 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { BehaviorSubject, of } from "rxjs";
-import { VOICE_PRESENCE_JOINED_EXAMPLE } from "../../../__tests__/cord-wire-fixtures.ts";
-import { EditionFactory } from "../../../factories/control.ts";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { banlistLocator } from "../../../helpers/crypto.ts";
-import { PLAINTEXT_SEAL_KIND } from "../../../helpers/gift-wrap.ts";
-import { VSK } from "../../../types.ts";
-import { fixture } from "../../storage/envelopes/__tests__/conformance.ts";
-import type { Envelope } from "../../storage/envelopes/database.ts";
-import { observeMembership } from "../community.ts";
-import { type AcceptedGuestbook, authorizesMembershipKick, MembershipProjections } from "../membership-projections.ts";
+import { VOICE_PRESENCE_JOINED_EXAMPLE } from "@/__tests__/cord-wire-fixtures.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { banlistLocator } from "@/helpers/crypto.ts";
+import { PLAINTEXT_SEAL_KIND } from "@/helpers/gift-wrap.ts";
+import { VSK } from "@/types.ts";
+import { fixture } from "@/client/storage/envelopes/__tests__/conformance.ts";
+import type { Envelope } from "@/client/storage/envelopes/database.ts";
+import { observeMembership } from "@/client/state/community.ts";
+import {
+  type AcceptedGuestbook,
+  authorizesMembershipKick,
+  MembershipProjections,
+} from "@/client/state/membership-projections.ts";
 
 const OWNER = "ab".repeat(32);
 const ALICE = "11".repeat(32);

@@ -8,15 +8,15 @@ import type { ISigner } from "applesauce-signers";
 import { EventMemory, type IAsyncEventDatabase } from "applesauce-core";
 import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import type { ConcordStorage } from "../storage/key-value/storage.ts";
-import type { DutyClock } from "../runtime/lifecycle.ts";
-import { CommunityLifecycle } from "../runtime/community-lifecycle.ts";
-import type { CommunityRuntime } from "../runtime/community-runtime.ts";
-import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
-import type { ConcordCommunityView } from "../state/authority.ts";
-import type { RootRotationOptions, RootRotationView } from "../sync/root-rotation.ts";
-import type { CommunityState, ConcordSyncPhase } from "../../types.ts";
-import type { PrivateChannelAuthority } from "../channels/private-channel.ts";
+import type { ConcordStorage } from "@/client/storage/key-value/storage.ts";
+import type { DutyClock } from "@/client/runtime/lifecycle.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import type { CommunityRuntime } from "@/client/runtime/community-runtime.ts";
+import { type ValueStream, valueStream } from "@/client/runtime/value-stream.ts";
+import type { ConcordCommunityView } from "@/client/state/authority.ts";
+import type { RootRotationOptions, RootRotationView } from "@/client/sync/root-rotation.ts";
+import type { CommunityState, ConcordSyncPhase } from "@/types.ts";
+import type { PrivateChannelAuthority } from "@/client/channels/private-channel.ts";
 
 /** A promise with its settle functions exposed. */
 export interface Deferred<T> {

@@ -1,8 +1,8 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { defer, EMPTY, of } from "rxjs";
-import { valueStream } from "../../runtime/value-stream.ts";
-import { WriterLedger } from "../writer-ledger.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import { WriterLedger } from "@/client/channels/writer-ledger.ts";
 import { channelId, neverExpected, writerFixture } from "./writer-fixture.ts";
 
 async function fixture() {

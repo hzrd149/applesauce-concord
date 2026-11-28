@@ -6,8 +6,14 @@ import { spy } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
-import { DutyCancelledError, type DutyContext, type DutyReport, DutyScope, systemClock } from "../lifecycle.ts";
-import { deferred, Gate, gatedSigner, ManualClock } from "../../__tests__/test-utils.ts";
+import {
+  DutyCancelledError,
+  type DutyContext,
+  type DutyReport,
+  DutyScope,
+  systemClock,
+} from "@/client/runtime/lifecycle.ts";
+import { deferred, Gate, gatedSigner, ManualClock } from "@/client/__tests__/test-utils.ts";
 
 function fixture(options: { random?: number; maxSettledKeys?: number } = {}) {
   const clock = new ManualClock({ random: options.random });

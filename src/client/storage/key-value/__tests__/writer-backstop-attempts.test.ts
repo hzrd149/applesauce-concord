@@ -1,9 +1,12 @@
 import { it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { writerBackstopAttemptsKey, writerBackstopChannelsKey } from "../keys.ts";
-import { memoryStorage } from "../memory.ts";
-import { eraseWriterBackstopAttempts, WriterBackstopAttempts } from "../writer-backstop-attempts.ts";
+import { writerBackstopAttemptsKey, writerBackstopChannelsKey } from "@/client/storage/key-value/keys.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import {
+  eraseWriterBackstopAttempts,
+  WriterBackstopAttempts,
+} from "@/client/storage/key-value/writer-backstop-attempts.ts";
 
 const ACCOUNT = "aa".repeat(32);
 const COMMUNITY = "bb".repeat(32);

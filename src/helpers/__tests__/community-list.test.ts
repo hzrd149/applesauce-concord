@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import * as CommunityListModule from "../community-list.ts";
+import * as CommunityListModule from "@/helpers/community-list.ts";
 
 import {
   COMMUNITY_LIST_KIND,
@@ -20,14 +20,14 @@ import {
   mergeCommunityTombstones,
   parseCommunityList,
   unlockCommunityList,
-} from "../community-list.ts";
-import { CommunityListFactory } from "../../factories/community-list.ts";
-import type { CommunityListCommunity, CommunityTombstone, JoinMaterial } from "../../types.ts";
+} from "@/helpers/community-list.ts";
+import { CommunityListFactory } from "@/factories/community-list.ts";
+import type { CommunityListCommunity, CommunityTombstone, JoinMaterial } from "@/types.ts";
 import {
   CORD_COMMUNITY_LIST_CAP_SENTENCE,
   CORD_COMMUNITY_LIST_MEMBERSHIP_CAP,
   CORD_ROUND_TRIP_SENTENCE,
-} from "../../__tests__/cord-wire-fixtures.ts";
+} from "@/__tests__/cord-wire-fixtures.ts";
 
 describe("community-list CRDT", () => {
   const mkCommunity = (id: string, epoch: number, at: number) => ({

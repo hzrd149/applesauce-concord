@@ -1,14 +1,14 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { createCommunity, deriveKeys, verifyOwner } from "../community.ts";
+import { createCommunity, deriveKeys, verifyOwner } from "@/helpers/community.ts";
 
 import {
   CORD_METADATA_CAPS,
   multiByteStringOfBytes,
   multiByteStringOverBytes,
   utf8Bytes,
-} from "../../__tests__/cord-wire-fixtures.ts";
+} from "@/__tests__/cord-wire-fixtures.ts";
 
 describe("community keys", () => {
   it("createCommunity yields a verifiable owner proof and derivable keys", async () => {

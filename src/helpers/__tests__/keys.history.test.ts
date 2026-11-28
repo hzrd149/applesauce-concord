@@ -10,11 +10,11 @@ import {
   deriveConcordKeys,
   privateHistoryPlanes,
   removePrivateChannelMaterial,
-} from "../keys.ts";
-import { canonicalSnapshotBytes, mergeCommunities } from "../community-list.ts";
-import { decodeCommunityListFragment, encodeCommunityListFragment } from "../community-list-wire.ts";
-import { mergeMaterialChange, parseCommunityListMirror } from "../../client/community-list/document.ts";
-import type { ChannelMetadata, JoinMaterial } from "../../types.ts";
+} from "@/helpers/keys.ts";
+import { canonicalSnapshotBytes, mergeCommunities } from "@/helpers/community-list.ts";
+import { decodeCommunityListFragment, encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import { mergeMaterialChange, parseCommunityListMirror } from "@/client/community-list/document.ts";
+import type { ChannelMetadata, JoinMaterial } from "@/types.ts";
 
 const privateChannel: ChannelMetadata = { channel_id: "43".repeat(32), name: "chat", private: true };
 const publicChannel: ChannelMetadata = { ...privateChannel, private: false };

@@ -1,0 +1,3487 @@
+// ConcordClient over a dependency-injected EventStore/RelayPool — no network.
+// Exercises the Community List (kind 13302) cast wiring: the client exposes
+// `communityList$`, and `autoUnlock` decides whether the user-signer decryption is
+// issued automatically or left for the app to trigger via the cast's `.unlock()`.
+
+import { describe, it } from "@std/testing/bdd";
+import { expect } from "@std/expect";
+import { assertSpyCalls, spy, stub } from "@std/testing/mock";
+import { BehaviorSubject, delay, EMPTY, filter, firstValueFrom, from, NEVER, Observable, Subject } from "rxjs";
+import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { PrivateKeySigner } from "applesauce-signers";
+import { EventStore } from "applesauce-core";
+import { unixNow } from "applesauce-core/helpers/time";
+import "applesauce-common/casts";
+import type { PublishResponse, RelayPool } from "applesauce-relay";
+import { finalizeEvent, getEventHash, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import { base64urlnopad } from "@scure/base";
+
+import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import { ConcordClient } from "@/client/client.ts";
+import { ConcordClientNotStartedError } from "@/client/community-list/sync.ts";
+import { HeldCommunityMismatchError } from "@/client/invites/root-authentication.ts";
+import { ConcordCommunity } from "@/client/community.ts";
+
+import { ConcordCommunityAdmin } from "@/client/administration/admin.ts";
+import { unusedAdminEffects } from "@/client/administration/__tests__/admin-fixtures.ts";
+import { type ConcordInviteLink, ConcordInviteManager } from "@/client/invites/invite-manager.ts";
+import type { ConcordCommunityList } from "@/casts/index.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import {
+  COMMUNITY_LIST_KIND,
+  communityListByteSize,
+  LIST_MAX_BYTES,
+  mergeCommunities,
+} from "@/helpers/community-list.ts";
+import { INVITE_LIST_KIND } from "@/helpers/invite-list.ts";
+import { anchoredLegacyCommunity, createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+
+import { buildRefounding, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+
+import { foldControl } from "@/helpers/control.ts";
+import type { DecodedEvent } from "@/types.ts";
+import type { Filter } from "applesauce-core/helpers/filter";
+import {
+  buildInviteBundle,
+  buildInviteLink,
+  getInviteBundle,
+  INVITE_BUNDLE_KIND,
+  newInviteToken,
+} from "@/helpers/invite-bundle.ts";
+import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
+import type {
+  CommunityListCommunity,
+  CommunityState,
+  ConcordClientStatus,
+  JoinMaterial,
+  RumorTemplate,
+} from "@/types.ts";
+import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
+
+import { settle } from "@/client/__tests__/settle.ts";
+// Longer than the client's post-sync auto-save debounce, so a single flush has fired.
+const settleFlush = () => new Promise((r) => setTimeout(r, 600));
+
+// A RelayPool stand-in with no sockets — requests serve optional authenticated
+// fixtures matching the actual filters; list fixtures still land through the store.
+// `publish` records every event so tests can count kind-13302 republishes.
+function fakePool(opts: { challenge?: string; publishResponses?: PublishResponse[]; events?: NostrEvent[] } = {}): {
+  pool: RelayPool;
+  published: NostrEvent[];
+  authenticatedPubkeys: string[];
+  /** Every live-`subscription()` call's options bag, in call order — lets a
+   *  test capture a scope's `onAuthRequired` handler (CAUTH-01/02: it's only
+   *  ever invoked by a relay's own `auth-required:` refusal, never by
+   *  registration or `challenge$` presence alone) and invoke it directly. */
+  subscriptionOptions: Record<string, unknown>[];
+  /** Every `publish()` call's options bag, in call order, paired by index with
+   *  `published` — lets a test capture and invoke `saveCommunityList`'s
+   *  `onAuthRequired` handler directly (15-05 Task 3). */
+  publishOptions: Record<string, unknown>[];
+  /** Scripted one-shot `publish()` outcomes, consumed in call order before the
+   *  default response: a `PublishResponse[]` resolves that call, an `Error`
+   *  rejects it. A scripted call is not recorded in `published`/`publishOptions`. */
+  publishQueue: Array<PublishResponse[] | Error>;
+} {
+  const authenticated = new Set<string>();
+  const authenticatedPubkeys: string[] = [];
+  const challenge = opts.challenge ?? null;
+  const relay = {
+    url: "wss://fake",
+    challenge,
+    challenge$: new BehaviorSubject<string | null>(challenge),
+    isAuthenticated: (pubkeys: string | string[]) =>
+      (Array.isArray(pubkeys) ? pubkeys : [pubkeys]).every((p) => authenticated.has(p)),
+    authenticate: async (signer: { getPublicKey: () => string | Promise<string> }) => {
+      const pubkey = await signer.getPublicKey();
+      authenticated.add(pubkey);
+      authenticatedPubkeys.push(pubkey);
+      return { ok: true, from: "wss://fake" };
+    },
+    getSupported: async () => null,
+    request: (filters: Filter | Filter[]) => {
+      const fs = Array.isArray(filters) ? filters : [filters];
+      return from(
+        (opts.events ?? []).filter((event) =>
+          fs.some((f) =>
+            (!f.authors || f.authors.includes(event.pubkey)) &&
+            (!f.kinds || f.kinds.includes(event.kind)) &&
+            (f.since === undefined || event.created_at >= f.since) &&
+            (f.until === undefined || event.created_at <= f.until)
+          )
+        ),
+      );
+    },
+    sync: () => EMPTY,
+  };
+  const published: NostrEvent[] = [];
+  const subscriptionOptions: Record<string, unknown>[] = [];
+  const publishOptions: Record<string, unknown>[] = [];
+  const publishQueue: Array<PublishResponse[] | Error> = [];
+  const pool = {
+    status$: challenge
+      ? new BehaviorSubject({
+        "wss://fake": {
+          url: "wss://fake",
+          connected: true,
+          authenticated: false,
+          authenticatedAs: null,
+          authenticatedPubkeys: [],
+          authentications: {},
+          ready: true,
+          challenge,
+        },
+      })
+      : new Subject(),
+    relay: () => relay,
+    subscription: (_relays: string[], _filters: unknown, options: Record<string, unknown> = {}) => {
+      subscriptionOptions.push(options);
+      return NEVER;
+    },
+    request: (_relays: string[], filters: Filter | Filter[]) => relay.request(filters),
+    publish: spy(
+      async (
+        _relays: string[],
+        event: NostrEvent,
+        options: Record<string, unknown> = {},
+      ): Promise<PublishResponse[]> => {
+        const scripted = publishQueue.shift();
+        if (scripted instanceof Error) throw scripted;
+        if (scripted !== undefined) return scripted;
+        published.push(event);
+        publishOptions.push(options);
+        return opts.publishResponses ?? [{ ok: true, from: "wss://fake" }];
+      },
+    ),
+  } as unknown as RelayPool;
+  return { pool, published, authenticatedPubkeys, subscriptionOptions, publishOptions, publishQueue };
+}
+
+// A real genesis community + the self-encrypted 13302 that lists it as a live membership.
+async function setup() {
+  const signer = new PrivateKeySigner(generateSecretKey());
+  const pubkey = await signer.getPublicKey();
+  // Pass-through spy on this setup's own signer; each caller restores it in `finally`.
+  const decrypt = spy(signer.nip44!, "decrypt");
+
+  const genesis = await createLegacyCommunity({
+    ownerPubkey: pubkey,
+    name: "Test",
+    description: "hi",
+    relays: ["wss://fake"],
+  });
+  const cid = genesis.material.community_id;
+  // Mirror the normalized material the community engine derives (held_roots defaults to []), so the
+  // synthetic remote list matches what a real relay copy — itself written from engine material —
+  // would hold. Without this the reconciled engine's material would legitimately differ by one field.
+  const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+  const communities = mergeCommunities([], [{ community_id: cid, seed: material, current: material, added_at: 1 }]);
+  // Wire document keys the array as `entries`; the parsed cast exposes `communities`.
+  const content = await signer.nip44!.encrypt(pubkey, JSON.stringify({ entries: communities, tombstones: [] }));
+  const listEvent = await signer.signEvent({ kind: COMMUNITY_LIST_KIND, content, tags: [], created_at: 1 });
+
+  const store = new EventStore();
+  const { pool, published, publishOptions } = fakePool();
+  const client = new ConcordClient({
+    signer,
+    pool,
+    eventStore: store,
+    storage: memoryStorage(),
+    relays: ["wss://fake"],
+  });
+  return { signer, pubkey, decrypt, genesis, cid, listEvent, store, client, pool, published, publishOptions };
+}
+
+const firstList = (client: ConcordClient) =>
+  firstValueFrom(client.communityList$.pipe(filter((c): c is ConcordCommunityList => !!c)));
+
+const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
+const inviteListPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === INVITE_LIST_KIND);
+
+/** Pairs each recorded `publish()` call's event with its options bag (same push order,
+ *  same index) and filters to the Community List publishes — 15-05 Task 3. */
+const listPublishOptions = (published: NostrEvent[], publishOptions: Record<string, unknown>[]) =>
+  published
+    .map((event, i) => ({ event, options: publishOptions[i]! }))
+    .filter(({ event }) => event.kind === COMMUNITY_LIST_FRAGMENT_KIND);
+
+async function decryptInviteList(signer: PrivateKeySigner, event: NostrEvent) {
+  const pubkey = await signer.getPublicKey();
+  return JSON.parse(await signer.nip44!.decrypt(pubkey, event.content)) as {
+    entries: Array<{
+      token: string;
+      signer_sk: string;
+      community_id: string;
+      url: string;
+      label?: string;
+      channels?: string[];
+    }>;
+    tombstones: Array<{ token: string; community_id: string }>;
+  };
+}
+
+describe("ConcordClient community list (DI, no network)", () => {
+  it("serializes concurrent community material persistence from the latest list", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const first =
+      (await createLegacyCommunity({ ownerPubkey: pubkey, name: "First", relays: ["wss://fake"] })).material;
+    const second =
+      (await createLegacyCommunity({ ownerPubkey: pubkey, name: "Second", relays: ["wss://fake"] })).material;
+    const storage = memoryStorage();
+    const writes: string[] = [];
+    // Each blocked write hands its release function out on barrier$ (D-38): no polling.
+    const barrier$ = new Subject<() => void>();
+    const setItem = stub(storage, "setItem", async (_key: string, value: string): Promise<void> => {
+      writes.push(value);
+      await new Promise<void>((resolve) => barrier$.next(resolve));
+    });
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool: fakePool().pool, eventStore: store, storage });
+    try {
+      Object.defineProperty(client, "pubkey", { value: pubkey });
+      const entries = [first, second].map((material, added_at) => ({
+        community_id: material.community_id,
+        seed: material,
+        current: material,
+        added_at,
+      }));
+      (client as unknown as { document: { replace(next: { entries: CommunityListCommunity[] }): void } }).document
+        .replace({ entries });
+      const engines = new Map<string, ConcordCommunity>();
+      const internals = client as unknown as { setEngine(cid: string, community: ConcordCommunity): void };
+      for (const material of [first, second]) {
+        engines.set(
+          material.community_id,
+          new ConcordCommunity({
+            material,
+            signer,
+            pubkey,
+            pool: fakePool().pool,
+            eventStore: store,
+          }),
+        );
+      }
+      for (const [cid, engine] of engines) internals.setEngine(cid, engine);
+      const persist = (changed: JoinMaterial) =>
+        (client as unknown as {
+          membership: { persistMaterialChange(changed: JoinMaterial, source: ConcordCommunity): Promise<void> };
+        }).membership.persistMaterialChange(
+          changed,
+          engines.get(changed.community_id)!,
+        );
+      const firstNext = { ...first, root_epoch: first.root_epoch + 1 };
+      const secondNext = { ...second, root_epoch: second.root_epoch + 1 };
+
+      // Subscribe before either write is triggered, so a synchronous emission cannot be missed.
+      let asked = 0;
+      const askedSub = barrier$.subscribe(() => asked++);
+      const firstBarrier = firstValueFrom(barrier$);
+
+      const firstPending = persist(firstNext);
+      const secondPending = persist(secondNext);
+      const releaseFirst = await firstBarrier;
+      // Give a queued second write a macrotask turn to start; serialization must keep it waiting.
+      await new Promise((r) => setTimeout(r, 0));
+      expect(asked).toBe(1);
+      expect(writes).toHaveLength(1);
+
+      const secondBarrier = firstValueFrom(barrier$);
+      releaseFirst();
+      await firstPending;
+      const releaseSecond = await secondBarrier;
+      expect(asked).toBe(2);
+      releaseSecond();
+      await secondPending;
+
+      const durable = JSON.parse(writes.at(-1)!) as { entries: CommunityListCommunity[] };
+      expect(durable.entries.map((entry) => entry.current.root_epoch)).toEqual([
+        firstNext.root_epoch,
+        secondNext.root_epoch,
+      ]);
+      askedSub.unsubscribe();
+    } finally {
+      client.dispose();
+      store.dispose();
+      setItem.restore();
+    }
+  });
+
+  it("unregister invite requires publishRequired and never falls back to optimistic publish", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const owner = await signer.getPublicKey();
+    const link = "22".repeat(32);
+    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
+    let state: CommunityState = foldControl([], genesis.material);
+    const keys = deriveConcordKeys(state.material, []);
+    const history: DecodedEvent[] = [];
+    const publish = spy(async (rumor: RumorTemplate): Promise<string> => {
+      const { wrap } = await wrapForTarget(keys, { plane: "control" }, signer, rumor, { plaintext: true });
+      const decoded = decodeWrap(wrap, keys.control.convKey);
+      expect(decoded).not.toBeNull();
+      history.push(decoded!);
+      state = foldControl(history, state.material, state.controlVerification);
+      return decoded!.rumor.id;
+    });
+    const options = {
+      ...unusedAdminEffects(),
+      state: () => state,
+      pubkey: owner,
+      publish,
+      mintChannelKey: spy((_channelId: string, _name: string): void => {}),
+    };
+    const admin = new ConcordCommunityAdmin(options);
+
+    await admin.registerInviteLink(link);
+    assertSpyCalls(publish, 1);
+    // No mock-clear in std: later phases assert no calls beyond this snapshot.
+    const publishesBefore = publish.calls.length;
+
+    await expect(admin.unregisterInviteLink(link)).rejects.toThrow(/required publication.*publishRequired/i);
+    assertSpyCalls(publish, publishesBefore);
+
+    const publishRequired = spy(async (_rumor: RumorTemplate): Promise<string> => "required-id");
+    const configured = new ConcordCommunityAdmin({ ...options, publishRequired });
+    await configured.unregisterInviteLink(link);
+    assertSpyCalls(publishRequired, 1);
+    assertSpyCalls(publish, publishesBefore);
+  });
+
+  it("autoUnlock:false — exposes a locked cast, no signer prompt, bootstraps only on app .unlock()", async () => {
+    const { signer, decrypt, cid, listEvent, store, client } = await setup();
+    try {
+      await client.start();
+      store.add(listEvent as NostrEvent); // simulate the relay fetch landing in the store
+      await settle();
+
+      const cast = await firstList(client);
+      expect(cast.unlocked).toBe(false);
+      assertSpyCalls(decrypt, 0);
+      expect(client.getCommunity(cid)).toBeUndefined(); // not bootstrapped while locked
+
+      await cast.unlock(signer); // the consuming app decrypts on demand
+      await settle();
+
+      assertSpyCalls(decrypt, 1);
+      expect(client.getCommunity(cid)).toBeDefined(); // reconcile subscription bootstraps it
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+      decrypt.restore();
+    }
+  });
+
+  it("autoUnlock:true — decrypts automatically and bootstraps without an app .unlock()", async () => {
+    const { decrypt, signer, genesis, cid, listEvent, store, client: setupClient } = await setup();
+    try {
+      const { pool } = fakePool();
+      const client = new ConcordClient({
+        signer,
+        pool,
+        eventStore: store,
+        storage: memoryStorage(),
+        relays: ["wss://fake"],
+        autoUnlock: true,
+      });
+      try {
+        void genesis; // material lives inside listEvent
+
+        await client.start();
+        store.add(listEvent as NostrEvent);
+        await settle();
+
+        assertSpyCalls(decrypt, 1);
+        const cast = await firstList(client);
+        expect(cast.unlocked).toBe(true);
+        expect(client.getCommunity(cid)).toBeDefined();
+
+        client.stop();
+      } finally {
+        client.dispose();
+      }
+    } finally {
+      setupClient.dispose();
+      store.dispose();
+      decrypt.restore();
+    }
+  });
+
+  it("community startup's live-subscription onAuthRequired handler authenticates stream keys, not the user key", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({
+      ownerPubkey: pubkey,
+      name: "Test",
+      description: "hi",
+      relays: ["wss://fake"],
+    });
+    const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+    const storage = memoryStorage();
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material]));
+
+    const { pool, authenticatedPubkeys, subscriptionOptions } = fakePool({ challenge: "challenge-abc" });
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+      await settle();
+
+      expect(client.getCommunity(material.community_id)).toBeDefined();
+
+      // No registration- or challenge$-triggered proactive AUTH exists any more
+      // (D-01) — the community's live-subscription options carry its OWN
+      // onAuthRequired handler; capture it and invoke it the way a relay's
+      // `auth-required:` refusal would (CAUTH-01/02), naming the community's
+      // own core stream-plane pubkeys, derived independently via
+      // `deriveConcordKeys`, never read off the engine itself.
+      const keys = deriveConcordKeys(material, []);
+      const streamPubkeys = [keys.control.pk, keys.guestbook.pk, keys.dissolved.pk, keys.nextBaseRekey.key.pk];
+      const captured = subscriptionOptions.find((o) =>
+        typeof o.onAuthRequired === "function" && Array.isArray(o.waitForAuth) &&
+        o.waitForAuth.includes(keys.control.pk)
+      );
+      expect(captured).toBeDefined();
+
+      await (captured!.onAuthRequired as (ctx: unknown) => Promise<void>)({
+        relay: pool.relay("wss://fake"),
+        url: "wss://fake",
+        challenge: "challenge-abc",
+        request: { verb: "REQ", id: "sub", filters: [] },
+        requirement: streamPubkeys,
+        missingPubkeys: streamPubkeys,
+        reason: "auth-required",
+      });
+
+      expect(authenticatedPubkeys.length).toBeGreaterThan(0);
+      expect(authenticatedPubkeys).toEqual(expect.arrayContaining(streamPubkeys));
+      expect(authenticatedPubkeys).not.toContain(pubkey);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("watchDirectInvites:false — does not NIP-42-authenticate as the user on start", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, authenticatedPubkeys } = fakePool({ challenge: "challenge-abc" });
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      watchDirectInvites: false,
+    });
+    try {
+      await client.start();
+      await settle();
+
+      // The client's own receiver exists but never started reading.
+      expect(await firstValueFrom(client.giftWrapReceiver!.lifecycle$)).toBe("idle");
+      expect(authenticatedPubkeys).not.toContain(await signer.getPublicKey());
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("autoSaveCommunityList:false — sync is side-effect-free; explicit create still publishes", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+      autoSaveCommunityList: false,
+    });
+    try {
+      await client.start();
+      await settle();
+      expect(listPublishes(published).length).toBe(0); // startup / sync: zero side effects
+
+      // Creating a community is an explicit membership mutation → always publishes, even with autoSave off.
+      await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      await settle();
+      expect(listPublishes(published).length).toBe(1);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("autoSaveCommunityList:true — a sync-driven change flushes the list exactly once", async () => {
+    // A signed owner root rekey makes the mirrored community catch up its epoch during the walk, which
+    // marks the list dirty. With autoSave on, a single debounced flush publishes once after settling.
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
+    const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+    const storage = memoryStorage();
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material])); // prior session's local mirror, no remote list
+
+    const rotation = await buildRefounding(deriveConcordKeys(material, []), signer, {
+      state: foldControl([], material),
+      recipients: [pubkey],
+      self: pubkey,
+      heads: [],
+      channels: [],
+    });
+    const { pool, published } = fakePool({ events: rotation.rekeyWraps });
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+      autoSaveCommunityList: true,
+    });
+    try {
+      await client.start();
+      await settleFlush();
+      expect(client.getCommunity(material.community_id)?.material.root_epoch).toBe(rotation.newEpoch);
+      const mirror = JSON.parse((await storage.getItem(communityListMirrorKey(pubkey)))!) as {
+        entries: CommunityListCommunity[];
+      };
+      expect(mirror.entries[0].current.community_root).toBe(rotation.next.material.community_root);
+      expect(listPublishes(published).length).toBe(1);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("communityListDirty$ tracks unpublished sync changes; manual save clears it", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
+    const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+    const storage = memoryStorage();
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material]));
+
+    const rotation = await buildRefounding(deriveConcordKeys(material, []), signer, {
+      state: foldControl([], material),
+      recipients: [pubkey],
+      self: pubkey,
+      heads: [],
+      channels: [],
+    });
+    const { pool, published } = fakePool({ events: rotation.rekeyWraps });
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+      autoSaveCommunityList: false, // manual mode: nothing publishes without an explicit save
+    });
+    try {
+      await client.start();
+      await settle();
+      expect(client.getCommunity(material.community_id)?.material.root_epoch).toBe(rotation.newEpoch);
+      const mirror = JSON.parse((await storage.getItem(communityListMirrorKey(pubkey)))!) as {
+        entries: CommunityListCommunity[];
+      };
+      expect(mirror.entries[0].current.community_root).toBe(rotation.next.material.community_root);
+      // The mirrored community caught up during sync → dirty, but nothing published (autoSave off).
+      expect(client.communityListDirty$.value).toBe(true);
+      expect(listPublishes(published).length).toBe(0);
+
+      // The app publishes on demand → one publish, dirty cleared.
+      await client.saveCommunityList();
+      expect(listPublishes(published).length).toBe(1);
+      expect(client.communityListDirty$.value).toBe(false);
+
+      // A redundant save is a fingerprint no-op — no second publish.
+      await client.saveCommunityList();
+      expect(listPublishes(published).length).toBe(1);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("saveCommunityList's publish carries waitForAuth: [pubkey] answered by the user's own handler (15-05 Task 3)", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "T", relays: ["wss://fake"] });
+    const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+    const storage = memoryStorage();
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material]));
+
+    const { pool, published, publishOptions, authenticatedPubkeys } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+      autoSaveCommunityList: false,
+    });
+    try {
+      await client.start();
+      await settle();
+      await client.saveCommunityList();
+
+      const listCalls = listPublishOptions(published, publishOptions);
+      expect(listCalls.length).toBe(1);
+      const { options } = listCalls[0]!;
+      expect(options.waitForAuth).toEqual([pubkey]);
+      expect(typeof options.onAuthRequired).toBe("function");
+
+      const handler = options.onAuthRequired as (ctx: unknown) => Promise<void>;
+      await handler({
+        relay: pool.relay("wss://fake"),
+        url: "wss://fake",
+        challenge: null,
+        request: { verb: "EVENT" as const, id: "list-1", filters: [] },
+        requirement: [pubkey],
+        missingPubkeys: [pubkey],
+        reason: "auth-required",
+      });
+      expect(authenticatedPubkeys).toEqual([pubkey]);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("start against a matching remote list — no republish (dirty-check + seed)", async () => {
+    // autoUnlock so the fetched 13302 reconciles without an app-driven .unlock().
+    const { signer, decrypt, listEvent, store, client: setupClient } = await setup();
+    try {
+      const { pool, published } = fakePool();
+      const client = new ConcordClient({
+        signer,
+        pool,
+        eventStore: store,
+        storage: memoryStorage(),
+        relays: ["wss://fake"],
+        autoUnlock: true,
+      });
+      try {
+        await client.start();
+        store.add(listEvent as NostrEvent); // the relay's copy lands; reconcile seeds the fingerprint
+        await settle();
+        await settle(); // let the reconciled community's engine settle (key-roll reactive saves)
+
+        // The relay copy matches our derived list, so nothing is re-encrypted/re-signed/republished.
+        expect(listPublishes(published).length).toBe(0);
+
+        client.stop();
+      } finally {
+        client.dispose();
+      }
+    } finally {
+      setupClient.dispose();
+      store.dispose();
+      decrypt.restore();
+    }
+  });
+
+  it("slow (remote-signer) decrypt + local mirror already on the relay — start() waits, no republish", async () => {
+    // Reproduces the startup race: a NIP-46-style signer whose decrypt is a slow round-trip, a local
+    // material mirror that already matches the remote 13302, and the remote copy present before start.
+    // Awaiting the fetch alone let the flush win the race and republish (clobbering the newer remote);
+    // start() must instead wait for the reconcile before flushing.
+    const base = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await base.getPublicKey();
+    // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+    const signer: any = {
+      getPublicKey: () => base.getPublicKey(),
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      signEvent: (t: any) => base.signEvent(t),
+      nip44: {
+        encrypt: (pk: string, pt: string) => base.nip44!.encrypt(pk, pt),
+        decrypt: async (pk: string, ct: string) => {
+          await new Promise((r) => setTimeout(r, 400));
+          return base.nip44!.decrypt(pk, ct);
+        },
+      },
+    };
+
+    const genesis = await createLegacyCommunity({
+      ownerPubkey: pubkey,
+      name: "Test",
+      description: "hi",
+      relays: ["wss://fake"],
+    });
+    const cid = genesis.material.community_id;
+    const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+    const communities = mergeCommunities([], [{ community_id: cid, seed: material, current: material, added_at: 1 }]);
+    const content = await signer.nip44.encrypt(pubkey, JSON.stringify({ entries: communities, tombstones: [] }));
+    const listEvent = await signer.signEvent({ kind: COMMUNITY_LIST_KIND, content, tags: [], created_at: 1 });
+
+    const storage = memoryStorage();
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([material])); // prior session's local mirror
+    const store = new EventStore();
+    store.add(listEvent as NostrEvent); // the matching remote copy is already present at startup
+
+    const { pool, published } = fakePool();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+      await settle();
+      await settle();
+
+      expect(listPublishes(published).length).toBe(0);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("re-driving the same remote list is idempotent — still no republish", async () => {
+    const { signer, decrypt, listEvent, store, client: setupClient } = await setup();
+    try {
+      const { pool, published } = fakePool();
+      const client = new ConcordClient({
+        signer,
+        pool,
+        eventStore: store,
+        storage: memoryStorage(),
+        relays: ["wss://fake"],
+        autoUnlock: true,
+      });
+      try {
+        await client.start();
+        store.add(listEvent as NostrEvent);
+        await settle();
+        // Re-emit the same decrypted list through the store — the fingerprint is unchanged, so the
+        // reactive reconcile path must not add a new 13302 publish.
+        store.add(listEvent as NostrEvent);
+        await settle();
+        await settle();
+
+        expect(listPublishes(published).length).toBe(0);
+
+        client.stop();
+      } finally {
+        client.dispose();
+      }
+    } finally {
+      setupClient.dispose();
+      store.dispose();
+      decrypt.restore();
+    }
+  });
+
+  it("a real mutation publishes the community list exactly once", async () => {
+    // Fresh client, no remote list: creating a community is a genuine change → one publish.
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+      await settle();
+      expect(listPublishes(published).length).toBe(0); // empty startup does not republish
+
+      await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      await settle();
+
+      expect(listPublishes(published).length).toBe(1);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("client.invites.create mints a link, registers it, and saves the invite list", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+      const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      await settle();
+      const secret = await community.admin.createChannel("secret", { private: true });
+      const other = await community.admin.createChannel("other", { private: true });
+      await settle();
+      published.length = 0;
+
+      const invite = await client.invites.create(community.communityId, {
+        base: "https://app.example",
+        label: "Reddit",
+        channels: [secret],
+      });
+      await settle();
+
+      expect(invite.url).toContain("https://app.example/invite/");
+      expect(invite.communityId).toBe(community.communityId);
+      expect(invite.label).toBe("Reddit");
+      expect(invite.channels).toEqual([secret]);
+      expect(client.invites.live$.value.map((i) => i.token)).toContain(invite.token);
+      expect(community.state$.value.inviteLinks.has(invite.signerPubkey)).toBe(true);
+
+      const bundleEvent = published.find((e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === invite.signerPubkey)!;
+      const bundle = getInviteBundle(bundleEvent, hexToBytes(invite.token));
+      expect(bundle?.channels.map((c) => c.id)).toEqual([secret]);
+      expect(bundle?.channels.map((c) => c.id)).not.toContain(other);
+
+      const saves = inviteListPublishes(published);
+      expect(saves).toHaveLength(1);
+      const doc = await decryptInviteList(signer, saves[0]);
+      expect(doc.entries.map((entry) => entry.token)).toEqual([invite.token]);
+      expect(doc.entries[0].signer_sk).toBe(invite.signerSk);
+      expect(doc.entries[0].label).toBe("Reddit");
+      expect(doc.entries[0].channels).toEqual([secret]);
+      expect(doc.tombstones).toEqual([]);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("quarantines a corrupt persisted replacement without erasing the prior invite or republishing", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const token = newInviteToken();
+    const linkSk = generateSecretKey();
+    const entry = {
+      token: bytesToHex(token),
+      signer_sk: bytesToHex(linkSk),
+      community_id: "ab".repeat(32),
+      url: buildInviteLink("https://app.example", getPublicKey(linkSk), token, ["wss://fake"]),
+      created_at: 1,
+    };
+    const eventFor = async (entries: unknown[], created_at: number) =>
+      signer.signEvent({
+        kind: INVITE_LIST_KIND,
+        tags: [],
+        created_at,
+        content: await signer.nip44!.encrypt(pubkey, JSON.stringify({ entries, tombstones: [] })),
+      });
+    const store = new EventStore();
+    store.add(await eventFor([entry], 1));
+    const { pool, published } = fakePool();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage: memoryStorage(), autoUnlock: true });
+    try {
+      const diagnostics: unknown[] = [];
+      client.invites.diagnostics$.subscribe((diagnostic) => diagnostics.push(diagnostic));
+
+      await client.start();
+      await settle();
+      expect(client.invites.entries$.value.map((invite) => invite.token)).toEqual([entry.token]);
+      published.length = 0;
+
+      store.add(await eventFor([{ ...entry, signer_sk: "not-a-secret" }], 2));
+      await settle();
+
+      expect(client.invites.entries$.value[0]?.signerSk).toBe(entry.signer_sk);
+      expect(diagnostics).toEqual([
+        expect.objectContaining({ status: "quarantined", field: "signer_sk", reason: "invalid" }),
+      ]);
+      expect(JSON.stringify(diagnostics)).not.toContain(entry.token);
+      expect(JSON.stringify(diagnostics)).not.toContain("not-a-secret");
+      expect(client.invites.dirty$.value).toBe(false);
+      expect(inviteListPublishes(published)).toEqual([]);
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("isolates mixed corruption, recovers on a later valid event, and closes diagnostics on dispose", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const makeEntry = (byte: number) => {
+      const token = new Uint8Array(16).fill(byte);
+      const linkSk = new Uint8Array(32).fill(byte);
+      return {
+        token: bytesToHex(token),
+        signer_sk: bytesToHex(linkSk),
+        community_id: "cd".repeat(32),
+        url: buildInviteLink("https://app.example", getPublicKey(linkSk), token, ["wss://fake"]),
+        created_at: byte,
+      };
+    };
+    const recovered = makeEntry(0x21);
+    const sibling = makeEntry(0x22);
+    const eventFor = async (entries: unknown[], created_at: number) =>
+      signer.signEvent({
+        kind: INVITE_LIST_KIND,
+        tags: [],
+        created_at,
+        content: await signer.nip44!.encrypt(pubkey, JSON.stringify({ entries, tombstones: [] })),
+      });
+    const store = new EventStore();
+    store.add(await eventFor([{ ...recovered, signer_sk: "bad" }, sibling], 1));
+    const { pool, published } = fakePool();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage: memoryStorage(), autoUnlock: true });
+    try {
+      const diagnostics: Record<string, unknown>[] = [];
+      let completed = false;
+      client.invites.diagnostics$.subscribe({
+        next: (diagnostic) => diagnostics.push(diagnostic as unknown as Record<string, unknown>),
+        complete: () => (completed = true),
+      });
+
+      await client.start();
+      await settle();
+      expect(client.invites.entries$.value.map((invite) => invite.token)).toEqual([sibling.token]);
+      expect(client.invites.live$.value.map((invite) => invite.token)).toEqual([sibling.token]);
+      expect(client.invites.revoked$.value).toEqual([]);
+      expect(Object.keys(diagnostics[0]!).sort()).toEqual(["entryIndex", "field", "reason", "sourceId", "status"]);
+      published.length = 0;
+
+      store.add(await eventFor([recovered, sibling], 2));
+      await settle();
+      expect(client.invites.entries$.value.map((invite) => invite.token).sort()).toEqual(
+        [recovered.token, sibling.token].sort(),
+      );
+      expect(client.invites.dirty$.value).toBe(false);
+      expect(inviteListPublishes(published)).toEqual([]);
+
+      client.invites.dispose();
+      expect(completed).toBe(true);
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("client.invites.revoke tombstones the bundle, registry, and invite list", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+      const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      await settle();
+      const invite = await client.invites.create(community.communityId, { base: "https://app.example" });
+      await settle();
+      published.length = 0;
+
+      const revoked = await client.invites.revoke(invite);
+      await settle();
+
+      expect(revoked.revoked).toBe(true);
+      expect(client.invites.live$.value).toEqual([]);
+      expect(client.invites.revoked$.value.map((i) => i.token)).toEqual([invite.token]);
+      expect(community.state$.value.inviteLinks.has(invite.signerPubkey)).toBe(false);
+
+      const bundleTombstone = published.find(
+        (event) =>
+          event.kind === 33301 &&
+          event.pubkey === invite.signerPubkey &&
+          event.tags.some((t) => t[0] === "vsk" && t[1] === "9"),
+      );
+      expect(bundleTombstone).toBeDefined();
+
+      const saves = inviteListPublishes(published);
+      expect(saves).toHaveLength(1);
+      const doc = await decryptInviteList(signer, saves[0]);
+      expect(doc.tombstones).toEqual([{ token: invite.token, community_id: community.communityId }]);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("member revocation publish failure skips unregister and all later local tombstones", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const add = spy(store, "add");
+    try {
+      const { pool, published, publishQueue } = fakePool();
+      const client = new ConcordClient({
+        signer,
+        pool,
+        eventStore: store,
+        storage: memoryStorage(),
+        relays: ["wss://fake"],
+      });
+      await client.start();
+      const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      await settle();
+      const invite = await client.invites.create(community.communityId, { base: "https://app.example" });
+      await settle();
+      published.length = 0;
+      // No mock-clear in std: only adds after this snapshot count.
+      const addsBefore = add.calls.length;
+      publishQueue.push([]);
+      try {
+        const rejection = await client.invites.revoke(invite).catch((error: unknown) => error);
+
+        expect(rejection).toBeInstanceOf(AggregateError);
+        expect((rejection as AggregateError).message).toContain("member bundle publication");
+        expect(
+          add.calls.slice(addsBefore).some(({ args: [event] }) =>
+            event.kind === INVITE_BUNDLE_KIND && event.pubkey === invite.signerPubkey
+          ),
+        ).toBe(false);
+        expect(inviteListPublishes(published)).toEqual([]);
+        expect(community.state$.value.inviteLinks.has(invite.signerPubkey)).toBe(true);
+        client.stop();
+      } finally {
+        client.dispose();
+        store.dispose();
+      }
+    } finally {
+      add.restore();
+    }
+  });
+
+  it("member revocation reports unregister failure after publishing the bundle but before private tombstoning", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const add = spy(store, "add");
+    try {
+      const { pool, published, publishQueue } = fakePool();
+      const client = new ConcordClient({
+        signer,
+        pool,
+        eventStore: store,
+        storage: memoryStorage(),
+        relays: ["wss://fake"],
+      });
+      await client.start();
+      const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      await settle();
+      const invite = await client.invites.create(community.communityId, { base: "https://app.example" });
+      await settle();
+      published.length = 0;
+      // No mock-clear in std: only adds after this snapshot count.
+      const addsBefore = add.calls.length;
+      publishQueue.push(
+        [
+          { ok: false, from: "wss://one", message: "rejected" },
+          { ok: true, from: "wss://two", message: "saved" },
+        ],
+        new Error("registry unavailable"),
+      );
+      try {
+        const rejection = await client.invites.revoke(invite).catch((error: unknown) => error);
+
+        expect(rejection).toBeInstanceOf(Error);
+        expect((rejection as Error).message).toContain("invite registry unregister");
+        expect((rejection as Error & { cause?: unknown }).cause).toEqual(new Error("registry unavailable"));
+        expect(
+          add.calls.slice(addsBefore).some(({ args: [event] }) =>
+            event.kind === INVITE_BUNDLE_KIND && event.pubkey === invite.signerPubkey
+          ),
+        ).toBe(true);
+        expect(inviteListPublishes(published)).toEqual([]);
+        expect(client.invites.get(invite.token)?.revoked).toBe(false);
+        client.stop();
+      } finally {
+        client.dispose();
+        store.dispose();
+      }
+    } finally {
+      add.restore();
+    }
+  });
+
+  it("client.invites.revoke cleans up an invite after leaving the community", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+      const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      await settle();
+      const invite = await client.invites.create(community.communityId, { base: "https://app.example" });
+      await settle();
+
+      // Leave the community — its engine is disposed, so the registry is no longer reachable.
+      await client.leave(community.communityId);
+      await settle();
+      expect(client.getCommunity(community.communityId)).toBeUndefined();
+      published.length = 0;
+
+      // Cleanup still works: the bundle is revoked straight from the stored link key.
+      const revoked = await client.invites.revoke(invite.token);
+      await settle();
+
+      expect(revoked.revoked).toBe(true);
+      expect(client.invites.revoked$.value.map((i) => i.token)).toEqual([invite.token]);
+
+      const bundleTombstone = published.find(
+        (event) =>
+          event.kind === 33301 &&
+          event.pubkey === invite.signerPubkey &&
+          event.tags.some((t) => t[0] === "vsk" && t[1] === "9"),
+      );
+      expect(bundleTombstone).toBeDefined();
+
+      const saves = inviteListPublishes(published);
+      const doc = await decryptInviteList(signer, saves.at(-1)!);
+      expect(doc.tombstones).toContainEqual({ token: invite.token, community_id: community.communityId });
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  const failedRevocationResponseCases: Array<[string, PublishResponse[]]> = [
+    ["empty", []],
+    [
+      "all-failed",
+      [
+        { ok: false, from: "wss://one", message: "rejected", error: new Error("one") },
+        { ok: false, from: "wss://two", message: "blocked", error: new Error("two") },
+      ],
+    ],
+  ];
+  for (const [name, responses] of failedRevocationResponseCases) {
+    it(`membership-free revocation publish rejects ${name} responses without local tombstones`, async () => {
+      const signer = new PrivateKeySigner(generateSecretKey());
+      const store = new EventStore();
+      const add = spy(store, "add");
+      try {
+        const { pool, published } = fakePool({ publishResponses: responses });
+        const manager = new ConcordInviteManager({
+          signer,
+          pool,
+          eventStore: store,
+          relays: ["wss://fake"],
+          getCommunity: () => undefined,
+        });
+        try {
+          const linkSk = generateSecretKey();
+          const signerPubkey = getPublicKey(linkSk);
+          const token = newInviteToken();
+          const invite: ConcordInviteLink = {
+            token: bytesToHex(token),
+            signerSk: bytesToHex(linkSk),
+            signerPubkey,
+            communityId: "d".repeat(64),
+            url: buildInviteLink("https://app.example", signerPubkey, token, ["wss://fake"]),
+            createdAt: unixNow(),
+            revoked: false,
+          };
+
+          const rejection = await manager.revoke(invite).catch((error: unknown) => error);
+
+          expect(rejection).toBeInstanceOf(AggregateError);
+          expect((rejection as AggregateError).message).toContain("membership-free bundle publication");
+          expect((rejection as AggregateError).errors).toEqual(responses);
+          expect(
+            add.calls.some(({ args: [event] }) => event.kind === INVITE_BUNDLE_KIND && event.pubkey === signerPubkey),
+          ).toBe(false);
+          expect(inviteListPublishes(published)).toEqual([]);
+        } finally {
+          manager.dispose();
+          store.dispose();
+        }
+      } finally {
+        add.restore();
+      }
+    });
+  }
+
+  it("membership-free revocation publish accepts partial success before local tombstones", async () => {
+    const responses: PublishResponse[] = [
+      { ok: false, from: "wss://one", message: "rejected" },
+      { ok: true, from: "wss://two", message: "saved" },
+    ];
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const add = spy(store, "add");
+    try {
+      const { pool, published } = fakePool({ publishResponses: responses });
+      const manager = new ConcordInviteManager({
+        signer,
+        pool,
+        eventStore: store,
+        relays: ["wss://fake"],
+        getCommunity: () => undefined,
+      });
+      try {
+        const linkSk = generateSecretKey();
+        const signerPubkey = getPublicKey(linkSk);
+        const token = newInviteToken();
+        const invite: ConcordInviteLink = {
+          token: bytesToHex(token),
+          signerSk: bytesToHex(linkSk),
+          signerPubkey,
+          communityId: "d".repeat(64),
+          url: buildInviteLink("https://app.example", signerPubkey, token, ["wss://fake"]),
+          createdAt: unixNow(),
+          revoked: false,
+        };
+
+        const revoked = await manager.revoke(invite);
+
+        expect(revoked.revoked).toBe(true);
+        const bundleAdd = add.calls.findIndex(
+          ({ args: [event] }) => event.kind === INVITE_BUNDLE_KIND && event.pubkey === signerPubkey,
+        );
+        const privateListAdd = add.calls.findIndex(({ args: [event] }) => event.kind === INVITE_LIST_KIND);
+        expect(bundleAdd).toBeGreaterThanOrEqual(0);
+        expect(privateListAdd).toBeGreaterThan(bundleAdd);
+        expect(inviteListPublishes(published)).toHaveLength(1);
+      } finally {
+        manager.dispose();
+        store.dispose();
+      }
+    } finally {
+      add.restore();
+    }
+  });
+
+  // A leave on device A must stick when device B loads: B's mirror still holds the membership, so
+  // the merged tombstone has to reap B's engine — and must never be republished as a fresh join.
+  async function leftElsewhere(opts: { mirror: "legacy" | "document" }) {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({
+      ownerPubkey: pubkey,
+      name: "Test",
+      description: "hi",
+      relays: ["wss://fake"],
+    });
+    const cid = genesis.material.community_id;
+    const material: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+
+    // The relay copy device A published: the membership stays in the document (nothing is ever
+    // deleted) with a tombstone that postdates its add — so it is derived-dead.
+    const communities = mergeCommunities(
+      [],
+      [{ community_id: cid, seed: material, current: material, added_at: 1000 }],
+    );
+    const remote = JSON.stringify({ entries: communities, tombstones: [{ community_id: cid, removed_at: 2000 }] });
+    const listEvent = await signer.signEvent({
+      kind: COMMUNITY_LIST_KIND,
+      content: await signer.nip44!.encrypt(pubkey, remote),
+      tags: [],
+      created_at: 1,
+    });
+
+    // Device B's mirror, written before the leave — it has no idea the membership is gone.
+    const storage = memoryStorage();
+    await storage.setItem(
+      communityListMirrorKey(pubkey),
+      opts.mirror === "legacy" ? JSON.stringify([material]) : JSON.stringify({ entries: communities, tombstones: [] }),
+    );
+
+    const store = new EventStore();
+    const { pool, published } = fakePool();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+      autoUnlock: true,
+      autoSaveCommunityList: true,
+    });
+    return { client, store, listEvent, cid, published, storage, pubkey, signer };
+  }
+
+  const leftElsewhereMirrorCases = ["legacy", "document"] as const;
+  for (const mirror of leftElsewhereMirrorCases) {
+    it(`reaps a membership left on another device (${mirror} mirror) — no resurrection`, async () => {
+      const { client, store, listEvent, cid, published } = await leftElsewhere({ mirror });
+      try {
+        await client.start();
+        // The mirror bootstraps the engine before the relay copy lands (offline-first).
+        expect(client.getCommunity(cid)).toBeDefined();
+
+        store.add(listEvent as NostrEvent); // the relay copy, carrying the tombstone, arrives
+        await settleFlush();
+
+        // The engine is reaped and the membership leaves communities$ — not merely hidden.
+        expect(client.getCommunity(cid)).toBeUndefined();
+        expect(client.communities$.value.map((s) => s.material.community_id)).not.toContain(cid);
+
+        // And nothing republished it as a live join — the leave stays propagated.
+        for (const event of listPublishes(published)) {
+          const doc = JSON.parse(await client.signer.nip44!.decrypt(client.pubkey, event.content));
+          // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+          const entry = doc.entries.find((e: any) => e.community_id === cid);
+          // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+          const tomb = doc.tombstones.find((t: any) => t.community_id === cid);
+          expect(entry === undefined || (tomb && entry.added_at <= tomb.removed_at)).toBe(true);
+        }
+
+        client.stop();
+      } finally {
+        client.dispose();
+        store.dispose();
+      }
+    });
+  }
+
+  it("prunes the reaped membership from the mirror, so a restart does not revive it", async () => {
+    const { client, store, listEvent, cid, storage, pubkey } = await leftElsewhere({ mirror: "legacy" });
+    try {
+      await client.start();
+      store.add(listEvent as NostrEvent);
+      await settleFlush();
+      client.stop();
+
+      // The mirror now carries the tombstone, so a fresh client never spins the engine at all.
+      const mirror = JSON.parse((await storage.getItem(communityListMirrorKey(pubkey)))!);
+      expect(mirror.tombstones).toContainEqual({ community_id: cid, removed_at: 2000 });
+
+      const { pool } = fakePool();
+      const revivedStore = new EventStore();
+      const revived = new ConcordClient({
+        signer: client.signer,
+        pool,
+        eventStore: revivedStore,
+        storage,
+        relays: ["wss://fake"],
+      });
+      try {
+        await revived.start();
+        await settle();
+        expect(revived.getCommunity(cid)).toBeUndefined();
+        revived.stop();
+      } finally {
+        revived.dispose();
+        revivedStore.dispose();
+      }
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("an explicit re-join outlives an older tombstone", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+      const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      const cid = community.communityId;
+      await client.leave(cid);
+      await settle();
+      expect(client.getCommunity(cid)).toBeUndefined();
+
+      // Re-joining stamps a fresh added_at, which outranks the leave (CORD-02 §8) — the tombstone
+      // itself is never removed.
+      published.length = 0;
+      await client.joinByBundle(buildInviteBundle(community.material, { name: "Test" }));
+      await settle();
+
+      expect(client.getCommunity(cid)).toBeDefined();
+      const doc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(await signer.getPublicKey(), listPublishes(published).at(-1)!.content),
+      );
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      const entry = doc.entries.find((e: any) => e.community_id === cid);
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      const tomb = doc.tombstones.find((t: any) => t.community_id === cid);
+      expect(tomb).toBeDefined();
+      expect(entry!.added_at).toBeGreaterThan(tomb!.removed_at);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("exposes a descriptive status$ (phase + aggregate over communities)", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      let snap: ConcordClientStatus | undefined;
+      const sub = client.status$.subscribe((v) => (snap = v));
+      expect(snap?.phase).toBe("idle");
+      expect(snap?.communities).toBe(0);
+
+      await client.start();
+      await settle();
+      expect(client.phase$.value).toBe("ready");
+      expect(snap?.phase).toBe("ready");
+
+      // Creating a community bootstraps an engine; it walks the empty fake relays to
+      // its tip → live, so the aggregate counts one community, one of it live.
+      await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      await settle();
+      expect(snap?.communities).toBe(1);
+      expect((snap?.live ?? 0) + (snap?.syncing ?? 0)).toBe(1);
+      expect(snap?.live).toBe(1);
+
+      client.stop();
+      expect(client.phase$.value).toBe("idle");
+      sub.unsubscribe();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+// A pool that serves matching events ASYNCHRONOUSLY (a tick after subscribe), like a
+// real relay, then completes on EOSE. This is what makes the join regression below
+// meaningful: a synchronous `from(events)` mock would let a buggy `firstValueFrom`
+// pipe see the real value first and hide the defect.
+function asyncServingPool(events: NostrEvent[]): RelayPool {
+  const serve = (filters: unknown) => {
+    const fs = (Array.isArray(filters) ? filters : [filters]) as Array<{ kinds?: number[]; authors?: string[] }>;
+    const match = events.filter((e) =>
+      fs.some((f) => (!f.kinds || f.kinds.includes(e.kind)) && (!f.authors || f.authors.includes(e.pubkey)))
+    );
+    return from(match).pipe(delay(0));
+  };
+  const relay = {
+    url: "wss://fake",
+    challenge: null,
+    challenge$: new BehaviorSubject<string | null>(null),
+    isAuthenticated: () => false,
+    authenticate: async () => ({ ok: true, from: "wss://fake" }),
+    getSupported: async () => null,
+    sync: () => EMPTY,
+    request: (filters: unknown) => serve(filters),
+  };
+  return {
+    status$: new Subject(),
+    relay: () => relay,
+    subscription: () => NEVER,
+    request: (_relays: string[], filters: unknown) => serve(filters),
+    publish: async () => [],
+  } as unknown as RelayPool;
+}
+
+describe("ConcordClient.joinByLink (DI, async-served bundle)", () => {
+  // Regression: `mapEventsToTimeline` seeds an immediate `[]` so the pipe never
+  // completes empty; a `firstValueFrom` there resolves with that synchronous `[]`
+  // BEFORE any relay replies, so the invite bundle is never actually read and the
+  // join throws "invite bundle not found". `joinByLink` must instead wait for the
+  // request to complete (`lastValueFrom`) and take the accumulated timeline.
+  it("waits for the relay reply and joins from the fetched bundle", async () => {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const ownerPub = await owner.getPublicKey();
+    const genesis = await anchoredLegacyCommunity(owner, {
+      name: "Async",
+      description: "served after a tick",
+      relays: ["wss://fake"],
+    });
+    const cid = genesis.material.community_id;
+
+    // Mint an invite bundle event exactly as `ConcordCommunity.createInvite` does:
+    // a link-key-signed kind-13309 carrying the token-encrypted §1 bundle, plus the
+    // shareable link that points at it.
+    const token = newInviteToken();
+    const linkSk = generateSecretKey();
+    const linkPub = getPublicKey(linkSk);
+    const bundle = buildInviteBundle(genesis.material, { name: "Async", creator_npub: ownerPub });
+    const template = await InviteBundleFactory.create(bundle, token);
+    const bundleEvent = finalizeEvent(template, linkSk) as NostrEvent;
+    const link = buildInviteLink("https://app.example", linkPub, token, genesis.material.relays);
+
+    const joiner = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer: joiner,
+      pool: asyncServingPool([bundleEvent, ...genesis.anchor]),
+      eventStore: store,
+      storage: memoryStorage(),
+    });
+    try {
+      await client.start();
+
+      const community = await client.joinByLink(link);
+      expect(community.communityId).toBe(cid);
+      expect(client.getCommunity(cid)).toBeDefined();
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+// A pool stand-in for a MISBEHAVING / compromised relay: it serves every event
+// it holds regardless of the requested `kinds`/`authors`/tag filter. Unlike
+// `asyncServingPool` (which still honors kinds+authors, modeling an honest relay
+// that just lacks server-side tag filtering) this ignores the outgoing filter
+// entirely -- the threat model CR-01 is about: the outgoing filter is a request,
+// not a guarantee, so a bad relay can return an arbitrary-author / arbitrary-tag
+// event and `mapEventsToTimeline` unions it in without re-validation.
+function unfilteredServingPool(events: NostrEvent[]): RelayPool {
+  const serve = () => from(events).pipe(delay(0));
+  const relay = {
+    url: "wss://fake",
+    challenge: null,
+    challenge$: new BehaviorSubject<string | null>(null),
+    isAuthenticated: () => false,
+    authenticate: async () => ({ ok: true, from: "wss://fake" }),
+    getSupported: async () => null,
+    sync: () => EMPTY,
+    request: () => serve(),
+  };
+  return {
+    status$: new Subject(),
+    relay: () => relay,
+    subscription: () => NEVER,
+    request: () => serve(),
+    publish: async () => [],
+  } as unknown as RelayPool;
+}
+
+describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02/D-03)", () => {
+  async function mintLinkAndCommunity() {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const ownerPub = await owner.getPublicKey();
+    const genesis = await anchoredLegacyCommunity(owner, {
+      name: "Lagging",
+      description: "revocation must win across a lagging relay",
+      relays: ["wss://fake"],
+    });
+    const cid = genesis.material.community_id;
+
+    const token = newInviteToken();
+    const linkSk = generateSecretKey();
+    const linkPub = getPublicKey(linkSk);
+    const bundle = buildInviteBundle(genesis.material, { name: "Lagging", creator_npub: ownerPub });
+    const link = buildInviteLink("https://app.example", linkPub, token, genesis.material.relays);
+    return { cid, token, linkSk, linkPub, bundle, link, anchor: genesis.anchor };
+  }
+
+  for (const revoked of [false, true]) {
+    for (const cached of [false, true]) {
+      it(`ignores a forged newer ${revoked ? "revocation" : "live bundle"} (cached=${cached})`, async () => {
+        const { cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
+        const template = await InviteBundleFactory.create(bundle, token).created(unixNow() - 100);
+        const live = finalizeEvent(template, linkSk) as NostrEvent;
+        const forgedTemplate = revoked ? await InviteBundleFactory.modify(live).revoke() : template;
+        // Verify a genuine edition, then mutate it with a matching hash but an
+        // invalid signature. Its cached verified flag must not be trusted.
+        const forged = finalizeEvent({ ...forgedTemplate, created_at: live.created_at }, linkSk);
+        expect(verifyWrappedEvent(forged)).toBe(true);
+        forged.created_at += 100;
+        forged.sig = "00".repeat(64);
+        forged.id = getEventHash(forged);
+        const incoming = cached ? forged : structuredClone(forged);
+        expect(verifyWrappedEvent(structuredClone(incoming))).toBe(false);
+
+        const store = new EventStore();
+        const client = new ConcordClient({
+          signer: new PrivateKeySigner(generateSecretKey()),
+          // Invalid input preceding the honest copy of the SAME id must not
+          // poison timeline deduplication either.
+          pool: unfilteredServingPool([
+            incoming,
+            { ...live, sig: "00".repeat(64) },
+            null as unknown as NostrEvent,
+            { ...live, tags: [null] } as unknown as NostrEvent,
+            live,
+            ...anchor,
+          ]),
+          eventStore: store,
+          storage: memoryStorage(),
+        });
+        try {
+          await client.start();
+          expect((await client.joinByLink(link)).communityId).toBe(cid);
+        } finally {
+          client.dispose();
+          store.dispose();
+        }
+      });
+    }
+  }
+
+  for (const revoked of [false, true]) {
+    it(`rejects an invite served only as an invalid-signature ${revoked ? "revocation" : "live bundle"}`, async () => {
+      const { token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
+      const live = finalizeEvent(await InviteBundleFactory.create(bundle, token), linkSk);
+      const event = revoked ? finalizeEvent(await InviteBundleFactory.modify(live).revoke(), linkSk) : live;
+      event.sig = "00".repeat(64);
+      const store = new EventStore();
+      const client = new ConcordClient({
+        signer: new PrivateKeySigner(generateSecretKey()),
+        pool: asyncServingPool([event, ...anchor]),
+        eventStore: store,
+        storage: memoryStorage(),
+      });
+      try {
+        await client.start();
+        await expect(client.joinByLink(link)).rejects.toThrow("invite bundle not found or revoked");
+        expect(client.getCommunity(bundle.community_id)).toBeUndefined();
+      } finally {
+        client.dispose();
+        store.dispose();
+      }
+    });
+  }
+
+  for (const revokedWins of [false, true]) {
+    for (const reverse of [false, true]) {
+      it(`selects the lower-id signed edition at equal timestamps (revoked=${revokedWins}, reverse=${reverse})`, async () => {
+        const { cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
+        const liveTemplate = await InviteBundleFactory.create(bundle, token).created(unixNow());
+        let live = finalizeEvent(liveTemplate, linkSk);
+        const template = await InviteBundleFactory.modify(live).revoke().created(live.created_at);
+        let tombstone: NostrEvent | undefined;
+        for (let nonce = 0; nonce < 100; nonce++) {
+          // Vary both hashes: a fixed live id near either extreme would make
+          // searching only tombstones probabilistically flaky.
+          live = finalizeEvent({ ...liveTemplate, tags: [...liveTemplate.tags, ["nonce", String(nonce)]] }, linkSk);
+          const candidate = finalizeEvent({ ...template, tags: [...template.tags, ["nonce", String(nonce)]] }, linkSk);
+          if ((candidate.id < live.id) === revokedWins) {
+            tombstone = candidate;
+            break;
+          }
+        }
+        expect(tombstone).toBeDefined();
+        const editions = [live, tombstone!];
+        if (reverse) editions.reverse();
+        const store = new EventStore();
+        const client = new ConcordClient({
+          signer: new PrivateKeySigner(generateSecretKey()),
+          pool: asyncServingPool([...editions, ...anchor]),
+          eventStore: store,
+          storage: memoryStorage(),
+        });
+        try {
+          await client.start();
+          if (revokedWins) {
+            await expect(client.joinByLink(link)).rejects.toThrow("invite bundle not found or revoked");
+          } else {
+            expect((await client.joinByLink(link)).communityId).toBe(cid);
+          }
+        } finally {
+          client.dispose();
+          store.dispose();
+        }
+      });
+    }
+  }
+
+  // INVITE-01: a fresher tombstone must close the link even when another relay
+  // still serves a stale live edition at the SAME coordinate (33301, link_signer, "").
+  it("rejects when a fresher tombstone coexists with stale and forged newer live bundles", async () => {
+    const { cid: _cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
+    const now = Math.floor(Date.now() / 1000);
+
+    // The stale edition a lagging relay is still serving (vsk 6, live, older).
+    const staleLiveTemplate = await InviteBundleFactory.create(bundle, token).created(now - 100);
+    const staleLiveEvent = finalizeEvent(staleLiveTemplate, linkSk) as NostrEvent;
+
+    // The fresher revocation another (honest, caught-up) relay serves at the
+    // same coordinate (vsk 9, newer created_at).
+    const freshTombstoneTemplate = await InviteBundleFactory.modify(staleLiveEvent).revoke().created(now);
+    const freshTombstoneEvent = finalizeEvent(freshTombstoneTemplate, linkSk) as NostrEvent;
+    const forgedLive = finalizeEvent({ ...staleLiveTemplate, created_at: now + 100 }, linkSk);
+    forgedLive.sig = "00".repeat(64);
+
+    const joiner = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer: joiner,
+      // `asyncServingPool` models the union RelayPool.request() would already
+      // present from multiple relays — both editions land in one merged timeline.
+      pool: asyncServingPool([staleLiveEvent, freshTombstoneEvent, forgedLive, ...anchor]),
+      eventStore: store,
+      storage: memoryStorage(),
+    });
+    try {
+      await client.start();
+
+      // Non-vacuity: under the removed `events.filter(isValidInviteBundle &&
+      // !isInviteBundleRevoked).sort(desc)[0]` inversion, `freshTombstoneEvent`
+      // would have been excluded by the `!isInviteBundleRevoked` predicate BEFORE
+      // sorting, leaving `staleLiveEvent` as the sole survivor -- the stale live
+      // bundle would have won and the join would have SUCCEEDED. The fix instead
+      // collapses the full union to the newest edition (the tombstone) FIRST,
+      // then evaluates revocation on that single winner, so the join is refused.
+      await expect(client.joinByLink(link)).rejects.toThrow(/invite bundle not found or revoked/);
+      expect(client.getCommunity(bundle.community_id)).toBeUndefined();
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  // CORD-05 §2: relays index an empty `d` inconsistently, so the fetch filters by
+  // kind and author only and checks the empty `d` locally.
+  it("filters the bundle fetch by kind and author without a #d scope", async () => {
+    const { token, linkSk, linkPub, bundle, link, anchor } = await mintLinkAndCommunity();
+
+    const template = await InviteBundleFactory.create(bundle, token);
+    const bundleEvent = finalizeEvent(template, linkSk) as NostrEvent;
+
+    const pool = asyncServingPool([bundleEvent, ...anchor]);
+    const requestSpy = spy(pool, "request");
+    try {
+      const joiner = new PrivateKeySigner(generateSecretKey());
+      const store = new EventStore();
+      const client = new ConcordClient({
+        signer: joiner,
+        pool,
+        eventStore: store,
+        storage: memoryStorage(),
+      });
+      try {
+        await client.start();
+
+        await client.joinByLink(link);
+
+        // Any-call semantics, as vitest's called-with: some recorded call's full argument list matches.
+        expect(requestSpy.calls.map(({ args }) => args)).toEqual(
+          expect.arrayContaining([
+            [
+              expect.anything(),
+              expect.arrayContaining([{ kinds: [INVITE_BUNDLE_KIND], authors: [linkPub] }]),
+              expect.objectContaining({ waitForAuth: true, onAuthRequired: expect.any(Function) }),
+            ],
+          ]),
+        );
+
+        client.stop();
+      } finally {
+        client.dispose();
+        store.dispose();
+      }
+    } finally {
+      requestSpy.restore();
+    }
+  });
+
+  // INVITE-01/D-02: a decoy event at a sibling `d` coordinate (same author+kind,
+  // newer created_at) must be ignored. The fetch carries no `#d` scope
+  // (CORD-05 §2), so the local empty-`d` check alone keeps the decoy out.
+  it("ignores a newer decoy event carrying a non-empty d tag (D-02)", async () => {
+    const { cid, token, linkSk, bundle, link, anchor } = await mintLinkAndCommunity();
+    const now = Math.floor(Date.now() / 1000);
+
+    // The real bundle at the correct coordinate (d: "").
+    const liveTemplate = await InviteBundleFactory.create(bundle, token).created(now);
+    const liveEvent = finalizeEvent(liveTemplate, linkSk) as NostrEvent;
+
+    // A decoy at a SIBLING coordinate (same author+kind, non-empty d), minted
+    // LATER (higher created_at) so an unscoped collapse would incorrectly pick
+    // it as "newest" -- only the local coordinate check keeps it out.
+    const decoyTemplate = await InviteBundleFactory.create(bundle, token).created(now + 1000);
+    const decoyEvent = finalizeEvent(
+      { ...decoyTemplate, tags: decoyTemplate.tags.map((t) => (t[0] === "d" ? ["d", "decoy"] : t)) },
+      linkSk,
+    ) as NostrEvent;
+    expect(decoyEvent.created_at).toBeGreaterThan(liveEvent.created_at);
+
+    const joiner = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer: joiner,
+      // A relay serving both: nothing server-side scopes by `d`.
+      pool: asyncServingPool([liveEvent, decoyEvent, ...anchor]),
+      eventStore: store,
+      storage: memoryStorage(),
+    });
+    try {
+      await client.start();
+
+      const community = await client.joinByLink(link);
+      expect(community.communityId).toBe(cid);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  // A relay ignoring filters must not let a newer wrong-author event shadow
+  // the valid invite coordinate and deny the join.
+  it("ignores an off-coordinate event injected by a filter-ignoring relay, so one bad relay can't deny a join (CR-01)", async () => {
+    const { cid, token, linkSk, linkPub, bundle, link, anchor } = await mintLinkAndCommunity();
+    const now = Math.floor(Date.now() / 1000);
+
+    // The real bundle at the correct coordinate (author = link signer, d = "").
+    const liveTemplate = await InviteBundleFactory.create(bundle, token).created(now);
+    const liveEvent = finalizeEvent(liveTemplate, linkSk) as NostrEvent;
+
+    // A wrong-author kind-33301 event with garbage content, minted LATER so it
+    // wins any unguarded created_at race. A misbehaving relay serves it even
+    // though the request scoped `authors: [linkPub]`.
+    const attackerSk = generateSecretKey();
+    const injected = finalizeEvent(
+      { kind: INVITE_BUNDLE_KIND, created_at: now + 1000, tags: [["d", ""]], content: "not-a-valid-encrypted-bundle" },
+      attackerSk,
+    ) as NostrEvent;
+    expect(injected.pubkey).not.toBe(linkPub);
+    expect(injected.created_at).toBeGreaterThan(liveEvent.created_at);
+
+    const joiner = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer: joiner,
+      // Misbehaving-relay pool: serves the injected off-coordinate event despite
+      // the scoped `authors`/`#d` request -- a compromised/non-compliant relay is
+      // not trusted to honor the outgoing filter (that is the whole CR-01 threat).
+      pool: unfilteredServingPool([liveEvent, injected, ...anchor]),
+      eventStore: store,
+      storage: memoryStorage(),
+    });
+    try {
+      await client.start();
+
+      // Non-vacuity: without `isAtCoordinate` the newer `injected` event wins the
+      // collapse and `getInviteBundle(injected, token)` throws on its garbage
+      // content -> join REJECTED. Asserting the join RESOLVES proves the fix
+      // dropped the off-coordinate injection and let the honest d:"" bundle win.
+      const community = await client.joinByLink(link);
+      expect(community.communityId).toBe(cid);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  // Gap closure (CR-01, 12.3-11): a hostile link whose bundle relays are ALL
+  // junk (so validateInviteBundle's own filter empties them, making the
+  // fallback branch reliably reachable) AND whose fragment carries a
+  // plaintext-scheme remote URL plus a non-URL blob must join with NEITHER
+  // hostile value in the resulting community.material.relays — it must fall
+  // back to the client's own default relays instead. Hand-builds the hostile
+  // fragment bytes directly (following invite-bundle.test.ts's byte-surgery
+  // convention), then swaps it into a link minted by buildInviteLink (which
+  // cannot itself emit these hostile entry shapes).
+  it("CR-01: a hostile link (junk bundle relays + hostile fragment) joins with neither an attacker URL nor a junk blob in community.material.relays", async () => {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const ownerPub = await owner.getPublicKey();
+    const genesis = await anchoredLegacyCommunity(owner, {
+      name: "Hostile",
+      description: "CR-01 regression",
+      relays: ["wss://fake"],
+    });
+    const cid = genesis.material.community_id;
+
+    const token = newInviteToken();
+    const linkSk = generateSecretKey();
+    const linkPub = getPublicKey(linkSk);
+    // Bundle relays entirely junk — validateInviteBundle's own (pre-existing)
+    // filter drops all of them, which is what makes the fragment-fed fallback
+    // branch reliably reachable: the exact regression condition CR-01 names.
+    const bundle = buildInviteBundle(
+      { ...genesis.material, relays: ["junk1", "junk2"] },
+      { name: "Hostile", creator_npub: ownerPub },
+    );
+    const template = await InviteBundleFactory.create(bundle, token);
+    const bundleEvent = finalizeEvent(template, linkSk) as NostrEvent;
+
+    // Mint a normal link, then replace its fragment with a hand-built hostile
+    // one — FRAGMENT_VERSION hand-derived as `4` (module-private in
+    // invite-bundle.ts), following invite-bundle.test.ts's buildHostileFragment
+    // convention: version byte, zero flags, entry count, then per-entry
+    // lead/length/UTF-8 bytes, then the 16-byte token.
+    const mintedLink = buildInviteLink("https://app.example", linkPub, token, genesis.material.relays);
+    const hostileEntries: Array<{ text: string }> = [
+      { text: "ws://127.0.0.1:7777" }, // plaintext-scheme loopback URL
+      { text: "not-a-relay-blob" }, // non-URL blob
+    ];
+    const hostileBytes: number[] = [4, 0x00, hostileEntries.length];
+    for (const { text } of hostileEntries) {
+      const enc = Array.from(new TextEncoder().encode(text));
+      hostileBytes.push(0xff, enc.length, ...enc);
+    }
+    hostileBytes.push(...token);
+    const hostileFragment = base64urlnopad.encode(new Uint8Array(hostileBytes));
+    const link = `${mintedLink.slice(0, mintedLink.indexOf("#"))}#${hostileFragment}`;
+
+    const joiner = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer: joiner,
+      pool: asyncServingPool([bundleEvent, ...genesis.anchor]),
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://joiner-default.example.com"],
+    });
+    try {
+      await client.start();
+
+      // Non-vacuity: pre-fix, decodeFragment's terminal filter was
+      // `relays.filter(Boolean)` — both hostile entries are non-empty strings and
+      // would have survived into ParsedInvite.bootstrapRelays, and (since the
+      // bundle's own relays are all junk) from there straight into
+      // JoinMaterial.relays via joinFromBundle's fallback branch.
+      const community = await client.joinByLink(link);
+      expect(community.communityId).toBe(cid);
+      expect(community.material.relays).toEqual(["wss://joiner-default.example.com"]);
+      expect(community.material.relays.some((r) => r.includes("evil"))).toBe(false);
+      expect(community.material.relays.some((r) => r.includes("not-a-relay-blob"))).toBe(false);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+describe("ConcordClient.joinByLink (CORD-05 §1 expires_at join-time check)", () => {
+  async function mintExpiringInviteEvent(expiresAt: number | undefined) {
+    const owner = new PrivateKeySigner(generateSecretKey());
+    const ownerPub = await owner.getPublicKey();
+    const genesis = await anchoredLegacyCommunity(owner, {
+      name: "Expiring",
+      description: "expires_at join-time check",
+      relays: ["wss://fake"],
+    });
+    const cid = genesis.material.community_id;
+
+    const token = newInviteToken();
+    const linkSk = generateSecretKey();
+    const linkPub = getPublicKey(linkSk);
+    const bundle = buildInviteBundle(genesis.material, {
+      name: "Expiring",
+      creator_npub: ownerPub,
+      expires_at: expiresAt,
+    });
+    const template = await InviteBundleFactory.create(bundle, token);
+    const bundleEvent = finalizeEvent(template, linkSk) as NostrEvent;
+    const link = buildInviteLink("https://app.example", linkPub, token, genesis.material.relays);
+    return { cid, bundleEvent: [bundleEvent, ...genesis.anchor], link };
+  }
+
+  async function joinWith(served: NostrEvent[]) {
+    const joiner = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer: joiner,
+      pool: asyncServingPool(served),
+      eventStore: store,
+      storage: memoryStorage(),
+    });
+    await client.start();
+    return {
+      client,
+      dispose() {
+        client.stop();
+        client.dispose();
+        store.dispose();
+      },
+    };
+  }
+
+  // CORD-05 §1: the bundle's expires_at is unix MILLISECONDS; a past one refuses.
+  it("refuses to join when expires_at (unix ms) is in the past", async () => {
+    const { bundleEvent, link } = await mintExpiringInviteEvent((unixNow() - 100) * 1000);
+    const joined = await joinWith(bundleEvent);
+    try {
+      await expect(joined.client.joinByLink(link)).rejects.toThrow(/invite expired/);
+    } finally {
+      joined.dispose();
+    }
+  });
+
+  it("joins when expires_at (unix ms) is in the future", async () => {
+    const { cid, bundleEvent, link } = await mintExpiringInviteEvent((unixNow() + 100_000) * 1000);
+    const joined = await joinWith(bundleEvent);
+    try {
+      const community = await joined.client.joinByLink(link);
+      expect(community.communityId).toBe(cid);
+    } finally {
+      joined.dispose();
+    }
+  });
+
+  // Links minted before the switch wrote unix seconds; those keep their dates.
+  it("still refuses a legacy unix-seconds expires_at in the past", async () => {
+    const { bundleEvent, link } = await mintExpiringInviteEvent(unixNow() - 100);
+    const joined = await joinWith(bundleEvent);
+    try {
+      await expect(joined.client.joinByLink(link)).rejects.toThrow(/invite expired/);
+    } finally {
+      joined.dispose();
+    }
+  });
+});
+
+// Gap closure (WR-05/WR-06): dispose() must release every engine's
+// subscription to the app-supplied extras source; stop() must be pause-only
+// and leave this client's own holder (and the invite manager's) alive and
+// reactive across a stop()/start() cycle.
+describe("ConcordClient extras lifecycle — dispose() releases the source, stop() is pause-only (WR-05/WR-06)", () => {
+  it("dispose() releases every engine's subscription to the app-supplied extras source — no remaining Concord observer, and a later push changes nothing", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool } = fakePool();
+    const extras$ = new BehaviorSubject<string[]>([]);
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      extraRelays: extras$,
+    });
+    try {
+      await client.start();
+      await settle();
+
+      // Three engines (client, invite manager, invite watcher) each hold their
+      // own subscription to the SAME app-supplied source by default.
+      expect(extras$.observed).toBe(true);
+
+      client.dispose();
+
+      expect(extras$.observed).toBe(false);
+
+      // A later push must not throw, and must not resurrect a subscriber.
+      extras$.next(["wss://after-dispose.test"]);
+      expect(extras$.observed).toBe(false);
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("stop() leaves the client's own extras subscription intact, and a start() after that stop() still reacts to a later extras emission", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const requestTargets: string[][] = [];
+    const pool = {
+      status$: new Subject(),
+      relay: () => ({
+        url: "wss://fake",
+        challenge: null,
+        challenge$: new BehaviorSubject<string | null>(null),
+        isAuthenticated: () => false,
+        authenticate: async () => ({ ok: true }),
+        getSupported: async () => null,
+        request: () => EMPTY,
+        sync: () => EMPTY,
+      }),
+      subscription: () => NEVER,
+      request: (relays: string[]) => {
+        requestTargets.push([...relays]);
+        return EMPTY;
+      },
+      publish: async () => [],
+    } as unknown as RelayPool;
+
+    const extras$ = new BehaviorSubject<string[]>([]);
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      extraRelays: extras$,
+      watchDirectInvites: false,
+    });
+    try {
+      await client.start();
+      await settle();
+      client.stop();
+
+      // stop() must NOT unsubscribe the client's own extras holder (pause-only).
+      expect(extras$.observed).toBe(true);
+
+      // Push a later emission WHILE stopped.
+      extras$.next(["wss://client-extras-after-stop.test"]);
+
+      requestTargets.length = 0;
+      await client.start();
+      await settle();
+
+      // fetchList() (called during start()) reads through `transport()` — a
+      // frozen (disposed) holder would never have picked up the post-stop push.
+      expect(requestTargets.some((t) => t.some((u) => u.includes("client-extras-after-stop")))).toBe(true);
+
+      client.dispose();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("ConcordInviteManager.dispose() releases its own extras subscription", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool } = fakePool();
+    const extras$ = new BehaviorSubject<string[]>([]);
+    const store = new EventStore();
+    const manager = new ConcordInviteManager({
+      signer,
+      pool,
+      eventStore: store,
+      relays: ["wss://fake"],
+      extraRelays: extras$,
+      getCommunity: () => undefined,
+    });
+    try {
+      expect(extras$.observed).toBe(true);
+
+      manager.dispose();
+
+      expect(extras$.observed).toBe(false);
+      extras$.next(["wss://after.test"]);
+      expect(extras$.observed).toBe(false);
+    } finally {
+      manager.dispose();
+      store.dispose();
+    }
+  });
+});
+
+describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap closure 12.3-11)", () => {
+  // Gap closure (WR-06, 12.3-13): renamed and re-commented from "a malformed
+  // community_root rejects the join and leaves no residue" — since 12.3-12,
+  // `joinByBundle` itself calls `validateInviteBundle`, so `not-hex` is
+  // rejected THERE, before `recordJoin`/`addCommunity` is ever entered. This
+  // now covers `joinByBundle`-as-a-validation-boundary (WR-02), not the
+  // engine-first ordering it was originally written to pin — that coverage is
+  // restored below by a separate test using a store factory that throws for
+  // otherwise FULLY VALID material.
+  it("joinByBundle is itself a validation boundary — a malformed community_root is rejected before recordJoin is ever entered, no residue", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+
+      const genesis = await createLegacyCommunity({
+        ownerPubkey: pubkey,
+        name: "Hostile",
+        description: "CR-02 regression",
+        relays: ["wss://fake"],
+      });
+      const hostileBundle = { ...buildInviteBundle(genesis.material, { name: "Hostile" }), community_root: "not-hex" };
+
+      await expect(client.joinByBundle(hostileBundle)).rejects.toThrow();
+      expect(client.getCommunity(hostileBundle.community_id)).toBeUndefined();
+
+      await client.saveCommunityList();
+      const lastList = listPublishes(published).at(-1);
+      const doc = lastList
+        ? decodeCommunityListFragment(await signer.nip44!.decrypt(pubkey, lastList.content))
+        : { entries: [] };
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(doc.entries.find((e: any) => e.community_id === hostileBundle.community_id)).toBeUndefined();
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("joinByBundle is a validation boundary: a subsequent legitimate join succeeds after the rejected join, with the document containing exactly the legitimate entry", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+
+      const genesisHostile = await createLegacyCommunity({
+        ownerPubkey: pubkey,
+        name: "Hostile",
+        description: "CR-02 regression",
+        relays: ["wss://fake"],
+      });
+      const hostileBundle = {
+        ...buildInviteBundle(genesisHostile.material, { name: "Hostile" }),
+        community_root: "not-hex",
+      };
+      await expect(client.joinByBundle(hostileBundle)).rejects.toThrow();
+
+      const genesisLegit = await anchoredLegacyCommunity(signer, {
+        name: "Legit",
+        description: "should still join",
+        relays: ["wss://fake"],
+      });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesisLegit.anchor) store.add(wrap);
+      const legitBundle = buildInviteBundle(genesisLegit.material, { name: "Legit" });
+      await client.joinByBundle(legitBundle);
+
+      expect(client.getCommunity(legitBundle.community_id)).toBeDefined();
+      const raw = await storage.getItem(communityListMirrorKey(pubkey));
+      const mirror = JSON.parse(raw!) as { entries: Array<{ community_id: string }> };
+      expect(mirror.entries.map((e) => e.community_id)).toEqual([legitBundle.community_id]);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  // Gap closure (WR-06, 12.3-13): restores the engine-first ordering coverage
+  // the two renamed tests above lost when `joinByBundle` became its own
+  // validation boundary (12.3-12) — driven with a FULLY VALID bundle (the
+  // validator cannot short-circuit this one) and a client-level store factory
+  // that throws, so `addCommunity` -> `new ConcordCommunity(...)` ->
+  // the account's envelope factory throws INSIDE `recordJoin`, after the entry-size
+  // guard but before `this.list` is touched.
+  it("a construction failure for FULLY VALID material leaves this.list unchanged, asserted through both a subsequent save and the local mirror", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+      envelopeDatabaseFactory: () => {
+        throw new Error("store factory boom");
+      },
+    });
+    try {
+      await client.start();
+
+      const genesis = await anchoredLegacyCommunity(signer, {
+        name: "Valid",
+        description: "WR-06 atomicity",
+        relays: ["wss://fake"],
+      });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
+      const validBundle = buildInviteBundle(genesis.material, { name: "Valid" });
+
+      await expect(client.joinByBundle(validBundle)).rejects.toThrow(/store factory boom/);
+      expect(client.getCommunity(validBundle.community_id)).toBeUndefined();
+
+      await client.saveCommunityList();
+      expect(listPublishes(published).length).toBe(0);
+
+      const raw = await storage.getItem(communityListMirrorKey(pubkey));
+      if (raw) {
+        const mirror = JSON.parse(raw) as { entries: Array<{ community_id: string }> };
+        expect(mirror.entries.find((e) => e.community_id === validBundle.community_id)).toBeUndefined();
+      }
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("a Community List entry with malformed material is skipped during reconcile — the legitimate entry still starts, no unhandled rejection", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+
+    const genesis = await createLegacyCommunity({
+      ownerPubkey: pubkey,
+      name: "Legit",
+      description: "should still start",
+      relays: ["wss://fake"],
+    });
+    const legitMaterial: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+    const malformedMaterial: JoinMaterial = {
+      ...legitMaterial,
+      community_id: "ff".repeat(32),
+      community_root: "not-hex",
+    };
+
+    const communities = mergeCommunities(
+      [],
+      [
+        { community_id: legitMaterial.community_id, seed: legitMaterial, current: legitMaterial, added_at: 1 },
+        {
+          community_id: malformedMaterial.community_id,
+          seed: malformedMaterial,
+          current: malformedMaterial,
+          added_at: 1,
+        },
+      ],
+    );
+    const content = await signer.nip44!.encrypt(pubkey, JSON.stringify({ entries: communities, tombstones: [] }));
+    const listEvent = await signer.signEvent({ kind: COMMUNITY_LIST_KIND, content, tags: [], created_at: 1 });
+
+    const store = new EventStore();
+    const { pool } = fakePool();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+
+    const unhandled: unknown[] = [];
+    // Deno surfaces this as the web `unhandledrejection` event; it must be
+    // `preventDefault()`ed or the rejection still tears the run down.
+    const onUnhandled = (event: PromiseRejectionEvent) => {
+      event.preventDefault();
+      unhandled.push(event.reason);
+    };
+    globalThis.addEventListener("unhandledrejection", onUnhandled);
+    try {
+      await client.start();
+      store.add(listEvent as NostrEvent);
+      await settle();
+
+      // Non-vacuity: pre-fix, the unguarded `this.addCommunity(community.current)`
+      // in the reconcile loop throws on the malformed entry's `hexToBytes`, which
+      // — for the loop's first-encountered malformed entry — would abort the
+      // whole `for` before the legitimate entry (iterated after it in Map
+      // insertion order) ever starts.
+      expect(client.getCommunity(legitMaterial.community_id)).toBeDefined();
+      expect(client.getCommunity(malformedMaterial.community_id)).toBeUndefined();
+      expect(unhandled).toEqual([]);
+    } finally {
+      globalThis.removeEventListener("unhandledrejection", onUnhandled);
+      client.stop();
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  // ── Gap closure (WR-01, 12.3-12): 12.3-11's own skip-and-continue reconcile
+  // amplified community.ts's constructor leak into a per-emission one — a
+  // repeatedly-failing entry must cost one subscription, not one per emission.
+  /** A counting Observable stand-in for `extraRelays`: increments a counter on
+   *  subscribe, delegates to an inner BehaviorSubject, and decrements on
+   *  teardown — mirrors community.test.ts's identical helper. */
+  function countingExtrasSource(initial: string[] = []): {
+    source: Observable<string[]>;
+    count: () => number;
+  } {
+    const inner = new BehaviorSubject<string[]>(initial);
+    let active = 0;
+    const source = new Observable<string[]>((subscriber) => {
+      active++;
+      const sub = inner.subscribe(subscriber);
+      return () => {
+        active--;
+        sub.unsubscribe();
+      };
+    });
+    return { source, count: () => active };
+  }
+
+  it("a Community List with one unconstructable entry alongside one legitimate entry does not grow the extras subscriber count across several reconcile emissions, and the legitimate community stays started", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+
+    const genesis = await createLegacyCommunity({
+      ownerPubkey: pubkey,
+      name: "Legit",
+      description: "should stay started",
+      relays: ["wss://fake"],
+    });
+    const legitMaterial: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+    const malformedMaterial: JoinMaterial = {
+      ...legitMaterial,
+      community_id: "ff".repeat(32),
+      community_root: "not-hex",
+    };
+    const communities = mergeCommunities(
+      [],
+      [
+        { community_id: legitMaterial.community_id, seed: legitMaterial, current: legitMaterial, added_at: 1 },
+        {
+          community_id: malformedMaterial.community_id,
+          seed: malformedMaterial,
+          current: malformedMaterial,
+          added_at: 1,
+        },
+      ],
+    );
+
+    const store = new EventStore();
+    const { pool } = fakePool();
+    const { source: extras, count } = countingExtrasSource([]);
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+      watchDirectInvites: false, // isolate the count to client + invite manager + community engines
+      extraRelays: extras,
+    });
+    async function publishListAt(createdAt: number) {
+      const content = await signer.nip44!.encrypt(pubkey, JSON.stringify({ entries: communities, tombstones: [] }));
+      const event = await signer.signEvent({ kind: COMMUNITY_LIST_KIND, content, tags: [], created_at: createdAt });
+      store.add(event as NostrEvent);
+      await settleFlush();
+    }
+    try {
+      await client.start();
+      // The client, its invite manager and every community engine share one subscription to the app's source.
+      expect(count()).toBe(1);
+
+      await publishListAt(1);
+      expect(client.getCommunity(legitMaterial.community_id)).toBeDefined();
+      expect(client.getCommunity(malformedMaterial.community_id)).toBeUndefined();
+      // A constructed community engine borrows the shared holder rather than subscribing again.
+      const afterFirst = count();
+      expect(afterFirst).toBe(1);
+
+      // Non-vacuity: pre-fix, EVERY emission below re-attempts
+      // `this.addCommunity(malformedMaterial)`, and `ConcordCommunity`'s
+      // constructor leaks a permanent subscriber on each throw — so the count
+      // would grow by one per emission here. Re-publish the SAME content at
+      // successive `created_at` values to force multiple reconcile passes over
+      // the identically-failing entry.
+      await publishListAt(2);
+      await publishListAt(3);
+      await publishListAt(4);
+
+      expect(count()).toBe(afterFirst); // no growth
+      expect(client.getCommunity(legitMaterial.community_id)).toBeDefined();
+      expect(client.getCommunity(malformedMaterial.community_id)).toBeUndefined();
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("a failed reconcile entry is not retried on every emission, but an entry whose current material changes is retried and starts once corrected", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+
+    const genesis = await createLegacyCommunity({
+      ownerPubkey: pubkey,
+      name: "Fixable",
+      description: "starts once corrected",
+      relays: ["wss://fake"],
+    });
+    const goodMaterial: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+    const badMaterial: JoinMaterial = { ...goodMaterial, community_root: "not-hex" };
+    const cid = goodMaterial.community_id;
+
+    const store = new EventStore();
+    const { pool } = fakePool();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    async function publishEntryAt(createdAt: number, material: JoinMaterial) {
+      const communities = mergeCommunities([], [{ community_id: cid, seed: material, current: material, added_at: 1 }]);
+      const content = await signer.nip44!.encrypt(pubkey, JSON.stringify({ entries: communities, tombstones: [] }));
+      const event = await signer.signEvent({ kind: COMMUNITY_LIST_KIND, content, tags: [], created_at: createdAt });
+      store.add(event as NostrEvent);
+      await settleFlush();
+    }
+    try {
+      await client.start();
+
+      await publishEntryAt(1, badMaterial);
+      expect(client.getCommunity(cid)).toBeUndefined();
+
+      // Repeating failing material keeps the community unavailable.
+      await publishEntryAt(2, badMaterial);
+      expect(client.getCommunity(cid)).toBeUndefined();
+
+      // The material CHANGES (corrected) — this must be retried, not permanently
+      // suppressed by the id-only fingerprint.
+      await publishEntryAt(3, goodMaterial);
+      expect(client.getCommunity(cid)).toBeDefined();
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("the happy-path join still stamps added_at and produces exactly one document entry (recordJoin reordering regression guard)", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+
+      const before = Date.now();
+      const community = await client.createNewCommunity("Test", "hi", ["wss://fake"]);
+      const after = Date.now();
+
+      const raw = await storage.getItem(communityListMirrorKey(pubkey));
+      const mirror = JSON.parse(raw!) as { entries: Array<{ community_id: string; added_at: number }> };
+      expect(mirror.entries.length).toBe(1);
+      const entry = mirror.entries[0];
+      expect(entry.community_id).toBe(community.communityId);
+      expect(entry.added_at).toBeGreaterThanOrEqual(before);
+      expect(entry.added_at).toBeLessThanOrEqual(after);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+// ── Gap closure (WR-02, WR-03, CR-02 half two; 12.3-12): joinByBundle becomes
+// a validation boundary, the untrusted-relay gate moves to joinByLink's own
+// bootstrap selection (never the app's configured relays), and a byte-capped
+// Community List becomes recoverable through leave() alone.
+describe("ConcordClient joinByBundle validation, relay gate relocation, and Community List recovery (12.3-12)", () => {
+  it("joinByBundle rejects a bundle that fails validation, and neither the community set nor the published document is affected", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+
+      const genesis = await createLegacyCommunity({
+        ownerPubkey: pubkey,
+        name: "Hostile",
+        description: "WR-02 regression",
+        relays: ["wss://fake"],
+      });
+      // The same malformed community_root repro CR-02's own describe block uses —
+      // WR-02's fix is that THIS call path now catches it too (joinByBundle was
+      // previously not itself a validation boundary).
+      const hostileBundle = { ...buildInviteBundle(genesis.material, { name: "Hostile" }), community_root: "not-hex" };
+
+      await expect(client.joinByBundle(hostileBundle)).rejects.toThrow(/invite failed validation/);
+      expect(client.getCommunity(hostileBundle.community_id)).toBeUndefined();
+      expect(listPublishes(published).length).toBe(0);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("joinByBundle given a bundle whose relays are entirely junk strings joins with none of them in material.relays", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://joiner-default.example.com"],
+    });
+    try {
+      await client.start();
+
+      const genesis = await anchoredLegacyCommunity(signer, {
+        name: "JunkRelays",
+        description: "WR-02 regression",
+        relays: ["wss://fake"],
+      });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
+      const bundle = buildInviteBundle({ ...genesis.material, relays: ["junk1", "junk2"] }, { name: "JunkRelays" });
+
+      // Non-vacuity: pre-fix, joinByBundle handed `bundle` straight to
+      // joinFromBundle unvalidated — `bundle.relays.length` (2 junk strings) is
+      // truthy, so the fallback branch is never reached at all and
+      // material.relays would have been ["junk1", "junk2"] verbatim. Post-fix,
+      // validateInviteBundle empties the junk relays FIRST (bundle.relays.length
+      // becomes 0), which correctly falls through to the client's own default
+      // relays — proving the bundle now passes through the validator on this
+      // path, without asserting an unrealistic "always empty" outcome.
+      const community = await client.joinByBundle(bundle);
+      expect(community.material.relays).toEqual(["wss://joiner-default.example.com"]);
+      expect(community.material.relays.some((r) => r.includes("junk"))).toBe(false);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("joinByBundle given a valid bundle still joins exactly as before (regression)", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+    });
+    try {
+      await client.start();
+
+      const genesis = await anchoredLegacyCommunity(signer, {
+        name: "Valid",
+        description: "regression guard",
+        relays: ["wss://fake"],
+      });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
+      const bundle = buildInviteBundle(genesis.material, { name: "Valid" });
+      const community = await client.joinByBundle(bundle);
+      expect(community.communityId).toBe(genesis.material.community_id);
+      expect(community.material.relays).toEqual(genesis.material.relays);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  // WR-03: the untrusted-invite relay predicate must never filter the app's own
+  // configured `relays` option — a LAN plaintext relay (neither loopback nor
+  // wss://) must survive a join by bundle whose own relays are empty.
+  it("WR-03: a client configured with a LAN plaintext relay joins by bundle with empty bundle relays, and material.relays carries the configured relay", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool } = fakePool();
+    const lanRelay = "ws://192.168.1.10:4869";
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: [lanRelay],
+    });
+    try {
+      await client.start();
+
+      const genesis = await anchoredLegacyCommunity(signer, {
+        name: "Lan",
+        description: "WR-03 regression",
+        relays: [lanRelay],
+      });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
+      const bundle = { ...buildInviteBundle(genesis.material, { name: "Lan" }), relays: [] };
+
+      // Non-vacuity: pre-fix, joinFromBundle's fallback branch filtered
+      // `fallbackRelays` (here, the client's own configured `relays` option)
+      // through `isSafeInviteRelayURL` — a LAN `ws://` host is neither loopback
+      // nor `wss://`, so it would have been silently dropped, publishing
+      // `material.relays: []`.
+      const community = await client.joinByBundle(bundle);
+      expect(community.material.relays).toEqual([lanRelay]);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("refuses an oversized legacy list and permits leave to repair it", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+    });
+    try {
+      // Construct the oversized entry by feeding it directly into the client's
+      // local mirror (legacy format: a bare array of materials) rather than via
+      // any bundle-validating join path — Task 1 makes an oversized `name`
+      // impossible to get past `validateInviteBundle`, so this test targets the
+      // RECOVERY property, not the (now-closed) entry route. Plan 12-04's
+      // write-side byte-cap assertion also makes an oversized `name` impossible
+      // to get past `createCommunity` itself now, so the giant entry is padded
+      // via `relays` (unbounded) instead of `name` (capped at 64 bytes).
+      const genesis = await createLegacyCommunity({
+        ownerPubkey: pubkey,
+        name: "x",
+        description: "CR-02 heritage",
+        relays: [`wss://${"x".repeat(45_000)}`], // serialized twice per entry (seed + current) — historically wedged the doc alone
+      });
+      const cid = genesis.material.community_id;
+      const giantMaterial: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
+      await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify([giantMaterial]));
+
+      await client.start();
+      await settle();
+      // A giant name does not break engine construction — the entry is reachable
+      // via the public API exactly as the plan's fix-shape rationale requires.
+      expect(client.getCommunity(cid)).toBeDefined();
+
+      await client.saveCommunityList();
+      expect(client.communityListDirty$.value).toBe(true);
+      expect(listPublishes(published).length).toBe(0);
+
+      // leave() still prunes the entry's bytes (in addition to tombstoning it) —
+      // now a hygiene property of the document, not a stuck-publish recovery.
+      await client.leave(cid);
+      await settle();
+      expect(listPublishes(published).length).toBe(1); // the repaired document carries the tombstone
+      const doc = decodeCommunityListFragment(await signer.nip44!.decrypt(pubkey, listPublishes(published)[0].content));
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(doc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(doc.tombstones.find((t: any) => t.community_id === cid)).toBeDefined();
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  // Publish stale membership content in a newer event so it actually merges.
+  // A second, never-left entry proves the merge ran rather than being ignored.
+  it("CR-02(b): a stale remote copy stamped NEWER than our leave-time publication genuinely merges — the never-left sibling is picked up, the left entry's bytes stay absent, and the tombstone outranks the stale add", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+
+      const left = await client.createNewCommunity("Left", "hi", ["wss://fake"]);
+      const cid = left.communityId;
+      const staleAddedAt = Date.now();
+      await settle();
+
+      await client.leave(cid);
+      await settle();
+      expect(client.getCommunity(cid)).toBeUndefined();
+      const leaveTimePublication = listPublishes(published).at(-1)!;
+
+      // A second, never-left community — the witness that proves the merge
+      // below genuinely happened (WR-07's non-vacuity requirement).
+      const neverLeft = await createLegacyCommunity({
+        ownerPubkey: pubkey,
+        name: "NeverLeft",
+        description: "merge witness",
+        relays: ["wss://fake"],
+      });
+      const neverLeftMaterial: JoinMaterial = {
+        ...neverLeft.material,
+        held_roots: neverLeft.material.held_roots ?? [],
+      };
+      const staleMaterial: JoinMaterial = { ...left.material, held_roots: left.material.held_roots ?? [] };
+      const staleCommunities = mergeCommunities(
+        [],
+        [
+          { community_id: cid, seed: staleMaterial, current: staleMaterial, added_at: staleAddedAt },
+          {
+            community_id: neverLeftMaterial.community_id,
+            seed: neverLeftMaterial,
+            current: neverLeftMaterial,
+            added_at: staleAddedAt,
+          },
+        ],
+      );
+      const content = await signer.nip44!.encrypt(
+        pubkey,
+        JSON.stringify({ entries: staleCommunities, tombstones: [] }),
+      );
+      // Derived from the SAME strictly-greater stamping rule saveCommunityList
+      // itself uses (client.ts's `Math.max(nowSeconds, (previous?.created_at ??
+      // 0) + 1)`) — never guessed, and comfortably newer than our own publish.
+      const staleEvent = await signer.signEvent({
+        kind: COMMUNITY_LIST_KIND,
+        content,
+        tags: [],
+        created_at: leaveTimePublication.created_at + 60,
+      });
+      store.add(staleEvent as NostrEvent);
+      await settleFlush();
+      await settle();
+
+      // Fact 1: the merge genuinely happened — the never-left sibling was
+      // picked up and its engine started.
+      expect(client.getCommunity(neverLeftMaterial.community_id)).toBeDefined();
+
+      // Fact 2: the left entry's bytes stay absent from the next published document.
+      expect(client.getCommunity(cid)).toBeUndefined();
+      const lastDoc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(lastDoc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
+
+      // Fact 3: the tombstone for the left cid outranks the stale re-merged add.
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      const tomb = lastDoc.tombstones.find((t: any) => t.community_id === cid);
+      expect(tomb).toBeDefined();
+      expect(tomb!.removed_at).toBeGreaterThan(staleAddedAt);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+// ── Gap closure (CR-02, WR-06 reversal guard, WR-08 deferral note; 12.3-13):
+// engine-less/unknown-cid leave() reachability, and prune idempotence.
+describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-op, idempotence (12.3-13)", () => {
+  it("CR-02(a): leave() on an entry reconcile skipped as unconstructable (no running engine) still tombstones, prunes, and a subsequent save publishes with no entry for it", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const genesis = await createLegacyCommunity({
+      ownerPubkey: pubkey,
+      name: "Wedge",
+      description: "engine-less leave",
+      relays: ["wss://fake"],
+    });
+    const malformedMaterial: JoinMaterial = {
+      ...genesis.material,
+      held_roots: genesis.material.held_roots ?? [],
+      community_root: "not-hex",
+    };
+    const cid = malformedMaterial.community_id;
+    const communities = mergeCommunities(
+      [],
+      [{ community_id: cid, seed: malformedMaterial, current: malformedMaterial, added_at: 1 }],
+    );
+    // Setup sanity: the fixture genuinely carries the entry (pre-leave state) —
+    // without this, a client that never merged it would ALSO show no engine.
+    expect(communities.some((e) => e.community_id === cid)).toBe(true);
+    const content = await signer.nip44!.encrypt(pubkey, JSON.stringify({ entries: communities, tombstones: [] }));
+    const listEvent = await signer.signEvent({ kind: COMMUNITY_LIST_KIND, content, tags: [], created_at: 1 });
+
+    const store = new EventStore();
+    const { pool, published } = fakePool();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+      store.add(listEvent as NostrEvent);
+      await settle();
+
+      // Pre-leave: no running engine — reconcile skipped construction (its own
+      // `community_root` throws inside `hexToBytes`).
+      expect(client.getCommunity(cid)).toBeUndefined();
+
+      await client.leave(cid);
+      await settle();
+
+      const doc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(doc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(doc.tombstones.find((t: any) => t.community_id === cid)).toBeDefined();
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("D-30: leave(cid) after stop() rejects with ConcordClientNotStartedError and applies, mirrors and publishes nothing", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+
+      const community = await client.createNewCommunity("StopThenLeave", "hi", ["wss://fake"]);
+      const cid = community.communityId;
+      await settle();
+      expect(client.getCommunity(cid)).toBeDefined(); // sanity: the engine WAS running
+
+      // stop() clears the engine map; this.list/this.tombstones are NOT reset by
+      // stop() (it is pause-only) — the cid is still known to the document.
+      client.stop();
+      expect(client.getCommunity(cid)).toBeUndefined(); // now genuinely engine-less
+      const publishedBeforeLeave = listPublishes(published).length;
+
+      const mirrorBeforeLeave = await storage.getItem(communityListMirrorKey(pubkey));
+      // D-30: a stopped client rejects membership changes; start it before changing memberships.
+      await expect(client.leave(cid)).rejects.toThrow(ConcordClientNotStartedError);
+      await settle();
+      expect(listPublishes(published)).toHaveLength(publishedBeforeLeave);
+      expect(await storage.getItem(communityListMirrorKey(pubkey))).toBe(mirrorBeforeLeave); // no tombstone, entry kept
+      expect((await firstValueFrom(client.communityListStatus$)).pending).toBe(false);
+
+      // After a restart the membership is still live, and the leave now applies and publishes its tombstone.
+      await client.start();
+      await settle();
+      expect(client.getCommunity(cid)).toBeDefined();
+      await client.leave(cid);
+      await settle();
+      const doc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(doc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(doc.tombstones.find((t: any) => t.community_id === cid)).toBeDefined();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("CR-02(a): leave() on a cid the client has never seen adds NO tombstone and triggers no publish", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+    });
+    try {
+      await client.start();
+
+      await client.leave("ff".repeat(32));
+      await settle();
+
+      expect(listPublishes(published).length).toBe(0);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("the prune is idempotent: re-merging the already-published document multiple times leaves a live membership untouched and a dead one still pruned", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    try {
+      await client.start();
+
+      const live = await client.createNewCommunity("Live", "hi", ["wss://fake"]);
+      const dead = await client.createNewCommunity("Dead", "hi", ["wss://fake"]);
+      await client.leave(dead.communityId);
+      await settle();
+
+      const lastEvent = listPublishes(published).at(-1)!;
+      const docBefore = decodeCommunityListFragment(await signer.nip44!.decrypt(pubkey, lastEvent.content));
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(docBefore.entries.map((e: any) => e.community_id)).toEqual([live.communityId]);
+
+      // Re-merge the SAME already-published content at successive created_at
+      // values, several times — mirrors a stale peer (or the cast itself)
+      // repeatedly re-emitting.
+      for (let n = 0; n < 3; n++) {
+        const content = await signer.nip44!.encrypt(pubkey, JSON.stringify(docBefore));
+        const event = await signer.signEvent({
+          kind: COMMUNITY_LIST_KIND,
+          content,
+          tags: [],
+          created_at: lastEvent.created_at + 10 + n,
+        });
+        store.add(event as NostrEvent);
+        await settleFlush();
+      }
+
+      expect(client.getCommunity(live.communityId)).toBeDefined(); // live membership never pruned
+      expect(client.getCommunity(dead.communityId)).toBeUndefined();
+
+      await client.saveCommunityList();
+      const finalDoc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(finalDoc.entries.map((e: any) => e.community_id)).toEqual([live.communityId]);
+      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
+      expect(finalDoc.tombstones.find((t: any) => t.community_id === dead.communityId)).toBeDefined();
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+// ── Gap closure (CR-01 structural half, WR-04, IN-01, IN-04; 12.3-13): the
+// aggregate serialized-size ceiling at recordJoin, and two smaller fixes it
+// shares a file edit with.
+describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (12.3-13 -> 12-05)", () => {
+  it("publishes an elided legacy snapshot when its final signed event fits", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+    });
+    try {
+      await client.start();
+
+      // A plain literal oversized field — no per-entry ceiling constant survives
+      // to derive this from (D-07/D-10 deleted it outright). Padding via
+      // `relays` (unbounded) rather than `name`: plan 12-04's
+      // write-side byte-cap assertion rejects any name over 64 bytes before
+      // `createCommunity` even builds material.
+      const oversizedRelays = ["wss://fake", `wss://${"x".repeat(40_000)}.example`];
+
+      await client.createNewCommunity("x", "d", oversizedRelays);
+      expect(client.communities$.value.length).toBe(1);
+
+      await client.saveCommunityList();
+      expect(client.communityListDirty$.value).toBe(false);
+      expect(listPublishes(published).length).toBe(1);
+      expect(new TextEncoder().encode(JSON.stringify(listPublishes(published)[0])).length).toBeLessThanOrEqual(65536);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("createNewCommunity with an ordinary name still records exactly one entry with a stamped added_at (happy path untouched by the new guard)", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+
+      const community = await client.createNewCommunity("Ordinary", "hi", ["wss://fake"]);
+      const raw = await storage.getItem(communityListMirrorKey(pubkey));
+      const mirror = JSON.parse(raw!) as { entries: Array<{ community_id: string; added_at: number }> };
+      expect(mirror.entries.length).toBe(1);
+      expect(mirror.entries[0].community_id).toBe(community.communityId);
+      expect(typeof mirror.entries[0].added_at).toBe("number");
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("IN-04: after a join whose bundle carries no relays, material.relays is not the same array reference as the client's configured default relay array", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool } = fakePool();
+    const defaultRelays = ["wss://joiner-default.example.com"];
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: defaultRelays,
+    });
+    try {
+      await client.start();
+
+      const genesis = await anchoredLegacyCommunity(signer, {
+        name: "NoRelays",
+        description: "IN-04 regression",
+        relays: ["wss://fake"],
+      });
+      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
+      for (const wrap of genesis.anchor) store.add(wrap);
+      const bundle = buildInviteBundle({ ...genesis.material, relays: [] }, { name: "NoRelays" });
+      const community = await client.joinByBundle(bundle);
+
+      expect(community.material.relays).toEqual(defaultRelays);
+      // Non-vacuity: pre-fix, `relays: bundle.relays.length ? bundle.relays :
+      // fallbackRelays` stored `this.defaultRelays` by REFERENCE — this asserts
+      // reference inequality, which `toEqual` alone cannot.
+      expect(community.material.relays).not.toBe(defaultRelays);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+
+  it("refuses an oversized tombstone-only list without dropping tombstones", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const storage = memoryStorage();
+
+    // Enough tombstones ALONE to push the document over the historical
+    // LIST_MAX_BYTES reference figure, with an empty entry list.
+    const tombstones = Array.from({ length: 2500 }, (_, i) => ({ community_id: `tomb-${i}`, removed_at: i }));
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries: [], tombstones }));
+
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+    });
+    try {
+      await client.start();
+      await settle();
+
+      await client.saveCommunityList();
+      expect(client.communityListDirty$.value).toBe(true);
+      expect(listPublishes(published).length).toBe(0);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+describe("fragment membership scale", () => {
+  it("migrates fifty legacy memberships and admits the fifty-first", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const storage = memoryStorage();
+    const { pool, published } = fakePool();
+    const entries: CommunityListCommunity[] = [];
+    for (let i = 0; i < 50; i++) {
+      const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: `room ${i}`, relays: ["wss://fake"] });
+      entries.push({
+        community_id: genesis.material.community_id,
+        seed: genesis.material,
+        current: genesis.material,
+        added_at: i,
+      });
+    }
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries, tombstones: [] }));
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+      await client.createNewCommunity("fifty-first", "", ["wss://fake"]);
+      expect(client.communities$.value).toHaveLength(51);
+      expect(published.some((event) => event.kind === COMMUNITY_LIST_KIND)).toBe(false);
+      expect(client.communityListSync.fragments.document.entries).toHaveLength(51);
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+// ── Gap closure (D-07/D-08; 12-05): the Community List's whole-document byte
+// figure (LIST_MAX_BYTES) is now a diagnostic reference only — an oversized
+// document publishes rather than being withheld.
+describe("ConcordClient saveCommunityList — CORD plaintext ceiling", () => {
+  it("refuses an oversized document before encrypting or publishing", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const storage = memoryStorage();
+
+    // Enough tombstones alone to push the serialized document past LIST_MAX_BYTES — derived from
+    // the surviving reference constant, never guessed, and never anchored to a NIP-44 spec value
+    // (D-21): LIST_MAX_BYTES is a historical CORD-02 §8 figure, not today's NIP-44 ceiling.
+    const baseline = communityListByteSize([], []);
+    const perTombstoneBytes = communityListByteSize([], [{ community_id: "x".repeat(64), removed_at: 1 }]) - baseline;
+    const tombstoneCount = Math.ceil((LIST_MAX_BYTES - baseline) / perTombstoneBytes) + 10;
+    const tombstones = Array.from({ length: tombstoneCount }, (_, i) => ({
+      community_id: `${"t".repeat(60)}${i}`,
+      removed_at: i,
+    }));
+    expect(communityListByteSize([], tombstones)).toBeGreaterThan(LIST_MAX_BYTES);
+    await storage.setItem(communityListMirrorKey(pubkey), JSON.stringify({ entries: [], tombstones }));
+
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage,
+      relays: ["wss://fake"],
+    });
+    try {
+      await client.start();
+      await settle();
+      await client.saveCommunityList();
+      expect(client.communityListDirty$.value).toBe(true);
+
+      expect(listPublishes(published).length).toBe(0);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+// ── Gap closure (WR4-01, 12.3-14): a behavioral test that ConcordClient.handleRemoved's
+// prune fires, at that position, on the real removed$ wiring, rather than being pinned
+// only by grep/adjacent coverage (12.3-13-SUMMARY.md's WR-08 note). Reachability
+// confirmed by reading the source directly before writing this test: client.ts wires
+// `community.removed$` to `this.handleRemoved(...)` in addCommunity (owner cleanup mode);
+// ConcordCommunity.handleRemoved() is what emits removed$;
+// and both real exclusion paths — start()'s `walk.removed` branch and the live rekey
+// fold's "removed" outcome — call that same method. Everything downstream of the
+// synthetic trigger below (phase$, dispose(), removed$, ConcordClient.handleRemoved,
+// pruneDeadEntries, saveMirror) is therefore the unmodified production path.
+describe("ConcordClient handleRemoved — an involuntary removal prunes the dead entry's bytes (WR4-01, 12.3-14)", () => {
+  it("an engine's own removal handler drives the client's prune: the dead entry's BYTES leave the mirror and the published document, while the surviving membership is untouched", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const pubkey = await signer.getPublicKey();
+    const { pool, published } = fakePool();
+    const storage = memoryStorage();
+    const store = new EventStore();
+    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
+    try {
+      await client.start();
+
+      const surviving = await client.createNewCommunity("Surviving", "hi", ["wss://fake"]);
+      const doomed = await client.createNewCommunity("Doomed", "hi", ["wss://fake"]);
+      const survivingCid = surviving.communityId;
+      const doomedCid = doomed.communityId;
+      await settle();
+
+      // Setup sanity BEFORE the removal, so the test cannot pass by never having
+      // wired anything: both lookups are defined, and the last published 13302's
+      // decrypted entries map to exactly the two ids the test itself created —
+      // derived from the two `communityId` values, never from reading back what
+      // the client happens to hold.
+      expect(client.getCommunity(survivingCid)).toBeDefined();
+      expect(client.getCommunity(doomedCid)).toBeDefined();
+      const preDoc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
+      expect(new Set(preDoc.entries.map((e: { community_id: string }) => e.community_id))).toEqual(
+        new Set([survivingCid, doomedCid]),
+      );
+
+      const publishCountBefore = listPublishes(published).length;
+
+      // Drive the removal through the real wiring: this is the exact method
+      // community.ts:553 (start()'s walk.removed branch) and community.ts:968
+      // (the live rekey fold's "removed" outcome) both call.
+      const doomedCommunity = client.getCommunity(doomedCid)!;
+      (doomedCommunity as unknown as { handleRemoved: () => void }).handleRemoved();
+
+      // handleRemoved flags dirty rather than publishing inline (its own doc
+      // comment states this; the auto-save debounce is 200ms) — assert this
+      // SYNCHRONOUSLY, before any await, so it cannot race the debounce.
+      expect(listPublishes(published).length).toBe(publishCountBefore);
+
+      await settle();
+
+      // Mirror assertion: pins the prune's POSITION (before saveMirror) — the
+      // specific property WR4-01 says is untested.
+      const mirrorRaw = await storage.getItem(communityListMirrorKey(pubkey));
+      const mirror = JSON.parse(mirrorRaw!) as {
+        entries: Array<{ community_id: string }>;
+        tombstones: Array<{ community_id: string }>;
+      };
+      expect(mirror.entries.map((e) => e.community_id)).toEqual([survivingCid]);
+      expect(mirror.tombstones.some((t) => t.community_id === doomedCid)).toBe(true);
+      expect(JSON.stringify(mirror.entries)).not.toContain(doomedCid);
+      expect(client.getCommunity(doomedCid)).toBeUndefined();
+      expect(client.getCommunity(survivingCid)).toBeDefined();
+
+      // After an explicit saveCommunityList(), the published document carries
+      // the same three facts.
+      await client.saveCommunityList();
+      const finalDoc = decodeCommunityListFragment(
+        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
+      );
+      expect(finalDoc.entries.map((e: { community_id: string }) => e.community_id)).toEqual([survivingCid]);
+      expect(JSON.stringify(finalDoc.entries)).not.toContain(doomedCid);
+      expect(finalDoc.tombstones.some((t: { community_id: string }) => t.community_id === doomedCid)).toBe(true);
+
+      client.stop();
+    } finally {
+      client.dispose();
+      store.dispose();
+    }
+  });
+});
+
+describe("ConcordClient joins of a held community (CORD-05 §1, CORD-02 §5)", () => {
+  async function joinedOwner() {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const { pool, published } = fakePool();
+    const store = new EventStore();
+    const client = new ConcordClient({
+      signer,
+      pool,
+      eventStore: store,
+      storage: memoryStorage(),
+      relays: ["wss://fake"],
+      autoUnlock: true,
+    });
+    await client.start();
+    const community = await client.createNewCommunity("Held", "already joined", ["wss://fake"]);
+    await settle();
+    return {
+      client,
+      community,
+      published,
+      dispose() {
+        client.stop();
+        client.dispose();
+        store.dispose();
+      },
+    };
+  }
+
+  it("refuses a bundle that would move a held community's root and changes nothing", async () => {
+    const held = await joinedOwner();
+    try {
+      const before = held.community.material;
+      const bundle = buildInviteBundle(held.community.material, { name: "Held" });
+      const moved = { ...bundle, community_root: bytesToHex(generateSecretKey()) };
+      await expect(held.client.joinByBundle(moved)).rejects.toThrow(HeldCommunityMismatchError);
+      expect(held.client.getCommunity(held.community.communityId)!.material.community_root).toBe(
+        before.community_root,
+      );
+    } finally {
+      held.dispose();
+    }
+  });
+
+  it("re-sends the standing Join's own signed wrap instead of minting another", async () => {
+    const held = await joinedOwner();
+    try {
+      const keys = deriveConcordKeys(held.community.material, []);
+      const joins = () => held.published.filter((event) => event.pubkey === keys.guestbook.pk);
+      const first = joins();
+      expect(first.length).toBe(1);
+
+      await held.client.joinByBundle(buildInviteBundle(held.community.material, { name: "Held" }));
+      await settle();
+      const after = joins();
+      expect(after.length).toBe(2);
+      expect(after[1].id).toBe(first[0].id); // the same signed event, re-sent
+    } finally {
+      held.dispose();
+    }
+  });
+});

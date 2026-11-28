@@ -6,11 +6,11 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { concat, from, NEVER, of, throwError } from "rxjs";
 import { FakeTime } from "@std/testing/time";
 
-import { createLegacyCommunity } from "../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../helpers/control.ts";
-import { STOCK_RELAYS } from "../../helpers/invite-bundle.ts";
-import { InviteService } from "../invites/invite-service.ts";
-import { MaterialLedger } from "../runtime/material-ledger.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { STOCK_RELAYS } from "@/helpers/invite-bundle.ts";
+import { InviteService } from "@/client/invites/invite-service.ts";
+import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
 import { deferred } from "./test-utils.ts";
 
 const secret = generateSecretKey();
