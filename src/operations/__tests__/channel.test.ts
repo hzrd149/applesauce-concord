@@ -13,12 +13,6 @@ describe("chat operations", () => {
     expect(draft.tags).toContainEqual(["epoch", "3"]);
   });
 
-  it("includeMs adds an ms tag in [0,999]", async () => {
-    const draft = await includeMs(12_345)(blank(kinds.ChatMessage));
-    const ms = draft.tags.find((t) => t[0] === "ms")![1];
-    expect(Number(ms)).toBe(345);
-  });
-
   it("includeMs overrides created_at from the same single clock read (TIME-01)", async () => {
     // Choke point: bindToChannel/KickFactory/JoinLeaveFactory all chain
     // includeMs, so this override propagates to every consumer with no

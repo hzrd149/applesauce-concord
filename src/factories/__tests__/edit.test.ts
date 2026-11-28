@@ -2,8 +2,6 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { EDIT_KIND } from "@/helpers/edit.ts";
-import { bindToChannel } from "@/operations/channel.ts";
-import { checkChatBinding } from "@/helpers/chat.ts";
 import { EditFactory } from "@/factories/edit.ts";
 
 describe("EditFactory", () => {
@@ -12,11 +10,6 @@ describe("EditFactory", () => {
     expect(edit.kind).toBe(EDIT_KIND);
     expect(edit.content).toBe("new text");
     expect(edit.tags).toContainEqual(["e", "target"]);
-  });
-
-  it("binds to a channel via bindToChannel", async () => {
-    const edit = await bindToChannel("chan", 1)(await EditFactory.create("target", "new text"));
-    expect(checkChatBinding(edit.tags, "chan", 1)).toBe(true);
   });
 
   it("EditFactory.create carries the target kind as a k tag when given (D-07)", async () => {

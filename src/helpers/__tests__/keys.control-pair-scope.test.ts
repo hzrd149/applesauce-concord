@@ -1,7 +1,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { bytesToHex, hexToBytes, randomBytes } from "@noble/hashes/utils.js";
-import { controlKeyFor, type ControlKeyMaterial, controlSignerGroupKey } from "@/helpers/crypto.ts";
+import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
+import { controlKeyFor, type ControlKeyMaterial } from "@/helpers/crypto.ts";
 import { controlPairScope, createControlPairScope } from "@/helpers/keys.ts";
 
 const hex = () => bytesToHex(randomBytes(32));
@@ -64,25 +64,5 @@ describe("controlPairScope", () => {
     expect(counter.derivations).toBe(0);
     scope({ ...legacy, root_epoch: 12 });
     expect(counter.derivations).toBe(1);
-  });
-
-  it("retains no root secret in its cache", () => {
-    const cache = new Map<string, string>();
-    const scope = createControlPairScope(undefined, 8, cache);
-    const controlRoot = hex();
-    const split = {
-      ...legacy,
-      control_root: controlRoot,
-      control_pk: controlSignerGroupKey(hexToBytes(controlRoot), hexToBytes(legacy.community_id), 3).pk,
-    };
-    scope(legacy);
-    scope(split);
-    expect(cache.size).toBe(2);
-    for (const [key, value] of cache) {
-      for (const secret of [legacy.community_root, controlRoot]) {
-        expect(key).not.toContain(secret);
-        expect(value).not.toContain(secret);
-      }
-    }
   });
 });

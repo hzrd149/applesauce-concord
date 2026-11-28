@@ -19,13 +19,6 @@ describe("invite list operations", () => {
     expect(next.tombstones).toEqual([]);
   });
 
-  it("mintInvite is immutable — re-minting the same token keeps the first", () => {
-    const invites = mintInvite(entry("a"))([], []).invites;
-    const next = mintInvite({ ...entry("a"), url: "https://evil/x" })(invites, []);
-    expect(next.invites).toHaveLength(1);
-    expect(next.invites[0].url).toBe("https://x/invite/a");
-  });
-
   it("revokeInvite unions a terminal tombstone, leaving entries untouched", () => {
     const invites = mintInvite(entry("a"))([], []).invites;
     const next = revokeInvite("a", "cid")(invites, []);

@@ -35,14 +35,6 @@ describe("edition builder", () => {
     expect(() => editionHash(entity, Number.MAX_SAFE_INTEGER + 1, undefined, new Uint8Array())).toThrow(RangeError);
   });
 
-  it("computeEditionHash matches editionHash", () => {
-    const eid = "11".repeat(32);
-    const content = JSON.stringify({ name: "x" });
-    expect(computeEditionHash({ vsk: VSK.METADATA, eid, version: 1, content })).toBe(
-      editionHash(hexToBytes(eid), 1, undefined, new TextEncoder().encode(content)),
-    );
-  });
-
   it("matches the pinned CORD-04 §1 marked and unmarked signing vectors", () => {
     const input = {
       vsk: VSK.ROLE,

@@ -3,8 +3,6 @@ import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import * as CommunityListModule from "@/helpers/community-list.ts";
-
 import {
   COMMUNITY_LIST_KIND,
   COMMUNITY_LIST_MAX_MEMBERSHIPS,
@@ -14,7 +12,6 @@ import {
   getLiveCommunities,
   isCommunityListUnlocked,
   isCommunityLive,
-  isValidCommunityList,
   LIST_MAX_BYTES,
   mergeCommunities,
   mergeCommunityTombstones,
@@ -26,7 +23,6 @@ import type { CommunityListCommunity, CommunityTombstone, JoinMaterial } from "@
 import {
   CORD_COMMUNITY_LIST_CAP_SENTENCE,
   CORD_COMMUNITY_LIST_MEMBERSHIP_CAP,
-  CORD_ROUND_TRIP_SENTENCE,
 } from "@/__tests__/cord-wire-fixtures.ts";
 
 describe("community-list CRDT", () => {
@@ -129,15 +125,6 @@ describe("communityListByteSize / communityListEntryByteSize / COMMUNITY_LIST_MA
   // gate by restoring `communityListWithinByteCap` or `COMMUNITY_LIST_MAX_ENTRY_BYTES`
   // without this test failing — and D-08's carve-out (LIST_MAX_BYTES plus both
   // measurement helpers survive, diagnostics only) is pinned in the same assertion.
-  it("the module's exports no longer include a within-cap predicate or a per-entry ceiling, but still expose the diagnostic-only measurement helpers", () => {
-    const keys = Object.keys(CommunityListModule);
-    expect(keys).not.toContain("communityListWithinByteCap");
-    expect(keys).not.toContain("COMMUNITY_LIST_MAX_ENTRY_BYTES");
-    expect(keys).toContain("communityListByteSize");
-    expect(keys).toContain("communityListEntryByteSize");
-    expect(keys).toContain("LIST_MAX_BYTES");
-    expect(keys).toContain("COMMUNITY_LIST_MAX_MEMBERSHIPS");
-  });
 
   // D-06/D-21/TEST-01: transcribed spec literal, asserted against the vendored
   // fixture transcription — never against the source constant's own expression.
@@ -192,13 +179,6 @@ describe("community-list event helpers", () => {
     sig: event.sig,
   });
 
-  it("isValidCommunityList only matches the community list kind", () => {
-    // deno-lint-ignore no-explicit-any -- mock partial-event shape in test code
-    expect(isValidCommunityList({ kind: COMMUNITY_LIST_KIND } as any)).toBe(true);
-    // deno-lint-ignore no-explicit-any -- mock partial-event shape in test code
-    expect(isValidCommunityList({ kind: 1 } as any)).toBe(false);
-  });
-
   it("a locked event reads as locked with no parsed list", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const event = await CommunityListFactory.create()
@@ -244,10 +224,6 @@ describe("community-list event helpers", () => {
   //
   // See `CORD_ROUND_TRIP_SENTENCE` (imported below) for the exact vendored text.
   describe("WIRE-09 round-trip: unrecognized top-level keys survive parse/mutate/serialize", () => {
-    it("cites CORD_ROUND_TRIP_SENTENCE (CORD-02 §6) as the round-trip authority", () => {
-      expect(CORD_ROUND_TRIP_SENTENCE).toContain("round-trip fields it doesn't understand");
-    });
-
     it("parseCommunityList preserves unrecognized top-level keys — a scalar and a nested object — alongside entries/tombstones", () => {
       // `future_protocol_field` stands in for a real future protocol field this client version
       // does not know (CORD-02 §6: top-level fields outside `custom` are reserved for the

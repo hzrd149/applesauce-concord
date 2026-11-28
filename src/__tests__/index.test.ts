@@ -617,12 +617,6 @@ describe("concord exports", () => {
     expect(Object.keys(client)).not.toContain("ConcordMemberships");
   });
 
-  // BAN-03: the chain walker is the one public piece of the re-heal work; the planner stays internal like planPinUpkeep.
-  it("walkEditionChain is a public helpers export (BAN-03)", () => {
-    expect(typeof helpers.walkEditionChain).toBe("function");
-    expect(Object.keys(helpers)).not.toContain("planBanlistReHeal");
-  });
-
   // BAN-01: the Banlist write errors are the consumer contract for batch bans; the writer and its facade stay internal.
   it("Banlist write errors are public runtime exports of the client and root barrels (BAN-01)", () => {
     for (

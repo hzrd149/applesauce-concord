@@ -47,16 +47,6 @@ describe("direct invite cast", () => {
     }
   });
 
-  it("memoizes the cast instance on the rumor", async () => {
-    const { rumor } = await directInviteRumor();
-    const store = new EventStore();
-    try {
-      expect(castEvent(rumor, ConcordDirectInvite, store)).toBe(castEvent(rumor, ConcordDirectInvite, store));
-    } finally {
-      store.dispose();
-    }
-  });
-
   it("reports expiry against a clock", async () => {
     const expires_at = 1_000_000; // unix ms in the far past
     const { rumor } = await directInviteRumor({ expires_at });

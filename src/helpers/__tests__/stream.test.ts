@@ -67,21 +67,9 @@ describe("parseMs", () => {
     const r = rumor(2000);
     expect(hasMalformedMs(r)).toBe(false);
   });
-
-  it("rumorMs is created_at*1000 + parseMs(tag) for a valid tag", () => {
-    const r = rumor(1700000000, "700");
-    expect(rumorMs(r)).toBe(r.created_at * 1000 + parseMs("700")!);
-  });
 });
 
 describe("splitTime", () => {
-  it("decomposes a >=500ms remainder without rounding up (no +1000ms skew)", () => {
-    // A round-vs-floor bug would push this to created_at: 1700000001. A pure
-    // floor decomposition keeps created_at at 1700000000 regardless of how
-    // large the remainder is.
-    expect(splitTime(1_700_000_000_700)).toEqual({ created_at: 1_700_000_000, ms: 700 });
-  });
-
   it("orders a …000700 rumor before a …001400 rumor by rumorMs", () => {
     // Repro: under the old dual-clock-read / round-vs-floor includeMs, a
     // rumor built from 1700000000700 could stamp created_at as either

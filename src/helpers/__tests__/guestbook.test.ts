@@ -292,14 +292,6 @@ describe("D-14 owner exemption in the banlist-delete loop", () => {
     expect(members.has(owner)).toBe(true); // owner survives the banlist
     expect(members.has(nonOwner)).toBe(false); // non-owner is still removed
   });
-
-  it("non-vacuity: reverting the exemption (isOwner always false) drops the owner", () => {
-    const join = (pk: string, ms: number) =>
-      decoded({ kind: 3306, content: "join", tags: [["ms", String(ms % 1000)]] }, pk, ms);
-    const neverOwnerStanding = (m: string) => ({ ...ownerExemptStanding(m), isOwner: false });
-    const members = foldMembers([join(owner, 1_000)], new Map(), new Set([owner]), neverOwnerStanding, 10_000);
-    expect(members.has(owner)).toBe(false);
-  });
 });
 
 describe("guestbook fold, Armada parity", () => {

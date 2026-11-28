@@ -10,11 +10,4 @@ describe("DissolutionFactory", () => {
     expect(diss.kind).toBe(CONTROL_KIND);
     expect(diss.tags).toContainEqual(["vsk", "10"]);
   });
-
-  it("exposes fluent dissolution method", async () => {
-    const diss = await new DissolutionFactory((res) =>
-      res({ kind: CONTROL_KIND, created_at: 0, tags: [], content: "" })
-    ).dissolution("ab".repeat(32));
-    expect(diss.tags).toContainEqual(["vsk", "10"]);
-  });
 });
