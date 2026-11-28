@@ -1,0 +1,39 @@
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -21,7 +21,9 @@
+ - Use `deno install` for the configured manual `nodeModulesDir`. Resolve dependency versions through `deno.json`; do not
+   assume sibling checkout links exist. Keep external source imports bare and relative imports suffixed `.ts`.
+ - Library gates: `deno task check` (checks `src/` and `e2e/`), `deno task lint`, `deno fmt --check`, and
+-  `deno task test`. Format only intended files with `deno fmt <paths>`; use `git diff --check` before committing.
++  `deno task test`. Format only intended files with `deno fmt <paths>`; use `git diff --check` before committing. When
++  agent worktrees exist under `.claude/worktrees/`, pass explicit paths (`deno task lint src/ e2e/`,
++  `deno task test src/ e2e/`) so their copies are not linted or tested.
+ - Focus tests with `deno task test src/helpers/__tests__/invite-bundle.test.ts`, optionally `--filter "text"`. Tests use
+   `@std/testing`/`@std/expect`; keep op/resource sanitizers enabled.
+ - Put suites in `__tests__/` beside the tested module and name them `<module>.test.ts` or `<module>.<scenario>.test.ts`;
+@@ -43,13 +45,21 @@
+   `src/client/client.ts` manages multiple communities; `src/client/community.ts` wires per-community sync/publish, not
+   independent fold or authority logic.
+ - Client subsystems live in
+-  `src/client/{runtime,sync,state,community-list,invites,channels,administration,pins,storage}/`, with module tests in
+-  each subsystem's `__tests__/`; shared client test utilities stay in `src/client/__tests__/`. Keep `client.ts`,
+-  `community.ts`, and the public `index.ts` at the client root; import subsystem modules directly.
++  `src/client/{runtime,sync,state,community-list,invites,channels,administration,pins,media,storage}/`, with module
++  tests in each subsystem's `__tests__/`; shared client test utilities stay in `src/client/__tests__/`. Keep
++  `client.ts`, `community.ts`, and the public `index.ts` at the client root; import subsystem modules directly.
+ - `src/client/storage/{key-value,envelopes,drafts,media}/` hold storage contracts at the folder root, with each
+   database-specific implementation in its own subfolder (`envelopes/indexeddb/`, `drafts/sqlite/`); their `index.ts`
+   barrels exist only for the public `KeyValue`/`Envelopes`/`Drafts`/`Media` namespaces, and every `concord:` storage key
+-  is built in `storage/key-value/keys.ts`.
++  is built in `storage/key-value/keys.ts`. `envelopes/engine/` is the backend-agnostic envelope engine the database
++  subfolders share. The `Media` barrel also re-exports the uploader, media service and transport types from
++  `client/media/`. Cross-store account cleanup (`cleanup-coordinator.ts`, `cleanup-rollback.ts`) and
++  `guestbook-retention.ts` sit at the `storage/` root.
++- Time-bounded evidence uses one community clock (`runtime/clock.ts` `CommunityClock`, `foldAt()`): helpers folds take
++  the time as an input (`foldControl(..., { nowMs })`), and client parts receive the community clock instead of reading
++  `Date.now()`.
++- Wire parts from a shared context with `pick(context, [...keys])` (`runtime/pick.ts`) so each receives only the fields
++  its options declare; do not spread whole context or runtime bags into constructors.
+ - Public imports are the six `deno.json` barrels: root, `/helpers`, `/operations`, `/factories`, `/casts`, `/client`. No
+   public deep wildcard imports. Update `src/__tests__/index.test.ts` consciously when changing exports.
+ - Root `src/index.ts` exposes layer namespaces plus types/client/logger. Preserve its `helpers/register.ts` side effect
