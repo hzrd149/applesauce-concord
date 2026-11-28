@@ -17,6 +17,16 @@
 
 export * from "./stream.ts";
 export * from "./crypto.ts";
+export {
+  createGroupKeyCache,
+  getGroupKeyCache,
+  GROUP_KEY_CACHE_CAPACITY,
+  type GroupKeyCache,
+  type GroupKeyDeriver,
+  type GroupKeyInput,
+  setGroupKeyCache,
+  setGroupKeyDeriver,
+} from "./group-key-cache.ts";
 export * from "./gift-wrap.ts";
 export * from "./caps.ts";
 export * from "./forum.ts";

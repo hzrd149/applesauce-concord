@@ -1,19 +1,19 @@
 // Concord cryptographic derivations (CORD-02 Appendix A).
 
-import { hkdf } from "@noble/hashes/hkdf.js";
+import { extract, hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { numberToBytesBE } from "@noble/curves/utils.js";
 import { parseEditionVersion } from "./edition-version.ts";
-import { nip44 } from "applesauce-core/helpers/encryption";
 import { base64 } from "@scure/base";
-import { memoGroupKey } from "./group-key-cache.ts";
+import { cachedGroupKey, type GroupKeyInput } from "./group-key-cache.ts";
 
 /** A 32-byte all-zero id, used where a derivation label has no meaningful id. */
 const ZERO_32 = new Uint8Array(32);
 
-const SECP_ORDER: bigint = secp256k1.Point.Fn.ORDER;
+const Fn = secp256k1.Point.Fn;
+const SECP_ORDER: bigint = Fn.ORDER;
 
 function bytesToBigInt(bytes: Uint8Array): bigint {
   let v = 0n;
@@ -172,9 +172,27 @@ export function controlKeyFor(material: ControlKeyMaterial): ControlKey {
   return { pk: material.control_pk, convKey: read.convKey, signing };
 }
 
+/** NIP-44 v2 HKDF-extract salt for conversation keys. */
+const NIP44_SALT = utf8ToBytes("nip44-v2");
+
+/**
+ * The built-in A.2 group_key derivation. The NIP-44 conversation key of `sk` with its own x-only pubkey equals the
+ * x-coordinate of `sk² · G` (`lift_x` only flips the sign, which keeps x), so both halves are fixed-base
+ * multiplications instead of a variable-base ECDH.
+ */
+export function deriveGroupKeyDefault({ label, secret, id, epoch }: GroupKeyInput): GroupKey {
+  const sk = scalarNormalize(secret, label, id, epoch, concordHkdf(secret, label, id, epoch));
+  const d = Fn.fromBytes(sk);
+  const pk = bytesToHex(secp256k1.Point.BASE.multiply(d).toBytes(true).subarray(1));
+  const shared = secp256k1.Point.BASE.multiply(Fn.mul(d, d)).toBytes(true).subarray(1);
+  return { sk, pk, convKey: extract(sha256, shared, NIP44_SALT) };
+}
+
 /**
  * A.2 group_key — a pseudonym label's hkdf output normalized into a
  * secp256k1 keypair whose x-only pubkey is the on-wire Stream address.
+ * Results come from the process-wide group key cache (`setGroupKeyCache`)
+ * and derivation (`setGroupKeyDeriver`).
  */
 export function groupKey(
   label: string,
@@ -182,16 +200,7 @@ export function groupKey(
   id: Uint8Array = ZERO_32,
   epoch?: number | bigint,
 ): GroupKey {
-  return memoGroupKey(
-    () => `${label}:${bytesToHex(secret)}:${bytesToHex(id)}:${epoch ?? ""}`,
-    () => {
-      const seed = concordHkdf(secret, label, id, epoch);
-      const sk = scalarNormalize(secret, label, id, epoch, seed);
-      const pk = bytesToHex(schnorr.getPublicKey(sk));
-      const convKey = nip44.getConversationKey(sk, pk);
-      return { sk, pk, convKey };
-    },
-  );
+  return cachedGroupKey({ label, secret, id, epoch }, deriveGroupKeyDefault);
 }
 
 /**

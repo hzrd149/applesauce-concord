@@ -35,6 +35,9 @@
 
 ### Added
 
+- Derived plane keys are now cached process-wide, and `@applesauce/concord/helpers` exports `setGroupKeyCache()`,
+  `createGroupKeyCache()` and `setGroupKeyDeriver()` so apps can resize, persist or disable that cache or plug in a
+  faster secp256k1 implementation.
 - `Envelopes` now exports `EnvelopeSourceAdmission`, the named type of each entry in
   `EnvelopeProjection.sourceAdmissions`.
 - `foldControl()` accepts a fourth `{ nowMs }` argument (`ControlFoldOptions`) so a Control fold that includes channel
@@ -70,6 +73,7 @@
 
 ### Changed
 
+- Deriving plane keys is about four times faster, which shortens fresh and warm client startup.
 - Community synchronization starts from accepted current keys and resolves required older control evidence without
   waiting for guestbook or message backfill, keeping current reads independent of gaps in older held keys.
 - The Community List syncs oldest and current key snapshots; intermediate keys stay local and other devices can recover

@@ -45,6 +45,21 @@ decryption. Direct Invites retain their separate `giftWrapReceiverOptions.decryp
 Restoring the membership mirror does not itself mark `communityListDirty$` true; the client compares it with the
 decrypted remote list to identify unpublished changes.
 
+## Caching plane keys
+
+Every plane address and its encryption key is derived from a community root with secp256k1 math, which is the most
+expensive thing the library does. Derived keys are kept in a process-wide cache (4096 keys by default) that every
+community and client shares. Apps can swap it from `@applesauce/concord/helpers`:
+
+```ts
+setGroupKeyCache(createGroupKeyCache(20_000)); // larger in-memory cache
+setGroupKeyCache(myPersistentCache); // { get, set, clear }: preload entries, write behind
+setGroupKeyCache(null); // derive every time
+setGroupKeyDeriver(wasmGroupKey); // bring your own secp256k1; must match deriveGroupKeyDefault
+```
+
+Cached entries include plane secret keys, so a persistent cache needs the same protection as the Community List cache.
+
 ## Key/value storage
 
 `storage` is an async version of the Web Storage API, so anything that stores strings can back it: IndexedDB, Deno KV,

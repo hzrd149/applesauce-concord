@@ -1,7 +1,7 @@
 // Loaded before every test module by `deno task test` (`--preload`). Suites
 // spend most of their CPU on secp256k1 math, so this memoises the two pure
-// operations they repeat: group-key derivation and wrapped-event signature
-// checks. Results are identical to the uncached paths; only repeats are skipped.
+// operations they repeat: group-key derivation (with an unbounded cache) and
+// wrapped-event signature checks. Results are identical to the uncached paths; only repeats are skipped.
 
 import {
   getEventHash,
@@ -11,9 +11,10 @@ import {
   verifiedSymbol,
   verifyEvent,
 } from "applesauce-core/helpers/event";
-import { enableGroupKeyCache } from "../helpers/group-key-cache.ts";
+import { createGroupKeyCache, setGroupKeyCache } from "../helpers/group-key-cache.ts";
 
-enableGroupKeyCache();
+// Unbounded, so no suite pays for re-deriving a key the default bounded cache evicted.
+setGroupKeyCache(createGroupKeyCache(Infinity));
 
 // Same contract as nostr-tools' `verifyEvent` (honours and sets the verified
 // symbol, recomputes the id from the event body), but a signature already
