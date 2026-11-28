@@ -52,6 +52,7 @@ export class PrivateWriterTransport {
   private readonly completed = new Set<string>();
   private readonly sessionReadKeys = new Set<string>();
   private readonly sessionWindows = new Set<number>();
+  private work: Promise<void> = Promise.resolve();
 
   /** @param options What the transport reads with and admits through. */
   constructor(private readonly options: PrivateWriterTransportOptions) {}
@@ -68,11 +69,15 @@ export class PrivateWriterTransport {
   }
 
   /** Read every source again, including ones already completed: live ingress dropped some of their wraps. */
-  resync(): void {
+  async resync(): Promise<void> {
     if (!this.options.state.readable() || this.options.state.historical) return;
+    // Overflow must not cancel the read already repairing the same sources.
+    await this.work;
+    if (!this.options.state.readable() || this.options.state.historical || this.options.state.disposed) return;
     this.snapshot = "";
     this.completed.clear();
     this.start();
+    await this.work;
   }
 
   /** Distinct read capability passes for writer (same address across independent private read epochs). */
@@ -213,7 +218,7 @@ export class PrivateWriterTransport {
       }
     };
     // Current writer Chat progresses even when an access relay is waiting on AUTH.
-    void jobs.track(Promise.all([readAccess().catch(failed), readChat().catch(failed)])).finally(() => {
+    this.work = jobs.track(Promise.all([readAccess().catch(failed), readChat().catch(failed)])).then(() => {
       if (!complete && this.controller === controller) this.snapshot = "";
     });
   }

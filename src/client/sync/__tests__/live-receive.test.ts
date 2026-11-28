@@ -10,7 +10,7 @@ import { foldControl } from "@/helpers/control.ts";
 import { deriveConcordKeys, type PlaneInfo, wrapForTarget } from "@/helpers/keys.ts";
 import { bindToChannel } from "@/operations/channel.ts";
 import { sealRumor, toRumor, type WrapOptions, wrapSeal } from "@/operations/gift-wrap.ts";
-import { LiveReceive, LiveReceiveError } from "@/client/sync/live-receive.ts";
+import { LiveReceive } from "@/client/sync/live-receive.ts";
 
 function gate() {
   let resolve!: () => void;
@@ -45,7 +45,7 @@ async function fixture(count = 2) {
   return { store, wraps, control, planes, make };
 }
 
-it("bounds ephemeral Chat admission, reports the unrecoverable gap, and never spools SDK wires", async () => {
+it("buffers Chat bursts beyond the old count cap without spooling SDK wires", async () => {
   const { store, wraps, planes } = await fixture(70);
   const entered = gate();
   const release = gate();
@@ -74,10 +74,10 @@ it("bounds ephemeral Chat admission, reports the unrecoverable gap, and never sp
     expect(saved).toHaveLength(0);
     release.resolve();
     await live.drain();
-    expect(saved).toHaveLength(64);
-    expect(gaps).toEqual(Array(6).fill(false));
-    expect(errors).toHaveLength(6);
-    // Retried arrivals can fill the gap; exact retained sightings do not reroute.
+    expect(saved).toHaveLength(70);
+    expect(gaps).toEqual([]);
+    expect(errors).toHaveLength(0);
+    // Exact retained sightings do not reroute.
     for (const wrap of wraps) live.ingest(wrap);
     await live.drain();
     expect(saved).toHaveLength(70);
@@ -118,8 +118,8 @@ it("authority is not starved by a data lane blocked on retention", async () => {
     expect(dataWrites).toBe(1);
     release.resolve();
     await live.drain();
-    expect(dataWrites).toBe(64);
-    expect(errors).toHaveLength(1);
+    expect(dataWrites).toBe(65);
+    expect(errors).toHaveLength(0);
   } finally {
     release.resolve();
     live.cancel();
@@ -275,7 +275,7 @@ it("re-resolves cutoffs and dropped keys before starting queued writes", async (
   }
 });
 
-it("reports a recoverable Chat gap under pressure without caching past-outer-tag wires", async () => {
+it("buffers past-outer-tag Chat under pressure without caching its wire", async () => {
   const { store, wraps, planes, make } = await fixture(64);
   const fallback = await make("unstored", { expiration: 1 });
   const release = gate();
@@ -298,13 +298,11 @@ it("reports a recoverable Chat gap under pressure without caching past-outer-tag
     for (const wrap of wraps) live.ingest(wrap);
     live.ingest(fallback);
     expect(store.hasEvent(fallback.id)).toBe(false);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]).toBeInstanceOf(LiveReceiveError);
-    expect((errors[0] as Error).message).toContain("admission limit");
-    expect(gaps).toEqual([true]);
+    expect(errors).toHaveLength(0);
+    expect(gaps).toEqual([]);
     release.resolve();
     await live.drain();
-    expect(saved).not.toContain("unstored");
+    expect(saved).toContain("unstored");
     live.ingest(fallback);
     await live.drain();
     expect(saved).toContain("unstored");
@@ -345,22 +343,19 @@ it("authenticates Chat before routing without canonical insertion", async () => 
   }
 });
 
-it("does not strand an arrival between worker exhaustion and worker cleanup", async () => {
+it("processes a reentrant arrival without restarting a worker", async () => {
   const { store, wraps, planes } = await fixture();
   const saved: string[] = [];
-  let scheduled = false;
-  const live = new LiveReceive(store, (author) => planes.get(author), async (_info, event) => {
-    saved.push(event.rumor.content);
-  }, {
-    // The liveness read is the hook: schedule the next arrival exactly when the worker re-checks it.
-    get aborted() {
-      if (saved.length === 1 && !scheduled) {
-        scheduled = true;
-        queueMicrotask(() => live.ingest(wraps[1]));
-      }
-      return false;
+  const live = new LiveReceive(
+    store,
+    (author) => planes.get(author),
+    async (_info, event) => {
+      saved.push(event.rumor.content);
+      if (saved.length === 1) live.ingest(wraps[1]);
     },
-  } as AbortSignal, () => {});
+    new AbortController().signal,
+    () => {},
+  );
   try {
     live.ingest(wraps[0]);
     await live.drain();

@@ -80,6 +80,10 @@ Good to know:
 
 ## Lifecycle
 
+Communities process authority evidence, current messages and historical backfill in separate lanes, so queued history
+does not occupy current-message processing capacity. Live bursts wait in memory; only verified messages enter durable
+storage, and restarting recovers retained history from relays.
+
 - `start()`: restores memberships from the local mirror (so they work offline), reconciles the relay copy of the
   Community List, and starts invites. It resolves once memberships are reconciled; each community keeps syncing in the
   background. Safe to call again, including after it rejects.

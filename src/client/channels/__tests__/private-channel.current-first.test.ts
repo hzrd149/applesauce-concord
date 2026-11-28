@@ -1022,7 +1022,7 @@ it("finishes admitted predecessor pages with history off while the new current p
   }
 });
 
-it("reports a bounded ephemeral gap without storing raw Chat or blocking later arrivals", async () => {
+it("buffers ephemeral bursts without storing raw Chat or blocking later arrivals", async () => {
   const f = await fixture();
   const wraps = await Promise.all(Array.from({ length: 70 }, (_, index) => f.wrap(f.channel, String(index), true)));
   const eventStore = new EventStore();
@@ -1048,8 +1048,8 @@ it("reports a bounded ephemeral gap without storing raw Chat or blocking later a
     await engine.start();
     for (const wrap of wraps) engine.ingest(wrap);
     await engine.drain();
-    expect(delivered.size).toBe(64);
-    expect(engine.historyError$.value).toContain("ingestion incomplete");
+    expect(delivered.size).toBe(70);
+    expect(engine.historyError$.value).toBe(null);
     expect(eventStore.getByFilters({ authors: [wraps[0].pubkey] })).toEqual([]);
     engine.ingest(await f.wrap(f.channel, "later", true));
     await engine.drain();
@@ -1065,7 +1065,7 @@ it("reports a bounded ephemeral gap without storing raw Chat or blocking later a
   }
 });
 
-it("coalesces regular live overflow into a finite reread without a shared Chat spool", async () => {
+it("buffers regular live bursts without a relay reread or shared Chat spool", async () => {
   const f = await fixture();
   const wraps = await Promise.all(Array.from({ length: 70 }, (_, index) => f.wrap(f.channel, String(index))));
   const eventStore = new EventStore();
@@ -1088,13 +1088,11 @@ it("coalesces regular live overflow into a finite reread without a shared Chat s
     await engine.start();
     await engine.drain();
     const before = requests.filter((authors) => authors.includes(wraps[0].pubkey)).length;
-    served.push(...wraps.slice(64));
     for (const wrap of wraps) engine.ingest(wrap);
     await engine.drain();
     expect((await store.timeline()).length).toBe(70);
     const pages = requests.filter((authors) => authors.includes(wraps[0].pubkey)).length - before;
-    expect(pages).toBeGreaterThan(0);
-    expect(pages).toBeLessThanOrEqual(2);
+    expect(pages).toBe(0);
     expect(eventStore.getByFilters({ authors: [wraps[0].pubkey] })).toEqual([]);
     expect(engine.phase$.value).toBe("live");
   } finally {

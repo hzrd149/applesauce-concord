@@ -2702,9 +2702,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
       {
         file: "client/sync/live-receive.ts",
-        find: '      if (info.type === "channel") {\n        const lane = this.data;',
+        find: '      if (info.type === "channel") {\n        this.onAdmission?.(info, verified, wire);',
         replace:
-          '      if (info.type === "channel") {\n        if ((getExpirationTimestamp(wire) ?? Infinity) <= unixNow()) return;\n        const lane = this.data;',
+          '      if (info.type === "channel") {\n        if ((getExpirationTimestamp(wire) ?? Infinity) <= unixNow()) return;\n        this.onAdmission?.(info, verified, wire);',
       },
     ],
     note:

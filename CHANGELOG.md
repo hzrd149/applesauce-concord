@@ -84,6 +84,9 @@
 
 ### Fixed
 
+- Community live ingestion buffers message bursts in memory with separate authority, current and history processing
+  capacity, and private-channel recovery no longer repeatedly restarts during sustained overload.
+
 - Channel timelines (`timeline$`, `timelineWindow$`, `messages$`) keep emitting while new messages arrive continuously
   and show retained messages much sooner after a community starts or catches up.
 - Open channel `messages$` and chat timeline models no longer recompute every second; they re-check only when a held

@@ -98,7 +98,7 @@ import { CommunityPins } from "./pins/pins.ts";
 import { hasChannelKey } from "../helpers/community.ts";
 import { canonicalJson, mergeCommunities } from "../helpers/community-list.ts";
 import { isDissolution } from "../helpers/control.ts";
-import { GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
+import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
 import { communityChannelPermissions, refoundAuthority, type Standing } from "../helpers/permissions.ts";
 import { bindOpenedChannelChat, type RoutedChannelChat } from "./channels/writer-chat.ts";
 import { ChannelEphemerals } from "./channels/ephemerals.ts";
@@ -149,6 +149,7 @@ import type { WriterDeliveryService } from "./channels/writer-delivery-service.t
 import type { WriterLedger } from "./channels/writer-ledger.ts";
 import { WriterWork } from "./channels/writer-work.ts";
 import { buildWriterServices } from "./channels/writer-services.ts";
+import { ProcessingLane } from "./sync/processing-lane.ts";
 import { type LateBound, lateBound } from "./runtime/late-bound.ts";
 import { buildCommunityProjections, type CommunityProjections } from "./state/community-projections.ts";
 import type { WriterWriteRoute } from "./channels/writer-write-route.ts";
@@ -401,6 +402,11 @@ export class ConcordCommunity {
   private readonly dataSync: DataSync;
   private readonly liveReceive: LiveReceive;
   private readonly pendingRouteWrites = new Set<Promise<StreamRouteOutcome | undefined>>();
+  private readonly routeLanes = {
+    authority: new ProcessingLane<() => Promise<void>>((run) => run(), () => {}, undefined, 4),
+    current: new ProcessingLane<() => Promise<void>>((run) => run(), () => {}, undefined, 4),
+    history: new ProcessingLane<() => Promise<void>>((run) => run(), () => {}, undefined, 2),
+  };
   /** Accepted per-channel source cutoffs and the retained-wrap sweep they drive (CORD-06 §3). */
   private readonly channelCutoffs: ChannelCutoffs;
   private readonly guestbookWork = new Map<string, Set<Promise<unknown>>>();
@@ -684,7 +690,10 @@ export class ConcordCommunity {
         decodeLogger: this.decodeLog,
         signal: this.lifecycle.signal,
       };
-      this.planeIngress = { route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire) };
+      this.planeIngress = {
+        route: (info, decoded, report, wire) =>
+          this.route(info, decoded, report, false, wire, undefined, false, "history"),
+      };
       // Each holder is bound once its service is built below and throws if read earlier. Genuine cycles first:
       // current sync's startup reads the floors, which read the runtime built over current sync's phase.
       const lateFloors = lateBound<ControlFloorTracker>("control floor tracker");
@@ -744,13 +753,22 @@ export class ConcordCommunity {
         this.eventStore,
         (author) => this.readablePlane(author),
         (info, decoded, wire) =>
-          info.type === "control" && decoded.wrapAuthor !== this.keys.control.pk
-            ? Promise.resolve()
-            : this.route(info, decoded, undefined, true, wire),
+          info.type === "control" && decoded.wrapAuthor !== this.keys.control.pk ? Promise.resolve() : this.routeNow(
+            info,
+            decoded,
+            (outcome) => {
+              if (outcome === "unclassified" && wire.kind !== EPHEMERAL_GIFT_WRAP_KIND) {
+                throw new Error("Live route did not settle retention");
+              }
+            },
+            true,
+            wire,
+          ),
         this.lifecycle.signal,
         (cause) => this.diagnostics.report({ stage: "storage-cleanup", error: cause }),
         undefined,
         (author, recoverable, cause) => this.currentSync.observeDataGap(author, recoverable, cause),
+        this.routeLanes,
       );
       const envelopeFactory = environment.envelopeDatabaseFactory;
       this.envelopeDatabase = envelopeFactory(
@@ -1423,7 +1441,9 @@ export class ConcordCommunity {
     return new CurrentSync({
       terminalReady: () => this.startupReady,
       transport: this.syncTransport,
-      ingress: this.planeIngress,
+      ingress: {
+        route: (info, decoded, report, wire) => this.route(info, decoded, report, false, wire),
+      },
       walkInputs: () => this.epochWalkInputs(),
       material$: this.material$,
       routes: () => this.currentRoutes(),
@@ -2075,7 +2095,13 @@ export class ConcordCommunity {
     own("refounding", { seal: () => this.refounding.dispose(), dispose: () => this.refounding.dispose() });
     own("history", { seal: () => this.history.dispose(), dispose: () => this.history.dispose() });
     own("data-sync", { seal: () => this.dataSync.cancel(), dispose: () => this.dataSync.cancel() });
-    own("live-receive", { seal: () => this.liveReceive.cancel(), dispose: () => this.liveReceive.cancel() });
+    own("live-receive", {
+      seal: () => this.liveReceive.cancel(),
+      dispose: () => {
+        this.liveReceive.cancel();
+        for (const lane of Object.values(this.routeLanes)) lane.close();
+      },
+    });
     own("pins", { dispose: () => this.pinning.dispose() });
     own("banlist", { dispose: () => this.banlist.dispose() });
     own("duties", {
@@ -2158,6 +2184,7 @@ export class ConcordCommunity {
       track("community-writers", this.writerWork.drain()),
       track("private-channel-host", this.privateChannelHost.drain()),
       track("route-writes", drainSet(this.pendingRouteWrites)),
+      track("route-lanes", Promise.all(Object.values(this.routeLanes).map((lane) => lane.drain()))),
       track("channel-access", this.channelAccess.drain()),
       track("membership-replay", this.membershipHydrator.replaysSettled()),
       track("guestbook-retention", this.guestbookRetention.drain()),
@@ -2623,9 +2650,42 @@ export class ConcordCommunity {
     wire = this.eventStore.getEvent(decoded.wrapId),
     relays?: EnvelopeRelay[],
     local = false,
+    priority: "current" | "history" = "current",
+  ): Promise<void> {
+    // Terminal evidence must not wait behind an ordinary authority write.
+    if (info.type === "dissolved") {
+      return this.routeNow(info, decoded, report, incoming, wire, relays, local);
+    }
+    const lane = priority === "history"
+      ? this.routeLanes.history
+      : info.type === "channel" || info.type === "guestbook"
+      ? this.routeLanes.current
+      : this.routeLanes.authority;
+    await new Promise<void>((resolve, reject) => {
+      const accepted = lane.push(async () => {
+        try {
+          await this.routeNow(info, decoded, report, incoming, wire, relays, local);
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      }, wire ? wire.content.length * 2 + 1024 : 1024);
+      if (!accepted) reject(new Error("Community ingestion memory budget exhausted or closed"));
+    });
+  }
+
+  /** Process one buffered route, rechecking lifecycle and access at the existing commit boundaries. */
+  private async routeNow(
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    report?: (outcome: StreamRouteOutcome) => void,
+    incoming = false,
+    wire = this.eventStore.getEvent(decoded.wrapId),
+    relays?: EnvelopeRelay[],
+    local = false,
   ): Promise<void> {
     if (
-      this.pendingRouteWrites.size >= 256 || this.lifecycle.disposed ||
+      this.lifecycle.disposed ||
       this.cleanupCoordinator.blocked(this.communityId)
     ) {
       report?.("unclassified");
