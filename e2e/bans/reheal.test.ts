@@ -1060,8 +1060,11 @@ describe("ban re-heal across restarts, devices and ranks (BAN-05, D-14, D-15, D-
         content: JSON.stringify([winner]),
         version: 1,
       });
-      await new Promise((resolve) => setTimeout(resolve, 1_100));
-      const displaced = await injectBanlist(owner.community, rival, { content: JSON.stringify([lost]), version: 1 });
+      const later = Date.now() + 1_100;
+      const displaced = await (async () => {
+        using _now = stub(Date, "now", () => later);
+        return await injectBanlist(owner.community, rival, { content: JSON.stringify([lost]), version: 1 });
+      })();
 
       // The staff member's engine starts over the whole history, so it plans with the displaced edition retained.
       holder = await restartEngine({ net: owner.net, ...staff }, owner.community.material, [
