@@ -23,7 +23,7 @@ import type { ConcordCommunityListSync } from "./sync.ts";
 /** Debounce window for the opt-in post-sync community-list flush, so a burst of
  *  epoch adoptions (each community catching up as its walk finishes) collapses into
  *  a single save. */
-const COMMUNITY_LIST_FLUSH_DEBOUNCE_MS = 200;
+export const COMMUNITY_LIST_FLUSH_DEBOUNCE_MS = 200;
 
 /** A material change saved to the mirror but not yet installed in the document, waiting for its owner's verdict. */
 export interface ProvisionalMaterial {

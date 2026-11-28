@@ -36,10 +36,8 @@ import {
 } from "@/helpers/community-list-wire.ts";
 import { mergeCommunities } from "@/helpers/community-list.ts";
 
-import { settle, waitFor } from "@/client/__tests__/settle.ts";
-export { settle };
-/** A longer pause that outlasts the auto-save debounce. */
-export const settleFlush: () => Promise<unknown> = () => new Promise((r) => setTimeout(r, 700));
+import { settle, settleFlush, waitFor } from "@/client/__tests__/settle.ts";
+export { settle, settleFlush };
 
 /** The published kind-33302 events among `published`. */
 export const listPublishes = (published: NostrEvent[]): NostrEvent[] =>

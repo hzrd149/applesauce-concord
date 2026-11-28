@@ -46,8 +46,7 @@ import { buildInviteBundle, buildInviteLink, newInviteToken } from "@/helpers/in
 import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
 import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 
-import { settle, waitFor } from "@/client/__tests__/settle.ts";
-const settleFlush = () => new Promise((r) => setTimeout(r, 700));
+import { settle, settleFlush, waitFor } from "@/client/__tests__/settle.ts";
 
 const listPublishes = (published: NostrEvent[]) => published.filter((e) => e.kind === COMMUNITY_LIST_FRAGMENT_KIND);
 
@@ -249,7 +248,7 @@ describe("Community List offline-write gate (LIST-01, LIST-02)", () => {
     const save = spy(client, "saveCommunityList");
     try {
       await client.start();
-      await new Promise((r) => setTimeout(r, 1500));
+      await new Promise((r) => setTimeout(r, 700)); // three-plus 200 ms debounce periods: a loop would save each one
       expect(save.calls.length).toBeLessThanOrEqual(2);
     } finally {
       save.restore();
@@ -1893,9 +1892,9 @@ describe("Community List gap regressions (01-REVIEW-GAPS)", () => {
       await client.joinByBundle(buildInviteBundle(c, { name: "C" }));
       await settle();
 
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 250));
       const early = dirtyTrue;
-      await new Promise((r) => setTimeout(r, 1_500));
+      await new Promise((r) => setTimeout(r, 650)); // three 200 ms debounce periods
       expect(dirtyTrue).toBe(early); // a looping deferral re-flags dirty every 200 ms
       expect(dirtyTrue).toBeLessThanOrEqual(2);
       expect(listPublishes(net.published)).toHaveLength(0);

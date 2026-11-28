@@ -60,9 +60,7 @@ import type {
 } from "@/types.ts";
 import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 
-import { settle } from "@/client/__tests__/settle.ts";
-// Longer than the client's post-sync auto-save debounce, so a single flush has fired.
-const settleFlush = () => new Promise((r) => setTimeout(r, 600));
+import { settle, settleFlush } from "@/client/__tests__/settle.ts";
 
 // A RelayPool stand-in with no sockets — requests serve optional authenticated
 // fixtures matching the actual filters; list fixtures still land through the store.

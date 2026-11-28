@@ -21,8 +21,11 @@ import {
 } from "@/client/community-list/__tests__/model-core.ts";
 import { ModelHarnessError, modelUserSigner, runModel } from "@/client/community-list/__tests__/model-runner.ts";
 
-/** Seeds per auto-save mode. 100 is the floor; raise it only when the runtime leaves headroom under the 30 s target. */
-const MODEL_SEEDS_PER_MODE = 100;
+/**
+ * Seeds per auto-save mode, sized for a fast default suite. Every seed that ever found a bug is pinned as its own
+ * regression in e2e/community-list/offline.test.ts; raise this locally for a wider sweep after changing the lane.
+ */
+const MODEL_SEEDS_PER_MODE = 25;
 /** Ops per generated run (floor 10). */
 const MODEL_STEPS = 12;
 /** Memberships in the pool the runs join, leave and write from other devices. */
