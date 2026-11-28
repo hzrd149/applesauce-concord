@@ -20,12 +20,12 @@ import {
   scope,
 } from "./channel-access-scope.ts";
 import type { ChannelVisibilityClock } from "./channel-visibility-clock.ts";
+import { chatAuthorBanned } from "../../helpers/channel-chat.ts";
 import {
   type ChannelVisibilityPolicy,
   type ChannelVisibilityQuery,
   type ChannelVisibilityWindow,
   type ChannelVisibleRow,
-  chatAuthorBanned,
   sourceAdmission,
   visibleChat,
 } from "./channel-visibility.ts";
@@ -216,7 +216,7 @@ export class ChannelVisibilityReader {
           for (const candidate of related.rows) {
             let scrub: string | undefined;
             if (
-              includePinSelfScrubs && candidate.rumor.kind === 5 && chatAuthorBanned(candidate, policy) &&
+              includePinSelfScrubs && candidate.rumor.kind === 5 && chatAuthorBanned(candidate, policy.judgment) &&
               !candidate.projection.sourceAdmissions?.some(({ effectOnly }) => effectOnly === "pin-self-scrub") &&
               proveRetainedPinScrub
             ) {

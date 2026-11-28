@@ -33,9 +33,6 @@ import {
   type ChannelVisibilityQuery,
   type ChannelVisibilityWindow,
   type ChannelVisibleRow,
-  chatAuthorBanned,
-  chatExpired,
-  chatTooEarly,
   chatVerdict,
   projectSources,
   sourceAdmission,
@@ -44,13 +41,16 @@ import {
 import {
   type ChannelChatReadKey,
   channelKindMoves,
+  chatAuthorBanned,
+  chatExpired,
+  chatTooEarly,
   judgeChannelChat,
   type OpenChannelChat,
   routeChannelChat,
   type RoutedChannelChat,
   writerPostingAllowed,
   type WriterPostingMaterial,
-} from "./writer-chat.ts";
+} from "../../helpers/channel-chat.ts";
 import { type CurrentDeliveryAuthority, WriterDeliveryCollector } from "./writer-delivery.ts";
 
 export type { ChannelVisibilityPolicy, ChannelVisibilityQuery, ChannelVisibilityWindow } from "./channel-visibility.ts";
@@ -252,7 +252,7 @@ export class ChannelAccess {
         // Do not treat a generic kind-5, an asserted flag, or a foreign source as proof of a pin scrub.
         const selfScrub = envelope.rumor.kind === 5 && !!proveSelfScrub && await proveSelfScrub(envelope);
         if (!current()) continue;
-        if (!selfScrub && chatAuthorBanned(envelope, policy)) return "drop";
+        if (!selfScrub && chatAuthorBanned(envelope, policy.judgment)) return "drop";
         const now = this.now();
         const sources = new Map<string, EnvelopeSource>();
         const admissions: SourceAdmission[] = [];

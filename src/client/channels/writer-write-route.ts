@@ -30,7 +30,7 @@ import {
   type ChannelChatReadKey,
   channelKindMoves,
   type RoutedChannelChat,
-} from "./writer-chat.ts";
+} from "../../helpers/channel-chat.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterDeliveryService } from "./writer-delivery-service.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";

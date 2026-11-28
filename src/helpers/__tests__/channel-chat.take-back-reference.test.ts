@@ -7,7 +7,7 @@ import {
   judgeChannelChat,
   type OpenChannelChat,
   writerTakeBackFrom,
-} from "@/client/channels/writer-chat.ts";
+} from "@/helpers/channel-chat.ts";
 
 const owner = "01".repeat(32);
 const author = "02".repeat(32);

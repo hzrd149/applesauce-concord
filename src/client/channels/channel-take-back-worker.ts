@@ -25,11 +25,9 @@ import {
   scope,
 } from "./channel-access-scope.ts";
 import type { ChannelHeldRepair } from "./channel-held-repair.ts";
+import { chatAuthorBanned, chatExpired, chatTooEarly } from "../../helpers/channel-chat.ts";
 import {
   type ChannelVisibilityPolicy,
-  chatAuthorBanned,
-  chatExpired,
-  chatTooEarly,
   chatVerdict,
   needsCompleteWriterJudgment,
   projectSources,
@@ -45,7 +43,7 @@ import {
   takeBackCatchup,
   takeBackId,
 } from "./take-back.ts";
-import type { ChannelChatReadKey } from "./writer-chat.ts";
+import type { ChannelChatReadKey } from "../../helpers/channel-chat.ts";
 
 const MAX_WORKERS = 4;
 /** Further runs a job gets after losing an optimistic storage race. */
@@ -273,7 +271,7 @@ export class ChannelTakeBackWorker {
     if (record.wrapAddress !== row.wrapAddress || record.writerEpoch !== row.plane.writerEpoch) return false;
     if (row.author === this.options.viewer) return await preserve("own-post");
     if (!policy.acceptsSource(row, original)) return await preserve();
-    if (chatExpired(row, now()) || chatAuthorBanned(row, policy)) return await preserve();
+    if (chatExpired(row, now()) || chatAuthorBanned(row, policy.judgment)) return await preserve();
     if (needsCompleteWriterJudgment(row, original, policy, now())) return false;
     if (!chatTooEarly(row, now()) && chatVerdict(row, original, policy, now(), true) === "standing") {
       return await preserve();
@@ -308,7 +306,7 @@ export class ChannelTakeBackWorker {
       return absent;
     }
     const at = now();
-    if (chatExpired(row, at) || chatAuthorBanned(row, policy)) {
+    if (chatExpired(row, at) || chatAuthorBanned(row, policy.judgment)) {
       await db.transition({ takeBack: [resolve({ ...proof, outcome: "history" })] }, lease, current);
       return true;
     }

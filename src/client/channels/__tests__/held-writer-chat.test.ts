@@ -27,7 +27,7 @@ import {
   openChannelChat,
   routeChannelChat,
   writerTakeBackFrom,
-} from "@/client/channels/writer-chat.ts";
+} from "@/helpers/channel-chat.ts";
 
 const cid = "01".repeat(32);
 const channelId = "02".repeat(32);

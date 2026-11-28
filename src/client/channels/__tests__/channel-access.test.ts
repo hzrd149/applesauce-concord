@@ -26,7 +26,7 @@ import {
   MemoryEnvelopeDatabase,
 } from "@/client/storage/envelopes/memory/database.ts";
 import { ChannelAccess, type ChannelVisibilityPolicy } from "@/client/channels/channel-access.ts";
-import { openChannelChat } from "@/client/channels/writer-chat.ts";
+import { openChannelChat } from "@/helpers/channel-chat.ts";
 
 const channelId = "aa".repeat(32);
 const communityId = "bb".repeat(32);

@@ -1,5 +1,5 @@
 import { isRumorExpired } from "../../../helpers/expiration.ts";
-import type { ChannelChatReadKey } from "../writer-chat.ts";
+import type { ChannelChatReadKey } from "../../../helpers/channel-chat.ts";
 import type { EnvelopeSource } from "../../storage/envelopes/database.ts";
 import { sourceKey } from "../../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";

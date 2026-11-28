@@ -25,7 +25,7 @@ import {
 import { settle, waitFor } from "@/client/__tests__/settle.ts";
 import { deferred } from "@/client/__tests__/test-utils.ts";
 import { ConcordCommunity, type ConcordCommunityOptions } from "@/client/community.ts";
-import { openChannelChat } from "@/client/channels/writer-chat.ts";
+import { openChannelChat } from "@/helpers/channel-chat.ts";
 import type { ConcordEnvelopeDatabase, TakeBackScan } from "@/client/storage/envelopes/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";

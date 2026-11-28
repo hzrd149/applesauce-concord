@@ -4,7 +4,7 @@ import type { JoinMaterial } from "../../../types.ts";
 import type { EnvelopeSource, StoredEnvelope } from "../../storage/envelopes/database.ts";
 import { sourceAdmission } from "../channel-visibility.ts";
 import type { PrivateChannelWriterChat } from "../private-channel.ts";
-import type { ChannelChatReadKey, ChannelChatSource } from "../writer-chat.ts";
+import type { ChannelChatReadKey, ChannelChatSource } from "../../../helpers/channel-chat.ts";
 import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
 

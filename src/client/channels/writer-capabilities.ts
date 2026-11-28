@@ -1,5 +1,5 @@
 import { type Observable, Subject } from "rxjs";
-import type { ChannelChatReadKey, WriterPostingMaterial } from "./writer-chat.ts";
+import type { ChannelChatReadKey, WriterPostingMaterial } from "../../helpers/channel-chat.ts";
 
 /**
  * The plaintext writer capabilities this member accepted from Access deliveries, per channel and writer epoch: posting

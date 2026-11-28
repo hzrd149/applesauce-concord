@@ -6,7 +6,12 @@ import type { StreamSigners } from "../../runtime/auth.ts";
 import type { SyncSigners } from "../../sync/context.ts";
 import type { ChannelAccessPlane } from "../access-delivery.ts";
 import type { PrivateChannelWriterChat } from "../private-channel.ts";
-import { channelKindMoves, routeChannelChat, type RoutedChannelChat, writerPostingAllowed } from "../writer-chat.ts";
+import {
+  channelKindMoves,
+  routeChannelChat,
+  type RoutedChannelChat,
+  writerPostingAllowed,
+} from "../../../helpers/channel-chat.ts";
 import type { PrivateRekeyLedger } from "./rekey-ledger.ts";
 import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";

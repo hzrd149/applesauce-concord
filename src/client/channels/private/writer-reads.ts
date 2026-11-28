@@ -11,7 +11,7 @@ import {
   type ChannelChatSource,
   type OpenChannelChat,
   openChannelChat,
-} from "../writer-chat.ts";
+} from "../../../helpers/channel-chat.ts";
 import type { PrivateChannelBans } from "./bans.ts";
 import type { PrivateReadKeys } from "./read-keys.ts";
 import type { PrivateChannelScope } from "./scope.ts";

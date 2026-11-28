@@ -6,7 +6,7 @@ import {
   judgeChannelChat,
   type OpenChannelChat,
   openChannelChat,
-} from "./writer-chat.ts";
+} from "../../helpers/channel-chat.ts";
 
 const CHANNEL_BYTES = 4 * 1024 * 1024;
 const COMMUNITY_BYTES = 16 * 1024 * 1024;

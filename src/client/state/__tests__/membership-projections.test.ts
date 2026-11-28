@@ -6,7 +6,7 @@ import { grantLocator } from "@/helpers/crypto.ts";
 import { foldMembers } from "@/helpers/guestbook.ts";
 import type { Standing } from "@/helpers/permissions.ts";
 import { type CommunityState, type DecodedEvent, PERM, type VerifiedControlHead, VSK } from "@/types.ts";
-import { foldWriterDepartures } from "@/client/channels/writer-chat.ts";
+import { foldWriterDepartures } from "@/helpers/channel-chat.ts";
 import { fixture } from "@/client/storage/envelopes/__tests__/conformance.ts";
 import type { Envelope, Page, PageResult, StoredEnvelope } from "@/client/storage/envelopes/database.ts";
 import { decodedFromEnvelope } from "@/client/storage/envelopes/evidence.ts";

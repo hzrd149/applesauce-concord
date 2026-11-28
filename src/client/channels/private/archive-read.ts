@@ -5,7 +5,7 @@ import type { DecodedEvent } from "../../../types.ts";
 import { StreamSigners } from "../../runtime/auth.ts";
 import { streamAuthorBatch } from "../../sync/sync-stream.ts";
 import type { PrivateChannelWriterChat } from "../private-channel.ts";
-import { bindOpenedChannelChat, type ChannelChatSource, type OpenChannelChat } from "../writer-chat.ts";
+import { bindOpenedChannelChat, type ChannelChatSource, type OpenChannelChat } from "../../../helpers/channel-chat.ts";
 import type { PrivateHistoryActivity } from "./history-activity.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
 import type { PrivateReadKeys } from "./read-keys.ts";

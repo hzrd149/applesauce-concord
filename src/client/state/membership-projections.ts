@@ -6,6 +6,7 @@ import { isRumorExpired } from "../../helpers/expiration.ts";
 import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_CHUNK, SNAPSHOT_KIND } from "../../helpers/guestbook.ts";
 import { vacVerifier } from "../../helpers/permissions.ts";
 import { parseMs, rumorMs } from "../../helpers/stream.ts";
+import type { WriterDepartureSpan } from "../../helpers/channel-chat.ts";
 import { type CommunityState, type DecodedEvent, type JoinMaterial, PERM } from "../../types.ts";
 import {
   type Envelope,
@@ -225,16 +226,6 @@ interface Motion {
   readonly ms: number;
   readonly id: string;
   readonly current: boolean;
-}
-
-/** Leave/Kick spans from the settled Guestbook, closed by Join or verified snapshot inclusion. */
-export interface WriterDepartureSpan {
-  readonly from: number;
-  readonly to?: number;
-  /** An authorized Kick permanently closes the writer's vouch for every affected writer epoch. */
-  readonly kickedAt?: number;
-  /** Additional verified Kicks in the same away span can fall in different writer windows. */
-  readonly kicks?: readonly number[];
 }
 
 type Departure = WriterDepartureSpan & { readonly kicks?: readonly number[] };

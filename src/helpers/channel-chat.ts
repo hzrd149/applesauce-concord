@@ -2,25 +2,24 @@
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
 import { verifyWrappedEvent } from "applesauce-core/helpers/event";
-import { writerGroupKey } from "../../helpers/crypto.ts";
-import { isRumorExpired } from "../../helpers/expiration.ts";
-import { decodeWrap } from "../../helpers/gift-wrap.ts";
-import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "../../helpers/guestbook.ts";
-import { hasMalformedMs } from "../../helpers/stream.ts";
+import { writerGroupKey } from "./crypto.ts";
+import { isRumorExpired } from "./expiration.ts";
+import { decodeWrap } from "./gift-wrap.ts";
+import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "./guestbook.ts";
+import { hasMalformedMs } from "./stream.ts";
 import {
   readWriterCertificate,
   verifyWriterCertificate,
   type WritersLedgerState,
   type WriterWindow,
-} from "../../helpers/writers.ts";
-import type { DecodedEvent } from "../../types.ts";
-import type { RoutedChannelChat } from "../runtime/publisher.ts";
-import type { WriterDepartureSpan } from "../state/membership-projections.ts";
+} from "./writers.ts";
+import type { DecodedEvent } from "../types.ts";
 
 const TEN_MINUTES = 600_000;
 const HOUR = 3_600_000;
 const READ_ONLY_KINDS = new Set([5, 7, 23313, 23314]);
 const DURABLE_POSTS = new Set([9, 11, 1111, 3302]);
+const REVIEWABLE_HELD = new Set([9, 1111]);
 
 /** The ordinary Chat address and decryption capability for an exact read epoch. */
 export interface ChannelChatReadKey {
@@ -38,7 +37,13 @@ export interface WriterPostingMaterial {
   readonly certificate?: string;
 }
 
-export type { RoutedChannelChat } from "../runtime/publisher.ts";
+/** An outgoing draft bound to its correct signing plane; the encryption key remains the read key. */
+export interface RoutedChannelChat {
+  readonly draft: EventTemplate;
+  readonly address: string;
+  readonly signingKey: Uint8Array;
+  readonly convKey: Uint8Array;
+}
 
 /** Distinguish a known open Channel from one whose applicable ledger evidence hasn't resolved. */
 export type ChannelPostingLedger = WritersLedgerState | "unavailable" | undefined;
@@ -146,7 +151,15 @@ export function openChannelChat(wrap: NostrEvent, source: ChannelChatSource): Op
   }
 }
 
-export type { WriterDepartureSpan } from "../state/membership-projections.ts";
+/** Leave/Kick spans from the settled Guestbook, closed by Join or verified snapshot inclusion. */
+export interface WriterDepartureSpan {
+  readonly from: number;
+  readonly to?: number;
+  /** An authorized Kick permanently closes the writer's vouch for every affected writer epoch. */
+  readonly kickedAt?: number;
+  /** Additional verified Kicks in the same away span can fall in different writer windows. */
+  readonly kicks?: readonly number[];
+}
 
 /** An honest writer never uses a retained capability after an authorized Kick in its epoch, even after a Join. */
 export function writerPostingAllowed(
@@ -290,13 +303,56 @@ export function departureCuts(
   return false;
 }
 
+/** CORD-03 §1 and CORD-08 §3 apply independently of completed take-back exceptions; the owner is never banned. */
+export function chatAuthorBanned(
+  event: { readonly author: string },
+  judgment: Pick<ChannelChatJudgment, "owner" | "isBanned">,
+): boolean {
+  return event.author !== judgment.owner && judgment.isBanned(event.author);
+}
+
+/** A verified post more than an hour ahead is let go, not held, flagged or preserved. */
+export function chatTooEarly(event: { readonly ms: number }, nowMs: number): boolean {
+  return event.ms > nowMs + HOUR;
+}
+
+/** CORD-08 §3: expiry is read from the authenticated rumor, never from a current setting. */
+export function chatExpired(event: { readonly rumor: { kind: number; tags: string[][] } }, nowMs: number): boolean {
+  return isRumorExpired(event.rumor, nowMs / 1000);
+}
+
+/** Only the owner, or a current unbanned managing member, reviews held messages and comments. */
+export function reviewsHeldChat(
+  viewer: string,
+  kind: number,
+  judgment: Pick<ChannelChatJudgment, "owner" | "isBanned" | "isMember" | "manages">,
+): boolean {
+  return REVIEWABLE_HELD.has(kind) &&
+    (viewer === judgment.owner ||
+      (!judgment.isBanned(viewer) && judgment.isMember(viewer) && judgment.manages(viewer)));
+}
+
+/**
+ * Whether a post would stand on a take-back once its author's membership and departures are fully known. An
+ * incomplete memberlist cannot negate a possible post-in-flight or manager vouch.
+ */
+export function standsOnceDeparturesComplete(chat: ChannelChatEvidence, judgment: ChannelChatJudgment): boolean {
+  const { author } = chat.event;
+  return judgeChannelChat(chat, {
+    ...judgment,
+    takeBack: true,
+    isMember: (member) => member === author || judgment.isMember(member),
+    departures: (member) => member === author ? [] : judgment.departures(member),
+  }) === "standing";
+}
+
 /** Judge a bound post by its actual route, window, certificate and current Roster/Guestbook (CORD-03 §1). */
 export function judgeChannelChat(chat: ChannelChatEvidence, judgment: ChannelChatJudgment): ChannelChatVerdict {
   const { event, source } = chat;
   const { ms, author, rumor: { kind, tags } } = event;
   if (
     (source.read.beforeMs !== undefined && ms >= source.read.beforeMs) ||
-    ms > judgment.nowMs + HOUR || (author !== judgment.owner && judgment.isBanned(author))
+    chatTooEarly(event, judgment.nowMs) || chatAuthorBanned(event, judgment)
   ) return "drop";
   if (ms > judgment.nowMs && DURABLE_POSTS.has(kind)) return "future";
   const ledger = judgment.ledger;

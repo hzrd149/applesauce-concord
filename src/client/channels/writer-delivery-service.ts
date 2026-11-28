@@ -19,7 +19,7 @@ import { buildChannelAccessWraps, openChannelAccess } from "./access-delivery.ts
 import type { ChannelAccessIngest } from "./channel-access-ingest.ts";
 import type { PrivateChannelMaterialStage } from "./private-channel-host.ts";
 import { writerDeliveryCoverage } from "./writer-backstop.ts";
-import { writerPostingAllowed } from "./writer-chat.ts";
+import { writerPostingAllowed } from "../../helpers/channel-chat.ts";
 import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterLedger } from "./writer-ledger.ts";
 import type { ChannelWriterPolicy, WriterPolicy } from "./writer-policy.ts";

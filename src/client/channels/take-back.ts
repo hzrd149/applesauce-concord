@@ -24,7 +24,12 @@ import type {
 } from "../storage/envelopes/database.ts";
 import { sourceKey } from "../storage/envelopes/evidence.ts";
 import { channelChatEvidence, type ChannelVisibilityPolicy } from "./channel-visibility.ts";
-import { type ChannelChatReadKey, departureCuts, openChannelChat, writerTakeBackFrom } from "./writer-chat.ts";
+import {
+  type ChannelChatReadKey,
+  departureCuts,
+  openChannelChat,
+  writerTakeBackFrom,
+} from "../../helpers/channel-chat.ts";
 
 const MAX_RELAYS = 32;
 // Leave room under the database's 64 KiB record limit for entries and unresolved member cutoffs.

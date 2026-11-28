@@ -6,7 +6,7 @@ import type { ValueStream } from "../runtime/value-stream.ts";
 import type { ConcordCommunityView } from "../state/authority.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
 import { retiredPublicRoots } from "../sync/historical-plane-index.ts";
-import type { ChannelChatJudgment, ChannelPostingLedger } from "./writer-chat.ts";
+import type { ChannelChatJudgment, ChannelPostingLedger } from "../../helpers/channel-chat.ts";
 
 /** A channel's Roles v2 posting ledger and the judgment a Chat author is held to under it. */
 export interface ChannelWriterPolicy {

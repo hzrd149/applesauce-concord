@@ -4,7 +4,7 @@ import { decoded } from "@/helpers/__tests__/test-utils.ts";
 import { foldMembers } from "@/helpers/guestbook.ts";
 import type { Standing } from "@/helpers/permissions.ts";
 import { type DecodedEvent, PERM } from "@/types.ts";
-import { foldWriterDepartures } from "@/client/channels/writer-chat.ts";
+import { foldWriterDepartures } from "@/helpers/channel-chat.ts";
 
 const MEMBER = "11".repeat(32);
 const MODERATOR = "22".repeat(32);

@@ -10,7 +10,7 @@ import {
   type ChannelChatReadKey,
   type ChannelChatSource,
   type OpenChannelChat,
-} from "../writer-chat.ts";
+} from "../../../helpers/channel-chat.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
 import type { PrivateReadKeys } from "./read-keys.ts";
 import type { PrivateRekeyLedger } from "./rekey-ledger.ts";

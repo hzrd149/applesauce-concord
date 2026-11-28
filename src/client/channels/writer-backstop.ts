@@ -2,7 +2,7 @@
 import { type ChannelDelivery, channelDeliveryBlobs, hasCompleteWriterMint } from "../../helpers/channel-access.ts";
 import { verifyWriterCertificate, type WritersLedgerState } from "../../helpers/writers.ts";
 import { WriterBackstopAttempts } from "../storage/key-value/writer-backstop-attempts.ts";
-import type { WriterDepartureSpan } from "./writer-chat.ts";
+import type { WriterDepartureSpan } from "../../helpers/channel-chat.ts";
 
 const TEN_MINUTES = 600_000;
 const HOUR = 3_600_000;

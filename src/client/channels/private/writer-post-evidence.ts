@@ -1,7 +1,7 @@
 import { readWriterCertificate, verifyWriterCertificate } from "../../../helpers/writers.ts";
 import type { PrivateChannelWriterChat } from "../private-channel.ts";
 import type { SeenWriterPost } from "../writer-backstop.ts";
-import type { ChannelChatJudgment, OpenChannelChat } from "../writer-chat.ts";
+import type { ChannelChatJudgment, OpenChannelChat } from "../../../helpers/channel-chat.ts";
 
 /**
  * Authenticated posts this device saw under the active writer window, kept per author (latest only) so a manager can

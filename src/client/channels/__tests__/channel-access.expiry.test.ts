@@ -4,7 +4,7 @@ import { it } from "@std/testing/bdd";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EMPTY } from "rxjs";
 import { ChannelAccess } from "@/client/channels/channel-access.ts";
-import { openChannelChat } from "@/client/channels/writer-chat.ts";
+import { openChannelChat } from "@/helpers/channel-chat.ts";
 import { envelopeFromDecoded } from "@/client/storage/envelopes/evidence.ts";
 import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
 import { channelGroupKey } from "@/helpers/crypto.ts";

@@ -1,4 +1,3 @@
-import { isRumorExpired } from "../../helpers/expiration.ts";
 import type {
   Envelope,
   EnvelopeFilters,
@@ -11,9 +10,13 @@ import {
   type ChannelChatEvidence,
   type ChannelChatJudgment,
   type ChannelChatVerdict,
+  chatAuthorBanned,
+  chatExpired,
   judgeChannelChat,
+  reviewsHeldChat,
+  standsOnceDeparturesComplete,
   type WriterDepartureSpan,
-} from "./writer-chat.ts";
+} from "../../helpers/channel-chat.ts";
 
 /** A single immutable authority + membership reading. Its identity changes when any of those inputs change. */
 export interface ChannelVisibilityPolicy {
@@ -62,8 +65,6 @@ export interface ChannelVisibilityWindow {
 }
 
 type Admission = NonNullable<EnvelopeProjection["sourceAdmissions"]>[number];
-const FLAGGABLE = new Set([9, 1111]);
-const HOUR = 3_600_000;
 
 /** Keep exact immutable coordinates. Never derive an opening address/epoch from a rumor timestamp. */
 export function channelChatEvidence(envelope: Envelope, source: EnvelopeSource): ChannelChatEvidence | undefined {
@@ -80,16 +81,6 @@ export function channelChatEvidence(envelope: Envelope, source: EnvelopeSource):
       writer: writerEpoch === undefined ? undefined : { writer: envelope.wrapAddress, epoch: writerEpoch },
     },
   };
-}
-
-/** CORD-03 §1 and CORD-08 §3 apply independently of completed take-back exceptions. */
-export function chatAuthorBanned(envelope: Envelope, policy: ChannelVisibilityPolicy): boolean {
-  return envelope.author !== policy.judgment.owner && policy.judgment.isBanned(envelope.author);
-}
-
-/** Expiry is read from the authenticated rumor, never from a current setting. */
-export function chatExpired(envelope: Envelope, nowMs: number): boolean {
-  return isRumorExpired(envelope.rumor, nowMs / 1000);
 }
 
 /** CORD-03 §1/§3 judges already authenticated exact evidence. */
@@ -113,15 +104,11 @@ export function needsCompleteWriterJudgment(
   policy: ChannelVisibilityPolicy,
   nowMs: number,
 ): boolean {
-  if (policy.departureComplete !== false || chatAuthorBanned(envelope, policy) || chatTooEarly(envelope, nowMs)) {
+  if (policy.departureComplete !== false || chatExpired(envelope, nowMs) || !policy.acceptsSource(envelope, source)) {
     return false;
   }
-  const judgment = {
-    ...policy.judgment,
-    isMember: (author: string) => author === envelope.author || policy.judgment.isMember(author),
-    departures: (author: string) => author === envelope.author ? [] : policy.judgment.departures(author),
-  };
-  return chatVerdict(envelope, source, { ...policy, judgment }, nowMs, true) === "standing";
+  const chat = channelChatEvidence(envelope, source);
+  return chat !== undefined && standsOnceDeparturesComplete(chat, { ...policy.judgment, nowMs });
 }
 
 /** Read immutable prior admission for exactly this source. An alternate source never inherits it. */
@@ -165,10 +152,10 @@ export function visibleChat(
 ): ChannelVisibleRow | undefined {
   const pinSelfScrub = includePinSelfScrubs && envelope.rumor.kind === 5;
   const expiredEdit = includeExpiredPinEdits && envelope.rumor.kind === 3302;
-  const banned = chatAuthorBanned(envelope, policy);
+  const banned = chatAuthorBanned(envelope, policy.judgment);
   if (
     envelope.ms > nowMs || (!expiredEdit && chatExpired(envelope, nowMs)) ||
-    (!pinSelfScrub && chatAuthorBanned(envelope, policy)) ||
+    (!pinSelfScrub && banned) ||
     policy.hidden?.(envelope)
   ) return;
   let flagged: ChannelVisibleRow | undefined;
@@ -187,16 +174,9 @@ export function visibleChat(
     const judgment = chatVerdict(envelope, source, policy, nowMs);
     // A promoted source becomes history only after admission is durable; otherwise a policy race
     // could apply new-arrival judgment to a post already displayed as history.
-    if (
-      judgment === "held" && includeFlagged && FLAGGABLE.has(envelope.rumor.kind) &&
-      (viewer === policy.judgment.owner ||
-        (!policy.judgment.isBanned(viewer) && policy.judgment.isMember(viewer) && policy.judgment.manages(viewer)))
-    ) flagged = { envelope, source, status: "flagged", silent: true };
+    if (judgment === "held" && includeFlagged && reviewsHeldChat(viewer, envelope.rumor.kind, policy.judgment)) {
+      flagged = { envelope, source, status: "flagged", silent: true };
+    }
   }
   return flagged;
-}
-
-/** A verified return more than an hour ahead is let go, not flagged or preserved by missing capacity. */
-export function chatTooEarly(envelope: Envelope, nowMs: number): boolean {
-  return envelope.ms > nowMs + HOUR;
 }

@@ -1,15 +1,8 @@
 import type { EnvelopeScope, PartitionLease } from "../storage/envelopes/database.ts";
 import { type ChannelAccessDatabase, type Mark, mark, PAGE, type SourceAdmission } from "./channel-access-scope.ts";
 import type { ChannelVisibilityClock } from "./channel-visibility-clock.ts";
-import {
-  type ChannelVisibilityPolicy,
-  chatAuthorBanned,
-  chatExpired,
-  chatTooEarly,
-  chatVerdict,
-  projectSources,
-  sourceAdmission,
-} from "./channel-visibility.ts";
+import { chatAuthorBanned, chatExpired, chatTooEarly } from "../../helpers/channel-chat.ts";
+import { type ChannelVisibilityPolicy, chatVerdict, projectSources, sourceAdmission } from "./channel-visibility.ts";
 
 /** What {@link ChannelHeldRepair} reads, rewrites and schedules deadlines with. */
 export interface ChannelHeldRepairOptions {
@@ -53,7 +46,7 @@ export class ChannelHeldRepair {
           continue;
         }
         const promotions: SourceAdmission[] = [];
-        const discard = (policy.settled && chatAuthorBanned(row, policy)) || chatTooEarly(row, now);
+        const discard = (policy.settled && chatAuthorBanned(row, policy.judgment)) || chatTooEarly(row, now);
         if (!discard) {
           this.options.clock.schedule(target.channelId!, lease, row.ms);
           this.options.clock.expiry(target.channelId!, lease, row.expiresAt);

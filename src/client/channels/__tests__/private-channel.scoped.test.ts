@@ -16,7 +16,7 @@ import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/
 import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import { ConcordPrivateChannel, type PrivateChannelRemoval } from "@/client/channels/private-channel.ts";
 import { ChannelAccess } from "@/client/channels/channel-access.ts";
-import type { ChannelChatJudgment } from "@/client/channels/writer-chat.ts";
+import type { ChannelChatJudgment } from "@/helpers/channel-chat.ts";
 import { testAuthority } from "@/client/__tests__/test-utils.ts";
 
 function deferred<T>() {

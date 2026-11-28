@@ -94,7 +94,7 @@ import type {
   ChannelPostingLedger,
   RoutedChannelChat,
   WriterPostingMaterial,
-} from "./writer-chat.ts";
+} from "../../helpers/channel-chat.ts";
 import { channelPartition } from "../storage/envelopes/partitions.ts";
 
 /** Account-scoped writer policy; the engine never treats a held secret as Roster authority. */

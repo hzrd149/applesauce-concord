@@ -100,7 +100,7 @@ import { canonicalJson, mergeCommunities } from "../helpers/community-list.ts";
 import { isDissolution } from "../helpers/control.ts";
 import { EPHEMERAL_GIFT_WRAP_KIND, GIFT_WRAP_KIND } from "../helpers/gift-wrap.ts";
 import { communityChannelPermissions, refoundAuthority, type Standing } from "../helpers/permissions.ts";
-import { bindOpenedChannelChat, type RoutedChannelChat } from "./channels/writer-chat.ts";
+import { bindOpenedChannelChat, type RoutedChannelChat } from "../helpers/channel-chat.ts";
 import { ChannelEphemerals } from "./channels/ephemerals.ts";
 import { JoinLeaveFactory } from "../factories/guestbook.ts";
 import { JOIN_LEAVE_KIND, JOIN_VERB } from "../helpers/guestbook.ts";

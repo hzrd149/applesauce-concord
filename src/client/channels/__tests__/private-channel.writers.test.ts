@@ -26,7 +26,7 @@ import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import { buildChannelAccessWraps } from "@/client/channels/access-delivery.ts";
 import { ChannelAccess } from "@/client/channels/channel-access.ts";
 import { ConcordPrivateChannel } from "@/client/channels/private-channel.ts";
-import type { ChannelChatJudgment, WriterPostingMaterial } from "@/client/channels/writer-chat.ts";
+import type { ChannelChatJudgment, WriterPostingMaterial } from "@/helpers/channel-chat.ts";
 
 const CHANNEL = "01".repeat(32);
 const CID = "02".repeat(32);
