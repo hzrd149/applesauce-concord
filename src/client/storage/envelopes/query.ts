@@ -18,7 +18,18 @@ import { sourceKey } from "./evidence.ts";
 export const MAX_PAGE_ROWS = 512;
 export const MAX_LOOKUP_IDS = 512;
 export const MAX_VALUE_BYTES: number = 8 * 1024 * 1024;
-export const SCAN_BUDGET = 2048;
+/** Rows one scan may inspect before it yields a resumable cursor. */
+export let SCAN_BUDGET: number = 2048;
+
+/**
+ * Replace the scan budget and return the previous one. Test infrastructure only (lets suites exceed one scan with a
+ * small dataset); internal module, not re-exported from any barrel.
+ */
+export function setScanBudget(rows: number): number {
+  const previous = SCAN_BUDGET;
+  SCAN_BUDGET = rows;
+  return previous;
+}
 
 /** Measure UTF-8 serialization, including metadata and non-ASCII content. */
 export function valueBytes(value: unknown): number {

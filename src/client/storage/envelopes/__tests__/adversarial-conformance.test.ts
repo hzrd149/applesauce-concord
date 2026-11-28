@@ -11,7 +11,7 @@ import {
 } from "@/client/storage/envelopes/database.ts";
 import { createIndexedDBEnvelopeDatabaseFactory } from "@/client/storage/envelopes/indexeddb/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
-import { MAX_VALUE_BYTES, SCAN_BUDGET, valueBytes } from "@/client/storage/envelopes/query.ts";
+import { MAX_VALUE_BYTES, SCAN_BUDGET, setScanBudget, valueBytes } from "@/client/storage/envelopes/query.ts";
 import { openSQLite } from "@/client/storage/envelopes/sqlite/__tests__/driver.ts";
 import { SqliteEnvelopeDatabase } from "@/client/storage/envelopes/sqlite/database.ts";
 import { fixture } from "./conformance.ts";
@@ -194,72 +194,79 @@ for (const [name, withAdapters] of Object.entries(adapters)) {
         }
       }));
 
-    it("bounds work for sparse source, disposition and filter queries even when no row is returned", () =>
-      withAdapters(async ([db]) => {
-        const lease = await db.openPartition("sparse");
-        const wanted = { rootId: "wanted", rootEpoch: 1, controlAddress: "control" };
-        const scoped = { ...lease, source: wanted, disposition: "history" as const };
-        const decoyCount = SCAN_BUDGET + 9;
-        const recent = Array.from(
-          { length: decoyCount },
-          (_, i) => fixture(lease.partition, i + 2, { created: i + 2, wrapAt: i + 2, ms: i + 2 }),
-        );
-        const oldest = fixture(lease.partition, 1, { created: 1, wrapAt: 1, ms: 1, source: wanted });
-        await putInBatches(db, [oldest, ...recent], lease);
-        await db.mark([oldest.wrapId], { disposition: "history", judgmentRevision: 1 }, lease, 0);
+    it("bounds work for sparse source, disposition and filter queries even when no row is returned", async () => {
+      // Shrink the scan budget so exceeding one scan needs dozens of decoys rather than thousands.
+      const budget = setScanBudget(32);
+      try {
+        await withAdapters(async ([db]) => {
+          const lease = await db.openPartition("sparse");
+          const wanted = { rootId: "wanted", rootEpoch: 1, controlAddress: "control" };
+          const scoped = { ...lease, source: wanted, disposition: "history" as const };
+          const decoyCount = SCAN_BUDGET + 9;
+          const recent = Array.from(
+            { length: decoyCount },
+            (_, i) => fixture(lease.partition, i + 2, { created: i + 2, wrapAt: i + 2, ms: i + 2 }),
+          );
+          const oldest = fixture(lease.partition, 1, { created: 1, wrapAt: 1, ms: 1, source: wanted });
+          await putInBatches(db, [oldest, ...recent], lease);
+          await db.mark([oldest.wrapId], { disposition: "history", judgmentRevision: 1 }, lease, 0);
 
-        const work = record(db);
-        try {
-          expect((await db.envelopes({}, scoped, { limit: 1 })).rows.map(({ wrapId }) => wrapId)).toEqual([
-            oldest.wrapId,
-          ]);
-          expect(work.scans[0]).toMatchObject({ table: "envelopes", index: "sources" });
-          expect(work.rows("envelopes")).toHaveLength(1);
+          const work = record(db);
+          try {
+            expect((await db.envelopes({}, scoped, { limit: 1 })).rows.map(({ wrapId }) => wrapId)).toEqual([
+              oldest.wrapId,
+            ]);
+            expect(work.scans[0]).toMatchObject({ table: "envelopes", index: "sources" });
+            expect(work.rows("envelopes")).toHaveLength(1);
 
-          work.clear();
-          const disposition = await db.envelopes({}, { ...lease, disposition: "history" }, { limit: 2 });
-          expect(disposition.rows.map(({ wrapId }) => wrapId)).toEqual([oldest.wrapId]);
-          expect(work.scans[0]).toMatchObject({ table: "envelopes", index: "disposition" });
-          expect(work.rows("envelopes")).toHaveLength(1);
+            work.clear();
+            const disposition = await db.envelopes({}, { ...lease, disposition: "history" }, { limit: 2 });
+            expect(disposition.rows.map(({ wrapId }) => wrapId)).toEqual([oldest.wrapId]);
+            expect(work.scans[0]).toMatchObject({ table: "envelopes", index: "disposition" });
+            expect(work.rows("envelopes")).toHaveLength(1);
 
-          work.clear();
-          const filters = { "#other": ["first"], kinds: [9] };
-          const empty = await db.rumors(filters, scoped, { limit: 2 });
-          expect(empty.rows).toEqual([]);
-          expect(empty.cursor).toBeDefined();
-          expect(work.rows("rumors")).toHaveLength(SCAN_BUDGET);
-          expect(work.rows("rumors").reduce((sum, row) => sum + row.bytes, 0)).toBeLessThan(MAX_VALUE_BYTES);
-          expect(work.rows("envelopes")).toHaveLength(0);
-          expect(work.gets.every(({ table }) => table === "lifecycle")).toBe(true);
-          expect(work.counts.length + work.exists.length).toBeLessThanOrEqual(SCAN_BUDGET);
-          expect(work.scans[0]).toEqual({ table: "rumors", index: "tags", prefix: ["sparse", "other", "first"] });
+            work.clear();
+            const filters = { "#other": ["first"], kinds: [9] };
+            const empty = await db.rumors(filters, scoped, { limit: 2 });
+            expect(empty.rows).toEqual([]);
+            expect(empty.cursor).toBeDefined();
+            expect(work.rows("rumors")).toHaveLength(SCAN_BUDGET);
+            expect(work.rows("rumors").reduce((sum, row) => sum + row.bytes, 0)).toBeLessThan(MAX_VALUE_BYTES);
+            expect(work.rows("envelopes")).toHaveLength(0);
+            expect(work.gets.every(({ table }) => table === "lifecycle")).toBe(true);
+            expect(work.counts.length + work.exists.length).toBeLessThanOrEqual(SCAN_BUDGET);
+            expect(work.scans[0]).toEqual({ table: "rumors", index: "tags", prefix: ["sparse", "other", "first"] });
 
-          work.clear();
-          const terminal = await db.rumors(filters, scoped, { limit: 2, cursor: empty.cursor });
-          expect(terminal.rows.map(({ id }) => id)).toEqual([oldest.rumorId]);
-          expect(terminal.cursor).toBeUndefined();
-          expect(work.rows("rumors")).toHaveLength(decoyCount - SCAN_BUDGET + 1);
-          expect(work.rows("envelopes")).toHaveLength(0);
+            work.clear();
+            const terminal = await db.rumors(filters, scoped, { limit: 2, cursor: empty.cursor });
+            expect(terminal.rows.map(({ id }) => id)).toEqual([oldest.rumorId]);
+            expect(terminal.cursor).toBeUndefined();
+            expect(work.rows("rumors")).toHaveLength(decoyCount - SCAN_BUDGET + 1);
+            expect(work.rows("envelopes")).toHaveLength(0);
 
-          work.clear();
-          expect(await db.count({ "#other": ["first"] }, lease)).toBe(decoyCount + 1);
-          expect(work.counts).toEqual([{ table: "rumors", index: "tags", prefix: ["sparse", "other", "first"] }]);
-          expect(work.rows("rumors")).toHaveLength(0);
-          expect(work.rows("envelopes")).toHaveLength(0);
-          expect(work.gets.every(({ table }) => table === "lifecycle")).toBe(true);
+            work.clear();
+            expect(await db.count({ "#other": ["first"] }, lease)).toBe(decoyCount + 1);
+            expect(work.counts).toEqual([{ table: "rumors", index: "tags", prefix: ["sparse", "other", "first"] }]);
+            expect(work.rows("rumors")).toHaveLength(0);
+            expect(work.rows("envelopes")).toHaveLength(0);
+            expect(work.gets.every(({ table }) => table === "lifecycle")).toBe(true);
 
-          work.clear();
-          expect(await db.count(filters, scoped)).toBe(1);
-          const perTransaction = new Map<number, number>();
-          for (const { transaction } of work.rows("rumors")) {
-            perTransaction.set(transaction, (perTransaction.get(transaction) ?? 0) + 1);
+            work.clear();
+            expect(await db.count(filters, scoped)).toBe(1);
+            const perTransaction = new Map<number, number>();
+            for (const { transaction } of work.rows("rumors")) {
+              perTransaction.set(transaction, (perTransaction.get(transaction) ?? 0) + 1);
+            }
+            expect([...perTransaction.values()]).toEqual([SCAN_BUDGET, decoyCount - SCAN_BUDGET + 1]);
+            expect(work.rows("envelopes")).toHaveLength(0);
+          } finally {
+            work.restore();
           }
-          expect([...perTransaction.values()]).toEqual([SCAN_BUDGET, decoyCount - SCAN_BUDGET + 1]);
-          expect(work.rows("envelopes")).toHaveLength(0);
-        } finally {
-          work.restore();
-        }
-      }));
+        });
+      } finally {
+        setScanBudget(budget);
+      }
+    });
 
     it("bounds materialized scan bytes, returns a partial empty page and resumes the measured lookahead", () =>
       withAdapters(async ([db]) => {
