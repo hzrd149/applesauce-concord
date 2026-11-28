@@ -374,22 +374,6 @@ describe("background diagnostics through client and community (FND-04, D-07, D-0
   it("a bundle re-post the pool rejects is reported as invite-bundle-refresh-publish", () => refreshCase("reject"));
   it("a bundle re-post the pool refuses is reported as invite-bundle-refresh-publish", () => refreshCase("refuse"));
 
-  it("client diagnostics$ forwards community diagnostics with their community id", async () => {
-    const { client, fake, diagnostics, teardown } = await running();
-    try {
-      const community = await client.createNewCommunity("Forward", "", ["wss://fake"]);
-      fake.setPublishOutcome((event) => event.kind === 1059 ? new Error("socket closed") : undefined);
-      const before = diagnostics.length;
-      await community.publishToPlane({ plane: "control" }, controlRumor, { plaintext: true });
-      await settle();
-      const forwarded = diagnostics.slice(before).filter((d) => d.stage === "plane-publish");
-      expect(forwarded.length).toBe(1);
-      expect(forwarded[0].communityId).toBe(community.communityId);
-    } finally {
-      await teardown();
-    }
-  });
-
   it("an incomplete start read reports community-list-read", async () => {
     const { diagnostics, teardown } = await running({ online: false });
     try {

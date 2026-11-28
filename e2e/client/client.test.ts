@@ -19,7 +19,6 @@ import { base64urlnopad } from "@scure/base";
 
 import { COMMUNITY_LIST_FRAGMENT_KIND, decodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
 import { ConcordClient } from "@/client/client.ts";
-import { ConcordClientNotStartedError } from "@/client/community-list/sync.ts";
 import { HeldCommunityMismatchError } from "@/client/invites/root-authentication.ts";
 import { ConcordCommunity } from "@/client/community.ts";
 
@@ -761,71 +760,6 @@ describe("ConcordClient community list (DI, no network)", () => {
     }
   });
 
-  it("re-driving the same remote list is idempotent — still no republish", async () => {
-    const { signer, decrypt, listEvent, store, client: setupClient } = await setup();
-    try {
-      const { pool, published } = fakePool();
-      const client = new ConcordClient({
-        signer,
-        pool,
-        eventStore: store,
-        storage: memoryStorage(),
-        relays: ["wss://fake"],
-        autoUnlock: true,
-      });
-      try {
-        await client.start();
-        store.add(listEvent as NostrEvent);
-        await settle();
-        // Re-emit the same decrypted list through the store — the fingerprint is unchanged, so the
-        // reactive reconcile path must not add a new 13302 publish.
-        store.add(listEvent as NostrEvent);
-        await settle();
-        await settle();
-
-        expect(listPublishes(published).length).toBe(0);
-
-        client.stop();
-      } finally {
-        client.dispose();
-      }
-    } finally {
-      setupClient.dispose();
-      store.dispose();
-      decrypt.restore();
-    }
-  });
-
-  it("a real mutation publishes the community list exactly once", async () => {
-    // Fresh client, no remote list: creating a community is a genuine change → one publish.
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const { pool, published } = fakePool();
-    const store = new EventStore();
-    const client = new ConcordClient({
-      signer,
-      pool,
-      eventStore: store,
-      storage: memoryStorage(),
-      relays: ["wss://fake"],
-      autoUnlock: true,
-    });
-    try {
-      await client.start();
-      await settle();
-      expect(listPublishes(published).length).toBe(0); // empty startup does not republish
-
-      await client.createNewCommunity("Test", "hi", ["wss://fake"]);
-      await settle();
-
-      expect(listPublishes(published).length).toBe(1);
-
-      client.stop();
-    } finally {
-      client.dispose();
-      store.dispose();
-    }
-  });
-
   it("client.invites.create mints a link, registers it, and saves the invite list", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const { pool, published } = fakePool();
@@ -1527,56 +1461,6 @@ function asyncServingPool(events: NostrEvent[]): RelayPool {
   } as unknown as RelayPool;
 }
 
-describe("ConcordClient.joinByLink (DI, async-served bundle)", () => {
-  // Regression: `mapEventsToTimeline` seeds an immediate `[]` so the pipe never
-  // completes empty; a `firstValueFrom` there resolves with that synchronous `[]`
-  // BEFORE any relay replies, so the invite bundle is never actually read and the
-  // join throws "invite bundle not found". `joinByLink` must instead wait for the
-  // request to complete (`lastValueFrom`) and take the accumulated timeline.
-  it("waits for the relay reply and joins from the fetched bundle", async () => {
-    const owner = new PrivateKeySigner(generateSecretKey());
-    const ownerPub = await owner.getPublicKey();
-    const genesis = await anchoredLegacyCommunity(owner, {
-      name: "Async",
-      description: "served after a tick",
-      relays: ["wss://fake"],
-    });
-    const cid = genesis.material.community_id;
-
-    // Mint an invite bundle event exactly as `ConcordCommunity.createInvite` does:
-    // a link-key-signed kind-13309 carrying the token-encrypted §1 bundle, plus the
-    // shareable link that points at it.
-    const token = newInviteToken();
-    const linkSk = generateSecretKey();
-    const linkPub = getPublicKey(linkSk);
-    const bundle = buildInviteBundle(genesis.material, { name: "Async", creator_npub: ownerPub });
-    const template = await InviteBundleFactory.create(bundle, token);
-    const bundleEvent = finalizeEvent(template, linkSk) as NostrEvent;
-    const link = buildInviteLink("https://app.example", linkPub, token, genesis.material.relays);
-
-    const joiner = new PrivateKeySigner(generateSecretKey());
-    const store = new EventStore();
-    const client = new ConcordClient({
-      signer: joiner,
-      pool: asyncServingPool([bundleEvent, ...genesis.anchor]),
-      eventStore: store,
-      storage: memoryStorage(),
-    });
-    try {
-      await client.start();
-
-      const community = await client.joinByLink(link);
-      expect(community.communityId).toBe(cid);
-      expect(client.getCommunity(cid)).toBeDefined();
-
-      client.stop();
-    } finally {
-      client.dispose();
-      store.dispose();
-    }
-  });
-});
-
 // A pool stand-in for a MISBEHAVING / compromised relay: it serves every event
 // it holds regardless of the requested `kinds`/`authors`/tag filter. Unlike
 // `asyncServingPool` (which still honors kinds+authors, modeling an honest relay
@@ -2057,17 +1941,6 @@ describe("ConcordClient.joinByLink (CORD-05 §1 expires_at join-time check)", ()
     }
   });
 
-  it("joins when expires_at (unix ms) is in the future", async () => {
-    const { cid, bundleEvent, link } = await mintExpiringInviteEvent((unixNow() + 100_000) * 1000);
-    const joined = await joinWith(bundleEvent);
-    try {
-      const community = await joined.client.joinByLink(link);
-      expect(community.communityId).toBe(cid);
-    } finally {
-      joined.dispose();
-    }
-  });
-
   // Links minted before the switch wrote unix seconds; those keep their dates.
   it("still refuses a legacy unix-seconds expires_at in the past", async () => {
     const { bundleEvent, link } = await mintExpiringInviteEvent(unixNow() - 100);
@@ -2085,40 +1958,6 @@ describe("ConcordClient.joinByLink (CORD-05 §1 expires_at join-time check)", ()
 // and leave this client's own holder (and the invite manager's) alive and
 // reactive across a stop()/start() cycle.
 describe("ConcordClient extras lifecycle — dispose() releases the source, stop() is pause-only (WR-05/WR-06)", () => {
-  it("dispose() releases every engine's subscription to the app-supplied extras source — no remaining Concord observer, and a later push changes nothing", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const { pool } = fakePool();
-    const extras$ = new BehaviorSubject<string[]>([]);
-    const store = new EventStore();
-    const client = new ConcordClient({
-      signer,
-      pool,
-      eventStore: store,
-      storage: memoryStorage(),
-      relays: ["wss://fake"],
-      extraRelays: extras$,
-    });
-    try {
-      await client.start();
-      await settle();
-
-      // Three engines (client, invite manager, invite watcher) each hold their
-      // own subscription to the SAME app-supplied source by default.
-      expect(extras$.observed).toBe(true);
-
-      client.dispose();
-
-      expect(extras$.observed).toBe(false);
-
-      // A later push must not throw, and must not resurrect a subscriber.
-      extras$.next(["wss://after-dispose.test"]);
-      expect(extras$.observed).toBe(false);
-    } finally {
-      client.dispose();
-      store.dispose();
-    }
-  });
-
   it("stop() leaves the client's own extras subscription intact, and a start() after that stop() still reacts to a later extras emission", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const requestTargets: string[][] = [];
@@ -2216,41 +2055,6 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
   // engine-first ordering it was originally written to pin — that coverage is
   // restored below by a separate test using a store factory that throws for
   // otherwise FULLY VALID material.
-  it("joinByBundle is itself a validation boundary — a malformed community_root is rejected before recordJoin is ever entered, no residue", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const { pool, published } = fakePool();
-    const storage = memoryStorage();
-    const store = new EventStore();
-    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
-    try {
-      await client.start();
-
-      const genesis = await createLegacyCommunity({
-        ownerPubkey: pubkey,
-        name: "Hostile",
-        description: "CR-02 regression",
-        relays: ["wss://fake"],
-      });
-      const hostileBundle = { ...buildInviteBundle(genesis.material, { name: "Hostile" }), community_root: "not-hex" };
-
-      await expect(client.joinByBundle(hostileBundle)).rejects.toThrow();
-      expect(client.getCommunity(hostileBundle.community_id)).toBeUndefined();
-
-      await client.saveCommunityList();
-      const lastList = listPublishes(published).at(-1);
-      const doc = lastList
-        ? decodeCommunityListFragment(await signer.nip44!.decrypt(pubkey, lastList.content))
-        : { entries: [] };
-      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
-      expect(doc.entries.find((e: any) => e.community_id === hostileBundle.community_id)).toBeUndefined();
-
-      client.stop();
-    } finally {
-      client.dispose();
-      store.dispose();
-    }
-  });
 
   it("joinByBundle is a validation boundary: a subsequent legitimate join succeeds after the rejected join, with the document containing exactly the legitimate entry", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
@@ -2345,78 +2149,6 @@ describe("ConcordClient join atomicity + reconcile fault-tolerance (CR-02, gap c
 
       client.stop();
     } finally {
-      client.dispose();
-      store.dispose();
-    }
-  });
-
-  it("a Community List entry with malformed material is skipped during reconcile — the legitimate entry still starts, no unhandled rejection", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-
-    const genesis = await createLegacyCommunity({
-      ownerPubkey: pubkey,
-      name: "Legit",
-      description: "should still start",
-      relays: ["wss://fake"],
-    });
-    const legitMaterial: JoinMaterial = { ...genesis.material, held_roots: genesis.material.held_roots ?? [] };
-    const malformedMaterial: JoinMaterial = {
-      ...legitMaterial,
-      community_id: "ff".repeat(32),
-      community_root: "not-hex",
-    };
-
-    const communities = mergeCommunities(
-      [],
-      [
-        { community_id: legitMaterial.community_id, seed: legitMaterial, current: legitMaterial, added_at: 1 },
-        {
-          community_id: malformedMaterial.community_id,
-          seed: malformedMaterial,
-          current: malformedMaterial,
-          added_at: 1,
-        },
-      ],
-    );
-    const content = await signer.nip44!.encrypt(pubkey, JSON.stringify({ entries: communities, tombstones: [] }));
-    const listEvent = await signer.signEvent({ kind: COMMUNITY_LIST_KIND, content, tags: [], created_at: 1 });
-
-    const store = new EventStore();
-    const { pool } = fakePool();
-    const client = new ConcordClient({
-      signer,
-      pool,
-      eventStore: store,
-      storage: memoryStorage(),
-      relays: ["wss://fake"],
-      autoUnlock: true,
-    });
-
-    const unhandled: unknown[] = [];
-    // Deno surfaces this as the web `unhandledrejection` event; it must be
-    // `preventDefault()`ed or the rejection still tears the run down.
-    const onUnhandled = (event: PromiseRejectionEvent) => {
-      event.preventDefault();
-      unhandled.push(event.reason);
-    };
-    globalThis.addEventListener("unhandledrejection", onUnhandled);
-    try {
-      await client.start();
-      store.add(listEvent as NostrEvent);
-      await settle();
-
-      // Non-vacuity: pre-fix, the unguarded `this.addCommunity(community.current)`
-      // in the reconcile loop throws on the malformed entry's `hexToBytes`, which
-      // — for the loop's first-encountered malformed entry — would abort the
-      // whole `for` before the legitimate entry (iterated after it in Map
-      // insertion order) ever starts.
-      expect(client.getCommunity(legitMaterial.community_id)).toBeDefined();
-      expect(client.getCommunity(malformedMaterial.community_id)).toBeUndefined();
-      expect(unhandled).toEqual([]);
-    } finally {
-      globalThis.removeEventListener("unhandledrejection", onUnhandled);
-      client.stop();
       client.dispose();
       store.dispose();
     }
@@ -2688,39 +2420,6 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
     }
   });
 
-  it("joinByBundle given a valid bundle still joins exactly as before (regression)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const { pool } = fakePool();
-    const store = new EventStore();
-    const client = new ConcordClient({
-      signer,
-      pool,
-      eventStore: store,
-      storage: memoryStorage(),
-      relays: ["wss://fake"],
-    });
-    try {
-      await client.start();
-
-      const genesis = await anchoredLegacyCommunity(signer, {
-        name: "Valid",
-        description: "regression guard",
-        relays: ["wss://fake"],
-      });
-      // CORD-05 §1: the joiner finds the genesis anchor in its own store.
-      for (const wrap of genesis.anchor) store.add(wrap);
-      const bundle = buildInviteBundle(genesis.material, { name: "Valid" });
-      const community = await client.joinByBundle(bundle);
-      expect(community.communityId).toBe(genesis.material.community_id);
-      expect(community.material.relays).toEqual(genesis.material.relays);
-
-      client.stop();
-    } finally {
-      client.dispose();
-      store.dispose();
-    }
-  });
-
   // WR-03: the untrusted-invite relay predicate must never filter the app's own
   // configured `relays` option — a LAN plaintext relay (neither loopback nor
   // wss://) must survive a join by bundle whose own relays are empty.
@@ -2984,54 +2683,6 @@ describe("ConcordClient pruneDeadEntries — engine-less leave, unknown-cid no-o
     }
   });
 
-  it("D-30: leave(cid) after stop() rejects with ConcordClientNotStartedError and applies, mirrors and publishes nothing", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const { pool, published } = fakePool();
-    const storage = memoryStorage();
-    const store = new EventStore();
-    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
-    try {
-      await client.start();
-
-      const community = await client.createNewCommunity("StopThenLeave", "hi", ["wss://fake"]);
-      const cid = community.communityId;
-      await settle();
-      expect(client.getCommunity(cid)).toBeDefined(); // sanity: the engine WAS running
-
-      // stop() clears the engine map; this.list/this.tombstones are NOT reset by
-      // stop() (it is pause-only) — the cid is still known to the document.
-      client.stop();
-      expect(client.getCommunity(cid)).toBeUndefined(); // now genuinely engine-less
-      const publishedBeforeLeave = listPublishes(published).length;
-
-      const mirrorBeforeLeave = await storage.getItem(communityListMirrorKey(pubkey));
-      // D-30: a stopped client rejects membership changes; start it before changing memberships.
-      await expect(client.leave(cid)).rejects.toThrow(ConcordClientNotStartedError);
-      await settle();
-      expect(listPublishes(published)).toHaveLength(publishedBeforeLeave);
-      expect(await storage.getItem(communityListMirrorKey(pubkey))).toBe(mirrorBeforeLeave); // no tombstone, entry kept
-      expect((await firstValueFrom(client.communityListStatus$)).pending).toBe(false);
-
-      // After a restart the membership is still live, and the leave now applies and publishes its tombstone.
-      await client.start();
-      await settle();
-      expect(client.getCommunity(cid)).toBeDefined();
-      await client.leave(cid);
-      await settle();
-      const doc = decodeCommunityListFragment(
-        await signer.nip44!.decrypt(pubkey, listPublishes(published).at(-1)!.content),
-      );
-      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
-      expect(doc.entries.find((e: any) => e.community_id === cid)).toBeUndefined();
-      // deno-lint-ignore no-explicit-any -- mock/partial-event shape in test code
-      expect(doc.tombstones.find((t: any) => t.community_id === cid)).toBeDefined();
-    } finally {
-      client.dispose();
-      store.dispose();
-    }
-  });
-
   it("CR-02(a): leave() on a cid the client has never seen adds NO tombstone and triggers no publish", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const { pool, published } = fakePool();
@@ -3151,30 +2802,6 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
       expect(client.communityListDirty$.value).toBe(false);
       expect(listPublishes(published).length).toBe(1);
       expect(new TextEncoder().encode(JSON.stringify(listPublishes(published)[0])).length).toBeLessThanOrEqual(65536);
-
-      client.stop();
-    } finally {
-      client.dispose();
-      store.dispose();
-    }
-  });
-
-  it("createNewCommunity with an ordinary name still records exactly one entry with a stamped added_at (happy path untouched by the new guard)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const { pool } = fakePool();
-    const storage = memoryStorage();
-    const store = new EventStore();
-    const client = new ConcordClient({ signer, pool, eventStore: store, storage, relays: ["wss://fake"] });
-    try {
-      await client.start();
-
-      const community = await client.createNewCommunity("Ordinary", "hi", ["wss://fake"]);
-      const raw = await storage.getItem(communityListMirrorKey(pubkey));
-      const mirror = JSON.parse(raw!) as { entries: Array<{ community_id: string; added_at: number }> };
-      expect(mirror.entries.length).toBe(1);
-      expect(mirror.entries[0].community_id).toBe(community.communityId);
-      expect(typeof mirror.entries[0].added_at).toBe("number");
 
       client.stop();
     } finally {

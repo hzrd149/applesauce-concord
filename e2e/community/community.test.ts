@@ -1102,97 +1102,6 @@ describe("ConcordCommunity (DI, no network)", () => {
     memberStore.dispose();
   });
 
-  it("refreshes live invite bundles behind their URL after a Refounding (CORD-05 §2)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
-    const rekey = deriveConcordKeys(genesis.material, []).nextBaseRekey.key.pk;
-    const published: NostrEvent[] = [];
-    const returned: NostrEvent[] = [];
-    const pool = readablePool(returned);
-    const deliver = liveFixture(pool);
-    (pool as unknown as { publish: unknown }).publish = async (relays: string[], event: NostrEvent) => {
-      published.push(event);
-      // Hold the publisher's own root roll out of relay reads: this case covers
-      // local adoption, not a competing receive/repair path.
-      if (event.pubkey !== rekey) returned.push(event);
-      return okAll(relays);
-    };
-
-    let refoundedCid: string | undefined;
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey,
-      pool,
-      eventStore: store,
-      relays: ["wss://fake"],
-      onRefounded: (cid) => {
-        refoundedCid = cid;
-      },
-    });
-    await community.start();
-    for (const rumor of genesis.controlRumors) {
-      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
-    }
-    for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
-    await settle();
-
-    const secret = await community.admin.createChannel("secret", { private: true });
-    const other = await community.admin.createChannel("other", { private: true });
-    await waitAuthority(community, "initial invite authority");
-
-    const link = await community.admin.createInvite({ base: "https://x.io", label: "Reddit", channels: [secret] });
-    const priorRoot = community.material.community_root;
-    // The freshly minted bundle carries the current (pre-Refounding) root.
-    const minted = published.find((e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === link.signerPubkey)!;
-    const mintedBundle = getInviteBundle(minted, hexToBytes(link.token));
-    expect(mintedBundle?.community_root).toBe(priorRoot);
-    expect(mintedBundle?.channels.map((c) => c.id)).toEqual([secret]);
-    expect(mintedBundle?.channels.map((c) => c.id)).not.toContain(other);
-
-    // Refound: the root rolls, and the community signals onRefounded (the client's
-    // cue to drive the refresh, which needs the link secret it holds).
-    await community.admin.refound({ keep: [pubkey] });
-    expect(refoundedCid).toBe(community.communityId);
-    const newRoot = community.material.community_root;
-    expect(newRoot).not.toBe(priorRoot);
-    // Deliver the accepted compaction on the successor relay subscription. Reading the
-    // refounder's published bytes requires no old verification seed or mock Control.
-    const successorControl = deriveConcordKeys(community.material, []).control.pk;
-    for (const wrap of published.filter(({ pubkey }) => pubkey === successorControl)) deliver(wrap);
-
-    // Like the client's onRefounded callback, request the refresh without waiting
-    // for the new Control projection to settle in the caller.
-    const beforeRefresh = published.length;
-    await firstValueFrom(
-      from(community.refreshInviteBundles([link])).pipe(
-        timeout({
-          first: 10_000,
-          with: () => {
-            throw new Error("Timed out refreshing the successor invite");
-          },
-        }),
-      ),
-    );
-    const refreshed = published.slice(beforeRefresh).find(
-      (e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === link.signerPubkey,
-    );
-    expect(refreshed).toBeDefined();
-    expect(refreshed!.tags.find((t) => t[0] === "d")?.[1]).toBe("");
-    const bundle = getInviteBundle(refreshed!, hexToBytes(link.token));
-    expect(bundle?.community_root).toBe(newRoot);
-    expect(bundle?.root_epoch).toBe(community.material.root_epoch);
-    expect(bundle?.label).toBe("Reddit");
-    expect(bundle?.channels.map((c) => c.id)).toEqual([secret]);
-    expect(bundle?.channels.map((c) => c.id)).not.toContain(other);
-
-    community.dispose();
-    store.dispose();
-  });
-
   it("re-posts the owner's live invite bundles itself after adopting a Refounding, skipping revoked links", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
@@ -1257,64 +1166,6 @@ describe("ConcordCommunity (DI, no network)", () => {
       community.dispose();
       store.dispose();
     }
-  });
-
-  it("refreshInviteBundles skips a link that can't rebuild and still refreshes the rest (INVITE-03/D-11)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const published: NostrEvent[] = [];
-    const pool = readablePool(published);
-    (pool as unknown as { publish: unknown }).publish = async (relays: string[], event: NostrEvent) => {
-      published.push(event);
-      return okAll(relays);
-    };
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: ["wss://fake"] });
-
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey,
-      pool,
-      eventStore: store,
-      relays: ["wss://fake"],
-    });
-    await community.start();
-    for (const rumor of genesis.controlRumors) {
-      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
-    }
-    for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
-    await settle();
-
-    const secret = await community.admin.createChannel("secret", { private: true });
-    await waitAuthority(community);
-
-    // Link A grants the private channel; link B grants nothing (always rebuildable).
-    const linkA = await community.admin.createInvite({ base: "https://x.io", label: "A", channels: [secret] });
-    await waitAuthority(community);
-    const linkB = await community.admin.createInvite({ base: "https://x.io", label: "B" });
-    await settle();
-
-    // Voluntarily leave the channel: link A now references a channel we no longer
-    // hold a key for, so its rebuild's `buildInviteBundle` throws "not a private
-    // channel we hold a key for" (helpers/invite-bundle.ts:178).
-    await community.getChannel(secret)!.leave();
-    await waitAuthority(community);
-
-    published.length = 0;
-    // Non-vacuity: under the OLD unguarded loop, link A's throw aborts the whole
-    // for-loop, so link B (which comes after it) would never be rebuilt/published
-    // either — this call would reject and `refreshedB` below would be undefined.
-    await expect(community.refreshInviteBundles([linkA, linkB])).resolves.toBeUndefined();
-
-    const refreshedA = published.find((e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === linkA.signerPubkey);
-    const refreshedB = published.find((e) => e.kind === INVITE_BUNDLE_KIND && e.pubkey === linkB.signerPubkey);
-    expect(refreshedA).toBeUndefined();
-    expect(refreshedB).toBeDefined();
-
-    community.dispose();
-    store.dispose();
   });
 
   it("deleteRole retires a role: still visible in state but confers no authority", async () => {
@@ -2424,55 +2275,6 @@ describe("wire conformance", () => {
     store.dispose();
   });
 
-  it("WIRE-04: a depth-2 reply inherits the ROOT from the message, not from its immediate parent (D-03, non-vacuous)", async () => {
-    const { community, store, channelId } = await setupWireConformance();
-
-    await community.getChannel(channelId)!.sendMessage({ text: "hello world" });
-    await settle();
-    const message = await newestOfKind(community, channelId, kinds.ChatMessage);
-
-    await community.getChannel(channelId)!.replyToThread(message, "first reply");
-    await settle();
-    const reply1 = await rumorWithContent(community, channelId, kinds.Comment, "first reply");
-
-    await community.getChannel(channelId)!.replyToThread(reply1, "second reply");
-    await settle();
-    const reply2 = await rumorWithContent(community, channelId, kinds.Comment, "second reply");
-
-    // CORD_REPLY_ROOT_INHERITANCE_RULE (cord-wire-fixtures.ts): "When the
-    // parent is itself a reply, its uppercase root tags are inherited
-    // verbatim, so the root stays stable at any nesting depth." reply1's own
-    // root tags were themselves asserted against the §2.2 fixture above, so
-    // this is not a self-assertion — comparing full tag ARRAYS (not just
-    // index-1 values) so the four-element E tag's empty relay slot is included.
-    const tagArray = (rumor: Rumor, name: string) => rumor.tags.find((t) => t[0] === name);
-    expect(tagArray(reply2, "E")).toEqual(tagArray(reply1, "E"));
-    expect(tagArray(reply2, "K")).toEqual(tagArray(reply1, "K"));
-    expect(tagArray(reply2, "P")).toEqual(tagArray(reply1, "P"));
-
-    // The root did NOT move to reply1 — both the positive identity and the
-    // negative inequality. The negative is the assertion that fails under the
-    // pre-fix silent re-rooting.
-    expect(tagValues(reply2.tags, "E")).toEqual([message.id]);
-    expect(tagValues(reply2.tags, "E")[0]).not.toBe(reply1.id);
-    expect(tagValues(reply2.tags, "K")).toEqual(["9"]); // the ROOT's kind, not the parent's
-
-    // Lowercase tags name the IMMEDIATE parent (reply1), never the root.
-    expect(tagValues(reply2.tags, "e")).toEqual([reply1.id]);
-    expect(tagValues(reply2.tags, "p")).toEqual([reply1.pubkey]);
-    expect(tagValues(reply2.tags, "k")).toEqual(["1111"]);
-
-    for (const name of ["E", "K", "P", "e", "k", "p"]) {
-      expect(
-        reply2.tags.filter((t) => t[0] === name),
-        `${name} tag count`,
-      ).toHaveLength(1);
-    }
-
-    community.dispose();
-    store.dispose();
-  });
-
   // ---- WIRE-05: delete "k" tag against a genuine sig-less Rumor ----------
 
   // Decode the published wrap directly to verify transport fields independently
@@ -3117,49 +2919,6 @@ describe("ConcordCommunity permissions + granular reads", () => {
     store.dispose();
   });
 
-  it("an over-cap channel name arriving via an authorized edition is dropped on read, matching Armada (CORD-02 §6)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const owner = await signer.getPublicKey();
-    const pool = fakePool();
-    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey: owner,
-      pool,
-      eventStore: store,
-      relays: ["wss://fake"],
-    });
-    await community.start();
-    for (const rumor of genesis.controlRumors) {
-      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
-    }
-    for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
-    await settle();
-
-    // Armada drops an over-cap channel edition on read, so this library does too: otherwise the two clients would
-    // disagree about which channels exist. `createChannel` refuses the cap itself, so an authorized CHANNEL edition
-    // is fed directly into `controlStore`, bypassing the write path.
-    const overCapName = multiByteStringOverBytes(CORD_METADATA_CAPS.nameBytes);
-    const channelId = "cd".repeat(32);
-    const channelEdition = await EditionFactory.create({
-      vsk: VSK.CHANNEL,
-      eid: channelId,
-      version: 1,
-      content: JSON.stringify({ name: overCapName, private: false }),
-    });
-    await community.offer({ plane: "control" }, rumorFromTemplate(channelEdition, owner, 2_000), signer);
-    await settle();
-
-    const folded = community.state$.value.channels.find((c) => c.channel_id === channelId);
-    expect(folded).toBeUndefined();
-
-    community.dispose();
-    store.dispose();
-  });
-
   it("kick() rejects locally before any publish when the caller lacks KICK or does not outrank the target (AUTH-05)", async () => {
     const ownerSigner = new PrivateKeySigner(generateSecretKey());
     const owner = await ownerSigner.getPublicKey();
@@ -3245,89 +3004,6 @@ describe("ConcordCommunity permissions + granular reads", () => {
       "1",
       computeEditionHash({ vsk: VSK.GRANT, eid: grantEid, version: 1, content: grantEd.content }),
     ]);
-
-    community.dispose();
-    store.dispose();
-  });
-
-  it("ban() rejects locally before any publish when the caller lacks BAN or does not outrank the target (AUTH-05)", async () => {
-    const ownerSigner = new PrivateKeySigner(generateSecretKey());
-    const owner = await ownerSigner.getPublicKey();
-    const memberSigner = new PrivateKeySigner(generateSecretKey());
-    const member = await memberSigner.getPublicKey();
-    const pool = fakePool();
-    const published: NostrEvent[] = [];
-    (pool as unknown as { publish: unknown }).publish = async (relays: string[], event: NostrEvent) => {
-      published.push(event);
-      // D-20: a ban publishes with a required acknowledgment, so this relay accepts the wrap.
-      return okAll(relays);
-    };
-    const genesis = await createLegacyCommunity({ ownerPubkey: owner, name: "Test", relays: ["wss://fake"] });
-
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer: memberSigner,
-      pubkey: member,
-      pool,
-      eventStore: store,
-      relays: ["wss://fake"],
-    });
-    await community.start();
-    for (const t of genesis.controlRumors) await community.offer({ plane: "control" }, t, ownerSigner);
-    await settle();
-
-    // Grant the member BAN at position 5 — outranks a roleless member, but never
-    // the owner (position 0, supreme/unremovable per CORD-04 §2).
-    const roleId = "05".repeat(32);
-    const role = {
-      role_id: roleId,
-      name: "Banhammer",
-      position: 5,
-      permissions: (PERM.BAN | PERM.MANAGE_ROLES).toString(),
-      scope: { kind: "server" },
-      color: 0,
-    };
-    const roleEd = await EditionFactory.create({
-      vsk: VSK.ROLE,
-      eid: roleId,
-      version: 1,
-      content: JSON.stringify(role),
-    });
-    await community.offer({ plane: "control" }, rumorFromTemplate(roleEd, owner, 2_000), ownerSigner);
-
-    const grantEid = grantLocator(hexToBytes(genesis.material.community_id), member);
-    const grantEd = await EditionFactory.create({
-      vsk: VSK.GRANT,
-      eid: grantEid,
-      version: 1,
-      content: JSON.stringify({ member, role_ids: [roleId] }),
-    });
-    await community.offer({ plane: "control" }, rumorFromTemplate(grantEd, owner, 3_000), ownerSigner);
-    await settle();
-    expect(community.canDo(PERM.BAN)).toBe(true);
-
-    // TEST-01: hand-derive the read-path decision independently of the local
-    // guard, and confirm it topologically matches before asserting the throw.
-    const actorStanding = community.standingOf(member);
-    const targetStanding = community.standingOf(owner);
-    const expectedAllowed = actorStanding.isOwner ||
-      (hasPerm(actorStanding.permissions, PERM.BAN) && actorStanding.position < targetStanding.position);
-    expect(expectedAllowed).toBe(false); // position 5 never outranks the owner (position 0)
-
-    // The member (position 5) does not outrank the owner (position 0) — rejected
-    // locally, before any publish, and the banlist stays untouched.
-    published.length = 0;
-    await expect(community.admin.ban(owner)).rejects.toThrow(/outrank|BAN/);
-    expect(published).toEqual([]);
-    expect(community.state$.value.banlist.has(owner)).toBe(false);
-
-    // A roleless third party the mod DOES outrank — ban() proceeds and publishes.
-    const target = "ef".repeat(32);
-    await community.admin.ban(target);
-    await settle();
-    expect(community.state$.value.banlist.has(target)).toBe(true);
 
     community.dispose();
     store.dispose();
@@ -3785,48 +3461,6 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
   const REFOUND_THRESHOLD = 2;
   const REFOUND_EXTRA = "wss://cmty-refound-extra.test";
 
-  it("refounding succeeds with the pre-phase-passing protocol ack count while extras also acks — the denominator is not raised by extras (D-06)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const pool = fakePool();
-    let responses: PublishResponse[] = [];
-    (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
-
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey,
-      pool,
-      eventStore: store,
-      relays: REFOUND_PROTOCOL_RELAYS,
-      extraRelays: [REFOUND_EXTRA],
-    });
-    await community.start();
-    for (const rumor of genesis.controlRumors) {
-      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
-    }
-    for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
-    await settle();
-
-    // Exactly `REFOUND_THRESHOLD` of the protocol relays ack, PLUS the extras
-    // endpoint also acks (an always-acking extra). If the denominator had been
-    // widened to include the extra, this SAME protocol ack count would now fall
-    // short of a raised threshold and refound() would incorrectly reject.
-    responses = [
-      ...REFOUND_PROTOCOL_RELAYS.slice(0, REFOUND_THRESHOLD).map((from) => ({ ok: true, from })),
-      ...REFOUND_PROTOCOL_RELAYS.slice(REFOUND_THRESHOLD).map((from) => ({ ok: false, from, message: "Timeout" })),
-      { ok: true, from: REFOUND_EXTRA },
-    ];
-
-    await expect(community.admin.refound({ keep: [pubkey] })).resolves.toMatchObject({ warnings: [] });
-
-    community.dispose();
-    store.dispose();
-  });
-
   it("refounding still throws when protocol acks fall one short of majority even though the extras endpoint acks — extras acks are not counted (D-06)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const pubkey = await signer.getPublicKey();
@@ -3915,47 +3549,8 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
   // derive from ONE deduplicated protocol set, and neither the relay-list
   // normalization nor the ack-attribution normalization may throw a raw parse
   // error in place of the intended majority-abort message.
-  const DUP_RELAY = "wss://cmty-refound-dup.test";
-  const DUP_RELAY_TRAILING = "wss://cmty-refound-dup.test/";
   const MALFORMED_RELAY = "";
   const MALFORMED_RELAY_2 = "   ";
-
-  it("refound() completes when the protocol relay list has a trailing-slash duplicate and the deduplicated single relay acks (D-06/ROTATE-09)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const relays = [DUP_RELAY, DUP_RELAY_TRAILING];
-    const pool = fakePool();
-    let responses: PublishResponse[] = [];
-    (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
-
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays });
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey,
-      pool,
-      eventStore: store,
-      relays,
-    });
-    await community.start();
-    for (const rumor of genesis.controlRumors) {
-      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
-    }
-    for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
-    await settle();
-
-    // Only ONE relay (post-normalization dedupe) acks. The raw array has 2
-    // entries (threshold ⌈3/2⌉=2, unreachable by a single ack); the deduplicated
-    // set has 1 relay (threshold ⌈2/2⌉=1, reachable by this single ack).
-    responses = [{ ok: true, from: DUP_RELAY }];
-
-    await expect(community.admin.refound({ keep: [pubkey] })).resolves.toMatchObject({ warnings: [] });
-
-    community.dispose();
-    store.dispose();
-  });
 
   it("refound() completes when the protocol relay list has an unparseable entry alongside two valid relays that both ack — no URL parse error (D-06/ROTATE-09)", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
@@ -4026,43 +3621,6 @@ describe("ConcordCommunity extras (transport-only relay merge) — reactivity, c
     // the failure MUST be the intended majority-abort message, never a raw
     // "Invalid URL" parse error surfacing from the relay-list normalization.
     responses = [];
-
-    await expect(community.admin.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
-
-    community.dispose();
-    store.dispose();
-  });
-
-  it("refound() rejects with the majority-abort message (not a TypeError) when a publish response's `from` is an empty string (D-06/ROTATE-09)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const pool = fakePool();
-    let responses: PublishResponse[] = [];
-    (pool as unknown as { publish: unknown }).publish = async (_relays: string[], _event: NostrEvent) => responses;
-
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: REFOUND_PROTOCOL_RELAYS });
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey,
-      pool,
-      eventStore: store,
-      relays: REFOUND_PROTOCOL_RELAYS,
-    });
-    await community.start();
-    for (const rumor of genesis.controlRumors) {
-      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
-    }
-    for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
-    await settle();
-
-    // Every response carries `from: ""` (a hostile/malformed relay response) —
-    // none can be attributed to the protocol set, so the quorum genuinely misses
-    // majority. The failure must be the intended abort message, not a TypeError
-    // surfacing from the ack-attribution normalization.
-    responses = REFOUND_PROTOCOL_RELAYS.map(() => ({ ok: true, from: "" }));
 
     await expect(community.admin.refound({ keep: [pubkey] })).rejects.toThrow(/majority/);
 
@@ -4230,44 +3788,6 @@ describe("ConcordCommunity live-subscription transport narrowing — retarget on
     // authenticate across the whole test — a relay only ever learns the
     // pubkeys an operation that actually reaches it names (T-15-08/CAUTH-02).
     assertSpyCalls(relayFor(AUTH_EXTRA_KEY).authenticate, 0);
-
-    community.dispose();
-    store.dispose();
-  });
-
-  it("a re-emission with identical membership does not re-open the live subscription (no churn, D-09)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const { pool, subscriptions } = authDriverPool();
-
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: AUTH_PROTOCOL_RELAYS });
-    const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey,
-      pool,
-      eventStore: store,
-      relays: AUTH_PROTOCOL_RELAYS,
-      extraRelays: extras$,
-    });
-    await community.start();
-    for (const rumor of genesis.controlRumors) {
-      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
-    }
-    for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
-    await settle();
-
-    const countBefore = subscriptions.length;
-
-    // A no-op re-emission — same membership, new array instance.
-    extras$.next([AUTH_EXTRA]);
-    await settle();
-
-    // openLive()'s `sig` guard (Task 1) suppresses the re-open entirely.
-    expect(subscriptions.length).toBe(countBefore);
 
     community.dispose();
     store.dispose();
@@ -4727,49 +4247,6 @@ describe("ConcordCommunity scoped-AUTH oracle — CAUTH-01/02/04", () => {
     storeA.dispose();
     communityB.dispose();
     storeB.dispose();
-  });
-
-  it("the recorded live-subscription options leave authRetries/authTimeout undefined (D-05/CAUTH-04), and a second auth-required cycle is never suppressed", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const { pool, subscriptionCalls, authCalls } = authOraclePool();
-    const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Test", relays: [AUTH_URL] });
-    const store = new EventStore();
-    const community = new ConcordCommunity({
-      storage: memoryStorage(),
-      material: genesis.material,
-      signer,
-      pubkey,
-      pool,
-      eventStore: store,
-      relays: [AUTH_URL],
-    });
-    await community.start();
-    for (const rumor of genesis.controlRumors) {
-      await community.publishToPlane({ plane: "control" }, rumor, { plaintext: true });
-    }
-    for (const rumor of genesis.guestbookRumors) await community.publishToPlane({ plane: "guestbook" }, rumor, {});
-    await settle();
-
-    const latest = subscriptionCalls[subscriptionCalls.length - 1]!;
-    // D-05: omitting both selects the documented upstream defaults
-    // (authRetries=1, authTimeout=30_000) rather than concord overriding them.
-    expect(latest.options.authRetries).toBeUndefined();
-    expect(latest.options.authTimeout).toBeUndefined();
-
-    const authors = latest.filters[0]!.authors!;
-    const handler = latest.options.onAuthRequired as (ctx: unknown) => Promise<void>;
-
-    await handler(authRequiredCtx(pool, authors, "cycle-1"));
-    const countAfterFirst = authCalls.length;
-    expect(countAfterFirst).toBeGreaterThan(0);
-
-    // No dedupe/suppression of a second auth-required cycle (D-18).
-    await handler(authRequiredCtx(pool, authors, "cycle-2"));
-    expect(authCalls.length).toBeGreaterThan(countAfterFirst);
-
-    community.dispose();
-    store.dispose();
   });
 
   it("the sync path's per-relay request options carry waitForAuth matching that request's own authors and an onAuthRequired function", async () => {

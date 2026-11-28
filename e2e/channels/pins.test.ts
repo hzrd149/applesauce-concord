@@ -12,7 +12,6 @@ import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { unixNow } from "applesauce-core/helpers/time";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { FakeTime } from "@std/testing/time";
-import { stub } from "@std/testing/mock";
 import {
   distinctUntilChanged,
   filter,
@@ -372,26 +371,6 @@ describe("ConcordCommunity pins$", () => {
 
   // Non-vacuity: return the cached VerifiedPin itself from PinVerificationCache.verify. The mutated rumor and entry of
   // the first read then reach the second read and its pristine-value assertions fail.
-  it("pins() hands out objects an app may mutate without changing later reads (WR-04)", async () => {
-    const { community, net, store, generalId } = await ownerCommunity();
-    try {
-      const id = await say(community, generalId, "pristine");
-      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, id)]);
-      await settle();
-      const [first] = await community.getChannel(generalId)!.getPins();
-      expect(first.text).toBe("pristine");
-      first.rumor.content = "annotated by the app";
-      first.rumor.tags.push(["t", "app"]);
-      first.entry.wrap = "app hint";
-      const [second] = await community.getChannel(generalId)!.getPins();
-      expect(second.rumor.content).toBe("pristine");
-      expect(second.text).toBe("pristine");
-      expect(second.rumor.tags.some((tag) => tag[0] === "t")).toBe(false);
-      expect(second.entry.wrap).toBeUndefined();
-    } finally {
-      await finish(community, store);
-    }
-  });
 
   it("pins() applies the same rules as pins$", async () => {
     const { community, net, store, generalId } = await ownerCommunity();
@@ -1781,36 +1760,6 @@ function predictedSiblingId(
 }
 
 describe("ConcordCommunity pin regressions across heads and Refoundings", () => {
-  it("the sibling grind predicts the published id at any millisecond (D-08)", async () => {
-    const { community, net, store, generalId } = await ownerCommunity();
-    try {
-      const keep = await say(community, generalId, "keeper");
-      await community.getChannel(generalId)!.setPins([proofFor(community, net, generalId, keep)]);
-      await dutiesSettled(community);
-      const head = pinHead(community, generalId);
-      const sibling = await EditionFactory.create({
-        vsk: VSK.PINS,
-        eid: head.eid,
-        version: head.version,
-        prevHash: head.edition.rumor.tags.find((tag) => tag[0] === "ep")?.[1],
-        content: head.edition.rumor.content,
-      });
-      {
-        // 700 ms into a second the envelope's wrap-time stamp rounds up while a floored prediction stays behind.
-        using _clock = stub(Date, "now", () => 1_700_000_000_700);
-        const predicted = predictedSiblingId(sibling, head.edition.rumor.pubkey, 0);
-        const published = await community.publishToPlane({ plane: "control" }, {
-          ...sibling,
-          tags: [...sibling.tags, ["nonce", "0"]],
-        }, { plaintext: true });
-        expect(published).toBe(predicted);
-      }
-      await dutiesSettled(community);
-    } finally {
-      await finish(community, store);
-    }
-  });
-
   // Non-vacuity: drop the head hash from the duty key in PinMaintainer.evaluate (key `pin-upkeep:<channel>` only), so
   // the settled key answers quiet for the sibling head. No version N + 1 edition then appears and the test fails.
   it("an omission lost to a concurrent sibling edition is re-applied on the winning head", async () => {

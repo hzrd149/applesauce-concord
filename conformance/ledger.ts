@@ -2904,10 +2904,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
     status: "covered",
     tests: [
       ...refs(BANLIST_HELPERS, "honors a Banlist only when its signer holds BAN (CORD-04 §4)"),
-      ...refs(
-        COMMUNITY,
-        "ban() rejects locally before any publish when the caller lacks BAN or does not outrank the target (AUTH-05)",
-      ),
+      ...refs(BANLIST, "ban() is banMembers for one member and keeps its outrank error"),
     ],
   },
   {

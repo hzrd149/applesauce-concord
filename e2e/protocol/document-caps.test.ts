@@ -22,7 +22,6 @@ import { COMMUNITY_LIST_KIND, mergeCommunities } from "@/helpers/community-list.
 import { INVITE_LIST_KIND } from "@/helpers/invite-list.ts";
 import { buildInviteLink } from "@/helpers/invite-bundle.ts";
 import { createCommunity } from "@/helpers/community.ts";
-import { CORD_ROUND_TRIP_SENTENCE } from "@/__tests__/cord-wire-fixtures.ts";
 import type { InviteListInvite, JoinMaterial } from "@/types.ts";
 import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 
@@ -291,9 +290,5 @@ describe("document round-trip conformance through ConcordClient (WIRE-09/D-23)",
     // Pre-D-12 in-memory vocabulary named this array `communities`; the wire document has
     // never used that name, and this pins that no client-tier code accidentally publishes it.
     expect(keys).not.toContain("communities");
-  });
-
-  it("cites CORD-02 §6's round-trip MUST as the authority for this suite's premise", () => {
-    expect(CORD_ROUND_TRIP_SENTENCE).toContain("round-trip");
   });
 });

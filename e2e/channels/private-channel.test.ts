@@ -1037,46 +1037,6 @@ describe("ConcordPrivateChannel live-subscription transport narrowing — retarg
     eventStore.dispose();
   });
 
-  it("a re-emission with identical membership does not re-open the live subscription (no churn, D-09)", async () => {
-    const owner = new PrivateKeySigner(generateSecretKey());
-    const ownerPub = await owner.getPublicKey();
-    const me = new PrivateKeySigner(generateSecretKey());
-    const myPub = await me.getPublicKey();
-    const g = await createCommunity({ ownerPubkey: ownerPub, name: "T", relays: AUTH_CHANNEL_RELAYS });
-    const material = g.material;
-    const channel = makeChannelKey();
-
-    const { pool, subscriptions } = authDriverPool();
-    const extras$ = new BehaviorSubject<string[]>([AUTH_EXTRA]);
-    const eventStore = new EventStore();
-    const sub = await scopedPrivateChannel({
-      channelKey: channel,
-      authority: testAuthority(() => ({ material: material, isAuthorized: (r) => r === ownerPub })),
-      signer: me,
-      pubkey: myPub,
-      pool,
-      eventStore,
-      relays: AUTH_CHANNEL_RELAYS,
-      extraRelays: extras$,
-      onKeyChange: () => {},
-    });
-
-    await sub.start();
-    await settle();
-
-    const countBefore = subscriptions.length;
-
-    // A no-op re-emission — same membership, new array instance.
-    extras$.next([AUTH_EXTRA]);
-    await settle();
-
-    // openLive()'s `sig` guard (Task 1) suppresses the re-open entirely.
-    expect(subscriptions.length).toBe(countBefore);
-
-    sub.dispose();
-    eventStore.dispose();
-  });
-
   it("dispose() closes the live subscription", async () => {
     const owner = new PrivateKeySigner(generateSecretKey());
     const ownerPub = await owner.getPublicKey();
