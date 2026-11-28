@@ -35,6 +35,11 @@
   their guards in `conformance/__tests__/`. When renaming, moving or deleting a cited test, update its ledger row.
 - Run module tests with `deno task test:unit`, end-to-end tests with `deno task test:e2e`, conformance guards with
   `deno task test:conformance`, or all of them with `deno task test`.
+- `deno task test` preloads `src/__tests__/preload.ts`, which memoizes `groupKey` derivation and wrapped-event signature
+  checks (the suite's dominant CPU cost); run focused files through `deno task test <path>` so it applies. Keep tests
+  fast: no fixed real-time sleeps (use `settle()`, `waitFor`, `settleFlush()` for the auto-save debounce, `ManualClock`
+  or `FakeTime`), shrink datasets through internal knobs such as `setScanBudget`, and split a file that runs past ~10 s,
+  because tests run in parallel only across files.
 - The test task grants only `--allow-read=src,e2e,conformance --allow-env=DEBUG,TERM`, with no network access. Fix leaks
   and unintended I/O rather than broadening permissions or disabling sanitizers.
 - `docs/` is a VitePress workspace (`deno task docs:dev`, `deno task docs:build`). Update the matching guide or
