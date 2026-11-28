@@ -26,13 +26,8 @@ import {
 } from "./channel-access-scope.ts";
 import type { ChannelHeldRepair } from "./channel-held-repair.ts";
 import { chatAuthorBanned, chatExpired, chatTooEarly } from "../../helpers/channel-chat.ts";
-import {
-  type ChannelVisibilityPolicy,
-  chatVerdict,
-  needsCompleteWriterJudgment,
-  projectSources,
-  sourceAdmission,
-} from "./channel-visibility.ts";
+import { projectSources, sourceAdmission } from "../storage/envelopes/projection.ts";
+import { type ChannelVisibilityPolicy, chatVerdict, needsCompleteWriterJudgment } from "./channel-visibility.ts";
 import {
   alreadyJudgedAtTrigger,
   beginTakeBackCatchup,

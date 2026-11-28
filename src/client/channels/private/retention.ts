@@ -3,7 +3,7 @@ import type { ChannelChatReadKey } from "../../../helpers/channel-chat.ts";
 import type { EnvelopeSource } from "../../storage/envelopes/database.ts";
 import { sourceKey } from "../../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";
-import { projectSources } from "../channel-visibility.ts";
+import { projectSources } from "../../storage/envelopes/projection.ts";
 import type { PrivateChannelBans } from "./bans.ts";
 import type { PrivateChannelJobs } from "./jobs.ts";
 import type { PrivateChannelScope } from "./scope.ts";

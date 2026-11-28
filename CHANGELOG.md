@@ -35,6 +35,8 @@
 
 ### Added
 
+- `Envelopes` now exports `EnvelopeSourceAdmission`, the named type of each entry in
+  `EnvelopeProjection.sourceAdmissions`.
 - `foldControl()` accepts a fourth `{ nowMs }` argument (`ControlFoldOptions`) so a Control fold that includes channel
   Writers ledgers is reproducible for a given time instead of reading the wall clock.
 - `Envelopes` provides account-scoped memory, IndexedDB and SQLite message databases for `envelopeDatabaseFactory`, and

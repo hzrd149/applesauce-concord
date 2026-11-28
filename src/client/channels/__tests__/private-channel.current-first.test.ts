@@ -33,7 +33,7 @@ import { SyncStreamError } from "@/client/sync/sync-stream.ts";
 import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
 import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import { envelopeFromDecoded, sourceKey } from "@/client/storage/envelopes/evidence.ts";
-import { projectSources } from "@/client/channels/channel-visibility.ts";
+import { projectSources } from "@/client/storage/envelopes/projection.ts";
 import { controlKeyFor } from "@/helpers/crypto.ts";
 import type { PlaneInfo } from "@/helpers/keys.ts";
 import { testAuthority } from "@/client/__tests__/test-utils.ts";

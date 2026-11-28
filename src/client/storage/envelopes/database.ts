@@ -26,21 +26,24 @@ export interface EnvelopeRelay {
 export type EnvelopePlane = Pick<PlaneInfo, "type" | "channelId" | "epoch" | "writerEpoch" | "readAddress">;
 /** Mutable visibility cache, not permission to display. */
 export type EnvelopeDisposition = "pending" | "history" | "held" | "hidden";
+/** One source's persisted admission; an alternate source of the same wrap never inherits it. */
+export interface EnvelopeSourceAdmission {
+  sourceKey: string;
+  disposition: EnvelopeDisposition;
+  admittedHistory?: boolean;
+  silent?: boolean;
+  admissionPolicy?: string;
+  /** Retained for a specific verified effect; never ordinary display or posting activity. */
+  effectOnly?: "pin-self-scrub";
+}
+
 /** Persisted admission history and revisioned judgment. */
 export interface EnvelopeProjection {
   disposition: EnvelopeDisposition;
   judgmentRevision: number;
   admittedHistory?: boolean;
   silent?: boolean;
-  sourceAdmissions?: readonly {
-    sourceKey: string;
-    disposition: EnvelopeDisposition;
-    admittedHistory?: boolean;
-    silent?: boolean;
-    admissionPolicy?: string;
-    /** Retained for a specific verified effect; never ordinary display or posting activity. */
-    effectOnly?: "pin-self-scrub";
-  }[];
+  sourceAdmissions?: readonly EnvelopeSourceAdmission[];
 }
 
 /** A verified durable wrap and its evidence. Callers authenticate before passing it to storage. */

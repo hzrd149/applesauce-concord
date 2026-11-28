@@ -7,6 +7,7 @@ import {
   type Envelope,
   EnvelopeConflictError,
   type EnvelopeSource,
+  type EnvelopeSourceAdmission,
   type PartitionLease,
   type StoredEnvelope,
 } from "../storage/envelopes/database.ts";
@@ -21,12 +22,12 @@ import {
   identity,
   samePolicy,
   scope,
-  type SourceAdmission,
 } from "./channel-access-scope.ts";
 import { canPromoteHeld, ChannelHeldRepair } from "./channel-held-repair.ts";
 import { ChannelTakeBackWorker } from "./channel-take-back-worker.ts";
 import { ChannelVisibilityClock } from "./channel-visibility-clock.ts";
 import { ChannelVisibilityReader } from "./channel-visibility-reader.ts";
+import { projectSources, sourceAdmission } from "../storage/envelopes/projection.ts";
 import {
   channelChatEvidence,
   type ChannelVisibilityPolicy,
@@ -34,8 +35,6 @@ import {
   type ChannelVisibilityWindow,
   type ChannelVisibleRow,
   chatVerdict,
-  projectSources,
-  sourceAdmission,
   visibleChat,
 } from "./channel-visibility.ts";
 import {
@@ -255,7 +254,7 @@ export class ChannelAccess {
         if (!selfScrub && chatAuthorBanned(envelope, policy.judgment)) return "drop";
         const now = this.now();
         const sources = new Map<string, EnvelopeSource>();
-        const admissions: SourceAdmission[] = [];
+        const admissions: EnvelopeSourceAdmission[] = [];
         let newHistory = false;
         let eligible = false;
         const previousSources = new Map(row?.sources.map((source) => [sourceKey(source), source]));

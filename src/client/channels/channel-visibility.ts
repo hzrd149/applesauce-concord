@@ -1,11 +1,6 @@
-import type {
-  Envelope,
-  EnvelopeFilters,
-  EnvelopeProjection,
-  EnvelopeSource,
-  StoredEnvelope,
-} from "../storage/envelopes/database.ts";
+import type { Envelope, EnvelopeFilters, EnvelopeSource, StoredEnvelope } from "../storage/envelopes/database.ts";
 import { decodedFromEnvelope, sourceKey } from "../storage/envelopes/evidence.ts";
+import { sourceAdmission } from "../storage/envelopes/projection.ts";
 import {
   type ChannelChatEvidence,
   type ChannelChatJudgment,
@@ -64,8 +59,6 @@ export interface ChannelVisibilityWindow {
   readonly takeBackPending: boolean;
 }
 
-type Admission = NonNullable<EnvelopeProjection["sourceAdmissions"]>[number];
-
 /** Keep exact immutable coordinates. Never derive an opening address/epoch from a rumor timestamp. */
 export function channelChatEvidence(envelope: Envelope, source: EnvelopeSource): ChannelChatEvidence | undefined {
   const { channelId, writerEpoch } = envelope.plane;
@@ -109,34 +102,6 @@ export function needsCompleteWriterJudgment(
   }
   const chat = channelChatEvidence(envelope, source);
   return chat !== undefined && standsOnceDeparturesComplete(chat, { ...policy.judgment, nowMs });
-}
-
-/** Read immutable prior admission for exactly this source. An alternate source never inherits it. */
-export function sourceAdmission(envelope: StoredEnvelope, source: EnvelopeSource): Admission | undefined {
-  return envelope.projection.sourceAdmissions?.find((state) => state.sourceKey === sourceKey(source));
-}
-
-/** Apply a source decision without overriding another source that still stands. */
-export function projectSources(
-  previous: StoredEnvelope | undefined,
-  updates: readonly Admission[],
-): EnvelopeProjection {
-  const admissions = new Map(previous?.projection.sourceAdmissions?.map((state) => [state.sourceKey, state]));
-  for (const state of updates) admissions.set(state.sourceKey, state);
-  const sourceAdmissions = [...admissions.values()];
-  const history = sourceAdmissions.filter(({ disposition }) => disposition === "history");
-  const disposition = history.length
-    ? "history"
-    : sourceAdmissions.some(({ disposition }) => disposition === "held")
-    ? "held"
-    : "hidden";
-  return {
-    disposition,
-    judgmentRevision: (previous?.projection.judgmentRevision ?? 0) + 1,
-    admittedHistory: sourceAdmissions.some(({ admittedHistory }) => admittedHistory),
-    silent: history.length > 0 && history.every(({ silent }) => silent),
-    sourceAdmissions,
-  };
 }
 
 /** Roster/clock changes can hide historical history, or rejudge held evidence without fabricating a new admission. */

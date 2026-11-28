@@ -64,6 +64,7 @@ export type {
   EnvelopeRelay,
   EnvelopeScope,
   EnvelopeSource,
+  EnvelopeSourceAdmission,
   HeldTotals,
   LatestRumor,
   Page,

@@ -5,7 +5,7 @@ import type { PlaneInfo } from "../../../helpers/keys.ts";
 import type { DecodedEvent } from "../../../types.ts";
 import { envelopeFromDecoded, sourceKey } from "../../storage/envelopes/evidence.ts";
 import type { ConcordEnvelopePartition } from "../../storage/envelopes/store.ts";
-import { projectSources, sourceAdmission } from "../channel-visibility.ts";
+import { projectSources, sourceAdmission } from "../../storage/envelopes/projection.ts";
 import type { PrivateChannelBans } from "./bans.ts";
 import { envelopeSources } from "./planes.ts";
 import type { PrivateChannelScope } from "./scope.ts";

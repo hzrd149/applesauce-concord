@@ -6,7 +6,7 @@ import { decodeWrap } from "@/helpers/gift-wrap.ts";
 import { controlPairScope, deriveChannelKeys } from "@/helpers/keys.ts";
 import { sealRumor, toRumor, wrapSeal } from "@/operations/gift-wrap.ts";
 import type { JoinMaterial } from "@/types.ts";
-import { projectSources } from "@/client/channels/channel-visibility.ts";
+import { projectSources } from "@/client/storage/envelopes/projection.ts";
 import type { ConcordEnvelopeDatabase, Envelope, EnvelopeSource } from "@/client/storage/envelopes/database.ts";
 import { envelopeFromDecoded, sourceKey } from "@/client/storage/envelopes/evidence.ts";
 import { readEnvelopeSource } from "@/client/sync/history-evidence.ts";

@@ -21,12 +21,12 @@ import {
 } from "./channel-access-scope.ts";
 import type { ChannelVisibilityClock } from "./channel-visibility-clock.ts";
 import { chatAuthorBanned } from "../../helpers/channel-chat.ts";
+import { sourceAdmission } from "../storage/envelopes/projection.ts";
 import {
   type ChannelVisibilityPolicy,
   type ChannelVisibilityQuery,
   type ChannelVisibilityWindow,
   type ChannelVisibleRow,
-  sourceAdmission,
   visibleChat,
 } from "./channel-visibility.ts";
 import type { ChannelTakeBackWorker } from "./channel-take-back-worker.ts";

@@ -1,8 +1,9 @@
-import type { EnvelopeScope, PartitionLease } from "../storage/envelopes/database.ts";
-import { type ChannelAccessDatabase, type Mark, mark, PAGE, type SourceAdmission } from "./channel-access-scope.ts";
+import type { EnvelopeScope, EnvelopeSourceAdmission, PartitionLease } from "../storage/envelopes/database.ts";
+import { type ChannelAccessDatabase, type Mark, mark, PAGE } from "./channel-access-scope.ts";
 import type { ChannelVisibilityClock } from "./channel-visibility-clock.ts";
 import { chatAuthorBanned, chatExpired, chatTooEarly } from "../../helpers/channel-chat.ts";
-import { type ChannelVisibilityPolicy, chatVerdict, projectSources, sourceAdmission } from "./channel-visibility.ts";
+import { projectSources, sourceAdmission } from "../storage/envelopes/projection.ts";
+import { type ChannelVisibilityPolicy, chatVerdict } from "./channel-visibility.ts";
 
 /** What {@link ChannelHeldRepair} reads, rewrites and schedules deadlines with. */
 export interface ChannelHeldRepairOptions {
@@ -45,7 +46,7 @@ export class ChannelHeldRepair {
           remove.push(row.wrapId);
           continue;
         }
-        const promotions: SourceAdmission[] = [];
+        const promotions: EnvelopeSourceAdmission[] = [];
         const discard = (policy.settled && chatAuthorBanned(row, policy.judgment)) || chatTooEarly(row, now);
         if (!discard) {
           this.options.clock.schedule(target.channelId!, lease, row.ms);
@@ -80,7 +81,7 @@ export class ChannelHeldRepair {
 
 /** Whether a held source may be promoted on this verdict. */
 export function canPromoteHeld(
-  source: SourceAdmission,
+  source: EnvelopeSourceAdmission,
   policy: ChannelVisibilityPolicy,
   verdict: ReturnType<typeof chatVerdict>,
 ): boolean {

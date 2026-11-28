@@ -51,8 +51,6 @@ export function channelAccessPort(store: ChannelAccessStore, options: EnvelopeWo
   };
 }
 
-/** One source admission in a row's projection. */
-export type SourceAdmission = NonNullable<EnvelopeProjection["sourceAdmissions"]>[number];
 /** One conditional projection update in a retention transition. */
 export type Mark = NonNullable<RetentionTransition["mark"]>[number];
 
