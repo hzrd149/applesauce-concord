@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
+import { FakeTime } from "@std/testing/time";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
@@ -275,3 +276,57 @@ it("disposal cancels a silent inbox request without publishing a Direct Invite",
   expect(closed).toBe(true);
   expect(f.sent).toHaveLength(0);
 });
+
+for (const finish of ["complete", "deadline"] as const) {
+  it(`inbox discovery retains per-kind winners and late clearing lists until ${finish}`, async () => {
+    using time = new FakeTime();
+    const f = await fixture();
+    const recipient = new PrivateKeySigner(generateSecretKey());
+    const member = await recipient.getPublicKey();
+    const list = (kind: number, created_at: number, tags: string[][]) =>
+      recipient.signEvent({ kind, created_at, content: "", tags });
+    const reads = await Promise.all([
+      list(10002, 10, [["r", "wss://first.example"]]),
+      list(10002, 10, [["r", "wss://second.example"]]),
+    ]);
+    reads.sort((a, b) => a.id < b.id ? -1 : 1);
+    const dm = await list(10050, 20, [["relay", "wss://dm.example"]]);
+    const cleared = await list(10050, 21, []);
+    const source = new Subject<NostrEvent>();
+    let opened!: () => void;
+    const reading = new Promise<void>((resolve) => opened = resolve);
+    let closed = false;
+    f.setRequests(
+      new Observable((observer) => {
+        const subscription = source.subscribe(observer);
+        opened();
+        return () => {
+          closed = true;
+          subscription.unsubscribe();
+        };
+      }),
+    );
+    try {
+      const granting = f.invites.grantChannelAccess(active.id, member);
+      await reading;
+      source.next(reads[1]);
+      source.next(dm);
+      await time.tickAsync(3000);
+      expect(f.sent).toHaveLength(0);
+      source.next(reads[0]);
+      source.next(cleared);
+      source.next(dm); // Older nonempty lists must not undo a clearing edition.
+      source.next({ ...dm, created_at: 100 }); // Invalid signature cannot shadow the clear.
+      source.next(await list(1, 100, [["relay", "wss://wrong-kind.example"]]));
+      expect(f.sent).toHaveLength(0);
+      if (finish === "complete") source.complete();
+      else await time.tickAsync(3000);
+      await granting;
+      expect(closed).toBe(true);
+      expect(f.sent[0].relays).toEqual([reads[0].tags[0][1], protocolRelay, extraRelay]);
+    } finally {
+      source.complete();
+      f.dispose();
+    }
+  });
+}

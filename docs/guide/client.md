@@ -78,6 +78,9 @@ Good to know:
 - With `autoSaveCommunityList` off, sync changes set `communityListDirty$`; call `client.saveCommunityList()` yourself,
   for example from an "unsaved changes" banner.
 
+Community List fragments are processed as they arrive; saving still waits for a completed read and its accepted
+fragments to finish processing.
+
 ## Lifecycle
 
 Communities process authority evidence, current messages and historical backfill in separate lanes, so queued history

@@ -9,10 +9,17 @@ import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
 import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
 import { valueStream } from "@/client/runtime/value-stream.ts";
 import type { PrivateChannelMaterialStage } from "@/client/channels/private-channel-host.ts";
-import { WriterDeliveryService } from "@/client/channels/writer-delivery-service.ts";
+import { WriterDeliveryService, type WriterDeliveryServiceOptions } from "@/client/channels/writer-delivery-service.ts";
+import type { ChannelWriterPolicy } from "@/client/channels/writer-policy.ts";
+import type { StoredEnvelope } from "@/client/storage/envelopes/database.ts";
 import { WriterWork } from "@/client/channels/writer-work.ts";
 
 const channelId = "12".repeat(32);
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => resolve = done);
+  return { promise, resolve };
+}
 const neverExpected = (): never => {
   throw new Error("unexpected I/O");
 };
@@ -54,7 +61,7 @@ async function fixture(owner: boolean) {
   const work = new WriterWork(runtime);
   const minted: string[] = [];
   const removed$ = new Subject<string>();
-  const delivery = new WriterDeliveryService({
+  const options: WriterDeliveryServiceOptions = {
     runtime,
     waitForAuthorityView: () => Promise.resolve(),
     work,
@@ -83,12 +90,16 @@ async function fixture(owner: boolean) {
       relays: () => [],
     },
     log: logger,
-  });
+  };
+  const delivery = new WriterDeliveryService(options);
   return {
     delivery,
     open,
     minted,
     pubkey,
+    material,
+    options,
+    removed$,
     seal: () => lifecycle.seal(),
     reopen: () => state = open,
     close: () => {
@@ -109,6 +120,137 @@ it("mints writers when a policy write starts restricting posting, only for a cha
   } finally {
     manager.close();
     member.close();
+  }
+});
+
+async function replayFixture() {
+  const f = await fixture(true);
+  // Only the replay planner uses this ledger; delivery authority is tested at the ingest boundary.
+  f.options.policy.writerPolicy = () => ({
+    ledger: {
+      activeWriter: { epoch: 1, root: f.material.root_epoch, writer: "ab".repeat(32), certifier: "cd".repeat(32) },
+    },
+    judgment: { isMember: () => true, canSend: () => false, manages: () => true },
+  } as unknown as ChannelWriterPolicy);
+  f.options.capabilities.postingMaterial = () => undefined;
+  f.options.capabilities.certifier = () => undefined;
+  const applied: string[] = [];
+  f.options.ingest.applyChannelAccess = (_info, wrap) => {
+    applied.push(wrap.id);
+    return Promise.resolve();
+  };
+  const row = (id: string) => ({ wrapId: id, wrap: { id } }) as StoredEnvelope;
+  return { ...f, applied, row };
+}
+
+it("replays the first Access page before a delayed later page and caches only completed revisions", async () => {
+  const f = await replayFixture();
+  const later = deferred();
+  const waiting = deferred();
+  let revision = 1;
+  f.options.ingest.readAccessEvidence = async function* () {
+    yield { rows: [f.row("first")], revision };
+    waiting.resolve();
+    await later.promise;
+    yield { rows: [f.row("last")], revision };
+  };
+  try {
+    const replay = f.delivery.replayHeldWriterDelivery(channelId);
+    await waiting.promise;
+    expect(f.applied).toEqual(["first"]);
+    let complete = false;
+    void replay?.then(() => complete = true);
+    expect(complete).toBe(false);
+    later.resolve();
+    await replay;
+    expect(f.applied).toEqual(["first", "last"]);
+    await f.delivery.replayHeldWriterDelivery(channelId);
+    expect(f.applied).toEqual(["first", "last"]);
+    revision++;
+    await f.delivery.replayHeldWriterDelivery(channelId);
+    expect(f.applied).toEqual(["first", "last", "first", "last"]);
+  } finally {
+    later.resolve();
+    f.close();
+  }
+});
+
+it("does not replay a delayed page after sealing", async () => {
+  const f = await replayFixture();
+  const later = deferred();
+  const waiting = deferred();
+  f.options.ingest.readAccessEvidence = async function* () {
+    yield { rows: [f.row("first")], revision: 1 };
+    waiting.resolve();
+    await later.promise;
+    yield { rows: [f.row("last")], revision: 1 };
+  };
+  try {
+    const replay = f.delivery.replayHeldWriterDelivery(channelId);
+    await waiting.promise;
+    f.seal();
+    later.resolve();
+    await replay;
+    expect(f.applied).toEqual(["first"]);
+  } finally {
+    later.resolve();
+    f.close();
+  }
+});
+
+it("replays skipped pages on the next pass after removal invalidates an in-flight cached scan", async () => {
+  const f = await replayFixture();
+  const later = deferred();
+  const waiting = deferred();
+  let scans = 0;
+  f.options.ingest.readAccessEvidence = async function* () {
+    scans++;
+    yield { rows: [f.row("first")], revision: 1 };
+    if (scans === 2) {
+      waiting.resolve();
+      await later.promise;
+    }
+    yield { rows: [f.row("last")], revision: 1 };
+  };
+  try {
+    await f.delivery.replayHeldWriterDelivery(channelId);
+    expect(f.applied).toEqual(["first", "last"]);
+    f.applied.length = 0;
+
+    const replay = f.delivery.replayHeldWriterDelivery(channelId);
+    await waiting.promise;
+    expect(f.applied).toEqual([]);
+    f.removed$.next(channelId);
+    later.resolve();
+    await replay;
+    expect(f.applied).toEqual([]);
+    expect(scans).toBe(2); // Invalidated passes do not restart themselves.
+
+    await f.delivery.replayHeldWriterDelivery(channelId);
+    expect(f.applied).toEqual(["first", "last"]);
+    await f.delivery.replayHeldWriterDelivery(channelId);
+    expect(f.applied).toEqual(["first", "last"]);
+  } finally {
+    later.resolve();
+    f.close();
+  }
+});
+
+it("retries earlier pages after an incomplete Access scan fails", async () => {
+  const f = await replayFixture();
+  let fail = true;
+  f.options.ingest.readAccessEvidence = async function* () {
+    yield { rows: [f.row("first")], revision: 1 };
+    if (fail) throw new Error("channel access evidence exceeds its bounded replay");
+    yield { rows: [f.row("last")], revision: 1 };
+  };
+  try {
+    await f.delivery.replayHeldWriterDelivery(channelId);
+    fail = false;
+    await f.delivery.replayHeldWriterDelivery(channelId);
+    expect(f.applied).toEqual(["first", "first", "last"]);
+  } finally {
+    f.close();
   }
 });
 

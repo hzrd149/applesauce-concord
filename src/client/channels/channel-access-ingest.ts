@@ -21,7 +21,7 @@ import {
   rekeyLocator,
 } from "../../helpers/rekey.ts";
 import { type ControlVerification, type JoinMaterial, PERM } from "../../types.ts";
-import type { StoredEnvelope } from "../storage/envelopes/database.ts";
+import type { PageResult, StoredEnvelope } from "../storage/envelopes/database.ts";
 import type { ConcordEnvelopePartition } from "../storage/envelopes/store.ts";
 import { readEnvelopeSource } from "../sync/history-evidence.ts";
 import type { HistorySync } from "../sync/history-sync.ts";
@@ -120,28 +120,28 @@ export class ChannelAccessIngest {
    * @param info The Access or bootstrap plane.
    * @param address The wrap address.
    * @param material The material the read was planned at; a coordinate change returns nothing.
-   * @returns The retained rows.
+   * @returns Pull-based pages; the next read waits until the consumer finishes the current page.
    */
-  async readAccessEvidence(
+  async *readAccessEvidence(
     info: PlaneInfo,
     address: string,
     material: JoinMaterial,
-  ): Promise<StoredEnvelope[]> {
+  ): AsyncGenerator<PageResult<StoredEnvelope>> {
     const partition = await this.options.accessPartition();
     const source = readEnvelopeSource(info.type, material.root_epoch, address, info.epoch);
-    const rows: StoredEnvelope[] = [];
     let cursor: string | undefined;
     for (let pages = 0; pages < 16; pages++) {
-      if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) return [];
+      if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) return;
       const page = await partition.envelopes(
         { wrapAddress: address },
         { limit: 64, cursor },
         { planeType: info.type, channelId: info.channelId, source },
         { priority: "authority" },
       );
-      rows.push(...page.rows);
+      if (this.disposed || this.sealed || !sameMaterialCoordinate(material, this.material)) return;
+      yield page;
       cursor = page.cursor;
-      if (!cursor) return rows;
+      if (!cursor) return;
     }
     throw new Error("channel access evidence exceeds its bounded replay");
   }
@@ -309,16 +309,20 @@ export class ChannelAccessIngest {
         ((this.channelPermissions(id) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n;
     };
     if (!authority()) return;
-    const rows = await this.readAccessEvidence(info, source, initial);
-    if (!authority()) return;
-    const parsed = rows.flatMap(({ wrap }) => {
-      const event = this.#decodeHeld(wrap, info);
-      const result = event && parseRekeyResult(event);
-      return result?.kind === "parsed" && result.value.scopeIdHex === id &&
+    const parsed = [];
+    for await (const { rows } of this.readAccessEvidence(info, source, initial)) {
+      if (!authority()) return;
+      for (const { wrap } of rows) {
+        const event = this.#decodeHeld(wrap, info);
+        const result = event && parseRekeyResult(event);
+        if (
+          result?.kind === "parsed" && result.value.scopeIdHex === id &&
           result.value.newEpoch === epoch && result.value.prevEpoch === epoch - 1n
-        ? [result.value]
-        : [];
-    });
+        ) parsed.push(result.value);
+      }
+    }
+    // Bootstrap authority requires the complete grouped proof, never a partial page scan.
+    if (!authority()) return;
     const verified = groupRotations(parsed).filter((candidate) => {
       const state = this.options.runtime.authority.view$.value.state;
       if (!candidate.complete || !channelRotationVac(state)(candidate.rotator, candidate.vac)) return false;

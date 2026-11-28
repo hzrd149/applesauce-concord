@@ -94,6 +94,8 @@ export interface UserListReadOptions {
   deadlineMs?: number;
   /** Cancels the read; an in-flight read then reports as incomplete. */
   cancelled$?: Observable<unknown>;
+  /** Consume verified arrivals instead of retaining a snapshot. Async processing and its drain belong to the caller. */
+  onEvent?: (event: NostrEvent) => void;
 }
 
 /** Result of {@link readUserList}. */
@@ -102,7 +104,7 @@ export interface UserListReadOutcome {
   complete: boolean;
   /** `cancelled$` ended the read: incomplete, but no evidence of a relay failure. */
   cancelled: boolean;
-  /** Events that passed kind, author and signature checks, in arrival order. */
+  /** Verified arrivals in arrival order; empty when `onEvent` consumes arrivals instead. */
   events: NostrEvent[];
   /**
    * Per-relay final state, keyed by the loader's normalized relay URL (for example
@@ -172,11 +174,26 @@ async function readUserListOnce(options: UserListReadOptions): Promise<UserListR
   });
   // Collected as they arrive, so the overall deadline keeps the relays that already completed and their events
   // (D-13, D-21): one relay stalled in auth must not make every read incomplete.
+  // This is not the store's final timeline: EventStore can evict an earlier replaceable version during the read.
+  // A streaming consumer must drain those arrivals before it records completion evidence.
   const events: NostrEvent[] = [];
   let snapshot: SyncLoaderStatus | undefined;
   await firstValueFrom(
     forkJoin([
-      events$.pipe(filter(accepts), tap((event) => events.push(event)), count()),
+      events$.pipe(
+        filter(accepts),
+        tap((event) => {
+          if (!options.onEvent) events.push(event);
+          else {
+            try {
+              options.onEvent(event);
+            } catch (error) {
+              failure ??= { error };
+            }
+          }
+        }),
+        count(),
+      ),
       status$.pipe(tap((status) => (snapshot = status))),
     ]).pipe(takeUntil(merge(cancelled$, timer(options.deadlineMs ?? COMMUNITY_LIST_READ_DEADLINE_MS)))),
     { defaultValue: undefined },

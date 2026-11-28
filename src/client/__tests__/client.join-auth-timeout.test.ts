@@ -6,7 +6,7 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { RelayPool, type RelayPoolOptions } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
-import { EMPTY, NEVER } from "rxjs";
+import { EMPTY, NEVER, type Observable, Subject } from "rxjs";
 import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
 import { communityId } from "@/helpers/crypto.ts";
 import { buildInviteLink, INVITE_BUNDLE_KIND, newInviteToken } from "@/helpers/invite-bundle.ts";
@@ -97,13 +97,14 @@ async function setup(mode: Parameters<typeof wirePool>[1], time: FakeTime) {
     expires_at: 1,
   }, token).sign(linkSigner);
   const { pool, frames } = wirePool(event, mode);
+  let inviteSource: Observable<NostrEvent> | undefined;
   const request = pool.request.bind(pool);
   const requests = stub(pool, "request", (relays, filters, options) => {
     const list = Array.isArray(filters) ? filters : [filters];
     return list.some((filter) =>
         typeof filter === "object" && "kinds" in filter && filter.kinds?.includes(INVITE_BUNDLE_KIND)
       )
-      ? request(relays, filters, options)
+      ? inviteSource ?? request(relays, filters, options)
       : EMPTY;
   });
   const subscriptions = stub(pool, "subscription", () => NEVER);
@@ -126,6 +127,9 @@ async function setup(mode: Parameters<typeof wirePool>[1], time: FakeTime) {
     frames,
     requests,
     link,
+    event,
+    linkSigner,
+    setInviteSource: (source: Observable<NostrEvent>) => inviteSource = source,
     close() {
       client.dispose();
       requests.restore();
@@ -134,6 +138,41 @@ async function setup(mode: Parameters<typeof wirePool>[1], time: FakeTime) {
     },
   };
 }
+
+it("joinByLink waits for late revocations and resolves timestamp ties by lowest ID in either arrival order", async () => {
+  using time = new FakeTime();
+  const h = await setup("silent", time);
+  try {
+    const revoked = await InviteBundleFactory.revoke().sign(h.linkSigner);
+    const live = await h.linkSigner.signEvent({ ...h.event, created_at: revoked.created_at });
+    const expected = revoked.id < live.id ? "invite bundle not found or revoked" : "invite expired";
+    for (const editions of [[live, revoked], [revoked, live]]) {
+      const source = new Subject<NostrEvent>();
+      h.setInviteSource(source);
+      let settled = false;
+      const joining = h.client.joinByLink(h.link).catch((error: Error) => {
+        settled = true;
+        return error.message;
+      });
+      source.next(editions[0]);
+      await time.tickAsync(1);
+      expect(settled).toBe(false);
+      source.next(editions[1]);
+      source.complete();
+      expect(await joining).toBe(expected);
+    }
+    const source = new Subject<NostrEvent>();
+    h.setInviteSource(source);
+    const joining = h.client.joinByLink(h.link).catch((error: Error) => error.message);
+    source.next(live);
+    source.next(await h.linkSigner.signEvent({ ...revoked, created_at: live.created_at + 1 }));
+    source.next(live);
+    source.complete();
+    expect(await joining).toBe("invite bundle not found or revoked");
+  } finally {
+    h.close();
+  }
+});
 
 it("joinByLink waits beyond ten seconds for remote signer approval using bounded relay request options", async () => {
   using time = new FakeTime();

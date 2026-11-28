@@ -59,7 +59,7 @@ export interface WriterDeliveryServiceOptions {
  */
 export class WriterDeliveryService {
   private readonly writerDeliveryReplays = new Map<string, Promise<void>>();
-  private readonly writerDeliveryReplayProofs = new Map<string, string>();
+  private readonly writerDeliveryReplayProofs = new Map<string, { scope: string; revision: number }>();
   private readonly removals: Subscription;
 
   /** @param options The live inputs and ports. */
@@ -167,22 +167,43 @@ export class WriterDeliveryService {
     const info: PlaneInfo = { type: "channel-access", channelId, epoch: branch.root_epoch, convKey: key.convKey };
     if (this.writerDeliveryReplays.size >= 32) return;
     const job = Promise.resolve().then(async () => {
-      const rows = await this.options.ingest.readAccessEvidence(info, key.pk, branch);
-      const proof = canonicalJson([
-        controlPairScope(branch),
-        active.epoch,
-        active.writer,
-        active.certifier,
-        mayPost,
-        manages,
-        rows.map(({ wrapId }) => wrapId).sort(),
-      ]);
-      if (this.writerDeliveryReplayProofs.get(channelId) === proof) return;
-      for (const { wrap } of rows) {
-        if (this.disposed || this.sealed || !sameMaterialCoordinate(branch, this.material)) return;
-        await this.options.ingest.applyChannelAccess(info, wrap);
+      let invalidated = false;
+      const removals = this.options.capabilities.removed$.subscribe((id) => {
+        if (id === channelId) invalidated = true;
+      });
+      try {
+        const scope = canonicalJson([
+          controlPairScope(branch),
+          active.epoch,
+          active.writer,
+          active.certifier,
+          mayPost,
+          manages,
+        ]);
+        const previous = this.writerDeliveryReplayProofs.get(channelId);
+        let revision: number | undefined;
+        const current = () =>
+          !invalidated && !this.disposed && !this.sealed && this.authorityPhase() === "live" &&
+          sameMaterialCoordinate(branch, this.material) && sameMaterialCoordinate(branch, this.state.material);
+        for await (const page of this.options.ingest.readAccessEvidence(info, key.pk, branch)) {
+          if (!current()) return;
+          // Strict storage cursors bind all pages to one revision. A changed partition replays every row,
+          // including earlier deliveries whose judgment may depend on later retained evidence.
+          revision = page.revision;
+          const unchanged = previous?.scope === scope && previous.revision === revision &&
+            this.writerDeliveryReplayProofs.get(channelId) === previous;
+          if (unchanged) continue;
+          for (const { wrap } of page.rows) {
+            if (!current()) return;
+            await this.options.ingest.applyChannelAccess(info, wrap);
+          }
+        }
+        // Only a completed, still-current replay can suppress work on a later pass.
+        if (current() && revision !== undefined) this.writerDeliveryReplayProofs.set(channelId, { scope, revision });
+      } finally {
+        // A removal invalidates even previously skipped pages; leave the next scheduled pass to replay them.
+        removals.unsubscribe();
       }
-      this.writerDeliveryReplayProofs.set(channelId, proof);
     }).catch((error) => {
       this.options.log("writer delivery replay failed: %O", error);
     }).then(() => undefined).finally(() => {

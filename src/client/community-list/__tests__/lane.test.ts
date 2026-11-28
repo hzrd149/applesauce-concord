@@ -69,7 +69,9 @@ const fragmentReads = (serve: () => Observable<NostrEvent>) => (filters: Filter[
 };
 
 /** A lane over real sync state; every resource is released by `teardown()`. */
-async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; gates?: SignerGates } = {}) {
+async function fixture(
+  options: { autoUnlock?: boolean; autoRepair?: boolean; gates?: SignerGates; readBufferBytes?: number } = {},
+) {
   const inner = new PrivateKeySigner(generateSecretKey());
   const pubkey = await inner.getPublicKey();
   const signer = gatedSigner(inner, options.gates ?? {});
@@ -144,6 +146,7 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
       log,
       signer,
       autoUnlock: options.autoUnlock ?? false,
+      readBufferBytes: options.readBufferBytes,
       autoRepair: options.autoRepair ?? false,
       pool: net.pool,
       eventStore,
@@ -288,6 +291,241 @@ describe("CommunityListLane (D-31)", () => {
       const recovered = await lane.read();
       expect(recovered.recorded).toBe(true);
       expect(f.sync.status.knowledge).toBe("partial"); // held and locked (autoUnlock is off)
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("receives evicted read versions and deduplicates overlapping read and store fragments", async () => {
+    const f = await fixture();
+    try {
+      const older = await f.fragment(0, [entry(1)], 1, 1_000);
+      const newer = await f.fragment(0, [entry(2)], 1, 2_000);
+      f.net.setRequest(fragmentReads(() => of(older, newer)));
+      const receive = spy(f.sync, "receive");
+      try {
+        expect((await f.lane().read()).recorded).toBe(true);
+        expect(f.eventStore.hasEvent(older.id)).toBe(false);
+        expect(f.eventStore.hasEvent(newer.id)).toBe(true);
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual([older.id, newer.id]);
+        expect(f.sync.status.knowledge).toBe("partial");
+        expect(f.published).toHaveLength(0);
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("processes versions during startup before relay completion without duplicate hydration", async () => {
+    const f = await fixture();
+    const arrivals = new Subject<NostrEvent>();
+    try {
+      const older = await f.fragment(0, [entry(1)], 1, 1_000);
+      const newer = await f.fragment(0, [entry(2)], 1, 2_000);
+      let requested = false;
+      f.net.setRequest(fragmentReads(() => {
+        requested = true;
+        return arrivals;
+      }));
+      const receive = spy(f.sync, "receive");
+      try {
+        const starting = f.lane().start();
+        await until(() => requested);
+        arrivals.next(older);
+        await until(() => f.sync.locked);
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual([older.id]);
+        expect(f.sync.status.knowledge).toBe("unknown");
+        arrivals.next(newer);
+        await until(() => receive.calls.length === 2);
+        expect(f.eventStore.hasEvent(older.id)).toBe(false);
+        arrivals.complete();
+        expect((await starting).recorded).toBe(true);
+        await settle();
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual([older.id, newer.id]);
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      arrivals.complete();
+      await f.teardown();
+    }
+  });
+
+  it("drains an in-flight receive before recording completion and releasing a queued save", async () => {
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey } });
+    try {
+      const event = await f.fragment(0, [entry(1)]);
+      f.net.setRequest(fragmentReads(() => of(event)));
+      const lane = f.lane();
+      let settled = false;
+      const reading = lane.read().then((result) => {
+        settled = true;
+        return result;
+      });
+      const parked = await getPublicKey.next();
+      const saving = lane.save();
+      await settle();
+      expect(settled).toBe(false);
+      expect(f.sync.status.knowledge).toBe("unknown");
+      expect(f.published).toHaveLength(0);
+      parked.release();
+      expect((await reading).recorded).toBe(true);
+      await saving;
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("fails closed on read-buffer exhaustion even when a relay completed", async () => {
+    const f = await fixture({ readBufferBytes: 1 });
+    try {
+      const event = await f.fragment(0, [entry(1)]);
+      f.net.setRequest(fragmentReads(() => of(event)));
+      const lane = f.lane();
+      const result = await lane.read();
+      expect(result.recorded).toBe(false);
+      expect((result.error as Error).message).toContain("buffer exhausted");
+      expect(f.sync.status.knowledge).toBe("unknown");
+      expect(f.eventStore.hasEvent(event.id)).toBe(true);
+      f.state.entries = [entry(2)];
+      await lane.save();
+      expect(f.published).toHaveLength(0);
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("keeps post-EOSE live hydration bounded while a read processor is parked", async () => {
+    let stalling = true;
+    const getPublicKey = new Gate<[], string>();
+    const budget = 8192;
+    const f = await fixture({ readBufferBytes: budget, gates: { getPublicKey, getPublicKeyWhen: () => stalling } });
+    try {
+      const events = await Promise.all(Array.from({ length: 40 }, (_, index) => f.fragment(index, [], 40)));
+      f.net.setRequest(fragmentReads(() => of(events[0])));
+      const receive = spy(f.sync, "receive");
+      try {
+        const starting = f.lane().start();
+        const parked = await getPublicKey.next();
+        await settle(); // the relay has completed; only the processor drain is pending
+        for (const event of events.slice(1)) f.eventStore.add(event);
+        expect(receive.calls).toHaveLength(1);
+        stalling = false;
+        parked.release();
+        const result = await starting;
+        expect(result.recorded).toBe(false);
+        expect((result.error as Error).message).toContain("buffer exhausted");
+        await settle();
+        const minimumBytes = Math.min(...events.map((event) => JSON.stringify(event).length * 2));
+        expect(receive.calls.length).toBeLessThanOrEqual(Math.floor(budget / minimumBytes));
+        expect(f.sync.status.knowledge).toBe("unknown");
+        expect(f.published).toHaveLength(0);
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("drains accepted live hydration after EOSE before recording, then hands later arrivals back to the lane", async () => {
+    let stalling = true;
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey, getPublicKeyWhen: () => stalling } });
+    try {
+      const events = await Promise.all([0, 1, 2].map((index) => f.fragment(index, [], 3)));
+      f.net.setRequest(fragmentReads(() => of(events[0])));
+      const receive = spy(f.sync, "receive");
+      try {
+        const starting = f.lane().start();
+        const parked = await getPublicKey.next();
+        await settle();
+        f.eventStore.add(events[1]);
+        stalling = false;
+        parked.release();
+        expect((await starting).recorded).toBe(true);
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual(events.slice(0, 2).map((event) => event.id));
+        f.eventStore.add(events[2]);
+        await until(() => receive.calls.length === 3);
+        expect(receive.calls[2].args[0].id).toBe(events[2].id);
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("retains a failed streaming receive for a later read and continues processing other arrivals", async () => {
+    let stalling = true;
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey, getPublicKeyWhen: () => stalling } });
+    try {
+      const events = await Promise.all([0, 1].map((index) => f.fragment(index, [entry(index + 1)], 2)));
+      f.net.setRequest(fragmentReads(() => of(...events)));
+      const lane = f.lane();
+      const reading = lane.read();
+      const parked = await getPublicKey.next();
+      stalling = false;
+      parked.fail(new Error("bunker reconnecting"));
+      expect((await reading).recorded).toBe(false);
+      expect(f.sync.unreceived.map((event) => event.id)).toEqual([events[0].id]);
+      expect(f.sync.locked).toBe(true); // the second arrival was received despite the first failure
+      expect(f.sync.status.knowledge).toBe("unknown");
+      f.eventStore.remove(events[0].id);
+      f.net.setRequest(fragmentReads(() => EMPTY));
+      expect((await lane.read()).recorded).toBe(true);
+      expect(f.sync.unreceived).toEqual([]);
+      expect(f.sync.status.knowledge).toBe("partial");
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("close cancels a read waiting for processor drain without starting more receives", async () => {
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey } });
+    try {
+      const events = await Promise.all([0, 1].map((index) => f.fragment(index, [entry(index + 1)], 2)));
+      f.net.setRequest(fragmentReads(() => of(...events)));
+      const lane = f.lane();
+      const reading = lane.read();
+      const parked = await getPublicKey.next();
+      lane.close();
+      expect((await reading).cancelled).toBe(true);
+      parked.release();
+      await settle();
+      expect(f.sync.status.knowledge).toBe("unknown");
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("retries a failed fragment absent from both the relay read and event store before recording", async () => {
+    let stalling = true;
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey, getPublicKeyWhen: () => stalling } });
+    try {
+      const event = await f.fragment(0, [entry(1)]);
+      const receiving = f.sync.receive(event, false);
+      const rejected = expect(receiving).rejects.toThrow("bunker reconnecting");
+      (await getPublicKey.next()).fail(new Error("bunker reconnecting"));
+      await rejected;
+      expect(f.sync.unreceived.map((event) => event.id)).toEqual([event.id]);
+      expect(f.eventStore.hasEvent(event.id)).toBe(false);
+      stalling = false;
+      const receive = spy(f.sync, "receive");
+      try {
+        expect((await f.lane().read()).recorded).toBe(true);
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual([event.id]);
+        expect(f.sync.unreceived).toEqual([]);
+        expect(f.sync.status.knowledge).toBe("partial");
+      } finally {
+        receive.restore();
+      }
     } finally {
       await f.teardown();
     }

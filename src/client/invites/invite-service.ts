@@ -1,4 +1,3 @@
-import { mapEventsToTimeline } from "applesauce-core";
 import { finalizeEvent, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import type { PublishOptions, RelayPool } from "applesauce-relay";
@@ -13,6 +12,7 @@ import {
   merge,
   NEVER,
   type Observable,
+  reduce,
   takeUntil,
   timer,
 } from "rxjs";
@@ -37,6 +37,7 @@ import type { Publisher } from "../runtime/publisher.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "./invite-manager.ts";
 import { reportUnacknowledgedPublish, requirePublishAck } from "../runtime/required-publish.ts";
 import { inviteAwarePublishError, InviteRevocationPublishError } from "./revocation.ts";
+import { newestAtCoordinate } from "./invite-coordinate.ts";
 
 interface InviteServiceOptions<S> {
   actor: string;
@@ -320,11 +321,14 @@ export class InviteService<S = never> {
             return false;
           }
         }),
-        mapEventsToTimeline(),
         // Keep valid arrivals even if a discovery relay stays silent.
         takeUntil(merge(timer(6_000), this.#o.disposed$ ?? NEVER)),
+        reduce((winners: NostrEvent[], event: NostrEvent) => {
+          const current = winners.find((winner) => winner.kind === event.kind);
+          const winner = newestAtCoordinate(current ? [current, event] : [event])!;
+          return [...winners.filter((candidate) => candidate.kind !== event.kind), winner];
+        }, []),
       ),
-      { defaultValue: [] as NostrEvent[] },
     ).catch(() => [] as NostrEvent[]);
     return inboxRelaysFrom(received);
   }

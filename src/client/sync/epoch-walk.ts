@@ -19,7 +19,7 @@ import {
   PERM,
   type Role,
 } from "../../types.ts";
-import { syncAuthorBatch } from "./sync-batch.ts";
+import { streamAuthorBatch } from "./sync-stream.ts";
 import { openSyncContext, type SyncContext } from "./sync.ts";
 import {
   claimDependencyAuthors,
@@ -102,11 +102,10 @@ async function walkEpoch(
   const needed = claimDependencyAuthors(epochMaterial, requests, attempt);
   if (needed.size && !ctx.signal.aborted) await readDependencyBatch(ctx, evidence, needed);
   const { state0, publicKeys } = refoldEpoch(ctx, evidence, epochMaterial, prior);
-  const channelDecoded = await readPublicChannels(ctx, evidence, epochMaterial, publicKeys);
+  const observed = await readPublicChannels(ctx, evidence, epochMaterial, publicKeys);
 
   // 4. Preserve the compatibility walk's membership fold.
-  const observed = new Map<string, number>();
-  for (const d of [...evidence.control, ...evidence.guestbook, ...channelDecoded, ...evidence.dissolved]) {
+  for (const d of [...evidence.control, ...evidence.guestbook, ...evidence.dissolved]) {
     if (d.ms > (observed.get(d.author) ?? 0)) observed.set(d.author, d.ms);
   }
   const rolesMap = new Map<string, Role>(state0.roles.map((r) => [r.role_id, r]));
@@ -130,54 +129,31 @@ async function readPublicChannels(
   evidence: EpochEvidence,
   epochMaterial: JoinMaterial,
   publicKeys: GroupKey[],
-): Promise<DecodedEvent[]> {
+): Promise<Map<string, number>> {
   const keys = evidence.keys;
-  const channelDecoded: DecodedEvent[] = [];
-  const channelBatch = await syncAuthorBatch(
-    ctx,
+  const observed = new Map<string, number>();
+  const channelBatch = await streamAuthorBatch(
+    {
+      ...ctx,
+      route: async (info, decoded, report, wrap) => {
+        const outcome = await evidence.emit(info, decoded, wrap);
+        if (outcome) report?.(outcome);
+        if (decoded.ms > (observed.get(decoded.author) ?? 0)) observed.set(decoded.author, decoded.ms);
+      },
+    },
     publicKeys.map((k) => k.pk),
     keys.planes,
-    epochMaterial.root_epoch,
   );
-  const channelFetched = channelBatch.events;
-  let channelDecodedCount = 0;
-  let channelDropped = channelBatch.dropped;
-  let channelSkipped = channelBatch.skipped; // never reached the decode boundary (see coreSkipped)
-  for (const ev of channelFetched) {
-    if (ctx.signal.aborted) break;
-    const info = keys.planes.get(ev.pubkey);
-    if (!info || info.type !== "channel") {
-      channelSkipped++;
-      continue;
-    }
-    const d = channelBatch.decode(ev, info);
-    if (!d) {
-      channelDropped++;
-      // The channel plane carries its OWN epoch (RESEARCH Pitfall 3) — report it
-      // rather than the root epoch, so this line correlates with the same wrap
-      // dropped by the live subscription (`community.ts`'s `onWrap`).
-      ctx.decodeLogger(
-        "dropped wrap=%s plane=%s epoch=%d",
-        ev.id.slice(0, 8),
-        info.type,
-        info.epoch ?? epochMaterial.root_epoch,
-      );
-      continue;
-    }
-    channelDecodedCount++;
-    channelDecoded.push(d);
-    await evidence.emit(info, d, ev);
-  }
   // D-05 litmus: always-on, even for zero fetched public-channel wraps.
   ctx.logger(
-    "public channels epoch=%d fetched=%d decoded=%d dropped=%d skipped=%d",
+    "public channels epoch=%d fetched=%d decoded=%d dropped=%d duplicate=%d",
     epochMaterial.root_epoch,
-    channelFetched.length + channelBatch.dropped + channelBatch.skipped,
-    channelDecodedCount,
-    channelDropped,
-    channelSkipped,
+    channelBatch.arrivals,
+    channelBatch.decoded,
+    channelBatch.rejected,
+    channelBatch.duplicate,
   );
-  return channelDecoded;
+  return observed;
 }
 
 /**
@@ -285,13 +261,7 @@ async function walkEpochs(
     // control/Guestbook heads into authority or follow their rekey addresses.
     const visited = new Set(epochs.flatMap((epoch) => [...epoch.keys.channels.values()].map((key) => key.pk)));
     const historical = [...tipKeys.planes].filter(([pk, info]) => info.type === "channel" && !visited.has(pk));
-    const batch = await syncAuthorBatch(ctx, historical.map(([pk]) => pk), tipKeys.planes, tipKeys.material.root_epoch);
-    for (const event of batch.events) {
-      if (poll()) break;
-      const info = tipKeys.planes.get(event.pubkey)!;
-      const decoded = batch.decode(event, info);
-      if (decoded) await ctx.route(info, decoded, undefined, event);
-    }
+    await streamAuthorBatch(ctx, historical.map(([pk]) => pk), tipKeys.planes);
   }
 
   return {

@@ -6,15 +6,23 @@ import { EMPTY } from "rxjs";
 import type { ChannelDelivery } from "@/helpers/channel-access.ts";
 import { createCommunity } from "@/helpers/community.ts";
 import { channelAccessGroupKey, channelRekeyGroupKey } from "@/helpers/crypto.ts";
+import { buildChannelRekey } from "@/helpers/keys.ts";
 import { logger } from "@/logger.ts";
 import { type CommunityState, type JoinMaterial, PERM } from "@/types.ts";
 import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
 import { valueStream } from "@/client/runtime/value-stream.ts";
-import { ChannelAccessIngest } from "@/client/channels/channel-access-ingest.ts";
+import { ChannelAccessIngest, type ChannelAccessIngestOptions } from "@/client/channels/channel-access-ingest.ts";
+import type { StoredEnvelope } from "@/client/storage/envelopes/database.ts";
+import type { ConcordEnvelopePartition } from "@/client/storage/envelopes/store.ts";
 import { ChannelAccessEvidence } from "@/client/channels/writer-snapshot.ts";
 import { WriterWork } from "@/client/channels/writer-work.ts";
 
 const publicId = "12".repeat(32);
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => resolve = done);
+  return { promise, resolve };
+}
 const privateId = "34".repeat(32);
 const neverExpected = (): never => {
   throw new Error("unexpected I/O");
@@ -78,7 +86,7 @@ describe("ChannelAccessIngest", () => {
     const view$ = valueStream(() => ({ state }), EMPTY);
     const runtime = { self: pubkey, lifecycle, material: material$, authority: { view$, hydrated: true } };
     const work = new WriterWork(runtime);
-    const ingest = new ChannelAccessIngest({
+    const options: ChannelAccessIngestOptions = {
       runtime,
       signer: nip44 ? signer : { getPublicKey: () => signer.getPublicKey(), signEvent: neverExpected },
       work,
@@ -91,14 +99,92 @@ describe("ChannelAccessIngest", () => {
       history: { retiredPublicRoots: () => [], historicalRoots: () => [] },
       accessPartition: neverExpected,
       log: logger,
-    });
+    };
+    const ingest = new ChannelAccessIngest(options);
     return {
       ingest,
       material,
       work,
       lifecycle,
+      options,
+      signer,
+      pubkey,
       replaceMaterial: (next: JoinMaterial) => current = next,
     };
+  }
+
+  it("pulls one Access page at a time and drops a page returned after the coordinate changes", async () => {
+    const f = await fixture();
+    const later = deferred();
+    const waiting = deferred();
+    let reads = 0;
+    f.options.accessPartition = () =>
+      Promise.resolve({
+        envelopes: async () => {
+          reads++;
+          if (reads === 2) {
+            waiting.resolve();
+            await later.promise;
+          }
+          return { rows: [], revision: 1, cursor: reads === 1 ? "next" : undefined };
+        },
+      } as unknown as ConcordEnvelopePartition);
+    const [address, info] = [...f.ingest.rolesV2Planes()][0];
+    const pages = f.ingest.readAccessEvidence(info, address, f.material);
+    expect((await pages.next()).done).toBe(false);
+    expect(reads).toBe(1);
+    const next = pages.next();
+    await waiting.promise;
+    f.replaceMaterial({ ...f.material, root_epoch: f.material.root_epoch + 1 });
+    later.resolve();
+    expect((await next).done).toBe(true);
+    expect(reads).toBe(2);
+  });
+
+  for (const finish of ["complete", "overflow", "revoked"] as const) {
+    it(`waits for complete bootstrap evidence before adopting (${finish})`, async () => {
+      const f = await fixture();
+      const built = await buildChannelRekey(
+        f.material,
+        { id: privateId, epoch: 1, key: f.material.community_root, name: "" },
+        f.signer,
+        { recipients: [f.pubkey], self: f.pubkey },
+      );
+      const later = deferred();
+      const waiting = deferred();
+      let reads = 0;
+      let adopted = 0;
+      f.options.channels.adoptDeliveredKey = () => {
+        adopted++;
+        return Promise.resolve();
+      };
+      f.options.accessPartition = () =>
+        Promise.resolve({
+          envelopes: async () => {
+            reads++;
+            if (reads === 2) {
+              waiting.resolve();
+              await later.promise;
+            }
+            return {
+              rows: reads === 1 ? built.rekeyWraps.map((wrap) => ({ wrap }) as StoredEnvelope) : [],
+              revision: 1,
+              cursor: reads === 1 || finish === "overflow" ? `page-${reads}` : undefined,
+            };
+          },
+        } as unknown as ConcordEnvelopePartition);
+      const [address, info] = [...f.ingest.rolesV2Planes()].find(([, info]) => info.type === "channel-bootstrap")!;
+      const replay = f.ingest.applyChannelBootstrap(info, address);
+      await waiting.promise;
+      expect(adopted).toBe(0);
+      if (finish === "revoked") f.options.channels.fenced = () => true;
+      later.resolve();
+      if (finish === "overflow") {
+        await expect(replay).rejects.toThrow("channel access evidence exceeds its bounded replay");
+        expect(reads).toBe(16);
+      } else await replay;
+      expect(adopted).toBe(finish === "complete" ? 1 : 0);
+    });
   }
 
   it("reads each channel's Access plane and a private channel's pending bootstrap plane, cached per coordinate", async () => {

@@ -6,7 +6,19 @@ import type { NostrEvent } from "applesauce-core/helpers/event";
 import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
 import type { DecodedEvent } from "../../types.ts";
 import { createSyncLoader } from "applesauce-loaders/loaders";
-import { filter, firstValueFrom, forkJoin, fromEvent, merge, of, Subject, takeUntil, tap, toArray } from "rxjs";
+import {
+  endWith,
+  filter,
+  firstValueFrom,
+  forkJoin,
+  fromEvent,
+  ignoreElements,
+  merge,
+  of,
+  Subject,
+  takeUntil,
+  tap,
+} from "rxjs";
 
 import { BACKFILL_KINDS } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
@@ -72,14 +84,13 @@ export async function syncAuthorBatch(
   scheduler?: SyncScheduler,
   options: SyncBatchOptions = {},
 ): Promise<SyncBatch> {
-  // Scoped to this batch and released with it, so it may hold every accepted wrap's decode.
-  const decode = createReceiveDecoder(Infinity);
+  // Snapshots retain their wires, but only recent decodes need to stay hot.
+  const decode = createReceiveDecoder();
   const batch: SyncBatch = { events: [], dropped: 0, skipped: 0, decode };
   if (authors.length === 0 || ctx.signal.aborted) return batch;
   const requested = new Set(authors);
   const { until } = options;
-  const arrived: NostrEvent[] = [];
-  const chatById = new Map<string, NostrEvent>();
+  const arrived = new Map<string, NostrEvent>();
   const satisfied$ = new Subject<void>();
   let satisfied = false;
   const accepts = (event: NostrEvent): boolean => {
@@ -103,12 +114,11 @@ export async function syncAuthorBatch(
           if (info?.type === "channel") {
             // The loader deduplicates its output by ID and marks provenance after
             // calling add. Its relay sightings must land on the same batch-local wire.
-            const previous = chatById.get(event.id);
+            const previous = arrived.get(event.id);
             if (previous) {
               for (const relay of getSeenRelays(event) ?? []) addSeenRelay(previous, relay);
               return previous;
             }
-            chatById.set(event.id, event);
             return event;
           }
           const canonical = addWrap(ctx.eventStore, event, info);
@@ -151,7 +161,7 @@ export async function syncAuthorBatch(
     const accepted$ = events$.pipe(
       filter(accepts),
       tap((event) => {
-        arrived.push(event);
+        arrived.set(event.id, event);
         if (!satisfied && until?.(event, decode)) {
           satisfied = true;
           satisfied$.next();
@@ -159,7 +169,7 @@ export async function syncAuthorBatch(
       }),
     );
     return firstValueFrom(
-      forkJoin({ events: accepted$.pipe(toArray()), status: status$ }).pipe(
+      forkJoin({ events: accepted$.pipe(ignoreElements(), endWith(undefined)), status: status$ }).pipe(
         takeUntil(merge(cancelled$, satisfied$)),
       ),
       { defaultValue: undefined },
@@ -168,7 +178,7 @@ export async function syncAuthorBatch(
   if (ctx.signal.aborted) return batch;
   if (satisfied) {
     // Settled by one-way evidence before every relay finished: keep what arrived, and say the read is incomplete.
-    batch.events = [...new Map(arrived.map((event) => [event.id, event])).values()];
+    batch.events = [...arrived.values()];
     batch.complete = false;
     return batch;
   }
@@ -189,11 +199,10 @@ export async function syncAuthorBatch(
   }
   // Negentropy transfers only missing wraps. Rebuild folds from the verified
   // local history too, including wraps retained during an earlier failed run.
-  const events = new Map(result.events.map((event) => [event.id, event]));
   const replay = authors.filter((author) => planes?.get(author)?.type !== "channel");
   for (const event of replay.length ? ctx.eventStore.getByFilters({ kinds: BACKFILL_KINDS, authors: replay }) : []) {
-    if (!events.has(event.id) && accepts(event)) events.set(event.id, event);
+    if (!arrived.has(event.id) && accepts(event)) arrived.set(event.id, event);
   }
-  batch.events = [...events.values()];
+  batch.events = [...arrived.values()];
   return batch;
 }

@@ -52,6 +52,7 @@ import type { CommunityListDocument } from "./community-list-document.ts";
 import { type DiagnosticsSink, ReportedDutyFailure } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyContext, type DutyScope } from "../runtime/lifecycle.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
+import { ProcessingLane } from "../sync/processing-lane.ts";
 
 /** The Community List document state a lane plans and publishes saves from. */
 export type CommunityListLaneDocument = Pick<
@@ -101,6 +102,8 @@ export interface CommunityListLaneOptions {
   signer: ISigner;
   /** Decrypt fragments as they are ingested. */
   autoUnlock: boolean;
+  /** Maximum queued read payload bytes; defaults to the shared ingestion budget. */
+  readBufferBytes?: number;
   /** Pool for reads and the live subscription. */
   pool: RelayPool;
   /** The shared store fragments are ingested from. */
@@ -182,6 +185,9 @@ export class CommunityListLane {
   private residueReported?: string;
   private readonly cancel = new Subject<void>();
   private readonly subscriptions: Subscription[] = [];
+  /** Store arrivals during a read share its bounded processor, rather than waiting behind the read's lane step. */
+  private readArrival?: (event: NostrEvent) => void;
+  private readProcessor?: ProcessingLane<NostrEvent>;
 
   /** Builds an open lane; nothing runs until {@link start} or a step is enqueued. */
   constructor(options: CommunityListLaneOptions) {
@@ -388,6 +394,7 @@ export class CommunityListLane {
   close(): void {
     if (this.isClosed) return;
     this.isClosed = true;
+    this.readProcessor?.cancel();
     this.ended();
     // Every task this lane queued refuses at its next assertCurrent, so the next lifecycle never waits behind a signer
     // prompt nobody answers (LIST-05).
@@ -527,7 +534,7 @@ export class CommunityListLane {
     return run;
   }
 
-  private readKind(kind: number) {
+  private readKind(kind: number, onEvent?: (event: NostrEvent) => void) {
     const { pool, eventStore, relays, pubkey, onAuthRequired } = this.options;
     return readUserList({
       pool,
@@ -537,6 +544,7 @@ export class CommunityListLane {
       kind,
       onAuthRequired: userAuthForSync(onAuthRequired),
       cancelled$: defer(() => (this.isClosed ? of(undefined) : this.cancel)),
+      onEvent,
     });
   }
 
@@ -547,6 +555,10 @@ export class CommunityListLane {
       if (this.known.has(event.id)) continue;
       this.known.add(event.id);
       queued = true;
+      if (this.readArrival) {
+        this.readArrival(event);
+        continue;
+      }
       this.hydrating++;
       void this.enqueue(async () => {
         try {
@@ -573,32 +585,65 @@ export class CommunityListLane {
     this.requestRead();
   }
 
-  /** Read kind 33302, then ingest everything served, retained as failed, or stored, before recording (D-29, CR-01). */
+  /** Receive read arrivals serially, then drain and ingest failed or stored fragments before recording (D-29, CR-01). */
   private async readStep(): Promise<CommunityListReadResult> {
     const { sync, eventStore, autoUnlock } = this.options;
     this.beginning = true;
     const token = sync.beginRead();
     this.beginning = false;
-    const outcome = await this.readKind(COMMUNITY_LIST_FRAGMENT_KIND);
-    if (this.isClosed || outcome.cancelled) return CANCELLED;
-    const events = new Map<string, NostrEvent>();
-    for (const event of [...outcome.events, ...sync.unreceived, ...eventStore.getTimeline(this.filter)]) {
-      events.set(event.id, event);
-    }
+    const received = new Set<string>();
     let ingested = true;
-    for (const event of events.values()) {
-      await sync.receive(event, false).then(() => void this.ingested.add(event.id), () => {
+    let processingError: unknown;
+    const processor = new ProcessingLane<NostrEvent>(
+      async (event) => {
+        if (this.isClosed) return;
+        await sync.receive(event, false);
+        if (!this.isClosed) this.ingested.add(event.id);
+      },
+      (error, event) => {
         ingested = false;
-        this.failing.add(event.id);
-      });
-      if (this.isClosed) return CANCELLED;
+        processingError ??= error;
+        if (!this.isClosed) this.failing.add(event.id);
+      },
+      this.options.readBufferBytes,
+    );
+    const arrival = (event: NostrEvent): void => {
+      if (this.isClosed || received.has(event.id)) return;
+      // UTF-16 storage estimate, including tags and wire fields; the processor releases each payload after receive.
+      if (processor.push(event, JSON.stringify(event).length * 2)) received.add(event.id);
+      else {
+        ingested = false;
+        processingError ??= new Error("Community List read processing buffer exhausted");
+      }
+    };
+    this.readArrival = arrival;
+    this.readProcessor = processor;
+    let outcome: Awaited<ReturnType<typeof readUserList>>;
+    try {
+      outcome = await this.readKind(COMMUNITY_LIST_FRAGMENT_KIND, arrival);
+      if (this.isClosed || outcome.cancelled) return CANCELLED;
+      // Failed receives may be absent from the store. Reconcile through the same bounded processor, keeping live
+      // hydration on it throughout the drain. No payload closures accumulate behind this read's own lane step.
+      for (const source of [sync.unreceived, eventStore.getTimeline(this.filter)]) {
+        for (const event of source) arrival(event);
+      }
+      do {
+        await processor.drain();
+        // A live arrival can run between the drain's resolution and this continuation.
+      } while (!processor.idle);
+    } finally {
+      // Atomic handoff: once idle, no await separates stopping bounded admission and restoring queued hydration.
+      this.readArrival = undefined;
+      this.readProcessor = undefined;
+      processor.cancel();
     }
+    if (this.isClosed || outcome.cancelled) return CANCELLED;
     let result: CommunityListReadResult;
     if (!outcome.complete) {
       const error = outcome.error ?? new Error("no relay completed the Community List read");
       result = { recorded: false, cancelled: false, superseded: false, error };
     } else if (!ingested || sync.unreceived.length) {
-      const error = new Error("Community List fragments could not be ingested");
+      const error = processingError ?? new Error("Community List fragments could not be ingested");
       result = { recorded: false, cancelled: false, superseded: false, error };
     } else if (!sync.markReadComplete(token)) {
       result = { recorded: false, cancelled: false, superseded: true };

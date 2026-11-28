@@ -86,6 +86,10 @@
 
 ### Fixed
 
+- `syncEpoch()` and `syncEpochs()` route channel messages incrementally instead of collecting an entire channel read,
+  and invite lookups retain only the newest authenticated editions.
+- Community List reads process fragments as they arrive, and private-channel capability recovery replays stored
+  deliveries page by page instead of retaining the full read.
 - Community live ingestion buffers message bursts in memory with separate authority, current and history processing
   capacity, and private-channel recovery no longer repeatedly restarts during sustained overload.
 

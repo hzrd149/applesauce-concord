@@ -773,16 +773,21 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
   it("a read whose fragments fail to ingest stays incomplete and never publishes frags: 1 (CR-02)", async () => {
     const { signer, events, storage } = await vault();
     const net = fakeRelayPool({ events });
-    // A reconnecting remote signer: getPublicKey fails for both ingests and both hydrations of the read's fragments.
-    let armed = false, failures = 0;
+    // A reconnecting remote signer stays unavailable through the initial read, independent of duplicate ingest count.
+    let armed = false, recovering = false, failures = 0;
     net.setRequest((filters) => {
       if (!filters.some((f) => f.kinds?.includes(COMMUNITY_LIST_FRAGMENT_KIND))) return EMPTY;
       armed = true;
       return from(events);
     });
     const flaky = Object.assign(Object.create(signer), {
-      getPublicKey: () =>
-        armed && failures++ < 4 ? Promise.reject(new Error("bunker reconnecting")) : signer.getPublicKey(),
+      getPublicKey: () => {
+        if (armed && !recovering) {
+          failures++;
+          return Promise.reject(new Error("bunker reconnecting"));
+        }
+        return signer.getPublicKey();
+      },
     }) as PrivateKeySigner;
     const clock = new ManualClock();
     const h = harness();
@@ -801,6 +806,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       expect(diagnostics.some((d) => d.stage === "community-list-read")).toBe(true);
       expect(internals.document.duties.pending).toBe(1); // the read is retried, not settled
 
+      recovering = true;
       await advance(internals, clock, 6_000);
       sub.unsubscribe();
       expect(seen).not.toContain("confirmed-empty");
@@ -839,10 +845,15 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
     // Another device's repack staging copy: newer, and declaring a larger count over both memberships.
     const d1 = await fragment(signer, 1, { frags: 2, entries: entriesOf([material, b]), tombstones: [] }, old + 10);
     const net = fakeRelayPool({ events: [d0] });
-    let armed = false, failures = 0;
+    let armed = false, recovering = false, failures = 0;
     const flaky = Object.assign(Object.create(signer), {
-      getPublicKey: () =>
-        armed && failures++ < 3 ? Promise.reject(new Error("bunker reconnecting")) : signer.getPublicKey(),
+      getPublicKey: () => {
+        if (armed && !recovering) {
+          failures++;
+          return Promise.reject(new Error("bunker reconnecting"));
+        }
+        return signer.getPublicKey();
+      },
     }) as PrivateKeySigner;
     const clock = new ManualClock();
     const h = harness();
@@ -875,6 +886,7 @@ describe("Community List pending-write retry (LIST-01, D-15, D-24, D-26)", () =>
       expect((await statusOf(client)).knowledge).toBe("unknown"); // fragments held from lifecycle 1 are not evidence
       expect(internals.document.duties.pending).toBe(1);
 
+      recovering = true;
       await advance(internals, clock, 6_000);
       await client.unlockCommunityListFragments();
       await settleFlush();

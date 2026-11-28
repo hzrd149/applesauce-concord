@@ -37,6 +37,9 @@ root costs nothing at runtime.
 
 ## Build a rumor by hand
 
+For custom synchronization, `syncEpoch()` and `syncEpochs()` deliver channel messages to your route as they arrive,
+while their promises still wait for the finite walk to finish. `syncAuthors()` returns a collected snapshot.
+
 The client does this for you. If you work below it, the flow is factory, then operation, then wrap, then publish:
 
 ```ts

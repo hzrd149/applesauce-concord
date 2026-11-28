@@ -21,8 +21,8 @@ import { CommunityListLane, laneRoutedSync, unlockStoredFragments } from "./comm
 import { CommunityMotions, heldJoinAttribution } from "./community-list/community-motions.ts";
 import { MembershipTransactions } from "./community-list/membership-transactions.ts";
 import { assertBundleMatchesHeld, authenticateCommunityRoot } from "./invites/root-authentication.ts";
-import { BehaviorSubject, filter, lastValueFrom, map, type Observable, of, switchMap } from "rxjs";
-import { type Debugger, EventStore, mapEventsToTimeline } from "applesauce-core";
+import { BehaviorSubject, filter, lastValueFrom, map, type Observable, of, reduce, switchMap } from "rxjs";
+import { type Debugger, EventStore } from "applesauce-core";
 import { castUser, type User } from "applesauce-core/casts";
 import { isEvent, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
@@ -765,18 +765,14 @@ export class ConcordClient {
     // material relays (protocol state). `requestRelays` is a separate local that only widens
     // the bundle FETCH to the merged transport set; never substitute it for `relays` above.
     const requestRelays = this.transport(relays);
-    // Collect the whole timeline once the request completes (EOSE), NOT the first
-    // emission: `mapEventsToTimeline` seeds an immediate `[]` (via
-    // `withImmediateValueOrDefault`) so the pipe never completes empty, which means
-    // `firstValueFrom` would resolve with that synchronous `[]` before any relay
-    // replies — the invite bundle would never be fetched. `lastValueFrom` waits for
-    // completion and yields the fully-accumulated timeline.
+    // Retain only the current winner, but wait for request completion before using
+    // it: a later authenticated edition may revoke an earlier live bundle.
     // CORD-05 §2: relays index an empty `d` inconsistently, so filter by kind and
     // author only; `isAtCoordinate` below checks the empty `d` itself.
     // D-16/D-17: we hold no key for the link signer at this moment — fetching the
     // bundle IS how we'd learn it — so the only identity that can satisfy a gating
     // bootstrap relay here is the user's own.
-    const events = await lastValueFrom(
+    const winner = await lastValueFrom(
       this.pool
         .request(requestRelays, [{ kinds: [INVITE_BUNDLE_KIND], authors: [parsed.linkSigner] }], {
           waitForAuth: true,
@@ -802,17 +798,19 @@ export class ConcordClient {
             return undefined;
           }),
           filter((event): event is NostrEvent => event !== undefined),
-          mapEventsToTimeline(),
+          reduce(
+            (winner: NostrEvent | undefined, event: NostrEvent) =>
+              newestAtCoordinate(winner ? [winner, event] : [event]),
+            undefined,
+          ),
         ),
-      { defaultValue: [] as NostrEvent[] },
-    ).catch(() => [] as NostrEvent[]);
+    ).catch(() => undefined);
 
     // INVITE-01/D-01/D-03: collapse the FULL relay union (all editions, tombstone
     // included) to the single newest-at-coordinate winner FIRST, then evaluate
     // revocation on that single winner — filtering revoked editions out before
     // sorting would let a lagging relay's stale live bundle win (CORD-05 §2).
-    // Only authenticated, coordinate-checked editions reached the timeline above.
-    const winner = newestAtCoordinate(events);
+    // Only authenticated, coordinate-checked editions reached the reducer above.
     if (!winner || isInviteBundleRevoked(winner)) throw new Error("invite bundle not found or revoked");
 
     // Bound and self-certify the attacker-crafted bundle (CORD-05 §1).

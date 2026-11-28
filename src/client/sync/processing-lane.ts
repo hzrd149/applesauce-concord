@@ -1,4 +1,18 @@
-import { BehaviorSubject, defer, filter, firstValueFrom, mergeMap, Subject } from "rxjs";
+import { BehaviorSubject, filter, firstValueFrom, mergeMap, Observable, Subject, type Subscription } from "rxjs";
+
+/** Detach the observer on unsubscribe: a hung promise must not retain mergeMap's subscriber and buffered payloads. */
+function processingTask(run: () => Promise<void>): Observable<void> {
+  return new Observable((subscriber) => {
+    let observer: typeof subscriber | undefined = subscriber;
+    Promise.resolve().then(run).then(
+      () => observer?.complete(),
+      (error) => observer?.error(error),
+    );
+    return () => {
+      observer = undefined;
+    };
+  });
+}
 
 /** A generous memory budget, independent of the number of active processors. */
 export const INGESTION_BUFFER_BYTES: number = 64 * 1024 * 1024;
@@ -9,6 +23,8 @@ export class ProcessingLane<T> {
   private readonly pending = new BehaviorSubject(0);
   private bytes = 0;
   private closed = false;
+  private cancelled = false;
+  private readonly subscription: Subscription;
 
   /** Errors are isolated per item; completing the input drains accepted work. */
   constructor(
@@ -20,20 +36,24 @@ export class ProcessingLane<T> {
     if (!Number.isSafeInteger(concurrency) || concurrency < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1) {
       throw new RangeError("Processing limits must be positive safe integers");
     }
-    this.input.pipe(
+    this.subscription = this.input.pipe(
       mergeMap(({ value, bytes }) =>
-        defer(async () => {
+        processingTask(async () => {
           // Keep producer callbacks cheap and allow cancellation before processing starts.
           await Promise.resolve();
+          if (this.cancelled) return;
           try {
             await process(value);
           } catch (error) {
+            if (this.cancelled) return;
             try {
               failed(error, value);
             } catch { /* A diagnostic observer cannot terminate the processor. */ }
           } finally {
-            this.bytes -= bytes;
-            this.pending.next(this.pending.value - 1);
+            if (!this.cancelled) {
+              this.bytes -= bytes;
+              this.pending.next(this.pending.value - 1);
+            }
           }
         }), concurrency),
     ).subscribe();
@@ -52,6 +72,21 @@ export class ProcessingLane<T> {
   close(): void {
     this.closed = true;
     this.input.complete();
+  }
+
+  /** Discard queued work and release drain waiters immediately; already-running promises cannot be interrupted. */
+  cancel(): void {
+    if (this.cancelled) return;
+    this.cancelled = this.closed = true;
+    this.subscription.unsubscribe();
+    this.input.complete();
+    this.bytes = 0;
+    this.pending.next(0);
+  }
+
+  /** Whether no admitted work remains; check after awaiting drain before an atomic producer handoff. */
+  get idle(): boolean {
+    return this.pending.value === 0;
   }
 
   /** Wait for queued and already-running work, including per-item error handling. */
