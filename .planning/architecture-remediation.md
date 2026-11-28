@@ -103,6 +103,10 @@ published.
 
 ## Round 3 backlog
 
+Ingestion findings C9 and C16 are complete in `2144e4d` and removed from this backlog: independent buffered
+authority/current/history lanes prevent silent busy-processor drops, and private-writer recovery waits for its
+coalesced reread. Verification passed 892 tests (1,977 steps), type checking, lint, formatting, and the docs build.
+
 Findings from the fresh four-reviewer review at b222841. Line numbers were valid at b222841 and may drift. Recommended
 order: all correctness items first (each with a failing test before the fix), then the organisation items with the
 `community.ts` extractions first.
@@ -111,14 +115,12 @@ order: all correctness items first (each with a failing test before the fix), th
 
 | ID | Finding | Suggested fix |
 |---|---|---|
-| C9 | `community.ts` ~2627-2633: `route()` at 256 in-flight writes only calls `report?.("unclassified")` and returns; `LiveReceive` passes no `report` (~749), so `sync/live-receive.ts` ~256-260 marks the wrap done. Live arrivals are dropped with no gap and no replay. The cap is reachable (scheduler 4 lanes x 64 pending plus live lanes). | Return a distinct "closed/overloaded" result so `LiveReceive` reports a data gap and the wrap stays replayable. |
 | C10 | `storage/envelopes/store.ts` ~100-108: when the database `changes$` errors, only `views.fail()` runs; the store's `changes` never errors, and later refreshes or new views return to `ready` with no invalidations (`view-cache.ts` ~475-481, ~543). | A failed flag that errors `changes$`, keeps hydration at `error` and refuses new views. |
 | C11 | Plaintext drafts survive leaving a community or losing a channel: no drafts cleanup surface (`storage/cleanup-coordinator.ts` ~37), `ConcordDraftStore` has no scope drop (`storage/drafts/types.ts` ~37-44); draft keys are built outside `keys.ts` with raw ids (`storage/drafts/key-value.ts` ~35, ~166-170). | Scope `drop` on the draft store, a drafts cleanup surface, hashed keys in `storage/key-value/keys.ts`. |
 | C12 | `community.ts` ~761 builds its own `createAccountCleanup` when `host.cleanup` is missing; two standalone engines for one account can overwrite the cleanup journal (no compare-and-swap, `cleanup-coordinator.ts` ~243, ~530-545) and lose erasure intents. | Require an injected coordinator, or share one per (storage, account). |
 | C13 | `community.ts` ~2036: `dispose()` never closes the envelope database (only `drain()` ~2126 does); a standalone engine disposed without draining keeps IndexedDB open. | Teardown step closing the database after accepted mutations settle. |
 | C14 | `channels/private-channel.ts` ~308-312: `error$`, `historyError$`, `historySyncing$` are public writable `BehaviorSubject`s on the exported `ConcordPrivateChannel`; `historyError$` (~1214) is never cleared by a later successful run (`walk()` ~923 clears only `error$`). | Private subjects exposed via `asValueStream`; clear `historyError$` when a history run starts. Breaking for 0.2.0 consumers if those existed then: check, CHANGELOG. |
 | C15 | `channels/channel-take-back-worker.ts` ~115-123, ~241: a same-revision `refresh()` marks a running job dirty without aborting; the old run then sets `clean[key]`, so `pending()` is false while a re-run is owed. | Refresh sequence number; only set `clean` if no refresh arrived after the run started. |
-| C16 | `channels/private/writer-queue.ts` ~56-63 with `writer-transport.ts` ~66-71, ~105: under sustained overflow each `resync()` aborts and restarts the relay re-read, which may never complete. | Keep the gap until the resync batch settles, or mark it dirty instead of restarting. |
 | C17 | `storage/key-value/writer-backstop-attempts.ts` ~26-29, ~126: module-global `erasures` and `lanes` maps are never pruned and are shared across storage instances. | Per-storage state (WeakMap keyed by storage); prune idle entries. |
 
 Unreviewed by the correctness pass (cover in round 3 review): `membership-transactions.ts` beyond
