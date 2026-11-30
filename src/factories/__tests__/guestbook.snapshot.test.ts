@@ -1,7 +1,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { buildSnapshotFactories, SnapshotFactory } from "../guestbook.ts";
+import { buildSnapshotFactories, SnapshotFactory } from "@/factories/guestbook.ts";
 
 describe("SnapshotFactory", () => {
   it("buildSnapshotFactories chunks members and shares the snapshot id", async () => {

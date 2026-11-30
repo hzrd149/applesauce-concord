@@ -1,3 +1,4 @@
+import { compareCategoryOrder } from "./channel-order.ts";
 import type { EditionWire } from "./edition-wire.ts";
 
 const HEX32 = /^[0-9a-f]{64}$/i;
@@ -90,28 +91,8 @@ export function selectCategoryHead<T extends CategoryEdition>(
   return tombstone ?? head;
 }
 
-function compareBytes(a: Uint8Array, b: Uint8Array): number {
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
-  }
-  return a.length - b.length;
-}
-
-function compareText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function compareCategoryOrder(a: CategoryDocument, b: CategoryDocument): number {
-  if (a.position !== b.position) {
-    if (a.position === undefined) return 1;
-    if (b.position === undefined) return -1;
-    return compareText(a.position, b.position);
-  }
-  return compareBytes(encoder.encode(a.name ?? ""), encoder.encode(b.name ?? "")) || compareText(a.id, b.id);
-}
-
 /** CORD-03 §4: cap live Categories by ID first, then return them in sidebar order. No ACL state is changed. */
 export function projectCategories(categories: Iterable<CategoryDocument>): CategoryDocument[] {
   return Array.from(categories).filter((category) => !category.deleted)
-    .sort((a, b) => compareText(a.id, b.id)).slice(0, 100).sort(compareCategoryOrder);
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, 100).sort(compareCategoryOrder);
 }

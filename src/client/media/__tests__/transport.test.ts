@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
-import { createFetchMediaTransport } from "../transport.ts";
+import { createFetchMediaTransport } from "@/client/media/transport.ts";
 
 describe("explicit fetch media transport", () => {
   it("denies unsafe destinations without fetching, even when configured", async () => {

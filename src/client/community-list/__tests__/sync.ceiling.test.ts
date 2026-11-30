@@ -2,9 +2,9 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { COMMUNITY_LIST_EVENT_MAX_BYTES, ConcordCommunityListSync } from "../sync.ts";
-import { type CommunityListFragment, encodeCommunityListFragment } from "../../../helpers/community-list-wire.ts";
-import type { CommunityListCommunity } from "../../../types.ts";
+import { COMMUNITY_LIST_EVENT_MAX_BYTES, ConcordCommunityListSync } from "@/client/community-list/sync.ts";
+import { type CommunityListFragment, encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import type { CommunityListCommunity } from "@/types.ts";
 
 // CORD-02 §8: the fully encoded event, after encryption and signing, never exceeds 65,536 bytes; a client starts a new
 // fragment instead of exceeding it or shedding unknown fields; and a write that strictly shrinks an oversized fragment is

@@ -4,7 +4,7 @@ This page explains the mental model behind Concord: how a community is keyed, wh
 every member reaches the same state without a server. Read it once; the other guides assume this vocabulary.
 
 **Protocol version:** the [Concord specifications](https://github.com/concord-protocol/concord) CORD-01 to CORD-08 at
-commit `f84d555`, with CORD-07 (audio and video) limited to key and transport primitives.
+commit `7e4eb23`, with CORD-07 (audio and video) limited to key and transport primitives.
 
 ## Identity and membership
 
@@ -57,8 +57,9 @@ A community is split into several of these streams, called planes:
   own random key that only invited members hold.
 - **Dissolved**: an address derived from the community ID alone, where the owner can publish a final tombstone.
 
-`ConcordCommunity` keeps a rumor store per plane (`controlStore`, `guestbookStore`, `channelStore(id)`) and derives
-observables from them (`metadata$`, `channels$`, `roles$`, `members$`). See [The client](./client).
+`ConcordCommunity` stores authenticated envelopes in an account-scoped database, with separate partitions for public and
+private chat. It exposes derived observables such as `metadata$`, `channels$`, `roles$` and `members$`, not writable
+stores. See [The client](./client).
 
 ## Epochs, rekeys and Refoundings
 
@@ -68,10 +69,16 @@ An epoch is a counter on a key. It goes up only when someone is removed:
 - A **Refounding** replaces the community root, which moves control, guestbook and every public channel to new
   addresses. It needs `BAN`. The current control state is copied into the new epoch.
 
-New keys are delivered as encrypted per-member blobs. A member is removed only when a complete, authorized rotation
-contains no blob for them. The client starts from accepted current keys and can backfill history under earlier keys it
-still holds. When a stream has a verified retirement time, messages dated at or before that second stay readable; later
-messages on the retired stream are not accepted. See [Administration](./admin) for how to rotate keys.
+New keys are delivered as encrypted per-member blobs. One verified owner delivery can unlock the new root without
+waiting for other delivery chunks. A member is removed only when a complete, authorized rotation contains no blob for
+them. The client starts from accepted current keys and can backfill history under earlier keys it still holds. When a
+stream has a verified retirement time, messages dated at or before that second stay readable; later messages on the
+retired stream are not accepted. See [Administration](./admin) for how to rotate keys.
+
+The Community List keeps two anchors: `seed`, the earliest membership snapshot held, and `current`, the latest. Current
+reads start immediately while optional recovery follows verified rotations from the seed and caches recovered keys
+locally. History can contain disconnected readable segments: exclusion from one epoch does not prevent using a later
+reinvitation, and that reinvitation does not grant the missing epoch's keys.
 
 ## Editions and folds
 
@@ -88,6 +95,10 @@ state = fold(editions)   // per entity: highest valid version wins, never downgr
 
 The client exposes the folded result as `community.state$`. Pure folds such as `foldControl` and `foldMembers` are in
 the `/helpers` entrypoint.
+
+State updates as its supporting editions arrive: a staff edit can become applicable when its role and grant arrive
+later. After Roles v2 activation, legacy role editions remain chain history; their migrated Roles v2 editions supply
+current authority.
 
 ## Roles, permissions and rank
 

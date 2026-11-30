@@ -2,7 +2,7 @@ import type { MediaAttachment } from "../../helpers/imeta.ts";
 import { mediaCacheKey, normalizeBlobPointer, normalizeMediaAttachment } from "../../helpers/media.ts";
 import type { BlobPointer } from "../../types.ts";
 import type { ConcordMediaPartition } from "../storage/media/store.ts";
-import type { ConcordMediaResolver } from "./resolver.ts";
+import { type ConcordMediaResolver, MediaInFlight, mediaLoadBounds } from "./resolver.ts";
 import type { ConcordMediaLoadOptions, ConcordMediaResult } from "./types.ts";
 
 /** Explicit encrypted attachment reads on an existing channel handle. */
@@ -22,7 +22,7 @@ export function channelMedia(
   resolver: ConcordMediaResolver,
   access: () => { partition: ConcordMediaPartition; token: unknown; signal?: AbortSignal } | undefined,
 ): ConcordChannelMedia {
-  const inFlight = new Map<string, { token: unknown; promise: Promise<ConcordMediaResult> }>();
+  const inFlight = new MediaInFlight<ConcordMediaResult>();
   return {
     async load(attachment, options) {
       const before = access();
@@ -37,14 +37,8 @@ export function channelMedia(
       } catch {
         return { status: "unavailable", reason: "invalid-descriptor" };
       }
-      const key = JSON.stringify([
-        before.partition,
-        mediaCacheKey(descriptor),
-        options?.maxBytes ?? 32 * 1024 * 1024,
-        options?.timeoutMs ?? 30_000,
-      ]);
-      const existing = options?.signal ? undefined : inFlight.get(key);
-      if (existing && existing.token === before.token) return existing.promise;
+      const { maxBytes, timeoutMs } = mediaLoadBounds(options);
+      const key = JSON.stringify([before.partition, mediaCacheKey(descriptor), maxBytes, timeoutMs]);
       const load = async (): Promise<ConcordMediaResult> => {
         const signal = before.signal && options?.signal
           ? AbortSignal.any([before.signal, options.signal])
@@ -58,14 +52,7 @@ export function channelMedia(
         }
         return result;
       };
-      if (options?.signal) return load();
-      const record = { token: before.token, promise: load() };
-      inFlight.set(key, record);
-      try {
-        return await record.promise;
-      } finally {
-        if (inFlight.get(key) === record) inFlight.delete(key);
-      }
+      return options?.signal ? load() : inFlight.share(key, before.token, load);
     },
   };
 }

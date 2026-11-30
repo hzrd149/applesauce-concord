@@ -1,8 +1,13 @@
+import { type Observable, Subject } from "rxjs";
+import { type HistoryCheckpoints, historyReadScope, unobservedHistoryBatch } from "./history-checkpoints.ts";
+import { relaySet } from "applesauce-core/helpers/relays";
+
 import type { PlaneInfo } from "../../helpers/keys.ts";
-import type { SyncScheduler } from "./scheduler.ts";
 import {
   streamAuthorBatch,
+  streamAuthorIngress,
   type StreamBatch,
+  type StreamRouteOutcome,
   type StreamSyncContext,
   SyncIngressOverflow,
   SyncStreamError,
@@ -11,12 +16,17 @@ import {
 /** Per-author finite reconciliation coverage; undefined means no batch was obtained. */
 export type DataSyncCoverage = (author: string, batch: StreamBatch | undefined, error?: unknown) => void;
 
+/** A partial copy of one author's finite coverage while its read is still running. */
+export interface DataSyncProgress {
+  author: string;
+  batch: StreamBatch;
+}
+
 interface DataJob {
   author: string;
   info: PlaneInfo;
   priority: "current" | "history";
   controller: AbortController;
-  admission: Promise<void>;
   result: Promise<void>;
   rebased: boolean;
 }
@@ -33,19 +43,59 @@ function coordinate(author: string, info: PlaneInfo): string {
     info.channelId,
     info.epoch,
     info.retiredAt,
+    info.beforeMs,
+    info.writerEpoch,
+    info.readAddress,
     info.communityId,
     info.owner,
     Array.from(info.convKey),
   ]);
 }
 
+/** Keep source progress visible without claiming that a completed source covers its pending peers. */
+function combined(batches: Iterable<StreamBatch>, expected: readonly string[]): StreamBatch {
+  const values = [...batches];
+  if (expected.length === 1 && values.length === 1) return values[0];
+  const counters = [
+    "arrivals",
+    "decoded",
+    "rejected",
+    "duplicate",
+    "retained",
+    "confirmedRetained",
+    "routeRejected",
+    "unclassified",
+    "persistenceFailed",
+  ] as const;
+  const result: StreamBatch = {
+    arrivals: 0,
+    decoded: 0,
+    rejected: 0,
+    duplicate: 0,
+    retained: 0,
+    confirmedRetained: 0,
+    routeRejected: 0,
+    unclassified: 0,
+    persistenceFailed: 0,
+    cancelled: values.some((batch) => batch.cancelled),
+    relays: Object.assign(
+      Object.fromEntries(expected.map((relay) => [relay, { relay, state: "pending", count: 0 }])),
+      ...values.map((batch) => batch.relays),
+    ),
+    complete: expected.length > 0 && values.length === expected.length && values.every((batch) => batch.complete),
+  };
+  for (const batch of values) for (const counter of counters) result[counter] += batch[counter];
+  return result;
+}
+
 /**
  * Internal finite data jobs, not an authority walker or live subscription.
  *
- * Each enqueue loop awaits scheduler admission, not transport completion, before issuing
- * its next author. At most 256 outstanding descriptors (and thus producing loops or
- * admission waiters) are retained. The shared scheduler bounds admitted/running jobs.
- * History producers cannot block current producers from reaching that scheduler.
+ * At most 256 outstanding descriptors are retained per owner. Each descriptor starts its
+ * relay reads independently; another source's transport or persistence cannot hold admission.
+ * Completed source promises are released; retained per-relay results contain only counters/status,
+ * never event history. Ingress count and byte budgets apply per stream, not globally:
+ * aggregate pending work scales with active descriptors and their relay sets.
  * Waiting calls still retain their inputs: the manager should bound enqueue calls per
  * accepted epoch and supply authors in newest-first order. In particular, callers
  * must select public channels explicitly; epoch equality cannot identify private channels.
@@ -62,17 +112,26 @@ export class DataSync {
   private readonly completed = new Set<string>();
   private outstanding = 0;
   private latestCurrent: ReadonlySet<string> | undefined;
+  private readonly progress = new Subject<DataSyncProgress>();
 
-  /** Inject the shared budget, fresh transport context, coverage observer and descriptor guard. */
+  /** In-progress coverage of each running read, without waiting for other relay sources. */
+  readonly progress$: Observable<DataSyncProgress> = this.progress.asObservable();
+
+  /** Inject fresh transport context, coverage observer and descriptor guard. */
   constructor(
-    private readonly scheduler: SyncScheduler,
     private readonly context: () => StreamSyncContext,
     private readonly onCoverage: DataSyncCoverage,
     private readonly isCurrent: (author: string, info: PlaneInfo) => boolean = () => true,
+    private readonly history?: (info: PlaneInfo) => HistoryCheckpoints | undefined,
   ) {}
 
+  /** Permit explicit history retries to bypass process-local successful-read deduplication. */
+  retryHistory(): void {
+    this.completed.clear();
+  }
+
   /**
-   * Issue authors in supplied order, awaiting each admission but not each completion.
+   * Start authors in supplied order without waiting for another author's completion.
    * Deduplicates concurrent and recently completed exact descriptors. Failures reject
    * after reporting their partial batch; later authors are still attempted.
    */
@@ -137,7 +196,7 @@ export class DataSync {
     }
   }
 
-  /** Terminal cancellation; does not dispose the shared scheduler. */
+  /** Terminal cancellation; all accepted writes remain tracked until they settle. */
   cancel(): void {
     this.controller.abort(cancelled());
   }
@@ -178,10 +237,22 @@ export class DataSync {
               ? "history"
               : priority;
             const controller = new AbortController();
-            let admit!: () => void;
-            const admission = new Promise<void>((resolve) => admit = resolve);
-            const result = this.run(author, info, effectivePriority, controller, admit);
-            job = { author, info, priority: effectivePriority, controller, admission, result, rebased: false };
+            const history = effectivePriority === "history" ? this.history?.(info) : undefined;
+            const parent = AbortSignal.any([this.controller.signal, controller.signal, this.context().signal]);
+            const result = (history
+              ? history.run(`data:${historyReadScope(author, info)}`, parent, (signal) => {
+                const readController = new AbortController();
+                const cancel = () => readController.abort(signal.reason);
+                signal.addEventListener("abort", cancel, { once: true });
+                if (signal.aborted) cancel();
+                return this.run(author, info, readController).finally(() =>
+                  signal.removeEventListener("abort", cancel)
+                );
+              })
+              : this.run(author, info, controller)).then((batch) => {
+                if (!batch) this.onCoverage(author, unobservedHistoryBatch());
+              });
+            job = { author, info, priority: effectivePriority, controller, result, rebased: false };
             this.jobs.set(key, job);
             void result.then(
               () => {
@@ -193,13 +264,12 @@ export class DataSync {
             );
           }
           results.push(job.result);
-          await job.admission;
         } catch (error) {
           errors.push(error);
         }
       }
     } finally {
-      // Includes admitted routes even if cancellation interrupted later admission.
+      // Includes accepted routes even if cancellation interrupted later descriptors.
       for (const result of await Promise.allSettled(results)) {
         if (result.status === "rejected") errors.push(result.reason);
       }
@@ -210,81 +280,141 @@ export class DataSync {
   private async run(
     author: string,
     info: PlaneInfo,
-    priority: "current" | "history",
     controller: AbortController,
-    admit: () => void,
-  ): Promise<void> {
+  ): Promise<StreamBatch> {
     let reported = false;
     const cancel = () => controller.abort(cancelled());
     const signal = this.controller.signal;
     signal.addEventListener("abort", cancel, { once: true });
-    let cleanup: (() => void) | undefined;
+    let transport: AbortSignal | undefined;
     try {
       this.check(author, info);
       const base = this.context();
-      cleanup = base.onCancel?.(cancel);
-      for (let attempt = 0;; attempt++) {
-        reported = false;
-        this.check(author, info);
-        controller.signal.throwIfAborted();
-        const admitted = await this.scheduler.schedule(priority, async (jobSignal) => {
-          this.check(author, info);
-          jobSignal.throwIfAborted();
-          const ctx: StreamSyncContext = {
-            ...base,
-            alive: () =>
-              !jobSignal.aborted && !controller.signal.aborted &&
-              base.alive?.() !== false,
-            onCancel: (listener) => {
-              const stop = () => listener();
-              jobSignal.addEventListener("abort", stop, { once: true });
-              if (jobSignal.aborted) stop();
-              return () => jobSignal.removeEventListener("abort", stop);
-            },
-            route: (plane, decoded, report) => {
-              this.check(author, info);
-              controller.signal.throwIfAborted();
-              if (base.alive?.() === false) throw cancelled();
-              return base.route(plane, decoded, report);
-            },
-          };
-          const batch = await streamAuthorBatch(ctx, [author], new Map([[author, info]]));
-          if (!ctx.alive!() || !this.isCurrent(author, info)) {
-            batch.complete = false;
-            batch.cancelled = true;
-          }
-          return batch;
-        }, controller.signal);
-        admit();
-        try {
-          const batch = await admitted.result;
-          const error = batch.complete ? undefined : new Error("Data synchronization coverage incomplete");
-          reported = true;
-          this.onCoverage(author, batch, error);
-          if (error) throw error;
-          return;
-        } catch (error) {
-          if (error instanceof SyncStreamError) {
-            reported = true;
-            this.onCoverage(author, error.batch, error);
-            // The stream has drained and the scheduler released its slot before this retry.
-            // Bound retries so a permanently oversized arrival cannot spin forever.
-            if (
-              attempt < 2 && !controller.signal.aborted && error.batch.persistenceFailed === 0 &&
-              error.errors.length > 0 && error.errors.every((cause) => cause instanceof SyncIngressOverflow)
-            ) continue;
-          }
-          throw error;
+      transport = base.signal;
+      transport.addEventListener("abort", cancel, { once: true });
+      if (transport.aborted) cancel();
+      const relays = relaySet(base.relays);
+      const latest = new Map<string, StreamBatch>();
+      const failures: unknown[] = [];
+      const running = new Set<Promise<void>>();
+      const progress = (relay: string, batch: StreamBatch) => {
+        latest.set(relay, batch);
+        if (this.progress.observed) {
+          this.progress.next({ author, batch: { ...combined(latest.values(), relays), complete: false } });
         }
+      };
+      for (const relay of relays) {
+        if (controller.signal.aborted) break;
+        const work = this.runRelay(
+          author,
+          info,
+          controller,
+          { ...base, relays: [relay] },
+          (batch) => progress(relay, batch),
+          (error) => {
+            reported = true;
+            this.onCoverage(author, combined(latest.values(), relays), error);
+          },
+        ).catch((error: unknown) => {
+          failures.push(error);
+        });
+        running.add(work);
+        void work.then(() => running.delete(work));
       }
+      await Promise.all(running);
+      const batch = combined(latest.values(), relays);
+      if (controller.signal.aborted || !this.isCurrent(author, info)) {
+        batch.complete = false;
+        batch.cancelled = true;
+      }
+      const error = failures.length
+        ? failures.length === 1 ? failures[0] : new AggregateError(failures, "Data synchronization sources incomplete")
+        : batch.cancelled
+        ? cancelled()
+        : undefined;
+      const rejection = error ?? (batch.complete ? undefined : new Error("Data synchronization coverage incomplete"));
+      // Preserve the single-source retry reports; a multi-source final report also includes late sibling progress.
+      if (!error || !reported || relays.length > 1) {
+        reported = true;
+        this.onCoverage(author, batch, error);
+      }
+      // A clean but incomplete read is not a transport failure, nor a successful cacheable descriptor.
+      if (rejection) throw new SyncStreamError([rejection], batch);
+      return batch;
     } catch (error) {
       if (!reported) this.onCoverage(author, undefined, error);
       throw error;
     } finally {
-      // Failed/cancelled admission must not strand its producer.
-      admit();
-      cleanup?.();
+      transport?.removeEventListener("abort", cancel);
       signal.removeEventListener("abort", cancel);
+    }
+  }
+
+  /**
+   * One independently cancellable relay read, with bounded ingress and retries.
+   * A silent source never prevents another descriptor or relay from starting.
+   */
+  private async runRelay(
+    author: string,
+    info: PlaneInfo,
+    controller: AbortController,
+    base: StreamSyncContext,
+    progress: (batch: StreamBatch) => void,
+    failed: (error: unknown) => void,
+  ): Promise<void> {
+    for (let attempt = 0;; attempt++) {
+      this.check(author, info);
+      controller.signal.throwIfAborted();
+      const read = async () => {
+        this.check(author, info);
+        const ctx: StreamSyncContext = {
+          ...base,
+          signal: AbortSignal.any([controller.signal, base.signal]),
+          route: async (plane, decoded, report, wire) => {
+            this.check(author, info);
+            controller.signal.throwIfAborted();
+            if (base.signal.aborted) throw cancelled();
+            let outcome: StreamRouteOutcome = "unclassified";
+            await base.route(plane, decoded, (reported) => outcome = reported, wire);
+            // A physical write can finish after the community has sealed or
+            // disposed. Do not acknowledge it as active retained coverage.
+            report?.(base.signal.aborted || this.controller.signal.aborted ? "unclassified" : outcome);
+          },
+        };
+        const planes = new Map([[author, info]]);
+        const limits = { requireAcknowledgment: true };
+        // Only a read whose progress is observed pays for the per-status coverage copy.
+        let batch: StreamBatch;
+        if (this.progress.observed) {
+          const ingress = streamAuthorIngress(ctx, [author], planes, limits);
+          const subscription = ingress.events$.subscribe((event) => {
+            if (event.type === "progress") progress(event.batch);
+          });
+          batch = await ingress.settled.finally(() => subscription.unsubscribe());
+        } else batch = await streamAuthorBatch(ctx, [author], planes, limits);
+        if (ctx.signal.aborted || !this.isCurrent(author, info)) {
+          batch.complete = false;
+          batch.cancelled = true;
+        }
+        return batch;
+      };
+      try {
+        const batch = await read();
+        progress(batch);
+        return;
+      } catch (error) {
+        if (error instanceof SyncStreamError) {
+          progress(error.batch);
+          failed(error);
+          // The stream has drained before this retry.
+          // Bound retries so a permanently oversized arrival cannot spin forever.
+          if (
+            attempt < 2 && !controller.signal.aborted && error.batch.persistenceFailed === 0 &&
+            error.errors.length > 0 && error.errors.every((cause) => cause instanceof SyncIngressOverflow)
+          ) continue;
+        }
+        throw error;
+      }
     }
   }
 }

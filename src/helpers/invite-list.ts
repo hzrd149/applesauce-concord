@@ -25,7 +25,7 @@ import {
 } from "applesauce-core/helpers";
 import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
 import { decryptListContent } from "./list-decryption.ts";
-import { getPublicKey } from "applesauce-core/helpers/keys";
+import { getPublicKey } from "./crypto-provider.ts";
 import { isHexKey } from "applesauce-core/helpers/string";
 
 import type { InviteListInvite, InviteListTombstone } from "../types.ts";

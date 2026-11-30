@@ -1,10 +1,20 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
-import { normalizeMediaAttachment } from "../../../helpers/media.ts";
-import type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "../../storage/media/store.ts";
-import { ConcordMediaResolver } from "../resolver.ts";
-import type { ConcordMediaResult, ConcordMediaTransport } from "../types.ts";
+import { normalizeMediaAttachment } from "@/helpers/media.ts";
+import type {
+  ConcordMediaPartition,
+  ConcordMediaStore,
+  ConcordMediaStoreFactory,
+} from "@/client/storage/media/store.ts";
+import {
+  ConcordMediaResolver,
+  DEFAULT_MEDIA_MAX_BYTES,
+  DEFAULT_MEDIA_TIMEOUT_MS,
+  MediaInFlight,
+  mediaLoadBounds,
+} from "@/client/media/resolver.ts";
+import type { ConcordMediaResult, ConcordMediaTransport } from "@/client/media/types.ts";
 
 const partition = { kind: "community" } as const;
 const privatePartition = { kind: "private-channel", channelId: "private" } as const;
@@ -47,6 +57,39 @@ async function bytes(result: ConcordMediaResult): Promise<Uint8Array> {
   if (result.status !== "ready") throw new Error("Expected ready");
   return new Uint8Array(await result.blob.arrayBuffer());
 }
+
+describe("media load bounds and in-flight sharing", () => {
+  it("applies the 32 MiB / 30 s defaults only to omitted bounds", () => {
+    expect(DEFAULT_MEDIA_MAX_BYTES).toBe(32 * 1024 * 1024);
+    expect(DEFAULT_MEDIA_TIMEOUT_MS).toBe(30_000);
+    expect(mediaLoadBounds()).toEqual({ maxBytes: 32 * 1024 * 1024, timeoutMs: 30_000 });
+    expect(mediaLoadBounds({ maxBytes: 5 })).toEqual({ maxBytes: 5, timeoutMs: 30_000 });
+    expect(mediaLoadBounds({ timeoutMs: 7 })).toEqual({ maxBytes: 32 * 1024 * 1024, timeoutMs: 7 });
+  });
+
+  it("shares pending work per key and tag, replaces mismatched tags and forgets settled work", async () => {
+    const inFlight = new MediaInFlight<number>();
+    const first = deferred<number>();
+    let starts = 0;
+    const start = (gate: Promise<number>) => () => (starts++, gate);
+    const a = inFlight.share("k", "t1", start(first.promise));
+    expect(inFlight.share("k", "t1", start(first.promise))).toBe(a);
+    const second = deferred<number>();
+    const b = inFlight.share("k", "t2", start(second.promise));
+    expect(b).not.toBe(a);
+    expect(inFlight.share("k", "t2", start(second.promise))).toBe(b);
+    expect(starts).toBe(2);
+    first.resolve(1);
+    await a;
+    expect(inFlight.size).toBe(1); // The older settled entry does not evict its replacement.
+    second.resolve(2);
+    await b;
+    expect(inFlight.size).toBe(0);
+    const rejected = Promise.reject(new Error("x"));
+    await expect(inFlight.share("k", undefined, () => rejected)).rejects.toThrow("x");
+    expect(inFlight.size).toBe(0);
+  });
+});
 
 describe("media resolver", () => {
   it("loads verified cache hits without any transport and applies safe descriptor MIME", async () => {

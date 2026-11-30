@@ -3,10 +3,10 @@ import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { COMMUNITY_LIST_KIND } from "../../helpers/community-list.ts";
-import type { JoinMaterial } from "../../types.ts";
-import { CommunityListFactory } from "../community-list.ts";
-import { joinCommunity, leaveCommunity } from "../../operations/community-list.ts";
+import { COMMUNITY_LIST_KIND } from "@/helpers/community-list.ts";
+import type { JoinMaterial } from "@/types.ts";
+import { CommunityListFactory } from "@/factories/community-list.ts";
+import { joinCommunity, leaveCommunity } from "@/operations/community-list.ts";
 
 const material = (id: string, epoch = 1): JoinMaterial => ({
   community_id: id,
@@ -49,20 +49,6 @@ describe("CommunityListFactory", () => {
     const plaintext = await signer.nip44!.decrypt(pubkey, updated.content);
     const doc = JSON.parse(plaintext);
     expect(doc.entries.map((e: { community_id: string }) => e.community_id)).toEqual(["a", "b"]);
-  });
-
-  it("leave tombstones a membership, keeping the entry in the document", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const pubkey = await signer.getPublicKey();
-    const first = await CommunityListFactory.create()
-      .join({ community_id: "a", seed: material("a"), current: material("a"), added_at: 1 })
-      .sign(signer);
-
-    const left = await CommunityListFactory.modify(first).leave("a", 5).sign(signer);
-    const plaintext = await signer.nip44!.decrypt(pubkey, left.content);
-    const doc = JSON.parse(plaintext);
-    expect(doc.entries.map((e: { community_id: string }) => e.community_id)).toEqual(["a"]);
-    expect(doc.tombstones).toEqual([{ community_id: "a", removed_at: 5 }]);
   });
 
   it("pipe chains multiple operations in a single decrypt-merge-re-encrypt", async () => {

@@ -34,4 +34,4 @@ export * from "./client/index.ts";
 // pattern of re-exporting its logger module from the package root, so a consumer
 // can `logger.extend("myapp")` and pass the result as `ConcordClientOptions.logger`
 // without hand-constructing the namespace string.
-export * from "./logger.ts";
+export { logger } from "./logger.ts";

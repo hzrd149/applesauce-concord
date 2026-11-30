@@ -3,6 +3,12 @@ import { base64urlnopad } from "@scure/base";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { CommunityListCommunity, JoinMaterial } from "../types.ts";
 import { isCommunityLive, parseCommunityList, type ParsedCommunityList } from "./community-list.ts";
+import {
+  applyChannelEpochFloors,
+  channelEpochFloors,
+  publicMembershipEntry,
+  stripLocalPrivateHistory,
+} from "./local-material.ts";
 
 /** Addressable Community List fragment kind (CORD-02 §8, Appendix B). */
 export const COMMUNITY_LIST_FRAGMENT_KIND = 33302;
@@ -97,11 +103,10 @@ function historyKey(value: unknown): string | undefined {
 }
 
 /**
- * Normalize retained prior keys (`held_roots`, or a channel's `priors`/`held`) for the wire or for local use: keys are
- * hex, malformed records are skipped, and provisional rotation evidence (a `candidate_id` or `vac`) is never
- * written. Records are sorted newest epoch first.
+ * Read historical extensions produced by older clients. Local recovery can use them, but CORD-02 §8
+ * keeps intermediate keys off new wire snapshots. Records are sorted newest epoch first.
  */
-function historyEntries(value: unknown, encode: boolean, roots = true): Record<string, unknown>[] {
+function historyEntries(value: unknown): Record<string, unknown>[] {
   if (!Array.isArray(value)) return [];
   const out: Record<string, unknown>[] = [];
   for (const raw of value) {
@@ -109,7 +114,6 @@ function historyEntries(value: unknown, encode: boolean, roots = true): Record<s
     const entry = { ...(raw as Record<string, unknown>) };
     const k = historyKey(entry.key);
     if (k === undefined || !Number.isSafeInteger(entry.epoch) || (entry.epoch as number) < 0) continue;
-    if (encode && roots && (entry.candidate_id !== undefined || entry.vac !== undefined)) continue;
     entry.key = k;
     for (const field of ["control_pk", "control_root", "prev_root"]) {
       if (entry[field] === undefined) continue;
@@ -117,7 +121,6 @@ function historyEntries(value: unknown, encode: boolean, roots = true): Record<s
       if (v === undefined) delete entry[field];
       else entry[field] = v;
     }
-    if (encode) delete entry.prev_root;
     out.push(entry);
   }
   return out.sort((a, b) => (b.epoch as number) - (a.epoch as number) || String(a.key).localeCompare(String(b.key)));
@@ -137,12 +140,12 @@ function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boo
   }
   // CORD-02 §8: invite-only fields and transition-local state never enter membership snapshots.
   for (const field of ["prev_root", "icon", "expires_at", "creator_npub", "label"]) delete out[field];
-  // Prior roots and their refounders ride as hex extensions, the shape Armada writes, so a device restoring from the
-  // list can still read pre-Refounding history. Provisional candidate evidence stays local.
-  const heldRoots = historyEntries(out.held_roots, encode);
+  delete out.private_history;
+  // CORD-02 §8: two anchors, never the intermediate root/key or lineage cache.
+  const heldRoots = encode ? [] : historyEntries(out.held_roots);
   if (heldRoots.length) out.held_roots = heldRoots;
   else delete out.held_roots;
-  if (typeof out.refounder !== "string") delete out.refounder;
+  if (encode || typeof out.refounder !== "string") delete out.refounder;
   for (const field of ["owner", "owner_salt", "community_root", "control_pk", "control_root"]) {
     if (out[field] !== undefined) out[field] = key(out[field], encode);
   }
@@ -170,11 +173,9 @@ function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boo
       .map(({ channel, id }) => {
         const result: Record<string, unknown> = { ...channel, id };
         if (channel.key !== undefined) result.key = key(channel.key, true);
-        // Prior channel keys travel as Armada's hex `priors`, newest first.
-        const priors = historyEntries(channel.held ?? channel.priors, true, false);
+        // Intermediate Channel signing secrets are local, even on a seed or keyless wire entry.
         delete result.held;
-        if (priors.length) result.priors = priors;
-        else delete result.priors;
+        delete result.priors;
         return result;
       });
     return out;
@@ -186,11 +187,12 @@ function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boo
     const id = key(channel.id, false);
     // CORD-02 §8: a reader MUST accept a Private Channel known but not held (no `key`).
     if (channel.key === undefined) {
-      unheld.push({ ...channel, id });
+      const { held: _held, priors: _priors, ...metadata } = channel;
+      unheld.push({ ...metadata, id });
       continue;
     }
     const result: Record<string, unknown> = { ...channel, id, key: key(channel.key, false) };
-    const held = historyEntries(channel.priors ?? channel.held, false, false);
+    const held = historyEntries(channel.priors ?? channel.held);
     delete result.priors;
     if (held.length) result.held = held;
     else delete result.held;
@@ -204,14 +206,16 @@ function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boo
 
 /** Encode a standalone membership snapshot, retaining its identity (CORD-02 §8). */
 export function encodeCommunityListSnapshot(material: JoinMaterial): CommunityListWireSnapshot {
-  return snapshot(material as unknown as Record<string, unknown>, true, false) as unknown as CommunityListWireSnapshot;
+  const safe = applyChannelEpochFloors(material, channelEpochFloors(undefined, material.private_history));
+  return snapshot(safe as unknown as Record<string, unknown>, true, false) as unknown as CommunityListWireSnapshot;
 }
 
 /** Serialize a fragment canonically, pruning covered entries without mutating local recovery material. */
 export function encodeCommunityListFragment(fragment: CommunityListFragment): string {
   if (!Number.isSafeInteger(fragment.frags) || fragment.frags < 1) throw new Error("Invalid fragment count");
   const entries = fragment.entries.filter((entry) => isCommunityLive([entry], fragment.tombstones, entry.community_id))
-    .map((entry) => {
+    .map((raw) => {
+      const entry = publicMembershipEntry(raw);
       if (!Number.isSafeInteger(entry.added_at) || entry.added_at < 0) throw new Error("Invalid membership timestamp");
       if (entry.current.community_id !== entry.community_id || entry.seed.community_id !== entry.community_id) {
         throw new Error("Community List snapshot identity mismatch");
@@ -270,7 +274,12 @@ export function decodeCommunityListFragment(json: string): CommunityListFragment
         community_id: id,
       }) as unknown as JoinMaterial;
     const current = read(entry.current);
-    return { ...entry, community_id: id, current, seed: entry.seed ? read(entry.seed) : current };
+    return publicMembershipEntry({
+      ...entry,
+      community_id: id,
+      current,
+      seed: entry.seed ? read(entry.seed) : current,
+    });
   });
   return {
     ...doc,
@@ -284,5 +293,6 @@ export function decodeCommunityListFragment(json: string): CommunityListFragment
 
 /** Read-only migration decoder for retired kind-13302 plaintext; never interprets legacy hex as base64url. */
 export function decodeLegacyCommunityList(json: string | undefined): ParsedCommunityList {
-  return parseCommunityList(json);
+  const doc = parseCommunityList(json);
+  return { ...doc, entries: doc.entries.map((entry) => publicMembershipEntry(stripLocalPrivateHistory(entry))) };
 }

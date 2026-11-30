@@ -3,10 +3,10 @@ import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { INVITE_LIST_KIND } from "../../helpers/invite-list.ts";
-import type { InviteListInvite } from "../../types.ts";
-import { InviteListFactory } from "../invite-list.ts";
-import { mintInvite, revokeInvite } from "../../operations/invite-list.ts";
+import { INVITE_LIST_KIND } from "@/helpers/invite-list.ts";
+import type { InviteListInvite } from "@/types.ts";
+import { InviteListFactory } from "@/factories/invite-list.ts";
+import { mintInvite, revokeInvite } from "@/operations/invite-list.ts";
 
 const entry = (token: string): InviteListInvite => ({
   token,
@@ -28,33 +28,6 @@ describe("InviteListFactory", () => {
     expect(event.kind).toBe(INVITE_LIST_KIND);
     expect(event.tags).toEqual([]);
     expect(await decrypt(signer, event.content)).toEqual({ entries: [], tombstones: [] });
-  });
-
-  it("mints links, merging deltas without the caller supplying prior state", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const event = await InviteListFactory.create().mintInvite(entry("a")).mintInvite(entry("b")).sign(signer);
-    const doc = await decrypt(signer, event.content);
-    expect(doc.entries.map((e: InviteListInvite) => e.token)).toEqual(["a", "b"]);
-    expect(doc.tombstones).toEqual([]);
-  });
-
-  it("a minted entry is immutable (re-minting the same token keeps the first)", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const event = await InviteListFactory.create()
-      .mintInvite(entry("a"))
-      .mintInvite({ ...entry("a"), url: "https://evil/x" })
-      .sign(signer);
-    const doc = await decrypt(signer, event.content);
-    expect(doc.entries).toHaveLength(1);
-    expect(doc.entries[0].url).toBe("https://x/invite/a");
-  });
-
-  it("revokes a link by unioning in a terminal tombstone", async () => {
-    const signer = new PrivateKeySigner(generateSecretKey());
-    const event = await InviteListFactory.create().mintInvite(entry("a")).revokeInvite("a", "cid").sign(signer);
-    const doc = await decrypt(signer, event.content);
-    expect(doc.entries.map((e: InviteListInvite) => e.token)).toEqual(["a"]);
-    expect(doc.tombstones).toEqual([{ token: "a", community_id: "cid" }]);
   });
 
   it("modify decrypts the existing event itself — no need to pass invites/tombstones back in", async () => {

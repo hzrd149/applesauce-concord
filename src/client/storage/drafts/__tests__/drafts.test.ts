@@ -1,10 +1,10 @@
 import "fake-indexeddb/auto";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import type { ConcordDraftAddress, ConcordDraftStore } from "../types.ts";
-import { createKeyValueDraftStore, createMemoryDraftStore } from "../key-value.ts";
-import { createIndexedDBDraftStore } from "../indexeddb/store.ts";
-import { createSQLiteDraftStore } from "../sqlite/store.ts";
+import type { ConcordDraftAddress, ConcordDraftStore } from "@/client/storage/drafts/types.ts";
+import { createKeyValueDraftStore, createMemoryDraftStore } from "@/client/storage/drafts/key-value.ts";
+import { createIndexedDBDraftStore } from "@/client/storage/drafts/indexeddb/store.ts";
+import { createSQLiteDraftStore } from "@/client/storage/drafts/sqlite/store.ts";
 
 /** The part of `node:sqlite` these tests use; loaded dynamically so type checking needs no Node type definitions. */
 interface SyncDatabase {

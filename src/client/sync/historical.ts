@@ -1,8 +1,6 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
+import { type CommunityClock, foldAt } from "../runtime/clock.ts";
 import { foldControl } from "../../helpers/control.ts";
-import { controlKeyFor } from "../../helpers/crypto.ts";
-import type { ConcordKeys, PlaneInfo } from "../../helpers/keys.ts";
+import { type ConcordKeys, controlPairScope, controlPkFor, type PlaneInfo } from "../../helpers/keys.ts";
 import type {
   ChannelMetadata,
   ControlVerification,
@@ -12,22 +10,11 @@ import type {
 } from "../../types.ts";
 import { StreamSigners } from "../runtime/auth.ts";
 import { decodeReceivedWrap } from "./receive.ts";
-import type { SyncScheduler } from "./scheduler.ts";
+import type { SyncRead } from "./context.ts";
 import { syncAuthors, type SyncContext } from "./sync.ts";
 
 type HeldRoot = NonNullable<JoinMaterial["held_roots"]>[number];
 const branchScopes = new WeakMap<JoinMaterial, string | undefined>();
-
-/** A partition name can identify the complete read/sign pair without exposing its secret. */
-export function controlPairScope(material: JoinMaterial): string {
-  return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([
-    "concord/control-partition/v1",
-    material.community_id,
-    material.root_epoch,
-    material.community_root,
-    controlKeyFor(material).pk,
-  ]))));
-}
 
 /** Archive coordinates are read capabilities, not evidence that the epochs are connected. */
 export function archiveCoordinate(root: HeldRoot): string {
@@ -83,7 +70,7 @@ function acceptedLineage(material: JoinMaterial): {
     if (!parents.length) break;
     const control = new Set(parents.map((root) => {
       try {
-        return controlKeyFor(archiveMaterial(material, root)).pk;
+        return controlPkFor(archiveMaterial(material, root));
       } catch {
         return undefined;
       }
@@ -117,7 +104,7 @@ export function controlDependencyRoots(material: JoinMaterial): HeldRoot[] {
     (!scoped || ancestors.some((ancestor) => {
       if (ancestor.root_epoch !== root.epoch || ancestor.community_root !== root.key) return false;
       try {
-        return controlKeyFor(ancestor).pk === controlKeyFor(archiveMaterial(material, root)).pk;
+        return controlPkFor(ancestor) === controlPkFor(archiveMaterial(material, root));
       } catch {
         return false;
       }
@@ -133,12 +120,12 @@ export function controlBranchScope(material: JoinMaterial): string | undefined {
   if (branchScopes.has(material)) return branchScopes.get(material);
   const held = (material.held_roots ?? []).filter((root) => root.candidate_id === undefined);
   const crossesConflict = (coordinate: JoinMaterial) => {
-    const scope = controlKeyFor(coordinate).pk;
+    const scope = controlPkFor(coordinate);
     const conflict = held.some((root) => {
       if (root.epoch !== coordinate.root_epoch) return false;
       if (root.key !== coordinate.community_root) return true;
       try {
-        return controlKeyFor(archiveMaterial(material, root)).pk !== scope;
+        return controlPkFor(archiveMaterial(material, root)) !== scope;
       } catch {
         return false;
       }
@@ -236,9 +223,13 @@ export function mergeControlVerification(
 }
 
 /** CORD-03 §3: a verified historical definition may reveal a public plane absent from today's Control. */
-export function archiveChannels(material: JoinMaterial, evidence: DecodedEvent[]): ChannelMetadata[] {
+export function archiveChannels(
+  material: JoinMaterial,
+  evidence: DecodedEvent[],
+  now?: CommunityClock,
+): ChannelMetadata[] {
   // Never supply today's verification floors or feed these heads back into the live fold.
-  return foldControl(evidence, material).channels.filter((channel) => !channel.private);
+  return foldControl(evidence, material, undefined, foldAt(now)).channels.filter((channel) => !channel.private);
 }
 
 /** The held public descriptor gets the currently accepted retirement bound, never a bound from staged metadata. */
@@ -248,36 +239,29 @@ export function archiveChannelPlane(keys: ConcordKeys, author: string, retiredAt
   return Number.isSafeInteger(retiredAt) ? { ...plane, retiredAt } : plane;
 }
 
-/** Read a finite set of exact planes in the shared history lane; keep decoded evidence separate from live stores. */
+/** Read a finite set of exact planes; keep decoded evidence separate from live stores. */
 export async function readHistoricalPlanes(
-  context: SyncContext,
-  scheduler: SyncScheduler,
+  context: SyncContext & SyncRead,
   keys: ConcordKeys,
   authors: string[],
   signal: AbortSignal,
 ): Promise<DecodedEvent[]> {
-  const signers = new StreamSigners();
+  const signers = new StreamSigners({ logger: context.logger.extend("auth") });
   signers.register([
     ...(keys.control.signing ? [keys.control.signing] : []),
     keys.nextBaseRekey.key,
     keys.dissolved,
   ]);
-  const { result } = await scheduler.schedule("history", (transportSignal) =>
-    syncAuthors(
-      {
-        ...context,
-        signers,
-        onAuthRequired: signers.onAuthRequired,
-        alive: () => !transportSignal.aborted && context.alive?.() !== false,
-        onCancel: (cancel) => {
-          transportSignal.addEventListener("abort", cancel, { once: true });
-          return () => transportSignal.removeEventListener("abort", cancel);
-        },
-      },
-      authors,
-      keys.planes,
-    ), signal);
-  const wraps = await result;
+  const wraps = await syncAuthors(
+    {
+      ...context,
+      signers,
+      onAuthRequired: signers.onAuthRequired,
+      signal: AbortSignal.any([signal, context.signal]),
+    },
+    authors,
+    keys.planes,
+  );
   signal.throwIfAborted();
   return wraps.flatMap((wrap) => {
     const info = keys.planes.get(wrap.pubkey);

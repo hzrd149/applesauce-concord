@@ -1,13 +1,10 @@
 // CORD-04 §7: per-message disclosure proves ciphertext without revealing a channel key.
 import { equalBytes } from "@noble/ciphers/utils.js";
-import { chacha20 } from "@noble/ciphers/chacha.js";
-import { expand } from "@noble/hashes/hkdf.js";
-import { hmac } from "@noble/hashes/hmac.js";
-import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes } from "@noble/hashes/utils.js";
 import { base64 } from "@scure/base";
-import { nip44 } from "applesauce-core/helpers/encryption";
-import { getEventHash, type NostrEvent, type Rumor, verifyWrappedEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
+import { getEventHash, nip44, verifyWrappedEvent } from "./crypto-provider.ts";
+import { getCryptoBackend } from "./crypto-backend.ts";
 import { rumorExpiration } from "./expiration.ts";
 
 /** Maximum number of entries in an opened Pin List (CORD-04 §7). */
@@ -64,7 +61,7 @@ export function createPinProof(seal: NostrEvent, conversationKey: Uint8Array): P
   nip44.decrypt(seal.content, conversationKey);
   return {
     seal: structuredClone(seal),
-    keys: bytesToHex(expand(sha256, conversationKey, payload.subarray(1, 33), 76)),
+    keys: bytesToHex(getCryptoBackend().hkdfExpand(conversationKey, payload.subarray(1, 33), 76)),
   };
 }
 
@@ -77,8 +74,9 @@ function openProof(proof: PinProof, channelId: string, kinds: number[]): Rumor |
     if (payload[0] !== 2 || payload.length < 99) return undefined;
     const keys = hexToBytes(proof.keys);
     const nonce = payload.subarray(1, 33), ciphertext = payload.subarray(33, -32), mac = payload.subarray(-32);
-    if (!equalBytes(hmac(sha256, keys.subarray(44), concatBytes(nonce, ciphertext)), mac)) return undefined;
-    const padded = chacha20(keys.subarray(0, 32), keys.subarray(32, 44), ciphertext);
+    const backend = getCryptoBackend();
+    if (!equalBytes(backend.hmac(keys.subarray(44), concatBytes(nonce, ciphertext)), mac)) return undefined;
+    const padded = backend.chacha20(keys.subarray(0, 32), keys.subarray(32, 44), ciphertext);
     const rumor = JSON.parse(nip44.v2.utils.unpad(padded)) as Rumor;
     if (
       rumor.pubkey !== seal.pubkey || !kinds.includes(rumor.kind) ||

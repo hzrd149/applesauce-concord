@@ -1,5 +1,6 @@
 import type { ConcordDraftStore } from "../types.ts";
 import { createLayeredDraftStore } from "../key-value.ts";
+import { openDatabase, requestResult, transactionCommitted } from "../../helpers/indexeddb.ts";
 
 /** Settings for {@link createIndexedDBDraftStore}. */
 export interface ConcordIndexedDBDraftStoreOptions {
@@ -18,21 +19,6 @@ export interface ConcordIndexedDBDraftStore extends ConcordDraftStore {
 const RECORDS = "drafts";
 const FILES = "files";
 
-function settle<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-function committed(transaction: IDBTransaction): Promise<void> {
-  return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error);
-    transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
-  });
-}
-
 /**
  * A browser draft store in one IndexedDB database holding every account's drafts, keyed by account, community,
  * channel and thread. Opens lazily on first use. Attachment bytes are stored next to their draft and are not
@@ -47,17 +33,14 @@ export function createIndexedDBDraftStore(options: ConcordIndexedDBDraftStoreOpt
   const pending = new Set<Promise<unknown>>();
 
   const open = (): Promise<IDBDatabase> => {
-    opening ??= new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open(name, 1);
-      request.onupgradeneeded = () => {
-        request.result.createObjectStore(RECORDS);
-        request.result.createObjectStore(FILES);
-      };
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    }).catch((error) => {
-      opening = undefined;
-      throw error;
+    opening ??= openDatabase(name, 1, (database) => {
+      database.createObjectStore(RECORDS);
+      database.createObjectStore(FILES);
+    }, {
+      // Drafts wait out a blocking connection; a failed open is retried by the next operation.
+      onDiscarded: () => {
+        opening = undefined;
+      },
     });
     return opening;
   };
@@ -70,8 +53,10 @@ export function createIndexedDBDraftStore(options: ConcordIndexedDBDraftStoreOpt
     if (closing) return Promise.reject(new Error("IndexedDB draft store is closed"));
     const task = (async () => {
       const transaction = (await open()).transaction(store, mode);
-      const done = committed(transaction);
-      const result = await settle(operation(transaction.objectStore(store)));
+      const done = transactionCommitted(transaction);
+      // A failed request aborts the transaction; its rejection is reported by the request, not left unhandled.
+      void done.catch(() => {});
+      const result = await requestResult(operation(transaction.objectStore(store)));
       await done;
       return result as T;
     })();

@@ -3,23 +3,23 @@ import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers/signers/private-key-signer";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 
-import { foldControl } from "../../../helpers/control.ts";
+import { foldControl } from "@/helpers/control.ts";
 
-import { buildRefounding, deriveConcordKeys, wrapForTarget } from "../../../helpers/keys.ts";
-import { decodeReceivedWrap } from "../../sync/receive.ts";
+import { buildRefounding, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
 
-import type { DecodedEvent } from "../../../types.ts";
+import type { DecodedEvent } from "@/types.ts";
 
-import { createCommunity } from "../../../helpers/community.ts";
+import { createCommunity } from "@/helpers/community.ts";
 
 import {
   evaluateCommonRelayCoverage,
   type PendingRefoundingRecord,
   type RefoundingArtifactPublication,
   RefoundingPublicationError,
-} from "../refounding.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { PendingRefoundingStore } from "../pending-refounding-store.ts";
+} from "@/client/administration/refounding.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { PendingRefoundingStore } from "@/client/administration/pending-refounding-store.ts";
 
 const A = "wss://a.test/";
 const B = "wss://b.test/";

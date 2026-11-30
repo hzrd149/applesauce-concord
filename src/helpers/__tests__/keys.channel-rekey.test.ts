@@ -5,14 +5,14 @@
 // held-epoch retention so prior-epoch messages stay decodable.
 
 import { describe, it } from "@std/testing/bdd";
-import { foldControl } from "../control.ts";
+import { foldControl } from "@/helpers/control.ts";
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
-import { createCommunity } from "../community.ts";
+import { createCommunity } from "@/helpers/community.ts";
 import {
   buildChannelRekey,
   buildRefounding,
@@ -20,11 +20,11 @@ import {
   deriveConcordKeys,
   readChannelRekey,
   rollForwardChannel,
-} from "../keys.ts";
-import { channelGroupKey, channelRekeyGroupKey } from "../crypto.ts";
-import { decodeWrap } from "../gift-wrap.ts";
-import { decodeCommunityListFragment, encodeCommunityListFragment } from "../community-list-wire.ts";
-import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../types.ts";
+} from "@/helpers/keys.ts";
+import { channelGroupKey, channelRekeyGroupKey } from "@/helpers/crypto.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { decodeCommunityListFragment, encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import type { ChannelKey, DecodedEvent, JoinMaterial } from "@/types.ts";
 
 async function member() {
   const signer = new PrivateKeySigner(generateSecretKey());
@@ -176,7 +176,7 @@ describe("channel-scoped rekey", () => {
     expect(droppedOutcome.kind).toBe("removed");
   });
 
-  it("uses the signed chunks' publication second locally and after verified read and serialization", async () => {
+  it("uses the signed chunks' publication second after a verified read and local restart", async () => {
     const { owner, ownerPub, material } = await genesis();
     const channel = privateChannel();
     const before = deriveChannelKeys(material, channel).current.pk;
@@ -204,7 +204,8 @@ describe("channel-scoped rekey", () => {
     const current = { ...material, channels: [outcome.next] };
     const entry = { community_id: material.community_id, current, seed: current, added_at: 1 };
     const json = encodeCommunityListFragment({ frags: 1, entries: [entry], tombstones: [] });
-    const restored = decodeCommunityListFragment(json).entries[0].current;
+    expect(decodeCommunityListFragment(json).entries[0].current.channels[0].held).toBeUndefined();
+    const restored = JSON.parse(JSON.stringify(current)) as JoinMaterial;
     expect(restored.channels[0].held).toEqual(plan.next.held);
     const keys = deriveChannelKeys(restored, restored.channels[0]);
     expect(keys.planes.get(before)?.retiredAt).toBe(published);

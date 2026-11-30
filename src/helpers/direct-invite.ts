@@ -11,7 +11,8 @@ import {
   safeParse,
 } from "applesauce-core/helpers";
 import { getOrComputeCachedValue } from "applesauce-core/helpers/cache";
-import { getEventHash, getTagValue, kinds, type KnownEvent, type NostrEvent } from "applesauce-core/helpers/event";
+import { getTagValue, kinds, type KnownEvent, type NostrEvent } from "applesauce-core/helpers/event";
+import { getEventHash } from "./crypto-provider.ts";
 import type { InviteBundle, Rumor } from "../types.ts";
 import { validateInviteBundle } from "./invite-bundle.ts";
 import {

@@ -7,10 +7,10 @@ import { EventStore } from "applesauce-core";
 import "applesauce-common/casts";
 import { castUser } from "applesauce-core/casts";
 
-import "../invite-list.ts";
-import type { ConcordInviteListUser, InviteWithBundle } from "../invite-list.ts";
-import { INVITE_LIST_KIND, mergeInvites } from "../../helpers/invite-list.ts";
-import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
+import "@/casts/invite-list.ts";
+import type { ConcordInviteListUser, InviteWithBundle } from "@/casts/invite-list.ts";
+import { INVITE_LIST_KIND, mergeInvites } from "@/helpers/invite-list.ts";
+import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
 import { material } from "./fixtures.ts";
 
 describe("invite list cast", () => {

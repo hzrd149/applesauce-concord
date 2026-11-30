@@ -24,10 +24,11 @@ generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
   restarted. See [the client](./guide/client).
 - **Don't** filter relays on inner kinds such as 9 or 3308: relays only see gift wraps. Read decrypted state from the
   community's observables (`metadata$`, `channels$`, `roles$`, `members$`). See [concepts](./guide/concepts).
-- **Do** render messages through `community.channelTimeline(id)`, which applies bans and disappearing-message rules. See
+- **Do** render messages with `channel.messages$`; use `community.channelTimeline(id)` for custom projections. See
   [messaging](./guide/messaging).
-- **Do** write through `ConcordCommunity` and `community.admin`; don't sign rumors yourself, since signing happens only
-  at the seal and wrap. See [administration](./guide/admin).
+- **Do** use channel handles for [pins](./guide/pins) and for leaving an individual private channel.
+- **Do** write messages through channel handles or `community.messaging` and administer communities through
+  `community.admin`; don't sign rumors yourself. See [administration](./guide/admin).
 - **Do** gate UI with `community.can$(perm)` and `canModerate$(member, perm)`, and still handle rejected writes:
   authority needs the permission bit and a strictly higher rank. See [administration](./guide/admin).
 - **Don't** treat a ban as removing access: it is cooperative until you refound. Use
@@ -35,7 +36,7 @@ generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
   [administration](./guide/admin).
 - **Do** remember `grantRoles` replaces a member's whole role set, and `ADMIN_PERMS` omits `PIN_MESSAGES`. See
   [administration](./guide/admin).
-- **Do** send forum posts with `sendMessage(channelId, body, { subject })`, never kind 11. See
+- **Do** send forum posts with `channel.sendMessage({ text, subject })`, never kind 11. See
   [messaging](./guide/messaging).
 - **Do** read invite expiry with `getInviteBundleExpiry`: the bundle stores milliseconds, but every API field uses
   seconds. See [invites](./guide/invites).
@@ -43,11 +44,13 @@ generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
   import-only. See [the client](./guide/client).
 - **Do** use durable, encrypted-at-rest `storage` in real apps: it holds keys and the verified sources of cached
   messages. Use it alongside a durable message database. See [storage](./guide/storage).
-- **Do** give a custom `databaseFactory` a `drop()` method so leaving a community erases its local history; the
-  IndexedDB factory has one, plus `deleteAll()` for logout. See [storage](./guide/storage#when-history-is-deleted).
+- **Do** supply an `envelopeDatabaseFactory` for durable history and pair it with durable account-scoped key/value
+  storage. Leave and revocation fence the old generation before erasing it; see
+  [storage](./guide/storage#when-history-is-deleted).
 - **Do** keep composer text in `channel.draft()` and send it with `draft.send()`, which keeps edits made while sending;
   pass a `draftStore` to keep drafts across reloads. See [drafts](./guide/messaging#drafts).
-- **Do** watch `client.diagnostics$` for background failures instead of the console.
+- **Do** await action rejections and observe resource-owned current statuses for background failures; use the logger for
+  developer tracing.
 - **Don't** equate `start()` or `"live"` with complete messages: inspect community `syncCoverage$` for per-author
   data-plane attempts and relay outcomes; terminal coverage awaits admitted writes and can retain partial results
   despite failures. See [sync](./guide/client#how-sync-works).

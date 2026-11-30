@@ -4,7 +4,7 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { checkChatBinding } from "../chat.ts";
+import { checkChatBinding } from "@/helpers/chat.ts";
 
 describe("chat binding (CORD-03 §3)", () => {
   it("checkChatBinding accepts only the exact channel id and the exact epoch number (CORD-03 §3)", () => {

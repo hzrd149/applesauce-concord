@@ -1,5 +1,6 @@
 import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
-import { type NostrEvent, verifyEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import { verifyEvent } from "./crypto-provider.ts";
 
 /** Read validated list plaintext by authenticated event id; cache failures are misses, not unlock failures. */
 export async function decryptListContent(

@@ -10,8 +10,14 @@ import { finalizeEvent, getEventHash } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 
-import { giftWrap, rewrapSeal } from "../../operations/gift-wrap.ts";
-import { decodeWrap, decodeWrapCached, getDecodedWrap, getSealRumor, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
+import { giftWrap, rewrapSeal } from "@/operations/gift-wrap.ts";
+import {
+  decodeWrap,
+  decodeWrapCached,
+  getDecodedWrap,
+  getSealRumor,
+  PLAINTEXT_SEAL_KIND,
+} from "@/helpers/gift-wrap.ts";
 
 // DecodedWrapSymbol is not exported from gift-wrap.ts, but it's registered via
 // Symbol.for, so the same symbol is retrievable from the global registry.

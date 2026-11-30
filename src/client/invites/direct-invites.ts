@@ -96,16 +96,12 @@ export function createDirectInviteReceiver(context: DirectInviteReceiverContext)
   });
 }
 
-/** Restores dismissed ids, treating unreadable or corrupt state as none: losing local hides is recoverable. */
+/** Restores dismissed ids; unreadable or corrupt stored state rejects instead of silently losing local hides. */
 export async function loadDismissedInvites(storage: ConcordStorage, pubkey: string): Promise<Set<string>> {
-  try {
-    const raw = await normalizeStorage(storage).getItem(dismissedInvitesKey(pubkey));
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw) as { ids?: unknown[] };
-    return new Set((parsed.ids ?? []).filter((id): id is string => typeof id === "string"));
-  } catch {
-    return new Set();
-  }
+  const raw = await normalizeStorage(storage).getItem(dismissedInvitesKey(pubkey));
+  if (!raw) return new Set();
+  const parsed = JSON.parse(raw) as { ids?: unknown[] };
+  return new Set((parsed.ids ?? []).filter((id): id is string => typeof id === "string"));
 }
 
 /**

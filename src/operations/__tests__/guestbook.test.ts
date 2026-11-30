@@ -1,8 +1,13 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "../../helpers/guestbook.ts";
-import { includeInviteAttribution, includeKickTarget, includeSnapshotChunk, setJoinLeave } from "../guestbook.ts";
+import { JOIN_LEAVE_KIND, KICK_KIND, SNAPSHOT_KIND } from "@/helpers/guestbook.ts";
+import {
+  includeInviteAttribution,
+  includeKickTarget,
+  includeSnapshotChunk,
+  setJoinLeave,
+} from "@/operations/guestbook.ts";
 
 const blank = (kind: number) => ({ kind, content: "", tags: [] as string[][], created_at: 0 });
 

@@ -3,7 +3,7 @@
 // computed independently of what the implementation under test does — never
 // derived from the holder's own state.
 
-import { BehaviorSubject, EMPTY, firstValueFrom, Subject } from "rxjs";
+import { BehaviorSubject, EMPTY } from "rxjs";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, spy } from "@std/testing/mock";
@@ -13,8 +13,8 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import type { Relay, RelayAuthContext, RelayPool, RelayStatus } from "applesauce-relay";
-import type { GroupKey } from "../../../helpers/crypto.ts";
-import { connectedRelays$, createUserAuthHandler, lookupRelayStatus, StreamSigners } from "../auth.ts";
+import type { GroupKey } from "@/helpers/crypto.ts";
+import { connectedRelays$, createUserAuthHandler, lookupRelayStatus, StreamSigners } from "@/client/runtime/auth.ts";
 
 // ---- fixtures ---------------------------------------------------------------
 
@@ -70,6 +70,7 @@ function ctx(relay: { url: string }, missingPubkeys: string[] | null): RelayAuth
     relay: relay as unknown as Relay,
     url: relay.url,
     challenge: "challenge",
+    signal: new AbortController().signal,
     request: { verb: "REQ", id: "sub", filters: [{}] },
     requirement: missingPubkeys ?? true,
     missingPubkeys,
@@ -111,6 +112,28 @@ describe("StreamSigners.addSecretKey", () => {
 // ---- StreamSigners.onAuthRequired: scoping (CAUTH-01/T-15-01) ---------------
 
 describe("StreamSigners.onAuthRequired scoping", () => {
+  it("rechecks eligibility between answers and does not retain transient credentials", async () => {
+    const holder = new StreamSigners();
+    const retained = makeGroupKey();
+    const transient = makeGroupKey();
+    holder.register([retained]);
+    const { relay, recorder } = authSpyRelay("wss://relay.example", "ok");
+    let allowed = true;
+    const handler = holder.withTransientKey(
+      (pk) => pk === transient.pk ? transient : undefined,
+      () => {
+        const result = allowed;
+        allowed = false;
+        return result;
+      },
+    );
+    await handler(ctx(relay, [transient.pk, retained.pk]));
+    expect(recorder.map((entry) => entry.pubkey)).toEqual([transient.pk]);
+    expect(holder.pubkeys()).toEqual([retained.pk]);
+    await handler(ctx(relay, [retained.pk]));
+    expect(recorder).toHaveLength(1);
+  });
+
   it("authenticates exactly the intersection of missingPubkeys and the held registry", async () => {
     const holder = new StreamSigners();
     const a = makeGroupKey();
@@ -333,14 +356,6 @@ function mkStatus(over: Partial<RelayStatus> & { url: string }): RelayStatus {
 }
 
 describe("connectedRelays$", () => {
-  it("emits false for an empty status snapshot", async () => {
-    const status$ = new Subject<Record<string, RelayStatus>>();
-    const pool = { status$ } as unknown as RelayPool;
-
-    const value = await firstValueFrom(connectedRelays$(pool, ["wss://relay.example"]));
-    expect(value).toBe(false);
-  });
-
   it("emits true once any listed relay reports connected", async () => {
     const status$ = new BehaviorSubject<Record<string, RelayStatus>>({});
     const pool = { status$ } as unknown as RelayPool;

@@ -5,12 +5,12 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import type { DecodedEvent, VerifiedControlHead } from "../../types.ts";
-import { VSK } from "../../types.ts";
-import type { BanlistIntent } from "../banlist.ts";
-import { type BanlistReHealInput, planBanlistReHeal } from "../banlist-reheal.ts";
-import type { EditionRef } from "../edition-lineage.ts";
-import { computeEditionHash } from "../editions.ts";
+import type { DecodedEvent, VerifiedControlHead } from "@/types.ts";
+import { VSK } from "@/types.ts";
+import type { BanlistIntent } from "@/helpers/banlist.ts";
+import { type BanlistReHealInput, planBanlistReHeal } from "@/helpers/banlist-reheal.ts";
+import type { EditionRef } from "@/helpers/edition-lineage.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
 import { decoded } from "./test-utils.ts";
 
 const EID = "11".repeat(32);

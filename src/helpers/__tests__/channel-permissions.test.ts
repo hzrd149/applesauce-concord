@@ -2,8 +2,8 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { finalizeEvent, getEventHash } from "applesauce-core/helpers/event";
 import { getPublicKey } from "applesauce-core/helpers/keys";
-import { rewrapSeal } from "../../operations/gift-wrap.ts";
-import { PERM, type Rumor } from "../../types.ts";
+import { rewrapSeal } from "@/operations/gift-wrap.ts";
+import { PERM, type Rumor } from "@/types.ts";
 import {
   authorizeChannelOverwrite,
   type ChannelAuthorityEvidence,
@@ -12,17 +12,22 @@ import {
   channelRestrictionRequired,
   parseChannelOverwrite,
   resolveChannelPermissions,
-} from "../channel-permissions.ts";
+} from "@/helpers/channel-permissions.ts";
 import {
   channelSyncCompactionEvidence,
   type ChannelSyncEdition,
   judgeChannelSync,
   parseChannelSync,
-} from "../channel-sync.ts";
-import { isCategoryCoordinateAvailable, parseCategory, projectCategories, selectCategoryHead } from "../categories.ts";
-import { aclLocator, editionBinding, everyoneLocator, syncLocator } from "../crypto.ts";
-import { readEditionWire64 } from "../edition-wire.ts";
-import { decodeWrap, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
+} from "@/helpers/channel-sync.ts";
+import {
+  isCategoryCoordinateAvailable,
+  parseCategory,
+  projectCategories,
+  selectCategoryHead,
+} from "@/helpers/categories.ts";
+import { aclLocator, editionBinding, everyoneLocator, syncLocator } from "@/helpers/crypto.ts";
+import { readEditionWire64 } from "@/helpers/edition-wire.ts";
+import { decodeWrap, PLAINTEXT_SEAL_KIND } from "@/helpers/gift-wrap.ts";
 
 const cid = new Uint8Array(32).fill(1);
 const foreignCid = new Uint8Array(32).fill(2);

@@ -1,4 +1,5 @@
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "./crypto-provider.ts";
+import { getCryptoBackend } from "./crypto-backend.ts";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { BlobPointer } from "../types.ts";
 import type { MediaAttachment } from "./imeta.ts";
@@ -99,17 +100,11 @@ export async function decryptMedia(
 ): Promise<Uint8Array> {
   const d = normalize(descriptor);
   try {
+    const backend = getCryptoBackend();
     const snapshot = new Uint8Array(ciphertext);
-    if (d.ciphertextHash && bytesToHex(sha256(snapshot)) !== d.ciphertextHash) throw new Error();
-    const key = await crypto.subtle.importKey("raw", hexToBytes(d.key), "AES-GCM", false, ["decrypt"]);
-    const plaintext = new Uint8Array(
-      await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: hexToBytes(d.nonce), tagLength: 128 },
-        key,
-        snapshot,
-      ),
-    );
-    if (d.plaintextHash && bytesToHex(sha256(plaintext)) !== d.plaintextHash) throw new Error();
+    if (d.ciphertextHash && bytesToHex(await backend.digest(snapshot)) !== d.ciphertextHash) throw new Error();
+    const plaintext = await backend.decryptAesGcm(snapshot, hexToBytes(d.key), hexToBytes(d.nonce));
+    if (d.plaintextHash && bytesToHex(await backend.digest(plaintext)) !== d.plaintextHash) throw new Error();
     return plaintext;
   } catch {
     throw new Error("Media integrity verification failed");

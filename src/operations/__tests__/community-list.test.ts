@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { joinCommunity, leaveCommunity, refreshCommunity } from "../community-list.ts";
-import type { CommunityListCommunity, JoinMaterial } from "../../types.ts";
+import { joinCommunity, leaveCommunity, refreshCommunity } from "@/operations/community-list.ts";
+import type { CommunityListCommunity, JoinMaterial } from "@/types.ts";
 
 const material = (id: string, epoch = 1): JoinMaterial => ({
   community_id: id,

@@ -36,7 +36,7 @@ which relays do not store.
 ```ts
 import { VOICE_PRESENCE_KIND } from "@applesauce/concord/helpers";
 
-await community.sendEvent(
+await community.messaging.sendEvent(
   channelId,
   {
     kind: VOICE_PRESENCE_KIND,
@@ -55,14 +55,19 @@ await community.sendEvent(
 
 ## See who is in a call
 
-Read presence rumors from the channel timeline and pass them to `activeVoiceParticipants`. It keeps each member's latest
-presence and drops members who left or whose `joined` is older than `VOICE_STALE_MS` (90 seconds).
+Read presence rumors from the channel's live-only `ephemeral$`. Keep each member's latest signal in your app and pass
+that bounded set to `activeVoiceParticipants`. Recompute on a timer so quiet rooms also drop stale participants after
+`VOICE_STALE_MS` (90 seconds).
 
 ```ts
 import { activeVoiceParticipants, VOICE_PRESENCE_KIND } from "@applesauce/concord/helpers";
 
-community.channelTimeline(channelId, [{ kinds: [VOICE_PRESENCE_KIND] }])
-  .subscribe((rumors) => render(activeVoiceParticipants(rumors)));
+community.getChannel(channelId)?.ephemeral$.subscribe((rumor) => {
+  if (rumor.kind === VOICE_PRESENCE_KIND) {
+    latestPresence.set(rumor.pubkey, rumor);
+    render(activeVoiceParticipants([...latestPresence.values()]));
+  }
+});
 ```
 
 Each participant has an `author`, their `identity` and `identities`, an optional `broker` and a raised `hand` flag.

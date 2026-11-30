@@ -1,8 +1,5 @@
 import type { ISigner } from "applesauce-signers";
 
-/** Internal injection from the account client into its community engines. */
-export const rekeyDecryptionCache: unique symbol = Symbol("rekeyDecryptionCache");
-
 const DEFAULT_CAPACITY = 128;
 // CORD-06 §1 base rekeys are small fixed-width records. Do not retain oversized
 // inputs/outputs even if a signer accepts them: relay-provided ciphertext is untrusted.
@@ -21,10 +18,11 @@ export class RekeyDecryptionCache {
     private readonly capacity: number = DEFAULT_CAPACITY,
   ) {}
 
-  /** An adapter for base-rekey reads; never substitute it for the general-purpose account signer. */
-  reader(alive?: () => boolean): ISigner {
+  /** An adapter for base-rekey reads, retired once `signal` aborts; never substitute it for the general-purpose
+   *  account signer. */
+  reader(signal?: AbortSignal): ISigner {
     const source = this.signer;
-    const decrypt = (pubkey: string, ciphertext: string) => this.decrypt(pubkey, ciphertext, alive);
+    const decrypt = (pubkey: string, ciphertext: string) => this.decrypt(pubkey, ciphertext, signal);
     return {
       getPublicKey: () => source.getPublicKey(),
       signEvent: (event) => source.signEvent(event),
@@ -65,11 +63,11 @@ export class RekeyDecryptionCache {
     }
   }
 
-  private async decrypt(counterparty: string, ciphertext: string, alive?: () => boolean): Promise<string> {
+  private async decrypt(counterparty: string, ciphertext: string, signal?: AbortSignal): Promise<string> {
     const generation = this.generation;
     const assertReaderCurrent = () => {
       this.assertCurrent(generation);
-      if (alive?.() === false) throw new Error("rekey decryption reader retired");
+      if (signal?.aborted) throw new Error("rekey decryption reader retired");
     };
     assertReaderCurrent();
     // A mutable/proxy signer must not unlock an earlier account's cached result.

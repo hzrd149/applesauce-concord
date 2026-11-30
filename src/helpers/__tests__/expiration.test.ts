@@ -2,30 +2,27 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
-import { createCommunity } from "../community.ts";
-import { foldControl } from "../control.ts";
-import { type ConcordKeys, deriveConcordKeys, wrapForTarget, type WrapTarget } from "../keys.ts";
-import { decodeWrap } from "../gift-wrap.ts";
-import { EDIT_KIND } from "../edit.ts";
-import { WEBXDC_KIND } from "../webxdc.ts";
-import { TYPING_KIND } from "../typing.ts";
-import { VOICE_PRESENCE_KIND } from "../voice.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { type ConcordKeys, deriveConcordKeys, wrapForTarget, type WrapTarget } from "@/helpers/keys.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { EDIT_KIND } from "@/helpers/edit.ts";
+import { WEBXDC_KIND } from "@/helpers/webxdc.ts";
+import { TYPING_KIND } from "@/helpers/typing.ts";
+import { VOICE_PRESENCE_KIND } from "@/helpers/voice.ts";
 import { decoded } from "./test-utils.ts";
-import { createReceiveDecoder } from "../../client/sync/receive.ts";
+import { createReceiveDecoder } from "@/client/sync/receive.ts";
 import { FakeTime } from "@std/testing/time";
-import { RumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
-import { BehaviorSubject } from "rxjs";
+import { BehaviorSubject, of } from "rxjs";
 import {
   isRumorExpired,
   messageExpiration,
   rumorExpiration,
   stampMessageExpiration,
   TIMER_NOTICE_KIND,
-} from "../expiration.ts";
-import { ConcordChatTimelineModel } from "../../client/channels/timeline.ts";
-import { retainChannelInput } from "../../client/channels/channel-input.ts";
-import type { ConcordRumorStore } from "../../client/storage/databases/factory.ts";
+} from "@/helpers/expiration.ts";
+import { chatTimeline } from "@/client/channels/timeline.ts";
 
 function rumor(kind = 9, expires = 2): Rumor {
   const event = {
@@ -128,8 +125,6 @@ describe("disappearing Chat", () => {
   });
 
   it("judges the expiration tag by the library's strict rule (D-21)", () => {
-    // applesauce-core stores judge the tag with their own lenient rule (documented in docs/guide/storage.md by plan
-    // 04-02), so this test pins only the library's rule.
     const tagged = (tag: string[], kind = 9) => ({ kind, tags: [tag] });
     for (const tag of [["expiration", "10abc"], ["expiration", "2", "x"], ["expiration", "01"], ["expiration", "-1"]]) {
       expect(rumorExpiration(tagged(tag))).toBeUndefined();
@@ -145,41 +140,30 @@ describe("disappearing Chat", () => {
   });
 
   it("rejects expired rumors before retention", async () => {
-    const store = new RumorStore();
+    const { signer, keys, channelId } = await plane();
+    const target = { plane: "channel", channelId } as const;
+    const expiring = await sendAndOpen(keys, target, signer, 9);
+    const permanent = await sendAndOpen(keys, target, signer, 5);
+    const expiration = rumorExpiration(expiring.rumor)!;
+    const time = new FakeTime(expiration * 1000);
     try {
-      await retainChannelInput(store, rumor());
-      expect(store.getTimeline([{}])).toEqual([]);
+      const decode = createReceiveDecoder();
+      expect(decode(expiring.wrap, keys.planes.get(expiring.wrap.pubkey)!)).toBeNull();
+      expect(decode(permanent.wrap, keys.planes.get(permanent.wrap.pubkey)!)?.rumor.id).toBe(permanent.rumor.id);
     } finally {
-      store.dispose();
+      time.restore();
     }
-    // The upstream store refuses an expired rumor by its own rule, so a store with no expiry rule of its own shows
-    // whether the library's gate holds: it must never be offered the rumor, and nothing may be noted for it.
-    const offered: string[] = [];
-    let noted = 0;
-    const open = {
-      add: (added: Rumor) => {
-        offered.push(added.id);
-        return Promise.resolve(added);
-      },
-    } as unknown as ConcordRumorStore;
-    await retainChannelInput(open, rumor(), () => noted++);
-    expect({ offered, noted }).toEqual({ offered: [], noted: 0 });
-    // Non-vacuity: the same store is offered a live rumor and the callback runs for it.
-    const live = rumor(9, 4_000_000_000);
-    await retainChannelInput(open, live, () => noted++);
-    expect({ offered, noted }).toEqual({ offered: [live.id], noted: 1 });
   });
 
   it("hides messages without new traffic and gates notices on changing authority", () => {
     const time = new FakeTime(1000);
-    const store = new RumorStore();
     const allowed = new BehaviorSubject<(author: string) => boolean>(() => false);
     const bans = new BehaviorSubject<ReadonlySet<string>>(new Set());
     const values: Rumor[][] = [];
-    const sub = ConcordChatTimelineModel(bans, [{}], allowed)(store).subscribe((value) => values.push(value));
+    const sub = chatTimeline(of([rumor(), rumor(1740)]), bans, allowed, of(() => false)).subscribe((value) =>
+      values.push(value)
+    );
     try {
-      store.add(rumor());
-      store.add(rumor(1740));
       expect(values.at(-1)).toHaveLength(1);
       time.tick(1000);
       expect(values.at(-1)).toHaveLength(0);
@@ -189,7 +173,6 @@ describe("disappearing Chat", () => {
       expect(values.at(-1)).toHaveLength(0);
     } finally {
       sub.unsubscribe();
-      store.dispose();
       time.restore();
     }
   });

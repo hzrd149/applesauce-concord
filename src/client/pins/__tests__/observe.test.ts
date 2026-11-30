@@ -5,17 +5,10 @@ import { RumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject } from "rxjs";
-import { EDIT_KIND } from "../../../helpers/edit.ts";
-import {
-  createPinProof,
-  type PinEntry,
-  type PinListRead,
-  type VerifiedPin,
-  verifyPinEntry,
-} from "../../../helpers/pins.ts";
-import { retainChannelInput } from "../../channels/channel-input.ts";
-import { sealRumor } from "../../../operations/gift-wrap.ts";
-import { ConcordPinsModel, observePins } from "../observe.ts";
+import { EDIT_KIND } from "@/helpers/edit.ts";
+import { createPinProof, type PinEntry, type PinListRead, type VerifiedPin, verifyPinEntry } from "@/helpers/pins.ts";
+import { sealRumor } from "@/operations/gift-wrap.ts";
+import { ConcordPinsModel, observePins } from "@/client/pins/observe.ts";
 
 const channel = "ab".repeat(32);
 const key = new Uint8Array(32).fill(2);
@@ -100,14 +93,19 @@ describe("ConcordPinsModel", () => {
     });
   });
 
-  it("ConcordPinsModel hides a pin as soon as its author's deletion arrives", async () => {
+  it("observePins hides a pin as soon as targeted author deletion evidence arrives", async () => {
     const { original, list } = await pinned();
-    await observe(list, { now: () => 100 }, async (store, seen) => {
+    const inputs = new BehaviorSubject<Rumor[]>([]);
+    const seen: VerifiedPin[][] = [];
+    const subscription = observePins(channel, inputs, new BehaviorSubject(list), { now: () => 100 })
+      .subscribe((pins) => seen.push(pins));
+    try {
       expect(seen.at(-1)).toHaveLength(1);
-      // A kind-5 rumor reaches a channel store through retainChannelInput; store.add would only feed its delete manager.
-      await retainChannelInput(store, build(5, "", 30, [["e", original.id]]));
+      inputs.next([build(5, "", 30, [["e", original.id]])]);
       expect(seen.at(-1)).toEqual([]);
-    });
+    } finally {
+      subscription.unsubscribe();
+    }
   });
 
   it("ConcordPinsModel re-emits at the next expiry boundary and leaves no timer after unsubscribe", async () => {

@@ -2,7 +2,8 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { assertSpyCalls, resolvesNext, spy } from "@std/testing/mock";
 import { firstValueFrom, take, toArray } from "rxjs";
-import { RotationCoordinator, type RotationDiagnostic, type RotationOutcome } from "../rotation.ts";
+import { RotationCoordinator, type RotationOutcome } from "@/client/administration/rotation.ts";
+import type { RotationDiagnostic } from "@/client/runtime/rotation-diagnostic.ts";
 
 type Next = { key: Uint8Array };
 
@@ -184,6 +185,36 @@ describe("RotationCoordinator", () => {
     const expected: RotationDiagnostic[] = [{ scopeId: "root", ...diagnostics[0] }];
     expect(await seen).toEqual(expected);
     expect(h.fatal).toEqual([]);
+  });
+
+  it("forwards each decision to a parent sink in order and completes only its own stream on dispose", async () => {
+    const diagnostics = [
+      { candidateId: "first", status: "rejected" as const, reason: "malformed" as const },
+      { candidateId: "second", status: "rejected" as const, reason: "malformed" as const },
+    ];
+    const parent: RotationDiagnostic[] = [];
+    const own: RotationDiagnostic[] = [];
+    let completed = false;
+    const coordinator = new RotationCoordinator<Next>({
+      scopeId: "channel-id",
+      read: async () => ({ kind: "none", diagnostics }),
+      keyOf: (next) => next.key,
+      adopt: spy(),
+      remove: spy(),
+      onFatal: spy(),
+      diagnostics: { next: (diagnostic) => parent.push(diagnostic) },
+    });
+    coordinator.diagnostics$.subscribe({
+      next: (diagnostic) => own.push(diagnostic),
+      complete: () => completed = true,
+    });
+    coordinator.notify();
+    await coordinator.idle();
+    const expected = diagnostics.map((diagnostic) => ({ scopeId: "channel-id", ...diagnostic }));
+    expect(parent).toEqual(expected);
+    expect(own).toEqual(expected);
+    coordinator.dispose();
+    expect(completed).toBe(true);
   });
 
   it("preserves the original local transition failure as fatal", async () => {

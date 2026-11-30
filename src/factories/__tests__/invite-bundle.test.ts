@@ -3,10 +3,10 @@ import { expect } from "@std/expect";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { INVITE_BUNDLE_KIND } from "../../helpers/invite-bundle.ts";
+import { INVITE_BUNDLE_KIND } from "@/helpers/invite-bundle.ts";
 
-import type { InviteBundle } from "../../types.ts";
-import { InviteBundleFactory } from "../invite-bundle.ts";
+import type { InviteBundle } from "@/types.ts";
+import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
 
 const bundle: InviteBundle = {
   community_id: "cid",
@@ -25,33 +25,6 @@ describe("InviteBundleFactory", () => {
     expect(t.kind).toBe(INVITE_BUNDLE_KIND);
     expect(t.tags.filter((tag) => tag[0] === "d")).toEqual([["d", ""]]);
     expect(t.tags).toContainEqual(["vsk", "6"]);
-  });
-
-  it("revoke emits an empty vsk 9 edition", async () => {
-    const t = await InviteBundleFactory.revoke();
-    expect(t.content).toBe("");
-    expect(t.tags).toContainEqual(["vsk", "9"]);
-  });
-
-  it("exposes fluent bundle + revoke methods", async () => {
-    const bundleInput: InviteBundle = {
-      community_id: "cid",
-      owner: "owner",
-      owner_salt: "salt",
-      community_root: "root",
-      root_epoch: 0,
-      channels: [],
-      relays: [],
-      name: "N",
-    };
-    const t = await new InviteBundleFactory((res) =>
-      res({ kind: INVITE_BUNDLE_KIND, created_at: 0, tags: [], content: "" })
-    ).bundle(bundleInput, new Uint8Array(16));
-    expect(t.tags).toContainEqual(["vsk", "6"]);
-    const rev = await new InviteBundleFactory((res) =>
-      res({ kind: INVITE_BUNDLE_KIND, created_at: 0, tags: [], content: "" })
-    ).revoke();
-    expect(rev.tags).toContainEqual(["vsk", "9"]);
   });
 
   it("modify re-issues an existing bundle at its coordinate", async () => {

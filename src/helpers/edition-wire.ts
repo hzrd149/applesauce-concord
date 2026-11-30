@@ -1,6 +1,7 @@
 import { hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import type { DecodedEvent, EditionVersion } from "../types.ts";
 import { editionHash } from "./crypto.ts";
+import { getCryptoBackend } from "./crypto-backend.ts";
 import { parseEditionVersion } from "./edition-version.ts";
 
 const HEX = /^[0-9a-f]{64}$/i;
@@ -23,6 +24,52 @@ export interface EditionWire {
 export type EditionWire64 = Omit<EditionWire, "version"> & { version: bigint };
 
 const U64_MAX = (1n << 64n) - 1n;
+// Shared across communities: leave room for repeated scans of large resident rosters.
+const CACHE_ENTRIES = 16384;
+// UTF-16 key storage plus a conservative allowance for the bounded scalar result.
+const CACHE_BYTES = 64 * 1024 * 1024;
+const CACHE_ENTRY_BYTES = 256 * 1024;
+const RESULT_BYTES = 2048;
+const wires = new Map<string, EditionWire64>();
+let retainedBytes = 0;
+let provider = getCryptoBackend();
+
+function copyWire(wire: EditionWire64): EditionWire64 {
+  return { ...wire, vac: wire.vac && [...wire.vac] };
+}
+
+/**
+ * Key only ordinary wire values, preserving tag order, duplicates and exact spellings.
+ * Oversized or non-wire runtime inputs use the uncached parser, without new refusal rules.
+ */
+function cacheKey(
+  input: Pick<DecodedEvent, "rumor"> & Partial<Pick<DecodedEvent, "author">>,
+  expectedBinding: string | undefined,
+): string | undefined {
+  const r = input?.rumor;
+  if (
+    !r || r.kind !== 3308 || typeof r.content !== "string" || !Array.isArray(r.tags) ||
+    typeof r.pubkey !== "string" || (input.author !== undefined && typeof input.author !== "string") ||
+    (expectedBinding !== undefined && typeof expectedBinding !== "string") ||
+    r.content.length * 2 > CACHE_ENTRY_BYTES || r.tags.length > CACHE_ENTRY_BYTES / 16
+  ) return;
+  let characters = r.content.length + r.pubkey.length + (input.author?.length ?? 0) +
+    (expectedBinding?.length ?? 0);
+  if (characters * 2 > CACHE_ENTRY_BYTES) return;
+  const tags: string[][] = [];
+  for (const tag of r.tags) {
+    if (!Array.isArray(tag) || tag.length > CACHE_ENTRY_BYTES / 16) return;
+    for (const value of tag) {
+      if (typeof value !== "string") return;
+      characters += value.length + 3;
+    }
+    if (characters * 2 > CACHE_ENTRY_BYTES) return;
+    // Do not invoke a caller-supplied array toJSON while building the identity.
+    tags.push(Array.from(tag));
+  }
+  const key = JSON.stringify([expectedBinding, input.author, r.kind, r.pubkey, tags, r.content]);
+  return key.length * 2 + RESULT_BYTES <= CACHE_ENTRY_BYTES ? key : undefined;
+}
 
 /**
  * Read CORD-04 §1 from a previously authenticated rumor. An optional expected binding
@@ -40,6 +87,35 @@ export function readEditionWire(
 
 /** Read the exact wire counter rather than projecting it to the legacy number API. */
 export function readEditionWire64(
+  input: Pick<DecodedEvent, "rumor"> & Partial<Pick<DecodedEvent, "author">>,
+  expectedBinding?: string,
+): EditionWire64 | undefined {
+  const current = getCryptoBackend();
+  if (current !== provider) {
+    wires.clear();
+    retainedBytes = 0;
+    provider = current;
+  }
+  const key = cacheKey(input, expectedBinding);
+  if (key === undefined) return parseEditionWire64(input, expectedBinding);
+  let parsed = wires.get(key);
+  if (!parsed) {
+    parsed = parseEditionWire64(input, expectedBinding);
+    if (!parsed) return;
+    const bytes = key.length * 2 + RESULT_BYTES;
+    while (wires.size && (wires.size >= CACHE_ENTRIES || retainedBytes + bytes > CACHE_BYTES)) {
+      const first = wires.keys().next().value!;
+      wires.delete(first);
+      retainedBytes -= first.length * 2 + RESULT_BYTES;
+    }
+    wires.set(key, parsed);
+    retainedBytes += bytes;
+  }
+  // Never retain caller-owned source objects or expose the cache's mutable vac tuple.
+  return copyWire(parsed);
+}
+
+function parseEditionWire64(
   input: Pick<DecodedEvent, "rumor"> & Partial<Pick<DecodedEvent, "author">>,
   expectedBinding?: string,
 ): EditionWire64 | undefined {

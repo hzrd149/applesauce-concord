@@ -1,6 +1,6 @@
 {
   "name": "@applesauce/concord",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "description": "A reactive Concord protocol client and toolkit for building end-to-end-encrypted Nostr communities.",
   "exports": {
@@ -14,17 +14,18 @@
   "workspace": ["./docs"],
   "minimumDependencyAge": 0,
   "imports": {
+    "@/": "./src/",
     "@std/expect": "jsr:@std/expect@^1.0.20",
     "@std/path": "jsr:@std/path@^1.1.6",
     "@std/testing": "jsr:@std/testing@^1.0.21",
     "applesauce-core": "npm:applesauce-core@^7.1.3",
-    "applesauce-common": "npm:applesauce-common@^7.1.1",
-    "applesauce-relay": "npm:applesauce-relay@^7.1.1",
-    "applesauce-signers": "npm:applesauce-signers@^7.1",
-    "applesauce-loaders": "npm:applesauce-loaders@^7.2.0",
-    "applesauce-extra": "npm:applesauce-extra@^7.3.0",
+    "applesauce-common": "npm:applesauce-common@^7.1.2",
+    "applesauce-relay": "npm:applesauce-relay@^7.2.0",
+    "applesauce-signers": "npm:applesauce-signers@^7.3.0",
+    "applesauce-loaders": "npm:applesauce-loaders@^7.4.0",
+    "applesauce-extra": "npm:applesauce-extra@^7.4.1",
     "rxjs": "npm:rxjs@^7.8.2",
-    "nostr-idb": "npm:nostr-idb@^6.0.0",
+    "nostr-idb": "npm:nostr-idb@^6.0.1",
     "fake-indexeddb": "npm:fake-indexeddb@^6.2.8",
     "@noble/ciphers": "npm:@noble/ciphers@^2.4.0",
     "@noble/curves": "npm:@noble/curves@^2.4.0",
@@ -32,11 +33,12 @@
     "@scure/base": "npm:@scure/base@^2.4.0"
   },
   "tasks": {
-    "test": "DENO_JOBS=4 deno test --parallel --allow-read=src,e2e --allow-env=DEBUG,TERM",
-    "test:serial": "deno test --allow-read=src,e2e --allow-env=DEBUG,TERM",
+    "test": "DENO_JOBS=8 deno test --parallel --preload=src/__tests__/preload.ts --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
+    "test:serial": "deno test --preload=src/__tests__/preload.ts --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
     "test:unit": "deno task test src/",
     "test:e2e": "deno task test e2e/",
-    "check": "deno check src/ e2e/",
+    "test:conformance": "deno task test conformance/",
+    "check": "deno check src/ e2e/ conformance/",
     "lint": "deno lint",
     "fmt": "deno fmt",
     "docs:dev": "deno task --cwd docs dev",
@@ -47,9 +49,18 @@
   "nodeModulesDir": "manual",
   "fmt": {
     "lineWidth": 120,
-    "exclude": [".planning/", ".artifacts/", ".claude/", "reports/", "docs/.vitepress/cache/", "docs/.vitepress/dist/"]
+    "exclude": [
+      ".planning/",
+      ".artifacts/",
+      ".claude/",
+      "reports/",
+      "refs/",
+      "docs/.vitepress/cache/",
+      "docs/.vitepress/dist/"
+    ]
   },
   "lint": {
+    "exclude": [".planning/"],
     "rules": {
       "exclude": ["require-await"]
     }

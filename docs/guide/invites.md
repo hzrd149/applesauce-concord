@@ -12,7 +12,7 @@ See [Client](./client) for constructing and starting a `ConcordClient`.
 - **Accept a link:** `client.joinByLink(url)`.
 - **Accept a Direct Invite:** read `client.directInvites$`, then `client.joinByBundle(invite.bundle)`.
 - **Revoke a link:** `client.invites.revoke(tokenOrLink)`, which also works after you have left the community.
-- **Hand private-channel keys to a member:** `community.grantChannelAccess(channelIds, pubkey)`.
+- **Hand private-channel keys to a member:** `community.admin.grantChannelAccess(channelIds, pubkey)`.
 
 Only previewing a link before joining and sending a plain Direct Invite need the lower-level helpers; both are shown
 below.
@@ -52,8 +52,8 @@ Good to know:
   earlier keys, so they can read their history.
 - The link's `#fragment` holds the unlock token and never reaches a web server. Your app only needs to route
   `/invite/<anything>` to a page that calls `joinByLink`.
-- `community.createInvite(options)` does the same for one community and still records the link in `client.invites` when
-  the community belongs to a client.
+- `community.admin.createInvite(options)` does the same for one community and still records the link in `client.invites`
+  when the community belongs to a client.
 
 ## List your links
 
@@ -70,7 +70,8 @@ community.inviteLinks$.subscribe(links => showPublic(links.size > 0))  // every 
 
 What the manager offers:
 
-- `entries$`, `live$` and `revoked$`: all links, links not revoked, and revoked links.
+- `entries$`, `live$` and `revoked$`: all links, links not revoked, and revoked links. These and `event$`/`dirty$` are
+  read-only `ValueStream`s: subscribe, or read `.value`.
 - `get(token)` and `forCommunity(communityId)`: lookups.
 - `create(communityId, options)` and `revoke(tokenOrLink)`.
 - `unlock()` and `refresh()`: decrypt the list, or fetch it again from relays.
@@ -90,7 +91,7 @@ catch InviteRevocationPublishError:
 
 Revoking kills the bundle on relays, removes the link from the community's invite registry while you are still a member,
 and marks it revoked in your Invite List. A revoked link can never come back, and you can still revoke old links after
-leaving a community. `community.revokeInvite(link)` does the same for a link object you already hold.
+leaving a community. `community.admin.revokeInvite(link)` does the same for a link object you already hold.
 
 ## Expiry
 
@@ -226,7 +227,7 @@ await pool.publish(recipientInboxRelays, wrap)
 To give one member keys to private channels, send them a Direct Invite holding only those channels:
 
 ```
-await community.grantChannelAccess([channelId], memberPubkey)   // or channel.grantAccess(memberPubkey)
+await community.admin.grantChannelAccess([channelId], memberPubkey)   // or channel.grantAccess(memberPubkey)
 ```
 
 Good to know:

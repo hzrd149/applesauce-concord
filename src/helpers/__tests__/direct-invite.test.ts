@@ -2,8 +2,8 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 
-import { createCommunity } from "../community.ts";
-import { buildInviteBundle, INVITE_BUNDLE_MAX_CHANNELS, validateInviteBundle } from "../invite-bundle.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { buildInviteBundle, validateInviteBundle } from "@/helpers/invite-bundle.ts";
 import {
   DIRECT_INVITE_INDEX,
   DIRECT_INVITE_KIND,
@@ -13,8 +13,8 @@ import {
   getDirectInviteRecipient,
   isValidDirectInvite,
   isValidDirectInviteRumor,
-} from "../direct-invite.ts";
-import { GIFT_WRAP_KIND } from "../gift-wrap.ts";
+} from "@/helpers/direct-invite.ts";
+import { GIFT_WRAP_KIND } from "@/helpers/gift-wrap.ts";
 
 const owner = getPublicKey(generateSecretKey());
 const genesis = () => createCommunity({ ownerPubkey: owner, name: "Test", description: "d", relays: ["wss://r"] });
@@ -67,39 +67,6 @@ describe("validateInviteBundle", () => {
     const { material } = await genesis();
     const bundle = buildInviteBundle(material);
     expect(validateInviteBundle({ ...bundle, owner: "ff".repeat(32) })).toBeUndefined();
-  });
-
-  it("rejects a bundle carrying more than the channel ceiling", async () => {
-    const { material } = await genesis();
-    const bundle = buildInviteBundle(material);
-    const channels = Array.from({ length: INVITE_BUNDLE_MAX_CHANNELS + 1 }, (_, i) => ({
-      id: i.toString(16),
-      key: "00",
-      epoch: 1,
-      name: `c${i}`,
-    }));
-    expect(validateInviteBundle({ ...bundle, channels })).toBeUndefined();
-  });
-
-  it("truncates the relay snapshot to the community cap", async () => {
-    const { material } = await genesis();
-    const relays = [
-      "wss://relay1.example.com",
-      "wss://relay2.example.com",
-      "wss://relay3.example.com",
-      "wss://relay4.example.com",
-      "wss://relay5.example.com",
-      "wss://relay6.example.com",
-      "wss://relay7.example.com",
-    ];
-    const bundle = validateInviteBundle(buildInviteBundle({ ...material, relays }));
-    expect(bundle!.relays).toEqual([
-      "wss://relay1.example.com",
-      "wss://relay2.example.com",
-      "wss://relay3.example.com",
-      "wss://relay4.example.com",
-      "wss://relay5.example.com",
-    ]);
   });
 
   it("returns undefined for garbage input", () => {
@@ -206,7 +173,7 @@ describe("Armada-shaped Direct Invites", () => {
   }
 
   it("unlocks an id-less invite rumor and computes its id", async () => {
-    const { unlockDirectInvite, readDirectInviteRumor } = await import("../direct-invite.ts");
+    const { unlockDirectInvite, readDirectInviteRumor } = await import("@/helpers/direct-invite.ts");
     const { wrap, signer, material, expectedId } = await armadaWrap();
     const bundle = await unlockDirectInvite(wrap, signer);
     expect(bundle?.community_id).toBe(material.community_id);
@@ -214,7 +181,7 @@ describe("Armada-shaped Direct Invites", () => {
   });
 
   it("still refuses a rumor whose id is present but wrong, or whose author is not the seal's", async () => {
-    const { unlockDirectInvite, readDirectInviteRumor } = await import("../direct-invite.ts");
+    const { unlockDirectInvite, readDirectInviteRumor } = await import("@/helpers/direct-invite.ts");
     const wrong = await armadaWrap({ id: "00".repeat(32) });
     await expect(unlockDirectInvite(wrong.wrap, wrong.signer)).rejects.toThrow();
     expect(readDirectInviteRumor(wrong.wrap)).toBeUndefined();

@@ -10,11 +10,11 @@ import { unlockGiftWrap } from "applesauce-common/helpers/gift-wrap";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject } from "rxjs";
 
-import { createCommunity } from "../../../helpers/community.ts";
-import { buildInviteBundle } from "../../../helpers/invite-bundle.ts";
-import { setDirectInviteBundle } from "../../../operations/direct-invite.ts";
-import type { InviteBundle } from "../../../types.ts";
-import { ConcordDirectInvitesModel, type DirectInviteInbox } from "../inbox.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { buildInviteBundle } from "@/helpers/invite-bundle.ts";
+import { setDirectInviteBundle } from "@/operations/direct-invite.ts";
+import type { InviteBundle } from "@/types.ts";
+import { ConcordDirectInvitesModel, type DirectInviteInbox } from "@/client/invites/inbox.ts";
 
 const recipient = new PrivateKeySigner(generateSecretKey());
 const recipientPub = await recipient.getPublicKey();

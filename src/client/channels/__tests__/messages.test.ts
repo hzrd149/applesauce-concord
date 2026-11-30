@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import type { Rumor } from "applesauce-core/helpers/event";
-import { scopedChannelInputs, selectChannelInputs } from "../messages.ts";
+import { scopedChannelInputs, selectChannelInputs } from "@/client/channels/messages.ts";
 
 const rumor = (id: string, channel: string, ms: number, kind = 9): Rumor => ({
   id,

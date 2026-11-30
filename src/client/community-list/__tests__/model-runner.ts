@@ -19,23 +19,23 @@ import { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import type { PublishResponse } from "applesauce-relay";
-import { ConcordClient } from "../../client.ts";
-import { COMMUNITY_LIST_READ_RETRY } from "../read.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { fakeRelayPool } from "../../__tests__/test-utils.ts";
+import { ConcordClient } from "@/client/client.ts";
+import { COMMUNITY_LIST_READ_RETRY } from "@/client/community-list/read.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   type CommunityListFragment,
   decodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
+} from "@/helpers/community-list-wire.ts";
 import {
   liveCommunities,
   mergeCommunities,
   mergeCommunityTombstones,
   parseCommunityList,
   type ParsedCommunityList,
-} from "../../../helpers/community-list.ts";
-import type { CommunityListCommunity, JoinMaterial } from "../../../types.ts";
+} from "@/helpers/community-list.ts";
+import type { CommunityListCommunity, JoinMaterial } from "@/types.ts";
 import {
   type EvidenceResetCause,
   fragmentView,
@@ -55,7 +55,7 @@ import {
   type SignerMethod,
   type TraceEntry,
 } from "./model-core.ts";
-import { communityListMirrorKey } from "../../storage/key-value/keys.ts";
+import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 
 /** What a run needs besides the run itself. */
 export interface ModelEnv {
@@ -426,14 +426,14 @@ export async function runModel(run: ModelRun, env: ModelEnv): Promise<ModelTrace
     const message = publishMode === "refuse-transient" ? "error: busy" : "blocked: test";
     return [{ ok: false, from: "wss://fake", message }];
   });
-  subscriptions.push(client.diagnostics$.subscribe((diagnostic) => {
-    const extra = diagnostic as { duty?: string; key?: string };
-    record({
-      type: "diagnostic",
-      stage: diagnostic.stage,
-      ...(extra.duty !== undefined ? { duty: extra.duty } : {}),
-      ...(extra.key !== undefined ? { key: extra.key } : {}),
-    });
+  const currentFailures = new Map<string, unknown>();
+  subscriptions.push(client.communityListStatus$.subscribe((status) => {
+    for (const operation of ["publication", "read", "reconciliation"] as const) {
+      const error = status[`${operation}Error`];
+      if (currentFailures.get(operation) === error) continue;
+      currentFailures.set(operation, error);
+      record({ type: "operation-status", operation, failed: error !== undefined });
+    }
   }));
   // The client's own sync, which the lane calls directly; its public view routes receive() through the lane (WR-03).
   const sync = (client as unknown as { listSync: { receive(event: NostrEvent, unlock?: boolean): Promise<boolean> } })
@@ -704,7 +704,7 @@ export async function runModel(run: ModelRun, env: ModelEnv): Promise<ModelTrace
     const snapshot: ProbeSnapshot = {
       started: model.state === "started",
       disposed: model.state === "disposed",
-      pendingDuties: (client as unknown as { listDuties: { pending: number } }).listDuties.pending,
+      pendingDuties: (client as unknown as { document: { duties: { pending: number } } }).document.duties.pending,
       knowledge: status.knowledge as ModelKnowledge,
       pending: status.pending,
       dirty: client.communityListDirty$.value,

@@ -3,10 +3,17 @@ import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import { getEventHash } from "applesauce-core/helpers/event";
 import { nip44 } from "applesauce-core/helpers/encryption";
-import { sealRumor } from "../../operations/gift-wrap.ts";
-import { ENCRYPTED_SEAL_KIND } from "../gift-wrap.ts";
-import { createPinProof, describePinList, encodePinList, type PinEntry, readPinList, verifyPinEntry } from "../pins.ts";
-import { verifiedPins } from "../pin-projection.ts";
+import { sealRumor } from "@/operations/gift-wrap.ts";
+import { ENCRYPTED_SEAL_KIND } from "@/helpers/gift-wrap.ts";
+import {
+  createPinProof,
+  describePinList,
+  encodePinList,
+  type PinEntry,
+  readPinList,
+  verifyPinEntry,
+} from "@/helpers/pins.ts";
+import { verifiedPins } from "@/helpers/pin-projection.ts";
 
 const channel = "ab".repeat(32);
 const key = new Uint8Array(32).fill(2);

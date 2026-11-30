@@ -5,9 +5,9 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { ForumThreadFactory } from "applesauce-common/factories";
 
-import { MULTIBYTE_ASTRAL_CHAR } from "../../__tests__/cord-wire-fixtures.ts";
-import { assertSubject, SUBJECT_MAX_BYTES } from "../caps.ts";
-import { channelViewMode, displaySubject, getSubject } from "../forum.ts";
+import { MULTIBYTE_ASTRAL_CHAR } from "@/__tests__/cord-wire-fixtures.ts";
+import { assertSubject, SUBJECT_MAX_BYTES } from "@/helpers/caps.ts";
+import { channelViewMode, displaySubject, getSubject } from "@/helpers/forum.ts";
 
 const bytesOf = (value: string): number => new TextEncoder().encode(value).length;
 

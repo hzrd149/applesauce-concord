@@ -12,11 +12,11 @@ import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 
 import { createLegacyCommunity, decoded, historicalBaseRotation } from "./test-utils.ts";
-import { createCommunity } from "../community.ts";
-import { MessageAlreadyExpiredError } from "../expiration.ts";
-import { rumorMs } from "../stream.ts";
-import { bindToChannel } from "../../operations/channel.ts";
-import { JoinLeaveFactory } from "../../factories/guestbook.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { MessageAlreadyExpiredError } from "@/helpers/expiration.ts";
+import { rumorMs } from "@/helpers/stream.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { JoinLeaveFactory } from "@/factories/guestbook.ts";
 import {
   addChannelKey,
   buildRefounding,
@@ -28,13 +28,19 @@ import {
   readRekey,
   rollForward,
   wrapForTarget,
-} from "../keys.ts";
-import { baseRekeyGroupKey, channelGroupKey, controlGroupKey, grantLocator, guestbookGroupKey } from "../crypto.ts";
-import { decodeWrap, PLAINTEXT_SEAL_KIND } from "../gift-wrap.ts";
-import type { ChannelKey, ChannelMetadata, DecodedEvent, JoinMaterial } from "../../types.ts";
+} from "@/helpers/keys.ts";
+import {
+  baseRekeyGroupKey,
+  channelGroupKey,
+  controlGroupKey,
+  grantLocator,
+  guestbookGroupKey,
+} from "@/helpers/crypto.ts";
+import { decodeWrap, PLAINTEXT_SEAL_KIND } from "@/helpers/gift-wrap.ts";
+import type { ChannelKey, ChannelMetadata, DecodedEvent, JoinMaterial } from "@/types.ts";
 
-import { giftWrap } from "../../operations/gift-wrap.ts";
-import { foldControl } from "../control.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { foldControl } from "@/helpers/control.ts";
 
 const exactGrantHash = "1f9fd0df01ee39d92fa9b91eb9d5fb650069d0ffed814c1192986f3f52900a91";
 

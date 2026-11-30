@@ -1,20 +1,26 @@
-import type { DecodedEvent, RumorTemplate } from "../../types.ts";
-import { createCommunity, type Genesis } from "../community.ts";
+import type { DecodedEvent, RumorTemplate } from "@/types.ts";
+import { createCommunity, type Genesis } from "@/helpers/community.ts";
 import type { ISigner } from "applesauce-signers";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { baseRekeyGroupKey, epochKeyCommitment } from "../crypto.ts";
-import { buildRekeyRumors, bytesToBase64, encodeWrappedKey, rekeyLocator, ROOT_SCOPE_HEX } from "../rekey.ts";
-import { type ConcordKeys, deriveConcordKeys, type RefoundingPlan, rollForward, wrapForTarget } from "../keys.ts";
+import { baseRekeyGroupKey, epochKeyCommitment } from "@/helpers/crypto.ts";
+import { buildRekeyRumors, bytesToBase64, encodeWrappedKey, rekeyLocator, ROOT_SCOPE_HEX } from "@/helpers/rekey.ts";
+import {
+  type ConcordKeys,
+  deriveConcordKeys,
+  type RefoundingPlan,
+  rollForward,
+  wrapForTarget,
+} from "@/helpers/keys.ts";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { giftWrap } from "../../operations/gift-wrap.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
 
 /** Independently authored historical peer base event; deliberately bypasses the compliant writer.
  * Also supplies hostile peer inputs for receive-authority regressions. Never used by production. */
 export async function historicalBaseRotation(
   keys: ConcordKeys,
   signer: ISigner,
-  opts: Omit<Parameters<typeof import("../keys.ts").buildRefounding>[2], "state">,
+  opts: Omit<Parameters<typeof import("@/helpers/keys.ts").buildRefounding>[2], "state">,
 ): Promise<RefoundingPlan> {
   const material = keys.material;
   const newEpoch = material.root_epoch + 1;

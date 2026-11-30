@@ -1,6 +1,5 @@
 // CORD-03 §1/§5 and CORD-06 §1: Channel access deliveries are never rotations.
-import { schnorr } from "@noble/curves/secp256k1.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { schnorr, sha256 } from "./crypto-provider.ts";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { base64 } from "@scure/base";
 import type { EventTemplate } from "applesauce-core/helpers/event";

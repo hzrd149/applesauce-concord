@@ -3,15 +3,8 @@
 // probing different keys; use decodeWrapCached only with the known plane key.
 
 import { safeParse, setCachedValue } from "applesauce-core/helpers";
-import {
-  getEventHash,
-  isRumor,
-  kinds,
-  type NostrEvent,
-  verifyRumor,
-  verifyWrappedEvent,
-} from "applesauce-core/helpers/event";
-import { nip44 } from "applesauce-core/helpers/encryption";
+import { isRumor, kinds, type NostrEvent } from "applesauce-core/helpers/event";
+import { getEventHash, nip44, verifyRumor, verifyWrappedEvent } from "./crypto-provider.ts";
 import { assertEnvelopeCap } from "./caps.ts";
 import { rumorMs } from "./stream.ts";
 import type { DecodedEvent, RawEvent, Rumor } from "../types.ts";

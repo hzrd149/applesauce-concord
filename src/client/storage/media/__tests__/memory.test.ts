@@ -1,6 +1,6 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { createMemoryMediaStoreFactory } from "../memory.ts";
+import { createMemoryMediaStoreFactory } from "@/client/storage/media/memory.ts";
 
 // Like the SQLite tests, load the Node builtin without requiring ambient Node type definitions.
 const bufferSpecifier = "node:buffer";

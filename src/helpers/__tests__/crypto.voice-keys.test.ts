@@ -6,9 +6,9 @@ import { expect } from "@std/expect";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 
-import { concordHkdf, groupKey, voiceGroupKey, voiceMediaKey, voiceSenderKey } from "../crypto.ts";
-import { voiceKeysFor } from "../community.ts";
-import type { ChannelKey, ChannelMetadata, JoinMaterial } from "../../types.ts";
+import { concordHkdf, groupKey, voiceGroupKey, voiceMediaKey, voiceSenderKey } from "@/helpers/crypto.ts";
+import { voiceKeysFor } from "@/helpers/community.ts";
+import type { ChannelKey, ChannelMetadata, JoinMaterial } from "@/types.ts";
 
 const ROOT_HEX = bytesToHex(new Uint8Array(32).fill(7));
 const PRIVATE_KEY_HEX = bytesToHex(new Uint8Array(32).fill(11));

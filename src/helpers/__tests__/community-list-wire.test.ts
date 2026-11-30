@@ -2,15 +2,15 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { base64urlnopad } from "@scure/base";
-import { controlSignerGroupKey } from "../crypto.ts";
-import { mergeCommunities, mergeCommunityTombstones, reviseSnapshot } from "../community-list.ts";
-import type { CommunityListCommunity, JoinMaterial } from "../../types.ts";
+import { controlSignerGroupKey } from "@/helpers/crypto.ts";
+import { mergeCommunities, mergeCommunityTombstones, reviseSnapshot } from "@/helpers/community-list.ts";
+import type { CommunityListCommunity, JoinMaterial } from "@/types.ts";
 import {
   decodeCommunityListFragment,
   decodeLegacyCommunityList,
   encodeCommunityListFragment,
   encodeCommunityListSnapshot,
-} from "../community-list-wire.ts";
+} from "@/helpers/community-list-wire.ts";
 
 const material: JoinMaterial = {
   community_id: "00".repeat(32),
@@ -41,7 +41,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
     expect(encodeCommunityListSnapshot(material).community_id).toBe("A".repeat(43));
   });
 
-  it("rewrites seed cosmetics and keeps held roots but not transition state, without modifying recovery state", () => {
+  it("rewrites seed cosmetics and excludes local lineage without modifying recovery state", () => {
     const seed = { ...material, name: "old", relays: [], channels: [{ ...material.channels[0], name: "old" }] };
     const current = {
       ...material,
@@ -49,7 +49,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
       prev_root: material.community_root,
     };
     const json = encodeCommunityListFragment({ frags: 1, entries: [{ ...entry, current, seed }], tombstones: [] });
-    expect(JSON.parse(json).entries[0].current.held_roots).toEqual([{ epoch: 0, key: material.community_root }]);
+    expect(JSON.parse(json).entries[0].current.held_roots).toBeUndefined();
     expect(json).not.toContain("prev_root");
     expect(seed.name).toBe("old");
     expect(current.held_roots).toHaveLength(1);
@@ -59,6 +59,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
     const seed = {
       ...material,
       name: "old",
+      relays: ["wss://old.example"],
       channels: [{ ...material.channels[0], name: "old", held: [{ epoch: 0, key: material.owner }] }],
     };
     const current = { ...material, root_epoch: 1, community_root: material.owner };
@@ -67,6 +68,7 @@ describe("CORD-02 §8 fragment wire boundary", () => {
     );
     expect(wire.entries[0].seed.root_epoch).toBe(0);
     expect(wire.entries[0].seed.name).toBe("new");
+    expect(wire.entries[0].seed.relays).toEqual(current.relays);
     expect(wire.entries[0].seed.channels[0].name).toBe("renamed");
     expect(wire.entries[0].seed.channels[0].held).toBeUndefined();
     const decoded = decodeCommunityListFragment(JSON.stringify(wire));
@@ -142,11 +144,10 @@ describe("CORD-02 §8 fragment wire boundary", () => {
       encodeCommunityListFragment({ frags: 1, entries: [{ ...entry, current, seed: current }], tombstones: [] }),
     );
     for (
-      const field of ["icon", "expires_at", "creator_npub", "label", "prev_root"]
+      const field of ["icon", "expires_at", "creator_npub", "label", "prev_root", "refounder", "held_roots"]
     ) {
       expect(wire.entries[0].current).not.toHaveProperty(field);
     }
-    expect(wire.entries[0].current.refounder).toBe(material.owner);
     expect(wire.entries[0].current.control_root).toBe(base64urlnopad.encode(hexToBytes(material.control_root!)));
     expect(wire.entries[0].current.community_root).toBe(base64urlnopad.encode(hexToBytes(material.community_root)));
   });
@@ -428,7 +429,7 @@ describe("Armada-written fragments", () => {
     expect(decoded.entries[0].current.community_root).toBe(material.community_root);
   });
 
-  it("keeps Armada's hex held_roots, refounder and channel priors through a library rewrite", () => {
+  it("imports Armada's hex history extensions for local recovery without serializing them again", () => {
     const prior = "99".repeat(32);
     const json = JSON.stringify({
       frags: 1,
@@ -457,11 +458,12 @@ describe("Armada-written fragments", () => {
     expect(current.channels[0].held).toEqual([{ key: prior, epoch: 1, retired_at: 7 }]);
 
     const rewritten = JSON.parse(encodeCommunityListFragment(decoded)).entries[0];
-    expect(rewritten.current.held_roots).toEqual([{ epoch: 0, key: prior, retired_at: 9, refounder: material.owner }]);
-    expect(rewritten.current.refounder).toBe(material.owner);
-    expect(rewritten.current.channels[0].priors).toEqual([{ key: prior, epoch: 1, retired_at: 7 }]);
+    expect(rewritten.current.held_roots).toBeUndefined();
+    expect(rewritten.current.refounder).toBeUndefined();
+    expect(rewritten.current.channels[0].priors).toBeUndefined();
     expect(rewritten.current.channels[0].held).toBeUndefined();
     expect(rewritten.channel_cuts).toEqual([{ id: material.channels[0].id, epoch: 1 }]);
+    expect(decoded.entries[0].current).toEqual(current);
   });
 
   it("keeps an established cutoff through cutoffless snapshots and conflicting copies of the same source", () => {
@@ -525,17 +527,30 @@ describe("Armada-written fragments", () => {
     }
   });
 
-  it("never writes provisional rotation evidence into held_roots", () => {
+  it("writes only current and seed anchor secrets, never intermediate roots or same-epoch siblings", () => {
+    const sameEpochSibling = "ad".repeat(32);
+    const intermediate = "ae".repeat(32);
+    const prior = "af".repeat(32);
+    const seed = { ...material, channels: [{ ...material.channels[0], held: [{ epoch: 0, key: prior }] }] };
     const current = {
       ...material,
+      community_root: "ac".repeat(32),
+      root_epoch: 3,
       held_roots: [
-        { epoch: 0, key: material.community_root },
-        { epoch: 1, key: material.owner, candidate_id: "aa".repeat(32) },
+        { epoch: 1, key: intermediate },
+        { epoch: 3, key: sameEpochSibling, candidate_id: "aa".repeat(32) },
       ],
+      channels: [{ ...material.channels[0], epoch: 3, held: [{ epoch: 1, key: prior }] }],
     };
-    const wire = JSON.parse(
-      encodeCommunityListFragment({ frags: 1, entries: [{ ...entry, current, seed: current }], tombstones: [] }),
-    );
-    expect(wire.entries[0].current.held_roots).toEqual([{ epoch: 0, key: material.community_root }]);
+    const wire = encodeCommunityListFragment({ frags: 1, entries: [{ ...entry, current, seed }], tombstones: [] });
+    const decoded = decodeCommunityListFragment(wire).entries[0];
+    expect(decoded.seed.community_root).toBe(seed.community_root);
+    expect(decoded.current.community_root).toBe(current.community_root);
+    expect(decoded.seed.channels[0].key).toBe(seed.channels[0].key);
+    expect(decoded.current.channels[0].key).toBe(current.channels[0].key);
+    for (const secret of [sameEpochSibling, intermediate, prior]) {
+      expect(wire).not.toContain(secret);
+      expect(wire).not.toContain(b64(secret));
+    }
   });
 });

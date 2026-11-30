@@ -6,7 +6,7 @@
 // owner (proven by community_id) and resolved outward, so the roster is folded
 // owner-first to break the apparent circularity (CORD-04 §1).
 
-import { getEventHash } from "applesauce-core/helpers/event";
+import { getEventHash } from "./crypto-provider.ts";
 import type { EditionVersion, Rumor } from "../types.ts";
 import { PERM, VSK } from "../types.ts";
 import type {
@@ -56,13 +56,19 @@ import {
 } from "./channel-sync.ts";
 import { type CategoryDocument, parseCategory, projectCategories } from "./categories.ts";
 import {
+  createWritersEditionParser,
   extendsWritersEdition,
   foldWritersLedger,
-  parseWritersEdition,
   type WritersEdition,
   type WritersLedgerState,
 } from "./writers.ts";
-import { openChannelMetadataV2, parseChannelMetadataV2 } from "./channel-metadata-v2.ts";
+import {
+  isCategoryId,
+  isChannelPosition,
+  isChannelTopic,
+  openChannelMetadataV2,
+  parseChannelMetadataV2,
+} from "./channel-metadata-v2.ts";
 import type { EditionPin } from "./editions.ts";
 import { readEditionWire } from "./edition-wire.ts";
 import {
@@ -138,10 +144,14 @@ interface Edition {
   source: DecodedEvent;
 }
 
-function parseEdition(d: DecodedEvent, binding: string): Edition | null {
+function parseEdition(
+  d: DecodedEvent,
+  binding: string,
+  readWire: typeof readEditionWire = readEditionWire,
+): Edition | null {
   const r = d.rumor;
   if (typeof r?.id !== "string" || !isKey(d.author)) return null;
-  const wire = readEditionWire(d, binding);
+  const wire = readWire(d, binding);
   if (!wire || wire.version === 0) return null;
   return {
     vsk: wire.vsk,
@@ -156,6 +166,73 @@ function parseEdition(d: DecodedEvent, binding: string): Edition | null {
     rumorId: r.id,
     ms: d.ms,
     source: d,
+  };
+}
+
+/** Structural work is reusable across mode passes, never across authority/time invocations. */
+interface ControlParsing {
+  cid: Uint8Array;
+  grant(member: string): string;
+  wire: typeof readEditionWire;
+  edition(event: DecodedEvent): Edition | null;
+  writers: ReturnType<typeof createWritersEditionParser>;
+  channel(edition: Edition): ReturnType<typeof parseChannelMetadataV2>;
+  openChannel(
+    channel: Extract<NonNullable<ReturnType<typeof parseChannelMetadataV2>>, { form: "sealed" }>,
+  ): ReturnType<typeof openChannelMetadataV2>;
+}
+
+function controlParsing(material: JoinMaterial, cid: Uint8Array, binding: string): ControlParsing {
+  const grants = new Map<string, string>();
+  const wires = new WeakMap<object, ReturnType<typeof readEditionWire>>();
+  const editions = new WeakMap<DecodedEvent, Edition | null>();
+  const channels = new WeakMap<Edition, ReturnType<typeof parseChannelMetadataV2>>();
+  const opened = new WeakMap<object, ReturnType<typeof openChannelMetadataV2>>();
+  const wire: typeof readEditionWire = (event) => {
+    if (!wires.has(event)) wires.set(event, readEditionWire(event, binding));
+    return wires.get(event);
+  };
+  return {
+    cid,
+    grant(member) {
+      let id = grants.get(member);
+      if (id === undefined) {
+        id = grantLocator(cid, member);
+        grants.set(member, id);
+      }
+      return id;
+    },
+    wire,
+    edition(event) {
+      if (!editions.has(event)) editions.set(event, parseEdition(event, binding, wire));
+      return editions.get(event)!;
+    },
+    writers: createWritersEditionParser(material.community_id),
+    channel(edition) {
+      if (!channels.has(edition)) {
+        channels.set(
+          edition,
+          parseChannelMetadataV2(
+            { vsk: edition.vsk, eid: edition.eid, prevHash: edition.prev },
+            edition.content,
+          ),
+        );
+      }
+      return channels.get(edition);
+    },
+    openChannel(channel) {
+      if (!opened.has(channel)) {
+        const held = material.channels.find((key) => key.id === channel.channel);
+        const exact = held && [held, ...(held.held ?? [])].find((key) => BigInt(key.epoch) === channel.epoch);
+        opened.set(
+          channel,
+          exact && isKey(exact.key)
+            ? openChannelMetadataV2(channel, { epoch: exact.epoch, key: hexToBytes(exact.key) })
+            : undefined,
+        );
+      }
+      return opened.get(channel);
+    },
   };
 }
 
@@ -259,7 +336,7 @@ export type ChannelFieldRule<V> =
   | { disposition: "required"; guard: ChannelFieldGuard<V> }
   | { disposition: "optional"; guard: ChannelFieldGuard<V> };
 
-/** A rule table total over {@link ChannelMetadataDeclared}'s five members. */
+/** A rule table total over {@link ChannelMetadataDeclared}'s members. */
 export type ChannelMetadataFoldRules = {
   [K in keyof ChannelMetadataDeclared]: ChannelFieldRule<ChannelMetadataDeclared[K]>;
 };
@@ -338,6 +415,9 @@ export const CHANNEL_METADATA_FOLD_RULES: ChannelMetadataFoldRules = {
   private: { disposition: "required", guard: isBooleanValue },
   deleted: { disposition: "optional", guard: isBooleanValue },
   custom: { disposition: "optional", guard: isCustomRecord },
+  topic: { disposition: "optional", guard: isChannelTopic },
+  position: { disposition: "optional", guard: isChannelPosition },
+  category: { disposition: "optional", guard: isCategoryId },
 };
 
 /**
@@ -550,43 +630,86 @@ function dependencyComponents(graph: Map<string, Set<string>>): string[][] {
  * @param material Community identity and key material.
  * @param previous Optional same-community verification; continuity consumers
  *   retains display floors and historical proof across store/model compaction.
+ * @param options `nowMs` is the Unix-ms time Writers ledger entries are judged against (entries dated over an hour
+ *   later are not yet authorized); pass it so the fold is a pure function of its inputs. Omitted, the current time.
  */
 export function foldControl(
   events: DecodedEvent[],
   material: JoinMaterial,
   previous?: ControlVerification,
+  options: ControlFoldOptions = {},
 ): CommunityState {
+  const nowMs = options.nowMs ?? Date.now();
   const cid = hexToBytes(material.community_id);
   const everyone = everyoneLocator(cid);
+  const binding = editionBinding(cid);
+  const parsing = controlParsing(material, cid, binding);
   const continuity = previous?.communityId === material.community_id ? previous : undefined;
   const activation = continuity?.activation;
   if (
     activation ||
     events.some((event) => {
-      const wire = readEditionWire(event, editionBinding(cid));
+      const wire = parsing.wire(event, binding);
       return wire?.eid === everyone && wire.vsk === VSK.ROLE_V2;
     })
   ) {
-    const modern = foldControlMode(events, material, continuity, true, activation?.legacy);
+    // The owner-authored switching edition determines the legacy channel list independently
+    // of the roster (CORD-04 §2). Seed that list before folding hundreds of Grants, rather
+    // than discovering it at the end and repeating the entire authority graph.
+    let legacy = activation?.legacy;
+    let origin: Edition | undefined;
+    for (const event of events) {
+      if (event.author !== material.owner) continue;
+      const edition = parsing.edition(event);
+      if (
+        !edition || edition.vsk !== VSK.ROLE_V2 || edition.eid !== everyone || edition.prev ||
+        (origin && (compareVersion(edition.version, origin.version) ||
+              edition.rumorId.localeCompare(origin.rumorId)) >= 0)
+      ) continue;
+      try {
+        const body = parseRosterJson(edition.content);
+        const document = isCustomRecord(body) && readEveryoneRole(body);
+        if (!document) continue;
+        origin = edition;
+        legacy = document.legacy;
+      } catch {
+        // A malformed switching candidate must not hide the valid one.
+      }
+    }
+    const modern = foldControlMode(events, material, continuity, nowMs, true, legacy, parsing);
     if (modern.everyone && modern.controlVerification?.activation) {
-      const legacy = modern.controlVerification.activation.legacy;
-      if (legacy && legacy !== activation?.legacy) return foldControlMode(events, material, continuity, true, legacy);
+      const settled = modern.controlVerification.activation.legacy;
+      if (
+        settled !== legacy &&
+        (!settled || !legacy || settled.length !== legacy.length || settled.some((id, i) => id !== legacy[i]))
+      ) {
+        return foldControlMode(events, material, continuity, nowMs, true, settled, parsing);
+      }
       return modern;
     }
     if (activation) return modern; // do not restore legacy authority during a gap
   }
-  return foldControlMode(events, material, continuity, false);
+  return foldControlMode(events, material, continuity, nowMs, false, undefined, parsing);
+}
+
+/** Inputs to {@link foldControl} beyond the retained evidence. */
+export interface ControlFoldOptions {
+  /** Unix ms the fold judges time-bounded evidence against; defaults to the current time. */
+  nowMs?: number;
 }
 
 function foldControlMode(
   events: DecodedEvent[],
   material: JoinMaterial,
   previous: ControlVerification | undefined,
+  nowMs: number,
   v2: boolean,
-  legacyChannels?: readonly string[],
+  legacyChannels: readonly string[] | undefined,
+  parsing: ControlParsing,
 ): CommunityState {
   const owner = material.owner;
-  const cid = hexToBytes(material.community_id);
+  const cid = parsing.cid;
+  const grantId = parsing.grant;
   const pending = new Map<string, ControlPendingEvidence>();
   const note = (value: ControlPendingEvidence): void => {
     pending.set(JSON.stringify(value), value);
@@ -604,8 +727,7 @@ function foldControlMode(
     ]
       .map((head) => head.edition)
     : [];
-  const binding = editionBinding(cid);
-  const parsed = [...events, ...restored].map((event) => parseEdition(event, binding))
+  const parsed = [...events, ...restored].map((event) => parsing.edition(event))
     .filter((e): e is Edition => e !== null);
   const served = new Set(events.map((event) => event.author + ":" + event.rumor.id));
   const isServed = (e: Edition | DecodedEvent): boolean =>
@@ -616,6 +738,7 @@ function foldControlMode(
   let incomplete = false;
   const pauseLocator = signalLocator(cid, PAUSE_SIGNAL_ID);
   const retained = new Map<string, Candidate>();
+  let channelPins: Set<string> | undefined;
   for (const edition of parsed) {
     let body: unknown;
     try {
@@ -633,7 +756,11 @@ function foldControlMode(
     switch (edition.vsk) {
       case VSK.PINS:
         // CORD-04 §7: content-level failures never refuse the edition or split its chain.
-        if (!parsed.some((channel) => channel.vsk === VSK.CHANNEL && pinsLocator(cid, channel.eid) === edition.eid)) {
+        channelPins ??= new Set(
+          [...new Set(parsed.filter((channel) => channel.vsk === VSK.CHANNEL).map((channel) => channel.eid))]
+            .map((eid) => pinsLocator(cid, eid)),
+        );
+        if (!channelPins.has(edition.eid)) {
           continue;
         }
         break;
@@ -684,7 +811,7 @@ function foldControlMode(
         if (!c.sync) continue;
         break;
       case VSK.WRITERS:
-        c.writers = parseWritersEdition(edition.source, material.community_id);
+        c.writers = parsing.writers(edition.source);
         if (!c.writers) continue;
         break;
       case VSK.GRANT:
@@ -693,7 +820,7 @@ function foldControlMode(
           const member = readRosterId(body.member);
           const ids = body.role_ids === undefined ? [] : body.role_ids;
           if (
-            !member || edition.eid !== grantLocator(cid, member) || !Array.isArray(ids) ||
+            !member || edition.eid !== grantId(member) || !Array.isArray(ids) ||
             (body.control_wrap !== undefined && typeof body.control_wrap !== "string")
           ) continue;
           const roles = ids.slice(0, 64).map(readRosterId);
@@ -703,7 +830,7 @@ function foldControlMode(
         }
         if (
           !isCustomRecord(body) || !isKey(body.member) ||
-          edition.eid !== grantLocator(cid, body.member) ||
+          edition.eid !== grantId(body.member) ||
           !Array.isArray(body.role_ids) || !body.role_ids.every(isKey)
         ) continue;
         c.grant = { member: body.member, role_ids: body.role_ids };
@@ -728,18 +855,11 @@ function foldControlMode(
             (!edition.marked && legacyChannelSet && !legacyChannelSet.has(edition.eid)))
         ) continue;
         if (v2 || (edition.marked && isCustomRecord(body) && body.private === true && "sealed" in body)) {
-          const channel = parseChannelMetadataV2(
-            { vsk: edition.vsk, eid: edition.eid, prevHash: edition.prev },
-            edition.content,
-          );
+          const channel = parsing.channel(edition);
           if (channel?.deleted) {
             c.channel = { channel_id: edition.eid, name: "", private: channel.private, deleted: true };
           } else if (channel?.form === "sealed") {
-            const held = material.channels.find((key) => key.id === edition.eid);
-            const exact = held && [held, ...(held.held ?? [])].find((key) => BigInt(key.epoch) === channel.epoch);
-            const details = exact && isKey(exact.key)
-              ? openChannelMetadataV2(channel, { epoch: exact.epoch, key: hexToBytes(exact.key) })
-              : undefined;
+            const details = parsing.openChannel(channel);
             c.channel = {
               ...(details?.fields ?? {}),
               channel_id: edition.eid,
@@ -859,13 +979,13 @@ function foldControlMode(
     if (c.pin) {
       c.pins = grantCandidates.filter((g) =>
         g.grant!.member === c.edition.author &&
-        g.edition.eid === grantLocator(cid, c.edition.author) &&
+        g.edition.eid === grantId(c.edition.author) &&
         g.edition.eid === c.pin![0] && String(g.edition.version) === c.pin![1] &&
         g.edition.selfHash === c.pin![2]
       );
     }
     if (
-      !c.pins.length && c.pin && c.pin[0] === grantLocator(cid, c.edition.author) &&
+      !c.pins.length && c.pin && c.pin[0] === grantId(c.edition.author) &&
       !grantCandidates.some((g) => g.edition.eid === c.pin![0] && String(g.edition.version) === c.pin![1])
     ) {
       // A compacted plane keeps only Grant heads: a citation of a superseded Grant version that is no longer held is
@@ -877,7 +997,7 @@ function foldControlMode(
     }
     if (!c.pins.length) {
       note({
-        eid: c.pin?.[0] ?? grantLocator(cid, c.edition.author),
+        eid: c.pin?.[0] ?? grantId(c.edition.author),
         version: c.pin ? parseEditionVersion(c.pin[1]) : undefined,
         hash: c.pin?.[2],
         actor: c.edition.author,
@@ -919,13 +1039,15 @@ function foldControlMode(
   // A lower staff edition can be the required link to a higher owner edition.
   // Verify that link with its own dependencies instead of discarding it merely
   // because it cannot win the entity's current-head competition.
+  const extended = new Set(
+    candidates.filter((c) => c.edition.prev !== undefined).map((c) =>
+      entityKey(c.edition) + ":" + String(BigInt(c.edition.version) - 1n) + ":" + c.edition.prev
+    ),
+  );
   const supportsChain = (c: Candidate): boolean => {
     const floor = continuity?.heads.get(c.edition.eid);
     return c.edition.version === 1 || floor?.hash === c.edition.selfHash ||
-      candidates.some((next) =>
-        entityKey(next.edition) === entityKey(c.edition) &&
-        BigInt(next.edition.version) === BigInt(c.edition.version) + 1n && next.edition.prev === c.edition.selfHash
-      );
+      extended.has(entityKey(c.edition) + ":" + String(c.edition.version) + ":" + c.edition.selfHash);
   };
   const bans = candidates.filter((c) =>
     c.edition.vsk === VSK.BANLIST && canCompete(c) &&
@@ -937,7 +1059,7 @@ function foldControlMode(
     list.push(c);
     memberGrants.set(c.grant!.member, list);
   }
-  const currentGrantKey = (member: string) => "entity:" + VSK.GRANT + ":" + grantLocator(cid, member);
+  const currentGrantKey = (member: string) => "entity:" + VSK.GRANT + ":" + grantId(member);
   const roleKey = (role: string) => "entity:" + VSK.ROLE + ":" + role;
   // Conservative rank/bit bounds over possible current Role heads. A held Role
   // supplying neither the required bit nor the minimum rank is not a support
@@ -1059,7 +1181,7 @@ function foldControlMode(
         addRoles(c.pins, node.historical ? PERM.MANAGE_ROLES : requiredBit(c));
         if (c.role && !v2) {
           // CORD-04 §§3, 5: an edit cannot supply its own target-rank witness.
-          for (const prior of candidates) {
+          for (const prior of nodes.get(entityKey(c.edition))!.candidates) {
             if (
               prior.role && prior.edition.eid === c.edition.eid &&
               BigInt(prior.edition.version) === BigInt(c.edition.version) - 1n &&
@@ -1070,7 +1192,7 @@ function foldControlMode(
           }
           if (
             c.edition.version !== 1 && !isVerifiedRoleFloor(c) &&
-            !candidates.some((prior) =>
+            !nodes.get(entityKey(c.edition))!.candidates.some((prior) =>
               prior.role && prior.edition.eid === c.edition.eid &&
               BigInt(prior.edition.version) === BigInt(c.edition.version) - 1n &&
               prior.edition.selfHash === c.edition.prev
@@ -1208,7 +1330,7 @@ function foldControlMode(
       return true;
     }
     if (!c.pin && !needsPin(c)) return true;
-    const eid = grantLocator(cid, c.edition.author);
+    const eid = grantId(c.edition.author);
     if (c.pin && c.pin[0] !== eid) return false;
     const actorGrant = selected.get(currentGrantKey(c.edition.author))?.edition;
     const stated = c.pin && BigInt(c.pin[1]);
@@ -1350,7 +1472,7 @@ function foldControlMode(
         banned: banlist,
         roleRank: (id) => suspended.has(id) || roles.get(id)?.deleted ? undefined : roles.get(id)?.rank,
         memberRank: (id) =>
-          suspended.has(grantLocator(cid, id)) || (grants.get(id) ?? []).some((role) => suspended.has(role))
+          suspended.has(grantId(id)) || (grants.get(id) ?? []).some((role) => suspended.has(role))
             ? undefined
             : standing(id).rank ?? null,
       };
@@ -1414,7 +1536,7 @@ function foldControlMode(
           // A restored exact verified floor already carries the prior transition's
           // proof. Recheck current actor rank/bits; newly received edits need a predecessor.
           (c.edition.version === 1 || isVerifiedRoleFloor(c) ||
-            candidates.some((prior) =>
+            nodes.get(entityKey(c.edition))!.candidates.some((prior) =>
               verifiedRoles.has(prior) && prior.edition.eid === c.edition.eid &&
               BigInt(prior.edition.version) === BigInt(c.edition.version) - 1n &&
               prior.edition.selfHash === c.edition.prev &&
@@ -1457,6 +1579,7 @@ function foldControlMode(
     }
     return head;
   };
+  let controlAddress: string | undefined;
   for (const component of dependencyComponents(graph)) {
     const internal = new Set(component);
     for (const key of component) {
@@ -1509,9 +1632,9 @@ function foldControlMode(
       if (node.candidates[0].writers) {
         const entries = node.candidates.filter((c) => c.writers);
         const channel = entries[0].writers!.channelId;
-        const address = controlKeyFor(material).pk;
+        const address = controlAddress ??= controlKeyFor(material).pk;
         const ledger = foldWritersLedger(entries.map((c) => c.writers!), {
-          nowMs: Date.now(),
+          nowMs,
           authorize: (edition) => eligible.some((entry) => entry.writers === edition),
           floor: continuity?.writerLedgers?.get(channel),
           isCompacted: (edition) =>
@@ -1703,7 +1826,7 @@ function foldControlMode(
           const ready = targetSupportReady(
             // Only settled Grants and verified suspensions are rank evidence.
             // An unauthorized raw candidate cannot immunize an absent target.
-            !suspended.has(grantLocator(cid, target)),
+            !suspended.has(grantId(target)),
             grants.get(target),
             (rid) => !suspended.has(rid) && (v2 || roles.has(rid)),
           );

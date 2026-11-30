@@ -1,18 +1,19 @@
 // Concord cryptographic derivations (CORD-02 Appendix A).
 
-import { hkdf } from "@noble/hashes/hkdf.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "./crypto-provider.ts";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { numberToBytesBE } from "@noble/curves/utils.js";
 import { parseEditionVersion } from "./edition-version.ts";
-import { nip44 } from "applesauce-core/helpers/encryption";
 import { base64 } from "@scure/base";
+import { cachedGroupKey, type GroupKeyInput } from "./group-key-cache.ts";
+import { type CryptoBackend, getCryptoBackend, getDefaultCryptoBackend } from "./crypto-backend.ts";
 
 /** A 32-byte all-zero id, used where a derivation label has no meaningful id. */
 const ZERO_32 = new Uint8Array(32);
 
-const SECP_ORDER: bigint = secp256k1.Point.Fn.ORDER;
+const Fn = secp256k1.Point.Fn;
+const SECP_ORDER: bigint = Fn.ORDER;
 
 function bytesToBigInt(bytes: Uint8Array): bigint {
   let v = 0n;
@@ -39,12 +40,23 @@ export function concordHkdf(
   epoch?: number | bigint,
   extraInfo?: Uint8Array,
 ): Uint8Array {
+  return hkdfWithBackend(getCryptoBackend(), secret, label, id, epoch, extraInfo);
+}
+
+function hkdfWithBackend(
+  backend: Pick<CryptoBackend, "hkdf">,
+  secret: Uint8Array,
+  label: string,
+  id: Uint8Array,
+  epoch?: number | bigint,
+  extraInfo?: Uint8Array,
+): Uint8Array {
   if (id.length !== 32) throw new Error("hkdf id must be 32 bytes");
   const parts: Uint8Array[] = [utf8ToBytes(label), new Uint8Array([0x00]), id];
   if (epoch !== undefined) parts.push(numberToBytesBE(epoch, 8));
   if (extraInfo) parts.push(extraInfo);
   const info = concatBytes(...parts);
-  return hkdf(sha256, secret, new Uint8Array(0), info, 32);
+  return backend.hkdf(secret, new Uint8Array(0), info, 32);
 }
 
 /**
@@ -53,6 +65,7 @@ export function concordHkdf(
  * retry (counter from 0). The reject branch is ~2^-128 rare.
  */
 function scalarNormalize(
+  backend: Pick<CryptoBackend, "hkdf">,
   secret: Uint8Array,
   label: string,
   id: Uint8Array,
@@ -61,7 +74,7 @@ function scalarNormalize(
 ): Uint8Array {
   if (isValidScalar(firstSeed)) return firstSeed;
   for (let counter = 0; counter < 256; counter++) {
-    const seed = concordHkdf(secret, label, id, epoch, new Uint8Array([counter]));
+    const seed = hkdfWithBackend(backend, secret, label, id, epoch, new Uint8Array([counter]));
     if (isValidScalar(seed)) return seed;
   }
   throw new Error("scalar_normalize exhausted (astronomically unlikely)");
@@ -171,9 +184,31 @@ export function controlKeyFor(material: ControlKeyMaterial): ControlKey {
   return { pk: material.control_pk, convKey: read.convKey, signing };
 }
 
+/** NIP-44 v2 HKDF-extract salt for conversation keys. */
+const NIP44_SALT = utf8ToBytes("nip44-v2");
+
+/**
+ * The built-in A.2 group_key derivation. The NIP-44 conversation key of `sk` with its own x-only pubkey equals the
+ * x-coordinate of `sk² · G` (`lift_x` only flips the sign, which keeps x), so both halves are fixed-base
+ * multiplications instead of a variable-base ECDH. An explicit provider supplies the three primitives; omitting it
+ * always uses built-in crypto, independently of the active provider and cache.
+ */
+export function deriveGroupKeyDefault(
+  { label, secret, id, epoch }: GroupKeyInput,
+  backend: Pick<CryptoBackend, "hkdf" | "getPublicKey" | "hkdfExtract"> = getDefaultCryptoBackend(),
+): GroupKey {
+  const sk = scalarNormalize(backend, secret, label, id, epoch, hkdfWithBackend(backend, secret, label, id, epoch));
+  const d = Fn.fromBytes(sk);
+  const pk = backend.getPublicKey(sk);
+  const shared = hexToBytes(backend.getPublicKey(Fn.toBytes(Fn.mul(d, d))));
+  return { sk, pk, convKey: backend.hkdfExtract(shared, NIP44_SALT) };
+}
+
 /**
  * A.2 group_key — a pseudonym label's hkdf output normalized into a
  * secp256k1 keypair whose x-only pubkey is the on-wire Stream address.
+ * Results come from the process-wide group key cache (`setGroupKeyCache`)
+ * and derivation (`setGroupKeyDeriver`).
  */
 export function groupKey(
   label: string,
@@ -181,11 +216,7 @@ export function groupKey(
   id: Uint8Array = ZERO_32,
   epoch?: number | bigint,
 ): GroupKey {
-  const seed = concordHkdf(secret, label, id, epoch);
-  const sk = scalarNormalize(secret, label, id, epoch, seed);
-  const pk = bytesToHex(schnorr.getPublicKey(sk));
-  const convKey = nip44.getConversationKey(sk, pk);
-  return { sk, pk, convKey };
+  return cachedGroupKey({ label, secret, id, epoch });
 }
 
 /**
@@ -266,9 +297,37 @@ export function voiceSenderKey(mediaKey: Uint8Array, identity: string): Uint8Arr
   return concordHkdf(mediaKey, "concord/voice-sender", sha256(utf8ToBytes(identity)));
 }
 
+// Public coordinates only: never retain roots, source events, or authority decisions.
+// Streaming Control folds repeatedly ask for the same roster's member coordinates.
+const grantCoordinates = new Map<string, string>();
+const MAX_GRANT_COORDINATES = 4096;
+let grantCoordinateBackend: CryptoBackend | undefined;
+
 /** A member's Grant coordinate. secret = community_id, id = member_xonly. */
 export function grantLocator(communityId: Uint8Array, memberXonlyHex: string): string {
-  return bytesToHex(concordHkdf(communityId, "concord/grant", hexToBytes(memberXonlyHex)));
+  const member = hexToBytes(memberXonlyHex);
+  const backend = getCryptoBackend();
+  if (backend !== grantCoordinateBackend) {
+    grantCoordinates.clear();
+    grantCoordinateBackend = backend;
+  }
+  // Keep arbitrary-sized/nonprotocol inputs on the original validation/derivation path.
+  if (communityId.length !== 32 || member.length !== 32) {
+    return bytesToHex(hkdfWithBackend(backend, communityId, "concord/grant", member));
+  }
+  const key = bytesToHex(communityId) + bytesToHex(member);
+  const cached = grantCoordinates.get(key);
+  if (cached !== undefined) {
+    grantCoordinates.delete(key);
+    grantCoordinates.set(key, cached);
+    return cached;
+  }
+  const coordinate = bytesToHex(hkdfWithBackend(backend, communityId, "concord/grant", member));
+  if (grantCoordinates.size >= MAX_GRANT_COORDINATES) {
+    grantCoordinates.delete(grantCoordinates.keys().next().value!);
+  }
+  grantCoordinates.set(key, coordinate);
+  return coordinate;
 }
 
 /** The Banlist coordinate. secret = community_id, id = 0..0. */

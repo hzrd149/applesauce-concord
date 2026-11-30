@@ -2,14 +2,21 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { ADMIN_PERMS, PERM, VSK } from "../../types.ts";
-import type { Role } from "../../types.ts";
-import { canActOn, hasPerm, parsePermissions, permNames, refoundAuthority, resolveStanding } from "../permissions.ts";
-import { EditionFactory } from "../../factories/control.ts";
-import { createCommunity } from "../community.ts";
-import { foldControl } from "../control.ts";
-import { grantLocator } from "../crypto.ts";
-import { computeEditionHash } from "../editions.ts";
+import { ADMIN_PERMS, PERM, VSK } from "@/types.ts";
+import type { Role } from "@/types.ts";
+import {
+  canActOn,
+  hasPerm,
+  parsePermissions,
+  permNames,
+  refoundAuthority,
+  resolveStanding,
+} from "@/helpers/permissions.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { grantLocator } from "@/helpers/crypto.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
 import { decoded } from "./test-utils.ts";
 
 const OWNER = "ab".repeat(32);

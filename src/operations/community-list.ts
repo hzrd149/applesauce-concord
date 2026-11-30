@@ -8,7 +8,9 @@ import { setHiddenContent } from "applesauce-core/operations/hidden-content";
 // Side effect: registers kinds 13302/13303 as NIP-44 hidden content so these operations
 // work when `/operations` is the only barrel imported.
 import "../helpers/register.ts";
-import { mergeCommunities, mergeCommunityTombstones, parseCommunityList } from "../helpers/community-list.ts";
+import { mergeCommunities, mergeCommunityTombstones } from "../helpers/community-list.ts";
+import { decodeLegacyCommunityList } from "../helpers/community-list-wire.ts";
+import { publicMembershipEntry } from "../helpers/local-material.ts";
 import type { CommunityListCommunity, CommunityTombstone, JoinMaterial } from "../types.ts";
 
 /** A community_id-keyed merge over the current communities and tombstones. */
@@ -70,10 +72,14 @@ export function modifyCommunityList(apply: CommunityListOperation, signer?: Even
       json = await decrypt(await signer.getPublicKey(), draft.content);
     }
 
-    const parsed = parseCommunityList(json);
+    const parsed = decodeLegacyCommunityList(json);
     const next = apply(parsed.entries, parsed.tombstones);
     // Spread first to preserve unknown fields; updated arrays must override the snapshot.
-    const document = JSON.stringify({ ...parsed, entries: next.communities, tombstones: next.tombstones });
+    const document = JSON.stringify({
+      ...parsed,
+      entries: next.communities.map(publicMembershipEntry),
+      tombstones: next.tombstones,
+    });
     assertEnvelopeCap(document);
     return setHiddenContent(document, signer)(draft);
   };

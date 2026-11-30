@@ -1,7 +1,8 @@
 // CORD-03 §5/CORD-06 §1: access-plane envelope and bunker-compatible pairwise access delivery.
 import { hexToBytes } from "@noble/hashes/utils.js";
 import type { EventSigner } from "applesauce-core/factories";
-import { type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import { verifyWrappedEvent } from "../../helpers/crypto-provider.ts";
 import {
   type AdoptedChannelDelivery,
   buildChannelDelivery,

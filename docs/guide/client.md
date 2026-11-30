@@ -25,22 +25,26 @@ sub.unsubscribe();
 client.dispose();
 ```
 
+Community synchronization uses NIP-77 negentropy on supporting relays and falls back to paginated reads when needed.
+Verified arrivals update the community incrementally while transfer batches wait for local persistence.
+
 ## Options
 
 The constructor does no network or storage I/O. Only `signer` is required.
 
 - `signer`: the user's signer. It needs NIP-44 to save the Community List and follow Refoundings.
 - `pool` (default: a client-owned `RelayPool`): every subscription and publish goes through it.
-- `eventStore` (default: a new `EventStore` wired to the pool): the shared store for gift wraps and the user's lists.
-- `storage` (default `KeyValue.defaultStorage()`): key/value store for memberships, recovery and cached message sources.
-  Use durable storage with a durable message database. See [Storage](./storage).
-- `databaseFactory` (default: in memory): per-plane databases for decrypted messages. See [Storage](./storage).
+- `eventStore` (default: a new `EventStore` wired to the pool): the shared SDK store for the user's lists and relay
+  coordination, not a Chat cache.
+- `storage` (default `KeyValue.defaultStorage()`): key/value store for memberships and recovery.
+- `envelopeDatabaseFactory` (default: in memory): verified signed evidence and Chat history scoped to an account and
+  community. Use durable key/value storage with a durable envelope database. See [Storage](./storage).
 - `uploader` (default: none): encrypts and uploads files. Needed for attachments and community images.
 - `draftStore` (default: in memory): keeps composer drafts and their attachments across reloads. See
   [Drafts](./messaging#drafts).
 - `relays` (default: built-in relays): fallback relays for communities that define none and for the user's lists.
 - `extraRelays` (default: none): extra relays added to every request and publish, never written into community state.
-  Pass an array or a hot observable such as a `BehaviorSubject`.
+  Pass an array or an observable; the client subscribes once and shares it with every community it runs.
 - `historySync` (default `"background"`): backfill messages from older held epochs without delaying current readiness.
   Set `"off"` to skip automatic backward message reads; cached history stays readable and required authority reads still
   run. A client can instead pass a selector that returns either policy for each community's material.
@@ -50,7 +54,7 @@ The constructor does no network or storage I/O. Only `signer` is required.
 - `giftWrapReceiver` / `giftWrapReceiverOptions` (default: none): share an app-owned gift wrap receiver, or configure
   the client's own. See [Invites](./invites).
 - `pinUpkeep` (default `true`): automatic Pin List upkeep. See [Pins](./pins).
-- `logger` (default: the `applesauce:concord` logger): see [Debug logging](#debug-logging).
+- `logger` (default base: `applesauce:concord`): see [Debug logging](#debug-logging).
 
 ### Unlock the user's lists
 
@@ -77,7 +81,19 @@ Good to know:
 - With `autoSaveCommunityList` off, sync changes set `communityListDirty$`; call `client.saveCommunityList()` yourself,
   for example from an "unsaved changes" banner.
 
+Community List fragments are processed as they arrive; saving still waits for a completed read and its accepted
+fragments to finish processing.
+
 ## Lifecycle
+
+Communities start authority, current-message and historical reads independently; sharing an event store does not put one
+community or channel behind another's unfinished relay read. Each read uses the SDK loader's relay concurrency, with
+bounded descriptor and ingestion queues rather than a shared transport gate. Ingestion budgets apply per stream, so
+total pending memory grows with active reads. Only verified messages enter durable storage, and restarting recovers
+retained history from relays.
+
+Background progress alone does not repeat unchanged root-rotation reads or signer decryptions; changed proof inputs and
+explicit retries still reevaluate the held keys.
 
 - `start()`: restores memberships from the local mirror (so they work offline), reconciles the relay copy of the
   Community List, and starts invites. It resolves once memberships are reconciled; each community keeps syncing in the
@@ -88,7 +104,7 @@ Good to know:
   engines, so fetch them again with `getCommunity`.
 - `dispose()`: stops for good and releases everything. Create a new client afterwards.
 - `using`: clients, communities and private channels support `Symbol.dispose`, so a `using` declaration disposes them.
-- `community.drain()` and private-channel `drain()`: after `dispose()`, await admitted writes before deleting
+- `community.drain(deadline)` and private-channel `drain()`: after `dispose()`, await admitted writes before deleting
   app-managed database partitions.
 - `schedulePurge()`: opt-in periodic removal of expired messages on every community. See [Messaging](./messaging).
 
@@ -104,6 +120,9 @@ Good to know:
 
 ## Client observables
 
+`communities$`, `phase$`, `communityListDirty$` and `directInvites$` are read-only `ValueStream`s: subscribe for changes
+or read `.value` for the latest one. Only the client writes them.
+
 - `communities$`: the folded state of every running community (plain snapshots, not engines).
 - `phase$`: `"idle"`, `"starting"` or `"ready"`.
 - `status$`: phase plus aggregated syncing, live and connected flags across all communities.
@@ -113,7 +132,8 @@ Good to know:
 - `communityListDirty$`: `true` when the local Community List differs from the last published copy.
 - `inviteList$`: the user's Invite List. `client.invites` manages it; see [Invites](./invites).
 - `directInvites$`: pending, decrypted and dismissed Direct Invites.
-- `diagnostics$`: reports background failures from the client and every community it runs.
+- `cleanupStatus$`: account-owned deletion barriers, including communities no longer open.
+- `directInviteStatus$` and `invites.status$`: current reception, dismissal and Invite List failures.
 
 To get the engine for a snapshot, look it up by id:
 
@@ -134,7 +154,8 @@ client.communities$.subscribe((states) => {
 - `joinByBundle(bundle)`: joins from an invite bundle, for example from a Direct Invite.
 - `leave(communityId)`: leaves and records the leave for the user's other devices.
 - `getCommunity(communityId)`: the running engine, or `undefined`.
-- `saveCommunityList()`: publishes the Community List if it changed. It never throws; failures go to `diagnostics$`.
+- `saveCommunityList()`: publishes changed membership state, rejecting if publication fails or unread remote state
+  blocks it.
 
 Call these after `start()` resolves; before that they reject.
 
@@ -144,7 +165,8 @@ Good to know:
 - Retrying a join is safe and finishes a join that failed part-way, for example when the signer declined.
 - Always leave with `client.leave(id)`, not `community.leave()`, so the leave reaches your other devices.
 - Leaving drops the community's keys. To keep reading old history, save `community.material` yourself first.
-- Joins and leaves made offline apply locally at once; their Community List save is held until relays answer.
+- Membership actions await their required local durable changes and action publications; optional remote Community List
+  synchronization can remain pending or failed in `communityListStatus$`, so a successful leave need not be repeated.
 
 ## The Community List
 
@@ -153,6 +175,9 @@ A leave on another device removes the community here; a join that has not been p
 written by other Concord clients are kept. `memberships$` is the read surface. The older `communityList$` cast exists
 only to import a legacy list.
 
+Relay copies synchronize the oldest and current key snapshots. Intermediate keys stay on the device that learned them;
+another device can recover available history from the oldest snapshot without delaying its current reads.
+
 ## The community engine
 
 Each joined community runs as a `ConcordCommunity`. The client creates and starts it; you get it from
@@ -160,9 +185,18 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 
 ### Read community state
 
+- `view$`: material, folded state and channel routes from one revision.
+- `usable$` and `authoritative$`: current data can be usable before durable authority is settled. Once settled,
+  `authoritative$` stays true across your own admin writes, so consecutive `community.admin` calls need no waiting.
+
 - `metadata$`: name, description, relays, icon, banner.
 - `channels$`: stable channel objects for the live channels. See [Messaging](./messaging).
-- `channelViews$`: channel metadata with an `accessible` flag (`false` for a private channel you hold no key for).
+- `channelViews$`: channel metadata in sidebar order with an `accessible` flag (`false` for a private channel you hold
+  no key for).
+- `categories$` and `arrangement$`: live Categories, and the readable channels grouped under them for a sidebar. See
+  [Messaging](./messaging).
+- `rolesV2$`, `channelOverwrites$`, `channelSync$` and `channelPermissions$(channelId, member?)`: whether Roles v2 is
+  active, per-channel permission rules, and a member's resolved channel permissions as a stream.
 - `privateChannelStatus$`: a map from channel id to sync phase, epoch, connection and error state for spawned
   private-channel engines; use it for per-channel progress indicators independently of community sync. It starts empty
   until channel metadata and keys spawn engines, not as a complete inventory of held keys. Entries disappear when
@@ -173,9 +207,11 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `state$`: the whole folded state. Prefer the streams above, which emit only when their part changes.
 - `material`: the current key material. It changes on each Refounding, so read it fresh.
 - `communityId`: a stable id that survives Refoundings.
-- `controlStore`, `guestbookStore`, `channelStore(id)`: raw rumor stores, for inspection rather than rendering.
+- `getChannel(id)`: a stable handle for a listed channel, with bounded message windows and live-only signals.
 
 ### Status
+
+`phase$`, `epoch$`, `error$` and `syncCoverage$` are read-only `ValueStream`s: subscribe, or read `.value`.
 
 - `phase$`: `"idle"`, `"syncing"`, `"live"`, `"removed"` (a Refounding excluded you) or `"error"`.
 - `epoch$`: the current epoch; it goes up with each Refounding.
@@ -184,19 +220,64 @@ Each joined community runs as a `ConcordCommunity`. The client creates and start
 - `status$`: all of the above in one value; its phase becomes `"dissolved"` after dissolution.
 - `syncCoverage$`: finite data-read outcomes keyed by the outer plane author, with epoch, current/history lane,
   ingestion counts and per-relay outcomes. It is separate from lifecycle and connection status.
+- `removed$`: emits once when a Refounding excluded you and the engine has shut itself down.
+- `ingestionStatus$` and `materialStatus$`: current admission and material-persistence failures, separate from relay
+  coverage.
+- `expirationStatus$`, `pinMaintenanceStatus$`, `banlistStatus$` and `inviteRefreshStatus$`: current maintenance
+  failures on their owning resources.
+- `relayMigrationStatus$`: relay-set adoption and Control-history copying failures.
+- `removalStatus$`: removal notification/handoff completion, including a failed legacy removal callback; it settles
+  after removal work even though the community facade has already disposed.
 
 The client does not retry an engine in `"error"`. Show `error$` and offer a retry that calls `community.start()`.
+
+For Control or Dissolution sends without a required relay acknowledgment, a local echo failure can occur after dispatch.
+`PublishedLocalEchoError` specifically means a relay accepted the event but the local echo failed.
+
+### Relay authentication
+
+Community and channel reads answer relay AUTH with the stream signing capabilities this account holds, including
+eligible delivered writer capabilities before its first post. Personal-account authentication does not substitute for a
+stream key. Live reads separate addresses with signing capabilities from read-only addresses so a refusal of the latter
+does not interrupt the former.
+
+Community and Community List synchronization retain author filters when downloading missing events so relays can apply
+author-based authentication to those requests.
+
+Some relays require authentication as every requested stream author. Such relays cannot serve read-only Control, writer,
+or archived-history addresses when this account holds only their decryption capability; another compatible community
+relay is needed for those reads. Failed reads remain incomplete in synchronization coverage.
+
+### Handle operation failures
+
+Await actions and show their rejection beside the action. For background work, observe the relevant owner above:
+repeated failures replace current state, and matching successful recovery clears it. A connected relay or an unrelated
+successful operation does not establish recovery. `cleanupStatus$` belongs to the account and survives community
+removal; its retry is `retryStorageCleanup()`, which does not retry message ingestion.
+
+The former `diagnostics$`, rotation diagnostic stream and diagnostic callbacks have been removed. Developer tracing uses
+the existing logger. Message publication failures carry `ConcordPublicationError` with rumor and wrap identity:
+`dispatched: false` means no send occurred; a dispatched send-first echo failure also exposes `completion` for the
+independently settling relay result.
 
 ### Act
 
 Each action is covered on its own page:
 
-- **Messaging:** `sendMessage`, `replyToThread`, `react`, `editMessage`, `deleteMessage`. See [Messaging](./messaging).
-- **Pins:** `setPins`. See [Pins](./pins).
+- **Messaging:** use a channel handle to send, reply, react, edit, and delete messages, or `community.messaging` to act
+  by channel ID. See [Messaging](./messaging).
+- **Pins:** use the channel handle to read, observe, or replace a Pin List. See [Pins](./pins).
+- **Leaving a private channel:** use `channel.leave()` to drop this device's access without leaving the community.
 - **Administration:** `community.admin` holds every action that needs authority: metadata, channels, roles, kick, ban,
   rekeys, Refounding and dissolution. See [Administration](./admin).
-- **Invites:** `createInvite`, `revokeInvite`, `grantChannelAccess`. See [Invites](./invites).
+- **Invites:** use `community.admin` to create or revoke links and `channel.grantAccess(member)` to deliver a private
+  channel key. See [Invites](./invites).
 - **Keys:** `receiveChannelKeys(keys)` merges private-channel keys delivered out of band.
+
+If you used the older flat API, get the handle once with `community.getChannel(channelId)` and call
+`channel.getPins(options)`, `channel.observePins(options)`, `channel.pinList()`, `channel.setPins(entries)` or
+`channel.leave()` in place of the corresponding community methods. `community.channelTimeline(channelId, filters)` is
+still supported for custom message projections.
 
 ### Check authority
 
@@ -219,14 +300,28 @@ Prefer `canModerate$` over combining `canDo` and `standingOf` yourself.
 - **Start from accepted current keys.** Older held keys need not form an unbroken chain to the current epoch; a missing
   intermediate epoch does not prevent reading the current one or other held history.
 - **Render current reads as they arrive.** Metadata, channels, guestbook and public messages can update during startup.
-  A verified owner successor can advance the epoch without waiting for an unresponsive relay.
+  Required older Control evidence is fetched as missing citations become known, so eligible metadata and channels need
+  not wait for a silent current relay; changing other missing citations does not interrupt a read that is still needed.
+  This does not settle authority or make coverage complete. A verified owner successor can advance the epoch without
+  waiting for an unresponsive relay.
+- **Keep messages ahead of bulk membership catch-up.** Guestbook catch-up uses background capacity so it cannot occupy
+  the foreground channel-read slots; live membership updates continue during catch-up.
 - **Treat readiness as readiness, not completeness.** `community.start()` and `"live"` signal that current reads are
   usable, not that every relay has answered or that administrative actions are available. Use `can$` for permissions
   while authority is still being checked. `client.start()` does not wait for every community to become live.
-- **Backfill optionally.** `"background"` reads older held message capabilities newest-first; `"off"` skips that
-  automatic walk, not current reads or authority evidence needed to validate transitions. The client passes its policy
-  to community and private-channel engines; their construction options also accept `historySync`. Exact older control
-  dependencies are resolved when needed, including Grants cited only by a rekey.
+- **Recover history concurrently, or opt out.** The default `historySync: "background"` starts recovery from the
+  Community List's `seed` alongside current synchronization, retaining recovered keys in account-local storage. `"off"`
+  skips optional historical requests while preserving cached history and required transition verification. Standalone
+  `ConcordCommunity` instances can pass `seed` separately from their current `material`.
+- **Remember historical attempts across restarts.** With a durable envelope database, finished optional historical reads
+  are not automatically repeated, including partial attempts and attempts where every relay failed. Interrupted reads
+  resume; newly discovered streams and changed read bounds remain eligible. Call `await community.retryHistory()` to
+  schedule another pass without deleting cached messages, including when automatic history was disabled. This enables
+  historical reads for the open instance; the call schedules work rather than waiting for all relays. Required authority
+  and membership reads remain independent.
+- **Recover accessible segments, not an assumed continuous chain.** An old exclusion stops that historical continuation;
+  a later reinvitation remains usable independently, without fetching keys for excluded epochs. Recovered historical
+  keys never replace current membership material or get appended to the published Community List.
 - **Discover historical public chat separately.** Background sync can read older channel definitions using held roots,
   including when today's channel is private or no longer listed. This finds message streams without changing the current
   channel list or permissions. Missing older keys or definitions can leave gaps without blocking current reads.
@@ -238,7 +333,11 @@ Prefer `canModerate$` over combining `canDo` and `standingOf` yourself.
   missing entry is not proof of completion. Terminal outcomes wait for admitted storage writes, and partial successes
   survive relay or write failures. Check both the outcome and relay details: an error can retain messages, and an empty
   successful relay does not establish coverage of failed peers. `"complete"` describes that finite attempt, not all
-  possible history.
+  possible history. If a saturated timestamp cannot be exhausted within the bounded read, coverage stays incomplete
+  while already retained messages remain available.
+- **Allow channels to progress independently.** Finite multi-relay reads share a bounded budget that prevents one silent
+  peer from occupying every current-data slot, even when background catch-up starts first; incomplete coverage remains
+  distinct from transport failure.
 - **Count confirmed retention separately.** Use coverage `ingestion` to distinguish confirmed channel retention,
   rejected inputs, duplicate wraps and failed routing; these count attempts, not unique messages. The legacy `retained`
   field counts resolved routing calls, including rejected inputs.
@@ -257,11 +356,19 @@ Relays that require NIP-42 authentication are answered with the community's own 
 ## Debug logging
 
 The library logs under the `applesauce:concord` namespace. Enable it with `localStorage.debug = "applesauce:concord*"`
-in a browser or `DEBUG=applesauce:concord*` in Deno or Node. Each community logs under `:community:<id prefix>`. To tell
-several clients apart, pass each a sub-logger:
+in a browser or `DEBUG=applesauce:concord*` in Deno or Node. Each client has a unique `client.id` and logs under
+`:client:<id>`. Its communities append `:community:<full community id>`, followed by subsystem names such as `:sync` or
+`:publish`. Standalone communities use the same full-ID suffix directly under the base logger.
+
+Use `client.log` or `community.log` to keep application logs in the same scope, or extend them for an app subsystem. The
+optional `logger` sets the base namespace; instance suffixes are added automatically:
 
 ```ts
 import { ConcordClient, logger } from "@applesauce/concord";
 
 const client = new ConcordClient({ signer, logger: logger.extend("alice") });
+const appLog = client.log.extend("ui");
+appLog("client view opened");
 ```
+
+Library traces use concise text with relevant IDs, counts, decision reasons and error messages rather than object dumps.

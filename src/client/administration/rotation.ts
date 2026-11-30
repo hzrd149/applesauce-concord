@@ -1,34 +1,7 @@
-import { type Observable, Subject } from "rxjs";
+import { type Observable, type Observer, Subject } from "rxjs";
 import type { RekeyCandidateDiagnostic } from "../../helpers/keys.ts";
-import { isStrictlyLowerKey } from "../../helpers/rekey.ts";
-
-/** Why a candidate was not adopted: either a {@link RekeyCandidateDiagnostic} reason
- *  passed straight through from the fold, or this coordinator's own
- *  `"reconciliation-exhausted"`, raised once bounded refetching gives up on a
- *  candidate that stayed reconcilable but never became complete, or
- *  `"transition-failed"` when local durable adoption fails and remains retryable. */
-export type RotationDiagnosticReason =
-  | RekeyCandidateDiagnostic["reason"]
-  | "reconciliation-exhausted"
-  | "transition-failed";
-
-/** One non-adoption decision, emitted on {@link RotationCoordinator.diagnostics$}.
- *  Rotation reads are total, so an unusable candidate is reported here instead of
- *  throwing — one bad candidate must never abort the fold. */
-export interface RotationDiagnostic {
-  /** The scope whose rotation this concerns: the community for the root plane, the channel id otherwise. */
-  scopeId: string;
-  /** Event id of the candidate being explained. */
-  candidateId: string;
-  /** `"parked"` stays retryable once more material arrives; `"rejected"` is terminal for this candidate. */
-  status: "parked" | "rejected";
-  /** Which of the reasons above applies. */
-  reason: RotationDiagnosticReason;
-  /** Bounded refetch attempts made so far, present only while reconciliation is running. */
-  attempt?: number;
-  /** The originating failure, retained programmatically for the app to inspect rather than formatted here. */
-  cause?: unknown;
-}
+import { shouldAdoptRotation } from "../../helpers/rekey.ts";
+import type { RotationDiagnostic } from "../runtime/rotation-diagnostic.ts";
 
 export type RotationOutcome<T> =
   | { kind: "adopt"; next: T; epoch: number; diagnostics?: RekeyCandidateDiagnostic[] }
@@ -44,7 +17,8 @@ export interface RotationCoordinatorOptions<T> {
   remove: () => void | Promise<void>;
   fetch?: () => void | Promise<void>;
   onFatal: (cause: unknown) => void;
-  diagnostics?: Subject<RotationDiagnostic>;
+  /** Also receives each decision, so a parent can surface several coordinators on one stream it owns. */
+  diagnostics?: Pick<Observer<RotationDiagnostic>, "next">;
   maxAttempts?: number;
   lifetimeMs?: number;
   now?: () => number;
@@ -59,11 +33,6 @@ const RECONCILABLE = new Set<RekeyCandidateDiagnostic["reason"]>([
   "decrypt-failed",
 ]);
 
-/** Shared live/historical down-only convergence decision. */
-export function shouldAdoptRotation(existing: Uint8Array | undefined, candidate: Uint8Array): boolean {
-  return existing === undefined || isStrictlyLowerKey(existing, candidate);
-}
-
 /** Serializes rotation folds while keeping bounded candidate fetches independent. */
 export class RotationCoordinator<T> {
   private serial = Promise.resolve();
@@ -74,12 +43,15 @@ export class RotationCoordinator<T> {
   private queued = false;
   private disposed = false;
   private replacementRevision = 0;
-  readonly diagnostics$: Observable<RotationDiagnostic>;
-  private readonly diagnostics: Subject<RotationDiagnostic>;
+  private readonly diagnostics = new Subject<RotationDiagnostic>();
+  /** This coordinator's decisions; completes on {@link dispose}. */
+  readonly diagnostics$: Observable<RotationDiagnostic> = this.diagnostics.asObservable();
 
-  constructor(private readonly opts: RotationCoordinatorOptions<T>) {
-    this.diagnostics = opts.diagnostics ?? new Subject<RotationDiagnostic>();
-    this.diagnostics$ = this.diagnostics.asObservable();
+  constructor(private readonly opts: RotationCoordinatorOptions<T>) {}
+
+  private report(diagnostic: RotationDiagnostic): void {
+    this.diagnostics.next(diagnostic);
+    this.opts.diagnostics?.next(diagnostic);
   }
 
   notify(): void {
@@ -112,7 +84,7 @@ export class RotationCoordinator<T> {
 
   dispose(): void {
     this.disposed = true;
-    if (!this.opts.diagnostics) this.diagnostics.complete();
+    this.diagnostics.complete();
   }
 
   /** Calls {@link dispose} so `using` declarations release this at scope exit. */
@@ -133,7 +105,7 @@ export class RotationCoordinator<T> {
         if (this.reportedConflicts.size >= 128) continue;
         this.reportedConflicts.add(diagnostic.candidateId);
       }
-      this.diagnostics.next({ scopeId: this.opts.scopeId, ...diagnostic });
+      this.report({ scopeId: this.opts.scopeId, ...diagnostic });
       if (diagnostic.status === "parked" && RECONCILABLE.has(diagnostic.reason)) this.reconcile(diagnostic);
     }
     if (this.disposed || outcome.kind === "none") return;
@@ -161,7 +133,7 @@ export class RotationCoordinator<T> {
     const maxAttempts = this.opts.maxAttempts ?? 3;
     const lifetimeMs = this.opts.lifetimeMs ?? 8_000;
     if (state.attempts >= maxAttempts || now - state.started >= lifetimeMs) {
-      this.diagnostics.next({
+      this.report({
         scopeId: this.opts.scopeId,
         candidateId: diagnostic.candidateId,
         status: "rejected",
@@ -181,7 +153,7 @@ export class RotationCoordinator<T> {
       })
       .catch((cause) => {
         if (this.disposed) return;
-        this.diagnostics.next({
+        this.report({
           scopeId: this.opts.scopeId,
           candidateId: diagnostic.candidateId,
           status: "parked",

@@ -4,13 +4,13 @@ import { setVerifyWrappedEventMethod, verifyEvent } from "applesauce-core/helper
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
-import { sealRumor, toRumor, wrapSeal } from "../../../operations/gift-wrap.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { channelEpochOf, deriveConcordKeys, planeKeyFor, wrapForTarget } from "../../../helpers/keys.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "../receive.ts";
+import { sealRumor, toRumor, wrapSeal } from "@/operations/gift-wrap.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { channelEpochOf, deriveConcordKeys, planeKeyFor, wrapForTarget } from "@/helpers/keys.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { addWrap, createReceiveDecoder, decodeReceivedWrap } from "@/client/sync/receive.ts";
 
 it("receive reuse binds exact bytes and plane keys and keeps decoded evidence private", async () => {
   const signer = new PrivateKeySigner(generateSecretKey());
@@ -59,9 +59,9 @@ it("verifies each envelope once when a canonical copy has identical wire bytes",
 });
 
 it("rejects unbound, cross-community and malformed dissolution before retention", async () => {
-  const { DissolutionFactory } = await import("../../../factories/control.ts");
-  const { giftWrap, rewrapSeal } = await import("../../../operations/gift-wrap.ts");
-  const { decodeWrap } = await import("../../../helpers/gift-wrap.ts");
+  const { DissolutionFactory } = await import("@/factories/control.ts");
+  const { giftWrap, rewrapSeal } = await import("@/operations/gift-wrap.ts");
+  const { decodeWrap } = await import("@/helpers/gift-wrap.ts");
   const signer = new PrivateKeySigner(generateSecretKey());
   const ownerPubkey = await signer.getPublicKey();
   const first = await createCommunity({ ownerPubkey, name: "A", relays: [] });
@@ -100,8 +100,8 @@ it("rejects unbound, cross-community and malformed dissolution before retention"
 });
 
 it("enforces each plane's seal policy while generic stream builders remain flexible", async () => {
-  const { giftWrap } = await import("../../../operations/gift-wrap.ts");
-  const { DissolutionFactory } = await import("../../../factories/control.ts");
+  const { giftWrap } = await import("@/operations/gift-wrap.ts");
+  const { DissolutionFactory } = await import("@/factories/control.ts");
   const signer = new PrivateKeySigner(generateSecretKey());
   const owner = await signer.getPublicKey();
   const { material, generalChannelId } = await createCommunity({ ownerPubkey: owner, name: "test", relays: [] });

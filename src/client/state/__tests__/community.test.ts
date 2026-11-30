@@ -1,230 +1,139 @@
-import { RumorStore } from "applesauce-core";
-import { getEventHash, kinds, type Rumor } from "applesauce-core/helpers/event";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-
-import { EditionFactory } from "../../../factories/control.ts";
-import { JoinLeaveFactory, KickFactory } from "../../../factories/guestbook.ts";
-import type { RumorTemplate } from "../../../types.ts";
-import { VSK } from "../../../types.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { banlistLocator } from "../../../helpers/crypto.ts";
-import { JOIN_VERB, LEAVE_VERB } from "../../../helpers/guestbook.ts";
-import { VOICE_PRESENCE_JOINED_EXAMPLE } from "../../../__tests__/cord-wire-fixtures.ts";
-import { ConcordCommunityStateModel } from "../community.ts";
-import { ConcordControlModel } from "../control.ts";
+import { describe, it } from "@std/testing/bdd";
+import { BehaviorSubject, of } from "rxjs";
+import { VOICE_PRESENCE_JOINED_EXAMPLE } from "@/__tests__/cord-wire-fixtures.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { banlistLocator } from "@/helpers/crypto.ts";
+import { PLAINTEXT_SEAL_KIND } from "@/helpers/gift-wrap.ts";
+import { VSK } from "@/types.ts";
+import { fixture } from "@/client/storage/envelopes/__tests__/conformance.ts";
+import type { Envelope } from "@/client/storage/envelopes/database.ts";
+import { observeMembership } from "@/client/state/community.ts";
+import {
+  type AcceptedGuestbook,
+  authorizesMembershipKick,
+  MembershipProjections,
+} from "@/client/state/membership-projections.ts";
 
 const OWNER = "ab".repeat(32);
 const ALICE = "11".repeat(32);
 const BOB = "22".repeat(32);
-const CAROL = "33".repeat(32);
-const DAVE = "44".repeat(32);
-const ERIN = "55".repeat(32);
-const FRANK = "66".repeat(32);
-const GRACE = "77".repeat(32);
+const NOW = 10_000;
+const BOOK: AcceptedGuestbook = {
+  address: "guestbook",
+  source: { rootId: "genesis", rootEpoch: 0, controlAddress: "control" },
+};
 
-function rumorFromTemplate(template: RumorTemplate, pubkey: string, ms = 1_000): Rumor {
-  const tags = template.tags.filter((t) => t[0] !== "ms");
-  tags.push(["ms", String(ms % 1000)]);
-  const rumor: Rumor = {
-    kind: template.kind,
-    pubkey,
-    content: template.content,
-    tags,
-    created_at: Math.floor(ms / 1000),
-    id: "",
-  };
-  rumor.id = getEventHash(rumor);
-  return rumor;
+async function setup(banned: readonly string[] = []) {
+  const { material, controlRumors } = await createCommunity({ ownerPubkey: OWNER, name: "Test", relays: ["wss://r"] });
+  const control = controlRumors.map((template, i) => ({
+    ...decoded(template, OWNER, 1000, `genesis-${i}`),
+    sealKind: PLAINTEXT_SEAL_KIND,
+  }));
+  if (banned.length) {
+    const ban = await EditionFactory.create({
+      vsk: VSK.BANLIST,
+      eid: banlistLocator(hexToBytes(material.community_id)),
+      version: 1,
+      content: JSON.stringify(banned),
+    });
+    control.push({ ...decoded(ban, OWNER, 2000, "ban"), sealKind: PLAINTEXT_SEAL_KIND });
+  }
+  const state = foldControl(control, material);
+  const membership = new MembershipProjections({
+    owner: OWNER,
+    nowMs: NOW,
+    acceptedGuestbooks: [BOOK],
+    currentGuestbook: BOOK,
+    isBanned: (member) => state.banlist.has(member),
+    bannedAt: state.bannedAt,
+    authorizesKick: authorizesMembershipKick(state),
+    activityEligible: () => true,
+  });
+  return { material, state, membership };
 }
 
-function add(store: RumorStore, rumor: Rumor): void {
-  const added = store.add(rumor);
-  if (!added) throw new Error("invalid test rumor");
+function row(kind: number, author: string, at: number, id: number, content = "", tags: string[][] = []): Envelope {
+  const input = kind === 3306 || kind === 3309;
+  const rumor = decoded({ kind, content, tags }, author, at, `rumor-${id}`).rumor;
+  const base = fixture(input ? "guestbook@0" : "channels", id, { author, source: BOOK.source });
+  return {
+    ...base,
+    wrapAddress: input ? BOOK.address : base.wrapAddress,
+    rumor,
+    rumorId: rumor.id,
+    ms: at,
+    plane: input ? { type: "guestbook", epoch: 0 } : base.plane,
+  };
 }
 
 describe("Concord community state", () => {
-  it("folds a control rumor store", async () => {
-    const genesis = await createCommunity({ ownerPubkey: OWNER, name: "Test", description: "d", relays: ["wss://r"] });
-    const control = new RumorStore();
-    for (const template of genesis.controlRumors) add(control, rumorFromTemplate(template, OWNER));
-
-    let channelNames: string[] = [];
-    let communityId: string | undefined;
-    control.model(ConcordControlModel, genesis.material).subscribe((s) => {
-      communityId = s.material.community_id;
-      channelNames = s.channels.map((c) => c.name);
-    });
-
-    expect(communityId).toBe(genesis.material.community_id);
-    expect(channelNames).toContain("general");
-  });
-
-  it("combines control, guestbook, and observed authors into community state", async () => {
-    const genesis = await createCommunity({ ownerPubkey: OWNER, name: "Test", relays: ["wss://r"] });
-    const control = new RumorStore();
-    const guestbook = new RumorStore();
-    const channel = new RumorStore();
-    for (const template of genesis.controlRumors) add(control, rumorFromTemplate(template, OWNER));
-
-    add(guestbook, rumorFromTemplate(await JoinLeaveFactory.create(JOIN_VERB), ALICE, 2_000));
-    add(guestbook, rumorFromTemplate(await JoinLeaveFactory.create(LEAVE_VERB), ALICE, 3_000));
-    add(channel, rumorFromTemplate({ kind: kinds.ChatMessage, content: "present", tags: [] }, BOB, 4_000));
-
-    let members = new Set<string>();
-    control
-      .model(ConcordCommunityStateModel, genesis.material, { guestbook, observed: [channel] }, 10_000)
-      .subscribe((s) => {
-        members = s.members;
-      });
-
-    expect(members.has(ALICE)).toBe(false);
-    expect(members.has(BOB)).toBe(true);
+  it("combines validated Control, Guestbook and observed authors", async () => {
+    const { material, state, membership } = await setup();
+    expect(state.material.community_id).toBe(material.community_id);
+    expect(state.channels.map(({ name }) => name)).toContain("general");
+    membership.addGuestbook(row(3306, ALICE, 2000, 1, "join"));
+    membership.addGuestbook(row(3306, ALICE, 3000, 2, "leave"));
+    membership.addActivity(row(9, BOB, 4000, 3, "present"));
+    expect(membership.current.members).toEqual(new Set([BOB]));
+    membership.dispose();
   });
 
   it("removes banned observed authors from community state", async () => {
-    const genesis = await createCommunity({ ownerPubkey: OWNER, name: "Test", relays: ["wss://r"] });
-    const control = new RumorStore();
-    const guestbook = new RumorStore();
-    const channel = new RumorStore();
-    for (const template of genesis.controlRumors) add(control, rumorFromTemplate(template, OWNER));
+    const { state, membership } = await setup([BOB]);
+    expect(state.banlist.has(BOB)).toBe(true);
+    membership.addActivity(row(9, BOB, 4000, 1, "banned"));
+    membership.addActivity(row(9, ALICE, 4000, 2, "unbanned witness"));
+    expect(membership.current.members).toEqual(new Set([ALICE]));
+    membership.dispose();
+  });
 
-    const banlist = await EditionFactory.create({
-      vsk: VSK.BANLIST,
-      eid: banlistLocator(hexToBytes(genesis.material.community_id)),
-      version: 1,
-      content: JSON.stringify([BOB]),
+  for (const removedBy of ["leave", "kick"]) {
+    it(`voice presence does not resurrect a member after ${removedBy}`, async () => {
+      const { membership } = await setup();
+      membership.addGuestbook(row(3306, ALICE, 1000, 1, "join"));
+      membership.addGuestbook(
+        removedBy === "leave" ? row(3306, ALICE, 2000, 2, "leave") : row(3309, OWNER, 2000, 2, "", [["p", ALICE]]),
+      );
+      membership.addActivity(row(VOICE_PRESENCE_JOINED_EXAMPLE.kind, ALICE, 3000, 3, ""));
+      expect(membership.current.members.has(ALICE)).toBe(false);
+      membership.addActivity(row(9, ALICE, 3000, 4, "durable"));
+      expect(membership.current.members.has(ALICE)).toBe(true);
+      expect(membership.current.postingMembers.has(ALICE)).toBe(false);
+      membership.dispose();
     });
-    add(control, rumorFromTemplate(banlist, OWNER, 2_000));
-    add(channel, rumorFromTemplate({ kind: kinds.ChatMessage, content: "banned", tags: [] }, BOB, 4_000));
-
-    let members = new Set<string>();
-    control
-      .model(ConcordCommunityStateModel, genesis.material, { guestbook, observed: [channel] }, 10_000)
-      .subscribe((s) => {
-        members = s.members;
-      });
-
-    expect(members.has(BOB)).toBe(false);
-  });
-
-  it("a voice-presence beacon does not resurrect a departed member", async () => {
-    const genesis = await createCommunity({ ownerPubkey: OWNER, name: "Test", relays: ["wss://r"] });
-    const control = new RumorStore();
-    const guestbook = new RumorStore();
-    const channel = new RumorStore();
-    for (const template of genesis.controlRumors) add(control, rumorFromTemplate(template, OWNER));
-
-    add(guestbook, rumorFromTemplate(await JoinLeaveFactory.create(JOIN_VERB), ALICE, 1_000));
-    add(guestbook, rumorFromTemplate(await JoinLeaveFactory.create(LEAVE_VERB), ALICE, 2_000));
-    // A voice-presence beacon (kind 23313, sourced from the vendored spec fixture,
-    // not our own VOICE_PRESENCE_KIND constant) newer than the Leave.
-    add(
-      channel,
-      rumorFromTemplate(
-        { kind: VOICE_PRESENCE_JOINED_EXAMPLE.kind, content: VOICE_PRESENCE_JOINED_EXAMPLE.content, tags: [] },
-        ALICE,
-        3_000,
-      ),
-    );
-
-    let members = new Set<string>();
-    control
-      .model(ConcordCommunityStateModel, genesis.material, { guestbook, observed: [channel] }, 10_000)
-      .subscribe((s) => {
-        members = s.members;
-      });
-
-    expect(members.has(ALICE)).toBe(false);
-  });
-
-  it("a durable message still re-adds a departed member (mirror of the beacon case)", async () => {
-    const genesis = await createCommunity({ ownerPubkey: OWNER, name: "Test", relays: ["wss://r"] });
-    const control = new RumorStore();
-    const guestbook = new RumorStore();
-    const channel = new RumorStore();
-    for (const template of genesis.controlRumors) add(control, rumorFromTemplate(template, OWNER));
-
-    add(guestbook, rumorFromTemplate(await JoinLeaveFactory.create(JOIN_VERB), ALICE, 1_000));
-    add(guestbook, rumorFromTemplate(await JoinLeaveFactory.create(LEAVE_VERB), ALICE, 2_000));
-    // Identical fixture to the beacon case above, differing in exactly one
-    // variable: a durable chat message instead of an ephemeral beacon.
-    add(channel, rumorFromTemplate({ kind: kinds.ChatMessage, content: "present", tags: [] }, ALICE, 3_000));
-
-    let members = new Set<string>();
-    control
-      .model(ConcordCommunityStateModel, genesis.material, { guestbook, observed: [channel] }, 10_000)
-      .subscribe((s) => {
-        members = s.members;
-      });
-
-    expect(members.has(ALICE)).toBe(true);
-  });
-
-  it("a voice-presence beacon does not resurrect a kicked member", async () => {
-    const genesis = await createCommunity({ ownerPubkey: OWNER, name: "Test", relays: ["wss://r"] });
-    const control = new RumorStore();
-    const guestbook = new RumorStore();
-    const channel = new RumorStore();
-    for (const template of genesis.controlRumors) add(control, rumorFromTemplate(template, OWNER));
-
-    add(guestbook, rumorFromTemplate(await JoinLeaveFactory.create(JOIN_VERB), ALICE, 1_000));
-    // Owner is position 0 with every permission and vacVerifier exempts the
-    // owner, so this Kick is honored with no `vac` tag.
-    add(guestbook, rumorFromTemplate(await KickFactory.create(ALICE), OWNER, 2_000));
-    add(
-      channel,
-      rumorFromTemplate(
-        { kind: VOICE_PRESENCE_JOINED_EXAMPLE.kind, content: VOICE_PRESENCE_JOINED_EXAMPLE.content, tags: [] },
-        ALICE,
-        3_000,
-      ),
-    );
-
-    let members = new Set<string>();
-    control
-      .model(ConcordCommunityStateModel, genesis.material, { guestbook, observed: [channel] }, 10_000)
-      .subscribe((s) => {
-        members = s.members;
-      });
-
-    expect(members.has(ALICE)).toBe(false);
-  });
+  }
 
   it("excludes the ephemeral kind range (20000-29999) by NIP-01 boundary, not enumeration", async () => {
-    const genesis = await createCommunity({ ownerPubkey: OWNER, name: "Test", relays: ["wss://r"] });
-    const control = new RumorStore();
-    const guestbook = new RumorStore();
-    const channel = new RumorStore();
-    for (const template of genesis.controlRumors) add(control, rumorFromTemplate(template, OWNER));
+    const { membership } = await setup();
+    for (const kind of [19999, 20000, 23313, 29999, 30000]) {
+      membership.addActivity(row(kind, kind.toString(16).padStart(64, "0"), 3000, kind));
+    }
+    expect(membership.current.members).toEqual(
+      new Set([
+        (19999).toString(16).padStart(64, "0"),
+        (30000).toString(16).padStart(64, "0"),
+      ]),
+    );
+    membership.dispose();
+  });
 
-    // Five fresh pubkeys with no guestbook history: each reaches `members` only
-    // through the observed loop's `!c` branch, one variable at a time — the
-    // range boundary, not our own isEphemeralKind, is what's under test.
-    const below = CAROL; // 19999 — regular, below the ephemeral range
-    const lowerBound = DAVE; // 20000 — ephemeral, inclusive lower bound
-    const mid = ERIN; // 23313 — ephemeral, the voice-presence beacon kind
-    const upperBound = FRANK; // 29999 — ephemeral, inclusive upper bound
-    const above = GRACE; // 30000 — addressable, above the ephemeral range
-
-    add(channel, rumorFromTemplate({ kind: 19999, content: "", tags: [] }, below, 4_000));
-    add(channel, rumorFromTemplate({ kind: 20000, content: "", tags: [] }, lowerBound, 4_000));
-    add(channel, rumorFromTemplate({ kind: 23313, content: "", tags: [] }, mid, 4_000));
-    add(channel, rumorFromTemplate({ kind: 29999, content: "", tags: [] }, upperBound, 4_000));
-    add(channel, rumorFromTemplate({ kind: 30000, content: "", tags: [] }, above, 4_000));
-
-    let members = new Set<string>();
-    control
-      .model(ConcordCommunityStateModel, genesis.material, { guestbook, observed: [channel] }, 10_000)
-      .subscribe((s) => {
-        members = s.members;
-      });
-
-    expect(members.has(below)).toBe(true);
-    expect(members.has(lowerBound)).toBe(false);
-    expect(members.has(mid)).toBe(false);
-    expect(members.has(upperBound)).toBe(false);
-    expect(members.has(above)).toBe(true);
+  it("does not re-emit community state for newer messages from a present member, but handles departures", async () => {
+    const { material, state, membership } = await setup();
+    membership.dispose();
+    const activity = new BehaviorSubject(new Map([[ALICE, 1000]]));
+    const states: Set<string>[] = [];
+    const sub = observeMembership(material, of(state), of([]), activity, NOW)
+      .subscribe((value) => states.push(value.members));
+    activity.next(new Map([[ALICE, 2000]]));
+    expect(states).toEqual([new Set([ALICE])]);
+    activity.next(new Map());
+    expect(states).toEqual([new Set([ALICE]), new Set()]);
+    sub.unsubscribe();
+    activity.complete();
   });
 });

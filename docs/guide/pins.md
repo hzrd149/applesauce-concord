@@ -6,9 +6,9 @@ upkeep.
 
 ## Read pins
 
-`community.pins$(channelId, options?)` emits the channel's verified pins, and
-`await community.pins(channelId, options?)` reads them once. A channel handle exposes the same list as `channel.pins$`.
-Each pin has:
+Get a channel handle with `community.getChannel(channelId)` and use `channel.pins$` to follow its verified pins. Use
+`channel.getPins()` for a one-time read or `channel.observePins(options)` to follow pins with different visibility. Each
+pin has:
 
 - `text`: what to show, taken from the newest edit by the message's author when there is one;
 - `rumor`: the original message, and `edit`: the edit shown, if any (for display only);
@@ -16,7 +16,7 @@ Each pin has:
 - `entry`: the proof exactly as the list carries it. This is what you republish.
 
 ```
-community.pins$(channelId).subscribe((pins) => renderPinBar(pins.map((pin) => pin.text)))
+channel.pins$.subscribe((pins) => renderPinBar(pins.map((pin) => pin.text)))
 ```
 
 Good to know:
@@ -24,19 +24,19 @@ Good to know:
 - Pins whose author deleted the message disappear at once.
 - Pins by currently banned authors are hidden; pass `{ showBanned: true }` to include them.
 - Expired pins are hidden; pass `{ showExpired: true }` to show them with their `expiresAt`.
-- An unreadable list reads as empty; `community.pinList(channelId).available` tells the two apart.
+- An unreadable list displays no pins; use `channel.pinList().available` to distinguish it from a readable empty list.
 
 ## Change the list
 
-`await community.setPins(channelId, entries)` replaces the whole list. Only members with `PIN_MESSAGES`, and the owner,
-may pin (see [Admin](./admin)). Build a new entry from a message's original seal with `createPinProof`.
+`await channel.setPins(entries)` replaces the whole list. Only members with `PIN_MESSAGES`, and the owner, may pin (see
+[Admin](./admin)). Build a new entry from a message's original seal with `createPinProof`.
 
 To add, remove or reorder one pin, read the current list with `showBanned: true`, change it and write the `entry` values
 back. Never start from a default read: it hides banned authors' pins, so writing it back would drop them for everyone.
 
 ```
-current = await community.pins(channelId, { showBanned: true })
-await community.setPins(channelId, [...current.map((pin) => pin.entry), newEntry])
+current = await channel.getPins({ showBanned: true })
+await channel.setPins([...current.map((pin) => pin.entry), newEntry])
 ```
 
 If `setPins` throws `PinListNotReadyError`, the community is not synced yet or the list changed underneath you; wait for

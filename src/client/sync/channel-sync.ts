@@ -13,18 +13,26 @@ import { hexToBytes } from "@noble/hashes/utils.js";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import { deriveChannelKeys, readChannelRekey } from "../../helpers/keys.ts";
 import { decodeReceivedWrap } from "./receive.ts";
-import { shouldAdoptRotation } from "../administration/rotation.ts";
+import { shouldAdoptRotation } from "../../helpers/rekey.ts";
 import type { ChannelKey, DecodedEvent, JoinMaterial } from "../../types.ts";
-import { syncAuthors, type SyncContext } from "./sync.ts";
+import type { SyncAuthHandler } from "applesauce-loaders/loaders";
+import type { EpochWalkInputs, SyncCancellation } from "./context.ts";
+import { openSyncContext, syncAuthors } from "./sync.ts";
 import { syncAuthorBatch } from "./sync-batch.ts";
-import { streamAuthorBatch, type StreamBatch, SyncIngressOverflow, SyncStreamError } from "./sync-stream.ts";
+import {
+  streamAuthorBatch,
+  type StreamBatch,
+  type StreamSyncContext,
+  SyncIngressOverflow,
+  SyncStreamError,
+} from "./sync-stream.ts";
 
 /**
  * Incremental, bounded reconciliation with recoverable overflow. Each failed run
  * has drained before retrying; canonical local wraps are replayed on every retry.
  */
 async function streamChannelAuthors(
-  ctx: ChannelSyncContext,
+  ctx: ChannelSyncRead,
   authors: string[],
   planes: ReadonlyMap<string, PlaneInfo>,
 ): Promise<StreamBatch> {
@@ -37,7 +45,7 @@ async function streamChannelAuthors(
         !(error instanceof SyncStreamError) || error.batch.persistenceFailed ||
         !error.errors.every((cause) => cause instanceof SyncIngressOverflow)
       ) throw error;
-      if (ctx.alive?.() === false) return { ...error.batch, cancelled: true };
+      if (ctx.signal.aborted) return { ...error.batch, cancelled: true };
       // Cached replay also counts as retention. Require actual progress across
       // retries so an oversized wrap after cached successes cannot spin forever.
       if (!error.batch.retained || error.batch.retained <= previousRetained) throw error;
@@ -48,7 +56,7 @@ async function streamChannelAuthors(
 
 /** Reconcile only this accepted channel capability, without reading older keys or rekeys. */
 export async function syncChannelMessages(
-  ctx: ChannelSyncContext,
+  ctx: ChannelSyncRead,
   channel: ChannelKey,
   retiredAt?: number,
 ): Promise<StreamBatch> {
@@ -62,7 +70,7 @@ export async function syncChannelMessages(
 }
 
 /** Reconcile forward evidence only; the owning rotation coordinator decides and commits it. */
-export async function syncChannelRekeys(ctx: ChannelSyncContext, channel: ChannelKey): Promise<StreamBatch> {
+export async function syncChannelRekeys(ctx: ChannelSyncRead, channel: ChannelKey): Promise<StreamBatch> {
   const keys = deriveChannelKeys(ctx.material, channel);
   ctx.signers.register(keys.nextRekey.map((entry) => entry.key));
   return await streamChannelAuthors(ctx, keys.nextRekey.map((entry) => entry.key.pk), keys.planes);
@@ -72,10 +80,10 @@ export async function syncChannelRekeys(ctx: ChannelSyncContext, channel: Channe
  * Read held message capabilities newest-first, including sparse histories.
  * No historical removal or old key is installed as the accepted current key.
  */
-export async function syncChannelHistory(ctx: ChannelSyncContext, channel: ChannelKey): Promise<void> {
+export async function syncChannelHistory(ctx: ChannelSyncRead, channel: ChannelKey): Promise<void> {
   let failure: unknown;
   for (const held of [...(channel.held ?? [])].sort((a, b) => b.epoch - a.epoch)) {
-    if (ctx.alive?.() === false) return;
+    if (ctx.signal.aborted) return;
     try {
       await syncChannelMessages(ctx, { id: channel.id, name: channel.name, ...held }, held.retired_at);
     } catch (error) {
@@ -85,10 +93,13 @@ export async function syncChannelHistory(ctx: ChannelSyncContext, channel: Chann
   if (failure) throw failure;
 }
 
-/** The sync context for a private channel: the community walk's context plus the
+/** The sync context for a private channel: an incremental read plus the walk inputs, the
  *  community `material` (the root(s) the channel-rekey address keys on) and the
  *  channel-rekey authority predicate (`MANAGE_CHANNELS` + outranks the target). */
-export interface ChannelSyncContext extends SyncContext {
+export interface ChannelSyncContext extends Omit<StreamSyncContext, "signal">, SyncCancellation, EpochWalkInputs {
+  /** @deprecated Relay AUTH is answered by `signers.onAuthRequired`. When set, it still
+   *  overrides that handler for {@link syncChannelEpochs}. */
+  onAuthRequired?: SyncAuthHandler;
   /** The community material this walk derives channel-rekey addresses from. A snapshot
    *  taken when the context is built, so a Refounding mid-walk cannot retarget it
    *  underneath the walk. */
@@ -105,6 +116,9 @@ export interface ChannelSyncContext extends SyncContext {
   verifyVac?: (rotator: string, vac: [string, string, string] | undefined) => boolean;
 }
 
+/** A channel sync context adapted to one cancellation `signal`, as the internal channel reads take it. */
+export type ChannelSyncRead = Omit<ChannelSyncContext, "alive" | "onCancel" | "signal"> & StreamSyncContext;
+
 /** The outcome of walking a private channel to its tip. */
 export interface ChannelWalkResult {
   /** The latest channel key we still hold — open live here. Undefined if removed. */
@@ -115,13 +129,14 @@ export interface ChannelWalkResult {
 
 /** Full-sync the message planes for the given channel stream keys (current + held),
  *  routing every decoded rumor. Atomic (awaits `syncAuthors`). */
-async function syncMessagePlanes(ctx: ChannelSyncContext, channel: ChannelKey): Promise<void> {
+async function syncMessagePlanes(ctx: ChannelSyncRead, channel: ChannelKey): Promise<void> {
   const keys = deriveChannelKeys(ctx.material, channel);
   const streamKeys = [keys.current, ...keys.held.map((h) => h.key)];
   ctx.signers.register(streamKeys);
   const fetched = await syncAuthors(
     ctx,
     streamKeys.map((k) => k.pk),
+    keys.planes,
   );
   let decodedCount = 0;
   let dropped = 0;
@@ -137,7 +152,7 @@ async function syncMessagePlanes(ctx: ChannelSyncContext, channel: ChannelKey): 
     const decoded = decodeReceivedWrap(ev, info);
     if (decoded) {
       decodedCount++;
-      await ctx.route(info, decoded);
+      await ctx.route(info, decoded, undefined, ev);
     } else {
       dropped++;
       ctx.decodeLogger("dropped wrap=%s plane=%s epoch=%d", ev.id.slice(0, 8), info.type, channel.epoch);
@@ -160,7 +175,7 @@ async function syncMessagePlanes(ctx: ChannelSyncContext, channel: ChannelKey): 
  * each held root (CORD-06 §3), then folds them with {@link readChannelRekey}.
  */
 async function syncRekeyAndAdvance(
-  ctx: ChannelSyncContext,
+  ctx: ChannelSyncRead,
   channel: ChannelKey,
 ): Promise<{ next?: ChannelKey; removed: boolean; done: boolean }> {
   const keys = deriveChannelKeys(ctx.material, channel);
@@ -212,12 +227,13 @@ async function syncRekeyAndAdvance(
  * higher candidates so settled epochs never re-fork.
  */
 async function reReadHeldChannelEpochs(
-  ctx: ChannelSyncContext,
+  ctx: ChannelSyncRead,
   channel: ChannelKey,
+  poll: () => boolean,
 ): Promise<{ channel: ChannelKey; removed: boolean }> {
   const held = [...(channel.held ?? [])].sort((a, b) => a.epoch - b.epoch); // oldest-first
   for (let i = 0; i < held.length; i++) {
-    if (ctx.alive && !ctx.alive()) return { channel, removed: false };
+    if (poll()) return { channel, removed: false };
     const h = held[i];
     // Re-derive this held epoch as a standalone ChannelKey, carrying forward
     // its OWN older held history (untouched, since only h.epoch+1-and-later is
@@ -239,7 +255,7 @@ async function reReadHeldChannelEpochs(
     // normal forward loop below, until the (possibly new) tip or a removal.
     let current = step.next;
     for (;;) {
-      if (ctx.alive && !ctx.alive()) return { channel: current, removed: false };
+      if (poll()) return { channel: current, removed: false };
       const next = await syncRekeyAndAdvance(ctx, current);
       if (next.removed) return { channel: current, removed: true };
       if (next.done) return { channel: current, removed: false };
@@ -256,14 +272,30 @@ async function reReadHeldChannelEpochs(
  * new epoch's message plane before reading the next rekey — until the tip or a
  * removal.
  */
-export async function syncChannelEpochs(ctx: ChannelSyncContext, channelKey: ChannelKey): Promise<ChannelWalkResult> {
-  const reRead = await reReadHeldChannelEpochs(ctx, channelKey);
+export async function syncChannelEpochs(
+  context: ChannelSyncContext,
+  channelKey: ChannelKey,
+): Promise<ChannelWalkResult> {
+  const opened = openSyncContext(context);
+  try {
+    return await walkChannelEpochs(opened.ctx, channelKey, opened.poll);
+  } finally {
+    opened.dispose();
+  }
+}
+
+async function walkChannelEpochs(
+  ctx: ChannelSyncRead,
+  channelKey: ChannelKey,
+  poll: () => boolean,
+): Promise<ChannelWalkResult> {
+  const reRead = await reReadHeldChannelEpochs(ctx, channelKey, poll);
   if (reRead.removed) return { removed: true };
 
   let current = reRead.channel;
   await syncMessagePlanes(ctx, current);
   for (;;) {
-    if (ctx.alive && !ctx.alive()) return { tipKey: current, removed: false };
+    if (poll()) return { tipKey: current, removed: false };
     const step = await syncRekeyAndAdvance(ctx, current);
     if (step.removed) return { removed: true };
     if (step.done) return { tipKey: current, removed: false };

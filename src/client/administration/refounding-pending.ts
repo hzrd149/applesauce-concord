@@ -7,7 +7,8 @@ import { isCurrentStaff } from "../../helpers/permissions.ts";
 import type { RefoundingPlan } from "../../helpers/keys.ts";
 import { resolveEditionPin } from "../../helpers/editions.ts";
 import type { CommunityState, DecodedEvent, JoinMaterial } from "../../types.ts";
-import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
+import type { Debugger } from "applesauce-core";
+import { logger } from "../../logger.ts";
 import type { PendingRefoundingRecord, PendingRefoundingRefusal } from "./refounding.ts";
 import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
 
@@ -243,13 +244,13 @@ export interface DiscardRefoundingHost {
   store: Pick<PendingRefoundingStore, "load" | "remove">;
   /** Why the record cannot be resumed, including any required Control acquisition after a cold restore. */
   refusal(stored: PendingRefoundingRecord): Promise<PendingRefoundingRefusal | undefined>;
-  /** Typed diagnostics sink. */
-  diagnostics: { report(diagnostic: ConcordDiagnostic): void };
+  /** Optional developer logger for a discarded record. */
+  log?: Debugger;
 }
 
 /**
- * Remove the stored Refounding when `refound()` refuses to finish it and report the removal on `diagnostics$` (stage
- * `refounding-discarded`). Resolves whether a record was removed; a record `refound()` can still finish is kept.
+ * Remove the stored Refounding when `refound()` refuses to finish it. Resolves whether a record was removed;
+ * a record `refound()` can still finish is kept.
  */
 export async function discardRefusedRefounding(host: DiscardRefoundingHost): Promise<boolean> {
   const stored = await host.store.load();
@@ -257,11 +258,6 @@ export async function discardRefusedRefounding(host: DiscardRefoundingHost): Pro
   const reason = await host.refusal(stored);
   if (!reason) return false;
   await host.store.remove();
-  host.diagnostics.report({
-    stage: "refounding-discarded",
-    reason,
-    key: stored.rotationId,
-    error: new Error(`discarded a stored Refounding that refound() refuses (${reason})`),
-  });
+  (host.log ?? logger)("discarded refused Refounding rotation=%s reason=%s", stored.rotationId, reason);
   return true;
 }

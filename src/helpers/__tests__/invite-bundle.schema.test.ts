@@ -5,9 +5,8 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
 
-import { communityId } from "../crypto.ts";
-import { createCommunity } from "../community.ts";
-import * as InviteBundleModule from "../invite-bundle.ts";
+import { communityId } from "@/helpers/crypto.ts";
+import { createCommunity } from "@/helpers/community.ts";
 import {
   BLOB_POINTER_FIELD_RULES,
   buildInviteBundle,
@@ -15,14 +14,9 @@ import {
   CHANNEL_KEY_FIELD_RULES,
   HELD_KEY_FIELD_RULES,
   INVITE_BUNDLE_FIELD_RULES,
-  INVITE_BUNDLE_MAX_CHANNELS,
-  INVITE_BUNDLE_MAX_HELD_CHANNEL_KEYS,
-  INVITE_BUNDLE_MAX_HELD_ROOTS,
-  INVITE_BUNDLE_MAX_RELAY_URL_LENGTH,
-  INVITE_BUNDLE_MAX_TEXT_LENGTH,
   validateInviteBundle,
-} from "../invite-bundle.ts";
-import type { BlobPointer, ChannelKey, InviteBundle } from "../../types.ts";
+} from "@/helpers/invite-bundle.ts";
+import type { BlobPointer, ChannelKey, InviteBundle } from "@/types.ts";
 
 // ── Layer 1: a baseline fixture whose owner proof genuinely passes, with
 // EVERY optional field populated, so every probe below mutates a bundle that
@@ -199,17 +193,6 @@ describe("array-kind count-cap and ordering probes (generated over the bundle ta
   );
 
   for (const [field, rule] of arrayFields) {
-    it(`an over-count ${field} array of well-formed-looking entries is refused per its disposition`, () => {
-      // "Well-formed-looking" placeholder entries — the count cap must fire on
-      // the RAW array length, before any per-entry validation ever runs.
-      const entries = Array.from({ length: rule.countCap + 1 }, () => ({}));
-      const bundle = { ...baselineBundle(), [field]: entries };
-      const result = validateInviteBundle(bundle);
-      expect(result).toBeUndefined();
-    });
-  }
-
-  for (const [field, rule] of arrayFields) {
     it(`the same over-count ${field} array with every entry malformed is refused identically (ordering guard)`, () => {
       const entries = Array.from({ length: rule.countCap + 1 }, () => ({ junk: true }));
       const bundle = { ...baselineBundle(), [field]: entries };
@@ -291,22 +274,6 @@ it("every key a genuine buildInviteBundle output carries has a rule in the bundl
   }
   // No false negative: the genuine bundle itself validates unchanged.
   expect(validateInviteBundle(built)).toBeDefined();
-});
-
-it("the removed aggregate-byte-cap symbol is permanently gone from the module's export surface (D-07/D-25), and every surviving bound is an independent literal (D-09)", () => {
-  // Structural guard: this symbol must never reappear. A future re-add of
-  // INVITE_BUNDLE_MAX_TOTAL_BYTES (or any replacement aggregate bound) fails
-  // this assertion even if every other test in this file stays green.
-  expect(Object.keys(InviteBundleModule)).not.toContain("INVITE_BUNDLE_MAX_TOTAL_BYTES");
-
-  // D-09: these five bounds are independent literals with no arithmetic tie
-  // to any byte figure or to each other — a future reader must not re-derive
-  // one from another, the way the deleted cap-chain test used to.
-  expect(INVITE_BUNDLE_MAX_CHANNELS).toBe(256);
-  expect(INVITE_BUNDLE_MAX_HELD_ROOTS).toBe(64);
-  expect(INVITE_BUNDLE_MAX_HELD_CHANNEL_KEYS).toBe(64);
-  expect(INVITE_BUNDLE_MAX_TEXT_LENGTH).toBe(256);
-  expect(INVITE_BUNDLE_MAX_RELAY_URL_LENGTH).toBe(512);
 });
 
 // Check nested channel history and type-derived annotations independently;

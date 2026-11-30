@@ -2,7 +2,7 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 
-import { activeVoiceParticipants, parseVoicePresence, VOICE_PRESENCE_KIND, VOICE_STALE_MS } from "../voice.ts";
+import { activeVoiceParticipants, parseVoicePresence, VOICE_PRESENCE_KIND, VOICE_STALE_MS } from "@/helpers/voice.ts";
 
 const A = "aa".repeat(32);
 const B = "bb".repeat(32);

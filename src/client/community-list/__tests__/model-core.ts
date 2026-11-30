@@ -6,15 +6,15 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { PrivateKeySigner } from "applesauce-signers";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { createLegacyCommunity, genesisControlWraps } from "../../../helpers/__tests__/test-utils.ts";
-import { buildInviteBundle } from "../../../helpers/invite-bundle.ts";
+import { createLegacyCommunity, genesisControlWraps } from "@/helpers/__tests__/test-utils.ts";
+import { buildInviteBundle } from "@/helpers/invite-bundle.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   type CommunityListFragment,
   encodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
-import { liveCommunities, mergeCommunities, mergeCommunityTombstones } from "../../../helpers/community-list.ts";
-import type { CommunityListCommunity, CommunityTombstone, InviteBundle, JoinMaterial } from "../../../types.ts";
+} from "@/helpers/community-list-wire.ts";
+import { liveCommunities, mergeCommunities, mergeCommunityTombstones } from "@/helpers/community-list.ts";
+import type { CommunityListCommunity, CommunityTombstone, InviteBundle, JoinMaterial } from "@/types.ts";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Seeded randomness
@@ -697,7 +697,13 @@ export type TraceEntry =
     kind?: number;
     carries?: string[];
   }
-  | { type: "diagnostic"; seq: number; step: number; stage: string; duty?: string; key?: string }
+  | {
+    type: "operation-status";
+    seq: number;
+    step: number;
+    operation: "publication" | "read" | "reconciliation";
+    failed: boolean;
+  }
   | { type: "probe"; seq: number; step: number; name: ProbeName; snapshot: ProbeSnapshot };
 
 /** A recorded run: the run, its entries and every kind-33302 event the runner created or saw published, by id. */
@@ -1043,7 +1049,7 @@ async function lockedRelevantFragment(
  *   and before the probe. The last op is the last one whose `cid` is `id` and that changes what the client or the store
  *   holds for it: a join, a leave, or another device's write delivered to the store (a relay-only write reaches neither
  *   until a read, model seed 40). For an id no op names, a created community, it is the latest `create` op.
- * - In the window: (i) a qualifying failure, then (ii) a `community-list-save` diagnostic.
+ * - In the window: (i) a qualifying failure, then (ii) a still-current publication failure status.
  * - Qualifying: a `getPublicKey` failure (not attributable, so it counts for any membership); an `encrypt` failure, or
  *   a `signEvent` failure of a kind-33302 draft, whose recorded `carries` includes `id`; a publish the runner refused
  *   whose fragment, opened with the checker's own decrypt, holds `id` among its entries or tombstones. A `signEvent`
@@ -1090,11 +1096,10 @@ async function reportedFailure(
     }
     if (!qualifies) continue;
     const failure = e.seq;
-    if (
-      entries.some((d) =>
-        d.type === "diagnostic" && d.stage === "community-list-save" && d.seq > failure && d.seq < seq
-      )
-    ) {
+    const status = entries.filter((d): d is Entry<"operation-status"> =>
+      d.type === "operation-status" && d.operation === "publication" && d.seq < seq
+    ).at(-1);
+    if (status?.failed && status.seq > failure) {
       return true;
     }
   }
@@ -1312,10 +1317,11 @@ export async function checkModelTrace(trace: ModelTrace, context: CheckContext):
       const difference = liveDifference(snapshot);
       if (difference) memberProblems.push({ text: difference.text, ids: difference.ids, excusable: true });
       if (evidenceProblems.length === 0 && memberProblems.length === 0 && !snapshot.pending) continue;
-      // E1, the D-04 accepted residual: an exhausted retry, proven by both the diagnostic and the runner's own reads.
-      const exhausted = entries.some((e) =>
-        e.type === "diagnostic" && e.stage === "duty-exhausted" && e.seq > lastInput && e.seq < probe.seq
-      );
+      // E1 requires a current read failure, no scheduled work, and independently observed failed attempts.
+      const readStatus = entries.filter((e): e is Entry<"operation-status"> =>
+        e.type === "operation-status" && e.operation === "read" && e.seq < probe.seq
+      ).at(-1);
+      const exhausted = readStatus?.failed && readStatus.seq > lastInput && snapshot.pendingDuties === 0;
       if (exhausted && exhaustedAttempts(entries, probe.seq, lifecycle, maxAttempts)) continue;
       const absent = ["no exhausted retry (E1)"];
       const problems = [...evidenceProblems];
@@ -1525,8 +1531,8 @@ function entryLabel(entry: TraceEntry): string {
       return `${head} signer ${entry.method} -> ${entry.outcome}${
         entry.kind !== undefined ? ` kind=${entry.kind}` : ""
       }${entry.carries ? ` carries=[${entry.carries.map(short).join(",")}]` : ""}`;
-    case "diagnostic":
-      return `${head} diagnostic ${entry.stage}${entry.duty ? ` duty=${entry.duty}` : ""}`;
+    case "operation-status":
+      return `${head} ${entry.operation} ${entry.failed ? "failed" : "clear"}`;
     case "probe": {
       const s = entry.snapshot;
       return `${head} probe ${entry.name} started=${s.started} disposed=${s.disposed} knowledge=${s.knowledge} ` +
@@ -1547,7 +1553,7 @@ export function formatModelFailure(
 ): string {
   const lines = [
     `Community List model failure (D-31), seed ${run.seed}`,
-    `Replay: set the replay constant in e2e/community-list-sync.model.test.ts to ${run.seed}`,
+    `Replay: set the replay constant in e2e/community-list/sync.model.test.ts to ${run.seed}`,
     `flags: autoSave=${run.autoSave} autoUnlock=${run.autoUnlock}`,
     `template: ${run.template ?? "(none)"}`,
     `initial: fragments=${run.initial.fragments} remoteMembers=[${run.initial.remoteMembers.join(", ")}] ` +

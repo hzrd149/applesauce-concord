@@ -11,23 +11,33 @@ import type { Filter } from "applesauce-core/helpers/filter";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { logger } from "../../../logger.ts";
-import { canonicalJson } from "../../../helpers/community-list.ts";
+import { logger } from "@/logger.ts";
+import { canonicalJson } from "@/helpers/community-list.ts";
 import {
   COMMUNITY_LIST_FRAGMENT_KIND,
   decodeCommunityListFragment,
   encodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
-import type { CommunityListCommunity, CommunityTombstone } from "../../../types.ts";
-import { createUserAuthHandler } from "../../runtime/auth.ts";
-import { type CommunityListHost, CommunityListLane, laneRoutedSync } from "../lane.ts";
-import { COMMUNITY_LIST_READ_RETRY, COMMUNITY_LIST_REPAIR_RETRY, ListRelayPublishError } from "../read.ts";
-import { ConcordCommunityListSync } from "../sync.ts";
-import { type ConcordDiagnostic, DiagnosticsSink } from "../../runtime/diagnostics.ts";
-import { DutyScope } from "../../runtime/lifecycle.ts";
-import { fakeRelayPool, Gate, gatedSigner, ManualClock, type SignerGates } from "../../__tests__/test-utils.ts";
+} from "@/helpers/community-list-wire.ts";
+import type { CommunityListCommunity, CommunityTombstone } from "@/types.ts";
+import { createUserAuthHandler } from "@/client/runtime/auth.ts";
+import {
+  type CommunityListHost,
+  CommunityListLane,
+  type CommunityListLaneDocument,
+  laneRoutedSync,
+} from "@/client/community-list/lane.ts";
+import {
+  COMMUNITY_LIST_READ_RETRY,
+  COMMUNITY_LIST_REPAIR_RETRY,
+  ListRelayPublishError,
+} from "@/client/community-list/read.ts";
+import { ConcordCommunityListSync } from "@/client/community-list/sync.ts";
+import { DiagnosticsSink } from "@/client/runtime/diagnostics.ts";
+import { DutyScope } from "@/client/runtime/lifecycle.ts";
+import { valueStream } from "@/client/runtime/value-stream.ts";
+import { fakeRelayPool, Gate, gatedSigner, ManualClock, type SignerGates } from "@/client/__tests__/test-utils.ts";
 
-import { settle, waitFor } from "../../__tests__/settle.ts";
+import { settle, waitFor } from "@/client/__tests__/settle.ts";
 
 /** Poll `ready` in real time (at most 2 s). */
 async function until(ready: () => boolean): Promise<void> {
@@ -59,7 +69,9 @@ const fragmentReads = (serve: () => Observable<NostrEvent>) => (filters: Filter[
 };
 
 /** A lane over real sync state; every resource is released by `teardown()`. */
-async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; gates?: SignerGates } = {}) {
+async function fixture(
+  options: { autoUnlock?: boolean; autoRepair?: boolean; gates?: SignerGates; readBufferBytes?: number } = {},
+) {
   const inner = new PrivateKeySigner(generateSecretKey());
   const pubkey = await inner.getPublicKey();
   const signer = gatedSigner(inner, options.gates ?? {});
@@ -72,9 +84,8 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
     if (attempts.refuse) throw new ListRelayPublishError("No relay accepted the Community List fragment", true);
     published.push(event);
   }, { requireCompletedRead: true });
-  const diagnostics: ConcordDiagnostic[] = [];
   const log = logger.extend("lane-test");
-  const sink = new DiagnosticsSink(log, (diagnostic) => diagnostics.push(diagnostic));
+  const sink = new DiagnosticsSink(log);
   const clock = new ManualClock();
   const duties = new DutyScope({ clock, report: (report) => sink.reportDuty(report) });
   const state = {
@@ -85,31 +96,42 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
     held: false,
   };
   const calls: string[] = [];
-  const retirers = new Set<() => void>();
-  const host: CommunityListHost = {
-    document: () => ({ entries: state.entries, tombstones: state.tombstones, extras: {} }),
+  let retirement = new AbortController();
+  const document: CommunityListLaneDocument = {
+    get entries() {
+      return state.entries;
+    },
+    get tombstones() {
+      return state.tombstones;
+    },
+    extras: {},
     fingerprint: () => canonicalJson({ entries: state.entries, tombstones: state.tombstones }),
-    revision: () => state.revision,
-    published: () => state.published,
+    get revision() {
+      return state.revision;
+    },
+    get published() {
+      return state.published;
+    },
     markPublished: (fingerprint) => {
       calls.push("markPublished");
       state.published = fingerprint;
     },
     settled: () => Promise.resolve(),
+    retirement: () => retirement.signal,
+    retire: () => {
+      calls.push("retire");
+      state.revision++;
+      const retired = retirement;
+      retirement = new AbortController();
+      retired.abort();
+    },
+    flagHeld: () => void calls.push("flagHeld"),
+  };
+  const host: CommunityListHost = {
     deferred: () => false,
     adopt: async () => void calls.push("adopt"),
     held: () => state.held,
     ready: () => true,
-    onRetire: (retire) => {
-      retirers.add(retire);
-      return () => void retirers.delete(retire);
-    },
-    retire: () => {
-      calls.push("retire");
-      state.revision++;
-      for (const retire of [...retirers]) retire();
-    },
-    flagHeld: () => void calls.push("flagHeld"),
   };
   const lanes: CommunityListLane[] = [];
   const lane = (): CommunityListLane => {
@@ -117,17 +139,18 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
       lifecycle: 1,
       sync,
       duties,
+      document,
       host,
       diagnostics: sink,
       log,
       signer,
       autoUnlock: options.autoUnlock ?? false,
+      readBufferBytes: options.readBufferBytes,
       autoRepair: options.autoRepair ?? false,
       pool: net.pool,
       eventStore,
       pubkey,
-      relays: () => ["wss://fake"],
-      relays$: of(["wss://fake"]),
+      relays: valueStream(() => ["wss://fake"], of(["wss://fake"])),
       onAuthRequired: createUserAuthHandler(signer, () => pubkey),
     });
     lanes.push(built);
@@ -157,11 +180,11 @@ async function fixture(options: { autoUnlock?: boolean; autoRepair?: boolean; ga
     published,
     attempts,
     sync,
-    diagnostics,
     clock,
     duties,
     state,
     calls,
+    document,
     host,
     lane,
     fragment,
@@ -271,6 +294,241 @@ describe("CommunityListLane (D-31)", () => {
     }
   });
 
+  it("receives evicted read versions and deduplicates overlapping read and store fragments", async () => {
+    const f = await fixture();
+    try {
+      const older = await f.fragment(0, [entry(1)], 1, 1_000);
+      const newer = await f.fragment(0, [entry(2)], 1, 2_000);
+      f.net.setRequest(fragmentReads(() => of(older, newer)));
+      const receive = spy(f.sync, "receive");
+      try {
+        expect((await f.lane().read()).recorded).toBe(true);
+        expect(f.eventStore.hasEvent(older.id)).toBe(false);
+        expect(f.eventStore.hasEvent(newer.id)).toBe(true);
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual([older.id, newer.id]);
+        expect(f.sync.status.knowledge).toBe("partial");
+        expect(f.published).toHaveLength(0);
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("processes versions during startup before relay completion without duplicate hydration", async () => {
+    const f = await fixture();
+    const arrivals = new Subject<NostrEvent>();
+    try {
+      const older = await f.fragment(0, [entry(1)], 1, 1_000);
+      const newer = await f.fragment(0, [entry(2)], 1, 2_000);
+      let requested = false;
+      f.net.setRequest(fragmentReads(() => {
+        requested = true;
+        return arrivals;
+      }));
+      const receive = spy(f.sync, "receive");
+      try {
+        const starting = f.lane().start();
+        await until(() => requested);
+        arrivals.next(older);
+        await until(() => f.sync.locked);
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual([older.id]);
+        expect(f.sync.status.knowledge).toBe("unknown");
+        arrivals.next(newer);
+        await until(() => receive.calls.length === 2);
+        expect(f.eventStore.hasEvent(older.id)).toBe(false);
+        arrivals.complete();
+        expect((await starting).recorded).toBe(true);
+        await settle();
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual([older.id, newer.id]);
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      arrivals.complete();
+      await f.teardown();
+    }
+  });
+
+  it("drains an in-flight receive before recording completion and releasing a queued save", async () => {
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey } });
+    try {
+      const event = await f.fragment(0, [entry(1)]);
+      f.net.setRequest(fragmentReads(() => of(event)));
+      const lane = f.lane();
+      let settled = false;
+      const reading = lane.read().then((result) => {
+        settled = true;
+        return result;
+      });
+      const parked = await getPublicKey.next();
+      const saving = lane.save();
+      await settle();
+      expect(settled).toBe(false);
+      expect(f.sync.status.knowledge).toBe("unknown");
+      expect(f.published).toHaveLength(0);
+      parked.release();
+      expect((await reading).recorded).toBe(true);
+      await saving;
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("fails closed on read-buffer exhaustion even when a relay completed", async () => {
+    const f = await fixture({ readBufferBytes: 1 });
+    try {
+      const event = await f.fragment(0, [entry(1)]);
+      f.net.setRequest(fragmentReads(() => of(event)));
+      const lane = f.lane();
+      const result = await lane.read();
+      expect(result.recorded).toBe(false);
+      expect((result.error as Error).message).toContain("buffer exhausted");
+      expect(f.sync.status.knowledge).toBe("unknown");
+      expect(f.eventStore.hasEvent(event.id)).toBe(true);
+      f.state.entries = [entry(2)];
+      await lane.save();
+      expect(f.published).toHaveLength(0);
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("keeps post-EOSE live hydration bounded while a read processor is parked", async () => {
+    let stalling = true;
+    const getPublicKey = new Gate<[], string>();
+    const budget = 8192;
+    const f = await fixture({ readBufferBytes: budget, gates: { getPublicKey, getPublicKeyWhen: () => stalling } });
+    try {
+      const events = await Promise.all(Array.from({ length: 40 }, (_, index) => f.fragment(index, [], 40)));
+      f.net.setRequest(fragmentReads(() => of(events[0])));
+      const receive = spy(f.sync, "receive");
+      try {
+        const starting = f.lane().start();
+        const parked = await getPublicKey.next();
+        await settle(); // the relay has completed; only the processor drain is pending
+        for (const event of events.slice(1)) f.eventStore.add(event);
+        expect(receive.calls).toHaveLength(1);
+        stalling = false;
+        parked.release();
+        const result = await starting;
+        expect(result.recorded).toBe(false);
+        expect((result.error as Error).message).toContain("buffer exhausted");
+        await settle();
+        const minimumBytes = Math.min(...events.map((event) => JSON.stringify(event).length * 2));
+        expect(receive.calls.length).toBeLessThanOrEqual(Math.floor(budget / minimumBytes));
+        expect(f.sync.status.knowledge).toBe("unknown");
+        expect(f.published).toHaveLength(0);
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("drains accepted live hydration after EOSE before recording, then hands later arrivals back to the lane", async () => {
+    let stalling = true;
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey, getPublicKeyWhen: () => stalling } });
+    try {
+      const events = await Promise.all([0, 1, 2].map((index) => f.fragment(index, [], 3)));
+      f.net.setRequest(fragmentReads(() => of(events[0])));
+      const receive = spy(f.sync, "receive");
+      try {
+        const starting = f.lane().start();
+        const parked = await getPublicKey.next();
+        await settle();
+        f.eventStore.add(events[1]);
+        stalling = false;
+        parked.release();
+        expect((await starting).recorded).toBe(true);
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual(events.slice(0, 2).map((event) => event.id));
+        f.eventStore.add(events[2]);
+        await until(() => receive.calls.length === 3);
+        expect(receive.calls[2].args[0].id).toBe(events[2].id);
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("retains a failed streaming receive for a later read and continues processing other arrivals", async () => {
+    let stalling = true;
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey, getPublicKeyWhen: () => stalling } });
+    try {
+      const events = await Promise.all([0, 1].map((index) => f.fragment(index, [entry(index + 1)], 2)));
+      f.net.setRequest(fragmentReads(() => of(...events)));
+      const lane = f.lane();
+      const reading = lane.read();
+      const parked = await getPublicKey.next();
+      stalling = false;
+      parked.fail(new Error("bunker reconnecting"));
+      expect((await reading).recorded).toBe(false);
+      expect(f.sync.unreceived.map((event) => event.id)).toEqual([events[0].id]);
+      expect(f.sync.locked).toBe(true); // the second arrival was received despite the first failure
+      expect(f.sync.status.knowledge).toBe("unknown");
+      f.eventStore.remove(events[0].id);
+      f.net.setRequest(fragmentReads(() => EMPTY));
+      expect((await lane.read()).recorded).toBe(true);
+      expect(f.sync.unreceived).toEqual([]);
+      expect(f.sync.status.knowledge).toBe("partial");
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("close cancels a read waiting for processor drain without starting more receives", async () => {
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey } });
+    try {
+      const events = await Promise.all([0, 1].map((index) => f.fragment(index, [entry(index + 1)], 2)));
+      f.net.setRequest(fragmentReads(() => of(...events)));
+      const lane = f.lane();
+      const reading = lane.read();
+      const parked = await getPublicKey.next();
+      lane.close();
+      expect((await reading).cancelled).toBe(true);
+      parked.release();
+      await settle();
+      expect(f.sync.status.knowledge).toBe("unknown");
+    } finally {
+      await f.teardown();
+    }
+  });
+
+  it("retries a failed fragment absent from both the relay read and event store before recording", async () => {
+    let stalling = true;
+    const getPublicKey = new Gate<[], string>();
+    const f = await fixture({ gates: { getPublicKey, getPublicKeyWhen: () => stalling } });
+    try {
+      const event = await f.fragment(0, [entry(1)]);
+      const receiving = f.sync.receive(event, false);
+      const rejected = expect(receiving).rejects.toThrow("bunker reconnecting");
+      (await getPublicKey.next()).fail(new Error("bunker reconnecting"));
+      await rejected;
+      expect(f.sync.unreceived.map((event) => event.id)).toEqual([event.id]);
+      expect(f.eventStore.hasEvent(event.id)).toBe(false);
+      stalling = false;
+      const receive = spy(f.sync, "receive");
+      try {
+        expect((await f.lane().read()).recorded).toBe(true);
+        expect(receive.calls.map((call) => call.args[0].id)).toEqual([event.id]);
+        expect(f.sync.unreceived).toEqual([]);
+        expect(f.sync.status.knowledge).toBe("partial");
+      } finally {
+        receive.restore();
+      }
+    } finally {
+      await f.teardown();
+    }
+  });
+
   it("a burst of store arrivals unlocks and adopts once instead of once per fragment", async () => {
     const f = await fixture({ autoUnlock: true });
     try {
@@ -345,6 +603,8 @@ describe("CommunityListLane (D-31)", () => {
       const lane = f.lane();
       lane.requestRead();
       expect(f.duties.pending).toBe(1);
+      expect(dutyKeys(f)[0]).toMatch(/^community-list-read:\d+:\d+:wss:\/\/fake$/);
+      expect(dutyKeys(f)[0]).not.toContain(entry(7).community_id);
       for (const ms of [6_000, 6_000, 11_000, 60_000]) {
         f.clock.tick(ms);
         await f.duties.idle();
@@ -352,10 +612,7 @@ describe("CommunityListLane (D-31)", () => {
         await f.duties.idle();
       }
       expect(reads).toBe(COMMUNITY_LIST_READ_RETRY.maxAttempts);
-      const exhausted = f.diagnostics.filter((d) => d.stage === "duty-exhausted");
-      expect(exhausted).toHaveLength(1);
-      expect(exhausted[0].key).toMatch(/^community-list-read:\d+:\d+:wss:\/\/fake$/);
-      expect(exhausted[0].key).not.toContain(entry(7).community_id);
+      expect(f.sync.status.readError).toBeInstanceOf(Error);
       expect(f.duties.pending).toBe(0);
     } finally {
       await f.teardown();
@@ -372,15 +629,15 @@ describe("CommunityListLane (D-31)", () => {
       await lane.save();
       expect(f.calls.filter((call) => call === "flagHeld")).toHaveLength(1);
       await lane.save();
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-write-blocked")).toHaveLength(1);
       expect(f.sync.status).toEqual({ knowledge: "unknown", pending: true });
+      expect(f.sync.status.publicationError).toBeUndefined();
 
       // Retired: a newer document arrives while the save is parked in signing.
       expect((await lane.read()).recorded).toBe(true);
       const saving = lane.save();
       const parked = await signEvent.next();
       f.state.entries = [entry(1), entry(2)];
-      f.host.retire(); // what the client does on every document mutation
+      f.document.retire(); // what the client does on every document mutation
       await saving; // released by the retirement while its signer prompt is still parked
       parked.release();
       await settle();
@@ -392,7 +649,7 @@ describe("CommunityListLane (D-31)", () => {
       expect(f.published).toHaveLength(1);
       expect(await documentOf(f, f.published[0])).toEqual([entry(1).community_id, entry(2).community_id]);
       expect(signEvent.calls).toHaveLength(2);
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-save")).toHaveLength(0);
+      expect(f.sync.status.publicationError).toBeUndefined();
     } finally {
       await f.teardown();
     }
@@ -577,7 +834,7 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
         [entry(1).community_id, entry(2).community_id].sort(),
       );
       expect(f.duties.pending).toBe(0);
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-repair")).toHaveLength(0);
+      expect(f.sync.status.repairError).toBeUndefined();
     } finally {
       await f.teardown();
     }
@@ -593,10 +850,11 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await run(f, [60_000]);
       expect(f.published).toHaveLength(0);
       expect(f.duties.pending).toBe(0);
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-residue")).toHaveLength(1);
+      expect(f.sync.fragments.residue).toBe(true);
       await lane.unlock(); // the same held state is not reported again
       await settle();
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-residue")).toHaveLength(1);
+      expect(f.sync.fragments.residue).toBe(true);
+      expect(f.duties.pending).toBe(0);
 
       await lane.save({ explicit: true });
       expect(f.duties.pending).toBe(1);
@@ -617,7 +875,7 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await settle();
       expect(locked.sync.locked).toBe(true);
       expect(locked.duties.pending).toBe(0);
-      expect(locked.diagnostics.filter((d) => d.stage === "community-list-residue")).toHaveLength(0);
+      expect(locked.published).toHaveLength(0);
     } finally {
       await locked.teardown();
     }
@@ -630,7 +888,7 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await settle();
       expect(partial.sync.status.knowledge).toBe("partial");
       expect(partial.duties.pending).toBe(0);
-      expect(partial.diagnostics.filter((d) => d.stage === "community-list-residue")).toHaveLength(0);
+      expect(partial.published).toHaveLength(0);
     } finally {
       await partial.teardown();
     }
@@ -648,10 +906,8 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await run(f, [3_500, 6_000, 11_000, 60_000, 60_000]);
       // One publication attempt per duty attempt: the first fragment of the first stage is refused.
       expect(f.attempts.publish).toBe(COMMUNITY_LIST_REPAIR_RETRY.maxAttempts);
-      const exhausted = f.diagnostics.filter((d) => d.stage === "duty-exhausted");
-      expect(exhausted).toHaveLength(1);
-      expect(exhausted[0].duty).toBe("community-list-repair");
-      expect(f.diagnostics.filter((d) => d.stage === "community-list-repair").length).toBeGreaterThan(0);
+      expect(f.sync.status.repairError).toBeInstanceOf(ListRelayPublishError);
+      const failure = f.sync.status.repairError;
       expect(f.duties.pending).toBe(0);
       // The same held state, a later unlock and a non-explicit save stay quiet.
       await lane.unlock();
@@ -660,6 +916,7 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await run(f, [60_000]);
       expect(f.attempts.publish).toBe(COMMUNITY_LIST_REPAIR_RETRY.maxAttempts);
       expect(f.duties.pending).toBe(0);
+      expect(f.sync.status.repairError).toBe(failure);
     } finally {
       await f.teardown();
     }
@@ -675,14 +932,13 @@ describe("Community List repair duty (LIST-05, D-07, D-19)", () => {
       await settle();
       f.clock.tick(3_500);
       const parked = await signEvent.next();
-      parked.fail(new Error("user declined"));
+      const declined = new Error("user declined");
+      parked.fail(declined);
       await f.duties.idle();
       await settle();
       await run(f, [60_000, 60_000]);
       expect(signEvent.calls).toHaveLength(1);
-      const reports = f.diagnostics.filter((d) => d.stage === "community-list-repair");
-      expect(reports).toHaveLength(1);
-      expect(f.diagnostics.filter((d) => d.stage === "duty-exhausted")).toHaveLength(0);
+      expect(f.sync.status.repairError).toBe(declined);
       expect(f.published).toHaveLength(0);
       expect(f.duties.pending).toBe(0);
     } finally {

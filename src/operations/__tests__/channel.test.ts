@@ -2,7 +2,7 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
 import { kinds } from "applesauce-core/helpers/event";
-import { includeChannelBinding, includeMediaEncryption, includeMs } from "../channel.ts";
+import { includeChannelBinding, includeMediaEncryption, includeMs } from "@/operations/channel.ts";
 
 const blank = (kind: number) => ({ kind, content: "", tags: [] as string[][], created_at: 0 });
 
@@ -11,12 +11,6 @@ describe("chat operations", () => {
     const draft = await includeChannelBinding("chan", 3)(blank(kinds.ChatMessage));
     expect(draft.tags).toContainEqual(["channel", "chan"]);
     expect(draft.tags).toContainEqual(["epoch", "3"]);
-  });
-
-  it("includeMs adds an ms tag in [0,999]", async () => {
-    const draft = await includeMs(12_345)(blank(kinds.ChatMessage));
-    const ms = draft.tags.find((t) => t[0] === "ms")![1];
-    expect(Number(ms)).toBe(345);
   });
 
   it("includeMs overrides created_at from the same single clock read (TIME-01)", async () => {

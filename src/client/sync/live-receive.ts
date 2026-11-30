@@ -1,25 +1,29 @@
 import type { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import { addSeenRelay, getSeenRelays } from "applesauce-core/helpers/relays";
+import { EPHEMERAL_GIFT_WRAP_KIND } from "../../helpers/gift-wrap.ts";
 import type { PlaneInfo } from "../../helpers/keys.ts";
 import type { DecodedEvent } from "../../types.ts";
 import { addWrap, decodeReceivedWrap } from "./receive.ts";
+import { ProcessingLane } from "./processing-lane.ts";
+import { proofWireSize } from "./wire-bounds.ts";
+import { BehaviorSubject, type Observable } from "rxjs";
 
-interface PendingWrap {
-  event: NostrEvent;
-  bytes: number;
+/** Current incomplete live admissions, recovered only by successful redelivery of the same authenticated wrap. */
+export interface ConcordIngestionFailure {
+  readonly author: string;
+  readonly wrapId: string;
+  readonly error: unknown;
 }
 
-interface Lane {
-  limit: number;
-  pending: number;
-  bytes: number;
-  queue: PendingWrap[];
-  replay: Set<string>;
-  worker?: Promise<void>;
+/** Live ingestion state is independent from deletion barriers and relay connectivity. */
+export interface ConcordIngestionStatus {
+  /** Observations could not resume after cleanup; this does not assert a remaining deletion fence. */
+  readonly resumeError?: unknown;
+  readonly failures: readonly ConcordIngestionFailure[];
+  /** Failure tracking reached its bound; restart sync to establish complete coverage. */
+  readonly incomplete: boolean;
 }
-
-const MAX_BYTES = 4 * 1024 * 1024;
-const MAX_REPLAY_AUTHORS = 128;
 
 /** Explicitly incomplete live ingestion; canonical replay may still be possible later. */
 export class LiveReceiveError extends Error {
@@ -27,179 +31,159 @@ export class LiveReceiveError extends Error {
 }
 
 /**
- * Bounded live routing, separate from finite reconciliation and its transport budget.
- *
- * Authority has 32 pending wraps/4 MiB; channel/guestbook data has 64/4 MiB.
- * Each lane has one worker and at most 128 replay author IDs. Overflow uses only the
- * owning signed EventStore as a spool, including ephemeral 21059 wraps; it is NOT
- * crash-durable unless the application persists that store. No decoded-history cache.
- * Signed-store growth is not bounded here. Oversized/unspoolable events and exhausted
- * replay-author capacity report explicit incomplete ingestion. Failed writes report and
- * remain eligible for subsequent ingestion/replay, without an infinite retry loop.
- * Route owners must recheck access after their own asynchronous persistence boundaries.
+ * Independent authority and current-data processors. Original wires wait in memory;
+ * verification and retention run only when their lane is ready. History has separate
+ * finite readers, so its backlog cannot occupy either live processor.
  */
 export class LiveReceive {
-  private readonly authority: Lane = { limit: 32, pending: 0, bytes: 0, queue: [], replay: new Set() };
-  private readonly data: Lane = { limit: 64, pending: 0, bytes: 0, queue: [], replay: new Set() };
-  private readonly status = new WeakMap<NostrEvent, "pending" | "done">();
+  private readonly status = new BehaviorSubject<ConcordIngestionStatus>({ failures: [], incomplete: false });
+  /** Current unresolved admissions, bounded with the live receive work. */
+  readonly status$: Observable<ConcordIngestionStatus> = this.status.asObservable();
+  /** Record only the current owner's observation-resume result. */
+  recordResume(error?: unknown): void {
+    if (!this.active()) return;
+    if (error === this.status.value.resumeError) return;
+    const { resumeError: _prior, ...status } = this.status.value;
+    this.status.next(error === undefined ? status : { ...status, resumeError: error });
+  }
+  private readonly failures = new Map<string, ConcordIngestionFailure>();
+  private readonly authority: ProcessingLane<() => Promise<void>>;
+  private readonly data: ProcessingLane<() => Promise<void>>;
+  private readonly pending = new WeakSet<NostrEvent>();
+  private readonly completed = new Set<string>();
   private cancelled = false;
 
   /** Resolve only accepted readable descriptors; diagnostic callbacks must not publish. */
   constructor(
     private readonly eventStore: EventStore,
     private readonly resolve: (author: string) => PlaneInfo | undefined,
-    private readonly route: (info: PlaneInfo, decoded: DecodedEvent) => Promise<void>,
-    private readonly alive: () => boolean,
-    private readonly onError: (error: unknown) => void,
-  ) {}
+    private readonly route: (info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent) => Promise<void>,
+    private readonly signal: AbortSignal,
+    private readonly onError: (error: unknown, authority?: boolean) => void,
+    private readonly onAdmission?: (info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent) => void,
+    private readonly onDataGap?: (author: string, recoverable: boolean, cause: LiveReceiveError) => void,
+    private readonly lanes?: {
+      authority: ProcessingLane<() => Promise<void>>;
+      current: ProcessingLane<() => Promise<void>>;
+    },
+  ) {
+    const lane = () => new ProcessingLane<() => Promise<void>>((run) => run(), () => {});
+    this.authority = lanes?.authority ?? lane();
+    this.data = lanes?.current ?? lane();
+  }
 
-  /** Authenticate before canonical insertion; never create one producer promise per arrival. */
+  /** Buffer raw wraps without decrypting or inserting unverified input into the signed cache. */
   ingest(wire: NostrEvent): void {
-    if (!this.active()) return;
     try {
+      if (!this.active() || this.pending.has(wire)) return;
       const info = this.resolve(wire.pubkey);
-      if (!info || !decodeReceivedWrap(wire, info)) return;
-      const canonical = addWrap(this.eventStore, wire, info);
-      if (!canonical || this.status.has(canonical)) return;
-      // Do not trust a captured descriptor, or a different canonical wire returned by the store.
-      const current = this.resolve(canonical.pubkey);
-      if (!current || !decodeReceivedWrap(canonical, current)) return;
-      const lane = this.lane(current);
-      const bytes = this.size(canonical);
-      if (bytes > MAX_BYTES) {
-        this.report(new LiveReceiveError("Live wrap exceeds the pending byte limit; ingestion incomplete"));
-        return;
+      if (!info) return;
+      const authority = info.type !== "channel" && info.type !== "guestbook";
+      const lane = authority ? this.authority : this.data;
+      // Per-wire validation is separate from the much larger backlog budget.
+      const bytes = proofWireSize(wire, 4 * 1024 * 1024);
+      this.pending.add(wire);
+      if (bytes === undefined || !lane.push(() => this.retain(wire, authority), bytes)) {
+        this.pending.delete(wire);
+        const error = new LiveReceiveError("Live memory budget exhausted; ingestion incomplete");
+        this.status.next({ ...this.status.value, incomplete: true });
+        this.report(error, authority);
+        this.gap(wire, error);
       }
-      if (lane.pending < lane.limit && bytes <= MAX_BYTES - lane.bytes) {
-        this.status.set(canonical, "pending");
-        lane.pending++;
-        lane.bytes += bytes;
-        lane.queue.push({ event: canonical, bytes });
-      } else {
-        // addWrap can return a valid expired-outer-tag wire WITHOUT storing it.
-        if (this.eventStore.getEvent(canonical.id) !== canonical) {
-          this.report(new LiveReceiveError("Live wrap could not be spooled under pressure; ingestion incomplete"));
-          return;
-        }
-        if (!this.replay(lane, canonical.pubkey)) return;
-      }
-      this.start(lane);
     } catch (error) {
+      this.pending.delete(wire);
+      if (this.active()) this.status.next({ ...this.status.value, incomplete: true });
       this.report(error);
     }
   }
 
-  /** Stop new work, discard unstarted admissions, and let already-started routes finish. */
+  /** Stop arrivals; queued work is skipped, but started writes remain drainable. */
   cancel(): void {
     this.cancelled = true;
-    for (const lane of [this.authority, this.data]) {
-      for (const item of lane.queue.splice(0)) {
-        this.status.delete(item.event);
-        lane.pending--;
-        lane.bytes -= item.bytes;
-      }
-      lane.replay.clear();
+    if (!this.lanes) {
+      this.authority.close();
+      this.data.close();
     }
   }
+  /** Terminal teardown: accepted writes still drain, but cannot mutate this owner's completed status. */
+  dispose(): void {
+    this.cancel();
+    this.status.complete();
+  }
 
-  /** Includes canonical replay and all started writes; call after cancel before partition cleanup. */
+  /** Wait for both processing lanes before partition cleanup. */
   async drain(): Promise<void> {
-    while (this.authority.worker || this.data.worker) {
-      await Promise.all([this.authority.worker, this.data.worker]);
-    }
+    await Promise.all([this.authority.drain(), this.data.drain()]);
   }
 
   private active(): boolean {
-    return !this.cancelled && this.alive();
+    return !this.cancelled && !this.signal.aborted;
   }
 
-  private lane(info: PlaneInfo): Lane {
-    return info.type === "channel" || info.type === "guestbook" ? this.data : this.authority;
-  }
-
-  private size(event: NostrEvent): number {
-    return new TextEncoder().encode(JSON.stringify(event)).byteLength;
-  }
-
-  private report(error: unknown): void {
-    // A diagnostic observer must not strand a lane or turn ingest into a rejected producer.
+  private report(error: unknown, authority?: boolean): void {
     try {
-      this.onError(error);
-    } catch { /* The original failure remains incomplete; no recursive reporting. */ }
+      this.onError(error, authority);
+    } catch { /* Diagnostic observers cannot strand accepted work. */ }
   }
 
-  private replay(lane: Lane, author: string): boolean {
-    if (!lane.replay.has(author) && lane.replay.size >= MAX_REPLAY_AUTHORS) {
-      this.report(new LiveReceiveError("Live replay author limit reached; ingestion incomplete"));
-      return false;
-    }
-    lane.replay.add(author);
-    return true;
-  }
-
-  private start(lane: Lane): void {
-    if (lane.worker) return;
-    lane.worker = Promise.resolve().then(() => this.work(lane)).catch((error) => this.report(error)).finally(() => {
-      lane.worker = undefined;
-      // An arrival can land after work() observes an empty lane but before this finally.
-      if (this.active() && (lane.queue.length || lane.replay.size)) this.start(lane);
-    });
-  }
-
-  private async work(lane: Lane): Promise<void> {
-    while (this.active()) {
-      const item = lane.queue.shift();
-      if (item) {
-        await this.retain(lane, item);
-        continue;
-      }
-      const author = lane.replay.values().next().value;
-      if (author === undefined) return;
-      lane.replay.delete(author);
-      // References into the SAME canonical store, not a second event/decoded-history cache.
-      const events = this.eventStore.getByFilters({ authors: [author], kinds: [1059, 21059] });
-      for (const event of events) {
-        if (!this.active()) return;
-        if (this.status.has(event)) continue;
-        const bytes = this.size(event);
-        if (bytes > MAX_BYTES) {
-          this.report(new LiveReceiveError("Canonical live wrap exceeds replay byte limit; ingestion incomplete"));
-          continue;
-        }
-        // Replay is sequential and begins with no queued admissions. Arrivals may refill
-        // that queue during an awaited write, so yield to the queue before admitting more.
-        if (lane.pending >= lane.limit || bytes > MAX_BYTES - lane.bytes) {
-          this.replay(lane, author);
-          break;
-        }
-        this.status.set(event, "pending");
-        lane.pending++;
-        lane.bytes += bytes;
-        await this.retain(lane, { event, bytes });
-      }
+  private gap(wire: NostrEvent, error: LiveReceiveError): void {
+    if (this.resolve(wire.pubkey)?.type === "channel") {
+      this.onDataGap?.(wire.pubkey, wire.kind !== EPHEMERAL_GIFT_WRAP_KIND, error);
     }
   }
 
-  private async retain(lane: Lane, item: PendingWrap): Promise<void> {
+  private failed(wire: NostrEvent, error: unknown): void {
+    if (!this.active()) return;
+    const key = `${wire.pubkey}:${wire.id}`;
+    if (!this.failures.has(key) && this.failures.size >= 256) {
+      this.status.next({ ...this.status.value, incomplete: true });
+      return;
+    }
+    this.failures.set(key, { author: wire.pubkey, wrapId: wire.id, error });
+    this.status.next({ ...this.status.value, failures: [...this.failures.values()] });
+  }
+
+  /** A matching live or finite replay durably settled this exact wrap. */
+  retained(wire: NostrEvent): void {
+    if (this.active() && this.failures.delete(`${wire.pubkey}:${wire.id}`)) {
+      this.status.next({ ...this.status.value, failures: [...this.failures.values()] });
+    }
+  }
+
+  private async retain(wire: NostrEvent, authority: boolean): Promise<void> {
+    let authenticated = false;
     try {
       if (!this.active()) return;
-      const info = this.resolve(item.event.pubkey);
-      // Re-resolve AND re-decode immediately before calling the owning retention boundary.
-      // This enforces key removal, fresh cutoffs, signature and plane bindings on queued work.
-      const decoded = info && decodeReceivedWrap(item.event, info);
-      if (!info || !decoded) return;
-      if (this.lane(info) !== lane) {
-        this.report(new LiveReceiveError("Live plane changed lanes before retention; ingestion incomplete"));
-        return;
+      const info = this.resolve(wire.pubkey);
+      const verified = info && decodeReceivedWrap(wire, info);
+      if (!info || !verified) return;
+      authenticated = true;
+      // Deduplicate only authenticated input: a forged wire with a real ID cannot poison the queue.
+      const key = JSON.stringify([wire.id, [...getSeenRelays(wire) ?? []].sort()]);
+      if (this.completed.has(key)) return;
+      if (info.type === "channel") {
+        this.onAdmission?.(info, verified, wire);
+        await this.route(info, verified, wire);
+      } else {
+        const canonical = addWrap(this.eventStore, wire, info);
+        if (!canonical) return;
+        for (const relay of getSeenRelays(wire) ?? []) addSeenRelay(canonical, relay);
+        const current = this.resolve(canonical.pubkey);
+        const decoded = current && decodeReceivedWrap(canonical, current);
+        if (!current || !decoded) return;
+        this.onAdmission?.(current, decoded, wire);
+        await this.route(current, decoded, canonical);
       }
-      await this.route(info, decoded);
-      this.status.set(item.event, "done");
+      // Only the routing owner can attest durable retention (via retained()). A resolved route may instead drop,
+      // reject or fence this wire, and must not clear or deduplicate an unresolved admission.
+      if (!this.failures.has(`${wire.pubkey}:${wire.id}`)) this.completed.add(key);
+      if (this.completed.size > 256) this.completed.delete(this.completed.values().next().value!);
     } catch (error) {
-      this.report(error);
+      if (authenticated) this.failed(wire, error);
+      this.report(error, authority);
+      this.gap(wire, new LiveReceiveError("Live retention failed; ingestion incomplete", { cause: error }));
     } finally {
-      if (this.status.get(item.event) !== "done") this.status.delete(item.event);
-      lane.pending--;
-      lane.bytes -= item.bytes;
+      this.pending.delete(wire);
     }
   }
 }

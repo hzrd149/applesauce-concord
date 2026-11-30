@@ -2,15 +2,15 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { PrivateKeySigner } from "applesauce-signers";
-import { DissolutionFactory } from "../../../factories/control.ts";
-import { createCommunity } from "../../../helpers/community.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { buildRefounding, deriveConcordKeys, readRekey, wrapForTarget } from "../../../helpers/keys.ts";
-import { refoundAuthority, vacVerifier } from "../../../helpers/permissions.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import { type JoinMaterial, PERM } from "../../../types.ts";
-import { acceptedForkEdges, type DeepCorrectionOptions, stageDeepCorrection } from "../deep-correction.ts";
-import { decodeReceivedWrap } from "../receive.ts";
+import { DissolutionFactory } from "@/factories/control.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { buildRefounding, deriveConcordKeys, readRekey, wrapForTarget } from "@/helpers/keys.ts";
+import { refoundAuthority, vacVerifier } from "@/helpers/permissions.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import { type JoinMaterial, PERM } from "@/types.ts";
+import { acceptedForkEdges, type DeepCorrectionOptions, stageDeepCorrection } from "@/client/sync/deep-correction.ts";
+import { decodeReceivedWrap } from "@/client/sync/receive.ts";
 
 async function branchFixture() {
   const ownerSigner = new PrivateKeySigner(new Uint8Array(32).fill(1));
@@ -250,7 +250,7 @@ it("deep correction parks conflicting recipient blobs in distinct signed chunks 
     undefined,
     vacVerifier(state, PERM.BAN),
   );
-  expect(ordinary.kind).toBe("adopt"); // The baseline fold sees a complete authorized generation.
+  expect(ordinary.kind).toBe("none"); // A contradictory recipient ciphertext also parks the ordinary owner fold.
   const selection = f.options.readRekeys;
   for (const wraps of [chunks, [...chunks].reverse()]) {
     f.options.readRekeys = (input) =>

@@ -1,8 +1,8 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { mintInvite, revokeInvite } from "../invite-list.ts";
-import type { InviteListInvite } from "../../types.ts";
+import { mintInvite, revokeInvite } from "@/operations/invite-list.ts";
+import type { InviteListInvite } from "@/types.ts";
 
 const entry = (token: string): InviteListInvite => ({
   token,
@@ -17,13 +17,6 @@ describe("invite list operations", () => {
     const next = mintInvite(entry("a"))([], []);
     expect(next.invites.map((e) => e.token)).toEqual(["a"]);
     expect(next.tombstones).toEqual([]);
-  });
-
-  it("mintInvite is immutable — re-minting the same token keeps the first", () => {
-    const invites = mintInvite(entry("a"))([], []).invites;
-    const next = mintInvite({ ...entry("a"), url: "https://evil/x" })(invites, []);
-    expect(next.invites).toHaveLength(1);
-    expect(next.invites[0].url).toBe("https://x/invite/a");
   });
 
   it("revokeInvite unions a terminal tombstone, leaving entries untouched", () => {

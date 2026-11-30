@@ -2,14 +2,21 @@
 // completions are parked on gates so a test releases them in any order, and `ManualClock`
 // drives `DutyScope` timers without real or faked global time.
 
-import { BehaviorSubject, EMPTY, NEVER, Observable, Subject, throwError } from "rxjs";
+import { BehaviorSubject, EMPTY, map, merge, NEVER, Observable, of, Subject, throwError } from "rxjs";
 import type { PublishResponse, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { EventMemory, type IAsyncEventDatabase } from "applesauce-core";
 import type { NostrEvent, Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import type { ConcordStorage } from "../storage/key-value/storage.ts";
-import type { DutyClock } from "../runtime/lifecycle.ts";
+import type { ConcordStorage } from "@/client/storage/key-value/storage.ts";
+import type { DutyClock } from "@/client/runtime/lifecycle.ts";
+import { CommunityLifecycle } from "@/client/runtime/community-lifecycle.ts";
+import type { CommunityRuntime } from "@/client/runtime/community-runtime.ts";
+import { type ValueStream, valueStream } from "@/client/runtime/value-stream.ts";
+import type { ConcordCommunityView } from "@/client/state/authority.ts";
+import type { RootRotationOptions, RootRotationView } from "@/client/sync/root-rotation.ts";
+import type { CommunityState, ConcordSyncPhase } from "@/types.ts";
+import type { PrivateChannelAuthority } from "@/client/channels/private-channel.ts";
 
 /** A promise with its settle functions exposed. */
 export interface Deferred<T> {
@@ -329,4 +336,76 @@ export function asyncMemoryDatabase(mem: EventMemory<Rumor> = new EventMemory<Ru
     getByFilters: (filters) => Promise.resolve(mem.getByFilters(filters)),
     getTimeline: (filters) => Promise.resolve(mem.getTimeline(filters)),
   };
+}
+
+/**
+ * A {@link CommunityRuntime} over one state stream: active, live, hydrated, authority settled and terminal evidence
+ * proved, unless `overrides` say otherwise. The view carries only `state` and `material`.
+ */
+export function testRuntime(
+  state: ValueStream<CommunityState>,
+  overrides: Partial<CommunityRuntime> = {},
+): CommunityRuntime {
+  const lifecycle = new CommunityLifecycle();
+  const live = valueStream((): ConcordSyncPhase => "live", new BehaviorSubject<ConcordSyncPhase>("live"));
+  const view = () => ({ revision: 0, material: state.value.material, state: state.value }) as ConcordCommunityView;
+  const proved = new BehaviorSubject(true);
+  return {
+    self: "",
+    lifecycle,
+    phase: live,
+    authorityPhase: live,
+    authorityGate: live,
+    material: valueStream(() => state.value.material, new BehaviorSubject(state.value.material)),
+    authority: {
+      state$: state,
+      view$: valueStream(view, new BehaviorSubject(view())),
+      get current() {
+        return view();
+      },
+      hydrated: true,
+      authority$: new BehaviorSubject(true),
+    },
+    terminalProved: valueStream(() => proved.value, proved),
+    authorityPending: () => false,
+    ready: () => Promise.resolve(),
+    current: () => state.value,
+    assertActive: () => lifecycle.assertActive(),
+    assertEffect: () => {},
+    ...overrides,
+  };
+}
+
+/** RootRotation's runtime reads backed by one view getter, so a test moves keys, state or liveness in place. */
+export function rotationReads(view: () => RootRotationView): Pick<
+  RootRotationOptions,
+  "runtime" | "keys" | "predecessors"
+> {
+  const phase = valueStream((): ConcordSyncPhase => view().live ? "live" : "syncing", NEVER);
+  return {
+    runtime: {
+      authority: {
+        get current() {
+          return { state: view().state };
+        },
+      } as unknown as RootRotationOptions["runtime"]["authority"],
+      phase,
+      terminalProved: valueStream(() => true, NEVER),
+      lifecycle: { active: true } as RootRotationOptions["runtime"]["lifecycle"],
+      authorityPending: () => view().pending,
+    },
+    keys: () => view().keys,
+    predecessors: () => view().predecessors,
+  };
+}
+
+/**
+ * A private channel authority that reads `read()` live on every `.value`, like the getters standalone channels used to
+ * take, and announces an authority change on each `changes$` emission.
+ */
+export function testAuthority(
+  read: () => PrivateChannelAuthority,
+  changes$: Observable<unknown> = NEVER,
+): ValueStream<PrivateChannelAuthority> {
+  return valueStream(read, merge(of(undefined), changes$).pipe(map(read)));
 }

@@ -17,10 +17,37 @@
 
 export * from "./stream.ts";
 export * from "./crypto.ts";
+export {
+  createCryptoBackend,
+  type CryptoBackend,
+  type CryptoBackendOverrides,
+  getCryptoBackend,
+  resetCryptoBackend,
+  setCryptoBackend,
+} from "./crypto-backend.ts";
+export {
+  createGroupKeyCache,
+  getGroupKeyCache,
+  GROUP_KEY_CACHE_CAPACITY,
+  type GroupKeyCache,
+  type GroupKeyDeriver,
+  type GroupKeyInput,
+  setGroupKeyCache,
+  setGroupKeyDeriver,
+} from "./group-key-cache.ts";
 export * from "./gift-wrap.ts";
 export * from "./caps.ts";
 export * from "./forum.ts";
 export * from "./permissions.ts";
+export * from "./channel-order.ts";
+export { type CategoryDocument, projectCategories } from "./categories.ts";
+export {
+  CHANNEL_OVERWRITE_MASK,
+  CHANNEL_PERMISSIONS,
+  type ChannelOverwrite,
+  type ChannelOverwriteTarget,
+} from "./channel-permissions.ts";
+export { isRankKey } from "./roles-v2.ts";
 export * from "./control.ts";
 export * from "./guestbook.ts";
 export * from "./community-list.ts";
@@ -28,7 +55,33 @@ export * from "./community-list-wire.ts";
 export * from "./invite-list.ts";
 export * from "./rekey.ts";
 export * from "./community.ts";
-export * from "./keys.ts";
+export {
+  addChannelKey,
+  assertBaseRotationSupported,
+  buildChannelRekey,
+  buildRefounding,
+  channelEpochOf,
+  type ChannelKeys,
+  type ChannelRekeyOutcome,
+  classifyRotationAuthority,
+  type ConcordKeys,
+  currentBaseRekeys,
+  deriveChannelKeys,
+  deriveConcordKeys,
+  type PlaneInfo,
+  planeKeyFor,
+  readChannelRekey,
+  readRekey,
+  type RefoundingPlan,
+  type RekeyCandidateDiagnostic,
+  type RekeyDiagnosticReason,
+  type RekeyOutcome,
+  rollForward,
+  rollForwardChannel,
+  type RotationAuthorityOutcome,
+  wrapForTarget,
+  type WrapTarget,
+} from "./keys.ts";
 export * from "./edition-lineage.ts";
 export * from "./editions.ts";
 export * from "./chat.ts";

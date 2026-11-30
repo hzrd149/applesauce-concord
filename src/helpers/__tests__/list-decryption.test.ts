@@ -2,8 +2,8 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
-import { unlockCommunityList } from "../community-list.ts";
-import "../register.ts";
+import { unlockCommunityList } from "@/helpers/community-list.ts";
+import "@/helpers/register.ts";
 
 describe("list decryption cache", () => {
   it("manual unlock caches by id, validates cached content, and tolerates storage failures", async () => {

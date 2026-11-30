@@ -2,8 +2,8 @@ import { it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
-import { ConcordCommunityListSync } from "../sync.ts";
-import { encodeCommunityListFragment } from "../../../helpers/community-list-wire.ts";
+import { ConcordCommunityListSync } from "@/client/community-list/sync.ts";
+import { encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
 
 it("cached fragments remain locked until requested and never replace authentication or relay read evidence", async () => {
   const signer = new PrivateKeySigner(generateSecretKey());

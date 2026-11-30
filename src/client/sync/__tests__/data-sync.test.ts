@@ -1,21 +1,31 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
+import { FakeTime } from "@std/testing/time";
+import { HistoryCheckpoints } from "@/client/sync/history-checkpoints.ts";
+import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import { EventStore, logger } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import type { Filter } from "applesauce-core/helpers/filter";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
-import { EMPTY, Observable, Subject } from "rxjs";
-import { createCommunity } from "../../../helpers/community.ts";
-import { decoded } from "../../../helpers/__tests__/test-utils.ts";
-import { foldControl } from "../../../helpers/control.ts";
-import { deriveConcordKeys, type PlaneInfo, wrapForTarget } from "../../../helpers/keys.ts";
-import { bindToChannel } from "../../../operations/channel.ts";
-import { StreamSigners } from "../../runtime/auth.ts";
-import { DataSync } from "../data-sync.ts";
-import { SyncScheduler } from "../scheduler.ts";
-import { type StreamBatch, SyncIngressOverflow, SyncStreamError } from "../sync-stream.ts";
-import type { SyncContext } from "../sync.ts";
+import { EMPTY, from, Observable, Subject } from "rxjs";
+import { createCommunity } from "@/helpers/community.ts";
+import { decoded } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { deriveConcordKeys, type PlaneInfo, wrapForTarget } from "@/helpers/keys.ts";
+import { bindToChannel } from "@/operations/channel.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { DataSync } from "@/client/sync/data-sync.ts";
+import { settle } from "@/client/__tests__/settle.ts";
+import type { EpochWalkInputs } from "@/client/sync/context.ts";
+import {
+  type StreamBatch,
+  type StreamSyncContext,
+  SyncIngressOverflow,
+  SyncStreamError,
+} from "@/client/sync/sync-stream.ts";
 
 function gate() {
   let resolve!: () => void;
@@ -23,9 +33,76 @@ function gate() {
   return { promise, resolve };
 }
 
-function fixture(request: () => Observable<NostrEvent> = () => EMPTY) {
+it("retains healthy historical data before a silent peer, then skips its partial attempt on restart and allows retry", async () => {
+  const { ctx, author, planes, wrap } = await retainedFixture();
+  using clock = new FakeTime();
+  const db = new MemoryEnvelopeDatabase();
+  const store = new ConcordEnvelopeStore(db);
+  const partition = await store.partition("channels");
+  let requests = 0;
+  let retained = 0;
+  ctx.relays = ["wss://healthy", "wss://silent"];
+  ctx.pool = {
+    relay: (url: string) => ({
+      url,
+      getSupported: async () => [],
+      request: () => {
+        requests++;
+        return url.startsWith("wss://healthy") ? from([wrap]) : new Observable<NostrEvent>(() => {});
+      },
+    }),
+  } as unknown as RelayPool;
+  ctx.route = (_plane, _decoded, report) => {
+    retained++;
+    report?.("retained");
+  };
+  const receipts = () => new HistoryCheckpoints(async () => partition, 100);
+  const coverage: StreamBatch[] = [];
+  const make = (history: HistoryCheckpoints) =>
+    new DataSync(
+      () => ctx,
+      (_author, batch) => {
+        if (batch) coverage.push(batch);
+      },
+      () => true,
+      () => history,
+    );
+  const history = receipts();
+  let engine = make(history);
+  try {
+    const work = engine.enqueue([author], planes, "history").catch(() => {});
+    await settle();
+    expect(retained).toBe(1);
+    clock.tick(100);
+    await work;
+    expect(coverage.at(-1)?.complete).toBe(false);
+    engine.cancel();
+    await engine.drain();
+    const count = requests;
+    const restored = receipts();
+    engine = make(restored);
+    await engine.enqueue([author], planes, "history");
+    expect(requests).toBe(count);
+    expect(coverage.at(-1)?.complete).toBe(false);
+    restored.retry();
+    engine.retryHistory();
+    const retry = engine.enqueue([author], planes, "history").catch(() => {});
+    await settle();
+    expect(requests).toBeGreaterThan(count);
+    clock.tick(100);
+    await retry;
+  } finally {
+    engine.cancel();
+    await engine.drain();
+    ctx.eventStore.dispose();
+    await store.dispose();
+    await db.close();
+  }
+});
+
+function fixture(request: (filters: Filter[]) => Observable<NostrEvent> = () => EMPTY) {
   const eventStore = new EventStore();
-  const ctx: SyncContext = {
+  const ctx: StreamSyncContext & EpochWalkInputs = {
     pool: {
       relay: () => ({
         url: "wss://fake",
@@ -39,10 +116,10 @@ function fixture(request: () => Observable<NostrEvent> = () => EMPTY) {
     signers: new StreamSigners(),
     self: "07".repeat(32),
     relays: ["wss://fake"],
-    onAuthRequired: () => {},
     route: () => {},
     logger: logger.extend("data-test"),
     decodeLogger: logger.extend("data-test:decode"),
+    signal: new AbortController().signal,
   };
   const authors = ["01", "02", "03", "04"].map((prefix) => prefix.repeat(32));
   const planes = new Map<string, PlaneInfo>(authors.map((author, index) => [
@@ -83,15 +160,31 @@ async function retainedFixture() {
     content: "retained",
   });
   const { wrap } = await wrapForTarget(keys, { plane: "channel", channelId }, ctx.signer, rumor);
-  ctx.eventStore.add(wrap);
-  return { ctx, planes: keys.planes, author: wrap.pubkey };
+  ctx.pool = fixturePool([wrap]);
+  return { ctx, planes: keys.planes, author: wrap.pubkey, wrap };
+}
+
+function fixturePool(wraps: NostrEvent[]): RelayPool {
+  return {
+    relay: () => ({
+      url: "wss://fake",
+      getLimitations: async () => ({ max_limit: 500 }),
+      request: (filters: Filter[]) =>
+        from(
+          wraps.filter((wire) =>
+            filters.some((query) =>
+              query.authors?.includes(wire.pubkey) && (query.until === undefined || wire.created_at <= query.until)
+            )
+          ),
+        ),
+    }),
+  } as unknown as RelayPool;
 }
 
 it("finishes authors in supplied newest-first order and reports individual coverage", async () => {
   const { ctx, authors, planes } = fixture();
-  const scheduler = new SyncScheduler();
   const reports: Array<[string, boolean | undefined, unknown]> = [];
-  const sync = new DataSync(scheduler, () => ctx, (author, coverage, error) => {
+  const sync = new DataSync(() => ctx, (author, coverage, error) => {
     reports.push([author, coverage?.complete, error]);
   });
   try {
@@ -101,7 +194,6 @@ it("finishes authors in supplied newest-first order and reports individual cover
   } finally {
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
@@ -117,9 +209,8 @@ it("deduplicates in-flight exact descriptors while keeping changed cutoffs disti
       return source.subscribe(subscriber);
     })
   );
-  const scheduler = new SyncScheduler();
   const reports: string[] = [];
-  const sync = new DataSync(scheduler, () => ctx, (author) => reports.push(author));
+  const sync = new DataSync(() => ctx, (author) => reports.push(author));
   try {
     const first = sync.enqueue([authors[0]], planes, "current");
     const duplicate = sync.enqueue([authors[0]], planes, "current");
@@ -139,7 +230,6 @@ it("deduplicates in-flight exact descriptors while keeping changed cutoffs disti
     sync.cancel();
     source.complete();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
@@ -148,58 +238,53 @@ it("context cancellation closes admission but drain waits for the already-admitt
   const { ctx, author, planes } = await retainedFixture();
   const entered = gate();
   const release = gate();
-  let contextCancel!: () => void;
-  let cleaned = 0;
-  ctx.onCancel = (listener) => {
-    contextCancel = listener;
-    return () => cleaned++;
-  };
+  const context = new AbortController();
+  ctx.signal = context.signal;
   ctx.route = async () => {
     entered.resolve();
     await release.promise;
   };
-  const scheduler = new SyncScheduler();
   let coverage: StreamBatch | undefined;
-  const sync = new DataSync(scheduler, () => ctx, (_author, batch) => coverage = batch);
+  const sync = new DataSync(() => ctx, (_author, batch) => coverage = batch);
   try {
     const run = sync.enqueue([author], planes, "current").catch((error) => error);
     await entered.promise;
-    contextCancel();
+    context.abort();
     let drained = false;
     const drain = sync.drain().then(() => drained = true);
-    await (await scheduler.schedule("authority", async () => {})).result;
+    await settle();
     expect(drained).toBe(false);
     release.resolve();
     expect(await run).toBeInstanceOf(AggregateError);
     await drain;
     expect(coverage?.cancelled).toBe(true);
     expect(coverage?.retained).toBe(1);
-    expect(cleaned).toBe(1);
   } finally {
     release.resolve();
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
 
-it("rechecks descriptor freshness before routing locally replayed wraps", async () => {
+it("rechecks descriptor freshness between authenticated admission and the durable route", async () => {
   const { ctx, author, planes } = await retainedFixture();
   let fresh = true;
   let writes = 0;
   ctx.route = () => {
     writes++;
   };
-  const original = ctx.eventStore.getByFilters.bind(ctx.eventStore);
-  using _read = stub(ctx.eventStore, "getByFilters", (...args) => {
-    const events = original(...args);
-    fresh = false;
-    return events;
-  });
-  const scheduler = new SyncScheduler();
   const failures: unknown[] = [];
-  const sync = new DataSync(scheduler, () => ctx, (_author, _batch, error) => failures.push(error), () => fresh);
+  const sync = new DataSync(
+    () => ({
+      ...ctx,
+      onRouteAdmission: () => {
+        fresh = false;
+      },
+    }),
+    (_author, _batch, error) => failures.push(error),
+    () => fresh,
+  );
   try {
     await expect(sync.enqueue([author], planes, "current")).rejects.toThrow("incomplete");
     expect(writes).toBe(0);
@@ -208,61 +293,53 @@ it("rechecks descriptor freshness before routing locally replayed wraps", async 
   } finally {
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
 
-it("bounds running data jobs through the shared scheduler and cancels queued admissions", async () => {
-  const twoStarted = gate();
+it("starts every bounded descriptor independently and cancels every active source", async () => {
+  const allStarted = gate();
   let opened = 0;
   let closed = 0;
   const { ctx, authors, planes } = fixture(() =>
     new Observable(() => {
       opened++;
-      if (opened === 3) twoStarted.resolve();
+      if (opened === 4) allStarted.resolve();
       return () => closed++;
     })
   );
-  const scheduler = new SyncScheduler();
-  const sync = new DataSync(scheduler, () => ctx, () => {});
+  const sync = new DataSync(() => ctx, () => {});
   const runs = authors.map((author, index) =>
     sync.enqueue([author], planes, index < 2 ? "history" : "current").catch((error) => error)
   );
   try {
-    await twoStarted.promise;
-    expect(opened).toBe(3);
+    await allStarted.promise;
+    expect(opened).toBe(4);
     sync.cancel();
     await sync.drain();
     const errors = await Promise.all(runs);
     expect(errors.every((error) => error instanceof Error)).toBe(true);
-    expect(closed).toBe(3);
-    expect(opened).toBe(3);
+    expect(closed).toBe(4);
+    expect(opened).toBe(4);
     await expect(sync.enqueue(authors, planes, "current")).rejects.toThrow();
   } finally {
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
 
-it("checks freshness after scheduler admission and reports skipped descriptors", async () => {
+it("checks freshness after obtaining context and reports skipped descriptors", async () => {
   let calls = 0;
   const { ctx, authors, planes } = fixture(() => {
     calls++;
     return EMPTY;
   });
-  const scheduler = new SyncScheduler({ concurrency: 2, currentReserve: 0, historyReserve: 0 });
-  const release = gate();
-  const blocker = await scheduler.schedule("current", () => release.promise);
-  const contextObtained = gate();
   let fresh = true;
   const failures: unknown[] = [];
   const sync = new DataSync(
-    scheduler,
     () => {
-      contextObtained.resolve();
+      fresh = false;
       return ctx;
     },
     (_author, _batch, error) => failures.push(error),
@@ -270,26 +347,20 @@ it("checks freshness after scheduler admission and reports skipped descriptors",
   );
   try {
     const run = sync.enqueue([authors[0]], planes, "current");
-    await contextObtained.promise;
-    fresh = false;
-    release.resolve();
     await expect(run).rejects.toThrow("incomplete");
-    await blocker.result;
     expect(calls).toBe(0);
     expect(failures).toHaveLength(1);
     expect(failures[0]).toBeInstanceOf(DOMException);
   } finally {
-    release.resolve();
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
 
-it("releases and reacquires scheduler slots on overflow, preserving incomplete coverage", async () => {
+it("drains overflow before retrying, preserving incomplete coverage", async () => {
   const { ctx, authors, planes } = fixture();
-  const scheduler = new SyncScheduler({ concurrency: 2, currentReserve: 0, historyReserve: 0 });
+  for (const [author, info] of planes) planes.set(author, { ...info, type: "guestbook" });
   const order: string[] = [];
   const overflow = new SyncStreamError([new SyncIngressOverflow("full")], batch());
   let attempts = 0;
@@ -301,32 +372,24 @@ it("releases and reacquires scheduler slots on overflow, preserving incomplete c
     return original(...args);
   });
   const reports: Array<[StreamBatch | undefined, unknown]> = [];
-  let competitor: Promise<void> | undefined;
-  const sync = new DataSync(scheduler, () => ctx, (_author, coverage, error) => {
+  const sync = new DataSync(() => ctx, (_author, coverage, error) => {
     reports.push([coverage, error]);
-    if (error === overflow) {
-      competitor = scheduler.schedule("current", async () => {
-        order.push("competitor");
-      }).then((handle) => handle.result);
-    }
   });
   try {
     await sync.enqueue([authors[0]], planes, "history");
-    await competitor;
-    expect(order).toEqual(["attempt-1", "competitor", "attempt-2"]);
+    expect(order).toEqual(["attempt-1", "attempt-2"]);
     expect(reports[0]).toEqual([overflow.batch, overflow]);
     expect(reports[1][0]?.complete).toBe(true);
   } finally {
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
 
 it("bounds overflow retries and attempts later authors without silently completing failures", async () => {
   const { ctx, authors, planes } = fixture();
-  const scheduler = new SyncScheduler();
+  for (const [author, info] of planes) planes.set(author, { ...info, type: "guestbook" });
   const overflow = new SyncStreamError([new SyncIngressOverflow("full")], batch());
   const failedAuthor = authors[0];
   const original = ctx.eventStore.getByFilters.bind(ctx.eventStore);
@@ -340,7 +403,7 @@ it("bounds overflow retries and attempts later authors without silently completi
     return original(...args);
   });
   const reports: Array<[string, StreamBatch | undefined, unknown]> = [];
-  const sync = new DataSync(scheduler, () => ctx, (author, coverage, error) => reports.push([author, coverage, error]));
+  const sync = new DataSync(() => ctx, (author, coverage, error) => reports.push([author, coverage, error]));
   try {
     await expect(sync.enqueue(authors.slice(0, 2), planes, "history")).rejects.toThrow("incomplete");
     expect(attempts).toBe(3);
@@ -356,16 +419,14 @@ it("bounds overflow retries and attempts later authors without silently completi
   } finally {
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
 
 it("reports and rejects excess queued descriptors rather than retaining an unbounded backlog", async () => {
   const { ctx, authors, planes } = fixture();
-  const scheduler = new SyncScheduler();
   const failures: unknown[] = [];
-  const sync = new DataSync(scheduler, () => ctx, (_author, _batch, error) => {
+  const sync = new DataSync(() => ctx, (_author, _batch, error) => {
     if (error) failures.push(error);
   });
   try {
@@ -377,22 +438,21 @@ it("reports and rejects excess queued descriptors rather than retaining an unbou
   } finally {
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
 
-it("rebases blocked epoch-3 current work while epoch-4 and epoch-5 reach the scheduler", async () => {
+it("rebases blocked epoch-3 current work while epoch-4 and epoch-5 reads progress", async () => {
   const { ctx, author, planes } = await retainedFixture();
-  const scheduler = new SyncScheduler();
   const entered = gate();
   const release = gate();
   let writes = 0;
-  ctx.route = async () => {
+  ctx.route = async (_info, _event, report) => {
     if (++writes === 1) {
       entered.resolve();
       await release.promise;
     }
+    report?.("retained");
   };
   const fourth = "04".repeat(32);
   const fifth = "05".repeat(32);
@@ -400,7 +460,7 @@ it("rebases blocked epoch-3 current work while epoch-4 and epoch-5 reach the sch
   allPlanes.set(fourth, { type: "channel", epoch: 4, channelId: "public", convKey: new Uint8Array(32) });
   allPlanes.set(fifth, { type: "channel", epoch: 5, channelId: "public", convKey: new Uint8Array(32) });
   const reports: Array<[string, StreamBatch | undefined]> = [];
-  const sync = new DataSync(scheduler, () => ctx, (author, batch) => reports.push([author, batch]));
+  const sync = new DataSync(() => ctx, (author, batch) => reports.push([author, batch]));
   try {
     sync.rebaseCurrent(new Set([author]));
     let oldFinished = false;
@@ -413,7 +473,7 @@ it("rebases blocked epoch-3 current work while epoch-4 and epoch-5 reach the sch
     await sync.enqueue([fourth], allPlanes, "current");
     sync.rebaseCurrent(new Set([fifth]));
     await sync.enqueue([fifth], allPlanes, "current");
-    // The cancelled old callback still owns its slot until its write really exits.
+    // The cancelled old read stays tracked until its write really exits.
     expect(oldFinished).toBe(false);
     expect(reports.map(([author]) => author)).toEqual([fourth, fifth]);
     release.resolve();
@@ -425,7 +485,6 @@ it("rebases blocked epoch-3 current work while epoch-4 and epoch-5 reach the sch
     release.resolve();
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     ctx.eventStore.dispose();
   }
 });
@@ -433,20 +492,20 @@ it("rebases blocked epoch-3 current work while epoch-4 and epoch-5 reach the sch
 it("a blocked first channel does not prevent the second channel from retaining its data", async () => {
   const first = await retainedFixture();
   const second = await retainedFixture();
-  for (const event of second.ctx.eventStore.getByFilters({})) first.ctx.eventStore.add(event);
-  const scheduler = new SyncScheduler();
+  first.ctx.pool = fixturePool([first.wrap, second.wrap]);
   const entered = gate();
   const release = gate();
   const secondRetained = gate();
   const firstChannel = first.planes.get(first.author)!.channelId;
-  first.ctx.route = async (info) => {
+  first.ctx.route = async (info, _event, report) => {
     if (info.channelId === firstChannel) {
       entered.resolve();
       await release.promise;
     }
+    report?.("retained");
   };
   const planes = new Map([...first.planes, ...second.planes]);
-  const sync = new DataSync(scheduler, () => first.ctx, (author, batch) => {
+  const sync = new DataSync(() => first.ctx, (author, batch) => {
     if (author === second.author && batch?.retained === 1 && batch.complete) secondRetained.resolve();
   });
   try {
@@ -462,8 +521,28 @@ it("a blocked first channel does not prevent the second channel from retaining i
     release.resolve();
     sync.cancel();
     await sync.drain();
-    await scheduler.dispose();
     first.ctx.eventStore.dispose();
     second.ctx.eventStore.dispose();
+  }
+});
+
+it("streams in-progress coverage of a running read through progress$", async () => {
+  const { ctx, authors, planes } = fixture();
+  const final: StreamBatch[] = [];
+  const sync = new DataSync(() => ctx, (_author, coverage) => {
+    if (coverage) final.push(coverage);
+  });
+  const progress: Array<[string, boolean]> = [];
+  const observed = sync.progress$.subscribe(({ author, batch }) => progress.push([author, batch.complete]));
+  try {
+    await sync.enqueue([authors[0]], planes, "current");
+    expect(progress.length).toBeGreaterThan(0);
+    expect(progress.every(([author, complete]) => author === authors[0] && !complete)).toBe(true);
+    expect(final.map((batch) => batch.complete)).toEqual([true]);
+  } finally {
+    observed.unsubscribe();
+    sync.cancel();
+    await sync.drain();
+    ctx.eventStore.dispose();
   }
 });

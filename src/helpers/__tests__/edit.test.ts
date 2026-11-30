@@ -1,9 +1,9 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import type { Rumor } from "../../types.ts";
+import type { Rumor } from "@/types.ts";
 import { getEventHash } from "applesauce-core/helpers/event";
-import { EDIT_KIND, getEditTarget, getEditText, isValidEdit, newestValidEdit } from "../edit.ts";
+import { EDIT_KIND, getEditTarget, isValidEdit, newestValidEdit } from "@/helpers/edit.ts";
 
 const ID = "a".repeat(64);
 
@@ -29,10 +29,6 @@ describe("edit helpers", () => {
   it("getEditTarget returns an EventPointer for the replaced message", () => {
     expect(getEditTarget(rumor({ tags: [["e", ID]] }))).toEqual({ id: ID });
     expect(getEditTarget(rumor())).toBeUndefined();
-  });
-
-  it("getEditText returns the replacement content", () => {
-    expect(getEditText(rumor({ content: "fixed typo" }))).toBe("fixed typo");
   });
 
   describe("newestValidEdit", () => {

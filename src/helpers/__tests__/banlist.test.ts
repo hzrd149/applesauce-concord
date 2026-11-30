@@ -5,9 +5,9 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { EditionFactory } from "../../factories/control.ts";
-import { PERM, VSK } from "../../types.ts";
-import type { CommunityState, DecodedEvent, JoinMaterial } from "../../types.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { PERM, VSK } from "@/types.ts";
+import type { CommunityState, DecodedEvent, JoinMaterial } from "@/types.ts";
 import {
   banTargetFailures,
   newestOwnBanlistEdition,
@@ -16,13 +16,13 @@ import {
   planBanlistWrite,
   unvouchedEntries,
   withCarriedEntries,
-} from "../banlist.ts";
-import { createCommunity } from "../community.ts";
-import { foldControl } from "../control.ts";
-import { banlistLocator, grantLocator } from "../crypto.ts";
-import { computeEditionHash } from "../editions.ts";
-import { foldMembers } from "../guestbook.ts";
-import { resolveStanding } from "../permissions.ts";
+} from "@/helpers/banlist.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { banlistLocator, grantLocator } from "@/helpers/crypto.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
+import { foldMembers } from "@/helpers/guestbook.ts";
+import { resolveStanding } from "@/helpers/permissions.ts";
 import { decoded } from "./test-utils.ts";
 
 const OWNER = "ab".repeat(32);
@@ -361,6 +361,7 @@ describe("Banlist fold (CORD-04 §§1, 3, 4, 5)", () => {
     const low = await banEdition(world, BAN_ONLY, [TARGET], { id: "01".repeat(32) });
     const high = await banEdition(world, JUNIOR, [OTHER], { id: "02".repeat(32) });
     const fold = (...events: DecodedEvent[]) => foldControl([...world.events, ...events], world.material).banlist;
+    expect([...fold(low.event, high.event)]).toEqual([TARGET]);
     expect([...fold(high.event, low.event)]).toEqual([TARGET]);
   });
 

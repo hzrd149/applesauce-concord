@@ -12,7 +12,7 @@ import type { RelayPool } from "applesauce-relay";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
 
-import { readUserList } from "../read.ts";
+import { readUserList } from "@/client/community-list/read.ts";
 
 const KIND = 33302;
 
@@ -45,6 +45,57 @@ async function signed(signer: PrivateKeySigner, kind = KIND, content = "x") {
 }
 
 describe("readUserList completion evidence (D-13, D-21)", () => {
+  it("streams verified arrivals without retaining a second snapshot", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    try {
+      const event = await signed(signer);
+      const arrivals: string[] = [];
+      const outcome = await readUserList({
+        pool: multiPool({ "wss://good": "good", "wss://silent": "silent" }, [event]),
+        eventStore: store,
+        relays: ["wss://good", "wss://silent"],
+        pubkey: await signer.getPublicKey(),
+        kind: KIND,
+        deadlineMs: 50,
+        onEvent: (event) => {
+          expect(store.hasEvent(event.id)).toBe(true);
+          arrivals.push(event.id);
+        },
+      });
+      expect(arrivals).toEqual([event.id]);
+      expect(outcome.events).toEqual([]);
+      expect(outcome.complete).toBe(true);
+      expect(outcome.relays["wss://silent/"]).not.toBe("complete");
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it("an arrival consumer failure refuses completion without discarding relay coverage", async () => {
+    const signer = new PrivateKeySigner(generateSecretKey());
+    const store = new EventStore();
+    try {
+      const error = new Error("consumer unavailable");
+      const outcome = await readUserList({
+        pool: multiPool({ "wss://good": "good" }, [await signed(signer)]),
+        eventStore: store,
+        relays: ["wss://good"],
+        pubkey: await signer.getPublicKey(),
+        kind: KIND,
+        onEvent: () => {
+          throw error;
+        },
+      });
+      expect(outcome.events).toEqual([]);
+      expect(outcome.complete).toBe(false);
+      expect(outcome.error).toBe(error);
+      expect(outcome.relays["wss://good/"]).toBe("complete");
+    } finally {
+      store.dispose();
+    }
+  });
+
   it("reports incomplete when every relay errors", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const store = new EventStore();

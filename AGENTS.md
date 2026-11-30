@@ -19,18 +19,29 @@
 - `deno.json` is authoritative for `@applesauce/concord`: Deno-native TypeScript published directly to JSR. Do not
   introduce an npm/tsc build, `package.json`, or `dist/`.
 - Use `deno install` for the configured manual `nodeModulesDir`. Resolve dependency versions through `deno.json`; do not
-  assume sibling checkout links exist. Keep external source imports bare and relative imports suffixed `.ts`.
-- Library gates: `deno task check` (checks `src/` and `e2e/`), `deno task lint`, `deno fmt --check`, and
+  assume sibling checkout links exist. Keep external source imports bare and relative imports suffixed `.ts`. Test code
+  (`src/**/__tests__/`, `e2e/`, `conformance/`) imports library modules through the `@/` alias for `src/`
+  (`@/client/community.ts`); same-folder imports stay `./`. Library source keeps relative imports.
+- Library gates: `deno task check` (checks `src/`, `e2e/` and `conformance/`), `deno task lint`, `deno fmt --check`, and
   `deno task test`. Format only intended files with `deno fmt <paths>`; use `git diff --check` before committing.
 - Focus tests with `deno task test src/helpers/__tests__/invite-bundle.test.ts`, optionally `--filter "text"`. Tests use
   `@std/testing`/`@std/expect`; keep op/resource sanitizers enabled.
 - Put suites in `__tests__/` beside the tested module and name them `<module>.test.ts` or `<module>.<scenario>.test.ts`;
-  tests of shared test utilities stay beside those utilities in `__tests__/`; end-to-end workflows belong in root
-  `e2e/`.
-- Run module tests with `deno task test:unit`, end-to-end tests with `deno task test:e2e`, or both with
-  `deno task test`.
-- The test task grants only `--allow-read=src,e2e --allow-env=DEBUG,TERM`, with no network access. Fix leaks and
-  unintended I/O rather than broadening permissions or disabling sanitizers.
+  tests of shared test utilities stay beside those utilities in `__tests__/`; end-to-end workflows belong in a
+  feature-area folder of root `e2e/` (`e2e/<area>/<workflow>.test.ts`, shared fixtures in `e2e/fixtures/`); keep the
+  area list in `e2e/README.md` current.
+- Root `conformance/` holds the MUST/SHOULD conformance ledger (`ledger.ts`, rules mapped to the `src/`-relative tests
+  that prove them), the guard-mutation manifest (`mutations.ts`) and the scratch-clone sweep runner (`sweep.ts`), with
+  their guards in `conformance/__tests__/`. When renaming, moving or deleting a cited test, update its ledger row.
+- Run module tests with `deno task test:unit`, end-to-end tests with `deno task test:e2e`, conformance guards with
+  `deno task test:conformance`, or all of them with `deno task test`.
+- `deno task test` preloads `src/__tests__/preload.ts`, which memoizes `groupKey` derivation and wrapped-event signature
+  checks (the suite's dominant CPU cost); run focused files through `deno task test <path>` so it applies. Keep tests
+  fast: no fixed real-time sleeps (use `settle()`, `waitFor`, `settleFlush()` for the auto-save debounce, `ManualClock`
+  or `FakeTime`), shrink datasets through internal knobs such as `setScanBudget`, and split a file that runs past ~10 s,
+  because tests run in parallel only across files.
+- The test task grants only `--allow-read=src,e2e,conformance --allow-env=DEBUG,TERM`, with no network access. Fix leaks
+  and unintended I/O rather than broadening permissions or disabling sanitizers.
 - `docs/` is a VitePress workspace (`deno task docs:dev`, `deno task docs:build`). Update the matching guide or
   reference page when public API or behavior changes; the build fails on dead links.
 
@@ -46,18 +57,19 @@
   `src/client/{runtime,sync,state,community-list,invites,channels,administration,pins,storage}/`, with module tests in
   each subsystem's `__tests__/`; shared client test utilities stay in `src/client/__tests__/`. Keep `client.ts`,
   `community.ts`, and the public `index.ts` at the client root; import subsystem modules directly.
-- `src/client/storage/{key-value,databases,drafts,media}/` each hold one storage interface at the folder root, with each
-  database-specific implementation in its own subfolder (`databases/indexeddb/`, `drafts/sqlite/`); their `index.ts`
-  barrels exist only for the public `KeyValue`/`Databases`/`Drafts`/`Media` namespaces, and every `concord:` storage key
-  is built in `storage/key-value/keys.ts`.
+- `src/client/storage/{key-value,envelopes,drafts,media}/` hold storage contracts at the folder root, with each
+  database-specific implementation in its own subfolder (`envelopes/indexeddb/`, `drafts/sqlite/`); their `index.ts`
+  barrels exist only for the public `KeyValue`/`Envelopes`/`Drafts`/`Media` namespaces, and every `concord:` storage key
+  is built in `storage/key-value/keys.ts`. Database plumbing shared across stores (IndexedDB request/transaction/open
+  helpers) lives in `storage/helpers/`, never in the public `src/helpers/`.
 - Public imports are the six `deno.json` barrels: root, `/helpers`, `/operations`, `/factories`, `/casts`, `/client`. No
   public deep wildcard imports. Update `src/__tests__/index.test.ts` consciously when changing exports.
 - Root `src/index.ts` exposes layer namespaces plus types/client/logger. Preserve its `helpers/register.ts` side effect
   (hidden-content encryption kinds 13302/13303) and cast getter registration in `src/casts/index.ts`.
 - List getter types are explicit `ConcordCommunityListUser`/`ConcordInviteListUser` interfaces, not ambient
   augmentation.
-- Exported signatures need explicit types and JSDoc for `isolatedDeclarations` and JSR slow-types compliance. For public
-  API changes, also run `deno publish --dry-run`; never use `--allow-slow-types`.
+- Exported signatures need explicit types and JSDoc for `isolatedDeclarations` and JSR slow-types compliance; never use
+  `--allow-slow-types`. Publishing dry runs are not required for verification.
 
 ## Data flow
 
@@ -66,11 +78,11 @@
   kinds match nothing.
 - Planes: control (kind 3308 editions, plaintext seals so signatures survive re-wrapping), guestbook (membership), and
   one plane per channel. Rekeys/refoundings advance epochs (`rotation.ts`, `refounding.ts`, `helpers/rekey.ts`).
-- Inbound: `client/sync/sync.ts` walks epochs, `client/sync/receive.ts` decodes and verifies wraps into per-plane
-  RumorStores, client-owned observations fold them into state, and `community.ts` exposes `controlStore`,
-  `guestbookStore`, `channelStore(id)` plus derived observables (`metadata$`, `channels$`, `roles$`, `members$`).
-- Outbound: factories build rumors, operations apply edits and the seal/wrap envelope, and the community publishes the
-  wrap.
+- Inbound: current and historical sync decode and verify wraps through `client/sync/receive.ts` into scoped envelope
+  partitions; Authority folds bounded evidence into a coherent material/state view, while channel handles expose
+  timelines and the community exposes derived observables (`metadata$`, `channels$`, `roles$`, `members$`).
+- Outbound: feature services build rumors through factories and operations, then use Publisher for guarded seal/wrap
+  publication and durable local admission.
 - `docs/guide/concepts.md` explains planes, editions, and authority; `docs/agents.md` lists consumer-facing rules.
 
 ## Streaming and relay resilience
@@ -112,7 +124,6 @@
 - Synchronization starts at accepted current material; authority progression must not depend on bulk message history.
   Serialize verified material commits, preserve required authority/dissolution barriers, and keep optional historical
   reads separate from current-state installation; missing historical epoch keys must not block accepted current reads.
-- Do not publish without user authorization. To cut a release, move `Unreleased` changes to a dated version section in
-  `CHANGELOG.md`, bump the package version in `deno.json`, commit, run `deno task release:check`, and run
-  `deno task publish`. The release check includes library gates, the docs build, and a publish dry run; it never
-  publishes.
+- Publishing is handled manually by the user, not by agents. Agents must not run `deno publish` (including `--dry-run`),
+  `deno task publish`, or `deno task release:check` (which includes a publish dry run). Verify changes with the library
+  gates and, when relevant, the docs build instead.

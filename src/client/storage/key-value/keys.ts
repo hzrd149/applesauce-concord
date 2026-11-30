@@ -1,6 +1,6 @@
 // Every ConcordStorage key the client writes, in one place. Internal: never re-exported from a barrel.
 
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "../../../helpers/crypto-provider.ts";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 
 /** The `ConcordStorage` key of one user's local Community List mirror (plaintext membership material). */
@@ -18,9 +18,15 @@ export function dismissedInvitesKey(pubkey: string): string {
   return `concord:direct-invites:${pubkey}:dismissed`;
 }
 
-/** The `ConcordStorage` key holding a community's verified Dissolution seal. */
-export function dissolutionStorageKey(communityId: string): string {
-  return `concord:dissolution:${communityId}`;
+/** Enumerable cleanup intents for one account, kept outside the databases they erase. */
+export function accountCleanupJournalKey(pubkey: string): string {
+  return `concord:cleanup:v1:${bytesToHex(sha256(utf8ToBytes(pubkey)))}`;
+}
+
+/** Temporary rollback material or approval receipt of one prepared removal. Same trust boundary as the mirror. */
+export function accountCleanupRollbackKey(pubkey: string, operationId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, operationId]))));
+  return `concord:cleanup-rollback:v1:${scope}`;
 }
 
 /** The `ConcordStorage` key of one account's pending Refounding for a community; the key discloses neither. */
@@ -28,22 +34,25 @@ export function pendingRefoundingStorageKey(pubkey: string, communityId: string)
   return `concord:pending-refounding:v1:${bytesToHex(sha256(utf8ToBytes(`${pubkey}:${communityId}`)))}`;
 }
 
-/** One shard of the local write-ahead index for verified Chat wrap sources. */
-export function channelInputSourcesKey(pubkey: string, communityId: string, partition: string, shard: string): string {
-  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId, partition]))));
-  return `concord:channel-input-sources:v1:${scope}:${shard}`;
-}
-
-/** The local index of Chat partitions with durable source records. */
-export function channelInputSourcePartitionsKey(pubkey: string, communityId: string): string {
-  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
-  return `concord:channel-input-partitions:v1:${scope}`;
-}
-
 /** Commitments of private channel writes positively verified on this device's accepted branch. */
 export function privateChannelWriteProofsKey(pubkey: string, communityId: string): string {
   const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
   return `concord:private-channel-write-proofs:v1:${scope}`;
+}
+
+/** Account-local historical capabilities; never serialized into Community List fragments. */
+export function historicalCapabilitiesKey(pubkey: string, communityId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
+  return `concord:historical-capabilities:v1:${scope}`;
+}
+
+/** Community-scoped account keys erased with a whole community; channel state lives in its envelope partition. */
+export function communityKeyValueKeys(pubkey: string, communityId: string): readonly string[] {
+  return [
+    pendingRefoundingStorageKey(pubkey, communityId),
+    privateChannelWriteProofsKey(pubkey, communityId),
+    historicalCapabilitiesKey(pubkey, communityId),
+  ];
 }
 
 /** Exact Chat wrap provenance for one account, Community and Channel; `shard` is two lowercase hex digits. */
@@ -68,4 +77,10 @@ export function writerMintKey(pubkey: string, communityId: string, channelId: st
 export function writerBackstopAttemptsKey(pubkey: string, communityId: string, channelId: string): string {
   const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId, channelId]))));
   return `concord:writer-backstop:v1:${scope}`;
+}
+
+/** The channel ids holding a writer backstop record for one account and Community, so leaving can erase each one. */
+export function writerBackstopChannelsKey(pubkey: string, communityId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
+  return `concord:writer-backstop-channels:v1:${scope}`;
 }

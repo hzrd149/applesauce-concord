@@ -20,19 +20,22 @@
 // and `connectedRelays$` stay internal to the package; only `StreamSigners` and
 // its options type are public.
 export { StreamSigners, type StreamSignersOptions } from "./runtime/auth.ts";
+export { ExtraRelays } from "./runtime/extra-relays.ts";
 /** Key/value storage for membership material and recovery records, with memory and `localStorage` stores. */
 export * as KeyValue from "./storage/key-value/index.ts";
-/** Per-plane rumor databases, with the browser IndexedDB factory. */
-export * as Databases from "./storage/databases/index.ts";
+/** Account- and community-scoped envelope databases and scoped readers. */
+export * as Envelopes from "./storage/envelopes/index.ts";
 /** Composer draft persistence, with memory, key/value, IndexedDB and SQLite stores. */
 export * as Drafts from "./storage/drafts/index.ts";
 /** Media upload for attachments and community images. */
 export * as Media from "./storage/media/index.ts";
 // Export types referenced by public options explicitly for `deno doc`;
 // namespace exports alone do not make them public. No runtime exports are added.
-export type { ConcordDatabaseFactory, ConcordRumorStore } from "./storage/databases/factory.ts";
+export type { ConcordEnvelopeDatabase, ConcordEnvelopeDatabaseFactory } from "./storage/envelopes/database.ts";
+export type { ConcordEnvelopePartition } from "./storage/envelopes/store.ts";
+export type { ConcordCommunityView } from "./state/authority.ts";
 export type { ConcordStorage } from "./storage/key-value/storage.ts";
-export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "./storage/media/uploader.ts";
+export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "./media/uploader.ts";
 export type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "./storage/media/store.ts";
 export type { ConcordChannelMedia, ConcordCommunityMedia } from "./media/services.ts";
 export type {
@@ -42,17 +45,19 @@ export type {
   ConcordMediaUnavailableReason,
 } from "./media/types.ts";
 export type { ConcordDraftAddress, ConcordDraftStore, ConcordMessageDraft } from "./storage/drafts/types.ts";
-export {
-  buildChain,
-  type EpochResult,
-  type EpochTransition,
-  type EpochWalkResult,
-  planeStoreKey,
-  syncAuthors,
-  type SyncContext,
-  syncEpoch,
-  syncEpochs,
-} from "./sync/sync.ts";
+export { planeStoreKey, syncAuthors, type SyncContext } from "./sync/sync.ts";
+export type { SyncInventory } from "./sync/inventory.ts";
+export { buildChain, type EpochWalkResult, syncEpoch, syncEpochs } from "./sync/epoch-walk.ts";
+export type { EpochResult, EpochTransition } from "./sync/epoch-selection.ts";
+export type {
+  EpochWalkInputs,
+  PlaneIngress,
+  SyncCancellation,
+  SyncRead,
+  SyncRouteOutcome,
+  SyncSigners,
+  SyncTransport,
+} from "./sync/context.ts";
 export type { ConcordPlaneSyncCoverage } from "../types.ts";
 /** Verified receive boundaries for manual consumers before retaining wire events or decoded rumors. */
 export { decodeReceivedWrap, verifyReceiveEnvelope } from "./sync/receive.ts";
@@ -64,17 +69,49 @@ export {
 } from "./sync/channel-sync.ts";
 export type { ConcordDirectInvites, ConcordGiftWrapReceiverOptions } from "./invites/direct-invites.ts";
 export * from "./invites/invite-manager.ts";
-export * from "./channels/private-channel.ts";
+export {
+  type ChannelKeyChangeProof,
+  ConcordPrivateChannel,
+  type ConcordPrivateChannelOptions,
+  type PrivateChannelAuthority,
+  type PrivateChannelDrain,
+  type PrivateChannelKeyCommit,
+  type PrivateChannelRemoval,
+  type PrivateChannelWriterChat,
+} from "./channels/private-channel.ts";
+export type { ChannelAdmission } from "./channels/channel-admissions.ts";
+/** The moderator-delete predicate a private channel's `authority` may carry as `canModerate`. */
+export type { ModerationAuthority } from "./channels/timeline.ts";
 export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
+export type { ChannelWindow, ChannelWindowOptions } from "./channels/envelope-timeline.ts";
 export { ConcordChannelDraft, type ConcordDraftSender } from "./channels/drafts.ts";
-export * from "./administration/admin.ts";
+export {
+  ConcordCommunityAdmin,
+  ConcordCommunityAdminInvites,
+  type ConcordCommunityAdminOptions,
+  type CreateCategoryOptions,
+  type CreateChannelOptions,
+  type EditChannelChanges,
+  type EditionGuard,
+  type EditionHead,
+  type MoveChannelOptions,
+  SidebarMoveError,
+} from "./administration/admin.ts";
 export * from "./community.ts";
 export * from "./administration/refounding.ts";
 // Only rotation types are public; rotation and revocation runtime helpers stay internal.
-export type { RotationDiagnostic, RotationDiagnosticReason } from "./administration/rotation.ts";
 /** Thrown when no relay accepts a required stage; `RequiredPublishError` is the base class for required-acknowledgment
  *  publication failures and `InviteRevocationPublishError` is its invite-revocation subclass; catch with `instanceof`. */
-export { InviteRevocationPublishError, RequiredPublishError } from "./invites/revocation.ts";
+export { RequiredPublishError } from "./runtime/required-publish.ts";
+export { InviteRevocationPublishError } from "./invites/revocation.ts";
+export { PublishedLocalEchoError } from "./runtime/publisher.ts";
+export type { ConcordPinUpkeepStatus } from "./pins/pin-maintainer.ts";
+export type { BanlistReHealStatus } from "./administration/banlist-reheal.ts";
+export type { InviteBundleRefreshStatus } from "./invites/invite-service.ts";
+export type { InviteManagerStatus } from "./invites/invite-manager.ts";
+export type { DirectInviteInboxStatus } from "./invites/direct-invite-inbox.ts";
+export type { MaterialLedgerStatus } from "./runtime/material-ledger.ts";
+export type { ConcordRelayMigrationStatus } from "./sync/relay-migration.ts";
 /** Thrown when a join cannot authenticate the delivered root, or a bundle would move a held Community's base (CORD-05 §1). */
 export {
   bundleMatchesHeld,
@@ -95,8 +132,7 @@ export {
   type BanMembersResult,
 } from "./administration/banlist.ts";
 /**
- * Reported on `diagnostics$` (stage `banlist-reheal`) when a Banlist re-heal gives up or is blocked, or an unban only
- * holds for this session; see `reason`.
+ * Retained in `banlistStatus$` when a member's Banlist re-heal gives up or is blocked; see `reason`.
  */
 export { BanlistReHealError } from "./administration/banlist-reheal.ts";
 export type { BanTargetFailure, BanTargetFailureReason } from "../helpers/banlist.ts";
@@ -113,11 +149,24 @@ export * from "./client.ts";
 export type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
 /** The schedulePurge options that ConcordClient and ConcordCommunity accept; type only, the purge engine stays internal. */
 export type { ConcordPurgeScheduleOptions } from "./channels/expiration-purge.ts";
-/** Typed background failures reported on `diagnostics$`; the sink that emits them stays internal. */
-export type { ConcordDiagnostic, ConcordDiagnosticBase, ConcordDiagnosticStage } from "./runtime/diagnostics.ts";
+/** The read-only stream-with-`.value` type of client and community state such as `phase$` and `communities$`. */
+export type { ValueStream } from "./runtime/value-stream.ts";
 
-export * from "./community-list/sync.ts";
+export {
+  COMMUNITY_LIST_EVENT_MAX_BYTES,
+  type CommunityListKnowledge,
+  CommunityListUnknownError,
+  ConcordClientDisposedError,
+  ConcordClientNotStartedError,
+  type ConcordCommunityListStatus,
+  ConcordCommunityListSync,
+  type ConcordCommunityListSyncOptions,
+} from "./community-list/sync.ts";
 /** The shape `ConcordClient.memberships$` and `memberships()` report; type only, the builders stay internal. */
 export type { ConcordMemberships } from "./community-list/memberships.ts";
 
 export * from "./community-list/fragments.ts";
+export type { ConcordCleanupOperation, ConcordCleanupStatus } from "./storage/cleanup-coordinator.ts";
+export type { ConcordExpirationStatus } from "./channels/expiration-purge.ts";
+export { ConcordPublicationError } from "./runtime/publisher.ts";
+export type { ConcordIngestionFailure, ConcordIngestionStatus } from "./sync/live-receive.ts";

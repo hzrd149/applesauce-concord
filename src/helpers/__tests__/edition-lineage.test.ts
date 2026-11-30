@@ -1,16 +1,16 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import type { DecodedEvent } from "../../types.ts";
-import { VSK } from "../../types.ts";
-import { computeEditionHash } from "../editions.ts";
+import type { DecodedEvent } from "@/types.ts";
+import { VSK } from "@/types.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
 import {
   classifyEditionLineage,
   DEFAULT_EDITION_LINEAGE_DEPTH,
   editionAdditions,
   type EditionRef,
   walkEditionChain,
-} from "../edition-lineage.ts";
+} from "@/helpers/edition-lineage.ts";
 import { decoded } from "./test-utils.ts";
 
 const EID = "11".repeat(32);

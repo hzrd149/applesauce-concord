@@ -5,9 +5,9 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
 import { castEvent } from "applesauce-core/casts";
 
-import { ConcordInviteBundle } from "../invite-bundle.ts";
-import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
-import type { InviteBundle } from "../../types.ts";
+import { ConcordInviteBundle } from "@/casts/invite-bundle.ts";
+import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
+import type { InviteBundle } from "@/types.ts";
 import { material } from "./fixtures.ts";
 
 describe("invite bundle cast", () => {

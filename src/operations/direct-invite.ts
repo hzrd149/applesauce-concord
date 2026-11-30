@@ -11,9 +11,8 @@
 import { assertEnvelopeCap } from "../helpers/caps.ts";
 import { GiftWrap } from "applesauce-common/operations";
 import type { EventOperation, EventSigner } from "applesauce-core/factories";
-import { nip44 } from "applesauce-core/helpers/encryption";
-import { type EventTemplate, finalizeEvent, type NostrEvent, type UnsignedEvent } from "applesauce-core/helpers/event";
-import { generateSecretKey } from "applesauce-core/helpers/keys";
+import { finalizeEvent, generateSecretKey, nip44 } from "../helpers/crypto-provider.ts";
+import type { EventTemplate, NostrEvent, UnsignedEvent } from "applesauce-core/helpers/event";
 import { eventPipe } from "applesauce-core/helpers/pipeline";
 import { unixNow } from "applesauce-core/helpers/time";
 

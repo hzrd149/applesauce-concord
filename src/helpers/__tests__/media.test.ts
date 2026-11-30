@@ -3,8 +3,8 @@ import { describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { decryptMedia, mediaCacheKey, normalizeBlobPointer, normalizeMediaAttachment } from "../media.ts";
-import { MediaAttachmentError } from "../imeta.ts";
+import { decryptMedia, mediaCacheKey, normalizeBlobPointer, normalizeMediaAttachment } from "@/helpers/media.ts";
+import { MediaAttachmentError } from "@/helpers/imeta.ts";
 
 describe("media helpers", () => {
   const key = "AB".repeat(32);
@@ -118,13 +118,14 @@ describe("media helpers", () => {
       const d = normalizeMediaAttachment({ ...attachment, sha256: bytesToHex(sha256(ciphertext)) });
       let release!: (value: CryptoKey) => void;
       const imported = new Promise<CryptoKey>((resolve) => release = resolve);
-      let importing = false;
+      let entered!: () => void;
+      const importing = new Promise<void>((resolve) => entered = resolve);
       using _import = stub(crypto.subtle, "importKey", () => {
-        importing = true;
+        entered();
         return imported;
       });
       const pending = decryptMedia(ciphertext, d);
-      expect(importing).toBe(true);
+      await importing;
       ciphertext.set(swapped);
       release(cryptoKey);
       expect(await pending).toEqual(plaintext);

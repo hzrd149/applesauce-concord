@@ -12,7 +12,7 @@
 // rides as standard base64 inside pairwise NIP-44, whose signer API uses strings.
 
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
-import { schnorr } from "@noble/curves/secp256k1.js";
+import { schnorr } from "./crypto-provider.ts";
 import { blankEventTemplate } from "applesauce-core/factories";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import { controlSignerGroupKey, epochKeyCommitment, recipientLocator } from "./crypto.ts";
@@ -535,6 +535,14 @@ export function lowerKeyWins(a: Uint8Array, b: Uint8Array): Uint8Array {
  */
 export function isStrictlyLowerKey(existing: Uint8Array, candidate: Uint8Array): boolean {
   return lowerKeyWins(existing, candidate) === candidate && bytesToHex(existing) !== bytesToHex(candidate);
+}
+
+/**
+ * Whether a latch should take `candidate`: an unsettled epoch adopts any authorized candidate, a settled one only a
+ * {@link isStrictlyLowerKey strictly lower} key (CORD-06 §3), so live and historical rotation reads converge alike.
+ */
+export function shouldAdoptRotation(existing: Uint8Array | undefined, candidate: Uint8Array): boolean {
+  return existing === undefined || isStrictlyLowerKey(existing, candidate);
 }
 
 /** Compute a rotation locator from PUBLIC inputs only (bunker-friendly). */

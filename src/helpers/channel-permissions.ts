@@ -1,4 +1,4 @@
-import { PERM } from "../types.ts";
+import { PERM, type PermName } from "../types.ts";
 import { aclLocator, everyoneLocator } from "./crypto.ts";
 import type { EditionWire } from "./edition-wire.ts";
 
@@ -9,6 +9,13 @@ const VIEW_CHANNEL = 1n << 13n;
 const SEND_MESSAGES = 1n << 14n;
 // §8 assigns bits 23–26 to server-wide voice moderation and timeouts despite allowing them on the wire.
 const CHANNEL_DECISION_MASK = CHANNEL_OVERWRITE_MASK & ~(15n << 23n);
+/**
+ * The permissions a CORD-04 §8 overwrite decides per Channel, in bit order. Build a per-channel permission grid from
+ * these; other bits on an overwrite are server-wide and resolve from Roles alone.
+ */
+export const CHANNEL_PERMISSIONS: readonly PermName[] = (Object.keys(PERM) as PermName[])
+  .filter((name) => (PERM[name] & CHANNEL_DECISION_MASK) !== 0n)
+  .sort((a, b) => (PERM[a] < PERM[b] ? -1 : 1));
 const U64_MAX = (1n << 64n) - 1n;
 const HEX32 = /^[0-9a-f]{64}$/i;
 

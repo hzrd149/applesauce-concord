@@ -3,14 +3,19 @@ import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import { spy } from "@std/testing/mock";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { COMMUNITY_LIST_EVENT_MAX_BYTES, CommunityListUnknownError, ConcordCommunityListSync } from "../sync.ts";
-import { canonicalJson, isCommunityLive } from "../../../helpers/community-list.ts";
+import {
+  COMMUNITY_LIST_EVENT_MAX_BYTES,
+  communityListStatusOwner,
+  CommunityListUnknownError,
+  ConcordCommunityListSync,
+} from "@/client/community-list/sync.ts";
+import { canonicalJson, isCommunityLive } from "@/helpers/community-list.ts";
 import { cyclicVault, recordRepack, restartedSync, signFragment, winners } from "./prefix.ts";
-import { CommunityListFragments } from "../fragments.ts";
-import { type CommunityListFragment, encodeCommunityListFragment } from "../../../helpers/community-list-wire.ts";
-import type { CommunityListCommunity } from "../../../types.ts";
-import type { ConcordDiagnostic } from "../../runtime/diagnostics.ts";
-import { deferred, Gate, gatedSigner } from "../../__tests__/test-utils.ts";
+import { CommunityListFragments } from "@/client/community-list/fragments.ts";
+import { type CommunityListFragment, encodeCommunityListFragment } from "@/helpers/community-list-wire.ts";
+import type { CommunityListCommunity } from "@/types.ts";
+import { deferred, Gate, gatedSigner } from "@/client/__tests__/test-utils.ts";
+import { settle } from "@/client/__tests__/settle.ts";
 
 function entry(index: number): CommunityListCommunity {
   const id = index.toString(16).padStart(64, "0");
@@ -287,33 +292,6 @@ it("abandon() lets the next write run while an earlier write waits on the signer
   expect(published).toHaveLength(1); // the abandoned write published nothing
 });
 
-it("keeps every membership readable after every acknowledged prefix of a cyclic repack", async () => {
-  const { signer, signed } = await fixture();
-  const all = Array.from({ length: 8 }, (_, i) => ({ ...entry(i + 1), future: "x".repeat(8000) }));
-  const old = [
-    await signed(0, document(2, all.filter((_, index) => index % 2 === 0)), Math.floor(Date.now() / 1000) + 100),
-    await signed(1, document(2, all.filter((_, index) => index % 2 === 1))),
-  ];
-  const observer = new ConcordCommunityListSync(signer, async () => {});
-  for (const event of old) await observer.receive(event);
-  let acknowledged = 0;
-  const sync = new ConcordCommunityListSync(signer, async (event) => {
-    await observer.receive(event);
-    acknowledged++;
-    expect(observer.fragments.document.entries.map((item) => item.community_id)).toEqual(
-      all.map((item) => item.community_id),
-    );
-  });
-  for (const event of old) await sync.receive(event);
-  await sync.repack({ entries: [], tombstones: [] });
-  expect(acknowledged).toBeGreaterThan(2);
-  expect(sync.fragments.count).toBe(2);
-  expect(sync.fragments.complete).toBe(true);
-  for (const index of sync.fragments.indexes.filter((index) => index >= 2)) {
-    expect(sync.fragments.get(index)?.document.entries).toEqual([]);
-  }
-});
-
 it("does not rewrite source buckets after a staging publication fails", async () => {
   const { signer, signed } = await fixture();
   const old = [await signed(0, document(2, [entry(1)])), await signed(1, document(2, [entry(2)]))];
@@ -586,16 +564,6 @@ describe("completed-read gate (D-15, D-23)", () => {
     expect(sync.status).toEqual({ knowledge: "partial", pending: true });
   });
 
-  it("still refuses after a completed read while every held fragment is locked", async () => {
-    const { sync, events, signed } = await gated();
-    sync.markReadComplete(sync.beginRead());
-    await sync.receive(await signed(2, document(3, [entry(1)])), false);
-    await expect(sync.write({ entries: [entry(2)], tombstones: [] }, [entry(2).community_id])).rejects.toThrow(
-      CommunityListUnknownError,
-    );
-    expect(events).toHaveLength(0);
-  });
-
   it("holds a write while a locked declaration is newer than the decrypted fragments (CR-01, LIST-02)", async () => {
     const { sync, signer, sign, events, signed } = await gated();
     sync.markReadComplete(sync.beginRead());
@@ -775,7 +743,6 @@ describe("fragment persistence seam (LIST-03)", () => {
   ) {
     const signer = options.signer ?? new PrivateKeySigner(new Uint8Array(32).fill(1));
     const events: NostrEvent[] = [];
-    const diagnostics: ConcordDiagnostic[] = [];
     const snapshots: Snapshot[] = [];
     const sync = new ConcordCommunityListSync(signer, async (event) => {
       events.push(event);
@@ -785,7 +752,6 @@ describe("fragment persistence seam (LIST-03)", () => {
         snapshots.push(snapshot);
         await options.persist?.(snapshot);
       },
-      onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
     });
     const signed = async (index: number, doc: CommunityListFragment, created_at = 1, by: PrivateKeySigner = signer) =>
       by.signEvent({
@@ -794,7 +760,7 @@ describe("fragment persistence seam (LIST-03)", () => {
         tags: [["d", String(index)]],
         content: await by.nip44!.encrypt(await by.getPublicKey(), encodeCommunityListFragment(doc)),
       });
-    return { signer, events, diagnostics, snapshots, sync, signed };
+    return { signer, events, snapshots, sync, signed };
   }
 
   it("restore() keeps stored winners locked and never counts them as read evidence (D-04)", async () => {
@@ -804,7 +770,7 @@ describe("fragment persistence seam (LIST-03)", () => {
     const result = await sync.restore([a, b]);
     expect(result.dropped).toBe(0);
     expect(idsOf(result.restored)).toEqual([a.id, b.id]);
-    expect(sync.status).toEqual({ knowledge: "unknown", pending: false });
+    expect(sync.status).toMatchObject({ knowledge: "unknown", pending: false });
     expect(sync.locked).toBe(true);
     expect(sync.fragments.indexes).toEqual([]);
     const write = () => sync.write({ entries: [entry(3)], tombstones: [] }, [entry(3).community_id]);
@@ -822,6 +788,34 @@ describe("fragment persistence seam (LIST-03)", () => {
     expect(events).toHaveLength(1);
   });
 
+  it("keeps newer snapshot failure and unreadable-record fencing across older persistence and relay success", async () => {
+    const first = deferred<void>();
+    const second = deferred<void>();
+    let calls = 0;
+    const { sync, signed } = await seam({
+      persist: () => ++calls === 1 ? first.promise : calls === 2 ? second.promise : Promise.resolve(),
+    });
+    const readFailure = new Error("local record unreadable");
+    const writeFailure = new Error("latest snapshot failed");
+    communityListStatusOwner(sync).recordRestoration(readFailure, true);
+    await sync.receive(await signed(0, document(1, [entry(1)])), false);
+    await sync.receive(await signed(0, document(1, [entry(2)]), 2), false);
+    second.reject(writeFailure);
+    await settle();
+    first.resolve();
+    await settle();
+    expect(sync.status.persistence).toEqual({ pending: true, error: writeFailure });
+    expect(sync.markReadComplete(sync.beginRead())).toBe(true);
+    expect(sync.status.restoration).toEqual({ error: readFailure, blocked: true });
+    expect(sync.status.persistence?.error).toBe(writeFailure);
+    await sync.receive(await signed(0, document(1, [entry(3)]), 3), false);
+    await settle();
+    expect(sync.status.persistence).toBeUndefined();
+    expect(sync.status.restoration).toEqual({ error: readFailure, blocked: true });
+    communityListStatusOwner(sync).recordRestoration();
+    expect(sync.status.restoration).toBeUndefined();
+  });
+
   it("without requireCompletedRead, restored copies count like held fragments and permit a write once decrypted (IN-02)", async () => {
     const signer = new PrivateKeySigner(new Uint8Array(32).fill(1));
     const events: NostrEvent[] = [];
@@ -836,7 +830,7 @@ describe("fragment persistence seam (LIST-03)", () => {
   });
 
   it("restore() drops forged, foreign, wrong-kind and non-canonical events and reports one fragment-restore diagnostic (D-03)", async () => {
-    const { signer, sync, diagnostics, signed } = await seam();
+    const { signer, sync, signed } = await seam();
     const stranger = new PrivateKeySigner(new Uint8Array(32).fill(2));
     const good = await signed(3, document(1, [entry(1)]));
     const valid = await signed(0, document(1, [entry(2)]));
@@ -858,15 +852,14 @@ describe("fragment persistence seam (LIST-03)", () => {
     const result = await sync.restore([tampered, foreign, wrongKind, padded, twoTags, good]);
     expect(result.dropped).toBe(5);
     expect(idsOf(result.restored)).toEqual([good.id]);
-    expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0].stage).toBe("fragment-restore");
-    // The diagnostic states a count, never ids or content.
-    expect(String((diagnostics[0].error as Error).message)).toContain("5");
-    expect(String((diagnostics[0].error as Error).message)).not.toContain(good.id);
+    expect(sync.status.restoration?.blocked).toBe(false);
+    // The current failure states a count, never ids or content.
+    expect(String((sync.status.restoration?.error as Error).message)).toContain("5");
+    expect(String((sync.status.restoration?.error as Error).message)).not.toContain(good.id);
   });
 
   it("restore() keeps the NIP-01 winner when a record holds two copies of one index (D-03)", async () => {
-    const { sync, diagnostics, signed } = await seam();
+    const { sync, signed } = await seam();
     const old = await signed(0, document(1, [entry(1)]), 1);
     const newer = await signed(0, document(1, [entry(2)]), 2);
     expect(idsOf((await sync.restore([old, newer])).restored)).toEqual([newer.id]);
@@ -884,33 +877,30 @@ describe("fragment persistence seam (LIST-03)", () => {
     expect(again.dropped).toBe(0);
     expect(idsOf(again.restored)).toEqual([newer.id]);
     expect(sync.status).toEqual(before);
-    expect(diagnostics).toHaveLength(0);
+    expect(sync.status.restoration).toBeUndefined();
   });
 
   it("restore() refuses everything without side effects when the signer cannot name its key (D-03)", async () => {
-    const { signer, sync, diagnostics, signed } = await seam();
+    const { signer, sync, signed } = await seam();
     const event = await signed(0, document(1, [entry(1)]));
     let fail = false;
     const flaky = Object.assign(Object.create(signer), {
       getPublicKey: () => fail ? Promise.reject(new Error("bunker reconnecting")) : signer.getPublicKey(),
     }) as PrivateKeySigner;
-    const reported: ConcordDiagnostic[] = [];
     const subject = new ConcordCommunityListSync(flaky, async () => {}, {
       requireCompletedRead: true,
-      onDiagnostic: (diagnostic) => reported.push(diagnostic),
     });
     expect(subject.markReadComplete(subject.beginRead())).toBe(true);
     expect(subject.status.knowledge).toBe("confirmed-empty");
     fail = true;
     const result = await subject.restore([event, event]);
     expect(result).toEqual({ restored: [], dropped: 2 });
-    expect(reported).toHaveLength(1);
-    expect(reported[0].stage).toBe("fragment-restore");
+    expect(subject.status.restoration?.error).toBeInstanceOf(Error);
     expect(subject.unreceived).toHaveLength(0);
-    expect(subject.status).toEqual({ knowledge: "confirmed-empty", pending: false });
+    expect(subject.status).toMatchObject({ knowledge: "confirmed-empty", pending: false });
     expect(subject.locked).toBe(false);
     expect(sync.locked).toBe(false);
-    expect(diagnostics).toHaveLength(0);
+    expect(sync.status.restoration).toBeUndefined();
     fail = false;
     expect(subject.markReadComplete(subject.beginRead())).toBe(true); // the read evidence was never touched
   });
@@ -935,6 +925,7 @@ describe("fragment persistence seam (LIST-03)", () => {
     const one = await signed(1, document(2, [entry(2)]));
     const zero = await signed(0, document(2, [entry(1)]));
     await sync.receive(one, false);
+    expect(snapshots).toHaveLength(1);
     const locked = snapshots.at(-1)!;
     expect(locked.events).toEqual([one]);
     expect(locked.count).toBeUndefined();

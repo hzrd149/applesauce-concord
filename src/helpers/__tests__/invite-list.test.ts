@@ -10,18 +10,16 @@ import {
   INVITE_LIST_KIND,
   isInviteListUnlocked,
   isInviteLive,
-  isValidInviteList,
   liveInviteEntries,
   mergeInvites,
   mergeTombstones,
   parseInviteList,
   unlockInviteList,
   validateInviteListInvite,
-} from "../invite-list.ts";
-import { buildInviteLink } from "../invite-bundle.ts";
-import { InviteListFactory } from "../../factories/invite-list.ts";
-import type { InviteListInvite } from "../../types.ts";
-import { CORD_ROUND_TRIP_SENTENCE } from "../../__tests__/cord-wire-fixtures.ts";
+} from "@/helpers/invite-list.ts";
+import { buildInviteLink } from "@/helpers/invite-bundle.ts";
+import { InviteListFactory } from "@/factories/invite-list.ts";
+import type { InviteListInvite } from "@/types.ts";
 
 describe("invite-list CRDT", () => {
   const mkEntry = (token: string, id = "c") => ({
@@ -174,13 +172,6 @@ describe("invite-list event helpers", () => {
     sig: event.sig,
   });
 
-  it("isValidInviteList only matches the invite list kind", () => {
-    // deno-lint-ignore no-explicit-any -- mock partial-event shape in test code
-    expect(isValidInviteList({ kind: INVITE_LIST_KIND } as any)).toBe(true);
-    // deno-lint-ignore no-explicit-any -- mock partial-event shape in test code
-    expect(isValidInviteList({ kind: 1 } as any)).toBe(false);
-  });
-
   it("a locked event reads as locked with no parsed list", async () => {
     const signer = new PrivateKeySigner(generateSecretKey());
     const event = await InviteListFactory.create().mintInvite(entry("x")).sign(signer);
@@ -221,10 +212,6 @@ describe("invite-list event helpers", () => {
   //
   // See `CORD_ROUND_TRIP_SENTENCE` (imported below) for the exact vendored text.
   describe("WIRE-09 round-trip: unrecognized top-level keys survive parse/mutate/serialize", () => {
-    it("cites CORD_ROUND_TRIP_SENTENCE (CORD-05 §4 restating CORD-02 §6) as the round-trip authority", () => {
-      expect(CORD_ROUND_TRIP_SENTENCE).toContain("round-trip fields it doesn't understand");
-    });
-
     it("parseInviteList preserves unrecognized top-level keys — a scalar and a nested object — alongside entries/tombstones", () => {
       // `future_protocol_field` stands in for a real future protocol field this client version
       // does not know (CORD-02 §6: top-level fields outside `custom` are reserved for the

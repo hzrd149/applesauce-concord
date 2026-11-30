@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 
-import { inboxRelaysFrom } from "../relays.ts";
+import { inboxRelaysFrom } from "@/helpers/relays.ts";
 
 function list(kind: number, id: string, created_at: number, tags: string[][]): NostrEvent {
   return { kind, id, created_at, tags, pubkey: "", sig: "", content: "" };

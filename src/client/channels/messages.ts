@@ -12,6 +12,10 @@ export interface ConcordChannelMessage {
   edit?: Rumor;
   /** Display text from the replacement or original. */
   content: string;
+  /** Locally visible reactions targeting this message. */
+  reactions?: readonly Rumor[];
+  /** Late promotion from held history must not trigger a new-message notification. */
+  silent?: boolean;
   /** Advisory collapse reason; the authenticated post remains readable. */
   collapsed?: "permission" | "timeout";
 }
@@ -42,8 +46,10 @@ export function sameChannelMessage(
   a: ConcordChannelMessage | undefined,
   b: ConcordChannelMessage | undefined,
 ): boolean {
-  return a === b || !!a && !!b && a.content === b.content && a.collapsed === b.collapsed &&
-      sameRumor(a.rumor, b.rumor) && sameRumor(a.edit, b.edit);
+  return a === b || !!a && !!b && a.content === b.content && a.collapsed === b.collapsed && a.silent === b.silent &&
+      sameRumor(a.rumor, b.rumor) && sameRumor(a.edit, b.edit) &&
+      (a.reactions?.length ?? 0) === (b.reactions?.length ?? 0) &&
+      (a.reactions?.every((reaction, index) => sameRumor(reaction, b.reactions?.[index])) ?? true);
 }
 
 /** Compare the ordered visible message list after projection. */

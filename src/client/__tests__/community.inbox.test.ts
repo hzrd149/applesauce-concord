@@ -2,12 +2,16 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { finalizeEvent, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
-import { concat, from, NEVER, throwError } from "rxjs";
+import { PrivateKeySigner } from "applesauce-signers";
+import { concat, from, NEVER, of, throwError } from "rxjs";
 import { FakeTime } from "@std/testing/time";
 
-import { STOCK_RELAYS } from "../../helpers/invite-bundle.ts";
-import { inviteDeliveryRelays } from "../../helpers/relays.ts";
-import { ConcordCommunity } from "../community.ts";
+import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { foldControl } from "@/helpers/control.ts";
+import { STOCK_RELAYS } from "@/helpers/invite-bundle.ts";
+import { InviteService } from "@/client/invites/invite-service.ts";
+import { MaterialLedger } from "@/client/runtime/material-ledger.ts";
+import { deferred } from "./test-utils.ts";
 
 const secret = generateSecretKey();
 const member = getPublicKey(secret);
@@ -19,34 +23,86 @@ function list(kind = 10050, tags = [["relay", inbox]], created_at = 10, key = se
   return finalizeEvent({ kind, tags, created_at, content: "" }, key);
 }
 
-// Exercise the lookup boundary without starting unrelated community subscriptions.
-async function lookup(events: unknown[], fail = false, silent = false): Promise<string[]> {
-  const context = {
+// Exercise routing through the real service, with unrelated authority and delivery effects injected.
+async function lookup(events: unknown[], fail = false, silent?: FakeTime): Promise<string[]> {
+  const signer = new PrivateKeySigner();
+  const actor = await signer.getPublicKey();
+  const { material } = await createLegacyCommunity({ ownerPubkey: actor, name: "Inbox lookup", relays: transport });
+  const channel = { id: "ab".repeat(32), name: "private", epoch: 1, key: "cd".repeat(32) };
+  const ledger = new MaterialLedger({ ...material, channels: [channel] }, { save: () => {} });
+  const sent: string[][] = [];
+  let requested = false;
+  const requestStarted = deferred<void>();
+  // The relay API is typed, but the inbound wire can contain malformed values.
+  const wire: NostrEvent[] = events as NostrEvent[];
+  const service = new InviteService({
+    actor,
+    signer,
+    signers: { addSecretKey: getPublicKey },
+    ledger,
+    refreshReady$: of(true),
+    refreshView$: ledger.committed$,
+    authority: {
+      ready: () => Promise.resolve(),
+      assertEffect: () => {},
+      assertActive: () => {},
+      current: () => foldControl([], material),
+    },
+    registry: {
+      canDo: () => true,
+      registerInviteLink: () => Promise.resolve(),
+      unregisterInviteLink: () => Promise.resolve(),
+    },
+    channels: {
+      assertPrivateWrite: () => {},
+      rotateChannel: () => Promise.reject(new Error("unexpected rotation")),
+      deliverRead: () => Promise.reject(new Error("unexpected read delivery")),
+    },
     transport: () => transport,
-    pool: {
-      request: (relays: string[], filters: unknown) => {
+    protocolRelays: () => transport,
+    userOnAuthRequired: undefined,
+    store: { add: () => {} },
+    relay: {
+      request: (relays, filters) => {
+        requested = true;
+        requestStarted.resolve();
         expect(relays).toEqual([...new Set([...transport, ...STOCK_RELAYS])]);
         expect(filters).toEqual([
           { kinds: [10050], authors: [member], limit: 1 },
           { kinds: [10002], authors: [member], limit: 1 },
         ]);
         if (fail) return throwError(() => new Error("offline"));
-        return silent ? concat(from(events), NEVER) : from(events);
+        return silent ? concat(from(wire), NEVER) : from(wire);
       },
     },
-  };
-  const prototype = ConcordCommunity.prototype as unknown as {
-    recipientInboxRelays(this: unknown, member: string): Promise<string[]>;
-  };
-  return await prototype.recipientInboxRelays.call(context, member);
+    publisher: {
+      sendUnchanged: (relays, _wire, check) => {
+        check?.();
+        sent.push(relays);
+        return Promise.resolve([{ ok: true, from: relays[0] }]);
+      },
+    },
+  });
+  try {
+    const delivery = service.grantChannelAccess(channel.id, member);
+    if (silent) {
+      await requestStarted.promise;
+      await silent.tickAsync(6000);
+    }
+    await delivery;
+    expect(requested).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].slice(-transport.length)).toEqual(transport);
+    return sent[0].filter((relay) => !transport.includes(relay));
+  } finally {
+    ledger.dispose();
+  }
 }
 
 describe("recipient inbox lookup", () => {
   it("keeps lists already received when a relay never finishes", async () => {
     using time = new FakeTime();
-    const result = lookup([list(10050, [["relay", inbox]])], false, true);
-    await time.tickAsync(6000);
-    expect(await result).toEqual([inbox]);
+    expect(await lookup([list(10050, [["relay", inbox]])], false, time)).toEqual([inbox]);
   });
 
   it("rejects another author's signed DM and NIP-65 lists even if the relay ignores filters", async () => {
@@ -98,8 +154,8 @@ describe("recipient inbox lookup", () => {
         list(10002, [["r", attacker, "write"], ["r", inbox], ["r", inbox, "read"]]),
       ]),
     ).toEqual([inbox]);
-    expect(inviteDeliveryRelays(await lookup([list(10002, [["r", attacker, "write"]])]))).toEqual(STOCK_RELAYS);
-    expect(inviteDeliveryRelays(await lookup([], true))).toEqual(STOCK_RELAYS);
+    expect(await lookup([list(10002, [["r", attacker, "write"]])])).toEqual(STOCK_RELAYS);
+    expect(await lookup([], true)).toEqual(STOCK_RELAYS);
   });
 
   for (const kind of [10050, 10002]) {

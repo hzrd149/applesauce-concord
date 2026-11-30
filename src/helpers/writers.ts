@@ -1,9 +1,7 @@
 // CORD-03 §1: writer certificates, append-only Writers ledgers, and their windows.
-import { schnorr } from "@noble/curves/secp256k1.js";
+import { getEventHash, schnorr, sha256 } from "./crypto-provider.ts";
 import { numberToBytesBE } from "@noble/curves/utils.js";
-import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
-import { getEventHash } from "applesauce-core/helpers/event";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import type { DecodedEvent } from "../types.ts";
 import { editionBinding, writersLocator } from "./crypto.ts";
@@ -136,22 +134,25 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseEntry(raw: unknown): WriterLedgerEntry | undefined {
+function parseEntry(
+  raw: unknown,
+  readPoint: typeof readWriterPoint = readWriterPoint,
+): WriterLedgerEntry | undefined {
   if (!record(raw) || !integer(raw.at)) return;
   const at = raw.at;
   const reserved = ["open", "epoch", "writer", "root", "by", "stop"];
   const keys = reserved.filter((key) => Object.hasOwn(raw, key));
   if (keys.includes("open")) return keys.length === 1 && raw.open === true ? { kind: "open", at, raw } : undefined;
   if (keys.includes("stop")) {
-    const member = readWriterPoint(raw.stop);
+    const member = readPoint(raw.stop);
     if (keys.length !== 1 || !member) return;
     if (typeof raw.from === "number" && Number.isInteger(raw.from) && !integer(raw.from)) return;
     const from = integer(raw.from) ? Math.min(raw.from, at) : at;
     return { kind: "stop", at, raw, member, from };
   }
   if (keys.length > 0) {
-    const writer = readWriterPoint(raw.writer);
-    const certifier = readWriterPoint(raw.certifier);
+    const writer = readPoint(raw.writer);
+    const certifier = readPoint(raw.certifier);
     if (
       keys.length !== 4 || !integer(raw.epoch) || raw.epoch < 1 || !integer(raw.root) || !writer ||
       (Object.hasOwn(raw, "certifier") && !certifier) || typeof raw.by !== "string" || !HEX32.test(raw.by)
@@ -163,9 +164,41 @@ function parseEntry(raw: unknown): WriterLedgerEntry | undefined {
 
 /** Check CORD-03 §1 structure, coordinate, community marking, and the newest entry's seal-signer/time binding. */
 export function parseWritersEdition(input: DecodedEvent, communityId: string): WritersEdition | undefined {
-  if (!HEX32.test(communityId) || input.sealKind !== 20014 || input.rumor.pubkey !== input.author) return;
-  const cid = hexToBytes(communityId);
-  const wire = readEditionWire64(input, editionBinding(cid));
+  return createWritersEditionParser(communityId)(input);
+}
+
+/** Internal Control-fold parser: share deterministic point checks only within its owning invocation. */
+export function createWritersEditionParser(
+  communityId: string,
+): (input: DecodedEvent) => WritersEdition | undefined {
+  const points = new Map<string, string | undefined>();
+  const parsed = new WeakMap<DecodedEvent, WritersEdition | undefined>();
+  let scope: { cid: Uint8Array; binding: string } | undefined;
+  const readPoint: typeof readWriterPoint = (value) => {
+    if (typeof value !== "string") return undefined;
+    if (!points.has(value)) points.set(value, readWriterPoint(value));
+    return points.get(value);
+  };
+  return (input) => {
+    if (!parsed.has(input)) {
+      if (!HEX32.test(communityId) || input.sealKind !== 20014 || input.rumor.pubkey !== input.author) return;
+      if (!scope) {
+        const cid = hexToBytes(communityId);
+        scope = { cid, binding: editionBinding(cid) };
+      }
+      parsed.set(input, parseWritersDocument(input, scope.cid, scope.binding, readPoint));
+    }
+    return parsed.get(input);
+  };
+}
+
+function parseWritersDocument(
+  input: DecodedEvent,
+  cid: Uint8Array,
+  binding: string,
+  readPoint: typeof readWriterPoint,
+): WritersEdition | undefined {
+  const wire = readEditionWire64(input, binding);
   if (!wire || wire.vsk !== 18 || !wire.marked || wire.version === 0n) return;
   // Unlike legacy Control documents the Writers ledger requires an explicit version.
   if (!input.rumor.tags.some(([name]) => name === "ev")) return;
@@ -189,8 +222,8 @@ export function parseWritersEdition(input: DecodedEvent, communityId: string): W
   for (const item of past) {
     if (!Array.isArray(item) || (item.length !== 4 && item.length !== 5)) return;
     const [next, address, from, to, certifierKey] = item;
-    const writer = readWriterPoint(address);
-    const certifier = readWriterPoint(certifierKey);
+    const writer = readPoint(address);
+    const certifier = readPoint(certifierKey);
     if (
       !integer(next) || next <= epoch || !writer || !integer(from) || !integer(to) || to < from ||
       (item.length === 5 && !certifier)
@@ -203,7 +236,7 @@ export function parseWritersEdition(input: DecodedEvent, communityId: string): W
   let at = 0;
   let moving: "writer" | "open" | undefined;
   for (const item of entries) {
-    const entry = parseEntry(item);
+    const entry = parseEntry(item, readPoint);
     if (!entry || entry.at < at) return;
     at = entry.at;
     if (entry.kind === "writer") {

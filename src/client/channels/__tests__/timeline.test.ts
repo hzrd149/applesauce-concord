@@ -10,7 +10,7 @@ import { RumorStore } from "applesauce-core";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
 import { BehaviorSubject, of } from "rxjs";
 
-import { chatTimeline, ConcordChatTimelineModel, moderatorDeleted } from "../timeline.ts";
+import { chatTimeline, ConcordChatTimelineModel, moderatorDeleted } from "@/client/channels/timeline.ts";
 
 const BANNED = "bb".repeat(32);
 const MEMBER = "aa".repeat(32);

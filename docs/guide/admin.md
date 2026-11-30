@@ -141,12 +141,36 @@ community.admin.grantChannelAccess(mods, alice); // send the private channel's k
 community.admin.deleteChannel(general); // permanent; the id is never reused
 ```
 
-Use `editChannel` to rename or move a channel. On Roles v2, use `createCategory` and `setChannelSync` to share a
-category's access rules, and `setChannelOverwrite` to allow or deny bits for everyone, one Role or one member. Use
-`setChannelPrivacy` to switch between public and private without replacing the channel. The switch does not make
-previously public messages secret. `community.channelPermissions(channelId, member)` resolves policy; confirm local
-accessibility separately before offering private reads or writes. Access changes trigger key delivery or rotation.
-Restricted posting also needs a writer key and certificate.
+Use `editChannel` to rename a channel or set its topic. Pass `null` to clear `topic`, `category` or `position`; other
+fields are kept. On Roles v2, use `createCategory` and `setChannelSync` to share a category's access rules, and
+`setChannelOverwrite` to allow or deny bits for everyone, one Role or one member. Use `setChannelPrivacy` to switch
+between public and private without replacing the channel. The switch does not make previously public messages secret,
+and making a channel public keeps its private-era history readable to members who held its key. Making a channel private
+proceeds from the relays that answer, waiting out a silent one, and refuses only when none could be read.
+`community.channelPermissions(channelId, member)` resolves policy; confirm local accessibility separately before
+offering private reads or writes. Access changes trigger key delivery or rotation. Restricted posting also needs a
+writer key and certificate.
+
+### Arrange channels and categories
+
+Categories need Roles v2 (`rolesV2$`). A new Category or channel goes to the end of its group when every entry there
+already has a position. Otherwise it is left without one and sorts by name among the other unpositioned entries. Use the
+move calls for drag and drop:
+
+```
+staff = await community.admin.createCategory("Staff")
+ops = await community.admin.createChannel("ops", { category: staff })   // a public channel also syncs to Staff
+
+await community.admin.moveChannel(ops, { before: otherChannel })        // reorder within its group
+await community.admin.moveChannel(ops, { category: team, after: x })    // re-file; Channel Sync is unchanged
+await community.admin.moveChannel(ops, { category: null })              // unfile, to the end of uncategorized
+await community.admin.moveCategory(staff, { before: team })
+```
+
+A move publishes one edit for the moved entry. Before that, it gives a position to any neighbour that lacks one or that
+leaves no room. If a move stops part-way, it rejects with a `SidebarMoveError` that lists what was already published.
+Calling it again finishes the move from the current state. `planChannelMove` and `planCategoryMove` (in `/helpers`)
+return the same plan, so you can preview it without publishing.
 
 Messaging in channels is covered in [messaging](./messaging), and invite links that include private channels in
 [invites](./invites).
@@ -257,8 +281,10 @@ Good to know:
 - If the stored operation can no longer finish (for example community state changed since), `refound()` keeps rejecting.
   Remove it with `community.admin.discardPendingRefounding()`, which resolves `true` when it discarded something, then
   start a new Refounding.
-- When another admin refounds, your client follows automatically.
-- `rotationDiagnostics$` reports root or channel rotations that were seen but not adopted.
+- When another admin refounds, your client follows automatically. If the Refounding leaves you out, the community's
+  `removed$` emits once and the client drops the membership.
+- `materialStatus$` reports current material-write failures; rejected rotation candidates are available through
+  developer logging.
 
 ```ts
 if (await community.admin.discardPendingRefounding()) {

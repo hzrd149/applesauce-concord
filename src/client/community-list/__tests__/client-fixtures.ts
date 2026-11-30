@@ -1,5 +1,5 @@
 // Shared ConcordClient fixtures for the Phase 3 Community List client tests (restart, repair, aggregate read). Not a
-// test file: it only exports helpers. The same helpers live, unexported, in client.community-list-offline.test.ts.
+// test file: it only exports helpers. The offline e2e suites share theirs from e2e/fixtures/community-list-offline.ts.
 
 import { expect } from "@std/expect";
 import { filter, firstValueFrom, type Observable, race, timer } from "rxjs";
@@ -8,15 +8,16 @@ import { type ISigner, PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
 import type { RelayPool } from "applesauce-relay";
 import type { NostrEvent } from "applesauce-core/helpers/event";
-import { ConcordClient } from "../../client.ts";
-import type { JoinMaterial } from "../../../types.ts";
-import type { CommunityListCommunity } from "../../../types.ts";
-import type { ConcordStorage } from "../../storage/key-value/storage.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import type { ManualClock } from "../../__tests__/test-utils.ts";
-import { type DutyReport, DutyScope } from "../../runtime/lifecycle.ts";
-import { anchoredLegacyCommunity } from "../../../helpers/__tests__/test-utils.ts";
-import { communityListMirrorKey } from "../../storage/key-value/keys.ts";
+import { ConcordClient } from "@/client/client.ts";
+import type { ConcordCommunityListStatus } from "@/client/community-list/sync.ts";
+import type { JoinMaterial } from "@/types.ts";
+import type { CommunityListCommunity } from "@/types.ts";
+import type { ConcordStorage } from "@/client/storage/key-value/storage.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import type { ManualClock } from "@/client/__tests__/test-utils.ts";
+import type { DutyScope } from "@/client/runtime/lifecycle.ts";
+import { anchoredLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
+import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
 
 /** Genesis anchors of every fixture community, seeded into each harness store so joins authenticate the delivered
  *  root offline (CORD-05 §1). */
@@ -33,13 +34,11 @@ import {
   type CommunityListFragment,
   decodeCommunityListFragment,
   encodeCommunityListFragment,
-} from "../../../helpers/community-list-wire.ts";
-import { mergeCommunities } from "../../../helpers/community-list.ts";
+} from "@/helpers/community-list-wire.ts";
+import { mergeCommunities } from "@/helpers/community-list.ts";
 
-import { settle, waitFor } from "../../__tests__/settle.ts";
-export { settle };
-/** A longer pause that outlasts the auto-save debounce. */
-export const settleFlush: () => Promise<unknown> = () => new Promise((r) => setTimeout(r, 700));
+import { settle, settleFlush, waitFor } from "@/client/__tests__/settle.ts";
+export { settle, settleFlush };
 
 /** The published kind-33302 events among `published`. */
 export const listPublishes = (published: NostrEvent[]): NostrEvent[] =>
@@ -174,7 +173,7 @@ export async function fragmentOf(signer: PrivateKeySigner, event: NostrEvent): P
 }
 
 /** The client's current Community List status. */
-export const statusOf = (client: ConcordClient): Promise<{ knowledge: string; pending: boolean }> =>
+export const statusOf = (client: ConcordClient): Promise<ConcordCommunityListStatus> =>
   firstValueFrom(client.communityListStatus$);
 
 /** The `d` tag of a fragment event. */
@@ -182,24 +181,22 @@ export const dTag = (event: NostrEvent): string | undefined => event.tags.find((
 
 /** The client internals a test swaps to drive the read duty by hand. */
 export interface DutyInternals {
-  listDuties: DutyScope;
-  diagnostics: { reportDuty(report: DutyReport): void };
+  document: { readonly duties: DutyScope; useClock(clock: ManualClock): DutyScope };
 }
 
 /** Replace the constructor-created scope with a ManualClock-driven one before `start()` (the real-time hydration wait is unaffected). */
 export function injectClock(client: ConcordClient, clock: ManualClock): DutyInternals {
   const internals = client as unknown as DutyInternals;
-  internals.listDuties.dispose();
-  internals.listDuties = new DutyScope({ clock, report: (report) => internals.diagnostics.reportDuty(report) });
+  internals.document.useClock(clock);
   return internals;
 }
 
 /** Advance the manual clock, then let the released duty attempt and the loader's real timers finish. */
 export async function advance(internals: DutyInternals, clock: ManualClock, ms: number): Promise<void> {
   clock.tick(ms);
-  await internals.listDuties.idle();
+  await internals.document.duties.idle();
   await settle();
-  await internals.listDuties.idle();
+  await internals.document.duties.idle();
 }
 
 /** The community ids of a document's entries. */

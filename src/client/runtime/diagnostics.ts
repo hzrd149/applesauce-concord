@@ -1,3 +1,4 @@
+import { errorMessage } from "../../logger.ts";
 import { type Observable, Subject } from "rxjs";
 import type { Debugger } from "applesauce-core";
 import type { DutyReport } from "./lifecycle.ts";
@@ -54,6 +55,12 @@ export interface ConcordDiagnosticBase {
   /** Which attempt failed, for stages that retry (1-based). */
   attempt?: number;
 }
+
+/**
+ * Why `refound()` refuses to finish a stored Refounding (CORD-06 §3), so `discardPendingRefounding()` may remove it:
+ * `blocked` (the record was marked blocked), `other-epoch` (it belongs to another epoch) or `preparation-changed` (the
+ * Control state it was prepared against has changed since).
+ */
 
 /**
  * A typed background failure reported on `ConcordClient.diagnostics$` and `ConcordCommunity.diagnostics$`, instead of
@@ -124,7 +131,11 @@ export class ReportedDutyFailure extends Error {
 export class DiagnosticsSink {
   private readonly subject: Subject<ConcordDiagnostic> = new Subject<ConcordDiagnostic>();
   private completed = false;
-  /** Every diagnostic reported or forwarded through this sink. Completes with {@link complete}. */
+  private closing = false;
+  /** Background work whose failures may still be reported here; completion waits for it. */
+  private readonly held = new Set<Promise<void>>();
+  /** Every diagnostic reported or forwarded through this sink. Completes once {@link complete} was called and all
+   *  {@link hold held} work settled. */
   readonly diagnostics$: Observable<ConcordDiagnostic> = this.subject.asObservable();
 
   private readonly log: Debugger;
@@ -144,7 +155,7 @@ export class DiagnosticsSink {
   /** Merges the defaults under `diagnostic`, writes one log line, then emits and forwards it. */
   report(diagnostic: ConcordDiagnostic): void {
     const error = diagnostic.error;
-    this.log("%s failed: %s", diagnostic.stage, (error as Error)?.message ?? error);
+    this.log("%s failed: %s", diagnostic.stage, errorMessage(error));
     this.emit({ ...this.defaults, ...diagnostic });
   }
 
@@ -159,7 +170,7 @@ export class DiagnosticsSink {
     const error = reported ? (report.error as ReportedDutyFailure).cause : report.error;
     if (report.kind === "exhausted") this.report({ stage: "duty-exhausted", duty: stage, key, attempt, error });
     else if (stage === "community-list-read" && !reported) this.report({ stage, key, attempt, error });
-    else this.log("%s attempt %d failed: %s", stage, attempt, (error as Error)?.message ?? error);
+    else this.log("%s attempt %d failed: %s", stage, attempt, errorMessage(error));
   }
 
   /** Emits and forwards `diagnostic` without logging, for diagnostics another sink has already logged. */
@@ -172,8 +183,33 @@ export class DiagnosticsSink {
     }
   }
 
-  /** Completes {@link diagnostics$}; later reports are logged and forwarded but no longer emitted. */
+  /**
+   * Keep {@link diagnostics$} open until `work` settles, so failures it reports after {@link complete} still reach
+   * subscribers. Hold work before calling {@link complete}, or from work already held; once the stream has completed
+   * this does nothing.
+   *
+   * @param work Background work that may report here.
+   * @returns `work`, unchanged.
+   */
+  hold<T>(work: Promise<T>): Promise<T> {
+    if (this.completed) return work;
+    const settled: Promise<void> = work.then(() => {}, () => {}).then(() => {
+      this.held.delete(settled);
+      if (this.closing && this.held.size === 0) this.finish();
+    });
+    this.held.add(settled);
+    return work;
+  }
+
+  /** Completes {@link diagnostics$} once every {@link hold held} work has settled (at once when none is); later reports
+   *  are logged and forwarded but no longer emitted. */
   complete(): void {
+    if (this.closing) return;
+    this.closing = true;
+    if (this.held.size === 0) this.finish();
+  }
+
+  private finish(): void {
     if (this.completed) return;
     this.completed = true;
     this.subject.complete();

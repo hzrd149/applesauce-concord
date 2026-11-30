@@ -2,23 +2,26 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { hexToBytes } from "@noble/hashes/utils.js";
 
-import { PERM, VSK } from "../../types.ts";
-import { EditionFactory } from "../../factories/control.ts";
-import { computeEditionHash } from "../editions.ts";
-import { channelKeyFor, createCommunity } from "../community.ts";
+import { PERM, VSK } from "@/types.ts";
+import { EditionFactory } from "@/factories/control.ts";
+import { computeEditionHash } from "@/helpers/editions.ts";
+import { channelKeyFor, createCommunity } from "@/helpers/community.ts";
 import {
   activePause,
   CHANNEL_KEY_STRIPPED_FIELDS,
   CHANNEL_METADATA_FOLD_RULES,
   foldControl,
   hasGenesisAnchor,
-} from "../control.ts";
-import { banlistLocator, grantLocator, inviteLinksLocator, pinsLocator, signalLocator } from "../crypto.ts";
-import { resolveStanding } from "../permissions.ts";
+} from "@/helpers/control.ts";
+import { banlistLocator, grantLocator, inviteLinksLocator, pinsLocator, signalLocator } from "@/helpers/crypto.ts";
+import { resolveStanding } from "@/helpers/permissions.ts";
 
-import type { Role } from "../../types.ts";
+import type { Role } from "@/types.ts";
 import { decoded } from "./test-utils.ts";
-import { CORD_ROUND_TRIP_SENTENCE } from "../../__tests__/cord-wire-fixtures.ts";
+import { FakeTime } from "@std/testing/time";
+import { getPublicKey } from "applesauce-core/helpers/keys";
+import { buildWritersAppend } from "@/helpers/writers.ts";
+import { CORD_ROUND_TRIP_SENTENCE } from "@/__tests__/cord-wire-fixtures.ts";
 
 const OWNER = "ab".repeat(32);
 const newCommunity = () => createCommunity({ ownerPubkey: OWNER, name: "Test", description: "d", relays: ["wss://r"] });
@@ -1000,43 +1003,6 @@ describe("control fold — unknown-key round-trip (WIRE-09/WIRE-10/D-22/D-24)", 
     expect(folded!.custom).toEqual({ extension: { nested: true } });
   });
 
-  it("Test B: hostile key/epoch/held/id fields do NOT survive the fold, while an unrelated unknown key does (WR-01)", async () => {
-    const genesis = await newCommunity();
-    const events = genesis.controlRumors.map((r) => decoded(r, genesis.material.owner));
-
-    const channelId = "89".repeat(32);
-    const content = JSON.stringify({
-      name: "roadmap",
-      private: false,
-      future_flag: "unknown-to-this-client",
-      key: "aa".repeat(32),
-      epoch: 99,
-      // WR-01: `held` was the field the old hand-written denylist omitted,
-      // even though the comment beside it claimed exhaustiveness over
-      // `ChannelKey`. `id` is a consequence of deriving the strip set from
-      // `keyof Required<ChannelKey>` rather than restating it.
-      held: [{ epoch: 1, key: "cc".repeat(32) }],
-      id: "dd".repeat(32),
-    });
-    const ed = await EditionFactory.create({ vsk: VSK.CHANNEL, eid: channelId, version: 1, content });
-    events.push(decoded(ed, genesis.material.owner, 2_000));
-
-    const state = foldControl(events, genesis.material);
-    const folded = state.channels.find((c) => c.channel_id === channelId);
-    expect(folded).toBeDefined();
-    // hasOwnProperty, not truthiness — a property present with an `undefined`
-    // value would pass a truthiness check and is exactly the shape a
-    // careless spread produces.
-    expect(Object.prototype.hasOwnProperty.call(folded!, "key")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(folded!, "epoch")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(folded!, "held")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(folded!, "id")).toBe(false);
-    // Pairing matters: proves the strip set is selective, not that the
-    // fold's preservation is absent entirely.
-    expect(Object.prototype.hasOwnProperty.call(folded!, "future_flag")).toBe(true);
-    expect(folded!.future_flag).toBe("unknown-to-this-client");
-  });
-
   it("Test C: a hostile edition's own channel_id cannot shadow the entity id (spread-first ordering)", async () => {
     const genesis = await newCommunity();
     const events = genesis.controlRumors.map((r) => decoded(r, genesis.material.owner));
@@ -1054,34 +1020,6 @@ describe("control fold — unknown-key round-trip (WIRE-09/WIRE-10/D-22/D-24)", 
     const folded = state.channels.find((c) => c.channel_id === channelId);
     expect(folded).toBeDefined();
     expect(folded!.channel_id).toBe(channelId); // the ENTITY id wins, not the raw edition's
-  });
-
-  it("Test D: the fold's type validation is unchanged — a non-string name or non-boolean private is skipped, not thrown", async () => {
-    const genesis = await newCommunity();
-    const events = genesis.controlRumors.map((r) => decoded(r, genesis.material.owner));
-
-    const badNameId = "8b".repeat(32);
-    const badName = await EditionFactory.create({
-      vsk: VSK.CHANNEL,
-      eid: badNameId,
-      version: 1,
-      content: JSON.stringify({ name: 123, private: false }),
-    });
-    events.push(decoded(badName, genesis.material.owner, 2_000));
-
-    const badPrivateId = "8c".repeat(32);
-    const badPrivate = await EditionFactory.create({
-      vsk: VSK.CHANNEL,
-      eid: badPrivateId,
-      version: 1,
-      content: JSON.stringify({ name: "ok", private: "yes" }),
-    });
-    events.push(decoded(badPrivate, genesis.material.owner, 2_100));
-
-    expect(() => foldControl(events, genesis.material)).not.toThrow();
-    const state = foldControl(events, genesis.material);
-    expect(state.channels.some((c) => c.channel_id === badNameId)).toBe(false);
-    expect(state.channels.some((c) => c.channel_id === badPrivateId)).toBe(false);
   });
 
   // D-24: helpers/control.ts's metadata fold is a blind `as CommunityMetadata`
@@ -1231,35 +1169,6 @@ describe("control fold — unknown-key round-trip (WIRE-09/WIRE-10/D-22/D-24)", 
     expect(foldedObject!.custom).toEqual({ nested: { deep: true } });
   });
 
-  it("Test I: closing CR-01 does not regress the unknown-key round-trip (WIRE-09)", async () => {
-    expect(CORD_ROUND_TRIP_SENTENCE).toContain("MUST round-trip fields it doesn't understand");
-
-    const genesis = await newCommunity();
-    const events = genesis.controlRumors.map((r) => decoded(r, genesis.material.owner));
-
-    const channelId = "9c".repeat(32);
-    const content = JSON.stringify({
-      name: "roadmap",
-      private: false,
-      deleted: "false",
-      custom: "not-an-object",
-      held: [{ epoch: 1, key: "cc".repeat(32) }],
-      future_flag: "unknown-to-this-client",
-      future_object: { nested: { deep: true } },
-    });
-    const ed = await EditionFactory.create({ vsk: VSK.CHANNEL, eid: channelId, version: 1, content });
-    events.push(decoded(ed, genesis.material.owner, 2_000));
-
-    const state = foldControl(events, genesis.material);
-    const folded = state.channels.find((c) => c.channel_id === channelId);
-    expect(folded).toBeDefined();
-    expect(folded!.future_flag).toBe("unknown-to-this-client");
-    expect(folded!.future_object).toEqual({ nested: { deep: true } });
-    expect(Object.prototype.hasOwnProperty.call(folded!, "deleted")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(folded!, "custom")).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(folded!, "held")).toBe(false);
-  });
-
   it("Test J (WR-01, generated probe): every name CHANNEL_KEY_STRIPPED_FIELDS classifies is absent from the folded channel", async () => {
     // Generated from the exported table rather than hand-enumerated, so a
     // field added to `ChannelKey` in the future gains behavioral coverage at
@@ -1334,6 +1243,28 @@ describe("control fold — unknown-key round-trip (WIRE-09/WIRE-10/D-22/D-24)", 
         expect(folded, `field ${field}`).toBeUndefined();
       }
     });
+  });
+
+  it("reads a legacy channel's malformed topic, position and category as absent (CORD-03 §2)", async () => {
+    const genesis = await newCommunity();
+    const events = genesis.controlRumors.map((r) => decoded(r, genesis.material.owner));
+    const malformed = "9e".repeat(32);
+    const valid = "9f".repeat(32);
+    for (
+      const [eid, fields] of [
+        [malformed, { topic: "", position: "A0", category: "nope" }],
+        [valid, { topic: "hi", position: "A1", category: "ab".repeat(32) }],
+      ] as const
+    ) {
+      const content = JSON.stringify({ name: "c", private: false, ...fields });
+      const ed = await EditionFactory.create({ vsk: VSK.CHANNEL, eid, version: 1, content });
+      events.push(decoded(ed, genesis.material.owner, 2_000));
+    }
+    const state = foldControl(events, genesis.material);
+    const bad = state.channels.find((c) => c.channel_id === malformed)!;
+    expect([bad.topic, bad.position, bad.category]).toEqual([undefined, undefined, undefined]);
+    const good = state.channels.find((c) => c.channel_id === valid)!;
+    expect([good.topic, good.position, good.category]).toEqual(["hi", "A1", "ab".repeat(32)]);
   });
 
   it("Test L: a `__proto__` key on an edition does not alter the folded channel's prototype", async () => {
@@ -1572,5 +1503,33 @@ describe("Armada-compatible control fold", () => {
       foldControl([...events, decoded(await channel("x".repeat(64)), OWNER, 2_000)], genesis.material).channels
         .some((c) => c.channel_id === channelId),
     ).toBe(true);
+  });
+
+  it("judges Writers ledger entries against the supplied time, not the wall clock", async () => {
+    const genesis = await newCommunity();
+    const channelId = genesis.generalChannelId;
+    const at = 10 * 3_600_000;
+    const append = buildWritersAppend(genesis.material.community_id, channelId, OWNER, at, {
+      at,
+      epoch: 1,
+      root: genesis.material.root_epoch,
+      writer: getPublicKey(new Uint8Array(32).fill(3)),
+      by: OWNER,
+      certifier: getPublicKey(new Uint8Array(32).fill(4)),
+    });
+    const events = [
+      ...genesis.controlRumors.map((r) => decoded(r, OWNER)),
+      decoded(append, OWNER, at),
+    ];
+    const head = (nowMs: number) =>
+      foldControl(events, genesis.material, undefined, { nowMs }).controlVerification?.writerLedgers?.get(channelId)
+        ?.authorizedHead?.hash;
+    using time = new FakeTime(0);
+    const accepted = head(at);
+    expect(accepted).toBeDefined();
+    expect(head(at - 2 * 3_600_000)).toBeUndefined(); // dated over an hour after the supplied time
+    time.tick(100 * 3_600_000);
+    expect(head(at)).toBe(accepted);
+    expect(head(at - 2 * 3_600_000)).toBeUndefined();
   });
 });

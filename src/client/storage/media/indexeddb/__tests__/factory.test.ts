@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
-import { createIndexedDBMediaStoreFactory } from "../factory.ts";
+import { createIndexedDBMediaStoreFactory } from "@/client/storage/media/indexeddb/factory.ts";
 
 // Like the SQLite tests, load the Node builtin without requiring ambient Node type definitions.
 const bufferSpecifier = "node:buffer";
@@ -332,7 +332,7 @@ describe("IndexedDB media stores", () => {
     Reflect.deleteProperty(globalThis, "indexedDB");
     try {
       // Module import and factory construction both remain safe in server/SSR environments.
-      await import("../factory.ts?withoutIndexedDB");
+      await import("@/client/storage/media/indexeddb/factory.ts?withoutIndexedDB");
       createIndexedDBMediaStoreFactory(account);
     } finally {
       Object.defineProperty(globalThis, "indexedDB", original);

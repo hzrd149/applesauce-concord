@@ -1,30 +1,32 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { EventStore, RumorStore } from "applesauce-core";
-import type { EventTemplate, NostrEvent, Rumor } from "applesauce-core/helpers/event";
+import { EventStore } from "applesauce-core";
+import type { EventTemplate, NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayPool } from "applesauce-relay";
 import { PrivateKeySigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import { EMPTY, firstValueFrom, from, type Observable, Subject } from "rxjs";
-import { controlGroupKey, writerGroupKey } from "../../../helpers/crypto.ts";
-import { decodeWrap } from "../../../helpers/gift-wrap.ts";
-import { deriveChannelKeys } from "../../../helpers/keys.ts";
+import { EMPTY, firstValueFrom, from, type Observable, skip, Subject, timeout } from "rxjs";
+import { controlGroupKey, writerGroupKey } from "@/helpers/crypto.ts";
+import { decodeWrap } from "@/helpers/gift-wrap.ts";
+import { deriveChannelKeys } from "@/helpers/keys.ts";
 import {
   buildWritersAppend,
   foldWritersLedger,
   parseWritersEdition,
   signWriterCertificate,
   type WritersEdition,
-} from "../../../helpers/writers.ts";
-import { giftWrap } from "../../../operations/gift-wrap.ts";
-import type { ChannelKey, JoinMaterial } from "../../../types.ts";
-import { deferred } from "../../__tests__/test-utils.ts";
-import { waitFor } from "../../__tests__/settle.ts";
-import { memoryStorage } from "../../storage/key-value/memory.ts";
-import { type NormalizedConcordStorage, normalizeStorage } from "../../storage/key-value/storage.ts";
-import { buildChannelAccessWraps } from "../access-delivery.ts";
-import { ConcordPrivateChannel } from "../private-channel.ts";
-import type { ChannelChatJudgment, WriterPostingMaterial } from "../writer-chat.ts";
+} from "@/helpers/writers.ts";
+import { giftWrap } from "@/operations/gift-wrap.ts";
+import type { ChannelKey, JoinMaterial } from "@/types.ts";
+import { deferred, testAuthority } from "@/client/__tests__/test-utils.ts";
+import { waitFor } from "@/client/__tests__/settle.ts";
+import type { ConcordEnvelopeDatabaseFactory } from "@/client/storage/envelopes/database.ts";
+import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
+import { buildChannelAccessWraps } from "@/client/channels/access-delivery.ts";
+import { ChannelAccess } from "@/client/channels/channel-access.ts";
+import { ConcordPrivateChannel } from "@/client/channels/private-channel.ts";
+import type { ChannelChatJudgment, WriterPostingMaterial } from "@/helpers/channel-chat.ts";
 
 const CHANNEL = "01".repeat(32);
 const CID = "02".repeat(32);
@@ -43,12 +45,15 @@ function post(content: string, at: number, epoch = 2): EventTemplate {
   };
 }
 
+function timeline(engine: ConcordPrivateChannel) {
+  return firstValueFrom(engine.timeline().pipe(skip(1), timeout(2000)));
+}
+
 async function fixture(options: {
-  provenanceStorage?: NormalizedConcordStorage;
-  cached?: readonly Rumor[];
+  factory?: ConcordEnvelopeDatabaseFactory;
   alternateRead?: { retiredAt?: number };
   takeBackScope?: () => string | undefined;
-  exact?: (ids: string[], candidates: NostrEvent[]) => Observable<NostrEvent>;
+  exact?: (ids: string[], candidates: NostrEvent[]) => Observable<NostrEvent | "EOSE">;
 } = {}) {
   const owner = new PrivateKeySigner(new Uint8Array(32).fill(6));
   const me = new PrivateKeySigner(new Uint8Array(32).fill(7));
@@ -108,30 +113,27 @@ async function fixture(options: {
   const requests: string[][] = [];
   const relayEvents: NostrEvent[] = [];
   const exactReads: string[][] = [];
+  const requested = (
+    filters: { authors?: string[]; until?: number } | Array<{ authors?: string[]; until?: number }>,
+  ) => {
+    const filter = Array.isArray(filters) ? filters[0] : filters;
+    const authors = filter.authors ?? [];
+    requests.push(authors);
+    return relayEvents.filter(({ pubkey, created_at }) =>
+      authors.includes(pubkey) && (filter.until === undefined || filter.until >= created_at)
+    );
+  };
   const pool = {
     relay: () => ({
       url: relays[0],
       sync: () => EMPTY,
-      request: (filters: { authors?: string[]; until?: number } | Array<{ authors?: string[]; until?: number }>) => {
-        const filter = Array.isArray(filters) ? filters[0] : filters;
-        const authors = filter.authors ?? [];
-        requests.push(authors);
-        return from(
-          relayEvents.filter(({ pubkey, created_at }) =>
-            authors.includes(pubkey) && (filter.until === undefined || filter.until >= created_at)
-          ),
-        );
-      },
+      request: (filters: Parameters<typeof requested>[0]) => from(requested(filters)),
+      req: (filters: Parameters<typeof requested>[0]) => from([...requested(filters), "EOSE"]),
     }),
     status$: new Subject(),
     subscription: (_relays: string[], filters: { authors: string[] }[]) => {
       live.push(filters[0].authors);
       return feed;
-    },
-    request: (_relays: string[], { ids, authors }: { ids: string[]; authors: string[] }) => {
-      exactReads.push(ids);
-      const candidates = relayEvents.filter((event) => ids.includes(event.id) && authors.includes(event.pubkey));
-      return options.exact ? options.exact(ids, candidates) : from(candidates);
     },
   } as unknown as RelayPool;
   let judgment: ChannelChatJudgment = {
@@ -150,28 +152,61 @@ async function fixture(options: {
   const deliveries: number[] = [];
   const callbacks: string[] = [];
   const eventStore = new EventStore();
-  const store = new RumorStore();
-  for (const cached of options.cached ?? []) store.add(cached);
-  const engine = new ConcordPrivateChannel({
+  const factory = options.factory ?? createMemoryEnvelopeDatabaseFactory();
+  const database = factory(myKey, CID);
+  const storage = new ConcordEnvelopeStore(database);
+  const partition = await storage.partition(`channel:${CHANNEL}`);
+  let revision = 0;
+  const readCapability: ConcordPrivateChannel["readCapability"] = (source) => engine.readCapability(source);
+  const access = new ChannelAccess({
+    store: storage,
+    viewer: myKey,
+    now: () => policy.nowMs,
+    policy: () => {
+      const scope = options.takeBackScope ? options.takeBackScope() : "settled";
+      return {
+        revision: `${revision}:${scope}`,
+        settled: scope !== undefined,
+        judgment,
+        departures: new Map([[memberKey, judgment.departures(memberKey)]]),
+        acceptsSource: (envelope, source) => {
+          const capability = readCapability(source);
+          return !!capability && envelope.ms < (capability.beforeMs ?? Infinity);
+        },
+      };
+    },
+    readKey: (_envelope, source) => readCapability(source),
+    relayUrls: () => relays,
+    reread: (_relay, { ids = [], authors = [] }) => {
+      exactReads.push(ids);
+      const candidates = relayEvents.filter((event) => ids.includes(event.id) && authors.includes(event.pubkey));
+      return options.exact ? options.exact(ids, candidates) : from([...candidates, "EOSE" as const]);
+    },
+  });
+  const engine: ConcordPrivateChannel = new ConcordPrivateChannel({
     channelKey: channel,
-    material: () => ({ ...material, root_epoch: 1, community_root: "12".repeat(32) }),
-    authorityMaterial: () => material,
+    authority: testAuthority(() => ({
+      material: { ...material, root_epoch: 1, community_root: "12".repeat(32) },
+      authorityMaterial: material,
+      isAuthorized: () => false,
+    })),
     signer: me,
     pubkey: myKey,
     relays,
-    store,
+    partition,
     eventStore,
     pool,
-    isAuthorized: () => false,
+    commitRemoval: () => Promise.resolve(false),
     historySync: "off",
-    onChannelInput: (_info, decoded) => callbacks.push(decoded.rumor.content),
     writerChat: {
       policy: () => ({ ledger: judgment.ledger, judgment }),
-      takeBackScope: options.takeBackScope,
       postingMaterial: () => postingMaterial,
       receiveDelivery: ({ rootEpoch }) => void deliveries.push(rootEpoch),
-      provenanceStorage: options.provenanceStorage,
+      scopedAccess: access,
     },
+  });
+  engine.admission$.subscribe(({ decoded, row }) => {
+    if (!row) callbacks.push(decoded.rumor.content);
   });
   return {
     owner,
@@ -191,22 +226,36 @@ async function fixture(options: {
     requests,
     exactReads,
     relayEvents,
-    store,
+    partition,
     eventStore,
     engine,
     callbacks,
     deliveries,
+    drain: async () => {
+      await engine.drain();
+      await access.drain();
+    },
+    rows: async () => (await partition.envelopes({}, { limit: 20 })).rows,
+    refresh: () => {
+      revision++;
+      engine.refreshWriterChat();
+    },
     setPosting: (key: WriterPostingMaterial) => postingMaterial = key,
     update: (changes: Partial<ChannelChatJudgment>) => {
       judgment = { ...judgment, ...changes };
+      revision++;
       engine.refreshWriterChat();
     },
     close: async () => {
       engine.dispose();
+      access.dispose();
       await engine.drain();
+      await access.drain();
       feed.complete();
       eventStore.dispose();
-      store.dispose();
+      storage.dispose();
+      await storage.drain();
+      await database.close();
     },
   };
 }
@@ -217,11 +266,11 @@ it("private reader backfills the current writer stream without its signing key; 
     f.relayEvents.push(await f.signed(post("current", NOW + 9000)));
     f.relayEvents.push(await f.signed(post("historical", NOW + 1000, 1), f.read.held[0].key));
     await f.engine.start();
-    await f.engine.drain();
+    await f.drain();
     expect(f.live.some((authors) => authors.includes(f.writer.pk))).toBe(true);
     expect(f.requests.some((authors) => authors.includes(f.writer.pk))).toBe(true);
     expect(f.requests.some((authors) => authors.includes(f.read.held[0].key.pk))).toBe(false);
-    expect(f.store.getTimeline([{}]).map(({ content }) => content)).toEqual(["current"]);
+    expect((await timeline(f.engine)).map(({ content }) => content)).toEqual(["current"]);
     expect(f.engine.routeWriterChat(post("can read but can't sign", NOW + 8000))).toBeUndefined();
     f.setPosting({ secret: WRITER, certificate: signWriterCertificate(CID, CHANNEL, 1, f.myKey, CERTIFIER) });
     const routed = f.engine.routeWriterChat(post("can now sign", NOW + 8000))!;
@@ -237,46 +286,47 @@ it("private reader backfills the current writer stream without its signing key; 
   }
 });
 
-it("restart quarantines cached writer rows until the original signed wrap can be reverified and rejudges a later departure", async () => {
-  const storage = normalizeStorage(memoryStorage());
-  const first = await fixture({ provenanceStorage: storage });
+it("restart displays verified durable writer evidence and rejudges a later departure only on exact proof", async () => {
+  const factory = createMemoryEnvelopeDatabaseFactory();
+  let returned: NostrEvent[] = [];
+  const first = await fixture({ factory });
   const signed = await first.signed(post("persistent", NOW + 5000));
-  let cached: Rumor;
+  let cachedId: string;
   try {
     await first.engine.start();
     first.feed.next(signed);
-    await first.engine.drain();
-    cached = first.store.getTimeline([{}])[0];
-    expect(cached.content).toBe("persistent");
+    await first.drain();
+    const [row] = await first.rows();
+    cachedId = row.rumorId;
+    expect(row.rumor.content).toBe("persistent");
+    expect(row.wrap.id).toBe(signed.id);
   } finally {
     await first.close();
   }
-  const reader = await fixture({ provenanceStorage: storage, cached: [cached] });
+  // A completed stream without EOSE does not establish absence.
+  const reader = await fixture({ factory, exact: () => from(returned) });
   try {
-    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
-    expect(reader.store.hasEvent(cached.id)).toBe(true);
     await reader.engine.start();
-    await reader.engine.drain();
-    expect(reader.exactReads).toContainEqual([signed.id]);
-    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
-    expect(reader.store.hasEvent(cached.id)).toBe(true);
-    reader.feed.next({ ...signed, content: signed.content + "A" });
-    await reader.engine.drain();
-    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
-    reader.relayEvents.push(signed);
-    reader.engine.refreshWriterChat();
-    await reader.engine.drain();
-    expect((await firstValueFrom(reader.engine.timeline())).map(({ id }) => id)).toEqual([cached.id]);
-    reader.relayEvents.length = 0;
+    await reader.drain();
+    expect((await timeline(reader.engine)).map(({ id }) => id)).toEqual([cachedId]);
+    expect(reader.exactReads).toEqual([]);
+    returned = [{ ...signed, content: signed.content + "A" }];
     reader.update({ departures: () => [{ from: NOW + 4999 }] });
-    await reader.engine.drain();
-    expect((await firstValueFrom(reader.engine.timeline())).map(({ id }) => id)).toEqual([cached.id]);
-    expect(reader.store.hasEvent(cached.id)).toBe(true);
-    reader.relayEvents.push(signed);
-    reader.engine.refreshWriterChat();
-    await reader.engine.drain();
-    expect(await firstValueFrom(reader.engine.timeline())).toEqual([]);
-    expect(reader.store.hasEvent(cached.id)).toBe(false);
+    await reader.drain();
+    expect(reader.exactReads).toContainEqual([signed.id]);
+    expect((await timeline(reader.engine)).map(({ id }) => id)).toEqual([cachedId]);
+    expect((await reader.rows())[0].projection.disposition).toBe("history");
+    returned = [signed];
+    reader.refresh();
+    await reader.drain();
+    expect(await timeline(reader.engine)).toEqual([]);
+    expect(await reader.rows()).toEqual([]);
+    const obligations = (await reader.partition.takeBack({ limit: 10 })).rows;
+    expect(
+      obligations.some((record) =>
+        record.type === "wrap" && record.wrapId === signed.id && record.outcome === "let-go"
+      ),
+    ).toBe(true);
   } finally {
     await reader.close();
   }
@@ -299,9 +349,9 @@ it("a suspended private take-back cannot remove retained Chat after its Control 
     const wire = await f.signed(post("verified before correction", NOW + 5000));
     await f.engine.start();
     f.feed.next(wire);
-    await f.engine.drain();
-    const cached = f.store.getTimeline([{}])[0];
-    expect(cached?.content).toBe("verified before correction");
+    await f.drain();
+    const [cached] = await f.rows();
+    expect(cached?.rumor.content).toBe("verified before correction");
     f.eventStore.remove(wire.id);
     block = true;
     f.update({ departures: () => [{ from: NOW + 4999 }] });
@@ -310,15 +360,15 @@ it("a suspended private take-back cannot remove retained Chat after its Control 
     await waitFor(() => requested);
 
     scope = undefined; // correction in progress; no take-back can commit
-    f.engine.refreshWriterChat();
+    f.refresh();
     scope = "settled-low";
     f.update({ departures: () => [] });
     block = false;
     f.relayEvents.push(wire);
     relay.next(wire);
-    await f.engine.drain();
-    expect(f.store.hasEvent(cached.id)).toBe(true);
-    expect((await firstValueFrom(f.engine.timeline())).map(({ id }) => id)).toContain(cached.id);
+    await f.drain();
+    expect((await f.rows())[0].projection.disposition).toBe("history");
+    expect((await timeline(f.engine)).map(({ id }) => id)).toContain(cached.rumorId);
   } finally {
     relay.complete();
     await f.close();
@@ -326,33 +376,34 @@ it("a suspended private take-back cannot remove retained Chat after its Control 
 });
 
 it("a persisted alternate exact writer route preserves the same rumor when the other read source retires", async () => {
-  const storage = normalizeStorage(memoryStorage());
-  const first = await fixture({ provenanceStorage: storage, alternateRead: {} });
+  const factory = createMemoryEnvelopeDatabaseFactory();
+  const first = await fixture({ factory, alternateRead: {} });
   const draft = post("multiple authenticated read lanes", NOW + 15_000);
   const alternate = await first.signed(draft, first.read.held[1].key);
   const normal = await first.signed(draft);
-  let cached: Rumor;
+  let cachedId: string;
   try {
     await first.engine.start();
     first.feed.next(alternate);
     first.feed.next(normal);
-    await first.engine.drain();
-    cached = first.store.getTimeline([{}])[0];
+    await first.drain();
+    const [cached] = await timeline(first.engine);
+    cachedId = cached.id;
     expect(cached.content).toBe(draft.content);
+    expect((await first.rows()).flatMap(({ sources }) => sources.map(({ readAddress }) => readAddress))).toEqual(
+      expect.arrayContaining([first.read.current.pk, first.read.held[1].key.pk]),
+    );
   } finally {
     await first.close();
   }
   const reader = await fixture({
-    provenanceStorage: storage,
-    cached: [cached],
+    factory,
     alternateRead: { retiredAt: NOW / 1000 + 5 },
   });
   try {
-    reader.relayEvents.push(alternate, normal);
     await reader.engine.start();
-    await reader.engine.drain();
-    expect((await firstValueFrom(reader.engine.timeline())).map(({ id }) => id)).toEqual([cached.id]);
-    expect(reader.store.getTimeline([{}])).toHaveLength(1);
+    await reader.drain();
+    expect((await timeline(reader.engine)).map(({ id }) => id)).toEqual([cachedId]);
   } finally {
     await reader.close();
   }
@@ -370,8 +421,8 @@ it("private live routing holds unauthorized posts, rejudges departures and follo
     f.feed.next(valid);
     f.feed.next(bad);
     f.feed.next(readAddressPost);
-    await f.engine.drain();
-    expect(f.store.getTimeline([{}]).map(({ content }) => content)).toEqual(["certified"]);
+    await f.drain();
+    expect((await timeline(f.engine)).map(({ content }) => content)).toEqual(["certified"]);
     expect(f.callbacks).toEqual(["certified"]);
     expect(f.engine.knownWriterPosts()).toEqual([{
       author: f.memberKey,
@@ -382,12 +433,13 @@ it("private live routing holds unauthorized posts, rejudges departures and follo
     const stop = await f.append({ at: NOW + 7000, from: NOW + 5000, stop: f.memberKey }, f.base);
     const stopped = foldWritersLedger([f.base, stop], f.policy)!;
     f.update({ ledger: stopped, departures: () => [{ from: NOW + 5000 }] });
-    await f.engine.drain();
-    expect(f.store.getTimeline([{}])).toEqual([]);
+    f.relayEvents.push(valid);
+    await f.drain();
+    expect(await timeline(f.engine)).toEqual([]);
     // A same-epoch rollback cannot reopen the stopped post; the original route is still attached to the hold.
     f.feed.next(valid);
-    await f.engine.drain();
-    expect(f.store.getTimeline([{}])).toEqual([]);
+    await f.drain();
+    expect(await timeline(f.engine)).toEqual([]);
     const delivery = {
       plane: { root: hexToBytes(ROOT), rootEpoch: 0, channelId: CHANNEL },
       material: { kind: "read" as const, secret: hexToBytes("09".repeat(32)) },
@@ -402,7 +454,7 @@ it("private live routing holds unauthorized posts, rejudges departures and follo
     }, f.owner);
     f.feed.next(fork);
     f.feed.next(accepted);
-    await f.engine.drain();
+    await f.drain();
     expect(f.deliveries).toEqual([0]);
   } finally {
     await f.close();

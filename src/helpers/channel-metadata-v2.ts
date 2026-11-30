@@ -1,7 +1,6 @@
-import { schnorr } from "@noble/curves/secp256k1.js";
+import { nip44, schnorr } from "./crypto-provider.ts";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { base64 } from "@scure/base";
-import { nip44 } from "applesauce-core/helpers/encryption";
 import { assertByteCap, assertEnvelopeCap, ENVELOPE_MAX_BYTES, NAME_MAX_BYTES, utf8ByteLength } from "./caps.ts";
 import { groupKey } from "./crypto.ts";
 import type { EditionWire } from "./edition-wire.ts";
@@ -83,6 +82,21 @@ function readObject(content: string): Record<string, unknown> | undefined {
   }
 }
 
+/** CORD-03 §2: a Channel `topic` is a non-empty string of at most 1024 bytes; anything else reads as absent. */
+export function isChannelTopic(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && utf8ByteLength(value) <= 1024;
+}
+
+/** CORD-03 §2: a Channel or Category `position` is a CORD-04 §3 rank key; anything else reads as absent. */
+export function isChannelPosition(value: unknown): value is string {
+  return typeof value === "string" && RANK.test(value) && !value.endsWith("0");
+}
+
+/** CORD-03 §2: a Channel `category` names a Category by 32 bytes of hex; anything else reads as absent. */
+export function isCategoryId(value: unknown): value is string {
+  return typeof value === "string" && HEX32.test(value);
+}
+
 function id(value: unknown): string | undefined {
   return typeof value === "string" && HEX32.test(value) ? value.toLowerCase() : undefined;
 }
@@ -112,8 +126,8 @@ function readDetails(fields: Record<string, unknown>, sealed: boolean): ChannelM
   if (custom !== undefined && customObject === undefined) return;
   return {
     name: truncateName(name),
-    topic: typeof topic === "string" && topic.length > 0 && utf8ByteLength(topic) <= 1024 ? topic : undefined,
-    position: typeof position === "string" && RANK.test(position) && !position.endsWith("0") ? position : undefined,
+    topic: isChannelTopic(topic) ? topic : undefined,
+    position: isChannelPosition(position) ? position : undefined,
     category: id(category),
     view: view === "voice" || view === "forum" ? view : view === undefined && voice ? "voice" : "chat",
     custom: customObject,

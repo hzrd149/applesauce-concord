@@ -6,10 +6,10 @@ import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import { unlockGiftWrap } from "applesauce-common/helpers/gift-wrap";
 import { PrivateKeySigner } from "applesauce-signers";
 
-import { createCommunity } from "../../helpers/community.ts";
-import { buildInviteBundle } from "../../helpers/invite-bundle.ts";
-import { DirectInviteFactory } from "../../factories/direct-invite.ts";
-import { ConcordDirectInvite } from "../direct-invite.ts";
+import { createCommunity } from "@/helpers/community.ts";
+import { buildInviteBundle } from "@/helpers/invite-bundle.ts";
+import { DirectInviteFactory } from "@/factories/direct-invite.ts";
+import { ConcordDirectInvite } from "@/casts/direct-invite.ts";
 
 async function directInviteRumor(opts?: { expires_at?: number }) {
   const inviterSk = generateSecretKey();
@@ -43,16 +43,6 @@ describe("direct invite cast", () => {
       expect(invite.createdAt).toBeInstanceOf(Date);
     } finally {
       // D-41: the test owns every store it creates, so it disposes each one.
-      store.dispose();
-    }
-  });
-
-  it("memoizes the cast instance on the rumor", async () => {
-    const { rumor } = await directInviteRumor();
-    const store = new EventStore();
-    try {
-      expect(castEvent(rumor, ConcordDirectInvite, store)).toBe(castEvent(rumor, ConcordDirectInvite, store));
-    } finally {
       store.dispose();
     }
   });

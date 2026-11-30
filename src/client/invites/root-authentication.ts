@@ -99,7 +99,9 @@ export async function authenticateCommunityRoot(
     .flatMap((event) => decodeReceivedWrap(event, info) ?? []);
   const anchored = createGenesisAnchorTracker(material);
   if (local.reduce((found, event) => anchored(event) || found, false)) return local;
-  const signers = new StreamSigners();
+  const signers = new StreamSigners({
+    logger: ctx.logger.extend("community").extend(material.community_id).extend("auth"),
+  });
   let batch;
   try {
     batch = await syncAuthorBatch(
@@ -107,17 +109,14 @@ export async function authenticateCommunityRoot(
         pool: ctx.pool,
         signers,
         eventStore: ctx.eventStore,
-        signer: ctx.signer,
-        self: ctx.self,
         relays: ctx.relays,
-        route: () => {},
-        onAuthRequired: signers.onAuthRequired,
         logger: ctx.logger,
         decodeLogger: ctx.logger,
+        // A join's root authentication is not cancelled; the read ends on completion or the first anchor.
+        signal: new AbortController().signal,
       },
       [keys.control.pk],
       new Map([[keys.control.pk, info]]),
-      undefined,
       undefined,
       // An anchor never reverts, so the first one settles the join without waiting on slower relays.
       {

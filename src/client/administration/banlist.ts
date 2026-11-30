@@ -26,9 +26,9 @@ import { editionAdditions, type EditionRef } from "../../helpers/edition-lineage
 import { refoundAuthority } from "../../helpers/permissions.ts";
 import { type CommunityState, type DecodedEvent, PERM, VSK } from "../../types.ts";
 import { offsetEditionVersion } from "../../helpers/edition-version.ts";
-import type { EditionGuard, EditionHead } from "./admin.ts";
+import type { EditionGuard, EditionHead } from "./edition-writer.ts";
 import { BanlistReHealError } from "./banlist-reheal.ts";
-import type { ConcordDiagnostic } from "../runtime/diagnostics.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
 import type { RefoundingResult } from "./refounding.ts";
 
 /** The required-acknowledgment stage label of a Banlist publication (`RequiredPublishError.stage`). */
@@ -152,22 +152,30 @@ export interface BanMembersResult {
   refounding?: RefoundingResult;
 }
 
-/** What the writer needs from its community; wired by the internal Banlist facade. */
-export interface BanlistWriterHost {
-  /** The logged-in user's pubkey. */
-  self: string;
-  /** The community's current folded state, read fresh at each use. */
-  state(): CommunityState;
-  /** The current root epoch; a change means a Refounding was adopted. */
-  epoch(): number;
-  /** The community clock in milliseconds, which the rate window is measured on. */
-  now(): number;
-  /** The retained Control history. */
+/** Root-scoped Control history and proof of exact current-source admission. */
+export interface BanlistControlEvidence {
+  /** The retained Control history of the accepted lineage. */
   retained(): Iterable<DecodedEvent>;
   /** Whether a retained record sits at the current epoch's Control address. */
   current(record: DecodedEvent): boolean;
-  /** Typed background diagnostics sink. */
-  diagnostics: { report(diagnostic: ConcordDiagnostic): void };
+}
+
+/** What the Banlist writer and its re-healer both read of their community. */
+export interface BanlistContext {
+  /** The logged-in user's pubkey. */
+  readonly self: string;
+  /** The community's current folded state, read fresh at each use; emits on every projection revision. */
+  readonly state: ValueStream<CommunityState>;
+  /** The current root epoch; a change means a Refounding was adopted. */
+  epoch(): number;
+  /** The accepted Control lineage's retained history. */
+  readonly evidence: BanlistControlEvidence;
+}
+
+/** What the writer alone needs from its community; wired by the internal Banlist facade. */
+export interface BanlistWriterHost {
+  /** The community clock in milliseconds, which the rate window is measured on. */
+  now(): number;
   /** The selected verified head of a Control entity. */
   latestEdition(eid: string): Promise<EditionHead | undefined>;
   /** Publish the next edition of an entity, waiting for a relay acknowledgment under the stage label `required`. */
@@ -215,6 +223,7 @@ interface QueueSlot {
  * Nothing is persisted.
  */
 export class BanlistWriter {
+  private readonly context: BanlistContext;
   private readonly host: BanlistWriterHost;
   private tail: Promise<void> = Promise.resolve();
   private queued = 0;
@@ -229,8 +238,12 @@ export class BanlistWriter {
    */
   readonly intents$: Observable<number> = this.revision.asObservable();
 
-  /** @param host What the writer reads and writes through. */
-  constructor(host: BanlistWriterHost) {
+  /**
+   * @param context What the writer shares with the re-healer: identity, state, epoch and Control evidence.
+   * @param host What the writer alone writes through.
+   */
+  constructor(context: BanlistContext, host: BanlistWriterHost) {
+    this.context = context;
     this.host = host;
   }
 
@@ -250,9 +263,10 @@ export class BanlistWriter {
     const seq = ++this.seq;
     return await this.enqueue(async (slot) => {
       const host = this.host;
+      const context = this.context;
       const epoch = this.epoch();
-      if (host.state().dissolved) throw new Error("community dissolved");
-      const failures = [...invalid, ...banTargetFailures(host.state(), host.self, targets)];
+      if (context.state.value.dissolved) throw new Error("community dissolved");
+      const failures = [...invalid, ...banTargetFailures(context.state.value, context.self, targets)];
       if (failures.length) throw new BanMembersError(failures);
       if (options.refound) {
         host.assertRefoundReady();
@@ -271,17 +285,17 @@ export class BanlistWriter {
       const edition = await this.commit(slot, (base) =>
         this.planned(planBanlistWrite({
           base,
-          owner: host.state().material.owner,
+          owner: context.state.value.material.owner,
           add: targets,
           canVouch: this.vouch(),
         })));
       // A later unban of a target, recorded at its call, outranks this ban by `seq` and is kept (D-12).
       for (const target of targets) this.record(target, "ban", seq, edition, epoch);
       for (const target of targets) {
-        if (host.state().grants.get(target)?.length) await host.stripRoles(target);
+        if (context.state.value.grants.get(target)?.length) await host.stripRoles(target);
       }
       if (!options.refound) return { banned: targets };
-      const keep = [...host.state().members].filter((member) => !targets.includes(member));
+      const keep = [...context.state.value.members].filter((member) => !targets.includes(member));
       return { banned: targets, refounding: await host.refound({ keep, exclude: targets }) };
     });
   }
@@ -299,8 +313,8 @@ export class BanlistWriter {
    * the same way without rank over it. A member not banned at all needs no edition, unless this client's newest own
    * Banlist edition at the current epoch still adds the member, in which case the head content is republished unchanged
    * so a restart cannot revive the ban. When that republish would carry a ban this account cannot vouch for (D-19),
-   * nothing is published, the call still resolves, and a `BanlistReHealError` (`unban-not-durable`) on `diagnostics$`
-   * reports that a restart may re-apply the ban.
+   * nothing is published and the call rejects with `BanlistReHealError` (`unban-not-durable`), while this session's
+   * suppression of re-healing remains in place.
    */
   async unban(member: string): Promise<void> {
     if (typeof member !== "string" || !isHexKey(member)) {
@@ -311,23 +325,23 @@ export class BanlistWriter {
     // An unban intent only ever suppresses heals, so recording it first is always safe (D-12).
     this.record(key, "unban", seq, undefined);
     await this.enqueue(async (slot) => {
-      const host = this.host;
+      const context = this.context;
       const epoch = this.epoch();
-      if (host.state().dissolved) throw new Error("community dissolved");
-      if (!refoundAuthority(host.state(), PERM.BAN)(host.self)) {
+      if (context.state.value.dissolved) throw new Error("community dissolved");
+      if (!refoundAuthority(context.state.value, PERM.BAN)(context.self)) {
         throw new Error("missing current permission or verified authority");
       }
-      const edition = await this.commit(slot, (base, eid, headHash) => {
+      const edition = await this.commit(slot, (base, eid) => {
         const inHead = base.some((entry) => entry.toLowerCase() === key);
         // An honored ban missing from the base was carried forward under a rank this client does not outrank.
-        if (!inHead && host.state().banlist.has(key)) {
+        if (!inHead && context.state.value.banlist.has(key)) {
           return this.planned({ kind: "blocked", members: [key], reason: "not-outranked" });
         }
         const force = !inHead && this.stillListed(key, eid);
         if (!inHead && !force) return { kind: "unchanged" };
         const plan = planBanlistWrite({
           base,
-          owner: host.state().material.owner,
+          owner: context.state.value.material.owner,
           remove: [key],
           canVouch: this.vouch(),
           force,
@@ -335,9 +349,7 @@ export class BanlistWriter {
         if (force && plan.kind === "blocked") {
           // The member is not banned, so there is nothing to lift; the unban intent recorded at the call keeps this
           // session from re-healing it (D-12), and only a restart could still revive it (D-21).
-          const error = new BanlistReHealError("unban-not-durable", [key]);
-          host.diagnostics.report({ stage: "banlist-reheal", key: headHash ?? eid, error });
-          return { kind: "unchanged" };
+          throw new BanlistReHealError("unban-not-durable", [key]);
         }
         return this.planned(plan);
       });
@@ -404,14 +416,15 @@ export class BanlistWriter {
   ): Promise<void> {
     await this.enqueue(async (slot) => {
       const host = this.host;
+      const context = this.context;
       const epoch = this.epoch();
       guard();
-      if (host.state().dissolved) throw new Error("community dissolved");
-      const eid = banlistLocator(hexToBytes(host.state().material.community_id));
+      if (context.state.value.dissolved) throw new Error("community dissolved");
+      const eid = banlistLocator(hexToBytes(context.state.value.material.community_id));
       const head = await host.latestEdition(eid);
       guard();
       if (head?.hash !== expectedHead) throw new HeadMoved();
-      const owner = host.state().material.owner.toLowerCase();
+      const owner = context.state.value.material.owner.toLowerCase();
       const next = new Set(content.map((entry) => entry.toLowerCase()));
       const omitted = (parseBanlist(head.content) ?? []).filter((entry) =>
         entry.toLowerCase() !== owner && !next.has(entry.toLowerCase())
@@ -438,7 +451,7 @@ export class BanlistWriter {
           version,
           prevHash: head.hash,
           content: text,
-          signer: host.state().everyone ? host.self : undefined,
+          signer: context.state.value.everyone ? context.self : undefined,
         }),
         prevHash: head.hash,
       };
@@ -456,10 +469,12 @@ export class BanlistWriter {
 
   /** The lowercased members this client's newest own Banlist edition at the current epoch adds (D-15, D-21). */
   private ownAdditions(eid: string): Set<string> {
-    const newest = newestOwnBanlistEdition(this.host.retained(), eid, this.host.self);
-    if (!newest || !this.host.current(newest)) return new Set();
+    const newest = newestOwnBanlistEdition(this.context.evidence.retained(), eid, this.context.self);
+    if (!newest || !this.context.evidence.current(newest)) return new Set();
     return new Set(
-      editionAdditions(newest, this.host.retained(), parseBanlist).added.map((entry) => entry.toLowerCase()),
+      editionAdditions(newest, this.context.evidence.retained(), parseBanlist).added.map((entry) =>
+        entry.toLowerCase()
+      ),
     );
   }
 
@@ -469,7 +484,7 @@ export class BanlistWriter {
    */
   private evictable(keep: string): string | undefined {
     for (const [member, intent] of this.ledger) if (member !== keep && intent.action === "ban") return member;
-    const eid = banlistLocator(hexToBytes(this.host.state().material.community_id));
+    const eid = banlistLocator(hexToBytes(this.context.state.value.material.community_id));
     const guarded = this.ownAdditions(eid);
     for (const member of this.ledger.keys()) if (member !== keep && !guarded.has(member)) return member;
     return undefined;
@@ -491,13 +506,13 @@ export class BanlistWriter {
 
   /** The community's current root epoch; a change means a Refounding was adopted. */
   private epoch(): number {
-    return this.host.epoch();
+    return this.context.epoch();
   }
 
   /** The strict-rank check behind every entry: whether this account can make a ban of `member` effective. */
   private vouch(): (member: string) => boolean {
-    const state = this.host.state();
-    return (member) => refoundAuthority(state, PERM.BAN, member)(this.host.self);
+    const state = this.context.state.value;
+    return (member) => refoundAuthority(state, PERM.BAN, member)(this.context.self);
   }
 
   /** Turn a blocked plan into its typed error; pass every other plan through. */
@@ -516,12 +531,18 @@ export class BanlistWriter {
     planFor: (base: string[], eid: string, headHash: string | undefined) => BanlistWritePlan,
   ): Promise<EditionRef | undefined> {
     const host = this.host;
-    const eid = banlistLocator(hexToBytes(host.state().material.community_id));
+    const context = this.context;
+    const eid = banlistLocator(hexToBytes(context.state.value.material.community_id));
     for (let attempt = 0; attempt < 2; attempt++) {
       const head = await host.latestEdition(eid);
       // The fold carries forward entries the head's author could not act on, so plan from those too (CORD-04 §1).
       const listed = parseBanlist(head?.content ?? "[]") ?? [];
-      const base = withCarriedEntries(listed, host.state().banlist, host.state().material.owner, this.vouch());
+      const base = withCarriedEntries(
+        listed,
+        context.state.value.banlist,
+        context.state.value.material.owner,
+        this.vouch(),
+      );
       const plan = planFor(base, eid, head?.hash);
       if (plan.kind !== "write") return undefined;
       const content = JSON.stringify(plan.content);
@@ -546,7 +567,7 @@ export class BanlistWriter {
           version,
           prevHash: head?.hash,
           content,
-          signer: host.state().everyone ? host.self : undefined,
+          signer: context.state.value.everyone ? context.self : undefined,
         }),
         prevHash: head?.hash,
       };

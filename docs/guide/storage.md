@@ -7,7 +7,7 @@ each one holds, what to protect, and how to write your own.
 const client = new ConcordClient({
   signer,
   storage, // key/value store: membership mirror and recovery records
-  databaseFactory, // per-plane databases for decrypted messages
+  envelopeDatabaseFactory, // account- and community-scoped history
   uploader, // encrypts and uploads attachments and community images
 });
 ```
@@ -16,7 +16,11 @@ All three are optional:
 
 - `storage` defaults to `KeyValue.defaultStorage()`: `localStorage` when it exists, otherwise memory. In a browser that
   means **plaintext `localStorage`**, so pass your own (see [Encrypt at rest](#encrypt-at-rest)).
-- `databaseFactory` defaults to in-memory stores, so history is synced again from relays after every reload.
+- `envelopeDatabaseFactory` defaults to memory, so history is fetched again after a reload.
+- With a durable envelope database, NIP-77 synchronization reuses retained outer gift-wrap IDs and timestamps across
+  relays and restarts, even when the previous sync stopped halfway through an epoch.
+- Durable envelope databases also retain historical synchronization timestamps and outcomes through the existing
+  partition checkpoints; no adapter changes are needed, and erasing a partition erases its history receipts.
 - `uploader` defaults to none, so sending files and setting community images throw.
 
 `ConcordCommunity` accepts the same three options; the client passes its own to every community it runs.
@@ -25,10 +29,21 @@ Each kind of storage has its own namespace, exported from `@applesauce/concord` 
 holding its interface and the prebuilt stores:
 
 - `KeyValue`: `ConcordStorage`, `memoryStorage()`, `defaultStorage()` and `normalizeStorage()`.
-- `Databases`: `ConcordDatabaseFactory`, `createIndexedDBDatabaseFactory()` and `createChannelInputStorage()`.
+- `Envelopes`: the envelope database interface, memory, IndexedDB and SQLite factories, and scoped storage handles.
 - `Drafts`: `ConcordDraftStore` and the memory, key/value, IndexedDB and SQLite draft stores (see
   [Drafts](./messaging#drafts)).
-- `Media`: `ConcordUploader`.
+- `Media`: `ConcordUploader`, the memory and IndexedDB media store factories, and `createFetchMediaTransport()`.
+
+### Reconciliation inventory
+
+The inventory is a filtered view of retained envelopes, not another persisted cache. Built-in databases use their
+existing indexes, so upgrading requires no schema migration or backfill. Deleting an envelope also removes it from the
+inventory. Control evidence is replayed locally before its IDs suppress relay downloads; channel messages stay in scoped
+storage.
+
+Custom `ConcordEnvelopeDatabase` implementations must implement `inventory()` against the outer wrapper fields, applying
+the requested NIP-01 filter and storage scope with revision-pinned pagination. `createEnvelopeDatabase()` supplies this
+behavior for custom backends. Full API details live in the JSR documentation.
 
 ## Remembering list decryptions
 
@@ -44,6 +59,23 @@ decryption. Direct Invites retain their separate `giftWrapReceiverOptions.decryp
 
 Restoring the membership mirror does not itself mark `communityListDirty$` true; the client compares it with the
 decrypted remote list to identify unpublished changes.
+
+## Caching plane keys
+
+Every plane address and its encryption key is derived from a community root with secp256k1 math, which is the most
+expensive thing the library does. Derived keys are kept in a process-wide cache (32,768 keys by default) that every
+community and client shares. Public channels share the community root but each channel and root epoch uses a separate
+derived key, so size the cache for the channels and epochs held across all communities. Apps can swap it from
+`@applesauce/concord/helpers`:
+
+```ts
+setGroupKeyCache(createGroupKeyCache(65_536)); // larger in-memory cache
+setGroupKeyCache(myPersistentCache); // { get, set, clear }: preload entries, write behind
+setGroupKeyCache(null); // derive every time
+setGroupKeyDeriver(wasmGroupKey); // bring your own secp256k1; must match deriveGroupKeyDefault
+```
+
+Cached entries include plane secret keys, so a persistent cache needs the same protection as the Community List cache.
 
 ## Key/value storage
 
@@ -102,7 +134,8 @@ Good to know:
 - Writes must be durable once the promise resolves, and values must round-trip unchanged. The client saves new keys
   before it starts using them.
 - A failing store means no offline start rather than a crash, but a key change that cannot be saved is not adopted.
-- On logout, remove that user's `concord:` keys. With the IndexedDB factory, also call `databaseFactory.deleteAll()`.
+- Disposing the client keeps durable data. Use `client.leave()` to erase a membership through the cleanup coordinator;
+  if your app also clears storage at logout, do so only for that account after its active engines have stopped.
 
 ### What is sensitive
 
@@ -146,124 +179,136 @@ const storage = encryptedStorage(KeyValue.defaultStorage(), atRestKey);
 
 ## Message databases
 
-Each community keeps one rumor store per plane: the control plane, the guestbook, public channels together, and each
-private channel on its own. `databaseFactory(communityId, planeKey)` is called the first time a plane is needed. Return
-a database to persist that plane, or `undefined` to keep it in memory.
-
-Keep the full `planeKey` when naming a database: after the first community rotation each Control pair has its own cache.
-On upgrade, Concord can re-fetch Control for a rotated community rather than reuse unscoped cache rows.
-
-When you set a persistent `databaseFactory` on `ConcordClient` or `ConcordCommunity`, pair it with account-scoped
-key/value `storage` that lasts as long as the database. Concord uses it to remember the verified stream behind each
-cached message and apply its retirement cutoff after restart. The default in-memory fallback cannot preserve that
-information across restarts; a failed write, including a browser storage quota error, fails intake of that message.
-
-### Browser IndexedDB
-
-The built-in factory persists every plane in IndexedDB, with a separate database per account, community and plane:
+Each envelope database belongs to one account and community. It stores authenticated wraps and signed evidence alongside
+decrypted messages and their indexes. The built-in persistent adapters do not encrypt stored data; protect it like other
+private app data. Use community and channel APIs for message reads so visibility and expiry rules are applied.
 
 ```ts
-import { ConcordClient, Databases } from "@applesauce/concord/client";
+import { ConcordClient, Envelopes } from "@applesauce/concord/client";
 
-const databaseFactory = Databases.createIndexedDBDatabaseFactory(await signer.getPublicKey());
-const client = new ConcordClient({ signer, storage: durableAccountStorage, databaseFactory });
-await client.start();
-
-// at account teardown: release the client first, then the connections
-client.dispose();
-await databaseFactory.close(); // or `deleteAll()` at logout to also erase this account's databases
-```
-
-Pass `{ prefix: "my-app:concord" }` to keep apps on the same origin apart. `close()` keeps the data; the factory also
-supports `await using`. The data is plaintext on the device. The factory implements `drop()`, so leaving a community
-erases its databases (see [When history is deleted](#when-history-is-deleted)).
-
-### A custom factory
-
-Return any applesauce-core `IAsyncEventDatabase` for the planes you want to keep:
-
-```ts
-const databaseFactory = (communityId, planeKey) => {
-  // keep chat; the small protocol planes re-sync quickly
-  if (planeKey === "channels" || planeKey.startsWith("channel:")) {
-    return openRumorDatabase(`concord/${accountPubkey}/${communityId}/${planeKey}`);
-  }
-  return undefined;
-};
-```
-
-Good to know:
-
-- The factory must return synchronously. Open connections first, or return an adapter that waits for them internally.
-- Keep every adapter isolated by account, community and plane.
-- Your app owns the connections. Disposing a community releases its stores but never closes or erases a database.
-- Stored rumors are decrypted messages, including the keys of attached files. Treat the database as sensitive.
-- Only decrypted and verified rumors reach a database, never raw relay data.
-- Set size limits or general cache eviction in your database; Concord enforces message expiry and known stream
-  retirement cutoffs.
-
-### Standalone private channels
-
-If you construct `ConcordPrivateChannel` directly, don't pass a bare `AsyncRumorStore`. Create the store and its
-retention owner together using the channel key you've already accepted, so the factory can apply its known cutoffs
-before you read the store. Persist updated keys in `onKeyChange` and restore them with the same account, community,
-channel, database and key/value storage on restart. Use one handle per channel for that account and community, and omit
-`database` for an in-memory store.
-
-```ts
-import { ConcordPrivateChannel, Databases } from "@applesauce/concord/client";
-
-const input = Databases.createChannelInputStorage({ pubkey, communityId, channelKey, storage, database });
-const channel = new ConcordPrivateChannel({
-  ...channelOptions,
-  channelKey,
-  store: input.store,
-  retention: input.retention,
-  onKeyChange: saveChannelKey,
+const client = new ConcordClient({
+  signer,
+  storage: durableAccountStorage,
+  envelopeDatabaseFactory: Envelopes.createIndexedDBEnvelopeDatabaseFactory(),
 });
-await channel.start();
-
-// Teardown: stop the engine before releasing or deleting its store.
-channel.dispose();
-await channel.drain();
-await input.dispose(); // keeps saved data
-// To erase it instead: await input.drop(deleteChannelDatabase);
 ```
 
-The handle drains its own writes but does not close your database connection.
-
-### When history is deleted
-
-Give the factory an optional `drop(communityId, planeKey?)` method to let Concord erase history it no longer needs. A
-plain function without `drop` keeps everything.
+Pair a persistent envelope database with durable account-scoped `storage` so keys and cleanup records survive with it.
+On the web, pass a stable `{ prefix: "my-app:concord" }` to give the IndexedDB databases an app namespace. Prefixes do
+not isolate mutually untrusted same-origin code.
 
 ```ts
-const databaseFactory = Object.assign(
-  (communityId: string, planeKey: string) => openRumorDatabase(name(communityId, planeKey)),
-  {
-    // no planeKey: erase every plane of the community
-    drop: (communityId: string, planeKey?: string) => deleteRumorDatabases(communityId, planeKey),
-  },
+const envelopeDatabaseFactory = Envelopes.createSqliteEnvelopeDatabaseFactory(
+  (account, community) => openDedicatedConnection(account, community),
 );
 ```
 
-Concord calls `drop` after it has disposed the affected stores:
+With SQLite, supply a dedicated connection and close it after the adapter has closed. With memory, reuse one
+`createMemoryEnvelopeDatabaseFactory()` instance to share data across opens in the same process.
 
-- **Leaving a community** with `client.leave()` or `community.leave()` drops every plane of that community and removes
-  its saved Dissolution and pending Refounding keys. The leave still resolves if cleanup fails.
-- **Being removed by a Refounding** does the same, in the background.
-- **A guestbook epoch** whose root is no longer held is dropped as `guestbook@<epoch>`.
-- **Leaving a private channel**, losing access, deleting it, or making it public erases its private rumor and media
-  partitions; an ordinary rekey that preserves access keeps cached history.
-- **A dissolved community** keeps everything; its history stays readable.
+Each factory, and `createEnvelopeDatabase`, also takes a `retention` option to change how many not-yet-visible messages
+are held per community, channel and author, for example `{ retention: { authorMaxCount: 20 } }`; omitted caps keep
+`Envelopes.DEFAULT_RETENTION_POLICY`.
 
-A later request for a dropped plane must return an empty database, so rejoining starts fresh. Failures are reported on
-`diagnostics$` with stage `storage-cleanup`. Call `client.retryStorageCleanup()` (or the standalone community
-equivalent) to retry failed deletions, even after disposal; affected partitions stay closed until cleanup succeeds.
-Custom rumor factories must implement `drop` for durable history erasure.
+### Custom storage engines
 
-Reopening a community waits for its removal cleanup to finish; a custom `drop` must settle without awaiting a rejoin of
-that same community.
+To store messages somewhere else, implement a `Backend`: a handful of indexed tables (`Envelopes.envelopeTableSchema`)
+with atomic, serialized transactions that can get, put, delete and scan by key prefix in `compareKey` order. Then let
+`createEnvelopeDatabase` build the database on top of it; generations, fencing, retention and paging all stay in the
+library.
+
+```ts
+const envelopeDatabaseFactory = (account, community) =>
+  Envelopes.createEnvelopeDatabase(openMyBackend(account, community), {
+    accountPubkey: account,
+    communityId: community,
+  });
+```
+
+Open every handle for the same account and community on the same data, publish `notify()`ed changes to all of their
+`changes$`, and pass `{ volatile: true }` when the data does not survive a restart. `ConcordEnvelopeDatabase` is the
+interface the library implements; type against it, but don't implement it yourself. Treat rows as opaque values
+addressed only through the schema's key paths; a new `ENVELOPE_SCHEMA_VERSION` is a breaking change for custom backends.
+
+### Standalone private channels
+
+Give a standalone `ConcordPrivateChannel` a scoped handle from your own store. The handle limits the engine to one
+partition of one account and community, and stops working when that generation closes. Pass the community material and
+rotation permissions as one `authority` value stream (a `BehaviorSubject` works) and push a new snapshot whenever they
+change. In `commitKeyChange`, persist the new key, recheck the guards, then install it; only install a removal once your
+durable cleanup intent and material update have been accepted. Subscribe to `admission$` to see messages as they become
+stored history.
+
+For standalone channels, `bans` controls visibility and which new messages are kept. If you supply it, use `settledBans`
+to confirm when pending history can become visible and when already held messages from banned authors can be erased.
+Emit `undefined` while the policy is unsettled and an empty set when it is settled with no bans.
+
+```ts
+import { BehaviorSubject } from "rxjs";
+import { ConcordPrivateChannel, Envelopes } from "@applesauce/concord/client";
+
+const database = envelopeDatabaseFactory(pubkey, communityId);
+const store = new Envelopes.ConcordEnvelopeStore(database);
+const authority = new BehaviorSubject({ material, isAuthorized: (rotator: string) => rotator === owner });
+const channel = new ConcordPrivateChannel({
+  ...channelOptions,
+  authority,
+  channelKey,
+  partition: await store.partition(`channel:${channelKey.id}`),
+  commitKeyChange: async (key, guards) => {
+    await saveChannelKey(key);
+    if (!guards.validate()) return false;
+    guards.install();
+    return true;
+  },
+});
+await channel.start();
+
+channel.dispose();
+await channel.drain();
+// When all users of the store are done:
+store.dispose();
+await store.drain();
+await database.close();
+```
+
+Envelope storage queues local work with limited execution concurrency and priority for authority work. Download bursts
+do not hit a default queue-count, aggregate-byte, or operation-time limit; sync batches wait for persistence before
+requesting the next batch. Applications can still opt into hard admission limits or operation deadlines through store
+options.
+
+To read a store directly, subscribe to `partition.view$(filters, { mode: "window", limit, maxRows, maxBytes })` (the
+newest `limit` rumors) or `{ mode: "resident", maxRows, maxBytes }`: it emits bounded rows together with their
+`hydration`, and only `hydration.status === "ready"` means the rows are complete. A `provisional` view with `covers` is
+reconciling cached history and still holds every row of that earlier complete read.
+
+Covered views incorporate committed insertions and relay observations directly in memory; successful writes and
+unchanged duplicates do not require a confirmation scan. Evidence views also merge arrivals while hydrating older cached
+rows. Persistence acknowledgment is separate from hydration coverage and protocol authority.
+
+Channel timelines ignore writes known to affect only other channels, even when they share a public-history partition.
+Relay-observation updates do not reload timelines or replay membership activity; visibility changes still refresh the
+affected projections.
+
+History-preserving updates keep activity-derived members visible while membership activity reconciles. Actual source
+restrictions and removals still invalidate affected membership evidence immediately.
+
+Channel readiness updates reuse resident content rather than restarting timeline reads. Membership readiness alone does
+not restart channel visibility work; changed membership and access evidence still do.
+
+### When history is deleted
+
+- Leaving a community or being removed by a Refounding erases its managed history, media and recovery records.
+- Leaving or losing access to a private channel erases its private history and media, not the channel's public-era
+  history. Making the channel public keeps private-era history readable to existing holders, not new members.
+- Dissolution preserves held history. A deletion in Control is not itself proof that the reader lost private access.
+
+Cleanup is recorded before erasure and resumes on account startup even if the community is no longer open.
+`client.retryStorageCleanup()` retries failed work. Rejoining waits for cleanup to finish and gets a fresh generation;
+an old channel handle cannot write into it.
+
+Observe `client.cleanupStatus$` for current fenced scopes, including removed communities; a completed retry can still
+leave failed scopes listed. Live admission failures belong to `community.ingestionStatus$`, not deletion cleanup.
 
 ### Expired messages
 
@@ -271,10 +316,12 @@ that same community.
 and from the cached wraps it can still decrypt. See [Messaging](./messaging) for disappearing messages and scheduled
 purges.
 
+`community.expirationStatus$` tracks the current sweep separately from sync; an explicit purge rejects if any partition
+fails, and a later successful full sweep clears that failure.
+
 What your app must sweep itself:
 
-- caches outside `databaseFactory` that copy decrypted messages, such as search indexes, notification previews and
-  exports;
+- app caches that copy decrypted messages, such as search indexes, notification previews and exports;
 - the stores of deleted channels;
 - the stores of communities the user left, was removed from or was refounded out of, and of a dissolved community once
   its purge schedule has ended;
@@ -363,8 +410,8 @@ Private partitions are erased with private history on access loss; public-channe
 Public-to-private changes do not erase other channels' shared public history. Rekeys and community refoundings retain
 authorized history. Disposal cancels reads but does not delete durable caches or close injected factories. The app owns
 injected factories: await `close()` to release connections, or `deleteAll()` for account-wide logout erasure, alongside
-rumor/draft/list caches. Coordinate disposal across live browser tabs before deleting; separate databases do not isolate
-mutually untrusted same-origin code.
+envelope/draft/list caches. Coordinate disposal across live browser tabs before deleting; separate databases do not
+isolate mutually untrusted same-origin code.
 
 ## Putting it together
 
@@ -372,7 +419,7 @@ mutually untrusted same-origin code.
 const client = new ConcordClient({
   signer,
   storage: encryptedStorage(KeyValue.defaultStorage(), atRestKey),
-  databaseFactory: Databases.createIndexedDBDatabaseFactory(pubkey),
+  envelopeDatabaseFactory: Envelopes.createIndexedDBEnvelopeDatabaseFactory(),
   uploader: blossomUploader,
   relays: ["wss://relay.example.com"],
 });

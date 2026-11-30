@@ -1,6 +1,6 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { metadataRelays } from "../metadata-relays.ts";
+import { metadataRelays } from "@/client/state/metadata-relays.ts";
 
 describe("metadata relay selection", () => {
   it("caps distinct entries before filtering unsafe URLs", () => {

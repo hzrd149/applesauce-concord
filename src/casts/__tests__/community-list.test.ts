@@ -6,9 +6,9 @@ import { EventStore } from "applesauce-core";
 import "applesauce-common/casts";
 import { castUser } from "applesauce-core/casts";
 
-import "../community-list.ts";
-import type { ConcordCommunityListUser } from "../community-list.ts";
-import { COMMUNITY_LIST_KIND, mergeCommunities } from "../../helpers/community-list.ts";
+import "@/casts/community-list.ts";
+import type { ConcordCommunityListUser } from "@/casts/community-list.ts";
+import { COMMUNITY_LIST_KIND, mergeCommunities } from "@/helpers/community-list.ts";
 import { material } from "./fixtures.ts";
 
 describe("community list cast", () => {

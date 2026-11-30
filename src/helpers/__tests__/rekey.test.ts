@@ -3,12 +3,12 @@ import { expect } from "@std/expect";
 import { bytesToHex, randomBytes } from "@noble/hashes/utils.js";
 import { nip44 } from "applesauce-core/helpers/encryption";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
-import { assertEnvelopeCap } from "../caps.ts";
+import { assertEnvelopeCap } from "@/helpers/caps.ts";
 import { blankEventTemplate } from "applesauce-core/factories";
 
-import type { RumorTemplate } from "../../types.ts";
-import { epochKeyCommitment, grantLocator } from "../crypto.ts";
-import { includeRekeyChunk } from "../../operations/rekey.ts";
+import type { RumorTemplate } from "@/types.ts";
+import { epochKeyCommitment, grantLocator } from "@/helpers/crypto.ts";
+import { includeRekeyChunk } from "@/operations/rekey.ts";
 import {
   buildRekeyRumors,
   checkContinuity,
@@ -21,7 +21,8 @@ import {
   REKEY_RUMOR_MAX_BYTES,
   type RekeyRotation,
   rekeyScopeId,
-} from "../rekey.ts";
+  shouldAdoptRotation,
+} from "@/helpers/rekey.ts";
 import { decoded } from "./test-utils.ts";
 
 describe("rekey codec", () => {
@@ -386,5 +387,16 @@ describe("rekey codec", () => {
     expect(parsed).not.toBeNull();
     expect(parsed!.vac).toBeUndefined();
     expect(template.tags.some((t) => t[0] === "vac")).toBe(false);
+  });
+});
+
+describe("shouldAdoptRotation", () => {
+  it("adopts into an empty latch and afterwards only moves strictly down", () => {
+    const low = new Uint8Array(32).fill(1);
+    const high = new Uint8Array(32).fill(2);
+    expect(shouldAdoptRotation(undefined, high)).toBe(true);
+    expect(shouldAdoptRotation(high, low)).toBe(true);
+    expect(shouldAdoptRotation(low, high)).toBe(false);
+    expect(shouldAdoptRotation(low, new Uint8Array(32).fill(1))).toBe(false);
   });
 });

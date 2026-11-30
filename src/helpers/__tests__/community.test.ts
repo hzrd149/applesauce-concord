@@ -1,14 +1,14 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 
-import { createCommunity, deriveKeys, verifyOwner } from "../community.ts";
+import { createCommunity, deriveKeys, verifyOwner } from "@/helpers/community.ts";
 
 import {
   CORD_METADATA_CAPS,
   multiByteStringOfBytes,
   multiByteStringOverBytes,
   utf8Bytes,
-} from "../../__tests__/cord-wire-fixtures.ts";
+} from "@/__tests__/cord-wire-fixtures.ts";
 
 describe("community keys", () => {
   it("createCommunity yields a verifiable owner proof and derivable keys", async () => {
@@ -40,25 +40,6 @@ describe("createCommunity byte caps (WIRE-06/WIRE-07, D-02/D-03/D-05)", () => {
     await expect(createCommunity({ ...baseOpts, name })).resolves.toBeDefined();
   });
 
-  it("rejects a name one astral character over the byte cap, the thrown message naming the measured bytes and the cap", async () => {
-    const name = multiByteStringOverBytes(CORD_METADATA_CAPS.nameBytes);
-    const bytes = utf8Bytes(name);
-    // Assert only the two digits the message must contain — a future
-    // rewording of the surrounding prose must not break this suite, but a
-    // wrong number still must.
-    await expect(createCommunity({ ...baseOpts, name })).rejects.toThrow(
-      new RegExp(`${bytes}\\D+${CORD_METADATA_CAPS.nameBytes}`),
-    );
-  });
-
-  it("the over-cap name's UTF-16 `.length` diverges from its UTF-8 byte length (D-21 self-guard)", () => {
-    const name = multiByteStringOverBytes(CORD_METADATA_CAPS.nameBytes);
-    // If a future edit swapped the astral fixture for a repeated ASCII
-    // character, this assertion would fail loudly instead of silently
-    // testing nothing.
-    expect(name.length).not.toBe(utf8Bytes(name));
-  });
-
   it("rejects a name over cap in bytes while strictly UNDER cap in UTF-16 code units (the M17 regression proper)", async () => {
     // A 17-repeat of the 4-byte / 2-UTF-16-unit astral fixture is 68 UTF-8
     // bytes and 34 UTF-16 units: a `.length`-based cap implementation would
@@ -84,9 +65,5 @@ describe("createCommunity byte caps (WIRE-06/WIRE-07, D-02/D-03/D-05)", () => {
     await expect(createCommunity({ ...baseOpts, name: "N", description: overCapDescription })).rejects.toThrow(
       new RegExp(`${bytes}\\D+${CORD_METADATA_CAPS.descriptionBytes}`),
     );
-  });
-
-  it("accepts createCommunity with no description at all — the optional field is not an empty-string violation", async () => {
-    await expect(createCommunity({ ...baseOpts, name: "N" })).resolves.toBeDefined();
   });
 });

@@ -1,0 +1,231 @@
+// CORD-06 §3 stored Refoundings that refound() refuses: discardPendingRefounding() removes only a record refound() would
+// refuse (blocked, from another epoch, or prepared against a since-changed state) and keeps one it can still finish;
+// banMembers({ refound: true }) refuses with refounding-blocked in every such case (D-24). A stored Refounding whose
+// other recipients were not given in sorted order still resumes.
+
+import { describe, it } from "@std/testing/bdd";
+import { expect } from "@std/expect";
+import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { PrivateKeySigner } from "applesauce-signers";
+
+import { PERM } from "@/types.ts";
+import { BanMembersError } from "@/client/administration/banlist.ts";
+import { deriveConcordKeys } from "@/helpers/keys.ts";
+import { memoryStorage } from "@/client/storage/key-value/memory.ts";
+import {
+  banlistEditions,
+  disposeAll,
+  joinedHistory,
+  type OwnerEngine,
+  ownerEngine,
+  randomMember,
+  settle,
+} from "@/client/administration/__tests__/banlist-fixtures.ts";
+
+/** Leave a real "prepared" record behind: every relay refuses the root roll, so refound() aborts after saving it. */
+async function strandRefounding(owner: OwnerEngine, keep: string[] = [owner.pubkey]): Promise<void> {
+  owner.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked: test" }]);
+  try {
+    await expect(owner.community.admin.refound({ keep })).rejects.toThrow(/majority/);
+  } finally {
+    owner.net.setPublishOutcome(() => undefined);
+  }
+  expect((await owner.pending.load())?.stage).toBe("prepared");
+}
+
+/** Change the folded Control state the stored preparation was bound to. */
+async function changeControlState(owner: OwnerEngine): Promise<void> {
+  await owner.community.admin.createRole("moved-on", 5, PERM.PIN_MESSAGES);
+  await settle();
+}
+
+describe("discardPendingRefounding (D-24, CORD-06 §3)", () => {
+  it("removes a record prepared against a since-changed state, reports it, and refound() works again", async () => {
+    const owner = await ownerEngine();
+    try {
+      await strandRefounding(owner);
+      const stored = await owner.pending.load();
+      expect(stored?.rotationId).toBeDefined();
+      await changeControlState(owner);
+      await expect(owner.community.admin.refound({ keep: [owner.pubkey] })).rejects.toThrow(
+        /pending operation blocked/,
+      );
+
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(true);
+      expect(await owner.pending.load()).toBeNull();
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
+
+      const epoch = owner.community.material.root_epoch;
+      await owner.community.admin.refound({ keep: [owner.pubkey] });
+      expect(owner.community.material.root_epoch).toBe(epoch + 1);
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+
+  it("removes a record marked blocked, and refound() works again", async () => {
+    const owner = await ownerEngine();
+    try {
+      await strandRefounding(owner);
+      const store = owner.pending;
+      await store.save({ ...(await store.load())!, blocked: "stale-preparation" });
+      await expect(owner.community.admin.refound({ keep: [owner.pubkey] })).rejects.toThrow(
+        /pending operation blocked/,
+      );
+
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(true);
+      expect(await store.load()).toBeNull();
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
+
+      const epoch = owner.community.material.root_epoch;
+      await owner.community.admin.refound({ keep: [owner.pubkey] });
+      expect(owner.community.material.root_epoch).toBe(epoch + 1);
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+
+  it("removes a record left from another epoch, and refound() works again", async () => {
+    const storage = memoryStorage();
+    const owner = await ownerEngine({ storage });
+    try {
+      await strandRefounding(owner);
+      // Set the stranded record aside while two other Refoundings move the community two epochs on, then restore it.
+      const key = owner.pending.key;
+      const ciphertext = await storage.getItem(key);
+      await storage.removeItem(key);
+      await owner.community.admin.refound({ keep: [owner.pubkey] });
+      await owner.community.admin.refound({ keep: [owner.pubkey] });
+      await storage.setItem(key, ciphertext!);
+      await expect(owner.community.admin.refound({ keep: [owner.pubkey] })).rejects.toThrow(/epoch does not match/);
+
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(true);
+      expect(await storage.getItem(key)).toBeNull();
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
+
+      const epoch = owner.community.material.root_epoch;
+      await owner.community.admin.refound({ keep: [owner.pubkey] });
+      expect(owner.community.material.root_epoch).toBe(epoch + 1);
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+
+  // Non-vacuity: a discard that removed every stored record would drop signed work refound() could still finish.
+  it("keeps a record refound() can still finish and returns false; refound() then resumes it", async () => {
+    const owner = await ownerEngine();
+    try {
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
+      await strandRefounding(owner);
+      const stored = await owner.pending.load();
+
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(false);
+      expect(await owner.pending.load()).toEqual(stored);
+      expect((await owner.pending.load())?.rotationId).toBe(stored!.rotationId);
+
+      const from = owner.net.published.length;
+      const result = await owner.community.admin.refound({ keep: [owner.pubkey] });
+      expect(result.rotationId).toBe(stored!.rotationId);
+      expect(owner.net.published.slice(from, from + stored!.plan.rekeyWraps.length)).toEqual(stored!.plan.rekeyWraps);
+      expect(await owner.pending.load()).toBeNull();
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+});
+
+describe("banMembers with refound and a stored Refounding refound() refuses (D-24)", () => {
+  // Non-vacuity: before D-24 a record whose preparation no longer matched was reported as refounding-pending, whose
+  // advice (finish it with refound()) cannot work because refound() refuses the record.
+  it("refuses with refounding-blocked when the stored preparation no longer matches, and publishes nothing", async () => {
+    const owner = await ownerEngine();
+    const target = randomMember();
+    try {
+      await strandRefounding(owner);
+      await changeControlState(owner);
+      const published = owner.net.published.length;
+
+      const error = await owner.community.admin.banMembers([target], { refound: true }).then(() => undefined, (e) => e);
+      expect(error).toBeInstanceOf(BanMembersError);
+      expect((error as BanMembersError).failures).toEqual([{ member: target, reason: "refounding-blocked" }]);
+      expect((error as Error).message).toContain("discardPendingRefounding()");
+      expect(owner.net.published.length).toBe(published);
+      expect(banlistEditions(owner.community, owner.net)).toHaveLength(0);
+
+      // Following the advice clears the way: the ban and its shared Refounding then go through.
+      expect(await owner.community.admin.discardPendingRefounding()).toBe(true);
+      const result = await owner.community.admin.banMembers([target], { refound: true });
+      expect(result.banned).toEqual([target]);
+      expect(result.refounding).toBeDefined();
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+});
+
+/** Two fresh curve-point members, larger key first, so a keep list in this order is not sorted. */
+function unsortedPair(): [string, string] {
+  const [a, b] = [getPublicKey(generateSecretKey()), getPublicKey(generateSecretKey())].sort();
+  return [b, a];
+}
+
+describe("resuming a stored Refounding whose other recipients were not sorted (CORD-06 §3)", () => {
+  // Non-vacuity: the resume rebuilt its recipients from the sorted request, so the preparation fingerprint never matched
+  // and every retry was refused as "pending operation blocked".
+  it("refound({ keep: [b, a] }) with b > a resumes and completes after an interruption", async () => {
+    const owner = await ownerEngine();
+    try {
+      const keep = unsortedPair();
+      await strandRefounding(owner, keep);
+      const stored = await owner.pending.load();
+      const others = stored!.preparation!.recipients.map((r) => r.pubkey).filter((pk) => pk !== owner.pubkey);
+      expect(others).toEqual(keep);
+
+      const epoch = owner.community.material.root_epoch;
+      const result = await owner.community.admin.refound({ keep });
+      expect(result.rotationId).toBe(stored!.rotationId);
+      expect(owner.community.material.root_epoch).toBe(epoch + 1);
+      expect(await owner.pending.load()).toBeNull();
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+
+  it("an interrupted banMembers({ refound: true }) keeping two or more members resumes with refound()", async () => {
+    const keys = [generateSecretKey(), generateSecretKey()].sort((a, b) =>
+      getPublicKey(b).localeCompare(getPublicKey(a))
+    );
+    const kept = keys.map(getPublicKey);
+    const banned = new PrivateKeySigner(generateSecretKey());
+    const target = await banned.getPublicKey();
+    const owner = await ownerEngine(
+      {},
+      undefined,
+      // Evidence folds newest envelope first. The resulting keep list must be descending, not lexically sorted.
+      (material) => joinedHistory(material, [banned, ...[...keys].reverse().map((key) => new PrivateKeySigner(key))]),
+    );
+    try {
+      expect([...owner.community.state$.value.members].filter((member) => kept.includes(member))).toEqual(kept);
+      // Refuse only the root roll, so the ban publishes and the shared Refounding stops after saving its record.
+      const rekey = deriveConcordKeys(owner.community.material, []).nextBaseRekey.key.pk;
+      owner.net.setPublishOutcome((event) =>
+        event.pubkey === rekey ? [{ ok: false, from: "wss://fake", message: "blocked: test" }] : undefined
+      );
+      await expect(owner.community.admin.banMembers([target], { refound: true })).rejects.toThrow(/majority/);
+      owner.net.setPublishOutcome(() => undefined);
+      expect(owner.community.state$.value.banlist.has(target)).toBe(true);
+      const stored = await owner.pending.load();
+      const others = stored!.preparation!.recipients.map((r) => r.pubkey).filter((pk) => pk !== owner.pubkey);
+      expect(new Set(others)).toEqual(new Set(kept));
+      expect(others).not.toEqual([...others].sort());
+
+      const epoch = owner.community.material.root_epoch;
+      const result = await owner.community.admin.refound({ keep: [] });
+      expect(result.rotationId).toBe(stored!.rotationId);
+      expect(owner.community.material.root_epoch).toBe(epoch + 1);
+      expect(await owner.pending.load()).toBeNull();
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+});

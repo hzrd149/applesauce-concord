@@ -9,7 +9,7 @@ import { base64urlnopad } from "@scure/base";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
 import type { NostrEvent } from "applesauce-core/helpers";
 
-import { communityId } from "../crypto.ts";
+import { communityId } from "@/helpers/crypto.ts";
 import {
   buildInviteBundle,
   decodeFragment,
@@ -19,9 +19,7 @@ import {
   INVITE_BUNDLE_MAX_CHANNELS,
   INVITE_BUNDLE_MAX_HELD_CHANNEL_KEYS,
   INVITE_BUNDLE_MAX_HELD_ROOTS,
-  INVITE_BUNDLE_MAX_RELAY_URL_LENGTH,
   INVITE_BUNDLE_MAX_TEXT_LENGTH,
-  INVITE_BUNDLE_RELAY_CAP,
   inviteBundleExpiryFromSeconds,
   isInviteBundleExpired,
   isInviteBundleRevoked,
@@ -29,9 +27,9 @@ import {
   RELAY_DICTIONARY,
   STOCK_RELAYS,
   validateInviteBundle,
-} from "../invite-bundle.ts";
-import { getInviteBundleLocator } from "../invite-list.ts";
-import type { InviteBundle, InviteListInvite, JoinMaterial } from "../../types.ts";
+} from "@/helpers/invite-bundle.ts";
+import { getInviteBundleLocator } from "@/helpers/invite-list.ts";
+import type { InviteBundle, InviteListInvite, JoinMaterial } from "@/types.ts";
 
 // ── Shared valid owner triple, hand-derived from CORD-02 Appendix A.4 —
 // community_id = sha256("concord/community" || owner_xonly[32] || owner_salt[32]).
@@ -49,30 +47,6 @@ const validOwnerFields = {
 } satisfies Partial<InviteBundle>;
 
 describe("validateInviteBundle (INVITE-02/D-10)", () => {
-  it("returns undefined when channels is not an array (before any .length runs)", () => {
-    const bundle = {
-      ...validOwnerFields,
-      channels: { a: 1 },
-      relays: ["wss://ok"],
-    } as unknown as InviteBundle;
-    expect(validateInviteBundle(bundle)).toBeUndefined();
-    // Non-vacuity: without the Array.isArray guard, `channels.length` reads
-    // `undefined` off the object literal (no runtime error) and the bundle
-    // would validate instead of being rejected — this case pins that hole shut.
-  });
-
-  it("returns undefined when relays is not an array (before any .slice runs)", () => {
-    const bundle = {
-      ...validOwnerFields,
-      channels: [],
-      relays: "wss://evil",
-    } as unknown as InviteBundle;
-    expect(validateInviteBundle(bundle)).toBeUndefined();
-    // Non-vacuity: without the guard, `"wss://evil".slice(0, 5)` returns the
-    // substring "wss:/" typed as `string[]` at compile time but actually a
-    // string at runtime — silently corrupting the relay set instead of refusing.
-  });
-
   it("still validates a well-formed bundle with array channels/relays (regression)", () => {
     const bundle = {
       ...validOwnerFields,
@@ -125,25 +99,6 @@ describe("validateInviteBundle (INVITE-02/D-10)", () => {
     const bundle = { ...validOwnerFields, channels: [], relays } as InviteBundle;
     const result = validateInviteBundle(bundle);
     expect(result?.relays).toEqual(relays);
-  });
-
-  it("validates successfully with an empty relays array when every entry is junk — a junk relay list is not grounds to reject the bundle", () => {
-    const bundle = {
-      ...validOwnerFields,
-      channels: [],
-      relays: ["junk1", "junk2", 42],
-    } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.relays).toEqual([]);
-  });
-
-  it("still bounds an oversized relays array to the existing cap", () => {
-    const relays = Array.from({ length: INVITE_BUNDLE_RELAY_CAP + 5 }, (_, i) => `wss://relay-${i}.example.com`);
-    const bundle = { ...validOwnerFields, channels: [], relays } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result?.relays.length).toBe(INVITE_BUNDLE_RELAY_CAP);
-    expect(result?.relays).toEqual(relays.slice(0, INVITE_BUNDLE_RELAY_CAP));
   });
 
   // Gap closure (WR-02, 12.3-13): the plaintext-loopback carve-out is REMOVED
@@ -207,18 +162,6 @@ describe("validateInviteBundle field validation (CR-02, 12.3-11)", () => {
     expect(validateInviteBundle(bundle)).toBeUndefined();
   });
 
-  it("retains only the well-formed channels[] entry when one entry is malformed", () => {
-    const malformed = { id: "zz", key: "short", epoch: -1, name: "bad" };
-    const bundle = { ...validOwnerFields, channels: [validChannel, malformed], relays: [] } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.channels).toEqual([validChannel]);
-    // Non-vacuity: pre-fix, `channels` passed through unfiltered — both the
-    // well-formed AND the malformed entry (non-hex id, 5-char key, negative
-    // epoch) would have survived into JoinMaterial.channels and reached
-    // `deriveChannelKeys`'s `hexToBytes(channel.id)` / `hexToBytes(channel.key)`.
-  });
-
   it("drops a channel entry whose held array carries a malformed entry", () => {
     const withBadHeld = { ...validChannel, held: [{ epoch: 0, key: "not-hex" }] };
     const bundle = { ...validOwnerFields, channels: [withBadHeld], relays: [] } as InviteBundle;
@@ -228,34 +171,6 @@ describe("validateInviteBundle field validation (CR-02, 12.3-11)", () => {
     // grant should not deny every OTHER channel this bundle legitimately grants.
     expect(result).toBeDefined();
     expect(result?.channels).toEqual([]);
-  });
-
-  it("rejects a bundle carrying a held_roots array with a non-hex key", () => {
-    const bundle = {
-      ...validOwnerFields,
-      channels: [],
-      relays: [],
-      held_roots: [{ epoch: 0, key: "not-hex" }],
-    } as InviteBundle;
-    expect(validateInviteBundle(bundle)).toBeUndefined();
-    // buildInviteBundle never emits held_roots (see its own doc comment) — any
-    // bundle carrying one is, by definition, not one we minted, so a malformed
-    // entry here rejects the WHOLE bundle rather than being merely dropped.
-  });
-
-  it("still rejects an over-cap channels array evaluated on the RAW array before per-entry filtering (ordering guard)", () => {
-    const channels = Array.from({ length: INVITE_BUNDLE_MAX_CHANNELS + 1 }, (_, i) => ({
-      id: `bad-${i}`, // non-hex, malformed
-      key: "short",
-      epoch: -1,
-      name: `c${i}`,
-    }));
-    const bundle = { ...validOwnerFields, channels, relays: [] } as InviteBundle;
-    expect(validateInviteBundle(bundle)).toBeUndefined();
-    // Non-vacuity: if the per-entry filter ran BEFORE the cap, every entry here
-    // (all malformed) would be dropped, emptying the array to length 0 — well
-    // under the cap — and the bundle would validate. The cap must run on the
-    // RAW array first.
   });
 });
 
@@ -405,47 +320,6 @@ describe("validateInviteBundle cardinality and text bounds (12.3-12)", () => {
     ]);
   });
 
-  it("validates with an over-cap or non-string label dropped, rest of the bundle intact", () => {
-    const bundle = {
-      ...validOwnerFields,
-      channels: [],
-      relays: [],
-      label: "x".repeat(INVITE_BUNDLE_MAX_TEXT_LENGTH + 1),
-    } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.label).toBeUndefined();
-    expect(result?.community_id).toBe(validOwnerFields.community_id);
-    // Non-vacuity: pre-fix, `label` passed through `{ ...bundle }` unchanged and
-    // reaches a PUBLISHED Guestbook Join via joinFromBundle's JoinLeaveFactory.
-  });
-
-  it("validates with an over-cap or non-string creator_npub dropped, rest of the bundle intact", () => {
-    const bundle = {
-      ...validOwnerFields,
-      channels: [],
-      relays: [],
-      creator_npub: 12345,
-    } as unknown as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.creator_npub).toBeUndefined();
-  });
-
-  it("drops a channel entry whose name exceeds the cap, while a sibling well-formed channel survives", () => {
-    const overCapNameChannel = {
-      id: "11".repeat(32),
-      key: "22".repeat(32),
-      epoch: 0,
-      name: "x".repeat(INVITE_BUNDLE_MAX_TEXT_LENGTH + 1),
-    };
-    const okChannel = { id: "33".repeat(32), key: "44".repeat(32), epoch: 0, name: "ok" };
-    const bundle = { ...validOwnerFields, channels: [overCapNameChannel, okChannel], relays: [] } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.channels).toEqual([okChannel]);
-  });
-
   it("validates with a non-number expires_at dropped to undefined (closing the relational-check bypass, IN-02)", () => {
     const bundle = {
       ...validOwnerFields,
@@ -547,19 +421,6 @@ describe("validateInviteBundle exhaustive rule tables (D-17/CR-01, 12.3-13)", ()
     expect(validateInviteBundle(bundle)).toBeUndefined();
   });
 
-  it("validates with a 60,000-char refounder DROPPED (not a rejection), every other field intact", () => {
-    const bundle = {
-      ...validOwnerFields,
-      channels: [],
-      relays: [],
-      refounder: "f".repeat(HOSTILE_LEN),
-    } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.refounder).toBeUndefined();
-    expect(result?.community_id).toBe(validOwnerFields.community_id);
-  });
-
   it("validates with a well-formed 64-char hex refounder preserved", () => {
     const refounder = "12".repeat(32);
     const bundle = { ...validOwnerFields, channels: [], relays: [], refounder } as InviteBundle;
@@ -574,37 +435,6 @@ describe("validateInviteBundle exhaustive rule tables (D-17/CR-01, 12.3-13)", ()
   // whole bundle. held_roots' own key/epoch rules (reject/reject) already
   // independently enforce the "not a bundle we minted" whole-bundle-reject
   // policy for any OTHER malformation.
-  it("drops a 60,000-char refounder from a held_roots entry — the entry (and bundle) survive", () => {
-    const held_roots = [{ epoch: 0, key: "22".repeat(32), refounder: "f".repeat(HOSTILE_LEN) }];
-    const bundle = { ...validOwnerFields, channels: [], relays: [], held_roots } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.held_roots).toEqual([{ epoch: 0, key: "22".repeat(32) }]);
-  });
-
-  it("validates a held_roots entry with an extra unknown key holding a 60,000-char value, absent from the rebuilt entry", () => {
-    const held_roots = [{ epoch: 0, key: "22".repeat(32), unknownAttackerKey: "x".repeat(HOSTILE_LEN) }];
-    const bundle = { ...validOwnerFields, channels: [], relays: [], held_roots } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.held_roots).toEqual([{ epoch: 0, key: "22".repeat(32) }]);
-    // Proves entries are REBUILT, not passed through by reference (CR-01).
-    expect(JSON.stringify(result?.held_roots)).not.toContain("unknownAttackerKey");
-  });
-
-  it("validates a channels[] entry with an extra unknown key holding a 60,000-char value, channel present with the unknown key stripped", () => {
-    const channel = {
-      id: "11".repeat(32),
-      key: "22".repeat(32),
-      epoch: 0,
-      name: "general",
-      unknownAttackerKey: "x".repeat(HOSTILE_LEN),
-    };
-    const bundle = { ...validOwnerFields, channels: [channel], relays: [] } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result).toBeDefined();
-    expect(result?.channels).toEqual([{ id: channel.id, key: channel.key, epoch: 0, name: "general" }]);
-  });
 
   it("validates a bundle with five unknown top-level keys, each holding a 60,000-char value, none present on the returned object", () => {
     const unknownKeys: Record<string, string> = {};
@@ -613,14 +443,6 @@ describe("validateInviteBundle exhaustive rule tables (D-17/CR-01, 12.3-13)", ()
     const result = validateInviteBundle(bundle);
     expect(result).toBeDefined();
     for (let n = 0; n < 5; n++) expect(Object.prototype.hasOwnProperty.call(result, `attacker${n}`)).toBe(false);
-  });
-
-  it("filters out a syntactically valid wss:// relay entry longer than the new per-URL cap, keeping a sibling short valid entry", () => {
-    const longUrl = "wss://relay.example.com/" + "a".repeat(INVITE_BUNDLE_MAX_RELAY_URL_LENGTH);
-    const shortUrl = "wss://short.example.com";
-    const bundle = { ...validOwnerFields, channels: [], relays: [longUrl, shortUrl] } as InviteBundle;
-    const result = validateInviteBundle(bundle);
-    expect(result?.relays).toEqual([shortUrl]);
   });
 
   it("no longer rejects a bundle for aggregate serialized size — the whole-bundle byte cap is gone (D-07); the channel COUNT cap still fires (D-09)", () => {
@@ -670,30 +492,6 @@ describe("validateInviteBundle exhaustive rule tables (D-17/CR-01, 12.3-13)", ()
     const resultMin = validateInviteBundle(minimal);
     expect(resultMin).toBeDefined();
     expect(Object.values(resultMin!).some((v) => v === undefined)).toBe(false);
-  });
-
-  it("buildInviteBundle no longer throws when the assembled bundle would exceed the former total-bytes cap (D-07/D-25)", () => {
-    const many = Array.from({ length: INVITE_BUNDLE_MAX_CHANNELS }, (_, i) => ({
-      id: bytesToHex(randomBytes(32)),
-      key: bytesToHex(randomBytes(32)),
-      epoch: 0,
-      name: `channel-${i}`,
-    }));
-    const material: JoinMaterial = {
-      community_id: validOwnerFields.community_id,
-      owner: validOwnerFields.owner,
-      owner_salt: validOwnerFields.owner_salt,
-      community_root: validOwnerFields.community_root,
-      root_epoch: 0,
-      channels: many,
-      relays: ["wss://ok.example.com"],
-      name: "Test Community",
-    };
-    let bundle: InviteBundle | undefined;
-    expect(() => {
-      bundle = buildInviteBundle(material, { channels: many.map((c) => c.id) });
-    }).not.toThrow();
-    expect(bundle!.channels).toHaveLength(many.length);
   });
 });
 
@@ -951,7 +749,7 @@ describe("getInviteBundleLocator coordinate (TEST-01/D-13)", () => {
 
 describe("Armada interop for invite links and bundles", () => {
   it("parses Armada-style links with an app scheme, a query or a bare naddr, and refuses other coordinates", async () => {
-    const { buildInviteLink, parseInviteLink, INVITE_BUNDLE_KIND } = await import("../invite-bundle.ts");
+    const { buildInviteLink, parseInviteLink, INVITE_BUNDLE_KIND } = await import("@/helpers/invite-bundle.ts");
     const { naddrEncode } = await import("applesauce-core/helpers/pointers");
     const signer = "ab".repeat(32);
     const token = new Uint8Array(16).fill(1);

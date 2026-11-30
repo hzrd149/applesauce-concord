@@ -26,16 +26,15 @@
 // enqueues without awaiting, otherwise the lane deadlocks. After every await inside a step, a closed lane returns
 // without effect.
 
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256 } from "../../helpers/crypto-provider.ts";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
-import { defer, distinctUntilChanged, map, type Observable, of, Subject, type Subscription } from "rxjs";
+import { defer, distinctUntilChanged, map, of, Subject, type Subscription } from "rxjs";
 import type { Debugger, EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import type { RelayAuthHandler, RelayPool } from "applesauce-relay";
 import type { ISigner } from "applesauce-signers";
 import { COMMUNITY_LIST_FRAGMENT_KIND } from "../../helpers/community-list-wire.ts";
 import { COMMUNITY_LIST_KIND, type ParsedCommunityList } from "../../helpers/community-list.ts";
-import type { CommunityListCommunity, CommunityTombstone } from "../../types.ts";
 import { changedCommunityIds, describeCommunityListSize } from "./document.ts";
 import {
   authenticCommunityListFragment,
@@ -49,23 +48,30 @@ import {
 } from "./read.ts";
 import { CommunityListUnknownError, ConcordClientNotStartedError, type ConcordCommunityListSync } from "./sync.ts";
 import type { CommunityListFragmentStore } from "./store.ts";
+import type { CommunityListDocument } from "./community-list-document.ts";
 import { type DiagnosticsSink, ReportedDutyFailure } from "../runtime/diagnostics.ts";
 import { DutyCancelledError, type DutyContext, type DutyScope } from "../runtime/lifecycle.ts";
+import type { ValueStream } from "../runtime/value-stream.ts";
+import { ProcessingLane } from "../sync/processing-lane.ts";
 
-/** The client's local Community List document and publication bookkeeping, as the lane sees it. */
+/** The Community List document state a lane plans and publishes saves from. */
+export type CommunityListLaneDocument = Pick<
+  CommunityListDocument,
+  | "entries"
+  | "tombstones"
+  | "extras"
+  | "fingerprint"
+  | "revision"
+  | "published"
+  | "markPublished"
+  | "settled"
+  | "retirement"
+  | "retire"
+  | "flagHeld"
+>;
+
+/** The client decisions a lane asks for: each reads client state beyond the document. */
 export interface CommunityListHost {
-  /** The local memberships and the extra document fields to carry on the next save. */
-  document(): { entries: CommunityListCommunity[]; tombstones: CommunityTombstone[]; extras: Record<string, unknown> };
-  /** Canonical local memberships. Secret-bearing: never put it in a key, a log line or a diagnostic. */
-  fingerprint(): string;
-  /** The client's document revision; any change retires an in-flight save. */
-  revision(): number;
-  /** The fingerprint believed to be on the relay, if any. */
-  published(): string | null;
-  /** Record `fingerprint` as published and clear `communityListDirty$`. */
-  markPublished(fingerprint: string): void;
-  /** Resolves once the client's document mutation lane is idle. */
-  settled(): Promise<void>;
   /** True, recording a deferral, while a selected kind-13302 edition is not reconciled yet. */
   deferred(): boolean;
   /** Merge a decrypted fragment document into the local document and mirror, then reconcile the engines. */
@@ -74,12 +80,6 @@ export interface CommunityListHost {
   held(): boolean;
   /** Whether the client finished starting. */
   ready(): boolean;
-  /** Register a callback that retires an in-flight save; returns its unregistration. */
-  onRetire(retire: () => void): () => void;
-  /** Retire every in-flight save (a newer fragment arrived). */
-  retire(): void;
-  /** D-24: flag the held write, setting `communityListDirty$` only on a false-to-true change. */
-  flagHeld(): void;
 }
 
 /** Everything one {@link CommunityListLane} needs; the lane owns none of it except its own subscriptions. */
@@ -90,7 +90,9 @@ export interface CommunityListLaneOptions {
   sync: ConcordCommunityListSync;
   /** The client's duty scope that owns the read retry. */
   duties: DutyScope;
-  /** The client's document. */
+  /** The client's document, which the lane reads and records publications on. */
+  document: CommunityListLaneDocument;
+  /** The client decisions beyond the document. */
   host: CommunityListHost;
   /** Receives background failures. */
   diagnostics: DiagnosticsSink;
@@ -100,16 +102,16 @@ export interface CommunityListLaneOptions {
   signer: ISigner;
   /** Decrypt fragments as they are ingested. */
   autoUnlock: boolean;
+  /** Maximum queued read payload bytes; defaults to the shared ingestion budget. */
+  readBufferBytes?: number;
   /** Pool for reads and the live subscription. */
   pool: RelayPool;
   /** The shared store fragments are ingested from. */
   eventStore: EventStore;
   /** The user's pubkey. */
   pubkey: string;
-  /** Current transport targets. */
-  relays: () => string[];
-  /** Transport target changes. */
-  relays$: Observable<string[]>;
+  /** Current transport targets and their changes. */
+  relays: ValueStream<string[]>;
   /** NIP-42 handler for the user's own relays. */
   onAuthRequired: RelayAuthHandler;
   /**
@@ -183,6 +185,9 @@ export class CommunityListLane {
   private residueReported?: string;
   private readonly cancel = new Subject<void>();
   private readonly subscriptions: Subscription[] = [];
+  /** Store arrivals during a read share its bounded processor, rather than waiting behind the read's lane step. */
+  private readArrival?: (event: NostrEvent) => void;
+  private readProcessor?: ProcessingLane<NostrEvent>;
 
   /** Builds an open lane; nothing runs until {@link start} or a step is enqueued. */
   constructor(options: CommunityListLaneOptions) {
@@ -202,7 +207,7 @@ export class CommunityListLane {
    * this lifecycle's read step; afterwards a relay-set change or any loss of read evidence arms the read duty.
    */
   async start(): Promise<CommunityListReadResult> {
-    const { eventStore, diagnostics, sync, pool, pubkey, relays$, onAuthRequired } = this.options;
+    const { eventStore, diagnostics, sync, pool, pubkey, relays, onAuthRequired } = this.options;
     await this.restoreStored();
     if (this.isClosed) return CANCELLED;
     this.subscriptions.push(
@@ -210,7 +215,7 @@ export class CommunityListLane {
     );
     this.subscriptions.push(
       watchUserList({
-        relays$,
+        relays$: relays,
         pool,
         eventStore,
         pubkey,
@@ -254,10 +259,12 @@ export class CommunityListLane {
     try {
       loaded = await store.load(pubkey);
     } catch (error) {
+      if (!this.isClosed) communityListStatusOwner(sync).recordRestoration(error, store.unreadable(pubkey));
       diagnostics.report({ stage: "fragment-restore", error });
       return;
     }
     if (this.isClosed) return;
+    communityListStatusOwner(sync).recordRestoration();
     if (loaded.dropped > 0) {
       const error = new Error(`${loaded.dropped} stored Community List record entries were malformed or over the cap`);
       diagnostics.report({ stage: "fragment-restore", error });
@@ -301,7 +308,7 @@ export class CommunityListLane {
       ran = true;
       // Bounded: every repeat needs a fragment that reached the store after the previous attempt began, a finite input.
       for (;;) {
-        // An app write never reads the client's document, so unlike saveStep it needs no host.settled().
+        // An app write never reads the client's document, so unlike saveStep it needs no document.settled().
         for (;;) {
           const ingested = await this.ingestStored();
           if (this.isClosed) throw new ConcordClientNotStartedError();
@@ -389,6 +396,7 @@ export class CommunityListLane {
   close(): void {
     if (this.isClosed) return;
     this.isClosed = true;
+    this.readProcessor?.cancel();
     this.ended();
     // Every task this lane queued refuses at its next assertCurrent, so the next lifecycle never waits behind a signer
     // prompt nobody answers (LIST-05).
@@ -476,16 +484,20 @@ export class CommunityListLane {
         // D-22: adopt the repaired document in this step, so memberships() shows what the repair brought back into
         // range. Every held copy was decrypted (repairDue), and the merge only adds; only a tombstone subtracts.
         await host.adopt(sync.fragments.document).catch((error) => {
-          if (!this.isClosed) diagnostics.report({ stage: "fragment-reconcile", error });
+          if (!this.isClosed) {
+            communityListStatusOwner(sync).recordReconciliation(error);
+            diagnostics.report({ stage: "fragment-reconcile", error });
+          }
         });
         if (this.isClosed) return;
         // WR-01: the adoption marks the document dirty against the pre-repair fingerprint, but the relays now hold
         // exactly what was adopted. When no membership differs from them, record it as published, as a save would.
-        const { entries, tombstones } = host.document();
+        const { entries, tombstones } = this.options.document;
         if (changedCommunityIds(entries, tombstones, sync.fragments.document).length === 0) {
-          host.markPublished(host.fingerprint());
+          this.options.document.markPublished(this.options.document.fingerprint());
         }
       });
+      if (!this.isClosed) communityListStatusOwner(sync).recordRepair();
     } catch (error) {
       if (
         this.isClosed || !duty.alive() || error instanceof ConcordClientNotStartedError ||
@@ -495,6 +507,7 @@ export class CommunityListLane {
         throw new DutyCancelledError("Community List repair cancelled");
       }
       diagnostics.report({ stage: "community-list-repair", error });
+      communityListStatusOwner(sync).recordRepair(error);
       if (retriesListSave(error)) throw new ReportedDutyFailure(error);
     }
   }
@@ -503,7 +516,7 @@ export class CommunityListLane {
     const { duties, relays } = this.options;
     return duties.request({
       // Public parts only: never the document or its fingerprint.
-      key: `community-list-read:${this.lifecycle}:${this.episode}:${relays().join(",")}`,
+      key: `community-list-read:${this.lifecycle}:${this.episode}:${relays.value.join(",")}`,
       slot: "community-list-read",
       stage: "community-list-read",
       eligible: () => !this.isClosed,
@@ -514,7 +527,7 @@ export class CommunityListLane {
 
   /** What would renew a quiet episode: the fragments that failed to ingest and the local memberships. */
   private input(): string {
-    return `${[...this.failing].sort().join(",")}|${this.options.host.fingerprint()}`;
+    return `${[...this.failing].sort().join(",")}|${this.options.document.fingerprint()}`;
   }
 
   private get filter() {
@@ -528,16 +541,17 @@ export class CommunityListLane {
     return run;
   }
 
-  private readKind(kind: number) {
+  private readKind(kind: number, onEvent?: (event: NostrEvent) => void) {
     const { pool, eventStore, relays, pubkey, onAuthRequired } = this.options;
     return readUserList({
       pool,
       eventStore,
-      relays: relays(),
+      relays: relays.value,
       pubkey,
       kind,
       onAuthRequired: userAuthForSync(onAuthRequired),
       cancelled$: defer(() => (this.isClosed ? of(undefined) : this.cancel)),
+      onEvent,
     });
   }
 
@@ -548,6 +562,10 @@ export class CommunityListLane {
       if (this.known.has(event.id)) continue;
       this.known.add(event.id);
       queued = true;
+      if (this.readArrival) {
+        this.readArrival(event);
+        continue;
+      }
       this.hydrating++;
       void this.enqueue(async () => {
         try {
@@ -562,7 +580,7 @@ export class CommunityListLane {
         if (!this.isClosed && this.options.autoUnlock && this.hydrating === 0) await this.unlockBody(true);
       }).then(() => (this.renew(), this.considerRepair(false)), (error) => this.ingestFailed(event, error));
     }
-    if (queued) this.options.host.retire();
+    if (queued) this.options.document.retire();
   }
 
   /** A failed ingest is retried by a later read; it never touches `communityListDirty$` (CR-02). */
@@ -570,45 +588,84 @@ export class CommunityListLane {
     if (this.isClosed) return;
     this.known.delete(event.id);
     this.failing.add(event.id);
+    communityListStatusOwner(this.options.sync).recordReconciliation(error);
     this.options.diagnostics.report({ stage: "fragment-reconcile", error });
     this.requestRead();
   }
 
-  /** Read kind 33302, then ingest everything served, retained as failed, or stored, before recording (D-29, CR-01). */
+  /** Receive read arrivals serially, then drain and ingest failed or stored fragments before recording (D-29, CR-01). */
   private async readStep(): Promise<CommunityListReadResult> {
     const { sync, eventStore, autoUnlock } = this.options;
     this.beginning = true;
     const token = sync.beginRead();
     this.beginning = false;
-    const outcome = await this.readKind(COMMUNITY_LIST_FRAGMENT_KIND);
-    if (this.isClosed || outcome.cancelled) return CANCELLED;
-    const events = new Map<string, NostrEvent>();
-    for (const event of [...outcome.events, ...sync.unreceived, ...eventStore.getTimeline(this.filter)]) {
-      events.set(event.id, event);
-    }
+    const received = new Set<string>();
     let ingested = true;
-    for (const event of events.values()) {
-      await sync.receive(event, false).then(() => void this.ingested.add(event.id), () => {
+    let processingError: unknown;
+    const processor = new ProcessingLane<NostrEvent>(
+      async (event) => {
+        if (this.isClosed) return;
+        await sync.receive(event, false);
+        if (!this.isClosed) this.ingested.add(event.id);
+      },
+      (error, event) => {
         ingested = false;
-        this.failing.add(event.id);
-      });
-      if (this.isClosed) return CANCELLED;
+        processingError ??= error;
+        if (!this.isClosed) this.failing.add(event.id);
+      },
+      this.options.readBufferBytes,
+    );
+    const arrival = (event: NostrEvent): void => {
+      if (this.isClosed || received.has(event.id)) return;
+      // UTF-16 storage estimate, including tags and wire fields; the processor releases each payload after receive.
+      if (processor.push(event, JSON.stringify(event).length * 2)) received.add(event.id);
+      else {
+        ingested = false;
+        processingError ??= new Error("Community List read processing buffer exhausted");
+      }
+    };
+    this.readArrival = arrival;
+    this.readProcessor = processor;
+    let outcome: Awaited<ReturnType<typeof readUserList>>;
+    try {
+      outcome = await this.readKind(COMMUNITY_LIST_FRAGMENT_KIND, arrival);
+      if (this.isClosed || outcome.cancelled) return CANCELLED;
+      // Failed receives may be absent from the store. Reconcile through the same bounded processor, keeping live
+      // hydration on it throughout the drain. No payload closures accumulate behind this read's own lane step.
+      for (const source of [sync.unreceived, eventStore.getTimeline(this.filter)]) {
+        for (const event of source) arrival(event);
+      }
+      do {
+        await processor.drain();
+        // A live arrival can run between the drain's resolution and this continuation.
+      } while (!processor.idle);
+    } finally {
+      // Atomic handoff: once idle, no await separates stopping bounded admission and restoring queued hydration.
+      this.readArrival = undefined;
+      this.readProcessor = undefined;
+      processor.cancel();
     }
+    if (this.isClosed || outcome.cancelled) return CANCELLED;
     let result: CommunityListReadResult;
     if (!outcome.complete) {
       const error = outcome.error ?? new Error("no relay completed the Community List read");
       result = { recorded: false, cancelled: false, superseded: false, error };
     } else if (!ingested || sync.unreceived.length) {
-      const error = new Error("Community List fragments could not be ingested");
+      const error = processingError ?? new Error("Community List fragments could not be ingested");
       result = { recorded: false, cancelled: false, superseded: false, error };
     } else if (!sync.markReadComplete(token)) {
       result = { recorded: false, cancelled: false, superseded: true };
     } else {
       result = { recorded: true, cancelled: false, superseded: false };
     }
+    if (result.error !== undefined) communityListStatusOwner(sync).recordRead(result.error);
+    else if (result.recorded) communityListStatusOwner(sync).recordRead();
     if ((autoUnlock || sync.status.knowledge === "confirmed-empty") && ingested) {
       await this.unlockBody().catch((error) => {
-        if (!this.isClosed) this.options.diagnostics.report({ stage: "fragment-reconcile", error });
+        if (!this.isClosed) {
+          communityListStatusOwner(sync).recordReconciliation(error);
+          this.options.diagnostics.report({ stage: "fragment-reconcile", error });
+        }
       });
     }
     return this.isClosed ? CANCELLED : result;
@@ -629,6 +686,7 @@ export class CommunityListLane {
     }
     await host.adopt(sync.fragments.document);
     if (this.isClosed) return;
+    communityListStatusOwner(sync).recordReconciliation();
     // D-15/D-26: release a save held over locked fragments unless start() or the read duty will (WR-03: a declined or
     // refused release is never prompted twice in one attempt). Only the read slot counts: a pending repair does not.
     if (host.ready() && host.held() && !this.options.duties.slotPending("community-list-read")) this.queueSave();
@@ -683,21 +741,23 @@ export class CommunityListLane {
    * (D-31): it plans only once every stored fragment is ingested, and a retired save is re-queued, never dropped.
    */
   private async saveStep(mode: SaveMode): Promise<void> {
-    const { host, signer } = this.options;
+    const { document, host, signer } = this.options;
     if (mode.explicit) this.renew(); // even when there is nothing to publish
     if (!signer.nip44) return;
     // Each extra pass needs a new arrival, so this ends. A failed ingest withdrew the read evidence, so the write holds.
     for (;;) {
       const ingested = await this.ingestStored();
-      await host.settled();
+      await document.settled();
       if (this.isClosed) return;
       if (!ingested || this.viewCurrent()) break;
     }
     if (host.deferred()) return;
-    const revision = host.revision();
+    const revision = document.revision;
+    const retirement = document.retirement();
     let retire!: () => void;
     const retired = new Promise<"retired">((resolve) => (retire = () => resolve("retired")));
-    const unregister = host.onRetire(retire);
+    retirement.addEventListener("abort", retire, { once: true });
+    if (retirement.aborted) retire();
     let outcome: WriteOutcome;
     try {
       // A retired save releases the lane at once; its obsolete signer prompt may finish harmlessly later.
@@ -705,28 +765,30 @@ export class CommunityListLane {
       writing.catch(() => {});
       outcome = await Promise.race([writing, retired]);
     } finally {
-      unregister();
+      retirement.removeEventListener("abort", retire);
     }
     if (outcome === "retired") this.queueSave(); // behind the retirement's ingest steps (WR-01)
   }
 
   private async write(revision: number, mode: SaveMode): Promise<WriteOutcome> {
-    const { sync, host, log, diagnostics, relays } = this.options;
+    const { sync, document, log, diagnostics, relays } = this.options;
     const wasPending = sync.status.pending;
-    const { entries, tombstones, extras } = host.document();
-    const fingerprint = host.fingerprint();
-    const current = (): boolean => !this.isClosed && revision === host.revision() && fingerprint === host.fingerprint();
+    const { entries, tombstones, extras } = document;
+    const fingerprint = document.fingerprint();
+    const current = (): boolean =>
+      !this.isClosed && revision === document.revision && fingerprint === document.fingerprint();
     try {
       if (!current()) return "retired";
       // Fragments are replaceable: never re-sign content the relay already holds (NIP-44 nonces defeat ciphertext
       // comparison, so compare canonical plaintext).
       if (
-        fingerprint === host.published() &&
+        fingerprint === document.published &&
         ((sync.status.knowledge === "complete" && !sync.locked && sync.fragments.get(0)) ||
           (!entries.length && !tombstones.length))
       ) {
         sync.clearPending();
-        host.markPublished(fingerprint);
+        communityListStatusOwner(sync).recordPublication();
+        document.markPublished(fingerprint);
         return "unchanged";
       }
       log("community list size trace: %s", describeCommunityListSize(entries, tombstones));
@@ -734,7 +796,7 @@ export class CommunityListLane {
         "publishing community list entries=%d tombstones=%d targets=%d",
         entries.length,
         tombstones.length,
-        relays().length,
+        relays.value.length,
       );
       // Extras first, merged arrays after (WIRE-09/D-23): a stale `entries` key in the extras can never win.
       const ids = changedCommunityIds(entries, tombstones, sync.fragments.document);
@@ -743,7 +805,8 @@ export class CommunityListLane {
         if (!current() || !this.viewCurrent()) throw new ListPublicationRetiredError();
       });
       if (!current()) return "retired";
-      host.markPublished(fingerprint);
+      document.markPublished(fingerprint);
+      communityListStatusOwner(sync).recordPublication();
       return "published";
     } catch (error) {
       if (this.isClosed) return "closed";
@@ -753,16 +816,17 @@ export class CommunityListLane {
       // failure of the retired attempt, such as "Community List changed during signing".
       if (!current() || error instanceof ListPublicationRetiredError) return "retired";
       if (error instanceof CommunityListUnknownError) {
-        host.flagHeld();
+        document.flagHeld();
         log("community list write held until a relay completes the read");
         if (!wasPending) diagnostics.report({ stage: "community-list-write-blocked", error }); // once per episode
         return "held";
       }
       // An attempted save remains visibly owed if validation, signing or publication fails.
-      host.flagHeld();
+      document.flagHeld();
+      communityListStatusOwner(sync).recordPublication(error);
       diagnostics.report({ stage: "community-list-save", error });
       // The read duty retries only a transient failure; a deterministic or declined one settles with this report.
-      if (mode.strict && !this.isClosed && revision === host.revision() && retriesListSave(error)) {
+      if (mode.strict && !this.isClosed && revision === document.revision && retriesListSave(error)) {
         throw new ReportedDutyFailure(error);
       }
       return "failed";
@@ -880,3 +944,4 @@ export async function unlockStoredFragments(
   }
   return sync.fragments.document;
 }
+import { communityListStatusOwner } from "./sync.ts";
