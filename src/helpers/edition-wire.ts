@@ -24,10 +24,10 @@ export interface EditionWire {
 export type EditionWire64 = Omit<EditionWire, "version"> & { version: bigint };
 
 const U64_MAX = (1n << 64n) - 1n;
-// Shared across communities: leave room for repeated scans of large resident rosters.
-const CACHE_ENTRIES = 16384;
-// UTF-16 key storage plus a conservative allowance for the bounded scalar result.
-const CACHE_BYTES = 64 * 1024 * 1024;
+/** Entry cap of the shared parse cache; shared across communities, so it leaves room for repeated scans of large rosters. */
+export const CACHE_ENTRIES: number = 16384;
+/** Retained-byte budget of the shared parse cache: UTF-16 key storage plus a conservative allowance per result. */
+export const CACHE_BYTES: number = 64 * 1024 * 1024;
 const CACHE_ENTRY_BYTES = 256 * 1024;
 const RESULT_BYTES = 2048;
 const wires = new Map<string, EditionWire64>();

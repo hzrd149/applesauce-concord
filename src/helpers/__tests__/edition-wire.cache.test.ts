@@ -2,7 +2,7 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { getCryptoBackend, resetCryptoBackend, setCryptoBackend } from "@/helpers/crypto-backend.ts";
-import { readEditionWire, readEditionWire64 } from "@/helpers/edition-wire.ts";
+import { CACHE_BYTES, CACHE_ENTRIES, readEditionWire, readEditionWire64 } from "@/helpers/edition-wire.ts";
 import type { DecodedEvent } from "@/types.ts";
 
 const AUTHOR = "11".repeat(32);
@@ -278,14 +278,14 @@ describe("bounded edition wire parsing cache", () => {
     counted((calls) => {
       const first = fixture();
       readEditionWire64(first);
-      for (let i = 0; i < 2048; i++) {
+      for (let i = 0; i < CACHE_ENTRIES; i++) {
         const input = fixture();
         input.rumor.content = String(i);
         readEditionWire64(input);
       }
-      expect(calls()).toBe(2049);
+      expect(calls()).toBe(CACHE_ENTRIES + 1);
       readEditionWire64(first);
-      expect(calls()).toBe(2050);
+      expect(calls()).toBe(CACHE_ENTRIES + 2);
     }));
 
   it("evicts by payload budget before the count cap and bypasses oversized entries", () =>
@@ -293,19 +293,22 @@ describe("bounded edition wire parsing cache", () => {
       const first = fixture();
       readEditionWire64(first);
       const body = "x".repeat(64 * 1024);
-      for (let i = 0; i < 80; i++) {
+      // Each entry retains more than its UTF-16 body, so this overflows the budget well under the count cap.
+      const fill = Math.ceil(CACHE_BYTES / (body.length * 2)) + 1;
+      expect(fill).toBeLessThan(CACHE_ENTRIES);
+      for (let i = 0; i < fill; i++) {
         const input = fixture();
         input.rumor.content = `${i}${body}`;
         readEditionWire64(input);
       }
-      expect(calls()).toBe(81);
+      expect(calls()).toBe(fill + 1);
       readEditionWire64(first);
-      expect(calls()).toBe(82);
+      expect(calls()).toBe(fill + 2);
       const huge = fixture();
       huge.rumor.content = "x".repeat(256 * 1024);
       expect(readEditionWire64(huge)).toEqual(readEditionWire64(huge));
-      expect(calls()).toBe(84);
+      expect(calls()).toBe(fill + 4);
       readEditionWire64(first);
-      expect(calls()).toBe(84);
+      expect(calls()).toBe(fill + 4);
     }));
 });
