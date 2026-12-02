@@ -11,7 +11,7 @@
     "./casts": "./src/casts/index.ts",
     "./client": "./src/client/index.ts"
   },
-  "workspace": ["./docs"],
+  "workspace": ["./docs", "./cli"],
   "minimumDependencyAge": 0,
   "imports": {
     "@/": "./src/",
@@ -33,12 +33,14 @@
     "@scure/base": "npm:@scure/base@^2.4.0"
   },
   "tasks": {
-    "test": "DENO_JOBS=8 deno test --parallel --preload=src/__tests__/preload.ts --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
-    "test:serial": "deno test --preload=src/__tests__/preload.ts --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
+    "test": "DENO_JOBS=8 deno test --parallel --ignore=cli/ --preload=src/__tests__/preload.ts --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
+    "test:serial": "deno test --ignore=cli/ --preload=src/__tests__/preload.ts --allow-read=src,e2e,conformance --allow-env=DEBUG,TERM",
     "test:unit": "deno task test src/",
     "test:e2e": "deno task test e2e/",
     "test:conformance": "deno task test conformance/",
-    "check": "deno check src/ e2e/ conformance/",
+    "check": "deno check src/ e2e/ conformance/ cli/",
+    "cli": "deno run --allow-read --allow-write --allow-env --allow-net --allow-sys --allow-run cli/main.ts",
+    "test:cli": "deno test --allow-read --allow-write --allow-env --allow-net --allow-sys --allow-run cli/",
     "lint": "deno lint",
     "fmt": "deno fmt",
     "docs:dev": "deno task --cwd docs dev",
