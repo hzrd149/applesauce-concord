@@ -581,6 +581,37 @@ export class ControlAdministration {
     const rankAlphabet = "VWXYZabcdefghijklmnopqrstuvwxyz";
     const defaults = PERM.VIEW_CHANNEL | PERM.SEND_MESSAGES | PERM.SEND_IN_THREADS | PERM.ATTACH_FILES |
       PERM.ADD_REACTIONS | PERM.READ_MESSAGE_HISTORY | PERM.CONNECT | PERM.SPEAK | PERM.VIDEO | PERM.CHANGE_NICKNAME;
+    const activationId = everyoneLocator(this.editions.communityIdBytes);
+    const activationContent = JSON.stringify({ permissions: defaults.toString(), legacy });
+    // CORD-04 §2: @everyone commits the carried roster and the standing channel list.
+    // Recheck that source across signer/publication awaits, not only when migration starts.
+    const source = (current: ReturnType<ControlEditionWriter["state"]>) =>
+      JSON.stringify({
+        roles: current.roles,
+        channels: current.channels,
+      });
+    const originalSource = source(state);
+    const fields = ["community_id", "owner", "root_epoch", "community_root", "control_pk", "control_root"] as const;
+    const material = fields.map((field) => this.editions.material[field]);
+    const check = (activating = false) => {
+      const current = this.editions.state();
+      if (fields.some((field, index) => this.editions.material[field] !== material[index])) {
+        throw new Error("Roles v2 migration material changed; retry activation");
+      }
+      const verification = current.controlVerification;
+      if (!verification || verification.incomplete || verification.suspended.size) {
+        throw new Error("activation requires a settled Control fold");
+      }
+      if (current.everyone) {
+        const head = this.editions.selectedHead(activationId);
+        // The final publication's local echo switches projections before its guard runs again.
+        if (activating && head?.edition.author === this.pubkey && head.edition.rumor.content === activationContent) {
+          return;
+        }
+        throw new Error("Roles v2 activated during migration; reload the community");
+      }
+      if (source(current) !== originalSource) throw new Error("Roles v2 migration source changed; retry activation");
+    };
     let index = -1;
     let previousPosition: number | undefined;
     for (const role of state.roles) {
@@ -600,7 +631,10 @@ export class ControlAdministration {
         mentionable: false,
         permissions: (hasPerm(bits, PERM.MANAGE_ROLES) ? bits | defaults : bits).toString(),
       };
-      await this.editions.publishEdition(VSK.ROLE_V2, role.role_id, JSON.stringify(carried), "roles-v2-migration");
+      await this.editions.publishEdition(VSK.ROLE_V2, role.role_id, JSON.stringify(carried), "roles-v2-migration", {
+        check: () => check(),
+        expectedHead: this.editions.selectedHead(role.role_id)?.hash ?? null,
+      });
       if (!role.deleted && role.scope.kind === "channel" && role.scope.channel_id) {
         const scope = role.scope.channel_id;
         const eid = aclLocator(this.editions.communityIdBytes, scope, "role", role.role_id);
@@ -614,17 +648,16 @@ export class ControlAdministration {
             deny: "0",
           }),
           "roles-v2-migration",
+          { check: () => check(), expectedHead: this.editions.selectedHead(eid)?.hash ?? null },
         );
       }
     }
     await this.editions.publishEdition(
       VSK.ROLE_V2,
-      everyoneLocator(this.editions.communityIdBytes),
-      JSON.stringify({
-        permissions: defaults.toString(),
-        legacy,
-      }),
+      activationId,
+      activationContent,
       "roles-v2-activation",
+      { check: () => check(true), expectedHead: this.editions.selectedHead(activationId)?.hash ?? null },
     );
   }
 

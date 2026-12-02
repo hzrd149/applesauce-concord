@@ -54,6 +54,9 @@ Owners can call `await community.admin.activateRolesV2()` after all their member
 older clients cannot follow staff decisions after the change. Existing Roles retain their identities, and existing
 channel-scoped access is carried into channel overwrites.
 
+Activation stops if the source Roles, Channels or current epoch change while it is publishing. Retry `activateRolesV2()`
+on the same community once its state settles; migration publishes `@everyone` last.
+
 - Roles v2 compares rank keys bytewise, with lower ranks more senior. The owner is always first and a roleless member is
   always last. Peers cannot act on one another.
 - Standing combines the bits from a member's Roles with `@everyone`; only higher Roles can support ranked changes.

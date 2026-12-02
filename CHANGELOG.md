@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- `admin.activateRolesV2()` now stops an in-flight migration when its source Roles, Channels, epoch or verified state
+  changes.
+
 ## 0.3.0 - 2026-11-30
 
 ### Breaking Changes
