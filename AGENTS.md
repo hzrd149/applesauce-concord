@@ -71,6 +71,17 @@
 - Exported signatures need explicit types and JSDoc for `isolatedDeclarations` and JSR slow-types compliance; never use
   `--allow-slow-types`. Publishing dry runs are not required for verification.
 
+## CLI workspace member
+
+- `cli/` is the `@applesauce/concord-cli` package: a cliffy `concord` command plus a per-data-directory daemon
+  (`cli/src/daemon/`) that owns the signer, one `ConcordClient` and SQLite storage; commands call it with NDJSON
+  JSON-RPC over a Unix socket, and `cli/src/rpc/methods.ts` is the shared method map.
+- The CLI imports the library only through its public barrels (`@applesauce/concord`, `/client`, `/helpers`). It has its
+  own `compilerOptions` (Deno + DOM libs, no `isolatedDeclarations`, since cliffy builders cannot be annotated) and its
+  `main.ts` exports nothing.
+- Run it with `deno task cli …` and test it with `deno task test:cli` (temp dirs and Unix sockets need write/net
+  access); the library `test` tasks ignore `cli/`. Keep `docs/guide/cli.md` current when commands change.
+
 ## Data flow
 
 - Relays only store gift wraps (kind 1059, ephemeral 21059). Every community document is a rumor sealed and wrapped with

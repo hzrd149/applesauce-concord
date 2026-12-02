@@ -30,6 +30,7 @@ export default defineConfig({
           { text: "Administration", link: "/guide/admin" },
           { text: "Storage and media", link: "/guide/storage" },
           { text: "Audio and video", link: "/guide/audio-video" },
+          { text: "Command line", link: "/guide/cli" },
         ],
       },
       {

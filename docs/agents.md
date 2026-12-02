@@ -14,6 +14,9 @@ The site is also published as plain markdown:
 Feed `llms-full.txt` to your context when you need the whole guide at once. Exact types and signatures are in the
 generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
 
+To exercise the library against live relays without writing code, use the [`concord` command line](./guide/cli): it runs
+a background client per identity and prints `--json` for scripting.
+
 ## Rules
 
 - **Do** import only from the six barrels (root, `/helpers`, `/operations`, `/factories`, `/casts`, `/client`); deep

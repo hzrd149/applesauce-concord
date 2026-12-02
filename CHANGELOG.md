@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- New `@applesauce/concord-cli` package: a `concord` command backed by a per-identity background daemon that keeps a
+  `ConcordClient`, its signer (local key or NIP-46) and SQLite storage alive, for creating, joining, messaging, inviting
+  and moderating communities from a terminal or an agent, with `--json` output; see the Command line guide.
+
 ### Fixed
 
 - `admin.activateRolesV2()` now stops an in-flight migration when its source Roles, Channels, epoch or verified state
