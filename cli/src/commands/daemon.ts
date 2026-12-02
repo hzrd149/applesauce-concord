@@ -101,14 +101,15 @@ export const daemonCommand = new Command()
   .action(async (options) => {
     const paths = pathsFor(options);
     const result = await runDaemon(paths, { background: options.background === true, session: createSession });
-    if (result === "already-running") {
-      if (options.background) return; // lost a benign auto-start race
+    if (result === "already-running" && !options.background) {
       throw new CliError(
         "BAD_REQUEST",
         "A daemon is already running for this data directory",
         "Use `concord daemon stop` first.",
       );
     }
+    // Relay sockets and library timers can outlive a drained client; the daemon is done once its socket is gone.
+    Deno.exit(0);
   })
   .command("logs", "Print the daemon log.")
   .option("-n, --lines <n:integer>", "Number of trailing lines.", { default: 50 })
