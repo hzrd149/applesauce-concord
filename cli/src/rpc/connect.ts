@@ -25,7 +25,9 @@ export interface ConnectOptions {
 }
 
 function isNotListening(error: unknown): boolean {
-  return error instanceof Deno.errors.NotFound || error instanceof Deno.errors.ConnectionRefused;
+  // A daemon that is shutting down can also reset or refuse mid-handshake.
+  return error instanceof Deno.errors.NotFound || error instanceof Deno.errors.ConnectionRefused ||
+    error instanceof Deno.errors.ConnectionReset || error instanceof Deno.errors.BrokenPipe;
 }
 
 /** Try to connect without spawning; `undefined` when no daemon is listening. */

@@ -12,10 +12,16 @@
  * @module
  */
 import { Command, ValidationError } from "@cliffy/command";
+import { channelCommand } from "./src/commands/channel.ts";
+import { communityCommand } from "./src/commands/community.ts";
 import { configCommand } from "./src/commands/config.ts";
 import { daemonCommand } from "./src/commands/daemon.ts";
+import { inviteCommand } from "./src/commands/invite.ts";
+import { memberCommand, roleCommand } from "./src/commands/member.ts";
+import { messageCommand } from "./src/commands/message.ts";
 import { signerCommand } from "./src/commands/signer.ts";
 import { statusCommand } from "./src/commands/status.ts";
+import { watchCommand } from "./src/commands/watch.ts";
 import { reportError } from "./src/output.ts";
 import { VERSION } from "./src/version.ts";
 
@@ -34,6 +40,13 @@ const concord = new Command()
     this.showHelp();
   })
   .command("status", statusCommand)
+  .command("community", communityCommand)
+  .command("channel", channelCommand)
+  .command("message", messageCommand)
+  .command("invite", inviteCommand)
+  .command("member", memberCommand)
+  .command("role", roleCommand)
+  .command("watch", watchCommand)
   .command("signer", signerCommand)
   .command("config", configCommand)
   .command("daemon", daemonCommand);

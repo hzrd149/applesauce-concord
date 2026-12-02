@@ -78,7 +78,7 @@ export class RpcClient implements Disposable {
   /** Close the connection; in-flight calls reject. */
   async close(): Promise<void> {
     this.#closed = true;
-    await this.#writer.close();
+    await this.#writer.close().catch(() => {});
     try {
       this.conn.close();
     } catch {

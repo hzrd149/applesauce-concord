@@ -16,12 +16,13 @@ async function stopDaemon(paths: Paths, timeout = 20_000): Promise<boolean> {
   } finally {
     await rpc.close();
   }
+  // The daemon releases its socket last, after draining the client.
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    const probe = await tryConnect(paths);
-    if (!probe) return true;
-    await probe.close();
     await new Promise((resolve) => setTimeout(resolve, 100));
+    const probe = await tryConnect(paths).catch(() => undefined);
+    if (!probe) return true;
+    await probe.close().catch(() => {});
   }
   throw new CliError("TIMEOUT", "The daemon did not stop in time", `Check ${paths.log}`);
 }

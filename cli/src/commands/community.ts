@@ -1,0 +1,118 @@
+import { Command } from "@cliffy/command";
+import { withDaemon } from "../context.ts";
+import { fields, output, short, shortNpub, table } from "../output.ts";
+import type { CommunityInfo, CommunitySummary } from "../rpc/types.ts";
+
+function renderSummary(c: CommunitySummary): void {
+  fields([
+    ["id", c.id],
+    ["name", c.name],
+    ["description", c.description || undefined],
+    ["phase", c.status.phase + (c.status.error ? ` (${c.status.error})` : "")],
+    ["epoch", c.status.epoch],
+    ["channels", c.channels],
+    ["members", c.members],
+  ]);
+}
+
+function renderList(list: CommunitySummary[]): void {
+  table(
+    ["id", "name", "phase", "channels", "members"],
+    list.map((c) => [short(c.id), c.name, c.status.phase, c.channels, c.members]),
+  );
+}
+
+function renderInfo(c: CommunityInfo): void {
+  renderSummary(c);
+  fields([
+    ["owner", c.owner && shortNpub(c.owner)],
+    ["relays", c.relays],
+    ["usable", c.usable],
+    ["authoritative", c.authoritative],
+    ["dissolved", c.dissolved || undefined],
+  ]);
+  if (c.coverage.length) {
+    console.log("\nsync coverage:");
+    table(["stream", "lane", "epoch", "outcome"], c.coverage.map((r) => [short(r.author), r.lane, r.epoch, r.outcome]));
+  }
+}
+
+/** `concord community …`. Communities are referenced by id, id prefix or name. */
+export const communityCommand = new Command()
+  .description("Create, join, inspect and leave communities (refer to them by id, id prefix or name).")
+  .action((options) =>
+    withDaemon(options, async (rpc) => output(options, await rpc.call("community.list", {}), renderList))
+  )
+  .command("list", "List joined communities.")
+  .action((options) =>
+    withDaemon(options, async (rpc) => output(options, await rpc.call("community.list", {}), renderList))
+  )
+  .command("create <name:string>", "Create a community with a #general channel and join it.")
+  .option("--description <text:string>", "Community description.")
+  .option("-r, --relay <url:string>", "Community relay (repeatable; default: configured relays).", { collect: true })
+  .action((options, name) =>
+    withDaemon(options, async (rpc) => {
+      const created = await rpc.call("community.create", {
+        name,
+        description: options.description,
+        relays: options.relay,
+      });
+      output(options, created, renderSummary);
+    })
+  )
+  .command("join <url:string>", "Join from an invite link.")
+  .option("--wait-live", "Wait until the community is live.")
+  .option("--timeout <seconds:integer>", "How long --wait-live waits.", { default: 60 })
+  .action((options, url) =>
+    withDaemon(options, async (rpc) => {
+      const joined = await rpc.call("community.join", {
+        url,
+        waitLive: options.waitLive,
+        timeout: options.timeout * 1000,
+      });
+      output(options, joined, renderSummary);
+    })
+  )
+  .command("leave <community:string>", "Leave a community (also recorded for your other devices).")
+  .action((options, community) =>
+    withDaemon(options, async (rpc) => {
+      output(options, await rpc.call("community.leave", { community }), ({ left }) => console.log(`left ${left}`));
+    })
+  )
+  .command("info <community:string>", "Show metadata, relays, status and sync coverage.")
+  .action((options, community) =>
+    withDaemon(options, async (rpc) => output(options, await rpc.call("community.info", { community }), renderInfo))
+  )
+  .command("members <community:string>", "List members, their roles and bans.")
+  .action((options, community) =>
+    withDaemon(options, async (rpc) => {
+      output(options, await rpc.call("community.members", { community }), (members) =>
+        table(
+          ["npub", "owner", "roles", "banned"],
+          members.map((m) => [m.npub, m.owner ? "yes" : "", m.roles.join(", "), m.banned ? "yes" : ""]),
+        ));
+    })
+  )
+  .command("roles <community:string>", "List roles and their permissions.")
+  .action((options, community) =>
+    withDaemon(options, async (rpc) => {
+      output(options, await rpc.call("community.roles", { community }), (roles) =>
+        table(
+          ["id", "name", "rank", "permissions"],
+          roles.filter((r) => !r.deleted).map((r) => [short(r.id), r.name, r.position, r.permissions.join(" ")]),
+        ));
+    })
+  )
+  .command("wait <community:string>", "Wait until a community reaches a sync phase.")
+  .option("--phase <phase:string>", "Phase to wait for.", { default: "live" })
+  .option("--timeout <seconds:integer>", "How long to wait.", { default: 60 })
+  .action((options, community) =>
+    withDaemon(options, async (rpc) => {
+      const summary = await rpc.call("community.wait", {
+        community,
+        phase: options.phase,
+        timeout: options.timeout * 1000,
+      });
+      output(options, summary, renderSummary);
+    })
+  );

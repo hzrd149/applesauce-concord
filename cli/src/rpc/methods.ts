@@ -45,7 +45,7 @@ export interface Methods {
 
   "channel.list": { params: CommunityRef; result: ChannelDto[] };
   "channel.create": {
-    params: CommunityRef & { name: string; private?: boolean; forum?: boolean; topic?: string };
+    params: CommunityRef & { name: string; private?: boolean; forum?: boolean };
     result: ChannelDto;
   };
   "channel.delete": { params: ChannelRef; result: { deleted: string } };

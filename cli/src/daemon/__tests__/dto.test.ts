@@ -1,0 +1,64 @@
+import { expect } from "@std/expect";
+import type { ConcordChannelMessage, ConcordInviteLink } from "@applesauce/concord/client";
+import { inviteDto, messageDto, roleDto } from "../dto.ts";
+
+Deno.test("inviteDto never carries the link signer secret", () => {
+  const link = {
+    token: "t",
+    signerSk: "secret",
+    signerPubkey: "p",
+    communityId: "c",
+    url: "https://x/invite/naddr#f",
+    label: "l",
+    channels: ["ch"],
+    createdAt: 1,
+    expiresAt: 2,
+    revoked: false,
+  } as unknown as ConcordInviteLink;
+  const dto = inviteDto(link);
+  expect(JSON.stringify(dto)).not.toContain("secret");
+  expect(dto).toEqual({
+    token: "t",
+    communityId: "c",
+    url: link.url,
+    label: "l",
+    channels: ["ch"],
+    createdAt: 1,
+    expiresAt: 2,
+    revoked: false,
+  });
+});
+
+Deno.test("messageDto groups reactions by content and reads reply and subject tags", () => {
+  const rumor = (id: string, pubkey: string, content: string, tags: string[][] = []) => ({
+    id,
+    pubkey,
+    content,
+    tags,
+    kind: 9,
+    created_at: 10,
+  });
+  const message = {
+    rumor: rumor("m", "alice", "hi", [["q", "parent"], ["subject", "Topic"]]),
+    edit: rumor("e", "alice", "hi!"),
+    content: "hi!",
+    reactions: [rumor("r1", "bob", "+"), rumor("r2", "carol", "+"), rumor("r3", "bob", "🔥")],
+  } as unknown as ConcordChannelMessage;
+  expect(messageDto(message)).toEqual({
+    id: "m",
+    author: "alice",
+    createdAt: 10,
+    content: "hi!",
+    replyTo: "parent",
+    subject: "Topic",
+    edited: true,
+    reactions: [{ content: "+", count: 2, authors: ["bob", "carol"] }, { content: "🔥", count: 1, authors: ["bob"] }],
+    replies: 0,
+  });
+});
+
+Deno.test("roleDto decodes permission names and tolerates a malformed mask", () => {
+  const role = { role_id: "r", name: "Mods", position: 1, permissions: "16", scope: {}, color: 0 };
+  expect(roleDto(role as never).permissions).toEqual(["BAN"]);
+  expect(roleDto({ ...role, permissions: "x" } as never).permissions).toEqual([]);
+});
