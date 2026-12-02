@@ -1,7 +1,8 @@
 import { Command } from "@cliffy/command";
-import { Secret } from "@cliffy/prompt";
-import { withDaemon } from "../context.ts";
+import { List, Secret } from "@cliffy/prompt";
+import { globals, withDaemon } from "../context.ts";
 import { fields, output } from "../output.ts";
+import { renderQr } from "../qr.ts";
 import { CliError } from "../rpc/errors.ts";
 import type { SignerStatus } from "../rpc/types.ts";
 
@@ -21,11 +22,47 @@ async function readStdin(): Promise<string> {
   return (await new Response(Deno.stdin.readable).text()).trim();
 }
 
-/** Print NIP-46 progress (connect URI, auth URLs) to stderr so `--json` stdout stays a single result. */
+/** Relay most signer apps can reach; offered as the default for `signer login`. */
+const DEFAULT_SIGNER_RELAY = "wss://relay.nsec.app";
+
+/** Print NIP-46 progress to stderr so `--json` stdout stays a single result. */
 function onSignerEvent(data: unknown): void {
-  const event = data as { uri?: string; auth?: string };
-  if (event.uri) console.error(`Open this in your remote signer:\n\n  ${event.uri}\n\nWaiting for it to connect…`);
-  if (event.auth) console.error(`The signer asks you to authorize: ${event.auth}`);
+  const event = data as { auth?: string };
+  if (event.auth) console.error(`Your signer asks you to approve this connection at:\n  ${event.auth}`);
+}
+
+/** Walk through the Nostr Connect handshake: steps, QR code and link, then wait. */
+function onLoginEvent(data: unknown, showQr: boolean): void {
+  const event = data as { uri?: string };
+  if (!event.uri) return onSignerEvent(data);
+  console.error(
+    [
+      "",
+      "Log in with your remote signer app:",
+      "",
+      "  1. Open the signer app (Amber, nsec.app, …) and choose to connect a new app.",
+      `  2. ${showQr ? "Scan this QR code, or paste the link below." : "Paste this link into it."}`,
+      "  3. Approve the connection.",
+      "",
+      ...(showQr ? [renderQr(event.uri), ""] : []),
+      `  ${event.uri}`,
+      "",
+      "Waiting for the signer app… (Ctrl-C to cancel)",
+    ].join("\n"),
+  );
+}
+
+/** The relays for the handshake: asked for when interactive, otherwise the default. */
+async function askRelays(interactive: boolean): Promise<string[]> {
+  if (!interactive) return [DEFAULT_SIGNER_RELAY];
+  console.error("Your signer app and this CLI exchange messages through a relay both can reach.");
+  return await List.prompt({
+    message: "Signer relays",
+    default: [DEFAULT_SIGNER_RELAY],
+    hint: "Comma-separated; press Enter for the default.",
+    minTags: 1,
+    validate: (value) => /^wss?:\/\/./.test(value.trim()) || "Relays start with wss://",
+  });
 }
 
 /** `concord signer …`. */
@@ -53,29 +90,36 @@ export const signerCommand = new Command()
       output(options, await rpc.call("signer.setKey", { key, generate: options.generate }), renderSigner);
     });
   })
-  .command("connect <uri:string>", "Use a NIP-46 remote signer from a bunker:// URI.")
+  .command("connect <uri:string>", "Use a NIP-46 remote signer from a bunker:// URI or an nbunksec1… session.")
   .action((options, uri) =>
     withDaemon(options, async (rpc) => {
       output(options, await rpc.stream("signer.connect", { uri }, onSignerEvent), renderSigner);
     })
   )
-  .command("nostrconnect", "Use a NIP-46 remote signer by showing a nostrconnect:// URI it can scan.")
-  .option("-r, --relay <url:string>", "Relay the remote signer listens on (repeatable).", {
+  .command("login", "Log in with a remote signer app (Amber, nsec.app, …) by scanning a QR code.")
+  .option("-r, --relay <url:string>", "Relay the signer app talks over (repeatable; asked for when omitted).", {
     collect: true,
-    required: true,
   })
-  .option("--name <name:string>", "App name shown in the remote signer.")
-  .option("--timeout <seconds:integer>", "How long to wait.", { default: 300 })
-  .action((options) =>
-    withDaemon(options, async (rpc) => {
+  .option("--name <name:string>", "App name shown in the signer app.", { default: "concord-cli" })
+  .option("--no-qr", "Print only the link, not a QR code.")
+  .option("--timeout <seconds:integer>", "How long to wait for the signer app.", { default: 300 })
+  .action(async (options) => {
+    const interactive = Deno.stdin.isTerminal() && Deno.stderr.isTerminal() && !globals(options).json;
+    const relays = options.relay?.length ? options.relay : await askRelays(interactive);
+    for (const relay of relays) {
+      if (!/^wss?:\/\/./.test(relay)) throw new CliError("BAD_REQUEST", `Not a relay URL: ${relay}`);
+    }
+    const showQr = options.qr !== false && Deno.stderr.isTerminal();
+    await withDaemon(options, async (rpc) => {
       const status = await rpc.stream(
         "signer.nostrconnect",
-        { relays: options.relay, name: options.name, timeout: options.timeout * 1000 },
-        onSignerEvent,
+        { relays, name: options.name, timeout: options.timeout * 1000 },
+        (data) => onLoginEvent(data, showQr),
       );
+      if (!globals(options).json && status.npub) console.error(`\nLogged in as ${status.npub}\n`);
       output(options, status, renderSigner);
-    })
-  )
+    });
+  })
   .command("logout", "Forget the signer and stop the client (local data is kept).")
   .action((options) =>
     withDaemon(options, async (rpc) => output(options, await rpc.call("signer.logout", {}), renderSigner))

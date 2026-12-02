@@ -34,7 +34,7 @@ export interface SessionAccess {
 }
 
 const NO_SIGNER_HINT =
-  "Run `concord signer set-key --generate`, `signer set-key --nsec …` or `signer connect bunker://…`.";
+  "Run `concord signer login` (remote signer app), `signer connect bunker://…` or `signer set-key --generate`.";
 
 /** Owns the signer, relay pool, account storage and `ConcordClient` for one data directory. */
 export class Session implements DaemonSession, SessionAccess {
@@ -216,14 +216,25 @@ export class Session implements DaemonSession, SessionAccess {
         return this.#replaceSigner({ type: "key", key: key ? parseSecretKey(key) : generateKey() });
       },
       "signer.connect": async ({ uri }, ctx) => {
+        const options = { pool: this.#pool, onAuth: async (url: string) => ctx.emit({ auth: url }) };
+        const trimmed = uri.trim();
         let signer: NostrConnectSigner;
         try {
-          signer = await NostrConnectSigner.fromBunkerURI(uri, {
-            pool: this.#pool,
-            onAuth: async (url) => ctx.emit({ auth: url }),
-          });
+          if (trimmed.startsWith("nbunksec1")) {
+            // An exported session: resume it, then prove the remote still answers for it.
+            signer = await NostrConnectSigner.fromNbunksec(trimmed, options);
+            await withTimeout(signer.getPublicKey(), 30_000, ctx.signal).catch(async (error) => {
+              await signer.close().catch(() => {});
+              throw error;
+            });
+          } else if (trimmed.startsWith("bunker://")) {
+            signer = await NostrConnectSigner.fromBunkerURI(trimmed, options);
+          } else {
+            throw new CliError("BAD_REQUEST", "Expected a bunker:// URI or an nbunksec1… session");
+          }
         } catch (error) {
-          throw new CliError("BAD_REQUEST", `Bunker connection failed: ${(error as Error).message}`);
+          if (error instanceof CliError) throw error;
+          throw new CliError("BAD_REQUEST", `Remote signer connection failed: ${(error as Error).message}`);
         }
         return this.#replaceSigner({ type: "bunker", nbunksec: signer.getNbunksec() }, signer);
       },
@@ -235,6 +246,8 @@ export class Session implements DaemonSession, SessionAccess {
           pool: this.#pool,
           onAuth: async (url) => ctx.emit({ auth: url }),
         });
+        // Listen before handing out the URI: the signer's reply is ephemeral, so a fast scan would otherwise be lost.
+        await signer.open();
         ctx.emit({ uri: signer.getNostrConnectURI({ name: name ?? "concord-cli" }) });
         const abort = AbortSignal.any([ctx.signal, AbortSignal.timeout(timeout ?? 300_000)]);
         try {
@@ -328,4 +341,15 @@ export async function clientStatus(client: ConcordClient): Promise<ClientStatusD
 /** Build the daemon session for a data directory. */
 export function createSession(paths: Paths): DaemonSession {
   return new Session(paths);
+}
+
+/** Settle with `promise`, or reject with `TIMEOUT` after `ms` or when `signal` aborts. */
+function withTimeout<T>(promise: Promise<T>, ms: number, signal: AbortSignal): Promise<T> {
+  const abort = AbortSignal.any([signal, AbortSignal.timeout(ms)]);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new CliError("TIMEOUT", "The remote signer did not answer in time"));
+    if (abort.aborted) return onAbort();
+    abort.addEventListener("abort", onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => abort.removeEventListener("abort", onAbort));
+  });
 }

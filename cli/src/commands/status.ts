@@ -12,7 +12,7 @@ export function renderStatus(status: DaemonStatus): void {
     [
       "signer",
       signer.type === "none"
-        ? "none (run `concord signer set-key` or `signer connect`)"
+        ? "none (run `concord signer login`, `signer connect` or `signer set-key`)"
         : `${signer.type} ${signer.state}`,
     ],
     ["npub", signer.npub],

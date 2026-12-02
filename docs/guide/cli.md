@@ -37,14 +37,16 @@ concord daemon stop
 ## Choose a signer
 
 ```sh
+concord signer login                    # remote signer app: scan a QR code
+concord signer connect "bunker://…"     # remote signer from a bunker URI
+concord signer connect nbunksec1…       # resume an exported remote signer session
 concord signer set-key --generate       # new local key
 concord signer set-key --stdin < key    # existing nsec or hex key
-concord signer connect "bunker://…"     # NIP-46 remote signer
-concord signer nostrconnect -r wss://relay.example.com   # prints a nostrconnect:// URI to scan
 ```
 
-`CONCORD_NSEC` supplies a key to the daemon without storing it. A NIP-46 session is saved and restored when the daemon
-restarts.
+`signer login` asks which relays the signer app should use, then shows a QR code and a `nostrconnect://` link to open in
+Amber, nsec.app or another NIP-46 signer. Pass `-r <relay>` to skip the question. `CONCORD_NSEC` supplies a key to the
+daemon without storing it. A remote signer session is saved and restored when the daemon restarts.
 
 ## Configure relays
 
