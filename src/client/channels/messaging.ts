@@ -14,10 +14,11 @@ import { EditFactory } from "../../factories/edit.ts";
 import {
   bindToChannel,
   includeMediaEncryption,
+  includeRoleMentions,
   includeSubject,
   type MediaEncryption,
 } from "../../operations/channel.ts";
-import { type CommunityState, PERM, type Rumor } from "../../types.ts";
+import { type CommunityState, PERM, type Role, type Rumor } from "../../types.ts";
 import type { ConcordUploader, ConcordUploadProgress } from "../media/uploader.ts";
 import type { PlanePublishOptions, Publisher } from "../runtime/publisher.ts";
 import { sameActionCoordinate } from "../runtime/community-runtime.ts";
@@ -36,6 +37,31 @@ export interface ConcordSendMessageOptions {
    *  title publishes no tag; a longer title than 256 UTF-8 bytes rejects with a `RangeError` before anything is
    *  uploaded or signed. A non-blank title is published verbatim, never trimmed. */
   subject?: string;
+  /** Role ids the message mentions (CORD-03 §3), written as `["role", id]` tags. Each must be a live Role of the
+   *  community whose name the text spells as `@` and the name byte for byte, at most 16 distinct; otherwise the send
+   *  rejects (`RangeError` over the cap, `TypeError` for an unknown or unnamed Role) before anything is uploaded or
+   *  signed. Whether holders are notified is the readers' call (CORD-04 §8). */
+  roles?: readonly string[];
+}
+
+/** A message carries at most this many Role mention tags (CORD-03 §3). */
+const MAX_ROLE_MENTIONS = 16;
+
+/** Validate Role mention ids against the community's Roles and the message text (CORD-03 §3, CORD-04 §8). */
+function roleMentions(roleIds: readonly string[] | undefined, text: string, roles: readonly Role[]): string[] {
+  const ids = [...new Set(roleIds ?? [])];
+  if (ids.length > MAX_ROLE_MENTIONS) {
+    throw new RangeError(`too many role mentions (${ids.length} > ${MAX_ROLE_MENTIONS})`);
+  }
+  for (const id of ids) {
+    if (!/^[0-9a-f]{64}$/.test(id)) throw new TypeError(`role mention is not a lowercase hex role id: ${id}`);
+    const role = roles.find((r) => r.role_id === id && !r.deleted);
+    if (!role) throw new TypeError(`role mention names no live role: ${id}`);
+    if (!role.name || !text.includes(`@${role.name}`)) {
+      throw new TypeError(`role mention ${id} is not named in the text as @${role.name}`);
+    }
+  }
+  return ids;
 }
 
 /** The parent a chat message replies to. */
@@ -171,6 +197,7 @@ export class CommunityMessaging {
     // Cap the title before the channel key, any upload or any signing (CORD-03 §3); a blank title adds no tag.
     const subject = typeof options.subject === "string" && options.subject.trim() !== "" ? options.subject : undefined;
     if (subject !== undefined) assertSubject(subject);
+    const roles = roleMentions(options.roles, text, this.host.authority.current.state.roles);
 
     const initial = this.coordinate(channelId);
     let content = text;
@@ -205,6 +232,7 @@ export class CommunityMessaging {
 
     let rumor: EventTemplate = await factory;
     if (subject !== undefined) rumor = await includeSubject(subject)(rumor);
+    if (roles.length) rumor = await includeRoleMentions(roles)(rumor);
     rumor = await bindToChannel(channelId, initial.epoch)(rumor);
     rumor = await includeMediaEncryption(encryption)(rumor);
     await this.publish(channelId, rumor, initial);

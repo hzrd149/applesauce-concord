@@ -191,11 +191,20 @@ catch MissingChannelKeyError as err:
 ```
 
 The send methods on `community.messaging` (each takes `channelId` first; the channel handle has the same methods without
-it, and its `sendMessage` takes one object `{ text, replyTo, files, emojis, subject, onUploadProgress }`):
+it, and its `sendMessage` takes one object `{ text, replyTo, files, emojis, subject, roles, onUploadProgress }`):
 
 - `sendMessage(channelId, text, replyTo?, files?, emojis?, options?)`: a kind 9 message. `replyTo` makes it an inline
   reply, `files` are attachments, `emojis` are custom emoji, and `options.subject` makes it a titled forum post.
+  `options.roles` mentions Roles by id; the text must name each one as `@` and its exact name.
 - `sendMessage(channelId, text, options)`: the same, with an options object as the third argument.
+
+Mentions: write a member as `nostr:npub1…` (or `@npub1…`) in the text and the message tags them. Mention a Role by
+naming it and passing its id:
+
+```
+await channel.sendMessage({ text: "@Moderators the spam is back", roles: [moderators.role_id] })
+```
+
 - `replyToThread(channelId, parent, text, emojis?)`: a threaded reply to a root, message or reply, with optional custom
   emoji.
 - `react(channelId, target, reaction)`: a reaction, as a string or a custom emoji.

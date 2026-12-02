@@ -29,6 +29,18 @@ export function includeSubject(title: string): EventOperation {
 }
 
 /**
+ * Mention Roles (CORD-03 §3): one `["role", role_id]` tag per distinct id, in order, beside text that names each Role
+ * as `@` and its name. Callers validate ids, the 16-tag cap and the text with the community's Roster before signing.
+ */
+export function includeRoleMentions(roleIds: readonly string[]): EventOperation {
+  return modifyPublicTags((tags) => {
+    const present = new Set(tags.filter((tag) => tag[0] === "role").map((tag) => tag[1]));
+    const added = [...new Set(roleIds)].filter((id) => !present.has(id)).map((id) => ["role", id]);
+    return [...tags, ...added];
+  });
+}
+
+/**
  * Add the millisecond-resolution ordering remainder AND stamp `created_at`
  * from the same single clock read (CORD-02 §4, TIME-01/D-06/D-07). `ms` is
  * decomposed exactly once via {@link splitTime}, so `draft.created_at * 1000

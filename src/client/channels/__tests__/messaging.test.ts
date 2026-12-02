@@ -3,7 +3,7 @@ import { it } from "@std/testing/bdd";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { foldControl } from "@/helpers/control.ts";
 import { deriveBaseKeys, deriveChannelPlanes } from "@/helpers/keys.ts";
-import type { JoinMaterial } from "@/types.ts";
+import type { JoinMaterial, RankedRole, Role } from "@/types.ts";
 import { deferred } from "@/client/__tests__/test-utils.ts";
 import { CommunityMessaging } from "@/client/channels/messaging.ts";
 import { of } from "rxjs";
@@ -62,4 +62,76 @@ it("an upload finished after rotation cannot publish under a new root or epoch",
   release.resolve();
   await result;
   expect(sent).toBe(0);
+});
+
+/** A messaging service over a one-channel community holding `roles`, recording published drafts. */
+async function roleHarness(roles: Role[]) {
+  const { material, generalChannelId: id } = await createLegacyCommunity({
+    ownerPubkey: "01".repeat(32),
+    name: "roles",
+    relays: [],
+  });
+  const drafts: { tags: string[][] }[] = [];
+  const channels = [{ channel_id: id, name: "General", private: false }];
+  const messaging = new CommunityMessaging({
+    authority: {
+      current: {
+        revision: 0,
+        material,
+        baseKeys: deriveBaseKeys(material),
+        planes: deriveChannelPlanes(material, channels),
+        state: { ...foldControl([], material), channels, roles },
+      },
+    },
+    channels: {
+      forChannel: () => ({
+        effects: () => Promise.resolve({ rumors: [], complete: true }),
+        effects$: () => of({ rumors: [], complete: true }),
+        retainedTargets: () => Promise.resolve([]),
+      }),
+    },
+    editions: { pubkey: material.owner, vacFor: () => Promise.resolve(undefined) },
+    privateWrites: { assertPrivateWrite() {} },
+    publisher: {
+      publish: (_target, draft) => {
+        drafts.push(draft);
+        return Promise.resolve("rumor");
+      },
+    },
+  });
+  return { id, messaging, drafts };
+}
+
+function role(n: number, name: string, extra: Partial<RankedRole> = {}): Role {
+  return {
+    role_id: n.toString(16).padStart(64, "0"),
+    name,
+    rank: "M",
+    permissions: "0",
+    color: 0,
+    display: false,
+    mentionable: true,
+    ...extra,
+  };
+}
+
+it("writes one role tag per distinct mentioned Role named in the text (CORD-03 §3)", async () => {
+  const mods = role(1, "Moderators");
+  const { id, messaging, drafts } = await roleHarness([mods]);
+  await messaging.sendMessage(id, "@Moderators look", { roles: [mods.role_id, mods.role_id] });
+  expect(drafts[0].tags.filter((tag) => tag[0] === "role")).toEqual([["role", mods.role_id]]);
+});
+
+it("rejects role mentions the text does not name, unknown or deleted Roles, and over 16 tags", async () => {
+  const mods = role(1, "Moderators");
+  const gone = role(2, "Gone", { deleted: true });
+  const many = Array.from({ length: 17 }, (_, i) => role(i + 10, `r${i}`));
+  const { id, messaging, drafts } = await roleHarness([mods, gone, ...many]);
+  await expect(messaging.sendMessage(id, "@moderators look", { roles: [mods.role_id] })).rejects.toThrow(TypeError);
+  await expect(messaging.sendMessage(id, "@Gone", { roles: [gone.role_id] })).rejects.toThrow(TypeError);
+  await expect(messaging.sendMessage(id, "@x", { roles: ["ab".repeat(32)] })).rejects.toThrow(TypeError);
+  await expect(messaging.sendMessage(id, "@x", { roles: [mods.role_id.toUpperCase()] })).rejects.toThrow(TypeError);
+  const text = many.map((r) => `@${r.name}`).join(" ");
+  await expect(messaging.sendMessage(id, text, { roles: many.map((r) => r.role_id) })).rejects.toThrow(RangeError);
+  expect(drafts).toEqual([]);
 });

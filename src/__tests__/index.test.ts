@@ -515,7 +515,7 @@ describe("concord exports", () => {
     expect(typeof helpers.channelViewMode).toBe("function");
   });
 
-  it("operations barrel exports exactly its 30 pinned symbols", () => {
+  it("operations barrel exports exactly its 31 pinned symbols", () => {
     expect(Object.keys(operations).sort()).toEqual([
       "bindToChannel",
       "directInvite",
@@ -528,6 +528,7 @@ describe("concord exports", () => {
       "includeMediaEncryption",
       "includeMs",
       "includeRekeyChunk",
+      "includeRoleMentions",
       "includeSnapshotChunk",
       "includeSubject",
       "joinCommunity",
