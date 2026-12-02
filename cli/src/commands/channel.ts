@@ -8,7 +8,7 @@ function renderChannels(channels: ChannelDto[]): void {
     ["id", "name", "type", "access"],
     channels.map((c) => [
       short(c.id),
-      `#${c.name}`,
+      c.name ? `#${c.name}` : "(hidden)",
       `${c.private ? "private " : ""}${c.view}`,
       c.accessible ? "" : "no key",
     ]),

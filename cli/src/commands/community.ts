@@ -35,6 +35,21 @@ function renderInfo(c: CommunityInfo): void {
     console.log("\nsync coverage:");
     table(["stream", "lane", "epoch", "outcome"], c.coverage.map((r) => [short(r.author), r.lane, r.epoch, r.outcome]));
   }
+  const control = c.control;
+  if (control.incomplete || control.suspended.length || control.pending.length) {
+    console.log(`\ncontrol evidence: ${control.incomplete ? "incomplete" : "unsettled"} (policy writes are refused)`);
+    if (control.suspended.length) {
+      table(["suspended", "entity"], control.suspended.map((s) => [short(s.eid), s.entity]));
+    }
+    if (control.pending.length) {
+      table(
+        ["pending", "entity", "reason", "version", "actor"],
+        control.pending.map((p) => [short(p.eid), p.entity, p.reason, p.version, p.actor ? shortNpub(p.actor) : ""]),
+      );
+    }
+  } else {
+    console.log("\ncontrol evidence: settled");
+  }
 }
 
 /** `concord community …`. Communities are referenced by id, id prefix or name. */

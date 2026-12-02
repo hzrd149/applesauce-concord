@@ -40,6 +40,12 @@ export interface CommunityInfo extends CommunitySummary {
   dissolved: boolean;
   /** Per plane-author coverage outcomes, summarized. */
   coverage: { author: string; lane: string; outcome: string; epoch?: number }[];
+  /** Control evidence the community is still missing; while unsettled, policy writes (roles, grants, kicks) refuse. */
+  control: {
+    incomplete: boolean;
+    suspended: { eid: string; entity: string }[];
+    pending: { eid: string; entity: string; reason: string; version?: string; actor?: string }[];
+  };
 }
 
 /** The client as a whole. */
@@ -85,7 +91,6 @@ export interface MessageDto {
   subject?: string;
   edited: boolean;
   reactions: { content: string; count: number; authors: string[] }[];
-  replies: number;
 }
 
 /** A member row. */

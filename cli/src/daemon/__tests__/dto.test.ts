@@ -53,7 +53,6 @@ Deno.test("messageDto groups reactions by content and reads reply and subject ta
     subject: "Topic",
     edited: true,
     reactions: [{ content: "+", count: 2, authors: ["bob", "carol"] }, { content: "🔥", count: 1, authors: ["bob"] }],
-    replies: 0,
   });
 });
 

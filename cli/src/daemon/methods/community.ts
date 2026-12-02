@@ -1,4 +1,5 @@
 import type { ConcordCommunity } from "@applesauce/concord/client";
+import { type CommunityState, VSK } from "@applesauce/concord";
 import { filter, firstValueFrom, timeout } from "rxjs";
 import { CliError } from "../../rpc/errors.ts";
 import type { CommunityInfo, MemberDto } from "../../rpc/types.ts";
@@ -92,6 +93,7 @@ export function communityHandlers(session: SessionAccess): Handlers {
           outcome: c.state,
           epoch: c.epoch,
         })),
+        control: controlSummary(community.state$.value),
       };
       return info;
     },
@@ -123,5 +125,33 @@ export function communityHandlers(session: SessionAccess): Handlers {
       await waitForPhase(community, phase ?? "live", ms ?? 60_000);
       return await communitySummary(community);
     },
+  };
+}
+
+const VSK_NAMES = new Map<number, string>(Object.entries(VSK).map(([name, value]) => [value, name.toLowerCase()]));
+
+/** Name an entity coordinate for display: role or channel name, else its document kind. */
+function entityName(state: CommunityState, eid: string): string {
+  const role = state.roles.find((r) => r.role_id === eid);
+  if (role) return `role ${role.name}`;
+  const channel = state.channels.find((c) => c.channel_id === eid);
+  if (channel) return `channel #${channel.name}`;
+  const vsk = state.controlVerification?.heads.get(eid)?.vsk;
+  return vsk === undefined ? "unknown" : VSK_NAMES.get(vsk) ?? `vsk ${vsk}`;
+}
+
+/** What Control evidence is missing, from the community's verified state. */
+function controlSummary(state: CommunityState): CommunityInfo["control"] {
+  const verification = state.controlVerification;
+  return {
+    incomplete: verification?.incomplete === true,
+    suspended: [...verification?.suspended ?? []].map((eid) => ({ eid, entity: entityName(state, eid) })),
+    pending: (verification?.pending ?? []).map((p) => ({
+      eid: p.eid,
+      entity: entityName(state, p.eid),
+      reason: p.reason,
+      version: p.version === undefined ? undefined : String(p.version),
+      actor: p.actor,
+    })),
   };
 }

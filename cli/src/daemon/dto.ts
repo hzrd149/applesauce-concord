@@ -44,7 +44,6 @@ export function messageDto(message: ConcordChannelMessage): MessageDto {
     subject: tag(rumor.tags, "subject"),
     edited: message.edit !== undefined,
     reactions: [...reactions].map(([content, authors]) => ({ content, count: authors.size, authors: [...authors] })),
-    replies: 0,
   };
 }
 
