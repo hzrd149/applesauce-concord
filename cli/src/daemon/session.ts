@@ -1,5 +1,9 @@
 import { ConcordClient, type ConcordCommunity } from "@applesauce/concord/client";
+import { STOCK_RELAYS } from "@applesauce/concord/helpers";
 import { firstValueFrom, type Observable, timeout } from "rxjs";
+import { EventStore } from "applesauce-core";
+import type { NostrEvent } from "applesauce-core/helpers/event";
+import { createEventLoaderForStore } from "applesauce-loaders/loaders";
 import { RelayPool } from "applesauce-relay";
 import { NostrConnectSigner, PrivateKeySigner } from "applesauce-signers";
 import { type CliConfig, CONFIG_KEYS, loadConfig, saveConfig } from "../config.ts";
@@ -31,6 +35,18 @@ export interface SessionAccess {
   client(): Promise<ConcordClient>;
   /** The current config. */
   config(): Promise<CliConfig>;
+  /** The signed-in user's public-event access; throws `NO_SIGNER` without a signer. Works when the client failed. */
+  profiles(): Promise<ProfileAccess>;
+}
+
+/** Everything profile handlers need to read and publish the user's own public (non-Concord) events. */
+export interface ProfileAccess {
+  readonly pubkey: string;
+  /** The event store the client also uses; its loader fetches profiles and relay lists on demand. */
+  readonly store: EventStore;
+  readonly signer: Signer;
+  /** Publish to `relays` (or the fallback relays) plus extra relays; resolves the relays that accepted it. */
+  publish(event: NostrEvent, relays?: string[]): Promise<string[]>;
 }
 
 const NO_SIGNER_HINT =
@@ -45,6 +61,7 @@ export class Session implements DaemonSession, SessionAccess {
   #clientReady?: Promise<void>;
   #clientError?: string;
   #storage?: AccountStorage;
+  #profiles?: ProfileAccess;
   #lane: Promise<unknown> = Promise.resolve();
 
   constructor(readonly paths: Paths) {}
@@ -73,11 +90,8 @@ export class Session implements DaemonSession, SessionAccess {
     await this.#lane;
     const client = this.#client;
     if (!client) {
-      if (this.#signerStatus.state === "error") {
-        throw new CliError("NO_SIGNER", `Signer failed: ${this.#signerStatus.error}`, NO_SIGNER_HINT);
-      }
       if (this.#clientError) throw new CliError("NOT_READY", `Client failed to start: ${this.#clientError}`);
-      throw new CliError("NO_SIGNER", "No signer is configured", NO_SIGNER_HINT);
+      throw this.#noSigner();
     }
     try {
       await this.#clientReady;
@@ -93,6 +107,19 @@ export class Session implements DaemonSession, SessionAccess {
 
   config(): Promise<CliConfig> {
     return loadConfig(this.paths);
+  }
+
+  async profiles(): Promise<ProfileAccess> {
+    await this.#lane;
+    if (!this.#profiles) throw this.#noSigner();
+    return this.#profiles;
+  }
+
+  #noSigner(): CliError {
+    if (this.#signerStatus.state === "error") {
+      return new CliError("NO_SIGNER", `Signer failed: ${this.#signerStatus.error}`, NO_SIGNER_HINT);
+    }
+    return new CliError("NO_SIGNER", "No signer is configured", NO_SIGNER_HINT);
   }
 
   async #restore(): Promise<void> {
@@ -136,9 +163,35 @@ export class Session implements DaemonSession, SessionAccess {
     const config = await this.config();
     this.#storage = await AccountStorage.open(this.paths.accounts, pubkey);
     this.#clientError = undefined;
+    // One store for the client and the user's public events, loading what is missing from the fallback relays.
+    const fallbackRelays = config.relays?.length ? config.relays : STOCK_RELAYS;
+    const extraRelays = config.extraRelays ?? [];
+    const eventStore = new EventStore();
+    // Same loader the client builds for a store of its own (`src/client/client.ts`).
+    createEventLoaderForStore(eventStore, this.#pool, {
+      lookupRelays: fallbackRelays,
+      extraRelays: [...new Set([...fallbackRelays, ...extraRelays])],
+    });
+    const pool = this.#pool;
+    this.#profiles = {
+      pubkey,
+      store: eventStore,
+      signer,
+      async publish(event, relays) {
+        const targets = [...new Set([...(relays?.length ? relays : fallbackRelays), ...extraRelays])];
+        const responses = await pool.publish(targets, event);
+        const accepted = responses.filter((response) => response.ok).map((response) => response.from);
+        if (!accepted.length) {
+          const reasons = responses.map((response) => `${response.from}: ${response.message ?? "rejected"}`);
+          throw new CliError("TIMEOUT", "No relay accepted the event", undefined, reasons);
+        }
+        return accepted;
+      },
+    };
     const client = new ConcordClient({
       signer,
       pool: this.#pool,
+      eventStore,
       storage: this.#storage.storage,
       envelopeDatabaseFactory: this.#storage.envelopeDatabaseFactory,
       draftStore: this.#storage.draftStore,
@@ -177,6 +230,9 @@ export class Session implements DaemonSession, SessionAccess {
     }
     this.#storage?.close();
     this.#storage = undefined;
+    // The client does not own a store it was given: release its models and loader here.
+    this.#profiles?.store.dispose();
+    this.#profiles = undefined;
     const signer = this.#signer;
     this.#signer = undefined;
     if (signer instanceof NostrConnectSigner) await signer.close().catch(() => {});

@@ -114,6 +114,7 @@ export function communityHandlers(session: SessionAccess): Handlers {
         owner: pubkey === owner,
         roles: (grants.get(pubkey) ?? []).map((id) => roleNames.get(id) ?? id),
         banned: banned.has(pubkey),
+        nickname: community.nickname(pubkey),
       }));
     },
     "community.roles": async ({ community: ref }) => {

@@ -98,13 +98,13 @@ export const communityCommand = new Command()
   .action((options, community) =>
     withDaemon(options, async (rpc) => output(options, await rpc.call("community.info", { community }), renderInfo))
   )
-  .command("members <community:string>", "List members, their roles and bans.")
+  .command("members <community:string>", "List members, their nicknames, roles and bans.")
   .action((options, community) =>
     withDaemon(options, async (rpc) => {
       output(options, await rpc.call("community.members", { community }), (members) =>
         table(
-          ["npub", "owner", "roles", "banned"],
-          members.map((m) => [m.npub, m.owner ? "yes" : "", m.roles.join(", "), m.banned ? "yes" : ""]),
+          ["npub", "nickname", "owner", "roles", "banned"],
+          members.map((m) => [m.npub, m.nickname, m.owner ? "yes" : "", m.roles.join(", "), m.banned ? "yes" : ""]),
         ));
     })
   )

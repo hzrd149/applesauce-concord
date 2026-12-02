@@ -94,6 +94,29 @@ concord member ban Team npub1… --refound
 concord role grant Team npub1… Moderator   # replaces the member's whole role set
 ```
 
+## Profile and nicknames
+
+Your public Nostr profile is shared by every app. `profile set` merges your changes into the newest profile found on
+your relays, keeps the fields you did not touch, and publishes to your outbox relays. It refuses to start a profile from
+scratch unless you pass `--create`, so an unreachable relay cannot blank an existing one.
+
+```sh
+concord profile show                 # or: concord profile show npub1…
+concord profile set --name alice --about "builds things" --picture https://…/me.png
+concord profile set --unset website
+concord profile set --name alice --create   # first profile for a new key
+```
+
+A nickname is a per-community display name (up to 32 characters) that only members see. Renaming someone else needs
+`MANAGE_NICKNAMES`. `community members` shows nicknames.
+
+```sh
+concord nickname set Team "Alice (ops)"
+concord nickname show Team npub1…
+concord nickname clear Team
+concord nickname set Team "Bob" --member npub1…
+```
+
 ## Use it from an agent
 
 Every command takes `--json`. Results print as one JSON document; streaming commands (`message follow`, `watch`,

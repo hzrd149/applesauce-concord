@@ -33,6 +33,7 @@
     "npm:@noble/curves@^2.4.0": "2.4.0",
     "npm:@noble/hashes@^2.4.0": "2.4.0",
     "npm:@scure/base@^2.4.0": "2.4.0",
+    "npm:applesauce-actions@^7.1.1": "7.1.1",
     "npm:applesauce-common@^7.1.2": "7.1.2",
     "npm:applesauce-core@^7.1.3": "7.1.3",
     "npm:applesauce-extra@^7.4.1": "7.4.1_@capacitor+core@8.6.3",
@@ -2036,7 +2037,8 @@
           "jsr:@cliffy/command@^1.3.1",
           "jsr:@cliffy/prompt@^1.2.1",
           "jsr:@cliffy/table@^1.3.1",
-          "jsr:@libs/qrcode@^3.1.0"
+          "jsr:@libs/qrcode@^3.1.0",
+          "npm:applesauce-actions@^7.1.1"
         ]
       },
       "docs": {

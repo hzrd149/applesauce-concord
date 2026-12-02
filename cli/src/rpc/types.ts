@@ -100,6 +100,44 @@ export interface MemberDto {
   owner: boolean;
   roles: string[];
   banned: boolean;
+  /** Community nickname, when one is set. */
+  nickname?: string;
+}
+
+/** Public profile fields the CLI can set (NIP-01 kind 0 / NIP-24 keys). */
+export const PROFILE_FIELDS = [
+  "name",
+  "display_name",
+  "about",
+  "picture",
+  "banner",
+  "website",
+  "nip05",
+  "lud16",
+] as const;
+/** One settable profile field. */
+export type ProfileField = typeof PROFILE_FIELDS[number];
+
+/** A user's public profile (kind 0). */
+export interface ProfileDto {
+  pubkey: string;
+  npub: string;
+  /** Whether a profile event was found. */
+  found: boolean;
+  createdAt?: number;
+  /** The parsed profile content, including fields the CLI does not set. */
+  profile: Record<string, unknown>;
+  /** The user's NIP-65 outbox relays, when known. */
+  outboxes: string[];
+  /** Relays that accepted the published profile (`profile.set` only). */
+  publishedTo?: string[];
+}
+
+/** A member's community nickname. */
+export interface NicknameDto {
+  pubkey: string;
+  npub: string;
+  nickname?: string;
 }
 
 /** A role row. */

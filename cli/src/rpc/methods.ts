@@ -8,6 +8,9 @@ import type {
   InviteDto,
   MemberDto,
   MessageDto,
+  NicknameDto,
+  ProfileDto,
+  ProfileField,
   RoleDto,
   SignerStatus,
 } from "./types.ts";
@@ -77,6 +80,16 @@ export interface Methods {
     params: CommunityRef & { member: string; roles: string[] };
     result: { pubkey: string; roles: string[] };
   };
+
+  "profile.get": { params: { member?: string }; result: ProfileDto };
+  "profile.set": {
+    params: { fields?: Partial<Record<ProfileField, string>>; unset?: ProfileField[]; create?: boolean };
+    result: ProfileDto;
+  };
+
+  "nickname.get": { params: CommunityRef & { member?: string }; result: NicknameDto };
+  /** An empty `name` clears the nickname. */
+  "nickname.set": { params: CommunityRef & { name: string; member?: string }; result: NicknameDto };
 
   /** Streams {@link WatchEvent}s until the caller disconnects. */
   "watch": { params: Partial<CommunityRef>; result: null };

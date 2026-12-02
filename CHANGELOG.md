@@ -6,7 +6,8 @@
 
 - New `@applesauce/concord-cli` package: a `concord` command backed by a per-identity background daemon that keeps a
   `ConcordClient`, its signer (local key or NIP-46) and SQLite storage alive, for creating, joining, messaging, inviting
-  and moderating communities from a terminal or an agent, with `--json` output; see the Command line guide.
+  and moderating communities and managing your public profile and community nicknames from a terminal or an agent, with
+  `--json` output; see the Command line guide.
 
 ### Fixed
 
