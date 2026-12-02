@@ -9,7 +9,8 @@ interface Candidate {
 }
 
 /**
- * Pick one candidate by exact id, unique id prefix (≥ 4 chars), exact name, or unique name prefix (case-insensitive).
+ * Pick one candidate by exact id, unique id prefix (≥ 4 chars), exact name, or unique name prefix (≥ 3 chars;
+ * case-insensitive). Short prefixes are refused so a stray letter cannot aim a write at the wrong target.
  * Returns `undefined` when nothing matches; throws `AMBIGUOUS` with the candidates when several do.
  */
 export function pick<T extends Candidate>(candidates: T[], ref: string, kind: string): T | undefined {
@@ -18,7 +19,7 @@ export function pick<T extends Candidate>(candidates: T[], ref: string, kind: st
     (c) => c.id.toLowerCase() === needle,
     (c) => needle.length >= 4 && c.id.toLowerCase().startsWith(needle),
     (c) => c.name?.toLowerCase() === needle,
-    (c) => !!needle && !!c.name?.toLowerCase().startsWith(needle),
+    (c) => needle.length >= 3 && !!c.name?.toLowerCase().startsWith(needle),
   ];
   for (const test of tiers) {
     const matches = candidates.filter(test);

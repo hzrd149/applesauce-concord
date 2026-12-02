@@ -19,6 +19,7 @@ import { daemonCommand } from "./src/commands/daemon.ts";
 import { inviteCommand } from "./src/commands/invite.ts";
 import { memberCommand, roleCommand } from "./src/commands/member.ts";
 import { messageCommand } from "./src/commands/message.ts";
+import { threadCommand } from "./src/commands/thread.ts";
 import { nicknameCommand } from "./src/commands/nickname.ts";
 import { profileCommand } from "./src/commands/profile.ts";
 import { signerCommand } from "./src/commands/signer.ts";
@@ -45,6 +46,7 @@ const concord = new Command()
   .command("community", communityCommand)
   .command("channel", channelCommand)
   .command("message", messageCommand)
+  .command("thread", threadCommand)
   .command("invite", inviteCommand)
   .command("member", memberCommand)
   .command("role", roleCommand)

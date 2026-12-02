@@ -84,13 +84,36 @@ export interface ChannelDto {
 /** A rendered message. */
 export interface MessageDto {
   id: string;
+  /** 9 chat message or titled forum post, 11 legacy thread root, 1111 thread reply. */
+  kind: number;
   author: string;
   createdAt: number;
   content: string;
+  /** Inline reply target (kind 9), or the direct parent of a thread reply (kind 1111). */
   replyTo?: string;
+  /** Thread root a kind 1111 reply belongs to. */
+  thread?: string;
   subject?: string;
   edited: boolean;
   reactions: { content: string; count: number; authors: string[] }[];
+}
+
+/** A forum thread: its root post plus a reply summary. */
+export interface ThreadDto {
+  id: string;
+  author: string;
+  createdAt: number;
+  subject?: string;
+  content: string;
+  replies: number;
+  /** Newest activity in the thread (root or reply), unix seconds. */
+  lastActivity: number;
+}
+
+/** One thread with its replies, oldest first. */
+export interface ThreadViewDto {
+  root: MessageDto;
+  replies: MessageDto[];
 }
 
 /** A member row. */

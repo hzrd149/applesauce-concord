@@ -28,6 +28,7 @@ Deno.test("pick reports ambiguity with the candidates and ignores id prefixes sh
   expect(error?.code).toBe("AMBIGUOUS");
   expect(error?.data).toEqual(["aaaa1111  General", "aaaa2222  general-2"]);
   expect(pick(candidates, "bbb", "channel")).toBeUndefined();
+  expect(pick(candidates, "ra", "channel")).toBeUndefined();
 });
 
 Deno.test("resolveMember accepts hex and npub and rejects garbage", () => {

@@ -5,6 +5,7 @@ import { communityHandlers } from "./community.ts";
 import { inviteHandlers } from "./invite.ts";
 import { nicknameHandlers } from "./nickname.ts";
 import { profileHandlers } from "./profile.ts";
+import { threadHandlers } from "./thread.ts";
 import { watchHandlers } from "./watch.ts";
 
 /** Every handler that needs a running client. */
@@ -15,6 +16,7 @@ export function clientHandlers(session: SessionAccess): Handlers {
     ...inviteHandlers(session),
     ...nicknameHandlers(session),
     ...profileHandlers(session),
+    ...threadHandlers(session),
     ...watchHandlers(session),
   };
 }

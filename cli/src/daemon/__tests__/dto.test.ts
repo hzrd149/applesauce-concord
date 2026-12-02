@@ -46,6 +46,7 @@ Deno.test("messageDto groups reactions by content and reads reply and subject ta
   } as unknown as ConcordChannelMessage;
   expect(messageDto(message)).toEqual({
     id: "m",
+    kind: 9,
     author: "alice",
     createdAt: 10,
     content: "hi!",
@@ -54,6 +55,14 @@ Deno.test("messageDto groups reactions by content and reads reply and subject ta
     edited: true,
     reactions: [{ content: "+", count: 2, authors: ["bob", "carol"] }, { content: "🔥", count: 1, authors: ["bob"] }],
   });
+});
+
+Deno.test("messageDto gives a thread reply its direct parent and thread root", () => {
+  const reply = {
+    rumor: { id: "x", pubkey: "bob", content: "yes", kind: 1111, created_at: 11, tags: [["E", "root"], ["e", "mid"]] },
+    content: "yes",
+  } as unknown as ConcordChannelMessage;
+  expect(messageDto(reply)).toMatchObject({ kind: 1111, replyTo: "mid", thread: "root" });
 });
 
 Deno.test("roleDto decodes permission names and tolerates a malformed mask", () => {

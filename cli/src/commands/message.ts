@@ -7,7 +7,8 @@ import type { MessageDto } from "../rpc/types.ts";
 /** Print one message as a chat line. */
 export function renderMessage(m: MessageDto): void {
   const meta = [
-    m.replyTo ? `↪ ${short(m.replyTo, 8)}` : "",
+    m.thread ? `in thread ${short(m.thread, 8)}` : "",
+    m.replyTo && m.replyTo !== m.thread ? `↪ ${short(m.replyTo, 8)}` : "",
     m.edited ? "(edited)" : "",
     m.reactions.map((r) => `${r.content}×${r.count}`).join(" "),
   ].filter(Boolean).join(" ");
@@ -17,7 +18,8 @@ export function renderMessage(m: MessageDto): void {
   );
 }
 
-async function textFrom(text: string | undefined, stdin: boolean | undefined): Promise<string> {
+/** The message body from the argument or stdin. */
+export async function textFrom(text: string | undefined, stdin: boolean | undefined): Promise<string> {
   if (stdin) return (await new Response(Deno.stdin.readable).text()).replace(/\n$/, "");
   if (text === undefined || text === "") throw new CliError("BAD_REQUEST", "Pass the message text or --stdin");
   return text;

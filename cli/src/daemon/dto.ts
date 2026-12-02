@@ -37,10 +37,12 @@ export function messageDto(message: ConcordChannelMessage): MessageDto {
   }
   return {
     id: rumor.id,
+    kind: rumor.kind,
     author: rumor.pubkey,
     createdAt: rumor.created_at,
     content: message.content,
     replyTo: tag(rumor.tags, "q") ?? tag(rumor.tags, "e"),
+    thread: rumor.kind === 1111 ? tag(rumor.tags, "E") : undefined,
     subject: tag(rumor.tags, "subject"),
     edited: message.edit !== undefined,
     reactions: [...reactions].map(([content, authors]) => ({ content, count: authors.size, authors: [...authors] })),

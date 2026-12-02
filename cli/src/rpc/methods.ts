@@ -13,6 +13,8 @@ import type {
   ProfileField,
   RoleDto,
   SignerStatus,
+  ThreadDto,
+  ThreadViewDto,
 } from "./types.ts";
 
 type CommunityRef = { community: string };
@@ -61,6 +63,10 @@ export interface Methods {
   "message.react": { params: ChannelRef & { message: string; reaction: string }; result: { id: string } };
   "message.edit": { params: ChannelRef & { message: string; text: string }; result: { id: string } };
   "message.delete": { params: ChannelRef & { message: string }; result: { id: string } };
+  "thread.list": { params: ChannelRef & { limit?: number }; result: ThreadDto[] };
+  "thread.show": { params: ChannelRef & { thread: string; limit?: number }; result: ThreadViewDto };
+  /** Reply to a thread root or to any reply in it. */
+  "thread.reply": { params: ChannelRef & { target: string; text: string }; result: { id: string; thread: string } };
   /** Streams new {@link MessageDto}s until the caller disconnects. */
   "message.follow": { params: ChannelRef & { history?: number }; result: null };
 

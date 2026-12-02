@@ -61,8 +61,8 @@ defaults to a placeholder, so set it before sharing links with people. Agents ca
 
 ## Communities, channels and messages
 
-Communities, channels and messages accept a full id, a unique id prefix (at least 4 characters) or a name. An ambiguous
-reference fails and lists the candidates.
+Communities, channels and messages accept a full id, a unique id prefix (at least 4 characters) or a name (or a name
+prefix of at least 3 characters). An ambiguous reference fails and lists the candidates.
 
 ```sh
 concord community create "Team" --description "…" -r wss://relay.example.com
@@ -77,6 +77,23 @@ concord message list Team general -n 20
 concord message react Team general 049d8fdf "+"
 concord message follow Team general --history 5   # stream new messages
 ```
+
+## Forum threads
+
+A forum channel holds threads: titled posts with threaded replies. A thread is named by its root id, a unique id prefix
+or its title; titles and other names need at least three characters to match as a prefix.
+
+```sh
+concord channel create Team ideas --forum
+concord thread new Team ideas "Release plan" "What ships in 0.4?"
+concord thread list Team ideas            # threads, most recently active first, with reply counts
+concord thread show Team ideas "Release"  # the post and its replies, oldest first
+concord thread reply Team ideas "Release" "Docs first"
+concord thread reply Team ideas 5ccbc695 "Answering that reply"   # a reply to a reply
+```
+
+In `--json` output a thread reply has `kind: 1111`, `thread` (the root) and `replyTo` (its direct parent). Reactions,
+edits and deletes use the `message` commands with the reply's id.
 
 Writes wait until the community's authority has settled, which takes a moment after a join or a daemon start.
 
