@@ -6,14 +6,61 @@ so it is also a quick way to test the library against real relays.
 
 ## Install and run
 
+Use Deno 2.9 or newer on Linux or macOS. To run the latest repository version without cloning or installing it:
+
+```sh
+deno run -A --no-config --no-lock \
+  --reload=https://raw.githubusercontent.com/hzrd149/applesauce-concord/master/ \
+  https://raw.githubusercontent.com/hzrd149/applesauce-concord/master/cli/run.ts --help
+```
+
+Replace `--help` with any command and its arguments. `--reload` refreshes the launcher and repository configuration; the
+launcher also refreshes CLI and library source from the same repository. Replace `master` in both URLs with a commit SHA
+to pin a revision. After updating, run `daemon restart` so an already-running daemon uses the new code.
+
+For repeated agent calls, define a shell function:
+
+```sh
+concord() {
+  deno run -A --no-config --no-lock \
+    --reload=https://raw.githubusercontent.com/hzrd149/applesauce-concord/master/ \
+    https://raw.githubusercontent.com/hzrd149/applesauce-concord/master/cli/run.ts "$@"
+}
+concord status --json
+```
+
+Published releases and local checkouts can also be run with Deno:
+
 ```sh
 deno run -A jsr:@applesauce/concord-cli --help
 
-# or install a `concord` binary
+# install a `concord` command (requires Deno at runtime)
 deno install -g -A -n concord jsr:@applesauce/concord-cli
 
 # from a checkout of this repository
+deno install
 deno task cli --help
+```
+
+### Compile a standalone binary
+
+From a checkout:
+
+```sh
+deno install
+deno task cli:compile
+./.artifacts/concord --help
+```
+
+The single executable includes the runtime, CLI, library and dependencies; copy it to another machine with the same OS
+and architecture and run it without Deno or a checkout. Both commands and the background daemon use that executable. It
+still uses the host's `sh` to detach the daemon.
+
+To choose an output path or cross-compile, invoke Deno directly:
+
+```sh
+deno compile --allow-read --allow-write --allow-env --allow-net --allow-sys --allow-run \
+  --target aarch64-apple-darwin --output .artifacts/concord-macos-arm64 cli/main.ts
 ```
 
 ## The daemon

@@ -6,6 +6,9 @@
 
 - `sendMessage` takes a `roles` option to mention Roles by id, written as role tags beside text that names each Role.
 
+- The CLI can now run directly from a GitHub checkout URL with `cli/run.ts` or as a standalone executable built with
+  `deno task cli:compile`, including automatic background daemon startup.
+
 - New `@applesauce/concord-cli` package: a `concord` command backed by a per-identity background daemon that keeps a
   `ConcordClient`, its signer (local key or NIP-46) and SQLite storage alive, for creating, joining, messaging, inviting
   and moderating communities and managing your public profile and community nicknames from a terminal or an agent, with

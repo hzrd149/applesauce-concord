@@ -52,10 +52,23 @@ export async function connectDaemon(paths: Paths, options: ConnectOptions = {}):
 }
 
 /** Build the argv that runs the daemon in the foreground for `paths`. */
-export function daemonArgs(paths: Paths, entry: URL): { args: string[]; cwd?: string } {
+export function daemonArgs(
+  paths: Paths,
+  entry: URL,
+  compiled: boolean = Deno.build.standalone,
+): { args: string[]; cwd?: string } {
+  const command = ["daemon", "run", "--background", "--data-dir", paths.dataDir];
+  if (compiled) return { args: command };
   const isFile = entry.protocol === "file:";
   const module = isFile ? fromFileUrl(entry) : entry.href;
-  const args = ["run", ...DAEMON_PERMISSIONS, module, "daemon", "run", "--background", "--data-dir", paths.dataDir];
+  const args = [
+    "run",
+    ...DAEMON_PERMISSIONS,
+    "--allow-run",
+    ...(!isFile ? ["--no-config", "--no-lock"] : []),
+    module,
+    ...command,
+  ];
   // Run local checkouts from the module's folder so Deno discovers the workspace config and import map.
   return { args, cwd: isFile ? fromFileUrl(new URL(".", entry)) : undefined };
 }
@@ -70,7 +83,8 @@ const LAUNCHER = 'log="$1"; shift; ' +
 export async function spawnDaemon(paths: Paths, options: ConnectOptions = {}): Promise<Deno.ChildProcess> {
   await ensureDirs(paths);
   await Deno.writeTextFile(paths.log, "", { append: true, mode: 0o600 });
-  const entry = options.entry ?? new URL("../../main.ts", import.meta.url);
+  const launcher = Deno.env.get("CONCORD_CLI_LAUNCHER");
+  const entry = options.entry ?? (launcher ? new URL(launcher) : new URL("../../main.ts", import.meta.url));
   const { args, cwd } = daemonArgs(paths, entry);
   const env: Record<string, string> = {};
   if (options.debug) env.DEBUG = "applesauce:concord*";

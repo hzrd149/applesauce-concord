@@ -75,6 +75,7 @@ Most apps only need the root import, which includes the client. `/client` expose
 - Guides: [client](./docs/guide/client.md), [messaging](./docs/guide/messaging.md), [pins](./docs/guide/pins.md),
   [invites](./docs/guide/invites.md), [administration](./docs/guide/admin.md), [storage](./docs/guide/storage.md),
   [audio and video](./docs/guide/audio-video.md)
+- [Command line](./docs/guide/cli.md): run the latest CLI directly from GitHub with Deno, or build a standalone binary
 - [API reference on JSR](https://jsr.io/@applesauce/concord/doc)
 
 **AI agents:** read [`docs/agents.md`](./docs/agents.md) before writing code against this library. The docs site also
