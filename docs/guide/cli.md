@@ -70,6 +70,8 @@ concord community join "https://…/invite/naddr1…#…" --wait-live
 concord community list
 concord community info Team        # relays, authority and sync coverage
 concord channel list Team
+concord category list Team
+concord channel move Team general --category Lobby --after welcome   # or --no-category, --before
 
 concord message send Team general "hello"
 concord message send Team general --reply-to 049d8fdf "agreed"

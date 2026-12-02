@@ -1,4 +1,6 @@
-import type { ConcordChannel, ConcordChannelMessage, ConcordCommunity } from "@applesauce/concord/client";
+import type { ChannelView, ConcordChannel, ConcordChannelMessage, ConcordCommunity } from "@applesauce/concord/client";
+import type { CategoryDocument } from "@applesauce/concord/helpers";
+import type { ChannelDto } from "../../rpc/types.ts";
 import { filter, firstValueFrom, map, timeout } from "rxjs";
 import { CliError } from "../../rpc/errors.ts";
 import { channelDto, messageDto } from "../dto.ts";
@@ -66,6 +68,44 @@ async function ownNewest(channel: ConcordChannel, pubkey: string, text: string, 
   ).catch(() => "");
 }
 
+async function liveCategories(community: ConcordCommunity): Promise<readonly CategoryDocument[]> {
+  return (await current(community.categories$, [], 2_000)).filter((c) => !c.deleted);
+}
+
+async function categoryNames(community: ConcordCommunity): Promise<Map<string, string>> {
+  return new Map((await liveCategories(community)).flatMap((c) => c.name ? [[c.id, c.name]] : []));
+}
+
+function named(dto: ChannelDto, names: Map<string, string>): ChannelDto {
+  const categoryName = dto.category ? names.get(dto.category) : undefined;
+  return categoryName ? { ...dto, categoryName } : dto;
+}
+
+/** Resolve a category by id, id prefix or name. */
+async function resolveCategory(community: ConcordCommunity, ref: string): Promise<CategoryDocument> {
+  const categories = await liveCategories(community);
+  const found = pick(categories.map((c) => ({ id: c.id, name: c.name, category: c })), ref, "category");
+  if (!found) {
+    throw new CliError("NOT_FOUND", `No category matches "${ref}"`, "List categories with `concord category list`.");
+  }
+  return found.category;
+}
+
+/** The channel's view once `ready` holds for it, or undefined after 10 s. */
+async function waitForView(
+  community: ConcordCommunity,
+  id: string,
+  ready: (view: ChannelView) => boolean,
+): Promise<ChannelView | undefined> {
+  return await firstValueFrom(
+    community.channelViews$.pipe(
+      map((views) => views.find((v) => v.channel_id === id)),
+      filter((v): v is ChannelView => v !== undefined && ready(v)),
+      timeout({ first: 10_000 }),
+    ),
+  ).catch(() => undefined);
+}
+
 /** Channel and message handlers. */
 export function channelHandlers(session: SessionAccess): Handlers {
   const open = async (params: { community: string; channel: string }, write = false) => {
@@ -78,19 +118,46 @@ export function channelHandlers(session: SessionAccess): Handlers {
   return {
     "channel.list": async ({ community: ref }) => {
       const community = resolveCommunity(await session.client(), ref);
-      return (await current(community.channelViews$, [], 2_000)).map(channelDto);
+      const names = await categoryNames(community);
+      return (await current(community.channelViews$, [], 2_000)).map((v) => named(channelDto(v), names));
     },
-    "channel.create": async ({ community: ref, name, private: isPrivate, forum }) => {
+    "channel.create": async ({ community: ref, name, private: isPrivate, forum, category: categoryRef }) => {
       const community = resolveCommunity(await session.client(), ref);
       await whenAuthoritative(community);
-      const id = await community.admin.createChannel(name, { private: isPrivate, view: forum ? "forum" : undefined });
-      const views = await firstValueFrom(
-        community.channelViews$.pipe(filter((all) => all.some((v) => v.channel_id === id)), timeout({ first: 10_000 })),
-      ).catch(() => []);
-      const view = views.find((v) => v.channel_id === id);
+      const category = categoryRef ? (await resolveCategory(community, categoryRef)).id : undefined;
+      const id = await community.admin.createChannel(name, {
+        private: isPrivate,
+        view: forum ? "forum" : undefined,
+        category,
+      });
+      const view = await waitForView(community, id, () => true);
       return view
-        ? channelDto(view)
-        : { id, name, private: !!isPrivate, view: forum ? "forum" : "chat", accessible: true };
+        ? named(channelDto(view), await categoryNames(community))
+        : { id, name, private: !!isPrivate, view: forum ? "forum" : "chat", accessible: true, category };
+    },
+    "channel.move": async (params) => {
+      const { community, id } = await open(params, true);
+      const category = params.category === undefined || params.category === null
+        ? params.category
+        : (await resolveCategory(community, params.category)).id;
+      const sibling = async (ref?: string) => ref ? await resolveChannelId(community, ref) : undefined;
+      await community.admin.moveChannel(id, {
+        category,
+        before: await sibling(params.before),
+        after: await sibling(params.after),
+      });
+      // Wait until the move shows in the folded channel list, so the reply reflects it.
+      const view = await waitForView(
+        community,
+        id,
+        (v) => category === undefined || (v.category ?? null) === category,
+      );
+      if (!view) throw new CliError("TIMEOUT", "The move was published but has not shown up yet");
+      return named(channelDto(view), await categoryNames(community));
+    },
+    "category.list": async ({ community: ref }) => {
+      const community = resolveCommunity(await session.client(), ref);
+      return (await liveCategories(community)).map((c) => ({ id: c.id, name: c.name, position: c.position }));
     },
     "channel.delete": async (params) => {
       const { community, id } = await open(params, true);

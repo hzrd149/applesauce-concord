@@ -79,6 +79,15 @@ export interface ChannelDto {
   accessible: boolean;
   topic?: string;
   category?: string;
+  /** The category's display name, when the channel is filed under one. */
+  categoryName?: string;
+}
+
+/** A sidebar category. */
+export interface CategoryDto {
+  id: string;
+  name?: string;
+  position?: string;
 }
 
 /** A rendered message. */

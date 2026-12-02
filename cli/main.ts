@@ -12,7 +12,7 @@
  * @module
  */
 import { Command, ValidationError } from "@cliffy/command";
-import { channelCommand } from "./src/commands/channel.ts";
+import { categoryCommand, channelCommand } from "./src/commands/channel.ts";
 import { communityCommand } from "./src/commands/community.ts";
 import { configCommand } from "./src/commands/config.ts";
 import { daemonCommand } from "./src/commands/daemon.ts";
@@ -45,6 +45,7 @@ const concord = new Command()
   .command("status", statusCommand)
   .command("community", communityCommand)
   .command("channel", channelCommand)
+  .command("category", categoryCommand)
   .command("message", messageCommand)
   .command("thread", threadCommand)
   .command("invite", inviteCommand)

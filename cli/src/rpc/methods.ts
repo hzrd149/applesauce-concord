@@ -1,5 +1,6 @@
 import type { CliConfig } from "../config.ts";
 import type {
+  CategoryDto,
   ChannelDto,
   CommunityInfo,
   CommunitySummary,
@@ -50,10 +51,16 @@ export interface Methods {
 
   "channel.list": { params: CommunityRef; result: ChannelDto[] };
   "channel.create": {
-    params: CommunityRef & { name: string; private?: boolean; forum?: boolean };
+    params: CommunityRef & { name: string; private?: boolean; forum?: boolean; category?: string };
     result: ChannelDto;
   };
   "channel.delete": { params: ChannelRef; result: { deleted: string } };
+  /** Re-file (`category`, or `null` to unfile) and/or reorder (`before`/`after` a sibling channel). */
+  "channel.move": {
+    params: ChannelRef & { category?: string | null; before?: string; after?: string };
+    result: ChannelDto;
+  };
+  "category.list": { params: CommunityRef; result: CategoryDto[] };
 
   "message.list": { params: ChannelRef & { limit?: number }; result: MessageDto[] };
   "message.send": {
