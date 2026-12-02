@@ -17,7 +17,7 @@ export type Handlers = { [M in MethodName]?: MethodHandler<M> };
 /** What the daemon core needs from the session that owns the signer and client. */
 export interface DaemonSession {
   /** Status fields owned by the session. */
-  status(): Pick<DaemonStatus, "signer" | "client" | "clientError">;
+  status(): Promise<Pick<DaemonStatus, "signer" | "client" | "clientError">>;
   /** Method handlers the session serves. */
   handlers(): Handlers;
   /** Begin background work (signer restore, client start); must not block serving. */
@@ -44,7 +44,7 @@ export type RunDaemonResult = "stopped" | "already-running";
 /** A session with no signer; every client method reports `NO_SIGNER`. */
 export function emptySession(): DaemonSession {
   return {
-    status: () => ({ signer: { type: "none", state: "none" }, client: null }),
+    status: async () => ({ signer: { type: "none", state: "none" }, client: null }),
     handlers: () => ({}),
     start: () => {},
     dispose: async () => {},
@@ -68,13 +68,13 @@ export async function runDaemon(paths: Paths, options: RunDaemonOptions = {}): P
   const stopped = Promise.withResolvers<void>();
   const stop = () => stopped.resolve();
 
-  const status = (): DaemonStatus => ({
+  const status = async (): Promise<DaemonStatus> => ({
     pid: Deno.pid,
     version: VERSION,
     startedAt,
     dataDir: paths.dataDir,
     socket: paths.socket,
-    ...session.status(),
+    ...(await session.status()),
   });
 
   const core: Handlers = {

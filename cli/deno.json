@@ -14,7 +14,8 @@
       "ES2022",
       "ESNext.Disposable",
       "deno.ns",
-      "deno.window"
+      "DOM",
+      "DOM.Iterable"
     ],
     "isolatedDeclarations": false
   }

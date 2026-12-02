@@ -12,7 +12,9 @@
  * @module
  */
 import { Command, ValidationError } from "@cliffy/command";
+import { configCommand } from "./src/commands/config.ts";
 import { daemonCommand } from "./src/commands/daemon.ts";
+import { signerCommand } from "./src/commands/signer.ts";
 import { statusCommand } from "./src/commands/status.ts";
 import { reportError } from "./src/output.ts";
 import { VERSION } from "./src/version.ts";
@@ -32,6 +34,8 @@ const concord = new Command()
     this.showHelp();
   })
   .command("status", statusCommand)
+  .command("signer", signerCommand)
+  .command("config", configCommand)
   .command("daemon", daemonCommand);
 
 if (import.meta.main) {
