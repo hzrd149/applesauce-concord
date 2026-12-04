@@ -48,6 +48,9 @@ The constructor does no network or storage I/O. Only `signer` is required.
 - `historySync` (default `"background"`): backfill messages from older held epochs without delaying current readiness.
   Set `"off"` to skip automatic backward message reads; cached history stays readable and required authority reads still
   run. A client can instead pass a selector that returns either policy for each community's material.
+- `channelSync`: initial message acquisition defaults for public and private channels; defaults to current catchup, live
+  messages and permitted history, with background catchup priority. Set all three booleans to `false` to start without
+  eager channel message reads, then enable selected handles. See [Channel sync](./messaging#channel-sync).
 - `autoUnlock` (default `false`): decrypt the user's lists and incoming Direct Invites with the signer automatically.
 - `autoSaveCommunityList` (default `false`): republish the Community List after sync changes it.
 - `watchDirectInvites` (default `true`): start reading the Direct Invite inbox during `start()`.
@@ -86,11 +89,19 @@ fragments to finish processing.
 
 ## Lifecycle
 
-Communities start authority, current-message and historical reads independently; sharing an event store does not put one
-community or channel behind another's unfinished relay read. Each read uses the SDK loader's relay concurrency, with
-bounded descriptor and ingestion queues rather than a shared transport gate. Ingestion budgets apply per stream, so
-total pending memory grows with active reads. Only verified messages enter durable storage, and restarting recovers
-retained history from relays.
+Current authority acquisition dispatches before automatic channel message catchup, without waiting for relay completion.
+Channel catchup shares four logical-channel slots across a client, with one separate historical slot; foreground
+priority affects current catchup, not live subscriptions or required authority, access and rekey evidence. Healthy
+arrivals remain usable while another relay is silent. Foreground priority can cancel one background channel's optional
+current reads to make room for the selected channel; admitted writes drain before the foreground starts, and the
+background read is requeued using retained data. Required evidence and history are not preemption targets. Each admitted
+channel runs at most two message subjobs per lane; additional historical segments can queue behind them. These are
+channel limits, not per-relay request limits.
+
+Your own writes keep going out after a failure: each community re-sends your messages, reactions, role and invite
+changes and Guestbook entries from the last week, unchanged, to any community relay that has not stored them. It tries
+again with backoff, at once when relays reconnect, and on the next start, so a publish that reached no relay or only
+some of them still spreads to all of them.
 
 Background progress alone does not repeat unchanged root-rotation reads or signer decryptions; changed proof inputs and
 explicit retries still reevaluate the held keys.
@@ -120,11 +131,13 @@ explicit retries still reevaluate the held keys.
 
 ## Client observables
 
-`communities$`, `phase$`, `communityListDirty$` and `directInvites$` are read-only `ValueStream`s: subscribe for changes
-or read `.value` for the latest one. Only the client writes them.
+`communities$`, `phase$`, `restored$`, `communityListDirty$` and `directInvites$` are read-only `ValueStream`s:
+subscribe for changes or read `.value` for the latest one. Only the client writes them.
 
 - `communities$`: the folded state of every running community (plain snapshots, not engines).
 - `phase$`: `"idle"`, `"starting"` or `"ready"`.
+- `restored$`: local memberships and their engines are available, including when the local list is empty; resets to
+  `false` on stop, failed startup or disposal.
 - `status$`: phase plus aggregated syncing, live and connected flags across all communities.
 - `memberships$` / `memberships()`: the user's Community List as one value. Entries carry community keys, so treat them
   as secrets.
@@ -134,6 +147,11 @@ or read `.value` for the latest one. Only the client writes them.
 - `directInvites$`: pending, decrypted and dismissed Direct Invites.
 - `cleanupStatus$`: account-owned deletion barriers, including communities no longer open.
 - `directInviteStatus$` and `invites.status$`: current reception, dismissal and Invite List failures.
+
+Community-scoped consumers can begin when `restored$` becomes true while `start()` continues reconciling relay lists.
+Observe startup failures and cancellation while waiting; a failed start need not ever emit true. Membership changes and
+a reconciled community listing should still await `start()`. Restoration does not imply channel readiness: chat writes
+use the channel's `writeReadiness$`.
 
 To get the engine for a snapshot, look it up by id:
 
@@ -149,7 +167,8 @@ client.communities$.subscribe((states) => {
 ## Manage memberships
 
 - `createNewCommunity(name, description, relays)`: creates a community with a `#general` channel and joins it. Pass `[]`
-  to use the client's relays.
+  to use the client's relays; setup stays private until each setup event is locally accepted and acknowledged by at
+  least one relay, then membership is saved locally and its engine starts.
 - `joinByLink(url)`: joins from an invite link. See [Invites](./invites).
 - `joinByBundle(bundle)`: joins from an invite bundle, for example from a Direct Invite.
 - `leave(communityId)`: leaves and records the leave for the user's other devices.
@@ -159,11 +178,27 @@ client.communities$.subscribe((states) => {
 
 Call these after `start()` resolves; before that they reject.
 
+Interrupted creation retains its identity and exact publications privately and attempts recovery on the next `start()`,
+without blocking other communities. It is not listed as a community until setup completes. Creation errors and the
+configured logger identify the community and failed stage; background recovery failures use that logger, not a public
+pending-creation observable. Calling `createNewCommunity` again creates another identity, not a retry.
+
+Pending records contain sensitive community keys and setup content and use the configured `ConcordStorage` at-rest
+policy, like the membership mirror. Use an encrypting adapter when needed. Recovery across process restarts requires
+persistent storage; the memory fallback cannot provide it, and power-loss durability depends on the adapter and
+hardware. Creation does not accept a cancellation signal; disconnecting a caller does not cancel a running daemon's
+creation.
+
+Creation completion confirms setup, not every relay's replication or settled write authority. Await `authoritative$` or
+observe `can$` before administration, and still handle rejected writes; remote list publication has its own status.
+
 Good to know:
 
 - Joins return immediately. The engine is already started; watch `community.phase$` until it is `"live"`.
 - Retrying a join is safe and finishes a join that failed part-way, for example when the signer declined.
 - Always leave with `client.leave(id)`, not `community.leave()`, so the leave reaches your other devices.
+- A dissolved community can also be left: membership and local content are removed without posting to the sealed
+  community, while verified dissolution evidence stays on this device to reject stale invitations after restart.
 - Leaving drops the community's keys. To keep reading old history, save `community.material` yourself first.
 - Membership actions await their required local durable changes and action publications; optional remote Community List
   synchronization can remain pending or failed in `communityListStatus$`, so a successful leave need not be repeated.
@@ -372,3 +407,9 @@ appLog("client view opened");
 ```
 
 Library traces use concise text with relevant IDs, counts, decision reasons and error messages rather than object dumps.
+
+For startup timing only, enable `DEBUG=applesauce:concord*:startup` (or the same browser debug pattern). These bounded,
+internal records distinguish local restore/replay, capability and AUTH-handler work, relay outcomes, dependencies,
+durable drainage, material preflight/commit, and usable versus authoritative milestones without recording keys, relay
+URLs, event content or error payloads. A finished local span is not proof of relay coverage or successful AUTH;
+readiness and authority rules are unchanged.

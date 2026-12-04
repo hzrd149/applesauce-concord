@@ -181,7 +181,7 @@ describe("titled forum posts (FORUM-01, FORUM-02, DEC-03)", () => {
       const before = f.net.published.length;
       const send = f.community.messaging.sendMessage.bind(f.community.messaging) as (
         ...args: unknown[]
-      ) => Promise<void>;
+      ) => Promise<string>;
       const id = "a".repeat(64);
       const author = "b".repeat(64);
       const files = [new Blob(["file"])];

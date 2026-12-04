@@ -16,12 +16,16 @@ import { type ConcordStorage, type NormalizedConcordStorage, normalizeStorage } 
 import { defaultStorage } from "../storage/key-value/local-storage.ts";
 import { createMemoryMediaStoreFactory } from "../storage/media/memory.ts";
 import type { ConcordMediaStoreFactory } from "../storage/media/store.ts";
+import type { ConcordChannelSyncPolicy } from "../channels/sync-policy.ts";
+import { ChannelCatchupScheduler } from "../sync/channel-catchup.ts";
 
 /** Backward synchronization policy for one community. */
 export type HistorySyncMode = "background" | "off";
 
 /** The options a client or a standalone community resolves its {@link CommunityEnvironment} from. */
 export interface CommunityEnvironmentOptions {
+  /** Initial channel message acquisition defaults; each channel can override them independently. */
+  channelSync?: Partial<ConcordChannelSyncPolicy>;
   /** Account key-value persistence; defaults to plaintext local storage when available, otherwise memory. */
   storage?: ConcordStorage;
   /** Ciphertext media cache; defaults to bounded memory. */
@@ -46,6 +50,8 @@ export interface CommunityEnvironmentOptions {
 
 /** The resolved settings a community reads; borrowed from its owner, which alone releases them. */
 export interface CommunityEnvironment {
+  readonly channelSync: Partial<ConcordChannelSyncPolicy>;
+  readonly channelCatchup: ChannelCatchupScheduler;
   /** Normalized account key-value persistence. */
   readonly storage: NormalizedConcordStorage;
   /** Ciphertext media cache factory. */
@@ -89,6 +95,8 @@ export function resolveCommunityEnvironment(
   let extras: ExtraRelays | undefined;
   let disposed = false;
   return {
+    channelSync: { ...options.channelSync },
+    channelCatchup: new ChannelCatchupScheduler(),
     storage: options.storage ? normalizeStorage(options.storage) : defaultStorage(),
     mediaFactory: options.mediaFactory ?? createMemoryMediaStoreFactory(),
     envelopeDatabaseFactory: options.envelopeDatabaseFactory ?? createMemoryEnvelopeDatabaseFactory(),

@@ -11,6 +11,7 @@ import { type CommunityState, type DecodedEvent, type JoinMaterial, PERM } from 
 import {
   type Envelope,
   type EnvelopeSource,
+  type EnvelopeWriteReceipt,
   StaleEnvelopeCursorError,
   type StoredEnvelope,
 } from "../storage/envelopes/database.ts";
@@ -309,6 +310,7 @@ interface Bucket {
   readonly rows: Map<string, Candidate>;
   bytes: number;
   status: MembershipLocalStatus;
+  coverage?: { generation: string; revision: number };
 }
 
 interface ChunkGroup extends SnapshotIdentity {
@@ -421,6 +423,51 @@ export class MembershipProjections {
     this.replace(partition, "activity", rows, localComplete);
   }
 
+  /** Apply exact activity effects only to a complete, matching-generation baseline; otherwise request replay. */
+  applyActivityReceipt(receipt: EnvelopeWriteReceipt): boolean {
+    if (this.disposed) return false;
+    const bucket = this.buckets.activity.get(receipt.lease.partition);
+    const coverage = bucket?.coverage;
+    if (!bucket || bucket.status !== "ready" || !coverage || coverage.generation !== receipt.lease.generation) {
+      return false;
+    }
+    if (receipt.revision <= coverage.revision) return true;
+    if (receipt.complete === false || receipt.previousRevision !== coverage.revision) return false;
+    const updates = new Map<string, Candidate | undefined>();
+    for (const removed of receipt.removed ?? []) updates.set(removed.wrapId, undefined);
+    for (const row of receipt.rows) {
+      if (row.partition !== receipt.lease.partition) return false;
+      updates.set(row.wrapId, candidate(structuredClone(row), "activity"));
+    }
+    let count = this.rows;
+    let bytes = this.bytes;
+    for (const [id, item] of updates) {
+      const previous = bucket.rows.get(id);
+      count += Number(!!item) - Number(!!previous);
+      bytes += (item?.bytes ?? 0) - (previous?.bytes ?? 0);
+    }
+    if (count > this.maxRows || bytes > this.maxBytes) return false;
+    const touched = new Set<string>();
+    for (const [id, item] of updates) {
+      const previous = bucket.rows.get(id);
+      if (previous) {
+        this.unindex(previous);
+        for (const member of previous.members) touched.add(member);
+        bucket.bytes -= previous.bytes;
+        bucket.rows.delete(id);
+      }
+      if (item) {
+        bucket.rows.set(id, item);
+        bucket.bytes += item.bytes;
+        this.index(item);
+        for (const member of item.members) touched.add(member);
+      }
+    }
+    coverage.revision = receipt.revision;
+    this.recompute(touched);
+    return true;
+  }
+
   /** Fence a potentially destructive change immediately; consumers must not use the old proof while replaying. */
   invalidate(partition: string, input: MembershipInput): void {
     if (this.disposed) return;
@@ -453,6 +500,7 @@ export class MembershipProjections {
     this.working.set(key, controller);
     const current = this.buckets[input].get(name) ?? emptyBucket("provisional");
     current.status = "provisional";
+    current.coverage = undefined;
     this.buckets[input].set(name, current);
     // Starting a read changes readiness, not the retained candidates. Guestbook
     // readiness may still withdraw omission proof and therefore reproject members.
@@ -488,7 +536,10 @@ export class MembershipProjections {
             if (!retained) break;
             if (!page.cursor) {
               // A narrowed read can seed positives but cannot attest the entire partition.
-              if (!scope || Object.keys(scope).length === 0) next.status = "ready";
+              if (!scope || Object.keys(scope).length === 0) {
+                next.status = "ready";
+                next.coverage = { generation: partition.lease.generation, revision };
+              }
               break;
             }
             if (page.cursor === cursor) throw new StaleEnvelopeCursorError();
@@ -567,9 +618,11 @@ export class MembershipProjections {
     if (this.disposed) return;
     const item = candidate(row, input);
     if (!item || !this.canOpen(row.partition, input)) return;
-    this.cancel(row.partition, input);
     const bucket = this.buckets[input].get(row.partition) ?? emptyBucket("provisional");
     const previous = bucket.rows.get(row.wrapId);
+    if (previous && JSON.stringify(previous.row) === JSON.stringify(row)) return;
+    this.cancel(row.partition, input);
+    bucket.coverage = undefined;
     this.buckets[input].set(row.partition, bucket);
     if (
       this.rows + (previous ? 0 : 1) > this.maxRows ||

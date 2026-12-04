@@ -178,11 +178,14 @@ export class AccountStorageLifecycle {
    * @param communityId The community to open.
    * @throws {CleanupPendingError} while a cleanup keeps the community closed
    */
-  async openCommunity(account: string, communityId: string): Promise<void> {
+  async openCommunity(account: string, communityId: string, assertCurrent?: () => void): Promise<void> {
+    assertCurrent?.();
     await this.waitForCleanup(communityId);
+    assertCurrent?.();
     const db = this.options.envelopeDatabaseFactory(account, communityId);
     try {
       const current = await db.communityState();
+      assertCurrent?.();
       if (this.blocked(communityId) || current.state === "closing") throw new CleanupPendingError();
       if (current.state === "erased") await db.reopenCommunity(current.generation);
     } finally {

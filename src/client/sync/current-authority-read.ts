@@ -33,6 +33,7 @@ import {
 } from "./sync-stream.ts";
 import { observeRotationSigner } from "./rotation-observation.ts";
 import { type ControlRecoveryScope, observePendingControl } from "./control-recovery.ts";
+import { StartupTrace } from "./startup-trace.ts";
 import type { ControlPendingEvidence, DecodedEvent, JoinMaterial } from "../../types.ts";
 import {
   claimControlRequests,
@@ -59,6 +60,8 @@ import {
 
 /** Lifecycle hooks for an accepted epoch's authority read, separate from data completion. */
 export interface AuthorityEpochOptions {
+  /** First authority transport subscription installed after local replay; never a completion barrier. */
+  onTransportStart?: () => void;
   /** Engine-owned incoming transport, which can outlive the epoch it started on. */
   incoming?: IncomingAuthority;
   /** Resolve this finite set of exact control dependencies using authenticated,
@@ -84,6 +87,7 @@ export interface AuthorityEpochOptions {
 
 /** Engine-owned incoming transport, which can outlive the epoch it started on. */
 export interface IncomingAuthority {
+  onTransportStart?: () => void;
   track: (work: Promise<unknown>, retire: () => void) => void;
   route: StreamSyncContext["route"];
   usable: () => void;
@@ -94,6 +98,7 @@ export interface IncomingAuthority {
 }
 
 interface IncomingCoreOptions {
+  onTransportStart?: () => void;
   track: IncomingAuthority["track"];
   route: StreamSyncContext["route"];
 }
@@ -117,14 +122,14 @@ export function incomingCore(
   ctx: SyncRead,
   keys: ConcordKeys,
   authors: string[],
-  { track, route }: IncomingCoreOptions,
+  { track, route, onTransportStart }: IncomingCoreOptions,
 ): IncomingRun {
   const controller = new AbortController();
   const retire = () => controller.abort();
   const signal = AbortSignal.any([ctx.signal, controller.signal]);
   const run = async (events: Subject<IngressSignal>) => {
     const ingress = streamAuthorIngress(
-      { ...ctx, signal, route },
+      { ...ctx, signal, route, onTransportStart },
       authors,
       keys.planes,
       {
@@ -239,6 +244,8 @@ export async function syncAuthorityEpoch(
   prior?: ConcordKeys,
   options: AuthorityEpochOptions = {},
 ): Promise<EpochResult> {
+  const trace = new StartupTrace(ctx.logger, { scope: "authority" });
+  trace.mark("authority", "started");
   if (options.incoming && (ctx.controlHistory?.length ?? 0) > MAX_CURRENT_EVIDENCE) {
     throw new Error("Current Control evidence budget exceeded");
   }
@@ -272,6 +279,11 @@ export async function syncAuthorityEpoch(
       ![...attempt.history.values()].some((event) => matchesControlEvidence(event, request, binding))
     );
     if (!unresolved.length || signal.aborted) return;
+    trace.mark("dependency-recovery", "started", { count: unresolved.length });
+    for (const reason of ["chain-gap", "missing-pin", "pin-mismatch"] as const) {
+      const count = unresolved.filter((pending) => pending.reason === reason).length;
+      if (count) trace.mark("dependency-recovery", "pending", { count, reason });
+    }
     const claims = new Set<string>();
     const scope: ControlRecoveryScope = {
       signal,
@@ -302,6 +314,7 @@ export async function syncAuthorityEpoch(
       // A canceled acquisition made no completeness claim. Permit the latest snapshot/final pass to retry it,
       // without reclaiming any cumulative request budget.
       if (signal.aborted) { for (const key of claims) attempt.requested.delete(key); }
+      trace.mark("dependency-recovery", signal.aborted ? "cancelled" : "finished");
     }
   };
   const recovery = options.pendingControl$ && options.resolveControlEvidence
@@ -334,14 +347,19 @@ export async function syncAuthorityEpoch(
       walkSignal,
       async () => await recovery?.stop(),
       (pending) => recover(pending, walkSignal),
+      trace,
     );
     if (recoveryFailure) throw recoveryFailure.cause;
     return result;
+  } catch (error) {
+    trace.mark("authority", walkSignal.aborted ? "cancelled" : "error");
+    throw error;
   } finally {
     try {
       await recovery?.stop();
     } finally {
       releaseRecovery();
+      trace.mark("authority", walkSignal.aborted ? "cancelled" : "finished");
     }
   }
 }
@@ -355,6 +373,7 @@ async function readAuthorityAttempt(
   walkSignal: AbortSignal,
   stopIncremental: () => Promise<void>,
   recover: (pending: readonly ControlPendingEvidence[]) => Promise<void>,
+  trace: StartupTrace,
 ): Promise<EpochResult> {
   // 1. Derive with no channels yet; register the core planes.
   const evidence = openEpoch(ctx, material, prior, attempt, options.incoming?.signal);
@@ -364,7 +383,10 @@ async function readAuthorityAttempt(
   // authority never waits on the guestbook.
   const coreAuthors = [keys.control.pk, keys.dissolved.pk, keys.nextBaseRekey.key.pk];
   if (options.incoming) {
-    const early = await readIncomingCore(ctx, evidence, material, coreAuthors, options.incoming, walkSignal);
+    const early = await readIncomingCore(ctx, evidence, material, coreAuthors, {
+      ...options.incoming,
+      onTransportStart: options.onTransportStart,
+    }, walkSignal);
     if (early) return early;
   } else if (await readCoreBatch(ctx, evidence, material, coreAuthors)) {
     return { epoch: material.root_epoch, keys, transition: "dissolved", rumors: evidence.rumors };
@@ -387,6 +409,11 @@ async function readAuthorityAttempt(
     options.onReady?.(evidence.keys);
   }
   const requests = authorityDependencyRequests(material, state1, evidence);
+  trace.mark("dependencies", "started", { count: requests.length });
+  for (const reason of ["chain-gap", "missing-pin", "pin-mismatch"] as const) {
+    const count = requests.filter((pending) => pending.reason === reason).length;
+    if (count) trace.mark("dependencies", "pending", { count, reason });
+  }
   const needed = claimDependencyAuthors(material, requests, attempt);
   let dependencyCoverage: StreamBatch | undefined;
   if (needed.size && !walkSignal.aborted) {
@@ -424,6 +451,7 @@ async function readAuthorityAttempt(
     }
   }
   const { state0 } = refoldEpoch(ctx, evidence, material, prior);
+  trace.mark("dependencies", "finished", { count: state0.controlVerification?.pending.length ?? 0 });
   if (!ctx.signal.aborted && canonicalJson(state0.channels) !== initialDescriptors) options.onReady?.(evidence.keys);
 
   // 4. CORD-04 §5/CORD-06 §3: authority depends on verified roster support,
@@ -635,6 +663,7 @@ async function readIncomingCore(
     }
   });
   const run = incomingCore(ctx, keys, coreAuthors, {
+    onTransportStart: incoming.onTransportStart,
     track: incoming.track,
     route: async (info, event, report, wrap) => {
       let outcome: StreamRouteOutcome | undefined;

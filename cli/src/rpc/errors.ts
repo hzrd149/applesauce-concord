@@ -7,6 +7,7 @@ export type ErrorCode =
   | "NOT_FOUND"
   | "AMBIGUOUS"
   | "PERMISSION"
+  | "SIGNER_EXISTS"
   | "TIMEOUT"
   | "DAEMON_UNAVAILABLE"
   | "INTERNAL";

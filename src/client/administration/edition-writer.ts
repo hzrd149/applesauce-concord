@@ -35,6 +35,10 @@ import {
 // Type-only: erased at runtime, so this doesn't create an import cycle with the
 // community module that constructs us.
 import { INVITE_REGISTRY_UNREGISTER_STAGE } from "../invites/revocation.ts";
+import { type ConcordWriteOptions, WriteOperation } from "../runtime/write-operation.ts";
+
+/** Entities that never decide a Role, Grant, ban or overwrite, so a gap in one can't change a policy preview. */
+const POLICY_NEUTRAL: ReadonlySet<number> = new Set([VSK.METADATA, VSK.INVITE_REGISTRY, VSK.PINS, VSK.SIGNALS]);
 
 /** Optional protection for one edition publish against a head that moves across its asynchronous steps. */
 export interface EditionGuard {
@@ -82,10 +86,15 @@ export interface ControlEditionWriterOptions {
   /** Seal + wrap + publish a rumor onto the Control Plane (a plaintext seal, so a
    *  later Refounding can re-wrap the signed edition into the new epoch). When supplied,
    *  assertCurrent must run after each signer await and before registration/echo/publication. */
-  publish: (rumor: RumorTemplate, assertCurrent?: () => void) => Promise<string>;
+  publish: (rumor: RumorTemplate, assertCurrent?: () => void, operation?: WriteOperation) => Promise<string>;
   /** Publish a control rumor only after at least one relay acknowledges it. `stage` labels a
    *  failure (`RequiredPublishError.stage`); it defaults to the invite registry unregister stage. */
-  publishRequired?: (rumor: RumorTemplate, assertCurrent?: () => void, stage?: string) => Promise<string>;
+  publishRequired?: (
+    rumor: RumorTemplate,
+    assertCurrent?: () => void,
+    stage?: string,
+    operation?: WriteOperation,
+  ) => Promise<string>;
   /** Reconcile access transitions after a Roles v2 policy write. */
   reconcileAccess?: (before: CommunityState) => Promise<void>;
 }
@@ -172,8 +181,9 @@ export class ControlEditionWriter {
     content: string,
     required: boolean | string = false,
     guard: EditionGuard = {},
+    options?: ConcordWriteOptions,
   ): Promise<void> {
-    await this.publishGuardedEdition(vsk, eid, content, required, guard);
+    await this.publishGuardedEdition(vsk, eid, content, required, guard, options);
   }
 
   /** Carry an optional issuance snapshot check and head guard across every asynchronous draft boundary. */
@@ -183,13 +193,17 @@ export class ControlEditionWriter {
     content: string,
     required: boolean | string = false,
     guard: EditionGuard = {},
+    options?: ConcordWriteOptions,
   ): Promise<void> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     this.assertWrite(vsk, eid, content);
-    if (this.opts.state().everyone) await this.prepareReduction(vsk, eid, content);
+    if (this.opts.state().everyone) await this.prepareReduction(vsk, eid, content, operation);
     // Unset until the edition is built; then the hash of this call's own edition, which becomes the head once
     // the optimistic local echo is folded and must not read as a moved head.
     const own: { hash?: string } = {};
     const assertCurrent = () => {
+      operation.check();
       guard.check?.();
       if (guard.expectedHead === undefined) return;
       const current = this.opts.state().controlVerification?.heads.get(eid)?.hash ?? null;
@@ -198,7 +212,7 @@ export class ControlEditionWriter {
       }
     };
     assertCurrent();
-    const latest = await this.latestEdition(eid);
+    const latest = await operation.wait(this.latestEdition(eid));
     assertCurrent();
     if (guard.expectedHead !== undefined && (latest?.hash ?? null) !== guard.expectedHead) {
       throw guard.headChanged?.() ?? new Error("edition head changed since it was read");
@@ -210,10 +224,12 @@ export class ControlEditionWriter {
     const mayOmit = state.everyone && (vsk === VSK.ROLE_V2 || vsk === VSK.TENURE ||
       vsk === VSK.INVITE_REGISTRY ||
       (vsk === VSK.GRANT && (JSON.parse(content) as Grant).role_ids.length > 0));
-    const vac = noCitation ? undefined : await this.vacFor(this.pubkey).catch((error: unknown) => {
-      if (!mayOmit) throw error;
-      return undefined;
-    });
+    const vac = noCitation ? undefined : await operation.wait(
+      this.vacFor(this.pubkey).catch((error: unknown) => {
+        if (!mayOmit) throw error;
+        return undefined;
+      }),
+    );
     assertCurrent();
     this.assertWrite(vsk, eid, content);
     const marked = !!this.opts.state().everyone || vsk >= VSK.ROLE_V2;
@@ -242,7 +258,12 @@ export class ControlEditionWriter {
     if (affectsPolicy) {
       const before = this.opts.state();
       const verification = before.controlVerification;
-      if (!verification || verification.incomplete || verification.suspended.size > 0) {
+      // CORD-04 §1 fails closed per entity: only a suspended entity that can bear on permissions blocks a policy write.
+      const blocking = [...verification?.suspended ?? []].some((id) => {
+        const suspendedVsk = verification!.heads.get(id)?.vsk;
+        return suspendedVsk === undefined || !POLICY_NEUTRAL.has(suspendedVsk);
+      });
+      if (!verification || verification.incomplete || blocking) {
         throw new Error("channel policy mutation requires settled Control evidence");
       }
       const candidate = {
@@ -290,19 +311,19 @@ export class ControlEditionWriter {
         throw new Error("required publication is not configured: publishRequired is needed for this stage");
       }
       const stage = required === true ? INVITE_REGISTRY_UNREGISTER_STAGE : required;
-      await this.opts.publishRequired(rumor, assertCurrent, stage);
+      await this.opts.publishRequired(rumor, assertCurrent, stage, operation);
     } else {
-      await this.opts.publish(rumor, assertCurrent);
+      await this.opts.publish(rumor, assertCurrent, operation);
     }
     if (affectsPolicy || (state.everyone && vsk === VSK.CHANNEL)) await this.opts.reconcileAccess?.(state);
   }
 
-  private async prepareReduction(vsk: number, eid: string, content: string): Promise<void> {
+  private async prepareReduction(vsk: number, eid: string, content: string, operation: WriteOperation): Promise<void> {
     const state = this.opts.state();
     if (vsk === VSK.GRANT) {
       const grant = JSON.parse(content) as Grant;
       if (state.grants.get(grant.member)?.some((id) => !grant.role_ids.includes(id))) {
-        await this.sealTenure(grant.member, state.banlist.has(grant.member));
+        await this.sealTenure(grant.member, state.banlist.has(grant.member), operation);
       }
     } else if (vsk === VSK.ROLE_V2 && eid !== everyoneLocator(this.communityIdBytes)) {
       const before = state.roles.find((role) => role.role_id === eid);
@@ -312,17 +333,21 @@ export class ControlEditionWriter {
         after.deleted || (after.rank && after.rank > before.rank) ||
         !hasPerm(BigInt(after.permissions), BigInt(before.permissions))
       ) {
-        for (const [member, ids] of state.grants) if (ids.includes(eid)) await this.sealTenure(member);
+        for (const [member, ids] of state.grants) {
+          if (ids.includes(eid)) await this.sealTenure(member, false, operation);
+        }
       }
     } else if (vsk === VSK.BANLIST) {
       for (const member of JSON.parse(content) as string[]) {
-        if (!state.banlist.has(member)) await this.sealTenure(member, true);
+        if (!state.banlist.has(member)) await this.sealTenure(member, true, operation);
       }
     }
   }
 
   /** Preserve a reduced member's already signed decisions before changing their standing (CORD-04 §9). */
-  async sealTenure(member: string, removal = false): Promise<void> {
+  async sealTenure(member: string, removal = false, options?: ConcordWriteOptions): Promise<void> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     const state = this.opts.state();
     if (!state.everyone || member === state.material.owner) return;
     const verification = state.controlVerification;
@@ -382,7 +407,7 @@ export class ControlEditionWriter {
       return heads.length ? [{ ...entry, heads }] : [];
     });
     sealed.push({ rank: standing.rank, permissions: permissions.toString(), heads: retained });
-    await this.publishEdition(VSK.TENURE, eid, JSON.stringify({ member, sealed }), "roles-v2-tenure");
+    await this.publishEdition(VSK.TENURE, eid, JSON.stringify({ member, sealed }), "roles-v2-tenure", {}, operation);
   }
 
   /** Resolve a member's effective rank and permissions from the owner-rooted role and grant chain. */

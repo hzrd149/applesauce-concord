@@ -27,7 +27,8 @@ export interface PrivateSyncReads {
 
 /** What {@link PrivateChannelSyncWorkers} read, schedule through and report to. */
 export interface PrivateChannelSyncWorkersOptions
-  extends Pick<PrivateChannelScope, "channelId" | "authority" | "historySync" | "activity" | "reads" | "failed"> {
+  extends
+    Pick<PrivateChannelScope, "channelId" | "authority" | "historySync" | "sync" | "activity" | "reads" | "failed"> {
   /** The engine's lifecycle flags and accepted key. */
   readonly state: Readonly<Pick<PrivateChannelState, "disposed" | "historical" | "channelKey" | "keys" | "readable">>;
   /** Tracked jobs, the shared scheduler and the renewable cancellation. */
@@ -72,6 +73,26 @@ export class PrivateChannelSyncWorkers {
 
   /** @param options What the workers read, schedule through and report to. */
   constructor(private readonly options: PrivateChannelSyncWorkersOptions) {}
+
+  /** Cancel obsolete optional jobs immediately, then independently reconcile enabled lanes. */
+  refreshSync(): void {
+    this.currentController?.abort();
+    this.historyController?.abort();
+    this.historySnapshot = undefined;
+    this.pendingForward.clear();
+    this.messageGaps.clear();
+    this.startMessageJobs();
+  }
+
+  private messageRead<T>(
+    lane: "current" | "history",
+    run: (signal: AbortSignal) => Promise<T>,
+    parent: AbortSignal = this.options.jobs.signal,
+    source?: string,
+  ): Promise<T> {
+    const read = (signal: AbortSignal) => this.options.jobs.read(run, signal);
+    return this.options.sync ? this.options.sync.run(this.options.channelId, lane, parent, read, source) : read(parent);
+  }
 
   /** Queue held epochs again after the owner explicitly invalidates scheduling receipts. */
   retryHistory(): void {
@@ -120,12 +141,14 @@ export class PrivateChannelSyncWorkers {
    *  rotation and the live subscription opening are not missed. */
   catchUpCurrent(controller?: AbortController, admitted?: () => void): Promise<StreamBatch> {
     const key = this.options.state.channelKey;
-    return this.options.jobs.read(
+    return this.messageRead(
+      "current",
       (signal) => {
         admitted?.();
         return syncChannelMessages(this.options.reads.context(signal), key);
       },
       controller?.signal,
+      deriveChannelKeys(this.options.authority.value.material, key).current.pk,
     );
   }
 
@@ -133,12 +156,20 @@ export class PrivateChannelSyncWorkers {
   startMessageJobs(): void {
     const { state, jobs } = this.options;
     if (state.disposed || state.historical || jobs.signal.aborted) return;
+    if (this.options.sync?.get(this.options.channelId).current === false) {
+      this.currentController?.abort();
+      this.startHistoryWorker();
+      return;
+    }
     const prior = this.currentJobKey;
     const moved = prior !== undefined && coordinateOf(prior) !== coordinateOf(state.channelKey);
     // One cancelled predecessor may drain alongside the newly accepted tip.
     // Further rotations coalesce to the latest key rather than enqueueing producers.
     if (moved) {
-      if (this.currentAdmitted && (this.currentJob || this.currentIncomplete)) {
+      if (
+        this.options.sync?.get(this.options.channelId).history !== false &&
+        this.currentAdmitted && (this.currentJob || this.currentIncomplete)
+      ) {
         const coordinate = coordinateOf(prior);
         if (!this.pendingForward.has(coordinate)) {
           if (this.pendingForward.size >= FORWARD_BACKLOG_LIMIT) {
@@ -196,7 +227,8 @@ export class PrivateChannelSyncWorkers {
           this.currentJob = undefined;
           if (
             !state.disposed && !state.historical && !jobs.signal.aborted &&
-            (lifetime !== jobs.cancellation || coordinateOf(key) !== coordinateOf(state.channelKey))
+            (controller.signal.aborted || lifetime !== jobs.cancellation ||
+              coordinateOf(key) !== coordinateOf(state.channelKey))
           ) {
             this.startMessageJobs();
           }
@@ -210,6 +242,10 @@ export class PrivateChannelSyncWorkers {
   noteMessageGap(author: string): void {
     const { state, jobs } = this.options;
     if (!state.readable() || state.historical || jobs.signal.aborted) return;
+    if (this.options.sync?.get(this.options.channelId).current === false) {
+      this.options.sync.gap(this.options.channelId);
+      return;
+    }
     const current = state.channelKey;
     const keys = state.keys;
     const capability = keys.current.pk === author
@@ -235,9 +271,13 @@ export class PrivateChannelSyncWorkers {
         }
         try {
           const plane = this.options.reads.plane(address);
-          const batch = await jobs.read(
+          const lane = coordinateOf(retry) === coordinateOf(state.channelKey) ? "current" : "history";
+          if (lane === "history" && this.options.sync?.get(this.options.channelId).history === false) continue;
+          const batch = await this.messageRead(
+            lane,
             (signal) => syncChannelMessages(this.options.reads.context(signal), retry, plane?.retiredAt),
             lifetime,
+            address,
           );
           if (!batch.cancelled && !batch.complete) {
             this.options.failed(new Error("Private live gap remains incomplete"));
@@ -298,6 +338,12 @@ export class PrivateChannelSyncWorkers {
   private startHistoryWorker(): void {
     const { state, jobs } = this.options;
     if (state.disposed || state.historical) return;
+    if (this.options.sync?.get(this.options.channelId).history === false) {
+      this.historyController?.abort();
+      this.historyRemaining = [];
+      this.pendingForward.clear();
+      return;
+    }
     if (this.historySnapshot !== state.channelKey) {
       this.historySnapshot = state.channelKey;
       this.historyRemaining = this.options.historySync === "off" && !this.manualHistory
@@ -347,9 +393,11 @@ export class PrivateChannelSyncWorkers {
             held.epoch === key.epoch && held.key === key.key && held.retired_at !== undefined
           )?.retired_at;
           const read = (signal: AbortSignal) =>
-            jobs.read(
+            this.messageRead(
+              "history",
               (jobSignal) => syncChannelMessages(this.options.reads.context(jobSignal), key, retiredAt),
               signal,
+              deriveChannelKeys(this.options.authority.value.material, key).current.pk,
             );
           const keys = deriveChannelKeys(this.options.reads.context(lifetime).material, key);
           const info = { ...keys.planes.get(keys.current.pk)!, retiredAt };

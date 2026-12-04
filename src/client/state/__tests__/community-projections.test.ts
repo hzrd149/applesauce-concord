@@ -1,7 +1,8 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import type { RelayPool } from "applesauce-relay";
-import { BehaviorSubject, map, NEVER, of } from "rxjs";
+import { BehaviorSubject, map, NEVER, of, Subject } from "rxjs";
+import { MOD_ROLE, modern } from "@/helpers/__tests__/control-write-fixtures.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import type { CategoryDocument } from "@/helpers/categories.ts";
 import { foldControl } from "@/helpers/control.ts";
@@ -29,6 +30,7 @@ async function harness() {
   const { material } = await createLegacyCommunity({ ownerPubkey: OWNER, name: "Order", relays: [] });
   const state$ = new BehaviorSubject<CommunityState>(foldControl([], material));
   const handles = new Map<string, { id: string }>();
+  const disposed$ = new Subject<void>();
   const projections = buildCommunityProjections({
     state$,
     view$: state$.pipe(map((state) => ({ state, material }) as unknown as ConcordCommunityView)),
@@ -44,13 +46,48 @@ async function harness() {
     pool: {} as RelayPool, // Only state-derived reads are subscribed here.
     phase$: of("live"),
     error$: of(null),
-    disposed$: NEVER,
+    disposed$,
   });
   const update = (patch: Partial<CommunityState>) => state$.next({ ...state$.value, ...patch });
-  return { projections, update };
+  return { projections, update, dispose: () => disposed$.next() };
 }
 
 describe("community sidebar projections (CORD-03 §§2, 4)", () => {
+  it("standingRoles$ reacts to verification-only gaps without display Role changes and dedupes unrelated state", async () => {
+    const { state } = await modern();
+    const { projections, update, dispose } = await harness();
+    update(state);
+    const standing: string[][] = [];
+    let displayChanges = 0;
+    let completed = false;
+    const display = projections.roles$.subscribe(() => displayChanges++);
+    const verified = projections.standingRoles$.subscribe({
+      next: (roles) => standing.push(roles.map((role) => role.role_id)),
+      complete: () => completed = true,
+    });
+    const ids = state.roles.map((role) => role.role_id);
+    const verification = state.controlVerification!;
+    update({ members: new Set([OWNER]) });
+    expect(standing).toEqual([ids]);
+    update({ controlVerification: { ...verification, suspended: new Set([MOD_ROLE]) } });
+    expect(displayChanges).toBe(1);
+    expect(standing).toEqual([ids, ids.filter((id) => id !== MOD_ROLE)]);
+    update({ metadata: { name: "Unrelated metadata", relays: [] } });
+    expect(standing).toHaveLength(2);
+    update({ controlVerification: verification });
+    expect(displayChanges).toBe(1);
+    expect(standing).toEqual([ids, ids.filter((id) => id !== MOD_ROLE), ids]);
+    // A refold can rebuild equal Role objects; content equality must still keep this read quiet.
+    update({ roles: state.roles.map((role) => ({ ...role })) });
+    expect(standing).toHaveLength(3);
+    update({ roles: state.roles.map((role) => role.role_id === MOD_ROLE ? { ...role, name: "Changed" } : role) });
+    expect(standing).toHaveLength(4);
+    dispose();
+    expect(completed).toBe(true);
+    display.unsubscribe();
+    verified.unsubscribe();
+  });
+
   it("emits channels in sidebar order and re-emits on reorder", async () => {
     const { projections, update } = await harness();
     update({ channels: [channel(1, { position: "M" }), channel(2, { position: "B" }), channel(3)] });

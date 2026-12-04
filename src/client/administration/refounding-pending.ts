@@ -4,7 +4,7 @@
 // exported from any barrel.
 
 import { isCurrentStaff } from "../../helpers/permissions.ts";
-import type { RefoundingPlan } from "../../helpers/keys.ts";
+import { type RefoundingPlan, rollForwardChannel } from "../../helpers/keys.ts";
 import { resolveEditionPin } from "../../helpers/editions.ts";
 import type { CommunityState, DecodedEvent, JoinMaterial } from "../../types.ts";
 import type { Debugger } from "applesauce-core";
@@ -14,6 +14,8 @@ import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
 
 /** A Refounding request: who keeps the new root, who is excluded, and which private channels are rotated for whom. */
 export interface RefoundingRequest {
+  /** Retire links minted before the successor epoch (CORD-06 §3). */
+  sever?: boolean;
   /** Members who receive the new root. */
   keep: string[];
   /** Members who are excluded from it. */
@@ -44,6 +46,7 @@ export function resumedRequest(stored: PendingRefoundingRecord): RefoundingReque
     recipients: string[];
     excluded: string[];
     channels: Array<[string, string[]]>;
+    sever?: boolean;
   };
   // The fingerprint lists recipients in the original call order, which `preparation.recipients` keeps and the sorted
   // request does not. Fall back to the request when the two do not name the same members.
@@ -53,6 +56,7 @@ export function resumedRequest(stored: PendingRefoundingRecord): RefoundingReque
     keep: same ? ordered : saved.recipients,
     exclude: saved.excluded,
     channelRekeys: saved.channels.map(([channelId, keep]) => ({ channelId, keep })),
+    sever: saved.sever === true,
   };
 }
 
@@ -129,6 +133,19 @@ export function rememberPreparedChannelSecrets(plan: RefoundingPlan, secrets: Re
   preparedChannelSecrets.set(plan, secrets);
 }
 
+/** Install only channel successors reopened from this plan's authenticated blobs after mandatory publication. */
+export function preparedSuccessorMaterial(plan: RefoundingPlan): JoinMaterial {
+  const secrets = preparedChannelSecrets.get(plan);
+  if (plan.channelRekeyWraps.length && !secrets) throw new Error("missing authenticated bundled channel successors");
+  return {
+    ...plan.next.material,
+    channels: plan.next.material.channels.map((channel) => {
+      const key = secrets?.get(channel.id);
+      return key ? rollForwardChannel(channel, key, channel.epoch + 1) : channel;
+    }),
+  };
+}
+
 /**
  * Only the exact prepared successor can use the prior material coordinate for fingerprinting. Its verified Control
  * fold and original seals are still compared against the preparation: compaction carries the same signed heads.
@@ -155,6 +172,7 @@ export function pendingPreparationFingerprint(
       prev_root: _prev,
       refounder: _refounder,
       held_roots: _history,
+      last_sever_epoch: _sever,
       ...local
     } = material;
     material = { ...prior, ...local };

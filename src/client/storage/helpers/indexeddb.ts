@@ -46,14 +46,15 @@ export interface OpenDatabaseOptions {
  * Open `name` at `version`, creating the schema in `upgrade` when the database is new or older.
  * @param name Database name.
  * @param version Schema version.
- * @param upgrade Schema creation for an `upgradeneeded` request.
+ * @param upgrade Schema creation or migration for an `upgradeneeded` request: the database, the version being upgraded
+ * from (0 when new) and the version-change transaction.
  * @param options Blocked-open and retry handling.
  * @throws When the host refuses to create the open request.
  */
 export function openDatabase(
   name: string,
   version: number,
-  upgrade: (database: IDBDatabase) => void,
+  upgrade: (database: IDBDatabase, oldVersion: number, transaction: IDBTransaction) => void,
   options: OpenDatabaseOptions = {},
 ): Promise<IDBDatabase> {
   // `open` itself can throw synchronously in restricted contexts; that throw reaches the caller before any
@@ -68,12 +69,12 @@ export function openDatabase(
         reject(onBlocked());
       };
     }
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       if (blocked) {
         request.transaction!.abort();
         return;
       }
-      upgrade(request.result);
+      upgrade(request.result, event.oldVersion, request.transaction!);
     };
     request.onerror = () => {
       options.onDiscarded?.();

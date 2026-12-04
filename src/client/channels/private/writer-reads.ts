@@ -20,6 +20,7 @@ import type { PrivateChannelState } from "./state.ts";
 import type { PrivateWriterCapability } from "./writer-capability.ts";
 import type { WriterPostEvidence } from "./writer-post-evidence.ts";
 import type { PrivateWriterQueue } from "./writer-queue.ts";
+import type { StoredEnvelope } from "../../storage/envelopes/database.ts";
 
 /** Chat kinds whose future-dated arrivals are held until their signed time. */
 const TIMED_CHAT = new Set([9, 11, 1111, 3302]);
@@ -38,7 +39,7 @@ export interface PrivateWriterReadsOptions
   /** Writer posts seen this session, for manager closing stops. */
   readonly evidence: Pick<WriterPostEvidence, "note">;
   /** Source-scoped envelope persistence. */
-  readonly persistence: Pick<PrivateScopedPersistence, "persist" | "envelope">;
+  readonly persistence: Pick<PrivateScopedPersistence, "persist" | "persistWithRow" | "envelope">;
   /** The serial admission lane writer arrivals join. */
   readonly queue: Pick<PrivateWriterQueue, "enqueue" | "queue">;
   /** Durable admissions, emitted synchronously as each input is retained and again with its stored row. */
@@ -196,11 +197,11 @@ export class PrivateWriterReads {
       await this.persistence.persist(info, decoded, wrap, "held", false, () => !authorBanned() && validate());
       return false;
     }
-    const retained = await this.persistence.persist(info, decoded, wrap, "history", silent, validate);
-    if (!retained || !this.readable() || !validate() || isRumorExpired(decoded.rumor)) return false;
-    if (retained !== "duplicate") {
+    const retained = await this.persistence.persistWithRow(info, decoded, wrap, "history", silent, validate);
+    if (!retained.status || !this.readable() || !validate() || isRumorExpired(decoded.rumor)) return false;
+    if (retained.status !== "duplicate") {
       if (!silent) this.notifyRetainedInput(info, decoded);
-      await this.notifyDurableInput(info, decoded, wrap.id);
+      await this.notifyDurableInput(info, decoded, wrap.id, retained.row);
     }
     return true;
   }
@@ -209,15 +210,25 @@ export class PrivateWriterReads {
     this.admissions.next({ channelId: this.channelId, info, decoded });
   }
 
-  private async notifyDurableInput(info: PlaneInfo, decoded: DecodedEvent, wrapId: string): Promise<void> {
+  private async notifyDurableInput(
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    wrapId: string,
+    committed?: StoredEnvelope | null,
+  ): Promise<void> {
     if (!this.admissions.observed || !this.readable()) return;
     try {
-      const [row] = (await this.partition.envelopes(
-        { wrapIds: [wrapId] },
-        { limit: 1 },
-        { planeType: "channel", disposition: "history" },
-      )).rows;
-      if (row && this.readable() && this.keys.visibleReadOrigin(row)) {
+      const row = committed === undefined
+        ? (await this.partition.envelopes(
+          { wrapIds: [wrapId] },
+          { limit: 1 },
+          { planeType: "channel", disposition: "history" },
+        )).rows[0]
+        : committed;
+      if (
+        row && row.projection.disposition === "history" && this.readable() &&
+        !isRumorExpired(decoded.rumor) && this.keys.visibleReadOrigin(row)
+      ) {
         this.admissions.next({ channelId: this.channelId, info, decoded, row });
       }
     } catch (error) {
@@ -244,9 +255,13 @@ export class PrivateWriterReads {
     }
     const envelope = this.persistence.envelope(info, chat.event, wrap);
     if (!envelope) return;
-    const outcome = await access.admit(envelope, this.partition.lease);
-    if (outcome === "retry") throw new Error("Private writer evidence admission incomplete; retry required");
-    if (outcome === "history" && this.readable()) this.notifyRetainedInput(info, chat.event);
-    if (outcome === "history" || outcome === "silent") await this.notifyDurableInput(info, chat.event, wrap.id);
+    const outcome = access.admitWithRow
+      ? await access.admitWithRow(envelope, this.partition.lease)
+      : { status: await access.admit(envelope, this.partition.lease), row: undefined };
+    if (outcome.status === "retry") throw new Error("Private writer evidence admission incomplete; retry required");
+    if (outcome.status === "history" && this.readable()) this.notifyRetainedInput(info, chat.event);
+    if (outcome.status === "history" || outcome.status === "silent") {
+      await this.notifyDurableInput(info, chat.event, wrap.id, outcome.row);
+    }
   }
 }

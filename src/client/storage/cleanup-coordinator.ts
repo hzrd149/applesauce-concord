@@ -1,9 +1,10 @@
+import { eraseReadState } from "./key-value/read-state.ts";
 import { utf8ToBytes } from "@noble/hashes/utils.js";
 import { BehaviorSubject, Observable, Subject } from "rxjs";
 import type { ConcordEnvelopeDatabaseFactory } from "./envelopes/database.ts";
 import type { ConcordMediaStoreFactory } from "./media/store.ts";
 import { CleanupRollbackJournal } from "./cleanup-rollback.ts";
-import { accountCleanupJournalKey, communityKeyValueKeys } from "./key-value/keys.ts";
+import { accountCleanupJournalKey, communityKeyValueKeys, readStateKey } from "./key-value/keys.ts";
 import { type ConcordStorage, normalizeStorage } from "./key-value/storage.ts";
 import { channelPartition } from "./envelopes/partitions.ts";
 import { eraseWriterBackstopAttempts } from "./key-value/writer-backstop-attempts.ts";
@@ -687,10 +688,17 @@ export function createAccountCleanup(setup: AccountCleanupSetup): AccountCleanup
       : envelope,
     mediaFactory: setup.mediaFactory,
     eraseKeyValue: async ({ account, communityId, channelId }) => {
-      // Channel checkpoints belong to its envelope partition; only its writer backstop record is key-value state.
-      if (channelId !== undefined) return await eraseWriterBackstopAttempts(storage, account, communityId, channelId);
+      // Read acknowledgements and writer backstop records also follow channel erasure.
+      if (channelId !== undefined) {
+        await eraseReadState(storage, account, communityId, channelId);
+        return await eraseWriterBackstopAttempts(storage, account, communityId, channelId);
+      }
       const results = await Promise.allSettled([
-        ...communityKeyValueKeys(account, communityId).map((key) => storage.removeItem(key)),
+        ...communityKeyValueKeys(account, communityId).map((key) =>
+          key === readStateKey(account, communityId)
+            ? eraseReadState(storage, account, communityId)
+            : storage.removeItem(key)
+        ),
         eraseWriterBackstopAttempts(storage, account, communityId),
       ]);
       const failures = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);

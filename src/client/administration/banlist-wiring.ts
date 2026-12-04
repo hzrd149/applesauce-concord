@@ -3,7 +3,7 @@
 import type { ISigner } from "applesauce-signers";
 import { map } from "rxjs";
 
-import { assertBaseRotationSupported, controlPairScope } from "../../helpers/keys.ts";
+import { assertBaseRotationSupported, controlPairScope, deriveConcordKeys } from "../../helpers/keys.ts";
 import { type ConcordSyncPhase, PERM } from "../../types.ts";
 import type { ControlAdministration } from "./admin.ts";
 import type { ControlEditionWriter } from "./edition-writer.ts";
@@ -22,6 +22,8 @@ import type { DutyScope } from "../runtime/lifecycle.ts";
 import { type ValueStream, valueStream } from "../runtime/value-stream.ts";
 import type { PendingRefoundingStore } from "./pending-refounding-store.ts";
 import type { RefoundingActivity } from "./refounding-activity.ts";
+import { refoundingRecipients, resumedRequest } from "./refounding-pending.ts";
+import { RefoundingPlanner } from "./refounding-planner.ts";
 
 /** Query only the accepted Control lineage, never the losing or archive-only candidate. */
 export function banlistControlEvidence(
@@ -41,6 +43,7 @@ export function banlistControlEvidence(
 }
 
 interface CommunityBanlistOptions {
+  legacyRecipients?: import("../storage/key-value/legacy-channel-recipients.ts").LegacyChannelRecipients;
   authority: Pick<Authority, "current" | "view$" | "controlEvidenceReady">;
   /** The community's authority-gated sync phase. */
   phase: ValueStream<ConcordSyncPhase>;
@@ -79,25 +82,41 @@ export class CommunityBanlist {
     this.writer = new BanlistWriter(context, {
       now: () => duties.clock.now(),
       latestEdition: (eid) => editions.latestEdition(eid),
-      publishEdition: (vsk, eid, content, required, guard) =>
-        editions.publishEdition(vsk, eid, content, required, guard),
-      stripRoles: (member) => host.roles.grantRoles(member, []),
-      assertRefoundReady: () => {
+      publishEdition: (vsk, eid, content, required, guard, options) =>
+        editions.publishEdition(vsk, eid, content, required, guard, options),
+      stripRoles: (member, options) => host.roles.grantRoles(member, [], options),
+      assertRefoundReady: async (exclude) => {
+        await host.legacyRecipients?.load();
         host.assertActive();
         assertBaseRotationSupported(authority.current.material);
         if (!host.signer.nip44) throw new Error("this signer can't rotate keys (NIP-44 unsupported)");
+        const { state, material } = authority.current;
+        const planner = new RefoundingPlanner(editions.pubkey, (channel) => host.legacyRecipients?.get(channel) ?? []);
+        const request = {
+          keep: [...state.members].filter((member) => !exclude.includes(member)),
+          exclude: [...exclude],
+          sever: true,
+        };
+        const recipients = refoundingRecipients(editions.pubkey, request);
+        const bundled = planner.bundleChannelRekeys(
+          { state, keys: deriveConcordKeys(material, state.channels) },
+          request,
+          recipients,
+        );
+        planner.intent(state, bundled, recipients);
       },
       pendingRefoundRecipients: async () => {
         const stored = await host.pending.load();
         if (!stored) return undefined;
         // CORD-06 §3: refound() refuses a blocked record, one from another epoch and one whose preparation changed.
         if (await host.refounding.refusal(stored)) return "blocked";
+        if (!resumedRequest(stored)?.sever) return "unknown";
         // An already-installed successor cannot sever a new target's access, even when the earlier signed
         // keep list omitted them. Require explicit completion/cleanup before publishing a new ban.
         if (stored.plan.newEpoch === epoch()) return "unknown";
         return stored.preparation?.recipients.map((recipient) => recipient.pubkey.toLowerCase()) ?? "unknown";
       },
-      refound: (options) => refoundingActivity.run(() => host.refounding.refound(options)),
+      refound: (options, write) => refoundingActivity.run(() => host.refounding.refound(options, write)),
     });
     this.reHealer = new BanlistReHealer(context, {
       duties,
@@ -126,12 +145,12 @@ export class CommunityBanlist {
   }
 
   /** Ban one member. */
-  ban(member: string): Promise<void> {
-    return this.writer.ban(member);
+  ban(member: string, options?: import("../runtime/write-operation.ts").ConcordWriteOptions): Promise<void> {
+    return this.writer.ban(member, options);
   }
 
   /** Lift a ban. */
-  unban(member: string): Promise<void> {
-    return this.writer.unban(member);
+  unban(member: string, options?: import("../runtime/write-operation.ts").ConcordWriteOptions): Promise<void> {
+    return this.writer.unban(member, options);
   }
 }

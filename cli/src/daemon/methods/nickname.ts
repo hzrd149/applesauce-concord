@@ -22,7 +22,7 @@ export function nicknameHandlers(session: SessionAccess): Handlers {
       const community = resolveCommunity(client, ref);
       return nicknameDto(community, member ? resolveMember(member) : client.pubkey);
     },
-    "nickname.set": async ({ community: ref, name, member }) => {
+    "nickname.set": async ({ community: ref, name, member }, ctx) => {
       const client = await session.client();
       const community = resolveCommunity(client, ref);
       const pubkey = member ? resolveMember(member) : client.pubkey;
@@ -30,9 +30,9 @@ export function nicknameHandlers(session: SessionAccess): Handlers {
       if ([...trimmed].length > MAX_NICKNAME) {
         throw new CliError("BAD_REQUEST", `Nicknames are at most ${MAX_NICKNAME} characters`);
       }
-      await whenAuthoritative(community);
+      await whenAuthoritative(community, ctx);
       try {
-        await community.setNickname(trimmed, pubkey);
+        await community.setNickname(trimmed, pubkey, { signal: ctx.signal });
       } catch (error) {
         const message = (error as Error).message;
         if (/permission|timed out|cannot rename/i.test(message)) {

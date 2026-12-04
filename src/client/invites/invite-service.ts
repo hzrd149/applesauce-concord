@@ -13,7 +13,7 @@ import {
   map,
   merge,
   NEVER,
-  type Observable,
+  Observable,
   reduce,
   takeUntil,
   timer,
@@ -22,6 +22,7 @@ import { DirectInviteFactory } from "../../factories/direct-invite.ts";
 import { logger } from "../../logger.ts";
 import { InviteBundleFactory } from "../../factories/invite-bundle.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
+import { inviteRetirementEpoch } from "../../helpers/local-material.ts";
 import {
   buildInviteBundle,
   buildInviteLink,
@@ -41,8 +42,11 @@ import type { ConcordInviteLink, CreateInviteOptions } from "./invite-manager.ts
 import { requirePublishAck } from "../runtime/required-publish.ts";
 import { inviteAwarePublishError, InviteRevocationPublishError } from "./revocation.ts";
 import { newestAtCoordinate } from "./invite-coordinate.ts";
+import { type ConcordWriteOptions, WriteOperation } from "../runtime/write-operation.ts";
 
 interface InviteServiceOptions<S> {
+  /** Record only explicit, authority-checked legacy key deliveries, never a joiner's attribution claims. */
+  legacyRecipients?: import("../storage/key-value/legacy-channel-recipients.ts").LegacyChannelRecipients;
   actor: string;
   signer: ISigner;
   signers: Pick<StreamSigners, "addSecretKey">;
@@ -59,8 +63,14 @@ interface InviteServiceOptions<S> {
   };
   channels: {
     assertPrivateWrite(id: string): void;
-    rotateChannel(id: string, options: { keep: string[] }): Promise<void>;
-    deliverRead(id: string, key: ChannelKey, members: readonly string[], check: () => void): Promise<void>;
+    rotateChannel(id: string, options: { keep: string[] }, write?: ConcordWriteOptions): Promise<void>;
+    deliverRead(
+      id: string,
+      key: ChannelKey,
+      members: readonly string[],
+      check: () => void,
+      operation?: WriteOperation,
+    ): Promise<void>;
   };
   publisher: Pick<Publisher, "sendUnchanged">;
   relay: Pick<RelayPool, "request">;
@@ -71,6 +81,13 @@ interface InviteServiceOptions<S> {
   store: { add(event: NostrEvent): unknown };
   onCreated?: (link: ConcordInviteLink) => void | Promise<void>;
   onRevoked?: (link: ConcordInviteLink) => void | Promise<void>;
+  /** Account-owned links, including late Invite List unlocks. */
+  links$?: Observable<readonly ConcordInviteLink[]>;
+  onCleanupError?: (error: unknown) => void;
+  /** Creator-key tombstones need lifecycle validity, not community authority hydration. */
+  assertLinkActive?: () => void;
+  /** Keep accepted background cleanup owned by the community's drain. */
+  holdCleanup?: (work: Promise<void>) => void;
 }
 
 /** Current failed bundle refreshes, indexed by public link identity rather than private tokens. */
@@ -94,12 +111,73 @@ export class InviteService<S = never> {
       this.#refreshAttempts.clear();
       this.#refreshStatus.complete();
     });
+    if (options.links$) {
+      let latest: readonly ConcordInviteLink[] = [];
+      let running = false;
+      let pending = false;
+      let epoch = 0;
+      const attempted = new Set<string>();
+      const reconcile = async () => {
+        pending = true;
+        if (running) return;
+        running = true;
+        try {
+          while (pending && !this.#disposed) {
+            pending = false;
+            const watermark = inviteRetirementEpoch(options.ledger.current.material);
+            if (watermark !== epoch) {
+              epoch = watermark;
+              attempted.clear();
+            }
+            for (const link of latest) {
+              if (this.#disposed) break;
+              if (link.revoked || !this.#retired(link) || attempted.has(link.signerPubkey)) continue;
+              attempted.add(link.signerPubkey);
+              try {
+                await this.#revokeInvite(link, undefined, true);
+              } catch (error) {
+                options.onCleanupError?.(error);
+              }
+            }
+          }
+        } finally {
+          running = false;
+        }
+      };
+      combineLatest([options.links$, options.ledger.committed$])
+        .pipe(takeUntil(options.disposed$ ?? NEVER))
+        .subscribe(([links]) => {
+          latest = links;
+          if (running) {
+            pending = true;
+          } else {
+            const work = reconcile();
+            options.holdCleanup?.(work);
+          }
+        });
+    }
   }
 
-  #guard(initial: JoinMaterial, ids: string[], permission: bigint, reason: string): () => void {
+  #retired(link: ConcordInviteLink): boolean {
+    return link.communityId === this.#o.ledger.current.material.community_id &&
+      (link.epoch ?? 0) < inviteRetirementEpoch(this.#o.ledger.current.material);
+  }
+
+  #assertRefreshable(link: ConcordInviteLink): void {
+    if (this.#retired(link)) throw new Error("invite retired by Severing Refounding");
+  }
+
+  #guard(
+    initial: JoinMaterial,
+    ids: string[],
+    permission: bigint,
+    reason: string,
+    operation?: WriteOperation,
+  ): () => void {
     const { actor, authority, channels, ledger, registry } = this.#o;
     const selected = ids.map((id) => canonicalJson(initial.channels.find((channel) => channel.id === id)));
     const check = () => {
+      operation?.check();
       authority.assertEffect();
       if (!registry.canDo(permission)) throw new Error(reason);
       const held = ledger.current.material;
@@ -120,12 +198,14 @@ export class InviteService<S = never> {
 
   /** CORD-05 §§1–2, 5: publish a new bundle and register its public coordinate. */
   async createInvite(options: CreateInviteOptions): Promise<ConcordInviteLink> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     const { actor, authority, ledger, registry, publisher, signers, store } = this.#o;
     const { base, expiresAt, label, channels } = options;
     const ids = [...new Set(channels)];
-    await authority.ready();
+    await operation.wait(authority.ready());
     const initial = ledger.current.material;
-    const check = this.#guard(initial, ids, PERM.CREATE_INVITE, "need CREATE_INVITE to create an invite");
+    const check = this.#guard(initial, ids, PERM.CREATE_INVITE, "need CREATE_INVITE to create an invite", operation);
     const token = newInviteToken();
     const secret = generateSecretKey();
     const signerPubkey = getPublicKey(secret);
@@ -141,7 +221,7 @@ export class InviteService<S = never> {
       label,
       channels: ids,
     });
-    const wire = finalizeEvent(await InviteBundleFactory.create(bundle, token), secret);
+    const wire = finalizeEvent(await operation.wait(InviteBundleFactory.create(bundle, token)), secret);
     const invite: ConcordInviteLink = {
       token: bytesToHex(token),
       signerSk: bytesToHex(secret),
@@ -151,6 +231,7 @@ export class InviteService<S = never> {
       label,
       channels: channels === undefined ? undefined : ids,
       createdAt: Math.floor(Date.now() / 1000),
+      epoch: initial.root_epoch,
       expiresAt,
       revoked: false,
     };
@@ -159,7 +240,7 @@ export class InviteService<S = never> {
     store.add(wire);
     requirePublishAck(
       "invite-bundle-publish",
-      await publisher.sendUnchanged(this.#o.transport(), wire, check),
+      await publisher.sendUnchanged(this.#o.transport(), wire, check, undefined, operation),
     );
     check();
     await registry.registerInviteLink(signerPubkey);
@@ -172,6 +253,13 @@ export class InviteService<S = never> {
     const { actor, authority, ledger, publisher, signers, store } = this.#o;
     const current = () => !this.#disposed && sameActionCoordinate(scope, ledger.current.material);
     if (this.#disposed) return;
+    const errors: unknown[] = [];
+    // CORD-06 §3: refuse even while successor authority is still hydrating.
+    links = links.filter((link) => {
+      if (link.revoked || !this.#retired(link)) return true;
+      errors.push(new Error("invite retired by Severing Refounding"));
+      return false;
+    });
     const revoked = new Set(links.filter((link) => link.revoked).map((link) => link.signerPubkey));
     if (revoked.size) {
       for (const key of revoked) this.#refreshAttempts.delete(key);
@@ -179,7 +267,10 @@ export class InviteService<S = never> {
         failures: this.#refreshStatus.value.failures.filter((failure) => !revoked.has(failure.signerPubkey)),
       });
     }
-    if (!links.some(({ revoked }) => !revoked)) return;
+    if (!links.some(({ revoked }) => !revoked)) {
+      if (errors.length) throw new AggregateError(errors, "Invite bundle refresh refused: retired links");
+      return;
+    }
     const scope = ledger.current.material;
     const ready = await firstValueFrom(
       combineLatest([this.#o.refreshReady$, this.#o.refreshView$]).pipe(
@@ -189,14 +280,20 @@ export class InviteService<S = never> {
         ),
         map(() => true),
         takeUntil(merge(
-          ledger.committed$.pipe(filter(({ material }) => !sameActionCoordinate(scope, material))),
+          ledger.committed$.pipe(
+            filter(({ material }) =>
+              !sameActionCoordinate(scope, material) || links.every((link) => link.revoked || this.#retired(link))
+            ),
+          ),
           this.#o.disposed$ ?? NEVER,
         )),
       ),
       { defaultValue: false },
     );
-    if (!ready || !current()) return;
-    const errors: unknown[] = [];
+    if (!ready || !current()) {
+      for (const link of links) if (!link.revoked) this.#assertRefreshable(link);
+      return;
+    }
     for (const link of links) {
       if (!current()) break;
       if (link.revoked) {
@@ -211,7 +308,12 @@ export class InviteService<S = never> {
       try {
         const initial = ledger.current.material;
         const ids = [...new Set(link.channels)];
-        const check = this.#guard(initial, ids, PERM.CREATE_INVITE, "need CREATE_INVITE to refresh an invite");
+        this.#assertRefreshable(link);
+        const guard = this.#guard(initial, ids, PERM.CREATE_INVITE, "need CREATE_INVITE to refresh an invite");
+        const check = () => {
+          this.#assertRefreshable(link);
+          guard();
+        };
         const secret = this.#linkSecret(link, initial);
         const metadata = authority.current().metadata;
         const bundle = buildInviteBundle(initial, {
@@ -261,48 +363,100 @@ export class InviteService<S = never> {
   }
 
   /** CORD-05 §§2, 5: tombstone with the link's own key before unregistering its coordinate. */
-  async revokeInvite(invite: ConcordInviteLink): Promise<ConcordInviteLink> {
+  async revokeInvite(invite: ConcordInviteLink, options?: ConcordWriteOptions): Promise<ConcordInviteLink> {
+    return await this.#revokeInvite(invite, options, false);
+  }
+
+  async #revokeInvite(
+    invite: ConcordInviteLink,
+    options: ConcordWriteOptions | undefined,
+    severed: boolean,
+  ): Promise<ConcordInviteLink> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     const { authority, ledger, publisher, registry, signers, store } = this.#o;
-    await authority.ready();
-    authority.assertActive();
+    if (!severed) await operation.wait(authority.ready());
+    const assertActive = severed
+      ? this.#o.assertLinkActive ?? (() => authority.assertActive())
+      : () => authority.assertActive();
+    assertActive();
     const secret = this.#linkSecret(invite, ledger.current.material);
-    const wire = finalizeEvent(await InviteBundleFactory.revoke(), secret);
+    const draft = await operation.wait(InviteBundleFactory.revoke());
+    // CORD-05 §2: a tombstone must outrank a live bundle minted/refreshed in this second.
+    const wire = finalizeEvent({
+      ...draft,
+      created_at: Math.max(draft.created_at, invite.createdAt) + 1,
+    }, secret);
     signers.addSecretKey(secret);
     let responses;
     try {
-      responses = await publisher.sendUnchanged(this.#o.transport(), wire, () => authority.assertActive());
+      responses = await publisher.sendUnchanged(
+        this.#o.transport(),
+        wire,
+        () => {
+          operation.check();
+          assertActive();
+        },
+        undefined,
+        operation,
+      );
     } catch (cause) {
+      operation.check();
       throw inviteAwarePublishError("member bundle publication", [], { cause });
     }
     requirePublishAck("member bundle publication", responses, inviteAwarePublishError);
-    authority.assertActive();
+    assertActive();
     store.add(wire);
+    const revoked = { ...invite, revoked: true };
+    // A private tombstone succeeds independently of current registry authority.
+    if (severed) {
+      await this.#o.onRevoked?.(revoked);
+      if (registry.canDo(PERM.CREATE_INVITE)) {
+        // Registry hydration must not hold up tombstones for other creator links.
+        const cleanup = registry.unregisterInviteLink(wire.pubkey).catch((error) => this.#o.onCleanupError?.(error));
+        this.#o.holdCleanup?.(cleanup);
+      }
+      return revoked;
+    }
     try {
       await registry.unregisterInviteLink(wire.pubkey);
     } catch (cause) {
       if (cause instanceof InviteRevocationPublishError) throw cause;
       throw new Error("invite registry unregister failed after bundle publication", { cause });
     }
-    const revoked = { ...invite, revoked: true };
     await this.#o.onRevoked?.(revoked);
     return revoked;
   }
 
   /** CORD-05 §6 / CORD-03 §5: deliver a selected channel capability, not unrelated history. */
-  async grantChannelAccess(channels: string | string[], member: string): Promise<void> {
+  async grantChannelAccess(channels: string | string[], member: string, options?: ConcordWriteOptions): Promise<void> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     const { actor, authority, ledger, publisher, signer, store } = this.#o;
     const ids = [...new Set(Array.isArray(channels) ? channels : [channels])];
-    await authority.ready();
+    await operation.wait(authority.ready());
     if (!ids.length) throw new Error("no channels to grant");
     const initial = ledger.current.material;
-    const check = this.#guard(initial, ids, PERM.MANAGE_CHANNELS, "need MANAGE_CHANNELS to grant channel access");
+    const check = this.#guard(
+      initial,
+      ids,
+      PERM.MANAGE_CHANNELS,
+      "need MANAGE_CHANNELS to grant channel access",
+      operation,
+    );
     const state = authority.current();
     if (state.everyone) {
       for (const id of ids) {
         // The preceding grant can legitimately rotate a different channel.
         const current = ledger.current.material;
         if (!sameActionCoordinate(initial, current)) throw new Error("invite material changed");
-        const guard = this.#guard(current, [id], PERM.MANAGE_CHANNELS, "need MANAGE_CHANNELS to grant channel access");
+        const guard = this.#guard(
+          current,
+          [id],
+          PERM.MANAGE_CHANNELS,
+          "need MANAGE_CHANNELS to grant channel access",
+          operation,
+        );
         const latest = authority.current();
         const key = current.channels.find((channel) => channel.id === id);
         const rights = communityChannelPermissions(latest, id, member) ?? 0n;
@@ -311,7 +465,7 @@ export class InviteService<S = never> {
           const keep = [...new Set([current.owner, actor, ...latest.members, member])].filter((pubkey) =>
             ((communityChannelPermissions(latest, id, pubkey) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n
           );
-          await this.#o.channels.rotateChannel(id, { keep });
+          await this.#o.channels.rotateChannel(id, { keep }, operation);
         } else {
           await this.#o.channels.deliverRead(id, key, [member], () => {
             guard();
@@ -319,7 +473,7 @@ export class InviteService<S = never> {
             if (((communityChannelPermissions(authority.current(), id, member) ?? 0n) & required) !== required) {
               throw new Error("channel delivery entitlement changed");
             }
-          });
+          }, operation);
         }
       }
       return;
@@ -334,9 +488,9 @@ export class InviteService<S = never> {
       check();
       if (authority.current().everyone) throw new Error("channel access policy changed");
     };
-    const wire = await DirectInviteFactory.create(bundle, member, signer);
+    const wire = await operation.wait(DirectInviteFactory.create(bundle, member, signer));
     checkLegacy();
-    const inbox = await this.#recipientInboxRelays(member);
+    const inbox = await operation.wait(this.#recipientInboxRelays(member, operation));
     checkLegacy();
     store.add(wire);
     const targets = [...new Set([...inviteDeliveryRelays(inbox), ...this.#o.transport()])];
@@ -346,7 +500,13 @@ export class InviteService<S = never> {
       await publisher.sendUnchanged(targets, wire, checkLegacy, {
         waitForAuth: true,
         onAuthRequired: this.#o.userOnAuthRequired,
-      }),
+      }, operation),
+    );
+    checkLegacy();
+    await this.#o.legacyRecipients?.record(
+      initial.channels.filter(({ id }) => ids.includes(id)),
+      [member],
+      checkLegacy,
     );
   }
 
@@ -361,7 +521,7 @@ export class InviteService<S = never> {
     throw new Error("invalid invite signer");
   }
 
-  async #recipientInboxRelays(member: string): Promise<string[]> {
+  async #recipientInboxRelays(member: string, operation?: WriteOperation): Promise<string[]> {
     const received = await lastValueFrom(
       this.#o.relay.request([...new Set([...this.#o.transport(), ...STOCK_RELAYS])], [
         { kinds: [DM_RELAYS_KIND], authors: [member], limit: 1 },
@@ -377,6 +537,7 @@ export class InviteService<S = never> {
         }),
         // Keep valid arrivals even if a discovery relay stays silent.
         takeUntil(merge(timer(6_000), this.#o.disposed$ ?? NEVER)),
+        takeUntil(new Observable<never>((subscriber) => operation?.onAbort((reason) => subscriber.error(reason)))),
         reduce((winners: NostrEvent[], event: NostrEvent) => {
           const current = winners.find((winner) => winner.kind === event.kind);
           const winner = newestAtCoordinate(current ? [current, event] : [event])!;

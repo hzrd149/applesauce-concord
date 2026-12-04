@@ -36,6 +36,13 @@ export type { ConcordEnvelopePartition } from "./storage/envelopes/store.ts";
 export type { ConcordCommunityView } from "./state/authority.ts";
 export type { ConcordStorage } from "./storage/key-value/storage.ts";
 export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "./media/uploader.ts";
+export type { ConcordWriteOptions } from "./runtime/write-operation.ts";
+export {
+  ConcordChannelNotReadyError,
+  type ConcordChannelWriteAction,
+  type ConcordChannelWriteReadiness,
+  type ConcordChannelWriteReason,
+} from "./channels/write-readiness.ts";
 export type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "./storage/media/store.ts";
 export type { ConcordChannelMedia, ConcordCommunityMedia } from "./media/services.ts";
 export type {
@@ -83,6 +90,8 @@ export type { ChannelAdmission } from "./channels/channel-admissions.ts";
 /** The moderator-delete predicate a private channel's `authority` may carry as `canModerate`. */
 export type { ModerationAuthority } from "./channels/timeline.ts";
 export { ConcordChannel, type ConcordChannelMessage, type ConcordChannelSendOptions } from "./channels/channel.ts";
+export type { ConcordFoundMessage, ConcordReplyResult } from "./channels/reply.ts";
+export type { ConcordChannelSyncPolicy, ConcordChannelSyncStatus } from "./channels/sync-policy.ts";
 export type { ChannelWindow, ChannelWindowOptions } from "./channels/envelope-timeline.ts";
 export { ConcordChannelDraft, type ConcordDraftSender } from "./channels/drafts.ts";
 export {
@@ -170,3 +179,6 @@ export type { ConcordCleanupOperation, ConcordCleanupStatus } from "./storage/cl
 export type { ConcordExpirationStatus } from "./channels/expiration-purge.ts";
 export { ConcordPublicationError } from "./runtime/publisher.ts";
 export type { ConcordIngestionFailure, ConcordIngestionStatus } from "./sync/live-receive.ts";
+
+export type { ObservedReadBoundary as ReadBoundary } from "./channels/read-boundary.ts";
+export type { ChannelUnread, CommunityUnread, UnreadCount, UnreadCoverage } from "./channels/unread.ts";

@@ -19,12 +19,14 @@ import { daemonCommand } from "./src/commands/daemon.ts";
 import { inviteCommand } from "./src/commands/invite.ts";
 import { memberCommand, roleCommand } from "./src/commands/member.ts";
 import { messageCommand } from "./src/commands/message.ts";
+import { replyCommand } from "./src/commands/reply.ts";
 import { threadCommand } from "./src/commands/thread.ts";
 import { nicknameCommand } from "./src/commands/nickname.ts";
 import { profileCommand } from "./src/commands/profile.ts";
 import { signerCommand } from "./src/commands/signer.ts";
 import { statusCommand } from "./src/commands/status.ts";
 import { watchCommand } from "./src/commands/watch.ts";
+import { cursorCommand } from "./src/commands/cursor.ts";
 import { reportError } from "./src/output.ts";
 import { VERSION } from "./src/version.ts";
 
@@ -37,6 +39,9 @@ const concord = new Command()
     "-d, --data-dir <dir:string>",
     "Identity data directory (default: $CONCORD_HOME or ~/.local/share/concord).",
   )
+  .globalOption("--profile <name:string>", "Use the identity data directory concord-<name> beside the default one.", {
+    conflicts: ["data-dir"],
+  })
   .globalOption("--json", "Machine-readable output (NDJSON for streaming commands).")
   .globalOption("--no-autostart", "Fail instead of starting the daemon when it is not running.")
   .action(function () {
@@ -48,12 +53,14 @@ const concord = new Command()
   .command("category", categoryCommand)
   .command("message", messageCommand)
   .command("thread", threadCommand)
+  .command("reply", replyCommand)
   .command("invite", inviteCommand)
   .command("member", memberCommand)
   .command("role", roleCommand)
   .command("profile", profileCommand)
   .command("nickname", nicknameCommand)
   .command("watch", watchCommand)
+  .command("cursor", cursorCommand)
   .command("signer", signerCommand)
   .command("config", configCommand)
   .command("daemon", daemonCommand);

@@ -39,7 +39,7 @@ import type { ConcordCommunityStatus } from "@/types.ts";
 import { JoinLeaveFactory, SnapshotFactory } from "@/factories/guestbook.ts";
 import { EditionFactory } from "@/factories/control.ts";
 import { channelGroupKey, channelRekeyGroupKey, controlGroupKey, grantLocator } from "@/helpers/crypto.ts";
-import { buildRefounding, deriveConcordKeys } from "@/helpers/keys.ts";
+import { buildRefounding, deriveConcordKeys, readChannelRekey } from "@/helpers/keys.ts";
 import { computeEditionHash } from "@/helpers/editions.ts";
 import { unlockDirectInvite } from "@/helpers/direct-invite.ts";
 import { hasPerm } from "@/helpers/permissions.ts";
@@ -787,7 +787,7 @@ describe("ConcordCommunity (DI, no network)", () => {
       ],
       created_at: Math.floor(Date.now() / 1000),
     };
-    const invocations: Array<[string, () => Promise<void>]> = [
+    const invocations: Array<[string, () => Promise<string>]> = [
       ["react", () => community.getChannel(channelId)!.react(target, "+")],
       ["editMessage", () => community.getChannel(channelId)!.editMessage(target, "x")],
       ["deleteMessage", () => community.getChannel(channelId)!.deleteMessage(target)],
@@ -902,8 +902,9 @@ describe("ConcordCommunity (DI, no network)", () => {
     const sub = community
       .channelTimeline(channelId, [{ kinds: [kinds.ChatMessage] }])
       .subscribe((m) => (messages = m));
-    await expect(community.getChannel(channelId)!.sendMessage({ text: "granted hello" })).resolves.toBeUndefined();
+    const id = await community.getChannel(channelId)!.sendMessage({ text: "granted hello" });
     await waitFor(() => messages.some((m) => m.content === "granted hello"));
+    expect(messages.find((m) => m.content === "granted hello")?.id).toBe(id);
     expect(messages.some((m) => m.content === "granted hello")).toBe(true);
 
     sub.unsubscribe();
@@ -1243,14 +1244,33 @@ describe("ConcordCommunity (DI, no network)", () => {
 
     const priorRoot = hexToBytes(community.material.community_root);
     const channel = community.material.channels.find((c) => c.id === channelId)!;
-    const channelRekeyAddr = channelRekeyGroupKey(priorRoot, hexToBytes(channelId), channel.epoch + 1).pk;
+    const channelRekey = channelRekeyGroupKey(priorRoot, hexToBytes(channelId), channel.epoch + 1);
+    const channelRekeyAddr = channelRekey.pk;
 
-    // Refound WITHOUT naming the private channel: no rekey blob should be published
-    // to its address — a kept member who was never in it must not receive its key.
+    // CORD-06 §3: every held private channel rotates even when omitted from the request,
+    // without giving its key to a root recipient who has no channel access.
+    const outsider = new PrivateKeySigner(generateSecretKey());
+    const outsiderPubkey = await outsider.getPublicKey();
     published.length = 0;
-    await community.admin.refound({ keep: [pubkey] });
+    await community.admin.refound({ keep: [pubkey, outsiderPubkey] });
     await settle();
-    expect(published.some((e) => e.pubkey === channelRekeyAddr)).toBe(false);
+    const rekeys = published.filter((event) => event.pubkey === channelRekeyAddr).map((event) =>
+      decodeReceivedWrap(event, { type: "rekey", convKey: channelRekey.convKey })!
+    );
+    expect(rekeys.length).toBeGreaterThan(0);
+    expect((await readChannelRekey(channel, rekeys, () => true, outsiderPubkey, outsider, () => true)).kind)
+      .toBe("removed");
+    const retained = await readChannelRekey(channel, rekeys, () => true, pubkey, signer);
+    expect(retained.kind).toBe("adopt");
+    if (retained.kind !== "adopt") throw new Error("missing retained private channel");
+    expect(retained.next.key).not.toBe(channel.key);
+    expect(community.material.channels.find((c) => c.id === channelId)?.key).toBe(retained.next.key);
+    await community.getChannel(channelId)!.sendMessage({ text: "after containment" });
+    const newChannel = channelGroupKey(hexToBytes(retained.next.key), hexToBytes(channelId), retained.next.epoch);
+    const message = [...published].reverse().find((event) => !!decodeWrap(event, newChannel.convKey));
+    expect(message).toBeDefined();
+    const oldChannel = channelGroupKey(hexToBytes(channel.key), hexToBytes(channelId), channel.epoch);
+    expect(decodeWrap(message!, oldChannel.convKey)).toBeNull();
 
     // Compaction re-wrapped the folded control heads into the NEW epoch's control
     // plane — proving the plaintext seals were recovered from the wrap store (they

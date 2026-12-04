@@ -70,7 +70,7 @@ export class RefoundingPublisher {
    */
   constructor(
     private readonly options: Pick<RefoundingInitiatorOptions, "actor" | "signer" | "publisher">,
-    private readonly scope: Pick<RefoundingScope, "signal" | "wait">,
+    private readonly scope: Pick<RefoundingScope, "signal" | "wait" | "ownPreparation">,
   ) {}
 
   /** The normalized protocol relay set a new operation captures. */
@@ -91,7 +91,10 @@ export class RefoundingPublisher {
   /** Throw unless the signer is still the actor, checking `assertCurrent` before and after asking. */
   async assertActor(assertCurrent: () => void, signal: AbortSignal = this.scope.signal): Promise<void> {
     assertCurrent();
-    if (await this.scope.wait(this.options.signer.getPublicKey(), signal) !== this.options.actor) {
+    if (
+      await this.scope.wait(this.scope.ownPreparation(this.options.signer.getPublicKey()), signal) !==
+        this.options.actor
+    ) {
       throw new Error("refounding signer does not match actor");
     }
     assertCurrent();

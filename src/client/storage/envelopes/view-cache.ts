@@ -18,6 +18,7 @@ import { sourceKey } from "./evidence.ts";
 import type { PendingWrite, PendingWriteEvent, PendingWriteOverlay } from "./pending-overlay.ts";
 import { binding, filterList, matchesRumor, matchesScope, MAX_VALUE_BYTES, valueBytes } from "./query.ts";
 import type { EnvelopeWorkOptions } from "./reader.ts";
+import { ResidentEvidence } from "./resident-evidence.ts";
 import { EnvelopeOperationError, scheduleEnvelopeTimer } from "./scheduler.ts";
 
 /** Explicit cap on distinct resident rows and their serialized UTF-8 size. */
@@ -149,6 +150,7 @@ interface View {
   covered?: number;
   lastWriteId?: string;
   commits?: { from: number; through: number; rows: Map<string, StoredEnvelope> };
+  evidence?: ResidentEvidence;
 }
 
 function positive(value: number, name: string): number {
@@ -354,7 +356,13 @@ export class EnvelopeViewCache {
     ) {
       return;
     }
-    if (view.opts.mode !== "evidence") return row.rumor;
+    if (view.opts.mode !== "evidence") {
+      // Rumor queries seek this exclusive boundary separately from envelope scope matching.
+      // Apply the same ordering to receipt and optimistic rows before merging them into a view.
+      const before = view.opts.scope.beforeProtocol;
+      if (before && (row.ms > before.ms || (row.ms === before.ms && row.rumorId <= before.id))) return;
+      return row.rumor;
+    }
     const { projection: _projection, sourceRevision: _sourceRevision, ...evidence } = row;
     return evidence;
   }
@@ -440,7 +448,7 @@ export class EnvelopeViewCache {
         }
         // Keep just the bounded hot head until an indexed read confirms it. A duplicate put
         // cannot establish the row's current disposition, so scoped visibility uses DB reads.
-        if (view.opts.scope.disposition === undefined) {
+        if (view.opts.scope.disposition === undefined && view.opts.scope.hasHeldSource === undefined) {
           view.base = collectRows(view.opts, [...view.base, row]).rows;
         }
         view.writeLosses.delete(key);
@@ -475,7 +483,8 @@ export class EnvelopeViewCache {
       ) continue;
       if (
         change.type === "reset" || change.type === "removed" ||
-        (change.type === "updated" && view.opts.scope.disposition)
+        (change.type === "updated" &&
+          (view.opts.scope.disposition !== undefined || view.opts.scope.hasHeldSource !== undefined))
       ) {
         view.base = [];
         view.covered = undefined;
@@ -501,31 +510,29 @@ export class EnvelopeViewCache {
       view.lastWriteId = receipt.id;
       if (view.covered !== undefined && receipt.revision <= view.covered) continue;
       if (view.commits && receipt.revision <= view.commits.through) continue;
-      if (receipt.evidenceUpdated) {
-        const wraps = new Set(receipt.rows.map((row) => row.wrapId));
-        const rumors = new Set(receipt.rows.map((row) => row.rumorId));
-        view.base = collectRows(view.opts, [
-          ...view.base.filter((row) => "rumor" in row ? !wraps.has(row.wrapId) : !rumors.has(row.id)),
-          ...receipt.rows.flatMap((row) => this.rowFor(view, row) ?? []),
-        ]).rows;
-        view.destructiveRevision++;
+      if (this.applyCovered(view, receipt)) {
+        view.covered = receipt.revision;
+        view.hydration = { status: "ready", revision: receipt.revision };
+        this.emit(view);
+        continue;
       }
-      if (
-        view.hydration.status === "ready" && view.covered === receipt.previousRevision &&
-        !receipt.evidenceUpdated && !view.running
-      ) {
-        const ids = new Set(receipt.rows.map((row) => row.wrapId));
-        const merged = collectRows(view.opts, [
-          ...view.base.filter((row) => !("rumor" in row) || !ids.has(row.wrapId)),
-          ...receipt.rows.flatMap((row) => this.rowFor(view, row) ?? []),
-        ]);
-        if (!merged.overflow || view.opts.mode === "window") {
-          view.base = merged.rows;
-          view.covered = receipt.revision;
-          view.hydration = { status: "ready", revision: receipt.revision };
-          this.emit(view);
-          continue;
-        }
+      view.evidence = undefined;
+      const leavingRumors = new Set(
+        receipt.rows.filter((row) => !matchesScope(row, view.opts.scope)).map((row) => row.rumorId),
+      );
+      const leavesScope = view.base.some((held) => leavingRumors.has("rumor" in held ? held.rumorId : held.id));
+      if (receipt.complete === false || receipt.removed?.length || leavesScope) {
+        // A rumor view does not retain every wrap: reconcile withdrawals to recover any remaining representative.
+        view.base = [];
+        view.covered = undefined;
+        view.commits = undefined;
+        view.destructiveRevision++;
+        this.refresh(view);
+        continue;
+      }
+      if (receipt.evidenceUpdated) {
+        view.base = this.mergeRows(view, view.base, receipt.rows).rows;
+        view.destructiveRevision++;
       }
       if (!receipt.evidenceUpdated && view.opts.mode === "evidence" && view.running) {
         let commits = view.commits;
@@ -556,20 +563,81 @@ export class EnvelopeViewCache {
     }
   }
 
+  /** Install one contiguous complete delta, only when the resident projection proves its own coverage. */
+  private applyCovered(view: View, receipt: EnvelopeWriteReceipt): boolean {
+    if (
+      view.hydration.status !== "ready" || view.running ||
+      view.covered !== receipt.previousRevision || receipt.complete === false
+    ) return false;
+    if (view.evidence) {
+      if (!this.retainEvidence(view, view.evidence, receipt.rows, receipt.removed?.map(({ wrapId }) => wrapId))) {
+        return false;
+      }
+      view.base = collectRows(view.opts, view.evidence.rows()).rows;
+      return true;
+    }
+    if (view.opts.mode === "evidence") {
+      // A coalesced baseline whose exact wraps exceeded the budget cannot prove replacements.
+      if (receipt.evidenceUpdated || receipt.removed?.length) return false;
+      const leaving = new Set(
+        receipt.rows.filter((row) => !matchesScope(row, view.opts.scope)).map((row) => row.rumorId),
+      );
+      if (view.base.some((row) => leaving.has((row as Envelope).rumorId))) return false;
+    } else {
+      // Indexed rumor pages intentionally carry no wrap provenance. A final matching wrap is a
+      // sufficient witness, but losing one without a witness requires an indexed refill to find
+      // alternate wraps (and, for a window, its missing edge).
+      const witnessed = new Set(
+        receipt.rows.filter((row) => this.rowFor(view, row)).map((row) => row.rumorId),
+      );
+      const affected = new Set([
+        ...(receipt.removed ?? []).map(({ rumorId }) => rumorId),
+        ...receipt.rows.filter((row) => !matchesScope(row, view.opts.scope)).map((row) => row.rumorId),
+      ]);
+      if (view.base.some((row) => affected.has((row as Rumor).id) && !witnessed.has((row as Rumor).id))) {
+        return false;
+      }
+    }
+    const merged = this.mergeRows(view, view.base, receipt.rows);
+    if (merged.overflow && view.opts.mode !== "window") return false;
+    view.base = merged.rows;
+    return true;
+  }
+
+  /** Replace exact wraps before coalescing; immutable rumor identities only need union and ordering. */
+  private mergeRows(
+    view: View,
+    rows: ViewRow[],
+    committed: readonly StoredEnvelope[],
+  ): { rows: ViewRow[]; overflow: boolean } {
+    const wraps = new Set(committed.map((row) => row.wrapId));
+    return collectRows(view.opts, [
+      ...rows.filter((row) => !("rumor" in row) || !wraps.has(row.wrapId)),
+      ...committed.flatMap((row) => this.rowFor(view, row) ?? []),
+    ]);
+  }
+
   private mergeCommits(view: View, rows: ViewRow[]): { rows: ViewRow[]; overflow: boolean } {
     const commits = view.commits?.rows;
-    return collectRows(
-      view.opts,
-      commits
-        ? [
-          ...rows.filter((row) => !("rumor" in row) || !commits.has(row.wrapId)),
-          ...[...commits.values()].flatMap((row) => this.rowFor(view, row) ?? []),
-        ]
-        : rows,
-    );
+    return commits ? this.mergeRows(view, rows, [...commits.values()]) : collectRows(view.opts, rows);
+  }
+
+  private retainEvidence(
+    view: View,
+    evidence: ResidentEvidence,
+    rows: Iterable<StoredEnvelope>,
+    removed: string[] = [],
+  ): boolean {
+    const selected: StoredEnvelope[] = [];
+    for (const row of rows) {
+      if (this.rowFor(view, row)) selected.push(row);
+      else removed.push(row.wrapId);
+    }
+    return evidence.apply(selected, removed);
   }
 
   private refresh(view: View): void {
+    view.evidence = undefined;
     view.revision++;
     view.dirty = true;
     // A non-destructive refill keeps every held row, so it does not retract a completed read.
@@ -598,6 +666,7 @@ export class EnvelopeViewCache {
         let cursor: string | undefined;
         let revision = 0;
         let rows: ViewRow[] = [];
+        let evidence = opts.mode === "evidence" ? new ResidentEvidence(opts.limit, opts.maxBytes) : undefined;
         let complete = false;
         let overflow = false;
         // Keep the first evidence result small, then amortize growing snapshots
@@ -635,6 +704,7 @@ export class EnvelopeViewCache {
             const batch = opts.mode === "evidence"
               ? result.rows.flatMap((row) => this.rowFor(view, row as StoredEnvelope) ?? [])
               : result.rows;
+            if (evidence && !this.retainEvidence(view, evidence, result.rows as StoredEnvelope[])) evidence = undefined;
             const collected = this.mergeCommits(view, [...rows, ...batch]);
             rows = collected.rows;
             cursor = result.cursor;
@@ -659,6 +729,11 @@ export class EnvelopeViewCache {
               ? { status: "ready", revision }
               : { status: "incomplete", reason: overflow ? "budget" : "refill", revision };
             view.covered = complete ? revision : undefined;
+            if (evidence && view.commits && !this.retainEvidence(view, evidence, view.commits.rows.values())) {
+              evidence = undefined;
+            }
+            view.evidence = complete ? evidence : undefined;
+            if (view.evidence) view.base = collectRows(opts, view.evidence.rows()).rows;
             view.commits = undefined;
             this.emit(view);
           }

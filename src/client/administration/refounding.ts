@@ -87,6 +87,8 @@ export interface RefoundingWarning {
 
 /** A completed Refounding, as reported back to the app. */
 export interface RefoundingResult {
+  /** Known retained members not sent each held private channel's successor; review before restoring access. */
+  unrekeyedMembers?: Array<{ channelId: string; members: string[] }>;
   /** Identifies the rotation across its artifacts, evidence and any persisted record. */
   rotationId: string;
   /** The new root epoch now in force. */
@@ -113,6 +115,8 @@ export type PendingRefoundingRefusal = "blocked" | "other-epoch" | "preparation-
 
 /** Complete, signed Refounding operation persisted between process lifetimes. */
 export interface PendingRefoundingRecord {
+  /** Preparation-time access gaps, retained unchanged across retries for the administrator's result. */
+  unrekeyedMembers?: RefoundingResult["unrekeyedMembers"];
   /** Immutable signed channel successors prepared on the committed winning chain (CORD-06 §3). */
   channelRepairs?: Array<{
     /** Complete winning base material at preparation; never the losing parent's pair. */

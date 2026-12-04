@@ -4,7 +4,7 @@
 
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import { BehaviorSubject, delay, EMPTY, from, NEVER, Subject } from "rxjs";
+import { BehaviorSubject, delay, EMPTY, filter, firstValueFrom, from, NEVER, Subject, timeout } from "rxjs";
 import { generateSecretKey } from "applesauce-core/helpers/keys";
 import { PrivateKeySigner } from "applesauce-signers";
 import { EventStore } from "applesauce-core";
@@ -143,7 +143,7 @@ async function mintInviteAndJoin() {
   });
   await client1.start();
   const community1 = await client1.createNewCommunity("Canary", "extras must never leak", PROTOCOL_RELAYS);
-  await settle();
+  await firstValueFrom(community1.authoritative$.pipe(filter(Boolean), timeout(3000)));
 
   const invite = await client1.invites.create(community1.communityId, { base: "https://app.example" });
   await settle();

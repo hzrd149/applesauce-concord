@@ -27,6 +27,7 @@ import { buildChannelAccessWraps } from "@/client/channels/access-delivery.ts";
 import { ChannelAccess } from "@/client/channels/channel-access.ts";
 import { ConcordPrivateChannel } from "@/client/channels/private-channel.ts";
 import type { ChannelChatJudgment, WriterPostingMaterial } from "@/helpers/channel-chat.ts";
+import type { ConcordChannelSyncPolicy } from "@/client/index.ts";
 
 const CHANNEL = "01".repeat(32);
 const CID = "02".repeat(32);
@@ -50,6 +51,8 @@ function timeline(engine: ConcordPrivateChannel) {
 }
 
 async function fixture(options: {
+  channelSync?: Partial<ConcordChannelSyncPolicy>;
+  historySync?: "off" | "background";
   factory?: ConcordEnvelopeDatabaseFactory;
   alternateRead?: { retiredAt?: number };
   takeBackScope?: () => string | undefined;
@@ -197,7 +200,8 @@ async function fixture(options: {
     eventStore,
     pool,
     commitRemoval: () => Promise.resolve(false),
-    historySync: "off",
+    historySync: options.historySync ?? "off",
+    channelSync: options.channelSync,
     writerChat: {
       policy: () => ({ ledger: judgment.ledger, judgment }),
       postingMaterial: () => postingMaterial,
@@ -285,6 +289,70 @@ it("private reader backfills the current writer stream without its signing key; 
     await f.close();
   }
 });
+
+for (const current of [false, true]) {
+  it(`private writer rotations keep current=${current} independent of history=${!current} and of community epochs`, async () => {
+    const f = await fixture({
+      historySync: "background",
+      channelSync: { current, history: !current, live: false },
+    });
+    try {
+      const secondSecret = new Uint8Array(32).fill(23);
+      const secondWriter = writerGroupKey(secondSecret, hexToBytes(CHANNEL), 2);
+      const second = await f.append({
+        at: NOW + 20_000,
+        epoch: 2,
+        root: 0,
+        writer: secondWriter.pk,
+        by: await f.owner.getPublicKey(),
+        certifier: await new PrivateKeySigner(CERTIFIER).getPublicKey(),
+      }, f.base);
+      f.update({ ledger: foldWritersLedger([f.base, second], { ...f.policy, nowMs: NOW + 60_000 })! });
+      f.relayEvents.push(await f.signed(post("old-writer", NOW + 9000)));
+      f.relayEvents.push(
+        await giftWrap(secondWriter.sk, f.read.current.convKey, f.member)({
+          ...post("current-writer", NOW + 21_000),
+          tags: [...post("", NOW + 21_000).tags, ["wepoch", "2"], [
+            "wcert",
+            signWriterCertificate(CID, CHANNEL, 2, f.memberKey, CERTIFIER),
+          ]],
+        }),
+      );
+      await f.engine.start();
+      await f.drain();
+      // An active writer address may also be read with a historical read key; query authors alone
+      // cannot distinguish those sources. Assert the accepted private read/writer coordinate's content.
+      expect((await f.rows()).some((row) => row.rumor.content === "current-writer")).toBe(current);
+      expect((await f.rows()).some((row) => row.rumor.content === "old-writer")).toBe(!current);
+      expect(f.requests.some((authors) => authors.includes(f.writer.pk))).toBe(!current);
+      expect(f.live.some((authors) => authors.includes(secondWriter.pk))).toBe(false);
+      // Access/rekey acquisition is not an optional message read.
+      const messages = new Set([
+        f.writer.pk,
+        secondWriter.pk,
+        f.read.current.pk,
+        ...f.read.held.map(({ key }) => key.pk),
+      ]);
+      expect(f.requests.some((authors) => authors.some((author) => !messages.has(author)))).toBe(true);
+      const before = f.requests.length;
+      const thirdWriter = writerGroupKey(new Uint8Array(32).fill(24), hexToBytes(CHANNEL), 3);
+      const third = await f.append({
+        at: NOW + 30_000,
+        epoch: 3,
+        root: 0,
+        writer: thirdWriter.pk,
+        by: await f.owner.getPublicKey(),
+        certifier: await new PrivateKeySigner(CERTIFIER).getPublicKey(),
+      }, second);
+      f.update({ ledger: foldWritersLedger([f.base, second, third], { ...f.policy, nowMs: NOW + 60_000 })! });
+      await f.drain();
+      if (current) expect(f.requests.slice(before).some((authors) => authors.includes(thirdWriter.pk))).toBe(true);
+      if (!current) expect(f.requests.slice(before).some((authors) => authors.includes(secondWriter.pk))).toBe(true);
+    } finally {
+      await f.close();
+    }
+  });
+}
 
 it("restart displays verified durable writer evidence and rejudges a later departure only on exact proof", async () => {
   const factory = createMemoryEnvelopeDatabaseFactory();

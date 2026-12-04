@@ -18,6 +18,7 @@ export function renderStatus(status: DaemonStatus): void {
     ["npub", signer.npub],
     ["signer error", signer.error],
     ["client", status.client?.phase ?? status.clientError ?? "not running"],
+    ["code", sourceLine(status.source)],
   ]);
   if (status.client) {
     console.log();
@@ -59,3 +60,10 @@ export const statusCommand = new Command()
       });
     });
   });
+
+function sourceLine(source: DaemonStatus["source"]): string {
+  if (!source) return "unknown (the daemon predates the build check; restart it)";
+  const at = source.commit ? `started at ${source.commit.slice(0, 8)}` : "no git checkout";
+  if (source.state === "stale") return `${at}; STALE, checkout is at ${source.checkout?.slice(0, 8)} (restart it)`;
+  return source.state === "current" ? `${at}, current` : `${at}, freshness unknown`;
+}

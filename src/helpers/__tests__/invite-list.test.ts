@@ -89,6 +89,21 @@ describe("invite-list entry validation", () => {
     expect(JSON.stringify(result)).not.toContain("not-a-secret-key");
   });
 
+  it("preserves mint epochs and refuses invalid epoch claims (CORD-05 §4)", () => {
+    for (const epoch of [0, 1, Number.MAX_SAFE_INTEGER]) {
+      const entry = { ...validEntry(), epoch };
+      expect(validateInviteListInvite(entry)).toEqual({ ok: true, value: entry });
+    }
+    expect(validateInviteListInvite(validEntry())).toEqual({ ok: true, value: validEntry() });
+    for (const epoch of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1", null]) {
+      expect(validateInviteListInvite({ ...validEntry(), epoch })).toEqual({
+        ok: false,
+        field: "epoch",
+        reason: "invalid",
+      });
+    }
+  });
+
   it("declares and exercises every trusted entry field non-vacuously", () => {
     expect(INVITE_LIST_INVITE_FIELDS).toEqual([
       "token",
@@ -98,6 +113,7 @@ describe("invite-list entry validation", () => {
       "label",
       "channels",
       "created_at",
+      "epoch",
       "expires_at",
     ]);
   });
@@ -111,7 +127,7 @@ describe("invite-list entry validation", () => {
     });
   }
 
-  const OPTIONAL_FIELDS = ["label", "channels", "expires_at"] as const;
+  const OPTIONAL_FIELDS = ["label", "channels", "epoch", "expires_at"] as const;
 
   for (const field of OPTIONAL_FIELDS) {
     it(`preserves absent optional ${field} as no own property`, () => {
@@ -124,6 +140,7 @@ describe("invite-list entry validation", () => {
   const INVALID_OPTIONAL_CASES = [
     ["label", 42],
     ["channels", ["not-a-channel-id"]],
+    ["epoch", -1],
     ["expires_at", 1.5],
   ] as const;
 

@@ -1,5 +1,6 @@
 // CORD-08 §§2–4: physical expiry of verified Chat evidence, the opt-in duty schedule, and timer notices.
 import type { EventTemplate } from "applesauce-core/helpers/event";
+import { WriteOperation } from "../runtime/write-operation.ts";
 import { BehaviorSubject, type Observable } from "rxjs";
 
 import { isRumorExpired, messageExpiration, TIMER_NOTICE_KIND } from "../../helpers/expiration.ts";
@@ -246,10 +247,15 @@ export class CommunityExpiration {
    * Sets the community Chat timer through the metadata edit, then announces it with a timer notice in each readable
    * channel while the actor holds MANAGE_METADATA (CORD-08 §4).
    */
-  async announceTimer(seconds: number): Promise<void> {
+  async announceTimer(
+    seconds: number,
+    options?: import("../runtime/write-operation.ts").ConcordWriteOptions,
+  ): Promise<void> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     const host = this.host;
     if (seconds !== 0 && messageExpiration(seconds) !== seconds) throw new Error("Invalid message expiration");
-    await host.editions.editMetadata({ message_expiration: seconds });
+    await host.editions.editMetadata({ message_expiration: seconds }, operation);
     const held = host.authority.current;
     for (const { channel_id: id } of held.state.channels) {
       if (!host.editions.canDo(PERM.MANAGE_METADATA)) break;
@@ -271,6 +277,7 @@ export class CommunityExpiration {
         })
       ) continue;
       await host.messaging.sendEvent(id, notice, {
+        operation,
         assertCurrent: () => {
           if (
             !sameActionCoordinate(held.material, host.authority.current.material) ||

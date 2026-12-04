@@ -3,12 +3,6 @@ dist/
 examples/dist/
 examples/.vite
 
-# Generated validation artifacts
-.artifacts/
-
-# Local investigation reports
-/reports/
-
 # VitePress docs
 docs/.vitepress/cache/
 docs/.vitepress/dist/

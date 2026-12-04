@@ -10,6 +10,14 @@ import type { PrivateChannelBans } from "./bans.ts";
 import { envelopeSources } from "./planes.ts";
 import type { PrivateChannelScope } from "./scope.ts";
 import type { PrivateChannelState } from "./state.ts";
+import { committedRow } from "../../storage/envelopes/committed-row.ts";
+import type { StoredEnvelope } from "../../storage/envelopes/database.ts";
+
+/** Persistence outcome and its final committed row, when available without confirmation. */
+export interface PrivatePersistenceResult {
+  status: "stored" | "duplicate" | false;
+  row?: StoredEnvelope | null;
+}
 
 /** What {@link PrivateScopedPersistence} stores into and judges holds against. */
 export interface PrivateScopedPersistenceOptions extends Pick<PrivateChannelScope, "channelId" | "authority"> {
@@ -64,18 +72,30 @@ export class PrivateScopedPersistence {
     silent = false,
     validate: () => boolean = () => true,
   ): Promise<"stored" | "duplicate" | false> {
+    return (await this.persistWithRow(info, decoded, wrap, disposition, silent, validate)).status;
+  }
+
+  /** Persist and carry final transaction effects to durable-input consumers. */
+  async persistWithRow(
+    info: PlaneInfo,
+    decoded: DecodedEvent,
+    wrap: NostrEvent,
+    disposition?: "history" | "held",
+    silent = false,
+    validate: () => boolean = () => true,
+  ): Promise<PrivatePersistenceResult> {
     const { partition, state, bans: snapshots } = this.options;
     const envelope = this.envelope(info, decoded, wrap);
-    if (!envelope) return false;
+    if (!envelope) return { status: false };
     if (!disposition) {
       const result = await partition.add(envelope, { priority: "authority" });
       if (result.status !== "durable") {
         throw new Error(`Private channel envelope persistence ${result.status}: ${result.operationId}`);
       }
-      return "stored";
+      return { status: "stored" };
     }
     const [prior] = (await partition.envelopes({ wrapIds: [wrap.id] }, { limit: 1 })).rows;
-    if (!state.readable() || !validate()) return false;
+    if (!state.readable() || !validate()) return { status: false };
     const bans = snapshots.bans;
     const settledBans = snapshots.settledBans;
     const hold = prior?.projection.disposition === "held" &&
@@ -97,7 +117,7 @@ export class PrivateScopedPersistence {
       if (result.status !== "durable") {
         throw new Error(`Private channel envelope persistence ${result.status}: ${result.operationId}`);
       }
-      return "duplicate";
+      return { status: "duplicate" };
     }
     const projection = projectSources(prior, updates);
     const expectedSourceRevision = prior
@@ -117,7 +137,13 @@ export class PrivateScopedPersistence {
         (prior?.projection.disposition !== "held" || admitted !== "history" ||
           (snapshots.bans === bans && snapshots.settledBans === settledBans)),
     });
-    if (result.status !== "applied" || result.evicted.some(({ wrapId }) => wrapId === wrap.id)) return false;
-    return prior || admitted === "held" ? "duplicate" : "stored";
+    if (
+      result.status !== "applied" ||
+      result.evicted.some(({ partition: name, wrapId }) => name === partition.lease.partition && wrapId === wrap.id)
+    ) return { status: false, row: null };
+    return {
+      status: prior || admitted === "held" ? "duplicate" : "stored",
+      row: committedRow(result, partition.lease, wrap.id),
+    };
   }
 }

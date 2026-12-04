@@ -41,6 +41,7 @@ import {
   pendingPreparationFingerprint,
   preparationFingerprint,
   type PreparationView,
+  preparedSuccessorMaterial,
   refoundingRecipients,
   type RefoundingRequest,
   rememberPreparedChannelSecrets,
@@ -64,6 +65,7 @@ import {
   retainedCoverage,
 } from "./refounding-publisher.ts";
 import { type RefoundingAuthority, RefoundingScope, type RefoundingView } from "./refounding-scope.ts";
+import { type ConcordWriteOptions, WriteOperation } from "../runtime/write-operation.ts";
 export type { RefoundingAuthority, RefoundingView } from "./refounding-scope.ts";
 import {
   type PendingRefoundingRecord,
@@ -82,6 +84,8 @@ export interface RefoundingProposal {
 
 /** Inputs to the internal Refounding owner; network, authority and material have separate owners. */
 export interface RefoundingInitiatorOptions {
+  /** Local, exact-key evidence of explicit legacy channel deliveries. */
+  readonly legacyRecipients?: import("../storage/key-value/legacy-channel-recipients.ts").LegacyChannelRecipients;
   /** The community clock Control folds judge time-bounded evidence against; the wall clock when omitted. */
   now?: CommunityClock;
   readonly actor: string;
@@ -130,28 +134,42 @@ export class RefoundingInitiator {
 
   constructor(private readonly options: RefoundingInitiatorOptions) {
     this.scope = new RefoundingScope(options.authority);
-    this.planner = new RefoundingPlanner(options.actor);
+    this.planner = new RefoundingPlanner(options.actor, (channel) => options.legacyRecipients?.get(channel) ?? []);
     this.artifacts = new RefoundingPublisher(options, this.scope);
     this.losing = new LosingRootRecovery(options, this.scope, this.planner, this.artifacts);
   }
 
   /** Captures the request at admission; a previously signed request always wins on retry. */
-  refound(request: RefoundingRequest): Promise<RefoundingResult> {
+  refound(request: RefoundingRequest & ConcordWriteOptions, options?: ConcordWriteOptions): Promise<RefoundingResult> {
+    const operation = WriteOperation.from(options ?? request);
+    try {
+      operation.check();
+    } catch (error) {
+      return Promise.reject(error);
+    }
     const captured = {
       keep: [...request.keep],
+      sever: request.sever,
       exclude: [...request.exclude ?? []],
       channelRekeys: request.channelRekeys?.map(({ channelId, keep }) => ({ channelId, keep: [...keep] })),
     };
-    return this.enqueue(async () => {
-      await this.wait(this.options.authority.ready());
-      this.assertActive();
-      const proof = this.options.proofs.open(this.scope.signal);
+    return operation.wait(this.enqueue(async () => {
+      operation.check();
+      const caller = new AbortController();
+      const removeAbort = operation.onAbort((reason) => caller.abort(reason));
+      const signal = AbortSignal.any([this.scope.signal, caller.signal]);
+      let proof: RefoundingProof | undefined;
       try {
-        return await this.prepare(captured, proof);
+        await this.wait(this.options.authority.ready(), signal);
+        this.assertActive();
+        operation.check();
+        proof = this.options.proofs.open(signal);
+        return await this.prepare(captured, proof, operation);
       } finally {
-        proof.close();
+        removeAbort();
+        proof?.close();
       }
-    });
+    }));
   }
 
   /** Serializes removal against preparation and publication, and only removes refused work. */
@@ -254,7 +272,8 @@ export class RefoundingInitiator {
     this.running = Promise.resolve().then(async () => {
       if (this.scope.signal.aborted) action.reject(this.scope.closedError());
       else await action.run();
-    }).finally(() => {
+    }).finally(async () => {
+      await this.scope.settlePreparation();
       this.running = undefined;
       this.pump();
     });
@@ -397,6 +416,20 @@ export class RefoundingInitiator {
       }
     }
     assertInstalled();
+    if (this.options.legacyRecipients && !this.view.state.everyone) {
+      const material = preparedSuccessorMaterial(pending.plan);
+      const request = resumedRequest(pending);
+      for (const { channelId, keep } of request?.channelRekeys ?? []) {
+        const channel = material.channels.find(({ id }) => id === channelId);
+        if (channel) {
+          await this.options.legacyRecipients.record(
+            [channel],
+            keep.filter((member) => !pending.preparation?.excluded.includes(member)),
+            assertInstalled,
+          );
+        }
+      }
+    }
     await store.remove();
     return {
       rotationId: pending.rotationId,
@@ -404,6 +437,7 @@ export class RefoundingInitiator {
       warnings: pending.warnings,
       evidence: pending.mandatoryEvidence,
       commonRelays: pending.commonRelays,
+      unrekeyedMembers: pending.unrekeyedMembers ?? [],
     };
   }
 
@@ -437,19 +471,28 @@ export class RefoundingInitiator {
   }
 
   /** Prepare, persist, and advance a single operation without changing its signed artifacts. */
-  private async prepare(request: RefoundingRequest, proof: RefoundingProof): Promise<RefoundingResult> {
+  private async prepare(
+    request: RefoundingRequest,
+    proof: RefoundingProof,
+    operation: WriteOperation,
+  ): Promise<RefoundingResult> {
     const { actor, signer, rekeySigner, store, authority, ledger } = this.options;
     const publisher = this.artifacts;
     const planner = this.planner;
     await this.scope.waitHydrated(proof);
+    await this.wait(this.options.legacyRecipients?.load() ?? Promise.resolve(), proof.signal);
     const initial = this.view;
     const initialMaterial = initial.keys.material;
     assertBaseRotationSupported(initialMaterial);
     if (!signer.nip44) throw new Error("this signer can't rotate keys (NIP-44 unsupported)");
     const initialState = stateIdentity(initial.state);
-    const active = () => this.assertActive();
-    const stored = await this.wait(store.load(active));
-    await publisher.assertActor(active);
+    const active = () => {
+      operation.check();
+      this.assertActive();
+    };
+    const stored = await this.wait(store.load(active), proof.signal);
+    if (stored) operation.commit();
+    await publisher.assertActor(active, proof.signal);
     const now = this.view;
     if (
       (!sameMaterial(initialMaterial, now.keys.material) || stateIdentity(now.state) !== initialState) &&
@@ -459,7 +502,7 @@ export class RefoundingInitiator {
     if (stored && isLosingRefounding(stored, now.keys.material)) return await this.losing.recover(stored, proof);
     request = (stored && resumedRequest(stored)) ?? request;
     const recipients = refoundingRecipients(actor, request);
-    if (!stored && now.state.everyone) request = planner.bundleChannelRekeys(now, request, recipients);
+    if (!stored) request = planner.bundleChannelRekeys(now, request, recipients);
     const exactSuccessor = stored && isPreparedSuccessor(stored, this.material);
     const immediate = stored && storedRefoundingRefusal(stored, this.preparationView(now.state, proof));
     if (!immediate) {
@@ -531,16 +574,17 @@ export class RefoundingInitiator {
       vac = await this.wait(authority.vacFor(actor), proof.signal);
       assertCurrent();
       const plan = await this.wait(
-        buildRefounding(keys, signer, {
+        this.scope.ownPreparation(buildRefounding(keys, signer, {
           state,
           recipients,
           self: actor,
           heads,
           channels: state.channels,
           channelRekeys,
+          sever: request.sever,
           vac,
           assertCurrent,
-        }),
+        })),
         proof.signal,
       );
       assertCurrent();
@@ -554,7 +598,7 @@ export class RefoundingInitiator {
       });
       for (const { channel } of channelRekeys) {
         const successor = await this.wait(
-          readChannelRekey(
+          this.scope.ownPreparation(readChannelRekey(
             channel,
             decoded,
             channelRotationAuthority(state),
@@ -562,7 +606,7 @@ export class RefoundingInitiator {
             rekeySigner,
             undefined,
             channelRotationVac(state),
-          ),
+          )),
           proof.signal,
         );
         assertCurrent();
@@ -580,22 +624,38 @@ export class RefoundingInitiator {
         fingerprint,
       );
       await revalidateControl();
+      operation.commit();
       await store.save(prepared, assertCurrent);
     }
     let pending = prepared;
     const { plan, rotationId, preparation } = pending;
+    if (this.options.legacyRecipients && !state.everyone) {
+      const successor = preparedSuccessorMaterial(plan);
+      for (const { channelId, keep } of requests) {
+        const channel = successor.channels.find(({ id }) => id === channelId);
+        if (channel) {
+          await this.options.legacyRecipients.record(
+            [channel],
+            keep.filter((member) => !intent.excluded.has(member)),
+            assertCurrent,
+          );
+        }
+      }
+    }
     const signedAuthority = [...plan.rekeyWraps, ...plan.channelRekeyWraps].map((wrap) => {
       const root = wrap.pubkey === plan.rekeyKey.pk;
       const key = root ? plan.rekeyKey : plan.channelRekeyKeys.find((k) => k.pk === wrap.pubkey);
       return {
-        permission: root ? PERM.BAN : PERM.MANAGE_CHANNELS,
+        root,
         citation: planner.rekeyCitation(wrap, key),
       };
     });
     assertSignedAuthority = (current) => {
       if (
-        signedAuthority.some(({ permission, citation }) =>
-          !refoundAuthority(current, permission)(actor) || !vacVerifier(current, permission)(actor, citation)
+        signedAuthority.some(({ root, citation }) =>
+          root
+            ? !refoundAuthority(current)(actor) || !vacVerifier(current, PERM.BAN)(actor, citation)
+            : !channelRotationAuthority(current)(actor) || !channelRotationVac(current)(actor, citation)
         ) ||
         preparation?.recipients.some(({ staff, pubkey }) => staff !== isCurrentStaff(current, pubkey))
       ) throw preparationChanged();
@@ -663,14 +723,22 @@ export class RefoundingInitiator {
       }, assertCurrent);
     }
     if (pending.stage === "mandatory-confirmed") {
-      if (!isPreparedSuccessor(pending, this.material)) {
+      const successor = preparedSuccessorMaterial(plan);
+      const installed = () =>
+        isPreparedSuccessor(pending, this.material) &&
+        successor.channels.every((channel) =>
+          this.material.channels.some((held) =>
+            held.id === channel.id && held.key === channel.key && held.epoch === channel.epoch
+          )
+        );
+      if (!installed()) {
         await publisher.assertActor(assertCurrent, proof.signal);
         await revalidateControl();
         const { keys, state } = this.view;
-        const next = deriveConcordKeys(plan.next.material, state.channels, keys);
+        const next = deriveConcordKeys(successor, state.channels, keys);
         if (
           !await ledger.propose({ kind: "root", next, initial: keys.material, assertCurrent }) &&
-          !isPreparedSuccessor(pending, this.material)
+          !installed()
         ) throw new Error("refounding adoption superseded");
       }
       await this.scope.waitHydrated(proof);

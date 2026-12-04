@@ -1,7 +1,15 @@
 import "fake-indexeddb/auto";
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
-import type { Backend, Key, Rows, Table, Transaction } from "@/client/storage/envelopes/backend.ts";
+import type {
+  Backend,
+  EnvelopeRange,
+  Key,
+  Rows,
+  RumorRange,
+  Table,
+  Transaction,
+} from "@/client/storage/envelopes/backend.ts";
 import {
   type ConcordEnvelopeDatabase,
   type Envelope,
@@ -11,8 +19,9 @@ import {
 } from "@/client/storage/envelopes/database.ts";
 import { createIndexedDBEnvelopeDatabaseFactory } from "@/client/storage/envelopes/indexeddb/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
-import { MAX_VALUE_BYTES, SCAN_BUDGET, setScanBudget, valueBytes } from "@/client/storage/envelopes/query.ts";
+import { SCAN_BUDGET, setScanBudget, valueBytes } from "@/client/storage/envelopes/query.ts";
 import { openSQLite } from "@/client/storage/envelopes/sqlite/__tests__/driver.ts";
+import { sourceKey } from "@/client/storage/envelopes/evidence.ts";
 import { SqliteEnvelopeDatabase } from "@/client/storage/envelopes/sqlite/database.ts";
 import { fixture } from "./conformance.ts";
 
@@ -61,6 +70,8 @@ const adapters: Record<string, (work: (pair: Pair) => Promise<void>) => Promise<
 };
 
 type Access = { table: Table; index: string; prefix: Key; after?: Key };
+/** A range walk the engine asked for, and how many entries it inspected. */
+type Walk = { table: "envelopes" | "rumors"; range: EnvelopeRange | RumorRange; after?: Key; steps: number };
 type Loaded = { table: Table; id?: string; bytes: number; mode: "scan" | "get"; transaction: number };
 
 /** Observe rows materialized at the real adapter boundary, including filtered misses and one-row lookahead. */
@@ -68,6 +79,7 @@ function record(db: Handle) {
   const backend: Backend = Reflect.get(db, "backend");
   const run = backend.run.bind(backend);
   const loaded: Loaded[] = [], scans: Access[] = [], counts: Access[] = [], exists: Access[] = [];
+  const walks: Walk[] = [], rangeCounts: RumorRange[] = [];
   const gets: { table: Table; key: Key }[] = [];
   let transactionId = 0;
   backend.run = <T>(write: boolean, work: (tx: Transaction) => Promise<T>): Promise<T> =>
@@ -100,16 +112,44 @@ function record(db: Handle) {
             yield entry;
           }
         },
+        async *envelopeRange(range, after) {
+          const walk: Walk = after === undefined
+            ? { table: "envelopes", range, steps: 0 }
+            : { table: "envelopes", range, after, steps: 0 };
+          walks.push(walk);
+          for await (const entry of tx.envelopeRange(range, after)) {
+            walk.steps++;
+            if (entry.row) load("envelopes", entry.row, "scan");
+            yield entry;
+          }
+        },
+        async *rumorRange(range, after) {
+          const walk: Walk = after === undefined
+            ? { table: "rumors", range, steps: 0 }
+            : { table: "rumors", range, after, steps: 0 };
+          walks.push(walk);
+          for await (const entry of tx.rumorRange(range, after)) {
+            walk.steps++;
+            if (entry.row) load("rumors", entry.row, "scan");
+            yield entry;
+          }
+        },
+        countRumors(range) {
+          rangeCounts.push(range);
+          return tx.countRumors(range);
+        },
       });
     });
   return {
     scans,
+    walks,
+    rangeCounts,
     counts,
     exists,
     gets,
     rows: (table: Table) => loaded.filter((entry) => entry.table === table),
     clear() {
-      for (const list of [loaded, scans, counts, exists, gets]) list.length = 0;
+      for (const list of [loaded, scans, walks, rangeCounts, counts, exists, gets]) list.length = 0;
     },
     restore() {
       backend.run = run;
@@ -157,11 +197,17 @@ for (const [name, withAdapters] of Object.entries(adapters)) {
         try {
           const first = await db.rumors(filters, scope, { limit: 1 });
           expect(first.rows.map(({ id }) => id)).toEqual([tie.rumorId]);
-          expect(work.scans).toEqual([{
+          // One protocol-time tag seek past the boundary, joined to the scope; no envelope payload is read.
+          expect(work.walks).toEqual([{
             table: "rumors",
-            index: "chronologicalTags",
-            prefix: ["channels", "e", "target"],
-            after: ["channels", "e", "target", -anchor.ms, anchor.rumorId],
+            range: {
+              partition: "channels",
+              order: "protocol",
+              tag: ["e", "target"],
+              beforeProtocol: [-anchor.ms, anchor.rumorId],
+              scope: { sources: [sourceKey(accepted)] },
+            },
+            steps: 1,
           }]);
           expect(work.rows("rumors").map(({ id }) => id)).toEqual([tie.rumorId]);
           expect(work.rows("envelopes")).toEqual([]);
@@ -171,11 +217,8 @@ for (const [name, withAdapters] of Object.entries(adapters)) {
           const next = await db.rumors(filters, scope, { limit: 4, cursor: first.cursor });
           expect(next.rows.map(({ id }) => id)).toEqual([older.rumorId]);
           expect(next.cursor).toBeUndefined();
-          expect(work.rows("rumors").map(({ id }) => id)).toEqual([
-            wrongScope.rumorId,
-            wrongSource.rumorId,
-            older.rumorId,
-          ]);
+          // The wrong source is joined away in storage; the other channel is in scope, so the filter rejects it.
+          expect(work.rows("rumors").map(({ id }) => id)).toEqual([wrongScope.rumorId, older.rumorId]);
           await expect(db.rumors(filters, { ...scope, beforeProtocol: undefined }, { limit: 5, cursor: first.cursor }))
             .rejects.toBeInstanceOf(TypeError);
           expect(await db.count(filters, scope)).toBe(2);
@@ -193,6 +236,80 @@ for (const [name, withAdapters] of Object.entries(adapters)) {
           work.restore();
         }
       }));
+
+    it("reads the wraps of a rumor ID batch grouped by rumor, resuming mid-rumor and honoring the scope", () =>
+      withAdapters(async ([db]) => {
+        const lease = await db.openPartition("batched");
+        const accepted = { rootId: "accepted", rootEpoch: 1, controlAddress: "control" };
+        const fork = { rootId: "fork", rootEpoch: 1, controlAddress: "control" };
+        const rows = [
+          ...[1, 2, 3].map((n) => fixture(lease.partition, n, { rumor: 2, wrapAt: n, source: accepted })),
+          fixture(lease.partition, 4, { rumor: 1, wrapAt: 9, source: accepted }),
+          fixture(lease.partition, 5, { rumor: 1, wrapAt: 8, source: fork }),
+          fixture(lease.partition, 6, { rumor: 3, source: accepted }),
+          fixture(lease.partition, 7, { rumor: 4, source: accepted }),
+        ];
+        await putInBatches(db, rows, lease);
+        const query = { rumorIds: ["r0002", "r0001", "r0004", "r9999"] };
+        const all = await db.envelopes(query, lease, { limit: 16 });
+        expect(all.rows.map(({ wrapId }) => wrapId)).toEqual(["w0004", "w0005", "w0003", "w0002", "w0001", "w0007"]);
+        const pages: string[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = await db.envelopes(query, lease, { limit: 2, cursor });
+          pages.push(...page.rows.map(({ wrapId }) => wrapId));
+          cursor = page.cursor;
+        } while (cursor);
+        expect(pages).toEqual(all.rows.map(({ wrapId }) => wrapId));
+        const scoped = await db.envelopes(query, { ...lease, source: accepted }, { limit: 16 });
+        expect(scoped.rows.map(({ wrapId }) => wrapId)).toEqual(["w0004", "w0003", "w0002", "w0001", "w0007"]);
+        const sources = await db.envelopes(query, { ...lease, sources: [fork] }, { limit: 16 });
+        expect(sources.rows.map(({ wrapId }) => wrapId)).toEqual(["w0005"]);
+        await expect(db.envelopes({ rumorIds: Array.from({ length: 33 }, (_, i) => `r${i}`) }, lease, { limit: 1 }))
+          .rejects.toBeInstanceOf(RangeError);
+        await expect(db.envelopes({ ...query, rumorId: "r0001" }, lease, { limit: 1 })).rejects.toBeInstanceOf(
+          RangeError,
+        );
+        await expect(db.envelopes({ ...query, order: "expiry" }, lease, { limit: 1 })).rejects.toBeInstanceOf(
+          TypeError,
+        );
+      }));
+
+    it("charges a scope join's reads to the scan budget when one rumor is carried by many out-of-scope wraps", async () => {
+      const budget = setScanBudget(32);
+      try {
+        await withAdapters(async ([db]) => {
+          const lease = await db.openPartition("carried");
+          const wanted = { rootId: "wanted", rootEpoch: 1, controlAddress: "control" };
+          const other = { rootId: "other", rootEpoch: 1, controlAddress: "control" };
+          // One newer rumor re-wrapped many times by another source, then an older rumor in scope.
+          const carried = Array.from(
+            { length: SCAN_BUDGET * 3 },
+            (_, i) => fixture(lease.partition, i + 2, { rumor: 1_000, ms: 50, created: 50, source: other }),
+          );
+          const target = fixture(lease.partition, 1, { ms: 10, created: 10, source: wanted });
+          await putInBatches(db, [target, ...carried], lease);
+          const scope = { ...lease, source: wanted };
+          const first = await db.rumors({}, scope, { limit: 4 });
+          const found = first.rows.map(({ id }) => id);
+          // Indexed adapters read the carried rumor's relations in JS and must stop at the budget; SQLite joins in SQL.
+          if (name !== "SQLite") {
+            expect(found).toEqual([]);
+            expect(first.cursor).toBeDefined();
+          }
+          let cursor = first.cursor;
+          for (let pages = 0; cursor; pages++) {
+            expect(pages).toBeLessThan(8);
+            const next = await db.rumors({}, scope, { limit: 4, cursor });
+            found.push(...next.rows.map(({ id }) => id));
+            cursor = next.cursor;
+          }
+          expect(found).toEqual([target.rumorId]);
+        });
+      } finally {
+        setScanBudget(budget);
+      }
+    });
 
     it("bounds work for sparse source, disposition and filter queries even when no row is returned", async () => {
       // Shrink the scan budget so exceeding one scan needs dozens of decoys rather than thousands.
@@ -216,48 +333,55 @@ for (const [name, withAdapters] of Object.entries(adapters)) {
             expect((await db.envelopes({}, scoped, { limit: 1 })).rows.map(({ wrapId }) => wrapId)).toEqual([
               oldest.wrapId,
             ]);
-            expect(work.scans[0]).toMatchObject({ table: "envelopes", index: "sources" });
+            expect(work.walks[0].range).toMatchObject({
+              order: "wrap",
+              source: sourceKey(wanted),
+              disposition: "history",
+            });
             expect(work.rows("envelopes")).toHaveLength(1);
 
             work.clear();
             const disposition = await db.envelopes({}, { ...lease, disposition: "history" }, { limit: 2 });
             expect(disposition.rows.map(({ wrapId }) => wrapId)).toEqual([oldest.wrapId]);
-            expect(work.scans[0]).toMatchObject({ table: "envelopes", index: "disposition" });
+            expect(work.walks[0].range).toMatchObject({ order: "wrap", disposition: "history" });
             expect(work.rows("envelopes")).toHaveLength(1);
 
-            work.clear();
+            // An adapter may answer from its own indexes at once or page through decoys, but no transaction
+            // inspects more than the scan budget, and only matching rumors reach the engine.
             const filters = { "#other": ["first"], kinds: [9] };
-            const empty = await db.rumors(filters, scoped, { limit: 2 });
-            expect(empty.rows).toEqual([]);
-            expect(empty.cursor).toBeDefined();
-            expect(work.rows("rumors")).toHaveLength(SCAN_BUDGET);
-            expect(work.rows("rumors").reduce((sum, row) => sum + row.bytes, 0)).toBeLessThan(MAX_VALUE_BYTES);
-            expect(work.rows("envelopes")).toHaveLength(0);
-            expect(work.gets.every(({ table }) => table === "lifecycle")).toBe(true);
-            expect(work.counts.length + work.exists.length).toBeLessThanOrEqual(SCAN_BUDGET);
-            expect(work.scans[0]).toEqual({ table: "rumors", index: "tags", prefix: ["sparse", "other", "first"] });
-
-            work.clear();
-            const terminal = await db.rumors(filters, scoped, { limit: 2, cursor: empty.cursor });
-            expect(terminal.rows.map(({ id }) => id)).toEqual([oldest.rumorId]);
-            expect(terminal.cursor).toBeUndefined();
-            expect(work.rows("rumors")).toHaveLength(decoyCount - SCAN_BUDGET + 1);
-            expect(work.rows("envelopes")).toHaveLength(0);
+            const found: string[] = [];
+            let cursor: string | undefined;
+            let pages = 0;
+            do {
+              work.clear();
+              const page = await db.rumors(filters, scoped, { limit: 2, cursor });
+              found.push(...page.rows.map(({ id }) => id));
+              expect(work.walks.reduce((sum, { steps }) => sum + steps, 0)).toBeLessThanOrEqual(SCAN_BUDGET);
+              expect(work.rows("rumors").map(({ id }) => id)).toEqual(page.rows.map(({ id }) => id));
+              expect(work.rows("envelopes")).toHaveLength(0);
+              expect(work.gets.every(({ table }) => table === "lifecycle")).toBe(true);
+              if (pages === 0) {
+                expect(work.walks[0].range).toMatchObject({
+                  tag: ["other", "first"],
+                  kind: 9,
+                  scope: { disposition: "history", sources: [sourceKey(wanted)] },
+                });
+              }
+              cursor = page.cursor;
+              expect(++pages).toBeLessThanOrEqual(3);
+            } while (cursor);
+            expect(found).toEqual([oldest.rumorId]);
 
             work.clear();
             expect(await db.count({ "#other": ["first"] }, lease)).toBe(decoyCount + 1);
-            expect(work.counts).toEqual([{ table: "rumors", index: "tags", prefix: ["sparse", "other", "first"] }]);
+            expect(work.rangeCounts).toEqual([{ partition: "sparse", order: "nip01", tag: ["other", "first"] }]);
             expect(work.rows("rumors")).toHaveLength(0);
             expect(work.rows("envelopes")).toHaveLength(0);
             expect(work.gets.every(({ table }) => table === "lifecycle")).toBe(true);
 
             work.clear();
             expect(await db.count(filters, scoped)).toBe(1);
-            const perTransaction = new Map<number, number>();
-            for (const { transaction } of work.rows("rumors")) {
-              perTransaction.set(transaction, (perTransaction.get(transaction) ?? 0) + 1);
-            }
-            expect([...perTransaction.values()]).toEqual([SCAN_BUDGET, decoyCount - SCAN_BUDGET + 1]);
+            expect(work.walks.every(({ steps }) => steps <= SCAN_BUDGET)).toBe(true);
             expect(work.rows("envelopes")).toHaveLength(0);
           } finally {
             work.restore();

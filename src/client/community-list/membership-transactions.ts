@@ -88,6 +88,29 @@ export class MembershipTransactions<E extends { readonly material: JoinMaterial 
     return community;
   }
 
+  /** Fresh creation only: persist membership before exposing an engine; a pending journal owns crash recovery. */
+  async promoteCreation(material: JoinMaterial, assertLive: () => void): Promise<E> {
+    assertLive();
+    const prior = this.opts.document.entries.find((entry) => entry.community_id === material.community_id);
+    const tombstone = this.opts.document.tombstones.find((entry) => entry.community_id === material.community_id);
+    if (tombstone) throw new Error("Creation membership was removed");
+    if (prior && JSON.stringify(prior.current) !== JSON.stringify(material)) {
+      throw new Error("Creation membership changed");
+    }
+    const snapshot = reviseSnapshot(undefined, material);
+    const membership: CommunityListCommunity = prior ?? {
+      community_id: material.community_id,
+      seed: snapshot,
+      current: snapshot,
+      added_at: Date.now(),
+    };
+    const entries = joinCommunity(membership)(this.opts.document.entries, this.opts.document.tombstones).communities;
+    await this.opts.document.persist(this.opts.pubkey(), entries);
+    assertLive();
+    this.opts.document.replace({ entries });
+    return this.opts.addEngine(material);
+  }
+
   /** Persists a community's rolled-forward material through the serialized mutation lane,
    *  so concurrent rotations cannot interleave and lose one another's writes. */
   persistMaterialChange(

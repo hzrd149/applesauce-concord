@@ -59,6 +59,7 @@ import type { WriterCapabilityStore } from "./writer-capabilities.ts";
 import type { WriterPolicy } from "./writer-policy.ts";
 import { channelPartition } from "../storage/envelopes/partitions.ts";
 import { PrivateEraRetention } from "./private/era-retention.ts";
+import type { ChannelSyncPolicies } from "./sync-policy.ts";
 
 /** A private capability commit couples the child effect to the owning ledger's synchronous install. */
 export interface PrivateChannelMaterialStage {
@@ -121,6 +122,7 @@ class PrivateChannelAuthorityView {
 }
 
 interface PrivateChannelHostOptions {
+  channelSync?: ChannelSyncPolicies;
   /** The community clock every child channel's sync folds judge time-bounded evidence against. */
   now?: () => number;
   pubkey: string;
@@ -166,6 +168,7 @@ interface CapabilityChange {
 }
 
 interface PrivateChannelGenesis {
+  operation?: import("../runtime/write-operation.ts").WriteOperation;
   assertAuthorityEffect(): void;
   vacFor(actor: string): Promise<[string, string, string] | undefined>;
   transport(): string[];
@@ -378,6 +381,7 @@ export class PrivateChannelHost {
       ...(capability === "historical" ? { channelId: id, historical: true } : { channelKey: capability }),
       partition,
       now: this.options.now,
+      sharedSync: this.options.channelSync,
       historySync,
       signer,
       pubkey,
@@ -515,6 +519,11 @@ export class PrivateChannelHost {
     for (const [id, engine] of this.#engines) this.#reportWork(id, engine.refreshForCommunityEpoch());
   }
 
+  /** Apply channel-owned message policy without stopping required rekey/access evidence. */
+  refreshSync(id: string): void {
+    this.#engines.get(id)?.refreshSync();
+  }
+
   /** Terminal authority stops admission, but accepted cleanup remains owned by the account journal. */
   seal(): void {
     this.#closed = true;
@@ -619,11 +628,15 @@ export class PrivateChannelHost {
   async mint(id: string, name: string, action: PrivateChannelGenesis): Promise<void> {
     const authority = this.#authority;
     const { pubkey, signer } = this.options;
-    await authority.ready();
+    const operation = action.operation;
+    operation?.check();
+    if (operation) await operation.wait(authority.ready());
+    else await authority.ready();
     authority.assertActive();
     const initial = this.#material();
     const rolesV2 = Boolean(authority.current.everyone);
     const assertCurrent = () => {
+      operation?.check();
       authority.assertActive();
       if (rolesV2) action.assertAuthorityEffect();
       const state = authority.current;
@@ -635,23 +648,25 @@ export class PrivateChannelHost {
     };
     const key: ChannelKey = { id, name, epoch: 1, key: bytesToHex(generateSecretKey()) };
     if (rolesV2) {
-      const plan = await buildChannelRekey(initial, { id, name, epoch: 0, key: initial.community_root }, signer, {
+      const pending = buildChannelRekey(initial, { id, name, epoch: 0, key: initial.community_root }, signer, {
         self: pubkey,
         recipients: [pubkey, initial.owner],
         newKey: hexToBytes(key.key),
-        vac: await action.vacFor(pubkey),
+        vac: operation ? await operation.wait(action.vacFor(pubkey)) : await action.vacFor(pubkey),
         assertCurrent,
       });
+      const plan = operation ? await operation.wait(pending) : await pending;
       action.signers.register([plan.rekeyKey]);
       for (const wrap of plan.rekeyWraps) {
         assertCurrent();
         requirePublishAck(
           "private channel genesis",
-          await action.publisher.sendUnchanged(action.transport(), wrap, assertCurrent),
+          await action.publisher.sendUnchanged(action.transport(), wrap, assertCurrent, undefined, operation),
         );
       }
     }
     const proof = this.prepareWriteEvidence(initial, key);
+    operation?.commit();
     if (
       !await this.#propose(
         initial,

@@ -1,4 +1,5 @@
 import type { EventTemplate, Rumor } from "applesauce-core/helpers/event";
+import { defer, distinctUntilChanged, EMPTY, map, merge, type Observable, of } from "rxjs";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { sha256 } from "../../helpers/crypto-provider.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
@@ -13,7 +14,14 @@ import {
   type PlaneInfo,
   privateHistoryPlanes,
 } from "../../helpers/keys.ts";
-import { refoundAuthority } from "../../helpers/permissions.ts";
+import { communityChannelPermissions, refoundAuthority } from "../../helpers/permissions.ts";
+import { writerPostingAllowed } from "../../helpers/channel-chat.ts";
+import {
+  CHANNEL_WRITE_KINDS,
+  ChannelReadinessPending,
+  type ConcordChannelWriteAction,
+  type ConcordChannelWriteReadiness,
+} from "./write-readiness.ts";
 import { type CommunityState, type ConcordSyncPhase, type JoinMaterial, PERM } from "../../types.ts";
 import type { PlaneDraft } from "../runtime/publisher.ts";
 import type { MembershipProjections } from "../state/membership-projections.ts";
@@ -109,6 +117,8 @@ export type RouteChannels = Pick<PrivateChannelHost, "get" | "assertPrivateWrite
  * retirement and departure facts that bound reads.
  */
 export interface WriterWriteRouteOptions {
+  /** Existing authority, key, membership and private-engine invalidations; no independent readiness state. */
+  readonly changes$?: Observable<unknown>;
   /**
    * Who acts, committed material, the accepted view and its durability, the authority phase, terminal proof and the
    * gates. The community lifecycle is read directly, not through the writers' work: sealing disposes the writers but
@@ -206,12 +216,103 @@ export class WriterWriteRoute {
     return this.options.runtime.authorityPhase.value;
   }
 
-  private assertAuthorityEffect(): void {
-    this.options.runtime.assertEffect();
-  }
-
   private writerPolicy(channelId: string): ChannelWriterPolicy | undefined {
     return this.options.policy.writerPolicy(channelId);
+  }
+
+  /** Observe an action's shared dependencies without acquiring history or waiting for relay completion. */
+  observeReadiness(channelId: string, action: ConcordChannelWriteAction): Observable<ConcordChannelWriteReadiness> {
+    return defer(() =>
+      merge(
+        of(undefined),
+        this.options.changes$ ?? EMPTY,
+        this.options.runtime.authority.view$,
+        this.options.runtime.material,
+        this.options.runtime.terminalProved,
+      ).pipe(
+        map(() => this.readiness(channelId, CHANNEL_WRITE_KINDS[action])),
+        distinctUntilChanged((a, b) => a.ready === b.ready && (a.ready || (!b.ready && a.reason === b.reason))),
+      )
+    );
+  }
+
+  /** CORD-03 §1: judge the selected channel against the accepted fold, independently of cohort settlement. */
+  readiness(channelId: string, kind: number): ConcordChannelWriteReadiness {
+    const { runtime } = this.options;
+    if (!runtime.lifecycle.active || this.state.dissolved) return { ready: false, reason: "unavailable" };
+    if (!this.authorityStorageReady || !this.terminalProved) return { ready: false, reason: "loading" };
+    if (!sameMaterialCoordinate(this.state.material, this.material)) return { ready: false, reason: "authority" };
+    if (this.options.cleanup.blocked(this.communityId)) return { ready: false, reason: "loading" };
+    const channel = this.state.channels.find(({ channel_id }) => channel_id === channelId);
+    if (!channel || channel.deleted) return { ready: false, reason: "unavailable" };
+    const key = this.keys.channels.get(channelId);
+    if (!key) return { ready: false, reason: "read-key" };
+    if (channel.private) {
+      try {
+        this.options.channels.assertPrivateWrite(channelId);
+      } catch {
+        return { ready: false, reason: "read-key" };
+      }
+      if (this.state.everyone && !this.options.channels.get(channelId)) return { ready: false, reason: "read-key" };
+    }
+    const policy = this.writerPolicy(channelId);
+    if (!policy) return { ready: true };
+    const { ledger, judgment } = policy;
+    if (this.pubkey !== this.material.owner && judgment.isBanned(this.pubkey)) {
+      return { ready: false, reason: "denied" };
+    }
+    if (this.pubkey !== this.material.owner && !judgment.isMember(this.pubkey)) {
+      const departed = judgment.departures(this.pubkey).some((interval) => interval.to === undefined);
+      return { ready: false, reason: departed ? "denied" : "authority" };
+    }
+    if (communityChannelPermissions(this.state, channelId, this.pubkey) === undefined) {
+      return { ready: false, reason: "authority" };
+    }
+    if (channelKindMoves(kind) && ledger === "unavailable") return { ready: false, reason: "authority" };
+    if (
+      this.pubkey !== this.material.owner &&
+      (!judgment.canSend(this.pubkey, kind) ||
+        (channelKindMoves(kind) &&
+          !writerPostingAllowed(ledger, this.pubkey, judgment.nowMs, judgment.departures(this.pubkey))))
+    ) return { ready: false, reason: "denied" };
+    const draft = {
+      kind,
+      content: "",
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [["channel", channelId], ["epoch", String(channelEpochOf(this.keys, channelId))]],
+    };
+    try {
+      this.resolveWriteRoute(channelId, draft);
+      return { ready: true };
+    } catch {
+      return { ready: false, reason: channelKindMoves(kind) ? "writer-key" : "denied" };
+    }
+  }
+
+  /** Replay a missing held writer delivery before the caller starts signer or attachment preparation. */
+  async prepareReadiness(channelId: string, kind: number): Promise<void> {
+    const ready = this.readiness(channelId, kind);
+    if (!ready.ready && ready.reason === "writer-key") {
+      await this.options.delivery.replayHeldWriterDelivery(channelId);
+    }
+    this.assertReady(channelId, kind);
+  }
+
+  /** Re-read dependencies at an effect boundary; the caller owns classification relative to its committed effects. */
+  assertReady(channelId: string, kind: number): void {
+    if (this.options.runtime.lifecycle.sealed) throw new Error("community dissolved");
+    if (this.options.runtime.lifecycle.disposed) throw new Error("community disposed");
+    if (!Object.values(CHANNEL_WRITE_KINDS).includes(kind)) {
+      this.options.runtime.assertActive();
+      if (this.state.everyone) this.options.runtime.assertEffect();
+      return;
+    }
+    const ready = this.readiness(channelId, kind);
+    if (ready.ready) return;
+    if (ready.reason === "denied" || ready.reason === "unavailable") {
+      throw new Error(`channel publication ${ready.reason}`);
+    }
+    throw new ChannelReadinessPending(channelId, ready.reason);
   }
 
   /**
@@ -263,6 +364,7 @@ export class WriterWriteRoute {
     rumor: PlaneDraft,
   ): Promise<{ route?: RoutedChannelChat; assertCurrent: () => void }> {
     const { lifecycle } = this.options.runtime;
+    if (lifecycle.sealed && rumor.kind !== 5) throw new Error("community dissolved");
     const read = rumor.kind === 5 ? this.keys.channels.get(channelId) : undefined;
     // CORD-02 §9: proven self-scrub is the only Chat publication allowed after Dissolution.
     const selfDelete = !!read && await this.options.selfDeleteProof({
@@ -272,12 +374,15 @@ export class WriterWriteRoute {
       readAddress: read.pk,
       convKey: read.convKey,
     }, { ...rumor, pubkey: this.pubkey });
-    if (!selfDelete) this.options.runtime.assertActive();
+    if (!selfDelete) {
+      if (lifecycle.sealed) throw new Error("community dissolved");
+      const readiness = this.readiness(channelId, rumor.kind);
+      if (readiness.ready || readiness.reason !== "writer-key") this.assertReady(channelId, rumor.kind);
+    }
     const material = this.material;
     if (!selfDelete && this.state.everyone) {
-      this.assertAuthorityEffect();
       if (channelKindMoves(rumor.kind)) await this.options.delivery.replayHeldWriterDelivery(channelId);
-      this.assertAuthorityEffect();
+      this.assertReady(channelId, rumor.kind);
       if (!sameMaterialCoordinate(material, this.material)) {
         throw new Error("channel write route changed during publication");
       }
@@ -290,16 +395,27 @@ export class WriterWriteRoute {
         if (lifecycle.disposed) throw new Error("community disposed during publication");
         if (this.sealed && !selfDelete) throw new Error("community dissolved");
         if (!selfDelete) {
-          this.options.runtime.assertActive();
-          if (this.state.everyone) this.assertAuthorityEffect();
+          this.assertReady(channelId, rumor.kind);
+          if (!sameMaterialCoordinate(material, this.material)) {
+            throw new ChannelReadinessPending(channelId, "authority");
+          }
         }
         if (this.state.channels.find((channel) => channel.channel_id === channelId)?.private !== false) {
           this.options.channels.assertPrivateWrite(channelId);
         }
         if (route) {
-          const latest = this.resolveWriteRoute(channelId, draft());
-          if (!latest || latest.address !== route.address || bytesToHex(latest.convKey) !== bytesToHex(route.convKey)) {
-            throw new Error("channel write route changed during publication");
+          let latest: RoutedChannelChat | undefined;
+          try {
+            latest = this.resolveWriteRoute(channelId, draft());
+          } catch {
+            // This draft already resolved once; a now-invalid binding is a changed dependency.
+            throw new ChannelReadinessPending(channelId, "authority");
+          }
+          if (
+            !latest || latest.address !== route.address || bytesToHex(latest.convKey) !== bytesToHex(route.convKey) ||
+            canonicalJson(latest.draft.tags) !== canonicalJson(route.draft.tags)
+          ) {
+            throw new ChannelReadinessPending(channelId, "authority");
           }
         }
         if (!selfDelete && this.state.everyone && !route) {

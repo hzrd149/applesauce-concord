@@ -72,14 +72,19 @@ Sync, signer sessions and publishing need to stay alive between commands, so a b
 concord status              # daemon, signer, and each community's phase and epoch
 concord daemon logs -f      # follow the daemon log
 concord daemon restart --debug   # restart with library debug traces in the log
+concord daemon restart --debug startup   # only the startup timing trace
 concord daemon stop
 ```
 
 - One daemon runs per data directory: `~/.local/share/concord`, `$CONCORD_HOME`, or `--data-dir <dir>`.
-- A data directory is one identity. Use a separate one for each identity you want to run side by side.
+- A data directory is one identity. Use a separate one for each identity you want to run side by side;
+  `--profile <name>` is shorthand for the directory `concord-<name>` beside the default one.
 - Storage is SQLite inside the data directory, so memberships and message history survive restarts. The directory is
   owner-only; the signer file is mode 0600 and stores the key unencrypted.
 - `--no-autostart` makes a command fail instead of starting the daemon.
+- A daemon keeps running the code it started with. When it runs from a git checkout, every command warns once the
+  checkout has moved on with CLI or library changes (`concord daemon restart` loads them), and `concord status` shows
+  the daemon's commit. Over the socket, `daemon.source` and `daemon.status` report `current`, `stale` or `unknown`.
 
 ## Choose a signer
 
@@ -95,6 +100,10 @@ concord signer set-key --stdin < key    # existing nsec or hex key
 Amber, nsec.app or another NIP-46 signer. Pass `-r <relay>` to skip the question. `CONCORD_NSEC` supplies a key to the
 daemon without storing it. A remote signer session is saved and restored when the daemon restarts.
 
+A data directory holds one identity. Once it has one, the signer commands fail with `SIGNER_EXISTS` rather than replace
+it, and so does `logout` of a local key. For another identity, use another `--profile` or `--data-dir` (or
+`CONCORD_HOME`). `--force` replaces the identity anyway, keeping the old one as `signer.json.<time>.bak`.
+
 ## Configure relays
 
 ```sh
@@ -109,23 +118,62 @@ defaults to a placeholder, so set it before sharing links with people. Agents ca
 ## Communities, channels and messages
 
 Communities, channels and messages accept a full id, a unique id prefix (at least 4 characters) or a name (or a name
-prefix of at least 3 characters). An ambiguous reference fails and lists the candidates.
+prefix of at least 3 characters). An ambiguous reference fails and lists the candidates. A message id prefix matches
+among the latest 2000 messages in the channel, the same range `thread list` reads; a full 64-character id (in `--json`
+output) reaches any locally held message.
 
 ```sh
 concord community create "Team" --description "…" -r wss://relay.example.com
 concord community join "https://…/invite/naddr1…#…" --wait-live
 concord community list
+concord community overview Team    # description, channels by category with topics, roles
 concord community info Team        # relays, authority and sync coverage
+concord community edit Team --description "What this is for"   # or --name, --no-description
 concord channel list Team
+concord channel edit Team general --topic "Say hi"              # or --name, --no-topic
 concord category list Team
 concord channel move Team general --category Lobby --after welcome   # or --no-category, --before
+concord channel sync Team tasks --priority foreground   # catch this channel up first; no flags shows its sync state
 
 concord message send Team general "hello"
-concord message send Team general --reply-to 049d8fdf "agreed"
+concord reply Team 049d8fdf "agreed"     # answer any message: its channel, in its thread when it has one
+concord message send Team general --reply-to 049d8fdf "agreed"   # a thread message needs `thread reply` (or --inline)
 concord message list Team general -n 20
+concord message show Team general 049d8fdf    # one message in full; a full id reaches any age
 concord message react Team general 049d8fdf "+"
-concord message follow Team general --history 5   # stream new messages
+concord watch Team -c general --self --since 1h   # stream new messages
+concord message pins Team general         # --all adds expired pins and banned authors' pins
+concord message pin Team general 049d8fdf      # needs PIN_MESSAGES
+concord message unpin Team general 049d8fdf
 ```
+
+`channel sync` changes how this daemon fetches one channel: `--priority foreground|background` and
+`--current|--live|--history on|off`, or `--reset` for the defaults. Overrides last until the daemon restarts, and
+"settled" activity is local, not proof that every relay was read.
+
+`concord community dissolve Team --confirm <full-id>` ends a community you own, permanently. The full id must be typed
+back. Members see the community turn read-only once their clients verify the dissolution; nobody loses held history, and
+nobody is left automatically. `community leave` is separate: it removes the community from your own list.
+
+### Mentions
+
+Write `@` and a member's community nickname or profile name, their npub, or their hex pubkey; `@` and a Role's name
+mentions the Role. Names match case-insensitively and may contain spaces; the longest matching name wins.
+
+```sh
+concord community members Team     # the name column is what follows @
+concord message send Team general "@alice @Moderators the deploy is stuck"
+concord message send Team general "@npub1… thanks"
+```
+
+Members are sent as `nostr:npub1…` links, which tag them; Roles keep their `@Name` text and add a role tag. Text in
+backticks, emails, scoped package names like `@scope/pkg`, `@everyone` and `@here` are left alone. An `@word` that
+matches nobody is sent as plain text with a warning, and a name shared by several members fails as `AMBIGUOUS` until you
+use an npub. Edits and thread replies resolve members but not Roles. Pass `--no-mentions` to send the text verbatim.
+
+The daemon keeps every member's nickname and public profile indexed locally (loaded in the background and kept across
+restarts), so sending never waits on relays; `community info` shows how many profiles it knows. Read commands show
+mentions and authors by name, and `--json` messages carry `authorName`, `mentions` and `roles`.
 
 ## Forum threads
 
@@ -133,7 +181,7 @@ A forum channel holds threads: titled posts with threaded replies. A thread is n
 or its title; titles and other names need at least three characters to match as a prefix.
 
 ```sh
-concord channel create Team ideas --forum
+concord channel create Team ideas --forum --topic "Pitch features here"
 concord thread new Team ideas "Release plan" "What ships in 0.4?"
 concord thread list Team ideas            # threads, most recently active first, with reply counts
 concord thread show Team ideas "Release"  # the post and its replies, oldest first
@@ -141,24 +189,43 @@ concord thread reply Team ideas "Release" "Docs first"
 concord thread reply Team ideas 5ccbc695 "Answering that reply"   # a reply to a reply
 ```
 
+Threads work in chat channels too: `thread reply` takes any message id and starts a thread off it, and `thread list`
+shows titled posts plus every message that has replies.
+
 In `--json` output a thread reply has `kind: 1111`, `thread` (the root) and `replyTo` (its direct parent). Reactions,
 edits and deletes use the `message` commands with the reply's id.
 
-Writes wait until the community's authority has settled, which takes a moment after a join or a daemon start.
+Chat writes (send, reply, thread reply, react, edit, delete) wait only until their channel is ready, which usually takes
+seconds after a join or a daemon start, and print why if the wait lasts. Nothing is published while they wait. Admin,
+invite, pin, nickname and dissolve commands still wait for the whole community's authority to settle.
 
 ## Invites and moderation
 
 ```sh
 concord invite create Team --label "for bob" --expires 7d
 concord invite list
-concord invite revoke <token-or-url>
+concord invite revoke <id>       # the id `invite list` prints; or the label or full URL
 concord invite direct              # Direct Invites sent to you
 concord invite accept <id>
 
 concord member kick Team npub1…
-concord member ban Team npub1… --refound
+concord member ban Team npub1… --refound     # new community and private-channel keys; older invite links stop working
+concord role list Team                    # also: community roles
+concord role create Team Moderator -p kick,ban,manage_messages --above Member --mentionable
+concord role edit Team Moderator --add pin_messages --remove ban   # or -p to replace, --name, --below, --color
+concord role delete Team Moderator        # retired: holders lose what it granted
 concord role grant Team npub1… Moderator   # replaces the member's whole role set
+concord role revoke Team npub1… Moderator  # removes just these roles (deleted roles too)
+concord role grant Team npub1… --none      # removes every role
+
+concord category create Team Projects
+concord category rename Team Projects "Active projects"
+concord category move Team "Active projects" --before Lobby
+concord category delete Team "Active projects"   # its channels become uncategorized
 ```
+
+A new role ranks below every other role unless you pass `--above`, `--below` or `--rank`; you can only create or edit
+roles ranked below your own. Permission names are those `role list` prints, in any case.
 
 ## Profile and nicknames
 
@@ -185,9 +252,17 @@ concord nickname set Team "Bob" --member npub1…
 
 ## Use it from an agent
 
-Every command takes `--json`. Results print as one JSON document; streaming commands (`message follow`, `watch`,
-`status --watch`) print one JSON object per line. Errors go to stderr as `{"error":{"code","message","hint"}}` with a
-non-zero exit code; codes include `NO_SIGNER`, `NOT_FOUND`, `AMBIGUOUS`, `NOT_READY` and `TIMEOUT`.
+Every command takes `--json`. Results print as one JSON document; streaming commands (`watch`, `status --watch`) print
+one JSON object per line. Errors go to stderr as `{"error":{"code","message","hint"}}` with a non-zero exit code; codes
+include `NO_SIGNER`, `SIGNER_EXISTS`, `NOT_FOUND`, `AMBIGUOUS`, `NOT_READY` and `TIMEOUT`. A result that is usable but
+possibly partial, such as a read while the daemon is still on its first sync, comes with `warning: …` on stderr
+(`{"warning": "…"}` with `--json`), and the command still exits 0. A write that has to wait, typically the first one
+after a daemon start while the community syncs, says so on stderr with a `… waiting` line (`{"progress": "…"}` with
+`--json`).
+
+Message writes print the verb and then the id of the event just published, such as `sent 8e62…` or
+`replied 6179… in dd270b92`. Reactions, edits and deletes add `on` and the message they acted on. With `--json` the new
+event is `id` and the message acted on is `target`, so `awk '{print $2; exit}'` or `jq -r .id` gets the new id.
 
 A two-identity test:
 
@@ -201,5 +276,72 @@ concord -d /tmp/bob message send test general "hello from bob"
 concord -d /tmp/alice message list test general
 ```
 
-`concord watch <community> --json` streams status changes, channel-list changes and new messages, which suits agents
-that react to activity.
+Mention people with `@name` or `@npub1…` in message text (see [Mentions](#mentions)); the `--json` send result lists who
+was mentioned and any `unresolved` tokens.
+
+## Watch for activity
+
+`concord watch` streams new messages as one line each (one JSON object with `--json`), naming the community, channel,
+author and, for thread replies, the thread title. It reconnects on its own when the daemon restarts and resumes where it
+stopped, so nothing is missed or repeated.
+
+```sh
+concord watch Team                       # every new message in Team
+concord watch                            # every joined community, including ones joined or created later
+concord watch Team Lab                   # exactly these communities
+concord watch Team -c general -c dev     # only these channels
+concord watch Team --thread 049d8fdf     # one thread
+concord watch Team --for-me              # only what concerns you
+concord watch Team --since 2h            # replay from two hours ago, then go live
+```
+
+Your own messages are left out unless you pass `--self`. With `--for-me`, a message passes when it mentions you (a
+`nostr:` link, or `@` and your nickname or profile name), mentions a Role you hold, quotes or replies to you, or
+continues a thread you own (you started it, or the first line of its first post mentions you); its `reasons` field says
+which. Replying in someone else's thread does not subscribe you to it; `--threads joined` also wakes you for every reply
+in threads you replied in. Reactions to your messages come too (`--reactions` adds them without `--for-me`).
+`--channels` and `--status` add channel-list and status changes.
+
+A watched community that is left, dissolved or removed is dropped with a `community-removed` event (`reason` `left`,
+`dissolved`, or `removed` when a ban with `--refound` excluded you; the daemon log notes a removal too). Watching every
+joined community, one joined or created later arrives as `community-added` and is watched from the same cursor. `-c` and
+`--thread` need exactly one community.
+
+Agents wake on this feed in one of two ways:
+
+```sh
+# Keep it running under a process monitor: each stdout line is one event; reconnect notes go to stderr.
+concord watch Team --for-me --cursor me
+
+# Or block until something arrives, handle it, and run it again (exit code 3: nothing within 30 minutes).
+concord watch Team --for-me --cursor me --once --timeout 30m
+```
+
+`--cursor <name>` saves the resume point in the data directory, so a later run picks up exactly after the last event it
+printed. `--once` prints the waiting backlog and exits, or waits for the next event when there is none; `--count n`
+exits after n events; `--timeout` exits with code 3 when nothing arrived in time. `--heartbeat 5m` prints a `heartbeat`
+line (`{"type":"heartbeat"}` with `--json`) after five minutes without output, so a supervisor can tell an idle feed
+from a hung one; it never counts as an event.
+
+```sh
+concord cursor list                  # saved cursors and where each resumes
+concord cursor reset me --since 1h   # replay the last hour on the next run
+concord cursor reset me              # forget it: the next run starts from now
+```
+
+### Watch over the daemon socket
+
+Programs can call the daemon's `watch` method directly (NDJSON JSON-RPC over `daemon.sock`; methods and types are in
+`cli/src/rpc/`). It takes `since` (unix seconds) and `skip` (ids already delivered at or after `since`), catches up,
+emits `{"type":"ready"}`, then streams live events until the caller disconnects. Message ids are rumor ids, so they are
+stable across restarts and safe for deduplication. Keep your own cursor:
+
+- Messages can arrive late and out of order, so resume from about ten minutes before the newest event you have handled
+  and pass the ids you handled in that window as `skip`. A message that arrives later than that window is not delivered.
+- With `forMe`, a `{"type":"seen","id","createdAt"}` event marks a message judged and left out. Count it as handled: it
+  needs no action, and recording it stops a later change (you join its thread) from delivering an old message.
+- Catch-up reads at most 2,000 messages per channel from what the daemon holds locally. When it stops before `since`,
+  because the channel was still loading or more than that arrived, a
+  `{"type":"gap", "channel", "reason", "since",
+  "oldest"}` event says so; messages older than `oldest` may be missing.
+  Read them with `message.list` if they matter.

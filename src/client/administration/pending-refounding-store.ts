@@ -214,8 +214,10 @@ async function authenticateRootRecipients(
     recipients: string[];
     excluded: string[];
     channels: Array<[string, string[]]>;
+    sever?: boolean;
   };
   if (
+    (request.sever === true) !== (set.sever === true) ||
     new Set(recipients.map((r) => r.pubkey)).size !== recipients.length ||
     recipients.length !== blobCount ||
     JSON.stringify([...recipients.map((r) => r.pubkey)].sort()) !== JSON.stringify(request.recipients) ||
@@ -491,6 +493,25 @@ async function authenticatePending(
     const { prior, priorMaterial, priorKeys, rekeyKey, initialNext } = authenticatePlanKeys(record);
     const auth: PendingAuthentication = { record, signer, actor, assertCurrent, now, decode: pendingWrapDecoder() };
     const root = await authenticateRootRekey(auth, prior, rekeyKey);
+    // Only signed rotation policy can supply this epoch's watermark on resume.
+    const priorSever = record.preparation
+      ? (JSON.parse(record.preparation.fingerprint) as { material: JoinMaterial }).material.last_sever_epoch
+      : undefined;
+    const watermark = Math.max(
+      typeof priorSever === "number" && Number.isSafeInteger(priorSever) && priorSever >= 0
+        ? priorSever
+        : priorMaterial.root_epoch,
+      root.sever ? plan.newEpoch : 0,
+    );
+    const { last_sever_epoch: _policy, ...nextMaterial } = plan.next.material;
+    plan.next = deriveConcordKeys(
+      {
+        ...nextMaterial,
+        last_sever_epoch: watermark,
+      },
+      [],
+      priorKeys,
+    );
     const { channelKeys, originalChannelSecrets } = await authenticateChannelRekeys(auth, prior, priorMaterial, root);
     await authenticateChannelRepairs(auth, prior, originalChannelSecrets);
     const folded = authenticateCompaction(auth, initialNext);

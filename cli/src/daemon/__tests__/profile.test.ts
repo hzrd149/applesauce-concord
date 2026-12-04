@@ -5,7 +5,7 @@ import { PrivateKeySigner } from "applesauce-signers";
 import type { ProfileAccess, SessionAccess } from "../session.ts";
 import { profileHandlers } from "../methods/profile.ts";
 
-const ctx = { emit: () => {}, signal: new AbortController().signal };
+const ctx = { emit: () => {}, warn: () => {}, progress: () => {}, signal: new AbortController().signal };
 
 async function setup() {
   const signer = new PrivateKeySigner();

@@ -136,6 +136,60 @@ function nextHistory(engine: ConcordPrivateChannel) {
   return firstValueFrom(engine.timeline().pipe(filter((rows) => rows.length > 0), timeout(1500)));
 }
 
+for (const legacy of [false, true]) {
+  it(`private durable admissions ${legacy ? "confirm legacy writes" : "use committed rows without confirmation"}`, async () => {
+    const f = await fixture();
+    const engine = f.start();
+    const transition = f.database.transition.bind(f.database);
+    const envelopes = f.database.envelopes.bind(f.database);
+    const wrap = await f.wrap("committed input");
+    let committed = false;
+    let confirmationReads = 0;
+    f.database.transition = async (...args) => {
+      const result = await transition(...args);
+      committed = true;
+      return legacy && result.status === "applied" ? { status: "applied", evicted: result.evicted } : result;
+    };
+    f.database.envelopes = (...args) => {
+      if (committed && args[0].wrapIds?.includes(wrap.id)) confirmationReads++;
+      return envelopes(...args);
+    };
+    try {
+      await engine.start();
+      const admitted = firstValueFrom(engine.admission$.pipe(filter((input) => !!input.row), timeout(1500)));
+      f.feed.next(wrap);
+      const input = await admitted;
+      expect(input.row?.wrapId).toBe(wrap.id);
+      expect(input.row?.projection.disposition).toBe("history");
+      expect(confirmationReads).toBe(legacy ? 1 : 0);
+    } finally {
+      f.database.transition = transition;
+      f.database.envelopes = envelopes;
+      await f.close();
+    }
+  });
+}
+
+it("does not announce a committed row after an immediate admission observer disposes the private engine", async () => {
+  const f = await fixture();
+  const engine = f.start();
+  const rows: string[] = [];
+  const sub = engine.admission$.subscribe((input) => {
+    if (input.row) rows.push(input.row.wrapId);
+    else engine.dispose();
+  });
+  try {
+    await engine.start();
+    f.feed.next(await f.wrap("stop on admission"));
+    await settle();
+    await engine.drain();
+    expect(rows).toEqual([]);
+  } finally {
+    sub.unsubscribe();
+    await f.close();
+  }
+});
+
 it("rejects another account's generation even when the community and channel match", async () => {
   const f = await fixture();
   const other = createMemoryEnvelopeDatabaseFactory()("f1".repeat(32), f.material().community_id);

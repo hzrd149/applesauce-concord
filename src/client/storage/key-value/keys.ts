@@ -8,6 +8,11 @@ export function communityListMirrorKey(pubkey: string): string {
   return `concord:community-list:${pubkey}`;
 }
 
+/** Account-local pending creations; same sensitive at-rest boundary as the membership mirror. */
+export function pendingCreationsKey(pubkey: string): string {
+  return `concord:pending-creations:v1:${bytesToHex(sha256(utf8ToBytes(pubkey)))}`;
+}
+
 /** The `ConcordStorage` key of one user's authenticated Community List fragment record. */
 export function communityListFragmentsKey(pubkey: string): string {
   return `concord:list-fragments:${pubkey}`;
@@ -40,18 +45,37 @@ export function privateChannelWriteProofsKey(pubkey: string, communityId: string
   return `concord:private-channel-write-proofs:v1:${scope}`;
 }
 
+/** Explicit legacy private-channel deliveries made by this account, keyed by held-key commitment. */
+export function legacyChannelRecipientsKey(pubkey: string, communityId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
+  return `concord:legacy-channel-recipients:v1:${scope}`;
+}
+
 /** Account-local historical capabilities; never serialized into Community List fragments. */
 export function historicalCapabilitiesKey(pubkey: string, communityId: string): string {
   const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
   return `concord:historical-capabilities:v1:${scope}`;
 }
 
-/** Community-scoped account keys erased with a whole community; channel state lives in its envelope partition. */
+/** Retained terminal proof, deliberately outside community-content erasure. */
+export function dissolutionEvidenceKey(pubkey: string, communityId: string): string {
+  const scope = bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))));
+  return `concord:dissolution-evidence:v1:${scope}`;
+}
+
+/** Local read acknowledgements and first-join baseline. */
+export function readStateKey(pubkey: string, communityId: string): string {
+  return `concord:read-state:v1:${bytesToHex(sha256(utf8ToBytes(JSON.stringify([pubkey, communityId]))))}`;
+}
+
+/** Community-scoped account keys erased with a whole community. */
 export function communityKeyValueKeys(pubkey: string, communityId: string): readonly string[] {
   return [
     pendingRefoundingStorageKey(pubkey, communityId),
     privateChannelWriteProofsKey(pubkey, communityId),
+    legacyChannelRecipientsKey(pubkey, communityId),
     historicalCapabilitiesKey(pubkey, communityId),
+    readStateKey(pubkey, communityId),
   ];
 }
 

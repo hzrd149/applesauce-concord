@@ -12,6 +12,7 @@ export type CommunityTeardownPhase = "seal" | "dispose";
  * transport). `"abort"` marks where {@link CommunityLifecycle.signal} aborts.
  */
 export const COMMUNITY_SEAL_ORDER = [
+  "rebroadcast",
   "signals",
   "writers",
   "refounding",
@@ -30,6 +31,7 @@ export const COMMUNITY_SEAL_ORDER = [
 /** The order disposal tears services down in; `"abort"` marks where {@link CommunityLifecycle.signal} aborts. */
 export const COMMUNITY_DISPOSE_ORDER = [
   "guestbook-retention",
+  "rebroadcast",
   "publisher",
   "ledger",
   "ingress",

@@ -601,7 +601,7 @@ export const CONFORMANCE_LEDGER: readonly LedgerEntry[] = [
       ...refs(
         OFFLINE_JOINS,
         "a join rejected after it recorded the membership keeps it saved, and a retried join publishes exactly one Join and resolves (D-34, model seed 40)",
-        "a createNewCommunity() rejected after it recorded the membership keeps it saved (D-34, model seed 40)",
+        "a createNewCommunity() rejected before confirmed genesis retains private intent, not membership",
         "a rejected join keeps an unrelated held change pending and holds its own membership with it (D-34, model seed 40)",
         "with auto-save on, a join rejected after its list was published stays joined, and a retry publishes exactly one Join (D-34, 01-REVIEW-GAPS-2 CR-01)",
         "a join interrupted by stop() is restored joined by the next start(), and a retry publishes exactly one Join (D-34, 01-REVIEW-GAPS-2 CR-01)",

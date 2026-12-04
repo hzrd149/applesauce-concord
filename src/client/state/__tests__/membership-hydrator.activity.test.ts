@@ -93,7 +93,6 @@ it("keeps public members stable for additive activity and observations, but imme
     report: (error) => errors.push(error),
     log: logger,
   });
-  const changes = partition.changes$.subscribe((change) => hydrator.activityChanged(change));
   const chat = (n: number, author: string): Envelope => {
     const base = fixture("channels", n, { author });
     const event = decoded({ kind: 9, content: "chat", tags: [] }, author, n * 1000);
@@ -101,9 +100,10 @@ it("keeps public members stable for additive activity and observations, but imme
   };
   const alice = chat(1, ALICE);
   const bob = chat(2, BOB);
+  await partition.add(alice);
+  await partition.add(bob);
+  const changes = partition.changes$.subscribe((change) => hydrator.activityChanged(change));
   try {
-    await partition.add(alice);
-    await partition.add(bob);
     hydrator.refreshActivity("channels");
     await hydrator.replaysSettled();
     expect(reads).toBe(1);
@@ -118,36 +118,36 @@ it("keeps public members stable for additive activity and observations, but imme
     // A visibility admission cannot withdraw the already retained Alice/Bob activity.
     await partition.mark([alice.wrapId], { disposition: "history", judgmentRevision: 1 }, 0);
     await hydrator.replaysSettled();
-    expect(reads).toBe(2);
+    expect(reads).toBe(1);
     expect(emissions).toHaveLength(2);
 
     // A newer judgment of the same history is also non-destructive.
     await partition.mark([alice.wrapId], { disposition: "history", judgmentRevision: 2 }, 1);
     await hydrator.replaysSettled();
     expect(emissions).toHaveLength(2);
-    expect(reads).toBe(3);
+    expect(reads).toBe(1);
 
-    // Removals remain destructive: withdraw first, then recover the surviving evidence.
+    // Complete wrap coverage withdraws only Alice; Bob needs no replay or provisional disappearance.
     await partition.remove([alice.wrapId]);
-    expect(emissions.at(-1)).toEqual(new Set());
+    expect(emissions.at(-1)).toEqual(new Set([BOB]));
     await hydrator.replaysSettled();
     expect(emissions.at(-1)).toEqual(new Set([BOB]));
-    expect(reads).toBe(4);
-    expect(returned).toBe(7);
+    expect(reads).toBe(1);
+    expect(returned).toBe(2);
 
     // Unknown changes remain destructive and must reconcile rather than claiming coverage.
     hydrator.activityChanged({ partition: "channels", type: "updated" });
     expect(emissions.at(-1)).toEqual(new Set());
     await hydrator.replaysSettled();
     expect(emissions.at(-1)).toEqual(new Set([BOB]));
-    expect(reads).toBe(5);
+    expect(reads).toBe(2);
 
     // Source restrictions still synchronously withdraw members, even when put carries a receipt.
     await partition.add({ ...bob, sources: bob.sources.map((source) => ({ ...source, beforeMs: 0 })) });
     expect(emissions.at(-1)).toEqual(new Set());
     await hydrator.replaysSettled();
     expect(emissions.at(-1)).toEqual(new Set());
-    expect(reads).toBe(6);
+    expect(reads).toBe(2);
 
     // Admissions remain incremental and meaningful membership additions stay observable.
     const next = chat(3, ALICE);
@@ -158,7 +158,7 @@ it("keeps public members stable for additive activity and observations, but imme
     membership.addActivity(chat(4, ALICE));
     expect(emissions).toHaveLength(count);
     expect(membership.current.observed.get(ALICE)).toBe(4000);
-    expect(reads).toBe(6);
+    expect(reads).toBe(2);
     expect(errors).toEqual([]);
   } finally {
     changes.unsubscribe();

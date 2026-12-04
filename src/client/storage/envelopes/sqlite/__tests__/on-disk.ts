@@ -64,7 +64,7 @@ async function killDuringErasure(
     execute(sql, params = []) {
       const result = sqlite.prepare(sql).all(...params);
       // Match a content delete, not the preceding cleanup of the multi-entry indexes.
-      if (sql.startsWith("DELETE FROM concord_envelope_envelopes WHERE")) {
+      if (sql.startsWith("DELETE FROM envelopes WHERE")) {
         deleting++;
         if (committed > 0) {
           if (!fs.existsSync(`${filename}-journal`)) throw new Error("SQLite rollback journal was not created");
@@ -357,7 +357,7 @@ async function checkDiskRecovery(process: NativeProcess, fs: NativeFS, cp: Nativ
     expect(recovered.sqlite.prepare("PRAGMA integrity_check").get()?.integrity_check).toBe("ok");
     const privateRows = (table: string) =>
       recovered!.sqlite.prepare(
-        `SELECT count(*) AS total FROM concord_envelope_${table} WHERE json_extract(row_json, '$.partition') = ?`,
+        `SELECT count(*) AS total FROM ${table} WHERE json_extract(row_json, '$.partition') = ?`,
       ).get(privatePartition)?.total;
     expect(await recovered.db.partitionState(privatePartition)).toMatchObject({ ...lease, state: "closing" });
     expect(await old.db.partitionState(privatePartition)).toMatchObject({ ...lease, state: "closing" });
@@ -368,7 +368,7 @@ async function checkDiskRecovery(process: NativeProcess, fs: NativeFS, cp: Nativ
     expect(privateRows("rumors")).toBe(seedRows);
     expect(privateRows("relations")).toBe(seedRows);
     expect(privateRows("checkpoints")).toBe(1);
-    expect(privateRows("takeBack")).toBe(1);
+    expect(privateRows("take_back")).toBe(1);
     await recovered.db.erasePartition(lease);
     await recovered.db.erasePartition(lease);
     for (const table of ["envelopes", "rumors", "relations", "checkpoints", "takeBack"]) {

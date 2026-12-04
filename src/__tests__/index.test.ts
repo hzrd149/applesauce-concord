@@ -13,17 +13,68 @@ import * as casts from "../casts/index.ts";
 import * as client from "../client/index.ts";
 import type {
   ChannelAdmission,
+  ChannelUnread,
+  CommunityUnread,
+  ConcordChannelSyncPolicy,
+  ConcordChannelSyncStatus,
   ConcordMemberships,
   ConcordPlaneSyncCoverage,
   ConcordPrivateChannelOptions,
   ConcordPurgeScheduleOptions,
   PrivateChannelAuthority,
+  ReadBoundary,
+  UnreadCount,
+  UnreadCoverage,
   ValueStream,
 } from "../client/index.ts";
 import type { ConcordEnvelopeDatabaseFactory as RootEnvelopeDatabaseFactory } from "../index.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "../client/index.ts";
 
 describe("concord exports", () => {
+  it("types per-channel Refounding access gaps without exporting local delivery bookkeeping", () => {
+    const gaps: NonNullable<root.RefoundingResult["unrekeyedMembers"]> = [{
+      channelId: "channel",
+      members: ["member"],
+    }];
+    const clientGaps: client.RefoundingResult["unrekeyedMembers"] = gaps;
+    expect(clientGaps?.[0].members).toEqual(["member"]);
+    expect("LegacyChannelRecipients" in client).toBe(false);
+    expect("LegacyChannelRecipients" in helpers).toBe(false);
+  });
+  it("exposes local community message lookup and routed reply without exporting internal routing functions", () => {
+    type Found = NonNullable<Awaited<ReturnType<root.ConcordCommunity["findMessage"]>>>;
+    const found: Found | undefined = undefined as client.ConcordFoundMessage | undefined;
+    const result: root.ConcordReplyResult = { id: "sent", channel: "channel", thread: "root" };
+    expect(found).toBeUndefined();
+    expect(result.thread).toBe("root");
+    expect(typeof client.ConcordCommunity.prototype.findMessage).toBe("function");
+    expect(typeof client.ConcordCommunity.prototype.reply).toBe("function");
+    expect("findCommunityMessage" in client).toBe(false);
+    expect("replyToCommunityMessage" in client).toBe(false);
+  });
+  it("exposes channel-owned sync policy and independent activity without exporting the scheduler", () => {
+    const policy: ConcordChannelSyncPolicy = { current: true, live: false, history: false, priority: "foreground" };
+    const status: Observable<ConcordChannelSyncStatus> | undefined = undefined as
+      | InstanceType<typeof client.ConcordChannel>["syncStatus$"]
+      | undefined;
+    expect(policy.current).toBe(true);
+    expect(status).toBeUndefined();
+    for (const prototype of [client.ConcordChannel.prototype, client.ConcordPrivateChannel.prototype]) {
+      expect(typeof prototype.setSync).toBe("function");
+      expect(typeof prototype.resetSync).toBe("function");
+    }
+    expect("ChannelCatchupScheduler" in client).toBe(false);
+    expect("ChannelSyncPolicies" in client).toBe(false);
+  });
+  it("exposes the verified standing-role stream on community handles", () => {
+    type Community = InstanceType<typeof client.ConcordCommunity>;
+    const stream: Community["standingRoles$"] | undefined = undefined as
+      | Observable<root.Role[]>
+      | undefined;
+    expect(stream).toBeUndefined();
+    expect(Object.getOwnPropertyDescriptor(client.ConcordCommunity.prototype, "standingRoles$")?.get).toBeDefined();
+    expect(typeof helpers.standingRoles).toBe("function");
+  });
   it("exposes pin and private leave operations only on channel handles", () => {
     const community = client.ConcordCommunity.prototype;
     for (const name of ["pinList", "pins", "pins$", "setPins", "leaveChannel"]) {
@@ -110,7 +161,6 @@ describe("concord exports", () => {
       "ConcordEnvelopePartition",
       "ConcordEnvelopeStore",
       "DEFAULT_RETENTION_POLICY",
-      "ENVELOPE_SCHEMA_VERSION",
       "EnvelopeConflictError",
       "EnvelopeOperationError",
       "EnvelopeOperationUnknownError",
@@ -120,12 +170,9 @@ describe("concord exports", () => {
       "SqliteEnvelopeDatabase",
       "StaleEnvelopeCursorError",
       "StalePartitionLeaseError",
-      "compareKey",
-      "createEnvelopeDatabase",
       "createIndexedDBEnvelopeDatabaseFactory",
       "createMemoryEnvelopeDatabaseFactory",
       "createSqliteEnvelopeDatabaseFactory",
-      "envelopeTableSchema",
     ]);
     expect(root.Envelopes.createMemoryEnvelopeDatabaseFactory).toBe(
       client.Envelopes.createMemoryEnvelopeDatabaseFactory,
@@ -149,6 +196,7 @@ describe("concord exports", () => {
       "CommunityRootUnverifiedError",
       "ConcordChannel",
       "ConcordChannelDraft",
+      "ConcordChannelNotReadyError",
       "ConcordClient",
       "ConcordClientDisposedError",
       "ConcordClientNotStartedError",
@@ -283,6 +331,7 @@ describe("concord exports", () => {
       "assertByteCap",
       "assertEnvelopeCap",
       "assertSubject",
+      "attentionReasons",
       "banlistLocator",
       "base64ToBytes",
       "baseRekeyGroupKey",
@@ -347,6 +396,7 @@ describe("concord exports", () => {
       "editionAdditions",
       "editionBinding",
       "editionHash",
+      "effectiveRoleMentions",
       "encodeBaseWrappedKey",
       "encodeCommunityListFragment",
       "encodeCommunityListSnapshot",
@@ -386,6 +436,7 @@ describe("concord exports", () => {
       "grantLocator",
       "groupKey",
       "groupRotations",
+      "groupThreads",
       "guestbookGroupKey",
       "hasChannelKey",
       "hasGenesisAnchor",
@@ -478,6 +529,7 @@ describe("concord exports", () => {
       "sortChannels",
       "splitTime",
       "stampMessageExpiration",
+      "standingRoles",
       "syncLocator",
       "tenureLocator",
       "toRelaysObservable",
@@ -591,6 +643,7 @@ describe("concord exports", () => {
       "CommunityRootUnverifiedError",
       "ConcordChannel",
       "ConcordChannelDraft",
+      "ConcordChannelNotReadyError",
       "ConcordClient",
       "ConcordClientDisposedError",
       "ConcordClientNotStartedError",
@@ -630,6 +683,19 @@ describe("concord exports", () => {
       "unionCommunityList",
       "verifyReceiveEnvelope",
     ]);
+  });
+
+  it("exposes the unread snapshot types through the client barrel", () => {
+    const coverage: UnreadCoverage = "ready";
+    const metric: UnreadCount = { count: 0, capped: false, coverage };
+    const summary: CommunityUnread = {
+      messages: metric,
+      mentions: metric,
+      threadReplies: metric,
+      channels: new Map<string, ChannelUnread>(),
+    };
+    const boundary: ReadBoundary | undefined = summary.channels.get("channel")?.readBoundary;
+    expect(boundary).toBeUndefined();
   });
 
   // D-13/D-14: the aggregate Community List read surface is a type only; no runtime export or write API is added.

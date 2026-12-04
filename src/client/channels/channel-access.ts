@@ -12,6 +12,7 @@ import {
   type StoredEnvelope,
 } from "../storage/envelopes/database.ts";
 import { sourceKey } from "../storage/envelopes/evidence.ts";
+import { committedRow } from "../storage/envelopes/committed-row.ts";
 import type { ChannelAccessSigner, ReceivedChannelDelivery } from "./access-delivery.ts";
 import { pick } from "../runtime/pick.ts";
 import {
@@ -79,6 +80,13 @@ export interface ChannelAccessOptions {
 /** Only history is newly visible and notify-eligible. Silent history was already held or admitted. */
 export type ChannelAdmission = "history" | "silent" | "held" | "drop" | "retry";
 
+/** Admission with its final durable row when the adapter supplied a complete receipt. */
+export interface ChannelAdmissionResult {
+  status: ChannelAdmission;
+  /** Undefined requires confirmation; null means the write retained no row. */
+  row?: StoredEnvelope | null;
+}
+
 /**
  * Owns CORD-03 §1 Chat admission and composes held promotion and generation/revision-fenced take-back
  * ({@link ChannelTakeBackWorker}), visibility deadlines ({@link ChannelVisibilityClock}) and bounded windows
@@ -87,7 +95,7 @@ export type ChannelAdmission = "history" | "silent" | "held" | "drop" | "retry";
 export class ChannelAccess {
   private readonly stopped$ = new ReplaySubject<void>(1);
   private readonly invalidated = new Subject<ChannelInvalidation>();
-  private readonly admission = new Set<Promise<ChannelAdmission>>();
+  private readonly admission = new Set<Promise<ChannelAdmissionResult>>();
   private disposed = false;
   private readonly deliveries: WriterDeliveryCollector;
   private readonly clock: ChannelVisibilityClock;
@@ -227,7 +235,17 @@ export class ChannelAccess {
     _observedRevision?: string,
     proveSelfScrub?: (envelope: Envelope) => Promise<boolean>,
   ): Promise<ChannelAdmission> {
-    if (this.disposed || this.admission.size >= MAX_ADMISSIONS) return Promise.resolve("retry");
+    return this.admitWithRow(envelope, lease, _observedRevision, proveSelfScrub).then((result) => result.status);
+  }
+
+  /** Admit and carry the final committed row without a post-write lookup. */
+  admitWithRow(
+    envelope: Envelope,
+    lease: PartitionLease,
+    _observedRevision?: string,
+    proveSelfScrub?: (envelope: Envelope) => Promise<boolean>,
+  ): Promise<ChannelAdmissionResult> {
+    if (this.disposed || this.admission.size >= MAX_ADMISSIONS) return Promise.resolve({ status: "retry" });
     const work = this.admitCurrent(envelope, lease, proveSelfScrub);
     this.admission.add(work);
     void work.then(() => this.admission.delete(work), () => this.admission.delete(work));
@@ -238,13 +256,13 @@ export class ChannelAccess {
     envelope: Envelope,
     lease: PartitionLease,
     proveSelfScrub?: (envelope: Envelope) => Promise<boolean>,
-  ): Promise<ChannelAdmission> {
+  ): Promise<ChannelAdmissionResult> {
     const id = envelope.plane.channelId;
     if (
       !id || envelope.partition !== lease.partition || envelope.wrap.kind !== 1059 ||
       envelope.sources.length > MAX_SOURCE_ASSOCIATIONS || chatExpired(envelope, this.now()) ||
       chatTooEarly(envelope, this.now())
-    ) return "drop";
+    ) return { status: "drop" };
     const db = this.database;
     // A successful physical write can invalidate its own policy snapshot through
     // visibility updates. Do not spend its bounded revalidation allowance on
@@ -252,7 +270,7 @@ export class ChannelAccess {
     // Each non-returning pass consumes one budget: at most six passes, no queued transport.
     for (let attempt = 0, conflicts = 0, refreshes = 0; conflicts < 3 && refreshes <= 3 && !this.disposed; attempt++) {
       const policy = this.options.policy(id);
-      if (!policy) return await this.holdUnprojected(envelope, lease);
+      if (!policy) return { status: await this.holdUnprojected(envelope, lease) };
       const [row] = (await db.envelopes({ wrapIds: [envelope.wrapId] }, scope(lease, id), { limit: 1 })).rows;
       const current = () => this.isCurrent(id, policy);
       if (!current()) {
@@ -266,7 +284,7 @@ export class ChannelAccess {
         refreshes++;
         continue;
       }
-      if (!selfScrub && chatAuthorBanned(envelope, policy.judgment)) return "drop";
+      if (!selfScrub && chatAuthorBanned(envelope, policy.judgment)) return { status: "drop" };
       const now = this.now();
       const sources = new Map<string, EnvelopeSource>();
       const admissions: EnvelopeSourceAdmission[] = [];
@@ -310,9 +328,9 @@ export class ChannelAccess {
           silent,
         });
       }
-      if (!sources.size) return "drop";
+      if (!sources.size) return { status: "drop" };
       const mergedKeys = new Set([...previousSources.keys(), ...sources.keys()]);
-      if (mergedKeys.size > MAX_SOURCE_ASSOCIATIONS) return "retry";
+      if (mergedKeys.size > MAX_SOURCE_ASSOCIATIONS) return { status: "retry" };
       // A concurrent admission or our earlier physical commit may already have
       // retained this exact source. Revalidate it under the latest policy without
       // writing the same judgment again; new/tightened sources and relay sightings
@@ -323,7 +341,7 @@ export class ChannelAccess {
         envelope.relays.every((incoming) =>
           row.relays.some((known) => known.url === incoming.url && known.type === incoming.type)
         ) && current()
-      ) return "silent";
+      ) return { status: "silent", row };
       const put = [{ ...envelope, expiresAt: envelopeChatExpiration(envelope), sources: [...sources.values()] }];
       let notify = newHistory && !selfScrub && !row?.projection.admittedHistory && !policy.hidden?.(envelope);
       let expectedPartitionRevision: number | undefined;
@@ -361,7 +379,7 @@ export class ChannelAccess {
         if (
           result.status === "capacity" ||
           result.evicted.some(({ partition, wrapId }) => partition === lease.partition && wrapId === envelope.wrapId)
-        ) return "drop";
+        ) return { status: "drop", row: null };
         this.clock.schedule(id, lease, envelope.ms);
         this.clock.expiry(id, lease, put[0].expiresAt);
         if (!current()) {
@@ -371,18 +389,22 @@ export class ChannelAccess {
           refreshes++;
           continue;
         }
-        if (!eligible) return "drop";
+        if (!eligible) return { status: "drop" };
+        const retained = committedRow(result, lease, envelope.wrapId);
+        if (retained === null) return { status: "drop", row: null };
         if (projection.disposition === "history") {
-          return notify ? "history" : "silent";
+          return { status: notify ? "history" : "silent", row: retained };
         }
-        if (projection.sourceAdmissions?.some(({ effectOnly }) => effectOnly === "pin-self-scrub")) return "silent";
-        return "held";
+        if (projection.sourceAdmissions?.some(({ effectOnly }) => effectOnly === "pin-self-scrub")) {
+          return { status: "silent", row: retained };
+        }
+        return { status: "held", row: retained };
       } catch (error) {
         if (!(error instanceof EnvelopeConflictError)) throw error;
         conflicts++;
       }
     }
-    return await this.holdUnprojected(envelope, lease);
+    return { status: await this.holdUnprojected(envelope, lease) };
   }
 
   /** Keep authenticated arrivals bounded while their local projection is being installed. */

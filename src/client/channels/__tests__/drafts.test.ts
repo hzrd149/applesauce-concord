@@ -15,6 +15,66 @@ function deferred<T = void>() {
 }
 
 describe("channel drafts", () => {
+  it("refuses a pre-aborted send before loading or clearing shared draft storage", async () => {
+    let reads = 0;
+    let clears = 0;
+    const draft = new ConcordChannelDraft(address, noSend, {
+      get: () => {
+        reads++;
+        return Promise.resolve({ text: "saved" });
+      },
+      set: () => Promise.resolve(),
+      clear: () => {
+        clears++;
+        return Promise.resolve();
+      },
+    });
+    const caller = new AbortController();
+    caller.abort();
+    try {
+      await expect(draft.send({ signal: caller.signal })).rejects.toBe(caller.signal.reason);
+      expect(reads).toBe(0);
+      expect(clears).toBe(0);
+    } finally {
+      draft.dispose();
+    }
+  });
+
+  it("cancels a send waiting for its draft load without cancelling the shared read or sending its late result", async () => {
+    const entered = deferred();
+    const read = deferred<ConcordMessageDraft | undefined>();
+    let sends = 0;
+    let clears = 0;
+    const draft = new ConcordChannelDraft(address, () => {
+      sends++;
+      return Promise.resolve();
+    }, {
+      get: () => {
+        entered.resolve();
+        return read.promise;
+      },
+      set: () => Promise.resolve(),
+      clear: () => {
+        clears++;
+        return Promise.resolve();
+      },
+    });
+    const caller = new AbortController();
+    const result = draft.send({ signal: caller.signal }).catch((error: unknown) => error);
+    try {
+      await entered.promise;
+      caller.abort();
+      expect(await result).toBe(caller.signal.reason);
+      read.resolve({ text: "retained" });
+      expect(await draft.load()).toEqual({ text: "retained" });
+      expect(sends).toBe(0);
+      expect(clears).toBe(0);
+    } finally {
+      read.resolve(undefined);
+      draft.dispose();
+    }
+  });
+
   it("restores on subscription, saves edits and clears through the store", async () => {
     const store = createMemoryDraftStore();
     await store.set(address, { text: "saved" });

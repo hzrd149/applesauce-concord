@@ -1,12 +1,11 @@
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import type { ConcordEnvelopeDatabase } from "@/client/storage/envelopes/database.ts";
-import { createEnvelopeDatabase, DEFAULT_RETENTION_POLICY } from "@/client/storage/envelopes/implementation.ts";
+import { DEFAULT_RETENTION_POLICY } from "@/client/storage/envelopes/implementation.ts";
 import { createIndexedDBEnvelopeDatabaseFactory } from "@/client/storage/envelopes/indexeddb/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
 import { createSqliteEnvelopeDatabaseFactory } from "@/client/storage/envelopes/sqlite/database.ts";
 import { fixture } from "./conformance.ts";
-import { naiveBackendFactory } from "./naive-backend.ts";
 
 /** Hold three envelopes by one author and return how many stayed held. */
 async function heldAfterThree(db: ConcordEnvelopeDatabase): Promise<number> {
@@ -27,8 +26,6 @@ describe("EnvelopeDatabaseBase retention policy", () => {
     const retention = { authorMaxCount: 2 };
     expect(await heldAfterThree(createMemoryEnvelopeDatabaseFactory({ retention })("account", "community"))).toBe(2);
     expect(await heldAfterThree(createMemoryEnvelopeDatabaseFactory()("account", "community"))).toBe(3);
-    const backend = naiveBackendFactory()("account", "community");
-    expect(await heldAfterThree(createEnvelopeDatabase(backend, undefined, { retention }))).toBe(2);
   });
 
   it("rejects caps that are not positive safe integers when the factory is created", () => {
@@ -38,9 +35,6 @@ describe("EnvelopeDatabaseBase retention policy", () => {
       expect(() => createMemoryEnvelopeDatabaseFactory({ retention })).toThrow(RangeError);
       expect(() => createIndexedDBEnvelopeDatabaseFactory({ retention })).toThrow(RangeError);
       expect(() => createSqliteEnvelopeDatabaseFactory(open, { retention })).toThrow(RangeError);
-      expect(() => createEnvelopeDatabase(naiveBackendFactory()("a", "c"), undefined, { retention })).toThrow(
-        RangeError,
-      );
     }
     expect(Object.isFrozen(DEFAULT_RETENTION_POLICY)).toBe(true);
   });

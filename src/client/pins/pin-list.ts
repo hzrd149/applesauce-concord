@@ -218,7 +218,13 @@ export class PinListPublisher {
    * Publish a Pin List edition for a channel. The edition is refused with {@link PinListNotReadyError} `"changed"` when
    * the root, the channel's privacy or its write key moved since the call began.
    */
-  publish(channelId: string, content: string, required?: boolean | string, guard?: EditionGuard): Promise<void> {
+  publish(
+    channelId: string,
+    content: string,
+    required?: boolean | string,
+    guard?: EditionGuard,
+    options?: import("../runtime/write-operation.ts").ConcordWriteOptions,
+  ): Promise<void> {
     const { authority, editions, privateWrites, reader } = this.options;
     const initial = authority.current;
     const privateChannel = (view: ConcordCommunityView) =>
@@ -239,6 +245,6 @@ export class PinListPublisher {
         if (privateChannel(current)) privateWrites.assertPrivateWrite(channelId);
         guard?.check?.();
       },
-    });
+    }, options);
   }
 }

@@ -194,18 +194,23 @@ export class ControlFloorTracker {
     const ids = [...this.#unresolved.keys()].slice(0, 128);
     this.#work = (async () => {
       const sources = acceptedControlSources(material);
-      const proven: string[] = [];
-      for (const id of ids) {
-        for (const partition of ["control", CORRECTION_CONTROL_PARTITION]) {
-          const result = await envelopes.envelopes({ rumorId: id }, { partition, sources }, { limit: 1 });
-          if (!runtime.lifecycle.active || runtime.material.value !== material) return;
-          if (result.rows.length) {
-            proven.push(id);
-            break;
+      const found = new Set<string>();
+      for (const partition of ["control", CORRECTION_CONTROL_PARTITION]) {
+        const pending = ids.filter((id) => !found.has(id));
+        // Batched exact lookups; a chunk whose wraps outrun the page cap leaves the rest unresolved, as a miss would.
+        for (let i = 0; i < pending.length; i += 32) {
+          const rumorIds = pending.slice(i, i + 32);
+          let cursor: string | undefined;
+          for (let pages = 0; pages < 16; pages++) {
+            const result = await envelopes.envelopes({ rumorIds }, { partition, sources }, { limit: 64, cursor });
+            if (!runtime.lifecycle.active || runtime.material.value !== material) return;
+            for (const row of result.rows) found.add(row.rumorId);
+            cursor = result.cursor;
+            if (!cursor) break;
           }
         }
       }
-      if (this.qualify(proven)) this.#options.authority.refresh();
+      if (this.qualify(ids.filter((id) => found.has(id)))) this.#options.authority.refresh();
     })().catch((error) => {
       if (runtime.lifecycle.active) {
         this.#options.log("scoped Control floor restoration unavailable: %s", errorMessage(error));

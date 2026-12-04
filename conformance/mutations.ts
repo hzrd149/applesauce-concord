@@ -1717,7 +1717,7 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
     sites: [
       {
         file: "client/channels/envelope-timeline.ts",
-        find: "              proof = source.editProof?.(row);",
+        find: "              proof = source.pinProof?.(row);",
         replace: "              proof = undefined;",
       },
     ],
@@ -2310,8 +2310,8 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
       {
         file: "client/channels/envelope-timeline.ts",
-        find: "isRumorExpired(candidate.rumor) || deleted(candidate.rumor, effects.rumors, ctx.policy) ||",
-        replace: "deleted(candidate.rumor, effects.rumors, ctx.policy) ||",
+        find: "isRumorExpired(candidate.rumor) || !unchanged && deleted(candidate.rumor, dependencies, ctx.policy) ||",
+        replace: "!unchanged && deleted(candidate.rumor, dependencies, ctx.policy) ||",
       },
     ],
     note:
@@ -3464,9 +3464,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       replace: "    if (false) {",
     }, {
       file: "client/administration/admin.ts",
-      find: "    if (isPrivate) await this.opts.mintChannelKey(channelId, name);",
+      find: "    if (isPrivate) await this.opts.mintChannelKey(channelId, name, operation);",
       replace:
-        '    if (isPrivate) await this.opts.mintChannelKey(channelId, name);\n    if (options.view !== undefined && options.view !== "chat" && options.view !== "forum") {\n      throw new TypeError(\'channel view must be "chat" or "forum"\');\n    }',
+        '    if (isPrivate) await this.opts.mintChannelKey(channelId, name, operation);\n    if (options.view !== undefined && options.view !== "chat" && options.view !== "forum") {\n      throw new TypeError(\'channel view must be "chat" or "forum"\');\n    }',
     }],
     note:
       "The view is validated before a private key is minted (D-23); validating after the mint leaves an orphaned key behind a rejected channel.",
@@ -4255,8 +4255,9 @@ export const GUARD_MUTATIONS: readonly GuardMutation[] = [
       },
       {
         file: "client/administration/banlist.ts",
-        find: "        if (context.state.value.grants.get(target)?.length) await host.stripRoles(target);",
-        replace: "        if (false && context.state.value.grants.get(target)?.length) await host.stripRoles(target);",
+        find: "        if (context.state.value.grants.get(target)?.length) await host.stripRoles(target, operation);",
+        replace:
+          "        if (false && context.state.value.grants.get(target)?.length) await host.stripRoles(target, operation);",
       },
     ],
     note:

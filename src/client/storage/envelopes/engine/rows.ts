@@ -3,22 +3,23 @@
  * @module
  */
 import type { Rumor } from "applesauce-core/helpers/event";
-import type { EnvelopeRow, Key, Transaction } from "../backend.ts";
+import type { Key, Transaction } from "../backend.ts";
 import { detachHeld } from "../budget.ts";
 import type {
   Envelope,
   EnvelopeChange,
   EnvelopeProjection,
-  EnvelopeScope,
   EnvelopeSource,
   EnvelopeWriteReceipt,
   PartitionLease,
   StoredEnvelope,
 } from "../database.ts";
+import { relationOf } from "../derive.ts";
 import { publicSource, sourceKey, wireEvent } from "../evidence.ts";
-import { checkBatch, checkIds, envelopeWriteBytes, hasHeldSource, MAX_VALUE_BYTES, valueBytes } from "../query.ts";
+import { checkBatch, checkIds, envelopeWriteBytes, MAX_VALUE_BYTES, valueBytes } from "../query.ts";
 import { bump, type EngineContext, own } from "./lifecycle.ts";
 import { write } from "./transaction.ts";
+import { WriteEffects } from "./receipts.ts";
 
 const pending: EnvelopeProjection = { disposition: "pending", judgmentRevision: 0 };
 
@@ -52,75 +53,6 @@ function sourceHints(sources: readonly EnvelopeSource[]): readonly string[] | un
   if (sources.length > 32) return undefined;
   const keys = sources.map(sourceKey);
   return valueBytes(keys) <= 4096 ? keys : undefined;
-}
-
-function scopeKey(scope: Omit<EnvelopeScope, "partition">): string {
-  return JSON.stringify([
-    scope.planeType,
-    scope.channelId,
-    scope.epoch,
-    scope.disposition,
-    scope.hasHeldSource,
-    scope.source && sourceKey(scope.source),
-  ]);
-}
-
-function scopeKeys(value: StoredEnvelope): Key[] {
-  const parts = [
-    value.plane.type,
-    value.plane.channelId,
-    value.plane.epoch,
-    value.projection.disposition,
-    hasHeldSource(value),
-  ];
-  const base: unknown[][] = [[]];
-  for (const part of parts) {
-    const prior = base.splice(0);
-    for (const fields of prior) {
-      base.push([...fields, null]);
-      if (part !== undefined) base.push([...fields, part]);
-    }
-  }
-  const scopes: Key[] = [];
-  for (const fields of base) {
-    scopes.push([value.partition, value.rumorId, JSON.stringify([...fields, null]), value.wrapId]);
-    for (const source of value.sources) {
-      scopes.push([value.partition, value.rumorId, JSON.stringify([...fields, sourceKey(source)]), value.wrapId]);
-    }
-  }
-  return scopes;
-}
-
-/** Encode a stored envelope and every derived index key into its backend row. */
-export function rowOf(value: StoredEnvelope, addedRevision: number): EnvelopeRow {
-  const p = value.partition, id = value.wrapId, w = -value.wrapCreatedAt, ms = -value.ms;
-  const channel = value.plane.channelId ?? "", disposition = value.projection.disposition;
-  return {
-    partition: p,
-    id,
-    rumorId: value.rumorId,
-    addedRevision,
-    added: [p, addedRevision, id],
-    addedChannel: [p, channel, addedRevision, id],
-    value,
-    order: [p, w, id],
-    chronological: [p, ms, value.rumorId, id],
-    relation: [p, value.rumorId, w, id],
-    address: [p, value.wrapAddress, w, id],
-    plane: [p, value.plane.type, channel, value.plane.epoch ?? -1, w, id],
-    planeOrder: [p, value.plane.type, w, id],
-    channelOrder: [p, channel, w, id],
-    channel: [p, channel, disposition, w, id],
-    author: [p, channel, disposition, value.author, w, id],
-    disposition: [p, disposition, w, id],
-    judgment: [p, value.projection.judgmentRevision, w, id],
-    expiry: value.expiresAt === undefined ? undefined : [p, value.expiresAt, w, id],
-    held: disposition === "held" ? [p, channel, value.author, ms, value.rumorId, id] : undefined,
-    heldSourceOrder: [p, Number(hasHeldSource(value)), w, id],
-    heldSourceChannelOrder: [p, Number(hasHeldSource(value)), channel, w, id],
-    scopes: scopeKeys(value),
-    sources: value.sources.map((source) => [p, sourceKey(source), w, id]),
-  };
 }
 
 /** Validate a cached judgment and copy only its known fields, so callers cannot persist extra data. */
@@ -217,10 +149,7 @@ export async function insert(
       relays: mergedRelays,
       sourceRevision: value.sourceRevision + Number(sourcesChanged),
     };
-    await tx.put(
-      "envelopes",
-      rowOf(merged, existing.addedRevision),
-    );
+    await putEnvelope(tx, existing.addedRevision, merged);
     committed?.(merged);
     return {
       partition,
@@ -241,31 +170,11 @@ export async function insert(
   const { pubkey, kind, created_at, content, tags } = input.rumor;
   const rumor: Rumor = previous?.value ??
     { id: rumorId, pubkey, kind, created_at, content, tags: tags.map((tag) => [...tag]) };
-  if (!previous) {
-    const pairs = [...new Map(
-      tags.filter((tag) => tag.length >= 2).map(([name, value]): [string, [string, string]] => [
-        JSON.stringify([name, value]),
-        [name, value],
-      ]),
-    ).values()];
-    await tx.put("rumors", {
-      partition,
-      id: rumorId,
-      addedRevision,
-      order: [partition, -created_at, rumorId],
-      chronological: [partition, -ms, rumorId],
-      author: [partition, pubkey, -created_at, rumorId],
-      kind: [partition, kind, -created_at, rumorId],
-      tags: pairs.map(([name, value]) => [partition, name, value, -created_at, rumorId]),
-      chronologicalTags: pairs.map(([name, value]) => [partition, name, value, -ms, rumorId]),
-      value: rumor,
-    });
-  }
+  if (!previous) await tx.put("rumors", { partition, id: rumorId, addedRevision, ms, value: rumor });
   const { type, channelId, epoch, writerEpoch, readAddress } = input.plane;
   const read = input.readSource;
   const wrap = wireEvent(input.wrap);
   const seal = wireEvent(input.seal);
-  await tx.put("relations", { partition, rumorId, wrapId });
   const stored: StoredEnvelope = {
     partition,
     wrap,
@@ -289,7 +198,7 @@ export async function insert(
     projection: pending,
     sourceRevision: 0,
   };
-  await tx.put("envelopes", rowOf(stored, addedRevision));
+  await putEnvelope(tx, addedRevision, stored);
   committed?.(stored);
   return {
     partition,
@@ -321,28 +230,15 @@ export async function removeOne(
   return true;
 }
 
-/** Whether some envelope of this rumor matches the scope's plane, source and disposition filters. */
-export async function hasScopedRumor(tx: Transaction, scope: EnvelopeScope, id: string): Promise<boolean> {
-  if (scope.sources) {
-    for (const source of scope.sources) {
-      if (await hasIndex(tx, "envelopes", "scopes", [scope.partition, id, scopeKey({ ...scope, source })])) return true;
-    }
-    return false;
-  }
-  if (
-    scope.planeType === undefined && scope.channelId === undefined && scope.epoch === undefined &&
-    scope.source === undefined && scope.sources === undefined &&
-    scope.disposition === undefined && scope.hasHeldSource === undefined
-  ) return true;
-  return await hasIndex(tx, "envelopes", "scopes", [scope.partition, id, scopeKey(scope)]);
+/** Write an envelope record and its relation, whose scope summary must always match it. */
+export async function putEnvelope(tx: Transaction, addedRevision: number, value: StoredEnvelope): Promise<void> {
+  const { partition, wrapId: id, rumorId } = value;
+  await tx.put("envelopes", { partition, id, rumorId, addedRevision, value });
+  await tx.put("relations", relationOf(value));
 }
 
-async function hasIndex(
-  tx: Transaction,
-  table: "envelopes" | "relations",
-  index: string,
-  key: Key,
-): Promise<boolean> {
+/** Whether any entry starts with `key`, without reading rows when the adapter can avoid it. */
+async function hasIndex(tx: Transaction, table: "relations", index: string, key: Key): Promise<boolean> {
   if (tx.exists) return await tx.exists(table, index, key);
   if (tx.count) return (await tx.count(table, index, key)) > 0;
   for await (const _ of tx.scan(table, index, key)) return true;
@@ -388,12 +284,15 @@ export function remove(ctx: EngineContext, wrapIds: readonly string[], lease: Pa
   const ids = [...new Set(wrapIds)];
   return write(ctx.backend, async (tx, changes) => {
     const state = await own(tx, lease);
+    const effects = new WriteEffects();
+    effects.track(state, lease);
     const removed: string[] = [];
     const channels = new Set<string>();
     let knownChannels = true;
     for (const id of ids) {
       if (
         await removeOne(tx, lease.partition, id, (row) => {
+          effects.remove(row);
           if (row.plane.channelId) channels.add(row.plane.channelId);
           else knownChannels = false;
         })
@@ -408,6 +307,7 @@ export function remove(ctx: EngineContext, wrapIds: readonly string[], lease: Pa
         channelIds: knownChannels ? [...channels] : undefined,
       });
     }
+    effects.finish(changes);
     return removed.length;
   });
 }

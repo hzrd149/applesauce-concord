@@ -12,6 +12,9 @@ export class WriterCapabilityStore {
   readonly #readHistory = new Map<string, Map<number, ChannelChatReadKey>>();
   readonly #eligibleSince = new Map<string, number>();
   readonly #removed = new Subject<string>();
+  readonly #changes = new Subject<string>();
+  /** Posting key/certificate arrivals and removal invalidate advisory publication readiness. */
+  readonly changes$: Observable<string> = this.#changes.asObservable();
   /** Channels whose capabilities were forgotten; emitted synchronously so derived per-channel caches clear with them. */
   readonly removed$: Observable<string> = this.#removed.asObservable();
 
@@ -70,6 +73,7 @@ export class WriterCapabilityStore {
     const held = this.#posting.get(channelId) ?? new Map();
     held.set(epoch, material);
     this.#posting.set(channelId, held);
+    this.#changes.next(channelId);
   }
 
   /**
@@ -128,5 +132,6 @@ export class WriterCapabilityStore {
     this.#readHistory.delete(channelId);
     this.#eligibleSince.delete(channelId);
     this.#removed.next(channelId);
+    this.#changes.next(channelId);
   }
 }

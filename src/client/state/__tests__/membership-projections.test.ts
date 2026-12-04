@@ -139,6 +139,72 @@ function chat(n: number, kind: number, ms: number, author = MEMBER, tags: string
   );
 }
 
+it("applies covered activity removals by wrap without losing another representative or accepting revision gaps", async () => {
+  const db = new MemoryEnvelopeDatabase();
+  const store = new ConcordEnvelopeStore(db);
+  const partition = await store.partition("channel:one");
+  const projections = new MembershipProjections(authority());
+  const first = chat(1, 9, 1000);
+  const second = { ...chat(2, 9, 1000), rumor: first.rumor, rumorId: first.rumorId };
+  try {
+    await partition.transition({ put: [first, second] });
+    await projections.replay(partition, "activity");
+    expect(projections.current.members.has(MEMBER)).toBe(true);
+    const remove = await partition.transition({ remove: [first.wrapId] });
+    if (remove.status !== "applied") throw new Error("missing commit");
+    const receipt = remove.receipts![0];
+    expect(projections.applyActivityReceipt(receipt)).toBe(true);
+    expect(projections.applyActivityReceipt(receipt)).toBe(true);
+    expect(projections.current.members.has(MEMBER)).toBe(true);
+    const last = await partition.transition({ remove: [second.wrapId] });
+    if (last.status !== "applied") throw new Error("missing commit");
+    expect(projections.applyActivityReceipt({
+      ...last.receipts![0],
+      lease: { ...partition.lease, generation: "another-generation" },
+    })).toBe(false);
+    expect(projections.applyActivityReceipt({ ...last.receipts![0], complete: false })).toBe(false);
+    expect(projections.current.members.has(MEMBER)).toBe(true);
+    expect(projections.applyActivityReceipt(last.receipts![0])).toBe(true);
+    expect(projections.current.members.has(MEMBER)).toBe(false);
+    await partition.add(first); // Deliberately miss this receipt.
+    const gap = await partition.transition({ put: [chat(3, 9, 2000, OTHER)] });
+    if (gap.status !== "applied") throw new Error("missing commit");
+    expect(projections.applyActivityReceipt(gap.receipts![0])).toBe(false);
+    expect(projections.current.members.size).toBe(0);
+    await projections.replay(partition, "activity");
+    expect(projections.current.members).toEqual(new Set([MEMBER, OTHER]));
+  } finally {
+    projections.dispose();
+    store.dispose();
+    await store.drain();
+    await db.close();
+  }
+});
+
+it("requests activity reconciliation before an exact delta exceeds the resident budget", async () => {
+  const db = new MemoryEnvelopeDatabase();
+  const store = new ConcordEnvelopeStore(db);
+  const partition = await store.partition("channel:one");
+  const projections = new MembershipProjections(authority(), { maxRows: 1 });
+  try {
+    await partition.add(chat(1, 9, 1000));
+    await projections.replay(partition, "activity");
+    const added = await partition.transition({ put: [chat(2, 9, 2000, OTHER)] });
+    if (added.status !== "applied") throw new Error("missing commit");
+    expect(projections.applyActivityReceipt(added.receipts![0])).toBe(false);
+    expect(projections.current.members).toEqual(new Set([MEMBER]));
+    projections.invalidate(partition.lease.partition, "activity");
+    expect(projections.current.members.size).toBe(0);
+    await projections.replay(partition, "activity");
+    expect(projections.current.activityStatus).toBe("incomplete");
+  } finally {
+    projections.dispose();
+    store.dispose();
+    await store.drain();
+    await db.close();
+  }
+});
+
 it("matches the phase-zero reference after every arrival and authority change", () => {
   const matched = (row: DecodedEvent) => row.rumor.tags.some((tag) => tag[0] === "vac" && tag[1] === EID);
   const rows = [

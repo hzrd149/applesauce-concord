@@ -25,16 +25,43 @@ export async function loadStoredSigner(paths: Paths): Promise<StoredSigner | und
   }
 }
 
-/** Persist a signer with owner-only permissions. */
+/** Persist a signer with owner-only permissions; a different signer already there is kept as a backup first. */
 export async function saveStoredSigner(paths: Paths, stored: StoredSigner): Promise<void> {
-  await writePrivateFile(paths.signer, JSON.stringify(stored) + "\n");
+  const text = JSON.stringify(stored) + "\n";
+  await backupSigner(paths, text);
+  await writePrivateFile(paths.signer, text);
 }
 
-/** Forget the persisted signer. */
+/** Forget the persisted signer, keeping it as a backup. */
 export async function clearStoredSigner(paths: Paths): Promise<void> {
-  await Deno.remove(paths.signer).catch((error) => {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  });
+  await backupSigner(paths);
+}
+
+/**
+ * Move the persisted signer aside to `signer.json.<time>.bak` (same owner-only mode) unless it already holds
+ * `replacement`, so a forced replacement or logout never destroys an identity.
+ */
+async function backupSigner(paths: Paths, replacement?: string): Promise<string | undefined> {
+  let current: string;
+  try {
+    current = await Deno.readTextFile(paths.signer);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw error;
+  }
+  if (current === replacement) return undefined;
+  const stamp = `${paths.signer}.${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  // Never overwrite an earlier backup, even one made in the same millisecond.
+  for (let n = 0;; n++) {
+    const backup = `${stamp}${n ? `-${n}` : ""}.bak`;
+    try {
+      await Deno.lstat(backup);
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+      await Deno.rename(paths.signer, backup);
+      return backup;
+    }
+  }
 }
 
 /** Normalize an nsec or 64-char hex secret key to hex; throws `BAD_REQUEST` otherwise. */

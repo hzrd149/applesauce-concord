@@ -203,6 +203,8 @@ export interface RekeyRotation {
    *  under — mirrors `includeKickTarget`/`vacFor`. Omitted for the owner, whose
    *  authority is proven by the community_id itself, never a delegated Grant. */
   vac?: [string, string, string];
+  /** Retire pre-rotation invite links; meaningful only on base rotations (CORD-06 §3). */
+  sever?: boolean;
 }
 
 /**
@@ -275,6 +277,8 @@ export interface ParsedRekey {
    *  version, hash]` tag is present; absent for the owner (and for a malformed
    *  tag, treated identically to absence). */
   vac?: [string, string, string];
+  /** A validated base-rotation sever mark (CORD-06 §3). */
+  sever?: boolean;
 }
 
 /** Why {@link parseRekeyResult} refused a decoded event, named after the tag or
@@ -286,6 +290,7 @@ export type RekeyParseReason =
   | "prev-epoch"
   | "prev-commit"
   | "chunk"
+  | "sever"
   | "content";
 
 /** A total parse outcome: decoders in this layer classify rather than throw, so
@@ -308,6 +313,11 @@ export function parseRekeyResult(d: DecodedEvent): ParsedRekeyResult {
   const prevCommit = get("prevcommit")?.[1];
   const chunk = get("chunk");
   if (!scope || !HEX64.test(scope)) return { kind: "malformed", reason: "scope" };
+  // CORD-06 §3: malformed marks refuse the chunk; valid marks have no effect on channel scopes.
+  const sever = r.tags.filter(([name]) => name === "sever");
+  if (sever.length > 1 || sever.some((tag) => tag.length !== 2 || tag[1] !== "1")) {
+    return { kind: "malformed", reason: "sever" };
+  }
   if (!newEpoch || !DEC.test(newEpoch)) return { kind: "malformed", reason: "new-epoch" };
   if (!prevEpoch || !DEC.test(prevEpoch)) return { kind: "malformed", reason: "prev-epoch" };
   if (!prevCommit || !HEX64.test(prevCommit)) return { kind: "malformed", reason: "prev-commit" };
@@ -346,6 +356,7 @@ export function parseRekeyResult(d: DecodedEvent): ParsedRekeyResult {
       ms: d.ms,
       wrapId: d.wrapId,
       vac,
+      ...(sever.length && scope.toLowerCase() === ROOT_SCOPE_HEX ? { sever: true } : {}),
     },
   };
 }
@@ -363,6 +374,8 @@ export function parseRekey(d: DecodedEvent): ParsedRekey | null {
  * `n` chunks are held — a missing chunk is never a removal.
  */
 export interface RekeyRotationSet {
+  /** True if any valid base chunk carries the sever mark, even a superseded chunk (CORD-06 §3). */
+  sever?: boolean;
   /** Stable public identity derived only from the correlation tuple. */
   candidateId: string;
   /** The rotator's real pubkey. Authority is checked against the roster, never
@@ -453,6 +466,8 @@ export function groupRotations(parsed: ParsedRekey[]): RekeyRotationSet[] {
       generations.set(key, new Set());
     }
     chunkCounts.get(key)!.add(p.chunkCount);
+    // Apply before selecting an index winner: an unmarked retry cannot launder a marked chunk.
+    if (p.scopeIdHex === ROOT_SCOPE_HEX && p.sever) set.sever = true;
     prevEpochs.get(key)!.add(p.prevEpoch);
     vacs.get(key)!.add(JSON.stringify(p.vac ?? null));
     generations.get(key)!.add(p.ms);

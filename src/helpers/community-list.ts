@@ -26,7 +26,12 @@ import type {
 import { canonicalWire, mergeOpaque } from "./community-list-canonical.ts";
 import { decodeLegacyCommunityList, snapshotRevision } from "./community-list-wire.ts";
 import { controlKeyFor } from "./crypto.ts";
-import { applyChannelEpochFloors, channelEpochFloors } from "./local-material.ts";
+import {
+  applyChannelEpochFloors,
+  channelEpochFloors,
+  inviteRetirementEpoch,
+  lastSeverEpoch,
+} from "./local-material.ts";
 
 /** Concord community list kind (CORD-02 §8). */
 export const COMMUNITY_LIST_KIND = 13302;
@@ -103,10 +108,11 @@ export function canonicalJson(value: unknown): string {
   return canonicalWire(value);
 }
 
-/** Fields of join material that are local recovery state or invite-only, never part of a membership snapshot. */
+/** Local recovery, account policy and invite-only fields never vote in snapshot ordering. */
 const LOCAL_SNAPSHOT_FIELDS = [
   "held_roots",
   "private_history",
+  "last_sever_epoch",
   "prev_root",
   "refounder",
   "icon",
@@ -189,7 +195,14 @@ function snapshotContent(material: JoinMaterial): string {
  * At a newer epoch it takes `rev` one past the copy it replaced. An older `next` is returned unchanged.
  */
 export function reviseSnapshot(read: JoinMaterial | undefined, next: JoinMaterial): JoinMaterial {
+  // An older candidate is not a policy installation; preserve the caller's unchanged-snapshot contract.
   if (!read || read.community_id !== next.community_id || next.root_epoch < read.root_epoch) return next;
+  if (
+    read && read.community_id === next.community_id && read.owner === next.owner && read.owner_salt === next.owner_salt
+  ) {
+    const sever = Math.max(inviteRetirementEpoch(read), inviteRetirementEpoch(next));
+    if (sever > lastSeverEpoch(next)) next = { ...next, last_sever_epoch: sever };
+  }
   const readRev = snapshotRevision(read);
   const { rev: _rev, ...base } = next;
   if (next.root_epoch > read.root_epoch) return { ...base, rev: readRev + 1 };
@@ -326,6 +339,7 @@ function mergeCommunity(
             [best, best === old ? entry : old].find((record) => Number.isSafeInteger(record?.retired_at))?.retired_at;
           records.set(id, {
             ...rest,
+            ...(old?.sever === true || entry.sever === true ? { sever: true } : {}),
             ...(cutoff !== undefined ? { retired_at: cutoff } : {}),
           });
         } catch { /* Malformed saved capability cannot abort this total merge. */ }
@@ -340,6 +354,12 @@ function mergeCommunity(
   };
   const cuts = mergeChannelCuts(x.channel_cuts, y.channel_cuts);
   let mergedCurrent = retainHistory(conflictingHeldPair ? current : preserveHeldControl(current, seed));
+  if (sameIdentity) {
+    const sever = Math.max(inviteRetirementEpoch(x.current), inviteRetirementEpoch(y.current));
+    if (sever || x.current.last_sever_epoch !== undefined || y.current.last_sever_epoch !== undefined) {
+      mergedCurrent = { ...mergedCurrent, last_sever_epoch: sever };
+    }
+  }
   if (x.current.root_epoch === y.current.root_epoch && x.current.community_id === y.current.community_id) {
     mergedCurrent = {
       ...mergedCurrent,

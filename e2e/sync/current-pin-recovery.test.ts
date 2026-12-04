@@ -540,7 +540,8 @@ for (
         "public channel coverage must be present once its read opens",
       );
       expect(community.syncCoverage$.value.get(address)?.state).not.toBe("complete");
-      expect(community.material).toEqual(f.material);
+      // Fresh material cannot prove a lower private invite-retirement floor.
+      expect(community.material).toEqual({ ...f.material, last_sever_epoch: f.material.root_epoch });
       expect(materialWrites).toBe(0);
       expect(published).toBe(0);
       if (source === "final-dedupe") {

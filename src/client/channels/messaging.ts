@@ -27,9 +27,11 @@ import type { Authority } from "../state/authority.ts";
 import type { ChannelEvidenceQueries } from "./envelope-timeline.ts";
 import { MissingChannelKeyError } from "./capability-error.ts";
 import type { ModerationAuthority } from "./timeline.ts";
+import { type ConcordWriteOptions, WriteOperation } from "../runtime/write-operation.ts";
+import { ChannelReadinessPending, ConcordChannelNotReadyError } from "./write-readiness.ts";
 
 /** Options for {@link CommunityMessaging.sendMessage}. */
-export interface ConcordSendMessageOptions {
+export interface ConcordSendMessageOptions extends ConcordWriteOptions {
   /** Reports attachment progress across the whole send, so a composer can show one
    *  aggregate indicator rather than guessing which file is in flight. */
   onUploadProgress?: (progress: ConcordUploadProgress) => void;
@@ -68,6 +70,8 @@ function roleMentions(roleIds: readonly string[] | undefined, text: string, role
 type ReplyParent = { id: string; author: string };
 
 interface CommunityMessagingOptions {
+  /** Check before factory, signer or attachment work; publication still checks again. */
+  assertReady(channelId: string, kind: number): void | Promise<void>;
   readonly authority: Pick<Authority, "current">;
   readonly channels: ChannelEvidenceQueries;
   readonly privateWrites: { assertPrivateWrite(channelId: string): void };
@@ -125,6 +129,17 @@ function sendMessageArguments(
 export class CommunityMessaging {
   constructor(private readonly host: CommunityMessagingOptions) {}
 
+  private async preflight(channelId: string, kind: number): Promise<void> {
+    try {
+      await this.host.assertReady(channelId, kind);
+    } catch (error) {
+      if (error instanceof ChannelReadinessPending) {
+        throw new ConcordChannelNotReadyError(error.channelId, error.reason);
+      }
+      throw error;
+    }
+  }
+
   private coordinate(channelId: string) {
     const snapshot = this.host.authority.current;
     const channel = snapshot.state.channels.find(({ channel_id }) => channel_id === channelId);
@@ -161,11 +176,19 @@ export class CommunityMessaging {
     return this.host.publisher.publish({ plane: "channel", channelId }, draft, { ...options, assertCurrent });
   }
 
-  /** Bind a built draft to its channel and publish it. */
-  private async publishBound(channelId: string, build: () => PromiseLike<EventTemplate>): Promise<void> {
+  /** Bind a built draft to its channel and publish it; resolves to the inner rumor ID. */
+  private async publishBound(
+    channelId: string,
+    kind: number,
+    build: () => PromiseLike<EventTemplate>,
+    options?: ConcordWriteOptions,
+  ): Promise<string> {
+    const operation = new WriteOperation(options?.signal);
+    operation.check();
     const initial = this.coordinate(channelId);
-    const rumor = await bindToChannel(channelId, initial.epoch)(await build());
-    await this.publish(channelId, rumor, initial);
+    await operation.wait(this.preflight(channelId, kind));
+    const rumor = await operation.wait(bindToChannel(channelId, initial.epoch)(await operation.wait(build())));
+    return await this.publish(channelId, rumor, initial, { operation });
   }
 
   /** Bind and publish a channel event; resolves to the signed inner rumor ID. */
@@ -174,9 +197,13 @@ export class CommunityMessaging {
     source: PromiseLike<EventTemplate> | EventTemplate,
     options?: PlanePublishOptions,
   ): Promise<string> {
+    const operation = options?.operation ?? new WriteOperation(options?.signal);
+    operation.check();
     const initial = this.coordinate(channelId);
-    const rumor = await bindToChannel(channelId, initial.epoch)(await source);
-    return await this.publish(channelId, rumor, initial, options);
+    const rumor = await operation.wait(
+      bindToChannel(channelId, initial.epoch)(await operation.wait(Promise.resolve(source))),
+    );
+    return await this.publish(channelId, rumor, initial, { ...options, operation });
   }
 
   /** Send a chat message, optionally titled, with attachments, a reply parent and custom emoji. Files are
@@ -184,7 +211,8 @@ export class CommunityMessaging {
    *  yet retrievable. The third argument is the reply parent when it has a string `id` and `author` (then `options`
    *  is the sixth argument) and the options object when it has neither key. Ambiguous calls reject with a
    *  `TypeError` before anything is uploaded: a third argument with only one of `id`/`author` or a non-string one, a
-   *  reply parent carrying `subject`, or an options object combined with positional `files`, `emojis` or options. */
+   *  reply parent carrying `subject`, or an options object combined with positional `files`, `emojis` or options.
+   *  Resolves to the sent message's rumor ID. */
   async sendMessage(
     channelId: string,
     text: string,
@@ -192,14 +220,17 @@ export class CommunityMessaging {
     files?: Blob[],
     emojis?: Emoji[],
     positionalOptions?: ConcordSendMessageOptions,
-  ): Promise<void> {
+  ): Promise<string> {
     const { replyTo, options } = sendMessageArguments(third, files, emojis, positionalOptions);
+    const operation = new WriteOperation(options.signal);
+    operation.check();
     // Cap the title before the channel key, any upload or any signing (CORD-03 §3); a blank title adds no tag.
     const subject = typeof options.subject === "string" && options.subject.trim() !== "" ? options.subject : undefined;
     if (subject !== undefined) assertSubject(subject);
     const roles = roleMentions(options.roles, text, this.host.authority.current.state.roles);
 
     const initial = this.coordinate(channelId);
+    await operation.wait(this.preflight(channelId, 9));
     let content = text;
     let attachments: MediaAttachment[] | undefined;
     if (files?.length) {
@@ -213,7 +244,10 @@ export class CommunityMessaging {
           options.onUploadProgress?.({ total: files.length, done: i, phase });
         };
         emit("encrypting");
-        const attachment = await uploader.upload(files[i], initial.material.community_id, { onProgress: emit });
+        operation.check();
+        const attachment = await operation.wait(
+          uploader.upload(files[i], initial.material.community_id, { onProgress: emit }),
+        );
         if (!attachment.url) throw new Error("uploader did not return a url");
         attachments.push(attachment);
         options.onUploadProgress?.({ total: files.length, done: i + 1, phase });
@@ -235,7 +269,16 @@ export class CommunityMessaging {
     if (roles.length) rumor = await includeRoleMentions(roles)(rumor);
     rumor = await bindToChannel(channelId, initial.epoch)(rumor);
     rumor = await includeMediaEncryption(encryption)(rumor);
-    await this.publish(channelId, rumor, initial);
+    operation.check();
+    try {
+      return await this.publish(channelId, rumor, initial, { operation });
+    } catch (error) {
+      // Attachment upload is an external effect even though the chat publication has not committed.
+      if (attachments?.length && error instanceof ConcordChannelNotReadyError) {
+        throw new Error("channel readiness changed after attachment upload", { cause: error });
+      }
+      throw error;
+    }
   }
 
   /**
@@ -244,32 +287,40 @@ export class CommunityMessaging {
    * @deprecated Use `sendMessage(channelId, body, { subject: title })`. This publishes a titled kind 9 post
    * (CORD-03 §3), never a kind 11; kind 11 roots already retained stay readable and are never rewritten.
    */
-  sendThread(channelId: string, title: string, body = ""): Promise<void> {
-    return this.sendMessage(channelId, body, { subject: title });
+  sendThread(channelId: string, title: string, body = "", options?: ConcordWriteOptions): Promise<string> {
+    return this.sendMessage(channelId, body, { ...options, subject: title });
   }
 
-  /** Reply to a channel thread with a NIP-22 kind 1111 comment and optional custom emoji definitions. */
-  replyToThread(channelId: string, parent: Rumor, body: string, emojis?: Emoji[]): Promise<void> {
-    return this.publishBound(channelId, () => CommentFactory.create(parent, body, { emojis }));
+  /** Reply to a channel thread with a NIP-22 kind 1111 comment and optional custom emoji definitions; resolves to the
+   *  reply's rumor ID. */
+  replyToThread(
+    channelId: string,
+    parent: Rumor,
+    body: string,
+    emojis?: Emoji[],
+    options?: ConcordWriteOptions,
+  ): Promise<string> {
+    return this.publishBound(channelId, 1111, () => CommentFactory.create(parent, body, { emojis }), options);
   }
 
-  /** React to a message with an emoji or a custom emoji reference. */
-  react(channelId: string, target: Rumor, reaction: string | Emoji): Promise<void> {
-    return this.publishBound(channelId, () => ReactionFactory.create(target, reaction));
+  /** React to a message with an emoji or a custom emoji reference; resolves to the reaction's rumor ID. */
+  react(channelId: string, target: Rumor, reaction: string | Emoji, options?: ConcordWriteOptions): Promise<string> {
+    return this.publishBound(channelId, 7, () => ReactionFactory.create(target, reaction), options);
   }
 
   /** Publish a replacement body for one of our own messages. `target` is the message rumor or its id. The edit's
    *  `k` tag names the target's kind (9, 1111, or 11 for a legacy root) when known: the rumor's own kind, or for a
    *  bare id the kind of the retained message in the channel store (no `k` when it is not retained). Receivers never
    *  require `k`. Readers apply the edit; the original rumor remains on relays. Optional emoji definitions describe
-   *  custom emoji used in the replacement body. */
+   *  custom emoji used in the replacement body. Resolves to the edit's rumor ID. */
   editMessage(
     channelId: string,
     target: string | Pick<Rumor, "id" | "kind">,
     text: string,
     emojis?: Emoji[],
-  ): Promise<void> {
-    return this.publishBound(channelId, async () => {
+    options?: ConcordWriteOptions,
+  ): Promise<string> {
+    return this.publishBound(channelId, 3302, async () => {
       const id = typeof target === "string" ? target : target.id;
       const [original] = await this.host.channels.forChannel(channelId).retainedTargets([id]);
       if (original && original.tags.find((tag) => tag[0] === "channel")?.[1] !== channelId) {
@@ -280,16 +331,18 @@ export class CommunityMessaging {
       // The edit expires with the message it replaces (Armada does the same).
       const expiration = original?.tags.find((tag) => tag[0] === "expiration")?.[1];
       return expiration ? { ...template, tags: [...template.tags, ["expiration", expiration]] } : template;
-    });
+    }, options);
   }
 
   /** Request deletion of a message. A request, not an erasure — relays and peers that
-   *  already hold the rumor decide whether to honour it. */
-  async deleteMessage(channelId: string, target: Rumor): Promise<void> {
+   *  already hold the rumor decide whether to honour it. Resolves to the deletion request's rumor ID. */
+  async deleteMessage(channelId: string, target: Rumor, options?: ConcordWriteOptions): Promise<string> {
+    const operation = new WriteOperation(options?.signal);
+    operation.check();
     const initial = this.coordinate(channelId);
     const { pubkey } = this.host.editions;
     const moderate = target.pubkey !== pubkey;
-    const vac = moderate ? await this.host.editions.vacFor(pubkey) : undefined;
+    const vac = moderate ? await operation.wait(this.host.editions.vacFor(pubkey)) : undefined;
     const assertCurrent = () => {
       if (
         moderate && !moderationAuthority(this.host.authority.current.state, channelId)(
@@ -307,6 +360,7 @@ export class CommunityMessaging {
       ...template,
       tags: vac ? [...tags, ["vac", ...vac]] : tags,
     });
-    await this.publish(channelId, draft, initial, { assertCurrent });
+    operation.check();
+    return await this.publish(channelId, draft, initial, { assertCurrent, operation });
   }
 }

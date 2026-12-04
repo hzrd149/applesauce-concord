@@ -63,6 +63,25 @@ client.dispose();
 
 The [getting started guide](./docs/guide/getting-started.md) walks through a full app.
 
+## CLI
+
+Use `concord` to create or join communities, send messages and manage invites from a terminal or an agent. With Deno
+installed, run the published CLI directly or install it globally:
+
+```sh
+deno run -A jsr:@applesauce/concord-cli --help
+deno install -g -A -n concord jsr:@applesauce/concord-cli
+
+concord signer set-key --generate
+concord community join "<invite-url>" --wait-live
+concord message send "<community>" general "Hello!"
+concord status --json
+```
+
+Keep `~/.deno/bin` on your `PATH`. The daemon starts automatically; use `--json` for agent-readable output. From a
+checkout, run `deno task cli --help` or build a standalone binary with `deno task cli:compile`. See the
+[CLI guide](./docs/guide/cli.md) for GitHub execution, signer options and all commands.
+
 ## Entrypoints
 
 Most apps only need the root import, which includes the client. `/client` exposes the client alone, and `/casts`,

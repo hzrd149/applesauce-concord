@@ -31,6 +31,23 @@ export type RefoundingAuthority =
 /** The admission lifecycle and verified-view reads of one community's Refounding owner. */
 export class RefoundingScope {
   private readonly stop = new AbortController();
+  private readonly preparation = new Set<Promise<unknown>>();
+
+  /** Retain an actual uncancellable signer/build promise, not the race returned by {@link wait}. */
+  ownPreparation<T>(value: Promise<T>): Promise<T> {
+    this.preparation.add(value);
+    // Install both handlers synchronously; even an abandoned late rejection remains observed.
+    void value.then(
+      () => this.preparation.delete(value),
+      () => this.preparation.delete(value),
+    );
+    return value;
+  }
+
+  /** Keep the serialized admission slot until abandoned external preparation and any registered children settle. */
+  async settlePreparation(): Promise<void> {
+    while (this.preparation.size) await Promise.allSettled([...this.preparation]);
+  }
 
   /** @param authority The community's gates, verified view and Control restoration. */
   constructor(private readonly authority: RefoundingAuthority) {}

@@ -36,6 +36,7 @@ import { envelopeFromDecoded, sourceKey } from "@/client/storage/envelopes/evide
 import { projectSources } from "@/client/storage/envelopes/projection.ts";
 import { controlKeyFor } from "@/helpers/crypto.ts";
 import type { PlaneInfo } from "@/helpers/keys.ts";
+import type { Filter } from "applesauce-core/helpers/filter";
 import { testAuthority } from "@/client/__tests__/test-utils.ts";
 
 function gate() {
@@ -43,6 +44,99 @@ function gate() {
   const promise = new Promise<void>((done) => resolve = done);
   return { promise, resolve };
 }
+
+it("switching a private live channel to live-only replaces its native reconnect boundary", async () => {
+  const f = await fixture();
+  const store = await testStorage(f);
+  const events = new EventStore();
+  const inputs: Array<Filter[] | (() => Filter[])> = [];
+  let now = Date.now();
+  const base = pool([], []);
+  const engine = new ConcordPrivateChannel({
+    channelKey: f.channel,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
+    signer: f.signer,
+    pubkey: f.pubkey,
+    partition: store.partition,
+    commitRemoval: store.remove,
+    eventStore: events,
+    relays: ["wss://fake"],
+    channelSync: { history: false },
+    now: () => now,
+    pool: {
+      ...base,
+      subscription: (_relays: string[], input: Filter[] | (() => Filter[])) => {
+        inputs.push(input);
+        return NEVER;
+      },
+    } as unknown as RelayPool,
+  });
+  try {
+    await engine.start();
+    await engine.drain();
+    expect(inputs.some((input) => typeof input === "function")).toBe(false);
+    engine.setSync({ current: false });
+    const fresh = inputs.find((input): input is () => Filter[] => typeof input === "function")!;
+    expect(fresh).toBeDefined();
+    expect(fresh()[0].authors).toContain(deriveChannelKeys(f.material, f.channel).current.pk);
+    const since = fresh()[0].since!;
+    now += 3_600_000;
+    expect(fresh()[0].since).toBe(since + 3600);
+  } finally {
+    engine.dispose();
+    await engine.drain();
+    await store.dispose();
+    events.dispose();
+  }
+});
+
+it("disabled optional messages still follow private rekeys and later enable only the accepted tip", async () => {
+  const f = await fixture();
+  const next = await buildChannelRekey(f.material, f.channel, f.signer, {
+    self: f.pubkey,
+    recipients: [f.pubkey],
+    newKey: new Uint8Array(32).fill(28),
+  });
+  const old = await f.wrap(f.channel, "old");
+  const latest = await f.wrap(next.next, "latest");
+  const requests: string[][] = [];
+  const events = new EventStore();
+  const store = await testStorage(f);
+  const engine = new ConcordPrivateChannel({
+    channelKey: f.channel,
+    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
+    signer: f.signer,
+    pubkey: f.pubkey,
+    partition: store.partition,
+    commitRemoval: store.remove,
+    eventStore: events,
+    pool: pool([old, latest], requests),
+    relays: ["wss://fake"],
+    channelSync: { current: false, live: false, history: false },
+  });
+  try {
+    engine.setSync({ priority: "foreground" });
+    expect(requests).toEqual([]); // A prestart override never starts acquisition.
+    await engine.start();
+    await engine.drain();
+    expect(requests.some((authors) => authors.includes(old.pubkey))).toBe(false);
+    for (const wrap of next.rekeyWraps) engine.ingest(wrap);
+    await engine.drain();
+    expect(engine.epoch$.value).toBe(4);
+    expect(requests.some((authors) => authors.includes(latest.pubkey))).toBe(false);
+    engine.setSync({ current: true, priority: "foreground" });
+    await engine.drain();
+    expect((await store.timeline()).map((rumor) => rumor.content)).toEqual(["latest"]);
+    expect(requests.some((authors) => authors.includes(old.pubkey))).toBe(false);
+    engine.resetSync();
+    expect((await store.timeline()).map((rumor) => rumor.content)).toEqual(["latest"]);
+  } finally {
+    engine.dispose();
+    await engine.drain();
+    await store.dispose();
+    events.dispose();
+  }
+});
 
 function pool(
   events: NostrEvent[],
@@ -727,62 +821,66 @@ it("reads an accepted sparse tip and advances while historical transport is bloc
   }
 });
 
-it("continues settled, partial current coverage after rotation even with history off", async () => {
-  const f = await fixture();
-  const old = deriveChannelKeys(f.material, f.channel).current.pk;
-  const next = await buildChannelRekey(f.material, f.channel, f.signer, {
-    self: f.pubkey,
-    recipients: [f.pubkey],
-    newKey: new Uint8Array(32).fill(16),
+for (const historySync of ["off", "background"] as const) {
+  it(`partial predecessor continuation respects history ${historySync} after rotation`, async () => {
+    const f = await fixture();
+    const old = deriveChannelKeys(f.material, f.channel).current.pk;
+    const next = await buildChannelRekey(f.material, f.channel, f.signer, {
+      self: f.pubkey,
+      recipients: [f.pubkey],
+      newKey: new Uint8Array(32).fill(16),
+    });
+    const missing = await f.wrap(f.channel, "missed by the partial request");
+    const eventStore = new EventStore();
+    const store = await testStorage(f);
+    let releaseMissing = false;
+    const base = pool([], []);
+    const engine = new ConcordPrivateChannel({
+      ...f,
+      channelKey: f.channel,
+      authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
+      eventStore,
+      partition: store.partition,
+      commitRemoval: store.remove,
+      pool: {
+        ...base,
+        relay: (url: string) => ({
+          ...base.relay(url),
+          url,
+          request: (filters: Array<{ authors?: string[] }> | { authors?: string[] }) => {
+            const filter = Array.isArray(filters) ? filters[0] : filters;
+            if (!filter.authors?.includes(old)) return EMPTY;
+            if (releaseMissing) return from([missing]);
+            return new URL(url).hostname === "partial" ? throwError(() => new Error("offline")) : EMPTY;
+          },
+        }),
+      } as unknown as RelayPool,
+      relays: ["wss://fake", "wss://partial"],
+      historySync,
+    });
+    engine.admission$.subscribe(({ info, decoded, row }) => {
+      if (!row) store.input(info, decoded);
+    });
+    try {
+      await engine.start();
+      await engine.drain();
+      expect(engine.historyError$.value).toContain("coverage incomplete");
+      expect(await store.timeline()).toEqual([]);
+      releaseMissing = true;
+      for (const wrap of next.rekeyWraps) engine.ingest(wrap);
+      await engine.drain();
+      expect(engine.epoch$.value).toBe(4);
+      expect((await store.timeline()).map((row) => row.content)).toEqual(
+        historySync === "off" ? [] : ["missed by the partial request"],
+      );
+    } finally {
+      engine.dispose();
+      await engine.drain();
+      await store.dispose();
+      eventStore.dispose();
+    }
   });
-  const missing = await f.wrap(f.channel, "missed by the partial request");
-  const eventStore = new EventStore();
-  const store = await testStorage(f);
-  let releaseMissing = false;
-  const base = pool([], []);
-  const engine = new ConcordPrivateChannel({
-    ...f,
-    channelKey: f.channel,
-    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
-    eventStore,
-    partition: store.partition,
-    commitRemoval: store.remove,
-    pool: {
-      ...base,
-      relay: (url: string) => ({
-        ...base.relay(url),
-        url,
-        request: (filters: Array<{ authors?: string[] }> | { authors?: string[] }) => {
-          const filter = Array.isArray(filters) ? filters[0] : filters;
-          if (!filter.authors?.includes(old)) return EMPTY;
-          if (releaseMissing) return from([missing]);
-          return new URL(url).hostname === "partial" ? throwError(() => new Error("offline")) : EMPTY;
-        },
-      }),
-    } as unknown as RelayPool,
-    relays: ["wss://fake", "wss://partial"],
-    historySync: "off",
-  });
-  engine.admission$.subscribe(({ info, decoded, row }) => {
-    if (!row) store.input(info, decoded);
-  });
-  try {
-    await engine.start();
-    await engine.drain();
-    expect(engine.historyError$.value).toContain("coverage incomplete");
-    expect(await store.timeline()).toEqual([]);
-    releaseMissing = true;
-    for (const wrap of next.rekeyWraps) engine.ingest(wrap);
-    await engine.drain();
-    expect(engine.epoch$.value).toBe(4);
-    expect((await store.timeline()).map((row) => row.content)).toEqual(["missed by the partial request"]);
-  } finally {
-    engine.dispose();
-    await engine.drain();
-    await store.dispose();
-    eventStore.dispose();
-  }
-});
+}
 
 it("a transport restart does not lose the held coordinate from a cancelled history job", async () => {
   const f = await fixture();
@@ -942,85 +1040,94 @@ it("does not gate forward key installation on a blocked message write, and drain
   }
 });
 
-it("finishes admitted predecessor pages with history off while the new current plane progresses independently", async () => {
-  const f = await fixture();
-  const initialEntered = gate();
-  const continuationEntered = gate();
-  const firstSaved = gate();
-  const successorSaved = gate();
-  const remainingSaved = gate();
-  const initial = new Subject<NostrEvent>();
-  const continuation = new Subject<NostrEvent>();
-  const first = await f.wrap(f.channel, "first");
-  const remaining = await f.wrap(f.channel, "remaining");
-  const next = await buildChannelRekey(f.material, f.channel, f.signer, {
-    self: f.pubkey,
-    recipients: [f.pubkey],
-    newKey: new Uint8Array(32).fill(15),
-  });
-  const successor = await f.wrap(next.next, "successor");
-  const requests: string[][] = [];
-  let predecessorReads = 0;
-  let remainingRetained = false;
-  const eventStore = new EventStore();
-  const store = await testStorage(f);
-  const inserted = store.insert$.subscribe((rumor) => {
-    if (rumor.content === "first") firstSaved.resolve();
-    if (rumor.content === "successor") successorSaved.resolve();
-    if (rumor.content === "remaining") {
-      remainingRetained = true;
-      remainingSaved.resolve();
+for (const historySync of ["off", "background"] as const) {
+  it(`new current progresses independently while predecessor continuation respects history ${historySync}`, async () => {
+    const f = await fixture();
+    const initialEntered = gate();
+    const continuationEntered = gate();
+    const firstSaved = gate();
+    const successorSaved = gate();
+    const remainingSaved = gate();
+    const initial = new Subject<NostrEvent>();
+    const continuation = new Subject<NostrEvent>();
+    const first = await f.wrap(f.channel, "first");
+    const remaining = await f.wrap(f.channel, "remaining");
+    const next = await buildChannelRekey(f.material, f.channel, f.signer, {
+      self: f.pubkey,
+      recipients: [f.pubkey],
+      newKey: new Uint8Array(32).fill(15),
+    });
+    const successor = await f.wrap(next.next, "successor");
+    const requests: string[][] = [];
+    let predecessorReads = 0;
+    let remainingRetained = false;
+    const eventStore = new EventStore();
+    const store = await testStorage(f);
+    const inserted = store.insert$.subscribe((rumor) => {
+      if (rumor.content === "first") firstSaved.resolve();
+      if (rumor.content === "successor") successorSaved.resolve();
+      if (rumor.content === "remaining") {
+        remainingRetained = true;
+        remainingSaved.resolve();
+      }
+    });
+    const engine = new ConcordPrivateChannel({
+      channelKey: f.channel,
+      authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
+      signer: f.signer,
+      pubkey: f.pubkey,
+      partition: store.partition,
+      commitRemoval: store.remove,
+      eventStore,
+      pool: pool([successor], requests, (authors) => {
+        if (!authors.includes(first.pubkey)) return;
+        if (++predecessorReads === 1) {
+          initialEntered.resolve();
+          return initial;
+        }
+        continuationEntered.resolve();
+        return continuation;
+      }),
+      relays: ["wss://fake"],
+      historySync,
+    });
+    engine.admission$.subscribe(({ info, decoded, row }) => {
+      if (!row) store.input(info, decoded);
+    });
+    try {
+      const started = engine.start();
+      await initialEntered.promise;
+      initial.next(first);
+      await firstSaved.promise;
+      await started;
+      for (const wrap of next.rekeyWraps) engine.ingest(wrap);
+      await successorSaved.promise;
+      if (historySync !== "off") await continuationEntered.promise;
+      expect(engine.epoch$.value).toBe(4);
+      expect(remainingRetained).toBe(false);
+      if (historySync !== "off") {
+        continuation.next(remaining);
+        continuation.complete();
+        await remainingSaved.promise;
+      } else {
+        // The admitted first write survives, but no new predecessor acquisition opens after adoption.
+        expect(predecessorReads).toBe(1);
+        expect((await store.timeline()).some((rumor) => rumor.content === "first")).toBe(true);
+      }
+      const old = { ...f.channel, key: f.channel.held![0].key, epoch: 1, held: [] };
+      const neverAdmitted = deriveChannelKeys(f.material, old).current.pk;
+      expect(requests.some((authors) => authors.includes(neverAdmitted))).toBe(historySync !== "off");
+    } finally {
+      engine.dispose();
+      initial.complete();
+      continuation.complete();
+      await engine.drain();
+      inserted.unsubscribe();
+      await store.dispose();
+      eventStore.dispose();
     }
   });
-  const engine = new ConcordPrivateChannel({
-    channelKey: f.channel,
-    authority: testAuthority(() => ({ material: f.material, isAuthorized: () => true })),
-    signer: f.signer,
-    pubkey: f.pubkey,
-    partition: store.partition,
-    commitRemoval: store.remove,
-    eventStore,
-    pool: pool([successor], requests, (authors) => {
-      if (!authors.includes(first.pubkey)) return;
-      if (++predecessorReads === 1) {
-        initialEntered.resolve();
-        return initial;
-      }
-      continuationEntered.resolve();
-      return continuation;
-    }),
-    relays: ["wss://fake"],
-    historySync: "off",
-  });
-  engine.admission$.subscribe(({ info, decoded, row }) => {
-    if (!row) store.input(info, decoded);
-  });
-  try {
-    const started = engine.start();
-    await initialEntered.promise;
-    initial.next(first);
-    await firstSaved.promise;
-    await started;
-    for (const wrap of next.rekeyWraps) engine.ingest(wrap);
-    await Promise.all([successorSaved.promise, continuationEntered.promise]);
-    expect(engine.epoch$.value).toBe(4);
-    expect(remainingRetained).toBe(false);
-    continuation.next(remaining);
-    continuation.complete();
-    await remainingSaved.promise;
-    const old = { ...f.channel, key: f.channel.held![0].key, epoch: 1, held: [] };
-    const neverAdmitted = deriveChannelKeys(f.material, old).current.pk;
-    expect(requests.some((authors) => authors.includes(neverAdmitted))).toBe(false);
-  } finally {
-    engine.dispose();
-    initial.complete();
-    continuation.complete();
-    await engine.drain();
-    inserted.unsubscribe();
-    await store.dispose();
-    eventStore.dispose();
-  }
-});
+}
 
 it("buffers ephemeral bursts without storing raw Chat or blocking later arrivals", async () => {
   const f = await fixture();

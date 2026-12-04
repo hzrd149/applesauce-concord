@@ -32,7 +32,7 @@ import type { ControlKey, ControlKeyMaterial, GroupKey } from "./crypto.ts";
 import { channelKeyFor } from "./community.ts";
 import { type EditionPin, type EditionPinResult, resolveEditionPin } from "./editions.ts";
 import { readEditionWire } from "./edition-wire.ts";
-import { isPrivateHistoryRead } from "./local-material.ts";
+import { inviteRetirementEpoch, isPrivateHistoryRead, lastSeverEpoch } from "./local-material.ts";
 import {
   base64ToBytes,
   buildRekeyRumors,
@@ -761,6 +761,7 @@ function rollForwardMaterial(
   const { control_pk: _priorPk, control_root: _priorRoot, ...priorMaterial } = keys.material;
   const material: JoinMaterial = {
     ...priorMaterial,
+    last_sever_epoch: inviteRetirementEpoch(keys.material),
     ...(control
       ? {
         control_pk: control.control_pk,
@@ -855,6 +856,8 @@ export async function buildRefounding(
     /** Private channels to ALSO rekey (CORD-06 §3), each to its own recipients —
      *  sealed under the prior root so the blob is openable on either base fork. */
     channelRekeys?: Array<{ channel: ChannelKey; recipients: string[] }>;
+    /** Retire creator-owned invite links minted before the new epoch (CORD-06 §3). */
+    sever?: boolean;
     /** Injectable new root (tests); defaults to a fresh random key. */
     newRoot?: Uint8Array;
     /** Independent fresh control root, injectable for deterministic tests. */
@@ -980,7 +983,14 @@ export async function buildRefounding(
   const rekeyWraps: NostrEvent[] = [];
   for (
     const rumor of buildRekeyRumors(
-      { scope: { kind: "root" }, newEpoch: BigInt(newEpoch), prevEpoch: BigInt(oldEpoch), prevCommit, vac: opts.vac },
+      {
+        scope: { kind: "root" },
+        newEpoch: BigInt(newEpoch),
+        prevEpoch: BigInt(oldEpoch),
+        prevCommit,
+        vac: opts.vac,
+        sever: opts.sever,
+      },
       blobs,
     )
   ) {
@@ -1008,10 +1018,17 @@ export async function buildRefounding(
 
   // 2. Compaction: re-wrap each Control-Plane head's plaintext seal into the new
   //    epoch so members read current state without re-syncing from genesis.
-  const next = rollForward(keys, newRoot, newEpoch, opts.self, opts.channels, {
+  const rolled = rollForward(keys, newRoot, newEpoch, opts.self, opts.channels, {
     control_pk: newSigner.pk,
     control_root: bytesToHex(newControlRoot),
   }, Math.floor(Date.now() / 1000));
+  const next = opts.sever
+    ? deriveConcordKeys(
+      { ...rolled.material, last_sever_epoch: Math.max(lastSeverEpoch(material), newEpoch) },
+      opts.channels,
+      keys,
+    )
+    : rolled;
   const newControl = next.control;
   const compactionWraps: NostrEvent[] = [];
   for (const head of heads) {
@@ -1209,6 +1226,7 @@ export async function readRekey(
         base: decodeBaseWrappedKey(bytes, BigInt(entry.epoch), hexToBytes(keys.material.community_id)),
         rotator: actor,
         candidateId: entry.candidate_id ?? "held",
+        ...(entry.sever === true ? { sever: true } : {}),
         ...(entry.vac ? { vac: entry.vac } : {}),
       });
     } catch { /* Invalid restored coordinates do not affect current material. */ }
@@ -1249,7 +1267,10 @@ export async function readRekey(
       candidate.base?.control_pk ? bytesToHex(candidate.base.control_pk) : undefined,
     ]);
     const old = complete.get(id);
-    complete.set(id, old?.base?.control_root ? old : candidate);
+    complete.set(id, {
+      ...(old?.base?.control_root ? old : candidate),
+      ...(old?.sever || candidate.sever ? { sever: true } : {}),
+    });
   }
   const evidence = [...complete.values()]
     .filter((candidate) => candidate.candidateId !== "held").map((candidate): HeldRootEntry => ({
@@ -1258,6 +1279,7 @@ export async function readRekey(
       refounder: candidate.rotator,
       prev_root: keys.material.community_root,
       candidate_id: candidate.candidateId,
+      ...(candidate.sever ? { sever: true } : {}),
       ...(candidate.vac ? { vac: candidate.vac } : {}),
       ...(candidate.base!.control_pk ? { control_pk: bytesToHex(candidate.base!.control_pk) } : {}),
       ...(candidate.base!.control_root ? { control_root: bytesToHex(candidate.base!.control_root) } : {}),
@@ -1294,6 +1316,13 @@ export async function readRekey(
         : undefined,
       scoped.publishedAt,
     );
+    // CORD-06 §3: only the accepted candidate advances account policy.
+    const lastSever = Math.max(
+      lastSeverEpoch(keys.material),
+      heldNext && sameIdentity(heldNext) ? lastSeverEpoch(heldNext) : 0,
+      scoped.sever ? scoped.epoch : 0,
+    );
+    if (lastSever) material = { ...material, last_sever_epoch: lastSever };
     if (
       heldNext && sameIdentity(heldNext) && heldNext.community_root === material.community_root &&
       heldNext.control_pk === material.control_pk
@@ -1378,6 +1407,7 @@ type ScopedRekeyOutcome =
     rotator: string;
     epoch: number;
     publishedAt?: number;
+    sever?: boolean;
     diagnostics?: RekeyCandidateDiagnostic[];
     candidates?: ValidatedRekeyCandidate[];
   }
@@ -1385,6 +1415,7 @@ type ScopedRekeyOutcome =
   | { kind: "none"; diagnostics?: RekeyCandidateDiagnostic[]; candidates?: ValidatedRekeyCandidate[] };
 
 interface ValidatedRekeyCandidate {
+  sever?: boolean;
   key: Uint8Array;
   base?: BaseRekeyMaterial;
   rotator: string;
@@ -1487,6 +1518,14 @@ async function readRekeyScoped(
     }
     rotations.push({ set, signed });
   }
+  // CORD-06 §3: owner timestamp generations split blob decoding, not rotation
+  // identity. A valid mark on any authenticated generation survives retries.
+  const severed = new Set([
+    ...rotations.filter(({ set }) => set.sever).map(({ set }) => set.candidateId),
+    ...(held.retained ?? []).filter((candidate) => candidate.sever && candidate.candidateId !== "held")
+      .map((candidate) => candidate.candidateId),
+  ]);
+  for (const { set } of rotations) if (severed.has(set.candidateId)) set.sever = true;
   const withDiagnostics = <T extends object>(outcome: T): T & { diagnostics?: RekeyCandidateDiagnostic[] } => {
     const unique = [
       ...new Map(
@@ -1553,6 +1592,7 @@ async function readRekeyScoped(
         ...(base ? { base } : {}),
         rotator: set.rotator,
         candidateId: set.candidateId,
+        ...(set.sever ? { sever: true } : {}),
         ...(set.vac ? { vac: set.vac } : {}),
         ...(publishedAt !== undefined ? { publishedAt } : {}),
       });
@@ -1564,6 +1604,9 @@ async function readRekeyScoped(
   }
 
   if (decryptable.length > 0) {
+    for (const candidate of decryptable) {
+      if (rotations.some(({ set }) => set.sever && set.rotator === candidate.rotator)) candidate.sever = true;
+    }
     let winner = decryptable[0];
     for (const candidate of decryptable.slice(1)) {
       if (lowerKeyWins(winner.key, candidate.key) === candidate.key) winner = candidate;
@@ -1591,6 +1634,7 @@ async function readRekeyScoped(
       }
       // A validated full record enriches only its exact matching coordinate.
       winner = paired.find((candidate) => candidate.base!.control_root !== undefined) ?? paired[0];
+      if (paired.some((candidate) => candidate.sever)) winner = { ...winner, sever: true };
     }
     // A signer that failed to open our own blob may be hiding a lower key meant for us, so wait for it to recover. A
     // competing rotation that simply has no blob for us cannot be ours to adopt: like Armada, take the lowest root we
@@ -1601,6 +1645,7 @@ async function readRekeyScoped(
       newKey: winner.key,
       ...(winner.base ? { base: winner.base } : {}),
       rotator: winner.rotator,
+      ...(winner.sever ? { sever: true } : {}),
       epoch: targetEpoch,
       ...(winner.publishedAt !== undefined ? { publishedAt: winner.publishedAt } : {}),
       candidates: decryptable,

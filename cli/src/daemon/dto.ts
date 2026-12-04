@@ -6,7 +6,9 @@ import type {
 } from "@applesauce/concord/client";
 import type { Role } from "@applesauce/concord";
 import { permNames } from "@applesauce/concord/helpers";
+import { normalizeToPubkey } from "applesauce-core/helpers/pointers";
 import type { ChannelDto, CommunitySummary, InviteDto, MessageDto, RoleDto } from "../rpc/types.ts";
+import type { NameLookup } from "./directory.ts";
 import { communityStatus, current } from "./session.ts";
 
 /** A channel row. */
@@ -26,8 +28,19 @@ function tag(tags: string[][], name: string): string | undefined {
   return tags.find((t) => t[0] === name)?.[1];
 }
 
-/** A message row: the authenticated rumor's identity plus display content, reactions and reply parent. */
-export function messageDto(message: ConcordChannelMessage): MessageDto {
+const NOSTR_LINK = /nostr:((?:npub|nprofile)1[02-9ac-hj-np-z]+)/gi;
+
+/** The pubkeys a text mentions with NIP-27 `nostr:npub…`/`nostr:nprofile…` links, in order, without repeats. */
+export function contentMentions(content: string): string[] {
+  const pubkeys = [...content.matchAll(NOSTR_LINK)].map((m) => normalizeToPubkey(m[1].toLowerCase()));
+  return [...new Set(pubkeys.filter((pubkey): pubkey is string => !!pubkey))];
+}
+
+/**
+ * A message row: the authenticated rumor's identity plus display content, reactions, reply parent and mentions, named
+ * through `names` when given.
+ */
+export function messageDto(message: ConcordChannelMessage, names?: NameLookup): MessageDto {
   const { rumor } = message;
   const reactions = new Map<string, Set<string>>();
   for (const reaction of message.reactions ?? []) {
@@ -46,6 +59,10 @@ export function messageDto(message: ConcordChannelMessage): MessageDto {
     subject: tag(rumor.tags, "subject"),
     edited: message.edit !== undefined,
     reactions: [...reactions].map(([content, authors]) => ({ content, count: authors.size, authors: [...authors] })),
+    authorName: names?.user(rumor.pubkey),
+    mentions: contentMentions(message.content).map((pubkey) => ({ pubkey, name: names?.user(pubkey) })),
+    roles: [...new Set(rumor.tags.filter((t) => t[0] === "role" && t[1]).map((t) => t[1]))]
+      .map((id) => ({ id, name: names?.role(id) })),
   };
 }
 
@@ -63,12 +80,15 @@ export function roleDto(role: Role): RoleDto {
     position: String(role.position ?? role.rank ?? ""),
     permissions,
     deleted: role.deleted === true,
+    mentionable: "mentionable" in role ? role.mentionable : undefined,
+    color: role.color,
   };
 }
 
 /** An invite link without its link-signer secret. */
 export function inviteDto(link: ConcordInviteLink): InviteDto {
   return {
+    id: link.signerPubkey,
     token: link.token,
     communityId: link.communityId,
     url: link.url,

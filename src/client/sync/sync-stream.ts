@@ -9,6 +9,7 @@ import {
   concatWith,
   defer,
   EMPTY,
+  finalize,
   from,
   ignoreElements,
   map,
@@ -26,6 +27,7 @@ import { addWrap, createReceiveDecoder } from "./receive.ts";
 import { CooperativeBudget } from "./cooperative-budget.ts";
 import type { PlaneIngress, SyncRead, SyncRouteOutcome } from "./context.ts";
 import { MAX_PROOF_WIRE_BYTES, proofWireSize, signedWire } from "./wire-bounds.ts";
+import { startupFailure, StartupTrace } from "./startup-trace.ts";
 
 export { proofWireSize } from "./wire-bounds.ts";
 
@@ -35,6 +37,8 @@ export type StreamRouteOutcome = SyncRouteOutcome;
 /** A finite incremental read: transport, cancellation and ingress, plus its synchronous admission fence.
  *  Legacy route callbacks can ignore the third argument. */
 export interface StreamSyncContext extends SyncRead, PlaneIngress {
+  /** First actual REQ/NIP-77 subscription installed, after local replay; not EOSE or usable-state readiness. */
+  onTransportStart?: () => void;
   /** Synchronous proof fence for a verified input accepted by the bounded route queue. */
   onRouteAdmission?: (info: PlaneInfo, decoded: DecodedEvent, wrap: NostrEvent) => void;
 }
@@ -525,10 +529,13 @@ class StreamRun {
   private readonly admissions: StreamAdmissions;
   private stopped = false;
   private transportError: { cause: unknown } | undefined;
+  private readonly trace: StartupTrace;
+  private readonly relayStates = new Map<number, string>();
 
   constructor(private readonly opts: StreamRunOptions) {
     const { ctx, maxPending } = opts;
     this.ctx = ctx;
+    this.trace = new StartupTrace(ctx.logger);
     this.authors = opts.authors;
     this.planes = opts.planes;
     this.authority = opts.mode === "incoming";
@@ -548,6 +555,7 @@ class StreamRun {
 
   /** Replay local wraps, read the relays, then drain every admitted route and report the job's outcome. */
   async execute(): Promise<StreamBatch> {
+    this.trace.mark("replay", "started");
     this.ctx.signal.addEventListener("abort", this.cancel, { once: true });
     try {
       // Each replay step is awaited only when it has wraps: an empty replay keeps REQ start in the caller's turn.
@@ -558,18 +566,23 @@ class StreamRun {
       if (terminal.length) await this.replay(terminal, false);
       const local = this.localReplay(terminalAuthors);
       if (local.length) await this.replay(local, true);
+      this.trace.mark("replay", "finished", { count: terminal.length + local.length });
       if (this.ctx.signal.aborted) this.cancel();
       if (!this.stopped) {
         if (this.authority) this.notify({ type: "replay-drained" });
         await this.readRelays();
       }
     } finally {
+      this.trace.mark("drain", "started");
       this.stop();
       if (this.durableReplay) await this.durableReplay.catch(() => {});
       await this.admissions.tail;
       this.admissions.releaseYield();
       this.ctx.signal.removeEventListener("abort", this.cancel);
       this.stop$.complete();
+      this.trace.mark("drain", this.ctx.signal.aborted ? "cancelled" : "finished", {
+        count: this.result.confirmedRetained,
+      });
     }
     return this.settle();
   }
@@ -708,9 +721,13 @@ class StreamRun {
     const [query] = filters;
     const limit = query.limit ?? this.pageLimit;
     return defer(() => {
+      const ordinal = this.relays.indexOf(relay);
+      const fields = { relay: ordinal < 0 ? undefined : ordinal };
+      this.trace.mark("request", "started", fields);
       let count = 0;
       let bytes = 0;
       return requestVerifiedPage(target, filters, options).pipe(
+        finalize(() => this.trace.mark("request", "finished", fields)),
         tap((wire) => {
           const size = proofWireSize(wire, this.opts.maxBytes);
           if (++count > limit || size === undefined || (bytes += size) > this.opts.maxBytes) {
@@ -727,6 +744,7 @@ class StreamRun {
         concatWith(defer(() => from(this.admissions.tail).pipe(ignoreElements()))),
       );
     }).pipe(
+      (source) => this.dispatched(source),
       // The installed loader marks provenance after calling its store adapter.
       // Admission and the scoped route both need that observation before then.
       map((input) => {
@@ -747,9 +765,23 @@ class StreamRun {
     );
   }
 
+  private dispatched<T>(source: Observable<T>): Observable<T> {
+    return new Observable<T>((subscriber) => {
+      const subscription = source.subscribe(subscriber);
+      if (!this.transportDispatched) {
+        this.transportDispatched = true;
+        this.ctx.onTransportStart?.();
+      }
+      return subscription;
+    });
+  }
+
+  private transportDispatched = false;
+
   /** Run upstream capability-selected reconciliation until every relay settled or the job stopped. */
   private async readRelays(): Promise<void> {
     const ctx = this.ctx;
+    const onAuthRequired = ctx.signers.onAuthRequired;
     const authority = this.authority;
     const pageLimit = this.pageLimit;
     const scanned = new Map<string, number>();
@@ -758,7 +790,10 @@ class StreamRun {
       eventStore: this.guardedStore(admitted),
       liveness: authority ? ctx.pool.liveness?.find((source) => source instanceof RelayLiveness) : undefined,
       request: (relay, filters, options) => this.requestPage(scanned, relay, filters, options),
-      getSupported: (relay) => ctx.pool.relay(relay).getSupported(),
+      getSupported: (relay) =>
+        this.trace.watch("capability", () => ctx.pool.relay(relay).getSupported(), {
+          relay: this.relays.indexOf(relay),
+        }),
       sync: (relay, filter, options) =>
         defer(() => {
           const read = (filters: Filter | Filter[]) =>
@@ -838,11 +873,13 @@ class StreamRun {
                 memory.getReplaceableHistory(...args),
             }
             : memory;
-          return ctx.pool.relay(relay).sync(inventory, filter, undefined, {
-            ...options,
-            concurrency: 1,
-            batchSize: pageLimit,
-          }).pipe(
+          return this.dispatched(
+            ctx.pool.relay(relay).sync(inventory, filter, undefined, {
+              ...options,
+              concurrency: 1,
+              batchSize: pageLimit,
+            }),
+          ).pipe(
             concatWith(defer(() => from(this.admissions.tail).pipe(ignoreElements()))),
           );
         }),
@@ -856,7 +893,11 @@ class StreamRun {
       filter: { kinds: BACKFILL_KINDS, authors: this.authors },
       receiveFilter: true,
       waitForAuth: this.authors.filter((pk) => ctx.signers.get(pk) !== undefined),
-      onAuthRequired: ctx.signers.onAuthRequired,
+      // This span observes the caller's handler, not the SDK's entire AUTH gate or its ACK verdict.
+      onAuthRequired: (auth) =>
+        this.trace.watch("auth-handler", () => onAuthRequired(auth), {
+          relay: this.relays.indexOf(auth.url),
+        }),
     });
     // Attach events too: status-only use makes this loader buffer every event in pendingEvents.
     const events = events$.pipe(takeUntil(this.stop$)).subscribe({
@@ -882,6 +923,15 @@ class StreamRun {
   /** Preserve native coverage, report only clean relays to authority, and fail when all relays failed or were skipped. */
   private onStatus(status: SyncLoaderStatus, clean: Set<string>): void {
     this.result.relays = status.relays;
+    for (const relay of Object.values(status.relays)) {
+      const ordinal = this.relays.indexOf(relay.relay);
+      if (ordinal < 0 || ordinal >= 64 || this.relayStates.get(ordinal) === relay.state) continue;
+      this.relayStates.set(ordinal, relay.state);
+      this.trace.mark("relay", relay.state, {
+        relay: ordinal,
+        ...(relay.state === "error" ? { failure: startupFailure(relay.error) } : {}),
+      });
+    }
     this.progress();
     if (this.authority && !this.admissions.writeError && !this.transportError && !this.stopped) {
       for (const relay of Object.values(status.relays)) {

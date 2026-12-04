@@ -22,6 +22,7 @@ export type Vac = [string, string, string];
 
 /** The admitted shape of one Refounding: who receives the new root, who is excluded, which channels rotate with it. */
 export interface RefoundingIntent {
+  readonly sever?: boolean;
   readonly recipients: readonly string[];
   readonly excluded: ReadonlySet<string>;
   readonly requests: readonly { channelId: string; keep: readonly string[] }[];
@@ -63,10 +64,13 @@ export function sameMaterial(left: JoinMaterial, right: JoinMaterial): boolean {
 /** The pure Refounding plan of one actor: request shaping, authority checks and the prepared record (CORD-06 §3). */
 export class RefoundingPlanner {
   /** @param actor The local user who initiates every Refounding planned here. */
-  constructor(private readonly actor: string) {}
+  constructor(
+    private readonly actor: string,
+    private readonly legacyRecipients: (channel: ChannelKey) => readonly string[] = () => [],
+  ) {}
 
   /**
-   * In an `everyone` community, rotate every held private channel with the root, each to the recipients entitled to it.
+   * Rotate every held private channel with the root, each to the recipients entitled to it (CORD-06 §3).
    * Throws when a requested channel recipient is not entitled, or when the actor cannot keep a held channel.
    */
   bundleChannelRekeys(
@@ -77,7 +81,10 @@ export class RefoundingPlanner {
     const actor = this.actor;
     const requested = new Map((request.channelRekeys ?? []).map(({ channelId, keep }) => [channelId, keep]));
     const bundled = now.state.channels.flatMap((channel) => {
-      if (!channel.private || !now.keys.material.channels.some(({ id }) => id === channel.channel_id)) return [];
+      if (
+        !channel.private || channel.deleted ||
+        !now.keys.material.channels.some(({ id }) => id === channel.channel_id)
+      ) return [];
       const entitled = recipients.filter((member) => this.canReceiveChannel(now.state, channel.channel_id, member));
       if ((requested.get(channel.channel_id) ?? []).some((member) => !entitled.includes(member))) {
         throw new Error("bundled private channel rotation includes an ineligible recipient");
@@ -120,7 +127,7 @@ export class RefoundingPlanner {
       }
     }
     if (!recipients.includes(actor)) throw new Error("refounding recipients must include self");
-    return { recipients, excluded, requests };
+    return { recipients, excluded, requests, sever: request.sever === true };
   }
 
   /**
@@ -134,10 +141,11 @@ export class RefoundingPlanner {
       !refoundAuthority(current)(actor) ||
       (vac !== undefined && !vacVerifier(current, PERM.BAN)(actor, vac)) ||
       (requests.length && !channelRotationAuthority(current)(actor)) ||
-      (!!current.everyone &&
-        requests.some(({ channelId, keep }) =>
-          keep.some((member) => !recipients.includes(member) || !this.canReceiveChannel(current, channelId, member))
-        )) ||
+      (requests.some(({ channelId, keep }) =>
+        keep.some((member) =>
+          !recipients.includes(member) || !this.canReceiveChannel(current, channelId, member, false)
+        )
+      )) ||
       [...excluded].some((target) =>
         !refoundAuthority(current, PERM.BAN, target)(actor) ||
         (requests.length && !channelRotationAuthority(current, target)(actor))
@@ -194,9 +202,16 @@ export class RefoundingPlanner {
       commonRelays: [],
       warnings: [],
       protocolRelays: protocol,
+      unrekeyedMembers: requests.map(({ channelId, keep }) => ({
+        channelId,
+        members: [...state.members].filter((member) =>
+          recipients.includes(member) && !excluded.has(member) && !state.banlist.has(member) && !keep.includes(member)
+        ).sort(),
+      })).filter(({ members }) => members.length > 0),
       preparation: {
         fingerprint,
         request: JSON.stringify({
+          sever: intent.sever,
           recipients: [...recipients].sort(),
           excluded: [...excluded].sort(),
           channels: requests.map((c) => [c.channelId, [...new Set(c.keep)].sort()]).sort(),
@@ -208,9 +223,23 @@ export class RefoundingPlanner {
     };
   }
 
-  /** Whether `member` may receive `channel`'s key: the actor, the owner or a member, holding VIEW_CHANNEL there. */
-  canReceiveChannel(state: CommunityState, channel: string, member: string): boolean {
-    return (member === this.actor || member === state.material.owner || state.members.has(member)) &&
+  /**
+   * Whether `member` has evidenced channel access. Fresh plans require known membership too;
+   * revalidation of a captured recipient must survive the successor Guestbook awaiting its snapshot.
+   */
+  canReceiveChannel(state: CommunityState, channel: string, member: string, requireMember = true): boolean {
+    const admitted = !requireMember || member === this.actor || member === state.material.owner ||
+      state.members.has(member);
+    if (!state.everyone) {
+      if (state.banlist.has(member)) return false;
+      const held = state.material.channels.find(({ id }) => id === channel);
+      return member === state.material.owner ||
+        admitted &&
+          (state.roles.some((role) =>
+            !role.deleted && role.scope?.channel_id === channel && state.grants.get(member)?.includes(role.role_id)
+          ) || !!held && this.legacyRecipients(held).includes(member));
+    }
+    return admitted &&
       ((communityChannelPermissions(state, channel, member) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n;
   }
 

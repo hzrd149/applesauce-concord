@@ -11,9 +11,67 @@ import { logger } from "@/logger.ts";
 import { deferred } from "@/client/__tests__/test-utils.ts";
 import { StreamSigners } from "@/client/runtime/auth.ts";
 import { ConcordPublicationError, PublishedLocalEchoError, Publisher } from "@/client/runtime/publisher.ts";
+import { ChannelReadinessPending, ConcordChannelNotReadyError } from "@/client/channels/write-readiness.ts";
 
 const relays = ["wss://relay.example/"];
 const target = { plane: "control" } as const;
+
+for (const boundary of ["signer", "echo"] as const) {
+  it(`classifies a readiness change during ${boundary} by actual effects and never dispatches`, async () => {
+    let current = true;
+    const entered = deferred();
+    const release = deferred();
+    const f = await fixture((signer) => ({
+      route: async () => ({
+        assertCurrent: () => {
+          if (!current) throw new ChannelReadinessPending("channel", "authority");
+        },
+      }),
+      ...(boundary === "signer"
+        ? {
+          signer: {
+            getPublicKey: () => signer.getPublicKey(),
+            signEvent: async (draft) => {
+              entered.resolve();
+              await release.promise;
+              return signer.signEvent(draft);
+            },
+          },
+        }
+        : {
+          echo: async () => {
+            entered.resolve();
+            await release.promise;
+          },
+        }),
+    }));
+    const channel = { plane: "channel", channelId: f.channelId } as const;
+    const failure = f.publisher.publish(channel, {
+      kind: 9,
+      content: "must not dispatch",
+      tags: [["channel", f.channelId], ["epoch", "0"]],
+    }).catch((error: unknown) => error);
+    try {
+      await entered.promise;
+      current = false;
+      release.resolve();
+      const error = await failure;
+      if (boundary === "signer") {
+        expect(error).toBeInstanceOf(ConcordChannelNotReadyError);
+        expect(f.echoed).toEqual([]);
+      } else {
+        expect(error).toBeInstanceOf(ConcordPublicationError);
+        expect(error).toMatchObject({ dispatched: false, wrapId: f.echoed[0].id });
+        expect(error).not.toBeInstanceOf(ConcordChannelNotReadyError);
+      }
+      expect(f.sent).toEqual([]);
+    } finally {
+      release.resolve();
+      f.publisher.dispose();
+      await f.publisher.drain(Date.now() + 1000);
+    }
+  });
+}
 type Inputs = ConstructorParameters<typeof Publisher>[0];
 
 async function fixture(build: (signer: PrivateKeySigner) => Partial<Inputs> = () => ({})) {
@@ -59,6 +117,48 @@ async function drainAtDeadline(publisher: Publisher, time: FakeTime) {
 }
 
 for (const blockedAt of ["route", "signer"] as const) {
+  it(`cancels a caller blocked in ${blockedAt} without releasing underlying ownership or publishing its late result`, async () => {
+    using time = new FakeTime(1_700_000_000_000);
+    const entered = deferred();
+    const release = deferred();
+    const controller = new AbortController();
+    const f = await fixture((signer) => ({
+      maxPending: 1,
+      ...(blockedAt === "route"
+        ? {
+          route: async () => {
+            entered.resolve();
+            await release.promise;
+            return { assertCurrent: () => {} };
+          },
+        }
+        : {
+          signer: {
+            getPublicKey: () => signer.getPublicKey(),
+            signEvent: async (draft) => {
+              entered.resolve();
+              await release.promise;
+              return signer.signEvent(draft);
+            },
+          },
+        }),
+    }));
+    const failure = f.publisher.publish(target, f.draft, { signal: controller.signal }).catch((error: unknown) =>
+      error
+    );
+    await entered.promise;
+    controller.abort();
+    expect(await failure).toBe(controller.signal.reason);
+    expect(f.sent).toEqual([]);
+    expect(f.echoed).toEqual([]);
+    await expect(f.publisher.publish(target, f.draft)).rejects.toThrow("capacity exhausted");
+    expect(await drainAtDeadline(f.publisher, time)).toMatchObject({ kind: "incomplete" });
+    release.resolve();
+    expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
+    expect(f.sent).toEqual([]);
+    expect(f.echoed).toEqual([]);
+  });
+
   it(`bounds admission while a ${blockedAt} hangs; timeout does not release ownership or permit a late send`, async () => {
     using time = new FakeTime(1_700_000_000_000);
     const entered = deferred();
@@ -119,6 +219,75 @@ for (const blockedAt of ["route", "signer"] as const) {
       kind: f.draft.kind,
       content: f.draft.content,
     });
+    expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
+  });
+}
+
+it("does not sign or prepare an already aborted publication", async () => {
+  let prepared = false;
+  const f = await fixture(() => ({
+    route: async () => {
+      prepared = true;
+      return { assertCurrent: () => {} };
+    },
+  }));
+  const controller = new AbortController();
+  controller.abort();
+  await expect(f.publisher.publish(target, f.draft, { signal: controller.signal })).rejects.toBe(
+    controller.signal.reason,
+  );
+  expect(prepared).toBe(false);
+  expect(f.sent).toEqual([]);
+  expect(f.echoed).toEqual([]);
+});
+
+it("finishes Chat dispatch when cancellation races an already invoked durable echo", async () => {
+  const echoStarted = deferred();
+  const echoCommitted = deferred();
+  const controller = new AbortController();
+  const f = await fixture(() => ({
+    echo: async () => {
+      echoStarted.resolve();
+      await echoCommitted.promise;
+    },
+  }));
+  const publication = f.publisher.publish(
+    { plane: "channel", channelId: f.channelId },
+    { kind: 9, content: "durable", tags: [] },
+    { signal: controller.signal },
+  );
+  await echoStarted.promise;
+  controller.abort();
+  expect(f.sent).toEqual([]);
+  echoCommitted.resolve();
+  await expect(publication).resolves.toEqual(expect.any(String));
+  expect(f.echoed).toHaveLength(1);
+  expect(f.sent).toHaveLength(1);
+  expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
+});
+
+for (const requiredAck of [false, true]) {
+  it(`preserves ${requiredAck ? "required-ack" : "send-first"} outcomes after dispatch cancellation`, async () => {
+    const dispatched = deferred();
+    const acknowledge = deferred<PublishResponse[]>();
+    const controller = new AbortController();
+    const f = await fixture(() => ({
+      pool: {
+        publish: () => {
+          dispatched.resolve();
+          return acknowledge.promise;
+        },
+      },
+    }));
+    const publication = f.publisher.publish(target, f.draft, {
+      signal: controller.signal,
+      requiredAckStage: requiredAck ? "test" : undefined,
+    });
+    await dispatched.promise;
+    controller.abort();
+    acknowledge.resolve([{ from: relays[0], ok: true }]);
+    await expect(publication).resolves.toEqual(expect.any(String));
+    expect(f.echoed).toHaveLength(1);
     expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
   });
 }
@@ -465,3 +634,81 @@ it("sends a prepared signed artifact unchanged and shares publication capacity w
   expect(await publishing).toEqual(responses);
   expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
 });
+
+it("reports exactly the accepting relays after the local echo, including none", async () => {
+  const two = ["wss://a.example/", "wss://b.example/"];
+  const acks: { id: string; relays: readonly string[] }[] = [];
+  const order: string[] = [];
+  let answers: PublishResponse[] = [{ from: two[0], ok: true }, { from: two[1], ok: false }];
+  const f = await fixture(() => ({
+    relays: () => two,
+    pool: { publish: async (urls) => answers.filter(({ from }) => (urls as string[]).includes(from)) },
+    echo: async () => void order.push("echo"),
+    acked: async (wire, accepted) => {
+      order.push("acked");
+      acks.push({ id: wire.id, relays: accepted });
+    },
+  }));
+  await f.publisher.publish(target, f.draft);
+  answers = [{ from: two[0], ok: false }, { from: two[1], ok: false }];
+  await expect(f.publisher.publish(target, f.draft)).rejects.toThrow(ConcordPublicationError);
+  // The report settles with the publication's owned work, after the caller already has its answer.
+  expect(await f.publisher.drain(Date.now() + 1_000)).toEqual({ kind: "settled" });
+  expect(acks).toEqual([{ id: f.sent[0].wire.id, relays: [two[0]] }, { id: f.sent[2].wire.id, relays: [] }]);
+  expect(order).toEqual(["echo", "acked", "echo", "acked"]);
+});
+
+for (const required of [false, true]) {
+  it(`resolves ${required ? "required-ack" : "chat"} publication on first acceptance while retaining the slow tail`, async () => {
+    using time = new FakeTime(1_700_000_000_000);
+    const healthy = "wss://healthy.example/";
+    const silent = "wss://silent.example/";
+    const late = deferred<PublishResponse[]>();
+    const started = deferred();
+    const recorded: string[][] = [];
+    const echoCoverage: (readonly string[] | undefined)[] = [];
+    const f = await fixture(() => ({
+      maxPending: 1,
+      relays: () => [healthy, silent],
+      pool: {
+        publish: async (urls) => {
+          if ((urls as string[]).includes(silent)) {
+            started.resolve();
+            return await late.promise;
+          }
+          return [{ from: healthy, ok: true }];
+        },
+      },
+      echo: async (_, coverage) => void echoCoverage.push(coverage),
+      acked: async (_, coverage) => void recorded.push([...coverage]),
+    }));
+    let id: string | undefined;
+    const publishing = f.publisher.publish(
+      required ? target : { plane: "channel", channelId: f.channelId },
+      required ? f.draft : { kind: 9, content: "prompt", tags: [["channel", f.channelId]] },
+      required ? { requiredAckStage: "genesis-1" } : {},
+    ).then((value) => id = value);
+    try {
+      await started.promise;
+      await time.tickAsync(0);
+      expect(id).toEqual(expect.any(String));
+      expect(echoCoverage).toEqual([required ? [healthy] : undefined]);
+      expect(recorded).toEqual([[healthy]]);
+      await expect(f.publisher.publish(target, f.draft)).rejects.toThrow("capacity exhausted");
+      expect(await drainAtDeadline(f.publisher, time)).toMatchObject({ kind: "incomplete" });
+      f.publisher.dispose();
+      expect(await drainAtDeadline(f.publisher, time)).toMatchObject({ kind: "incomplete" });
+    } finally {
+      late.resolve([{ from: silent, ok: true }]);
+      await publishing;
+      expect(await f.publisher.drain(Date.now() + 100)).toEqual({ kind: "settled" });
+    }
+    expect(recorded).toEqual([[healthy], [silent]]);
+    expect(f.sent).toHaveLength(2);
+    expect(f.sent[0].wire).toBe(f.sent[1].wire);
+    for (const send of f.sent) {
+      expect(send.options?.waitForAuth).toEqual([send.wire.pubkey]);
+      expect(send.options?.onAuthRequired).toBe(f.signers.onAuthRequired);
+    }
+  });
+}

@@ -100,6 +100,27 @@ describe("ConcordClient teardown", () => {
     }
   });
 
+  it("unread$ follows local community membership and completes on disposal", async () => {
+    const { client, eventStore } = await started();
+    const snapshots: string[][] = [];
+    const subscription = client.unread$.subscribe((map) => snapshots.push([...map.keys()]));
+    try {
+      expect(snapshots.at(-1)).toEqual([]);
+      const community = await client.createNewCommunity("Unread", "", [RELAY]);
+      await settle();
+      expect(snapshots.at(-1)).toEqual([community.communityId]);
+      await client.leave(community.communityId);
+      expect(snapshots.at(-1)).toEqual([]);
+      client.dispose();
+      expect(subscription.closed).toBe(true);
+    } finally {
+      subscription.unsubscribe();
+      client.dispose();
+      await settle();
+      eventStore.dispose();
+    }
+  });
+
   it("communities$ follows the engine set in join order and each engine's state", async () => {
     const { client, eventStore } = await started();
     const emissions: CommunityState[][] = [];

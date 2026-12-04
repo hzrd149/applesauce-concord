@@ -559,6 +559,7 @@ export class RootRotation {
         if (
           outcome.kind !== "adopt" || outcome.rotator !== rotator ||
           !sameMaterialCoordinate(outcome.next.material, material) ||
+          outcome.next.material.last_sever_epoch !== material.last_sever_epoch ||
           outcome.next.material.control_root !== material.control_root || !current()
         ) {
           this.log("preflight rerank result=%s", outcome.kind);
@@ -638,17 +639,25 @@ export class RootRotation {
       }
       if (
         outcome.kind === "adopt" && (!predecessor ||
-          (outcome.epoch === initial.root_epoch && outcome.next.material.community_root < initial.community_root))
+          (outcome.epoch === initial.root_epoch && outcome.next.material.community_root < initial.community_root) ||
+          (sameMaterialCoordinate(outcome.next.material, initial) &&
+            (outcome.next.material.last_sever_epoch ?? 0) > (initial.last_sever_epoch ?? 0)))
       ) {
-        const staged = predecessor
+        const enrichment = predecessor && sameMaterialCoordinate(outcome.next.material, initial);
+        const staged = predecessor && !enrichment
           ? this.options.stageSibling(outcome.next, initial, view.state, events, ownerCorrection)
           : undefined;
         this.log("selection ready epoch=%d predecessor=%s staged=%s", outcome.epoch, predecessor, !!staged);
-        if (predecessor && !staged) continue;
-        const next = staged?.next ?? outcome.next;
+        if (predecessor && !enrichment && !staged) continue;
+        const next = enrichment
+          ? deriveConcordKeys(
+            { ...initial, last_sever_epoch: outcome.next.material.last_sever_epoch },
+            view.state.channels,
+          )
+          : staged?.next ?? outcome.next;
         this.#reportDiagnostics(diagnostics, initial);
         const key = hexToBytes(next.material.community_root);
-        if (!shouldAdoptRotation(this.#latches.get(outcome.epoch), key)) return;
+        if (!enrichment && !shouldAdoptRotation(this.#latches.get(outcome.epoch), key)) return;
         const proof = this.#proof(
           view,
           {

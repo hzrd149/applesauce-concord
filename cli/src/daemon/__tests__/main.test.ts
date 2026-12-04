@@ -19,6 +19,10 @@ Deno.test("one daemon per data directory: the second loses the lock and a stale 
   const status = await rpc.call("daemon.status", {});
   expect(status.pid).toBe(Deno.pid);
   expect(status.signer.type).toBe("none");
+  // The daemon reports the code it runs; from this checkout the commit is known.
+  const source = await rpc.call("daemon.source", {});
+  expect(source.commit).toBe(status.source?.commit);
+  expect(["current", "stale", "unknown"]).toContain(source.state);
   expect(await rpc.call("daemon.stop", {})).toEqual({ stopping: true });
   await rpc.close();
 

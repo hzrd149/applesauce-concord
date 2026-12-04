@@ -881,7 +881,7 @@ describe("ConcordEnvelopeStore", () => {
     }
   });
 
-  it("keeps a completed read settled across durable re-reads and re-admitted rows, not new or removed ones", async () => {
+  it("keeps covered evidence settled across committed changes, but not pending new rows", async () => {
     const readGate = gate();
     let parkReads = false;
     class Adapter extends MemoryEnvelopeDatabase {
@@ -922,7 +922,8 @@ describe("ConcordEnvelopeStore", () => {
       const removed = states.length;
       await partition.remove([first.wrapId]);
       expect(states.slice(removed).some((state) => state.status === "provisional" && !isSettledHydration(state)))
-        .toBe(true);
+        .toBe(false);
+      expect((await ready()).rows.some(({ wrapId }) => wrapId === first.wrapId)).toBe(false);
     } finally {
       readGate.open();
       sub.unsubscribe();
@@ -970,7 +971,7 @@ describe("ConcordEnvelopeStore", () => {
     }
   });
 
-  it("stops covering a read after a new source or a take-back judgment that may narrow held rows", async () => {
+  it("keeps exact wrap coverage through new sources and take-back judgments", async () => {
     const origin = { rootId: "root", rootEpoch: 1, controlAddress: "control" };
     const readGate = gate();
     let parkReads = false;
@@ -1018,12 +1019,12 @@ describe("ConcordEnvelopeStore", () => {
         .toBe(true);
       readGate.open();
       expect(await settledAfter(() => db.put([{ ...row, sources: [{ ...origin, branch: "b", beforeMs: 1 }] }], lease)))
-        .toBe(false);
+        .toBe(true);
       expect(
         await settledAfter(() =>
           db.transition({ mark: [{ wrapId: row.wrapId, expectedRevision: 1, projection: judged("held", 2) }] }, lease)
         ),
-      ).toBe(false);
+      ).toBe(true);
     } finally {
       readGate.open();
       sub.unsubscribe();
@@ -1083,8 +1084,9 @@ describe("ConcordEnvelopeStore", () => {
       expect(removed.rowsRevision).toBeGreaterThan(ready.rowsRevision!);
       const repaired = await firstValueFrom(views$.pipe(filter(({ hydration }) => hydration.status === "ready")));
       expect(repaired.coldPage).toBeUndefined();
-      const prior = states.at(-2)!;
-      expect(prior.rowsRevision).toBe(repaired.rowsRevision);
+      // A covered removal needs one coherent emission rather than a provisional/refill pair.
+      expect(repaired.rowsRevision).toBe(removed.rowsRevision);
+      expect(repaired.rows).toHaveLength(20);
     } finally {
       releaseRead.open();
       releaseWrite.open();

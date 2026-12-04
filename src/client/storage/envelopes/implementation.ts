@@ -1,6 +1,6 @@
 import type { Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import type { Observable } from "rxjs";
+import { map, type Observable } from "rxjs";
 import type { Backend } from "./backend.ts";
 import type {
   CommunityStorageState,
@@ -30,7 +30,7 @@ import type {
 import * as checkpoints from "./engine/checkpoints.ts";
 import * as lifecycle from "./engine/lifecycle.ts";
 import * as reads from "./engine/query.ts";
-import { type EnvelopeRetentionOptions, resolveRetentionPolicy, type RetentionPolicy } from "./engine/retention.ts";
+import { resolveRetentionPolicy, type RetentionPolicy } from "./engine/retention.ts";
 import * as retention from "./engine/retention.ts";
 import * as rows from "./engine/rows.ts";
 
@@ -57,7 +57,7 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
     retention: Partial<RetentionPolicy> = {},
   ) {
     this.retention = resolveRetentionPolicy(retention);
-    this.changes$ = backend.changes$;
+    this.changes$ = backend.changes$.pipe(map((change) => structuredClone(change)));
     this.engine = { backend, identity };
   }
 
@@ -203,47 +203,4 @@ export abstract class EnvelopeDatabaseBase implements ConcordEnvelopeDatabase {
   close(): Promise<void> {
     return this.backend.close();
   }
-}
-
-/** Options for {@link createEnvelopeDatabase}. */
-export interface CreateEnvelopeDatabaseOptions extends EnvelopeRetentionOptions {
-  /** Set when the backend loses its data on restart, as an in-memory store does. */
-  volatile?: boolean;
-}
-
-class BackendEnvelopeDatabase extends EnvelopeDatabaseBase {
-  readonly volatile?: boolean;
-
-  constructor(
-    backend: Backend,
-    identity: EnvelopeDatabaseIdentity | undefined,
-    options: CreateEnvelopeDatabaseOptions,
-  ) {
-    super(backend, identity, options.retention);
-    this.volatile = options.volatile;
-  }
-}
-
-/**
- * Build a complete envelope database on an app-supplied storage backend.
- *
- * The backend only provides serialized transactions over indexed tables (see {@link Backend} and the `Transaction`
- * contract); generations, fencing, retention, take-back and paging all run in the library on top of it. Pass the
- * account and community the handle belongs to so the store and cleanup can verify ownership.
- *
- * @example
- * ```ts
- * const envelopeDatabaseFactory = (account, community) =>
- *   Envelopes.createEnvelopeDatabase(openMyBackend(account, community), {
- *     accountPubkey: account,
- *     communityId: community,
- *   });
- * ```
- */
-export function createEnvelopeDatabase(
-  backend: Backend,
-  identity?: EnvelopeDatabaseIdentity,
-  options: CreateEnvelopeDatabaseOptions = {},
-): ConcordEnvelopeDatabase {
-  return new BackendEnvelopeDatabase(backend, identity && { ...identity }, options);
 }

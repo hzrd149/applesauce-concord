@@ -34,6 +34,38 @@ function link(): ConcordInviteLink {
 }
 
 describe("ConcordInviteManager.save", () => {
+  it("retains the immutable mint epoch through Invite List publication and reconstruction", async () => {
+    const signer = new PrivateKeySigner();
+    const pubkey = await signer.getPublicKey();
+    const store = new EventStore();
+    const options = {
+      signer,
+      eventStore: store,
+      pool: fakeRelayPool().pool,
+      relays: ["wss://fake"],
+      getCommunity: () => undefined,
+    };
+    const manager = new ConcordInviteManager(options);
+    const restored = new ConcordInviteManager(options);
+    try {
+      await manager.start(castUser(pubkey, store));
+      const minted = { ...link(), epoch: 7 };
+      await manager.record(minted);
+      expect(manager.get(minted.token)?.epoch).toBe(7);
+      const wire = manager.event$.value!;
+      const payload = JSON.parse(await signer.nip44.decrypt(pubkey, wire.event.content));
+      expect(payload.entries[0].epoch).toBe(7);
+      manager.stop();
+      await restored.start(castUser(pubkey, store));
+      await restored.unlock();
+      expect(restored.get(minted.token)?.epoch).toBe(7);
+    } finally {
+      manager.dispose();
+      restored.dispose();
+      store.dispose();
+    }
+  });
+
   it("an external unlock of the selected cast clears its earlier manager unlock failure", async () => {
     const inner = new PrivateKeySigner();
     const pubkey = await inner.getPublicKey();

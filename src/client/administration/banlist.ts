@@ -30,6 +30,7 @@ import type { EditionGuard, EditionHead } from "./edition-writer.ts";
 import { BanlistReHealError } from "./banlist-reheal.ts";
 import type { ValueStream } from "../runtime/value-stream.ts";
 import type { RefoundingResult } from "./refounding.ts";
+import { type ConcordWriteOptions, WriteOperation } from "../runtime/write-operation.ts";
 
 /** The required-acknowledgment stage label of a Banlist publication (`RequiredPublishError.stage`). */
 export const BANLIST_PUBLICATION_STAGE: string = "banlist publication";
@@ -129,10 +130,10 @@ export class BanlistHeadChangedError extends Error {
 }
 
 /** Options for `banMembers`. */
-export interface BanMembersOptions {
+export interface BanMembersOptions extends ConcordWriteOptions {
   /**
    * Also run one Refounding that excludes every target and keeps every other current member, after the ban and the role
-   * strips (CORD-04 §6). It does not rotate private channels. A stored, unfinished Refounding would resume its own
+   * strips (CORD-04 §6), rotating every held private channel (CORD-06 §3). A stored, unfinished Refounding resumes its own
    * request instead, so when that request still delivers the new root to any target (or its recipients are unknown)
    * the call rejects with {@link BanMembersError} (`refounding-pending`) before publishing anything; finish it with
    * `refound()` first. A stored Refounding that `refound()` refuses to finish (it is blocked, belongs to another epoch,
@@ -179,11 +180,18 @@ export interface BanlistWriterHost {
   /** The selected verified head of a Control entity. */
   latestEdition(eid: string): Promise<EditionHead | undefined>;
   /** Publish the next edition of an entity, waiting for a relay acknowledgment under the stage label `required`. */
-  publishEdition(vsk: number, eid: string, content: string, required: string, guard: EditionGuard): Promise<void>;
+  publishEdition(
+    vsk: number,
+    eid: string,
+    content: string,
+    required: string,
+    guard: EditionGuard,
+    options?: ConcordWriteOptions,
+  ): Promise<void>;
   /** Strip all of a member's roles (a Grant write). */
-  stripRoles(member: string): Promise<void>;
+  stripRoles(member: string, options?: ConcordWriteOptions): Promise<void>;
   /** Throw when this community cannot run a Refounding now. */
-  assertRefoundReady(): void;
+  assertRefoundReady(exclude: readonly string[]): void | Promise<void>;
   /**
    * The recipients of the stored, unfinished Refounding a new `refound()` would resume instead of the caller's request:
    * undefined when none is stored, `"unknown"` when the stored record does not name them, `"blocked"` when `refound()`
@@ -191,7 +199,10 @@ export interface BanlistWriterHost {
    */
   pendingRefoundRecipients(): Promise<readonly string[] | "unknown" | "blocked" | undefined>;
   /** Run a Refounding that keeps `keep` and excludes `exclude`. */
-  refound(options: { keep: string[]; exclude: string[] }): Promise<RefoundingResult>;
+  refound(
+    options: { keep: string[]; exclude: string[]; sever: true },
+    write?: ConcordWriteOptions,
+  ): Promise<RefoundingResult>;
 }
 
 /** Internal: the Banlist head moved while a write was being published. */
@@ -258,51 +269,67 @@ export class BanlistWriter {
    * publishes nothing.
    */
   async banMembers(members: readonly string[], options: BanMembersOptions = {}): Promise<BanMembersResult> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     if (!Array.isArray(members) || members.length === 0) throw new RangeError("banMembers needs at least one member");
     const { targets, failures: invalid } = normalizeBanTargets(members);
     const seq = ++this.seq;
-    return await this.enqueue(async (slot) => {
-      const host = this.host;
-      const context = this.context;
-      const epoch = this.epoch();
-      if (context.state.value.dissolved) throw new Error("community dissolved");
-      const failures = [...invalid, ...banTargetFailures(context.state.value, context.self, targets)];
-      if (failures.length) throw new BanMembersError(failures);
-      if (options.refound) {
-        host.assertRefoundReady();
-        // A stored Refounding resumes its own signed request (CORD-06 §3), which may still deliver the root to a target.
-        const resumed = await host.pendingRefoundRecipients();
-        if (resumed === "blocked") {
-          throw new BanMembersError(targets.map((member) => ({ member, reason: "refounding-blocked" as const })));
+    return await this.enqueue(
+      async (slot) => {
+        const host = this.host;
+        const context = this.context;
+        const epoch = this.epoch();
+        if (context.state.value.dissolved) throw new Error("community dissolved");
+        const failures = [...invalid, ...banTargetFailures(context.state.value, context.self, targets)];
+        if (failures.length) throw new BanMembersError(failures);
+        if (options.refound) {
+          // A stored Refounding resumes its own signed request (CORD-06 §3), which may still deliver the root to a target.
+          const resumed = await operation.wait(host.pendingRefoundRecipients());
+          if (resumed === "blocked") {
+            throw new BanMembersError(targets.map((member) => ({ member, reason: "refounding-blocked" as const })));
+          }
+          const exposed = resumed === undefined
+            ? []
+            : targets.filter((target) => resumed === "unknown" || resumed.includes(target));
+          if (exposed.length) {
+            throw new BanMembersError(exposed.map((member) => ({ member, reason: "refounding-pending" as const })));
+          }
+          if (resumed !== undefined) {
+            // New Banlist/Grant content would invalidate the saved compaction, even if its blobs exclude the target.
+            const changed = targets.filter((target) =>
+              !context.state.value.banlist.has(target) || !!context.state.value.grants.get(target)?.length
+            );
+            if (changed.length) {
+              throw new BanMembersError(changed.map((member) => ({ member, reason: "refounding-pending" as const })));
+            }
+          }
+          // A compatible stored operation keeps its own preparation; only fresh work needs a new channel plan.
+          if (resumed === undefined) await operation.wait(Promise.resolve(host.assertRefoundReady(targets)));
         }
-        const exposed = resumed === undefined
-          ? []
-          : targets.filter((target) => resumed === "unknown" || resumed.includes(target));
-        if (exposed.length) {
-          throw new BanMembersError(exposed.map((member) => ({ member, reason: "refounding-pending" as const })));
+        const edition = await this.commit(slot, (base) =>
+          this.planned(planBanlistWrite({
+            base,
+            owner: context.state.value.material.owner,
+            add: targets,
+            canVouch: this.vouch(),
+          })), operation);
+        // A later unban of a target, recorded at its call, outranks this ban by `seq` and is kept (D-12).
+        for (const target of targets) this.record(target, "ban", seq, edition, epoch);
+        for (const target of targets) {
+          if (context.state.value.grants.get(target)?.length) await host.stripRoles(target, operation);
         }
-      }
-      const edition = await this.commit(slot, (base) =>
-        this.planned(planBanlistWrite({
-          base,
-          owner: context.state.value.material.owner,
-          add: targets,
-          canVouch: this.vouch(),
-        })));
-      // A later unban of a target, recorded at its call, outranks this ban by `seq` and is kept (D-12).
-      for (const target of targets) this.record(target, "ban", seq, edition, epoch);
-      for (const target of targets) {
-        if (context.state.value.grants.get(target)?.length) await host.stripRoles(target);
-      }
-      if (!options.refound) return { banned: targets };
-      const keep = [...context.state.value.members].filter((member) => !targets.includes(member));
-      return { banned: targets, refounding: await host.refound({ keep, exclude: targets }) };
-    });
+        if (!options.refound) return { banned: targets };
+        const keep = [...context.state.value.members].filter((member) => !targets.includes(member));
+        return { banned: targets, refounding: await host.refound({ keep, exclude: targets, sever: true }, operation) };
+      },
+      true,
+      operation,
+    );
   }
 
   /** Ban one member: {@link banMembers} for a single target. */
-  async ban(member: string): Promise<void> {
-    await this.banMembers([member]);
+  async ban(member: string, options?: ConcordWriteOptions): Promise<void> {
+    await this.banMembers([member], options);
   }
 
   /**
@@ -315,14 +342,19 @@ export class BanlistWriter {
    * so a restart cannot revive the ban. When that republish would carry a ban this account cannot vouch for (D-19),
    * nothing is published and the call rejects with `BanlistReHealError` (`unban-not-durable`), while this session's
    * suppression of re-healing remains in place.
+   * A pre-aborted signal prevents the call; otherwise recording the invocation-time suppression commits the operation
+   * synchronously, so later cancellation cannot stop its queued publication.
    */
-  async unban(member: string): Promise<void> {
+  async unban(member: string, options?: ConcordWriteOptions): Promise<void> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     if (typeof member !== "string" || !isHexKey(member)) {
       throw new TypeError("unban needs a 64-character hex public key");
     }
     const key = member.toLowerCase();
     const seq = ++this.seq;
     // An unban intent only ever suppresses heals, so recording it first is always safe (D-12).
+    operation.commit();
     this.record(key, "unban", seq, undefined);
     await this.enqueue(async (slot) => {
       const context = this.context;
@@ -529,12 +561,13 @@ export class BanlistWriter {
   private async commit(
     slot: QueueSlot,
     planFor: (base: string[], eid: string, headHash: string | undefined) => BanlistWritePlan,
+    operation: WriteOperation = new WriteOperation(),
   ): Promise<EditionRef | undefined> {
     const host = this.host;
     const context = this.context;
     const eid = banlistLocator(hexToBytes(context.state.value.material.community_id));
     for (let attempt = 0; attempt < 2; attempt++) {
-      const head = await host.latestEdition(eid);
+      const head = await operation.wait(host.latestEdition(eid));
       // The fold carries forward entries the head's author could not act on, so plan from those too (CORD-04 §1).
       const listed = parseBanlist(head?.content ?? "[]") ?? [];
       const base = withCarriedEntries(
@@ -550,7 +583,7 @@ export class BanlistWriter {
         await host.publishEdition(VSK.BANLIST, eid, content, BANLIST_PUBLICATION_STAGE, {
           expectedHead: head?.hash ?? null,
           headChanged: () => new HeadMoved(),
-        });
+        }, operation);
       } catch (error) {
         if (error instanceof HeadMoved) continue;
         throw error;
@@ -576,7 +609,12 @@ export class BanlistWriter {
   }
 
   /** Run `task` after every earlier task, rejecting at once when the window is full unless `limited` is false. */
-  private enqueue<T>(task: (slot: QueueSlot) => Promise<T>, limited = true): Promise<T> {
+  private enqueue<T>(
+    task: (slot: QueueSlot) => Promise<T>,
+    limited = true,
+    operation: WriteOperation = new WriteOperation(),
+  ): Promise<T> {
+    operation.check();
     if (limited) this.checkWindow();
     this.queued++;
     let released = false;
@@ -589,13 +627,14 @@ export class BanlistWriter {
     };
     const run = this.tail.then(async () => {
       try {
+        operation.check();
         return await task(slot);
       } finally {
         slot.release();
       }
     });
     this.tail = run.then(() => {}, () => {});
-    return run;
+    return operation.wait(run);
   }
 
   /** Reject when the acknowledged editions in the window plus the writes already queued fill it. */

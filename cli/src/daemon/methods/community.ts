@@ -6,8 +6,9 @@ import type { CommunityInfo, MemberDto } from "../../rpc/types.ts";
 import { toNpub } from "../../signer.ts";
 import { communitySummary, roleDto } from "../dto.ts";
 import type { Handlers } from "../main.ts";
+import type { HandlerContext } from "../server.ts";
 import { resolveCommunity } from "../resolve.ts";
-import { current, type SessionAccess } from "../session.ts";
+import { current, type SessionAccess, STARTED } from "../session.ts";
 
 /** Wait for a community's phase; `live` also succeeds early on `error`/`removed` so callers see the failure. */
 export async function waitForPhase(community: ConcordCommunity, phase: string, ms: number): Promise<void> {
@@ -32,9 +33,22 @@ export async function waitForPhase(community: ConcordCommunity, phase: string, m
  * Wait until the community's authority is settled locally. Writes made while authority is still synchronizing are
  * refused by the library, which happens for a while right after a join or a daemon start.
  */
-export async function whenAuthoritative(community: ConcordCommunity, ms = 60_000): Promise<void> {
+export async function whenAuthoritative(
+  community: ConcordCommunity,
+  ctx?: Pick<HandlerContext, "progress">,
+  ms = 60_000,
+): Promise<void> {
+  // Usually settled already; only a wait that lasts gets a progress note, so warm writes stay quiet.
+  const note = setTimeout(
+    () =>
+      ctx?.progress(
+        "waiting for the community's authority to settle before writing (after a daemon start this can take 10–30 s)",
+      ),
+    1_000,
+  );
   const settled = await firstValueFrom(community.authoritative$.pipe(filter(Boolean), timeout({ first: ms })))
-    .catch(() => false);
+    .catch(() => false)
+    .finally(() => clearTimeout(note));
   if (!settled) {
     throw new CliError(
       "NOT_READY",
@@ -44,23 +58,33 @@ export async function whenAuthoritative(community: ConcordCommunity, ms = 60_000
   }
 }
 
+/** Refuse a dissolve unless `confirm` is the community's full id, typed back exactly (case aside). */
+export function checkDissolveConfirm(id: string, confirm: string): void {
+  if (confirm.trim().toLowerCase() === id.toLowerCase()) return;
+  throw new CliError(
+    "BAD_REQUEST",
+    "Dissolving is permanent; --confirm must be the community's full id",
+    `Pass --confirm ${id} (see \`concord community info\`).`,
+  );
+}
+
 /** Community membership and read handlers. */
 export function communityHandlers(session: SessionAccess): Handlers {
   return {
     "community.list": async () => {
-      const client = await session.client();
+      const client = await session.client(STARTED);
       const communities = client.communities$.value
         .map((state) => client.getCommunity(state.material.community_id))
         .filter((c) => c !== undefined);
       return await Promise.all(communities.map(communitySummary));
     },
     "community.create": async ({ name, description, relays }) => {
-      const client = await session.client();
+      const client = await session.client(STARTED);
       const community = await client.createNewCommunity(name, description ?? "", relays ?? []);
       return await communitySummary(community);
     },
     "community.join": async ({ url, waitLive, timeout: ms }) => {
-      const client = await session.client();
+      const client = await session.client(STARTED);
       let community: ConcordCommunity;
       try {
         community = await client.joinByLink(url);
@@ -71,15 +95,31 @@ export function communityHandlers(session: SessionAccess): Handlers {
       return await communitySummary(community);
     },
     "community.leave": async ({ community: ref }) => {
-      const client = await session.client();
+      const client = await session.client(STARTED);
       const community = resolveCommunity(client, ref);
       const id = community.communityId;
       await client.leave(id);
       return { left: id };
     },
+    "community.dissolve": async ({ community: ref, confirm }, ctx) => {
+      const community = resolveCommunity(await session.client(), ref);
+      const id = community.communityId;
+      checkDissolveConfirm(id, confirm);
+      await whenAuthoritative(community, ctx);
+      try {
+        await community.admin.dissolve({ signal: ctx.signal });
+      } catch (error) {
+        const message = (error as Error).message;
+        if (/only the owner/.test(message)) throw new CliError("PERMISSION", `Dissolve refused: ${message}`);
+        throw error;
+      }
+      // Members see it once their clients verify the dissolution; this copy stays readable and is not left.
+      return { dissolved: id };
+    },
     "community.info": async ({ community: ref }) => {
       const community = resolveCommunity(await session.client(), ref);
       const summary = await communitySummary(community);
+      const directory = (await session.directory()).get(community);
       const info: CommunityInfo = {
         ...summary,
         relays: await current(community.relays$, []),
@@ -87,6 +127,7 @@ export function communityHandlers(session: SessionAccess): Handlers {
         usable: await current(community.usable$, false),
         authoritative: await current(community.authoritative$, false),
         dissolved: await current(community.dissolved$, false),
+        profiles: { known: directory.profiles, members: directory.members.length },
         coverage: [...community.syncCoverage$.value.values()].map((c) => ({
           author: c.author,
           lane: c.lane,
@@ -99,6 +140,7 @@ export function communityHandlers(session: SessionAccess): Handlers {
     },
     "community.members": async ({ community: ref }) => {
       const community = resolveCommunity(await session.client(), ref);
+      const directory = await session.directory();
       const [members, grants, banned, roles] = await Promise.all([
         current(community.members$, new Set<string>()),
         current(community.grants$, new Map<string, string[]>()),
@@ -115,6 +157,7 @@ export function communityHandlers(session: SessionAccess): Handlers {
         roles: (grants.get(pubkey) ?? []).map((id) => roleNames.get(id) ?? id),
         banned: banned.has(pubkey),
         nickname: community.nickname(pubkey),
+        name: directory.name(community, pubkey),
       }));
     },
     "community.roles": async ({ community: ref }) => {
@@ -142,7 +185,7 @@ function entityName(state: CommunityState, eid: string): string {
 }
 
 /** What Control evidence is missing, from the community's verified state. */
-function controlSummary(state: CommunityState): CommunityInfo["control"] {
+export function controlSummary(state: CommunityState): CommunityInfo["control"] {
   const verification = state.controlVerification;
   return {
     incomplete: verification?.incomplete === true,

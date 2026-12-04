@@ -709,10 +709,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "PIN-05.seal-from-retained-wraps",
     verdict: "killed",
     mutation: "pin-edit-proof-never-built",
-    digest: "181f4360d79996f6e8ff7f6468bbb53f927672ca437e90795dc5b5dbf5409dc5",
+    digest: "c46b9b030229de9e330a3d5d8de5f9e0875678c2b723928a9f039be2ec6742bd",
     failing:
       "ConcordCommunity pin edit refresh after restart and in private channels > after a restart streaming sync recovers Edit proofs independently of live readiness",
-    sweptAt: "15eda3b1af708cee18dbc2737021206dcf70c1f8",
+    sweptAt: "86c3a3638bae1005d0c1e194e4288d2f444cf1bc",
   },
   {
     row: "PIN-06.over-cap-terminal",
@@ -906,9 +906,11 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "EXP-02.never-displayed",
     verdict: "killed",
     mutation: "exp-window-shows-cached-expired",
-    digest: "567b7f76be3507b8532e8de714c74cdcd19582fb1a69cb9a2e6994e4e528a772",
-    failing: "hides an expired visible message at the exact signed boundary and refills without relay input",
-    sweptAt: "221e3bc5b54637d0c9365646b7b660f00216dd71",
+    digest: "dd9d8c930a08e1d9e842cda96b112775daee9b22d578b329f620b135e17a3f30",
+    failing:
+      "community envelope expiry (CORD-08 §§2–3) > sweeps expired wraps and updates an active timeline while leaving permanent rows and other planes",
+    // Confirmed sweep of the phase-five working tree in an isolated scratch commit.
+    sweptAt: "6ac892e20d454454854ae9451f58ba041944b0b4",
   },
   {
     row: "EXP-02.never-retained",
@@ -1108,10 +1110,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "FORUM-03.create-view",
     verdict: "killed",
     mutation: "forum-create-view-validated-after-mint",
-    digest: "5deec8d8c1e69712acb16d37e928b41922f2bb7b56327692e7dd7ae9c454488d",
+    digest: "922d87f32246fd64e7f6c389845a122fe38c328d61303e49bdd7e8e625bc5643",
     failing:
       "channel view mode (FORUM-03, D-05, D-06, D-23) > createChannel rejects an unknown view before minting a key",
-    sweptAt: "774146db078cef257f574d546224c05d4af9a51f",
+    sweptAt: "8b1823ccc47384a858d4b59ea63fcd638bf05725",
   },
   {
     row: "FORUM-03.view-preserved",
@@ -1363,10 +1365,10 @@ const CONFORMANCE_VERDICTS: readonly RecordedVerdict[] = [
     row: "DEC-04.fallback-no-republish",
     verdict: "killed",
     mutation: "ban-pinner-edition-kept-after-ban",
-    digest: "9fdd2119c709fa1e37c6e70d1aaa9eba11c22b6982d76c353e521aa8792fc470",
+    digest: "1df4c12e85bcd8a803ea620dd326b7bd96c435a58e02ccd3e258fcc451c7258e",
     failing:
       "banned pinners (DEC-04, D-16) > banning a pinner who edited the Pin List falls back to the earlier list and publishes no Pin List edition (D-16)",
-    sweptAt: "bcd2dbefe0c3c7dd79682a980507db890f3ef3f6",
+    sweptAt: "8b1823ccc47384a858d4b59ea63fcd638bf05725",
   },
   {
     row: "DEC-04.writer-replaces-reverted-head",

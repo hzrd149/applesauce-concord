@@ -3,8 +3,11 @@ import type { SessionAccess } from "../session.ts";
 import { channelHandlers } from "./channel.ts";
 import { communityHandlers } from "./community.ts";
 import { inviteHandlers } from "./invite.ts";
+import { metadataHandlers } from "./metadata.ts";
 import { nicknameHandlers } from "./nickname.ts";
 import { profileHandlers } from "./profile.ts";
+import { roleHandlers } from "./roles.ts";
+import { replyHandlers } from "./reply.ts";
 import { threadHandlers } from "./thread.ts";
 import { watchHandlers } from "./watch.ts";
 
@@ -14,9 +17,12 @@ export function clientHandlers(session: SessionAccess): Handlers {
     ...communityHandlers(session),
     ...channelHandlers(session),
     ...inviteHandlers(session),
+    ...metadataHandlers(session),
     ...nicknameHandlers(session),
     ...profileHandlers(session),
+    ...roleHandlers(session),
     ...threadHandlers(session),
+    ...replyHandlers(session),
     ...watchHandlers(session),
   };
 }

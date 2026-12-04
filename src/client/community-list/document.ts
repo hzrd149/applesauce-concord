@@ -199,5 +199,6 @@ export function mergeMaterialChange(previous: CommunityListCommunity, changed: J
     current = { ...current, control_root: merged.control_root };
   }
   // CORD-02 §8: a changed snapshot takes the revision one past the copy it replaces, so it wins outright.
+  if (merged.last_sever_epoch !== undefined) current = { ...current, last_sever_epoch: merged.last_sever_epoch };
   return reviseSnapshot(previous.current, current);
 }

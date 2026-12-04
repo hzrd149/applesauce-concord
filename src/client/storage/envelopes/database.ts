@@ -125,6 +125,11 @@ export interface EnvelopeScope {
 export interface EnvelopeQuery {
   wrapIds?: readonly string[];
   rumorId?: string;
+  /**
+   * Envelopes of any of these rumors (at most 32), grouped by rumor ID in ascending order and in wrap order within
+   * each rumor; only in wrap order, and not with `rumorId`.
+   */
+  rumorIds?: readonly string[];
   wrapAddress?: string;
   author?: string;
   minMs?: number;
@@ -257,10 +262,15 @@ export interface RetentionTransition {
 
 /** A committed retention operation, or a non-mutating capacity result. */
 export type TransitionResult =
-  | { status: "applied"; evicted: readonly { partition: string; wrapId: string }[] }
+  | {
+    status: "applied";
+    evicted: readonly { partition: string; wrapId: string }[];
+    /** Final committed effects for each affected partition; absent for older wrappers. */
+    receipts?: readonly EnvelopeWriteReceipt[];
+  }
   | { status: "capacity" };
 
-/** Committed put result, captured inside the transaction without a confirmation read. */
+/** Final committed effects, captured inside the transaction without a confirmation read. */
 export interface EnvelopeWriteReceipt {
   /** Unique identity shared with this write's change notifications. */
   id: string;
@@ -272,7 +282,12 @@ export interface EnvelopeWriteReceipt {
   revision: number;
   /** Final merged rows, including unchanged duplicates. */
   rows: readonly StoredEnvelope[];
-  /** An existing row gained or narrowed a source; prior representatives may need reconciliation. */
+  /** Final absent wraps and their affected rumors, including retention evictions. */
+  removed?: readonly { wrapId: string; rumorId: string; channelId?: string }[];
+  /** False when bounded capture overflowed: reconcile instead of treating the supplied delta as exhaustive.
+   * Omitted by legacy complete put receipts. */
+  complete?: boolean;
+  /** Existing evidence or visibility may have changed; prior representatives may need reconciliation. */
   evidenceUpdated: boolean;
   /** The entire batch changed only relay observations (or was unchanged). */
   observationOnly?: true;
@@ -300,7 +315,7 @@ export interface EnvelopeChange {
   wrapAddress?: string;
   /** Identifies notifications already accounted for by the accompanying committed receipt. */
   writeId?: string;
-  /** Present on the first notification of a put; covers the entire atomic batch. */
+  /** Present on the first notification per affected partition; covers that partition's final atomic effects. */
   receipt?: EnvelopeWriteReceipt;
 }
 
@@ -352,8 +367,7 @@ export class EnvelopePageBudgetError extends Error {
 /**
  * Shared transactional contract for an account/community database.
  *
- * Implemented by the library (the built-in adapters and `createEnvelopeDatabase`); apps type against it but supply a
- * storage engine by implementing the much smaller `Backend` seam instead.
+ * Implemented by the library's built-in memory, IndexedDB and SQLite adapters; apps type against it.
  */
 export interface ConcordEnvelopeDatabase {
   readonly volatile?: boolean;

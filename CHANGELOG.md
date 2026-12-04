@@ -2,7 +2,115 @@
 
 ## Unreleased
 
+### Breaking Changes
+
+- The custom envelope storage seam is removed: `Envelopes.createEnvelopeDatabase`, `Backend`, `Transaction`,
+  `envelopeTableSchema`, `compareKey` and `ENVELOPE_SCHEMA_VERSION` are gone, so use the built-in memory, IndexedDB or
+  SQLite envelope databases.
+- The SQLite envelope database's `tablePrefix` option is removed: give each account and community its own database file,
+  whose tables now have plain names such as `envelopes` and `rumors` (files with the default prefix are renamed in place
+  on open, and files with a custom prefix are refused with an error naming it).
+
+### Changed
+
+- Small exact-ID envelope and rumor queries use bounded primary-key lookups instead of scanning unrelated stored rows.
+
+- Channel windows preserve cached reads across unrelated-channel commits and recycle unused dependency-query slots.
+
+- Covered resident and window views reuse committed matching wraps for retention updates and skip rereads for removals
+  outside their resident rows.
+
+- Channel timelines reuse bounded candidates and effect evidence across committed changes, refill missing edges, and
+  share matching subscriptions while isolating their outputs.
+
+- SQLite and IndexedDB envelope databases use a much smaller layout (SQLite stores messages in indexed columns so
+  channel, source and tag reads and scoped counts seek directly; IndexedDB drops two unused envelope indexes) and
+  migrate existing data in place on first open; run SQLite `VACUUM` once afterwards to shrink the file.
+
+- Covered envelope evidence views apply retention changes and removals without rereading storage, preserving other
+  retained wraps of the same rumor and reusing cached size and identity calculations for unchanged wraps.
+
+- Covered membership activity applies committed envelope changes without replaying its partition, keeping unaffected
+  members visible during removals and source changes.
+
+- Public and private channel admission reuses committed envelope rows for durable-input notifications, avoiding
+  redundant storage reads when complete receipts are available.
+
 ### Added
+
+- Envelope database `envelopes()` queries accept `rumorIds` to read the wraps of up to 32 rumors in one page, grouped by
+  rumor; channel windows and Control floor restoration now use it instead of one read per message.
+
+- Use `unread$` for badges, `unreadMessages$` and `unreadMentions$` for lists, and `markRead` or `markAllRead` to
+  acknowledge the local snapshot a user saw.
+
+- `ConcordClient` now reuses every signer decryption through `decryptionCache` (and in memory without one), so rekeys,
+  channel key deliveries and other protocol material are no longer sent to the user's signer again after a reload.
+
+- Refounding results report `unrekeyedMembers` per private channel so administrators can review and restore access that
+  could not be established from local evidence.
+
+- `admin.refound({ sever: true })` retires older creator-owned invite links, while links minted at the new epoch or
+  later remain usable.
+
+- Invite links expose their original community `epoch`, preserved in the encrypted Invite List and unchanged by bundle
+  refreshes.
+
+- Envelope retention transitions expose bounded final rows and removals through per-partition receipts and `changes$`,
+  allowing consumers to use committed effects without confirmation reads.
+
+- `client.restored$` signals when local memberships and their engines are available so community consumers can start
+  before relay-list reconciliation finishes.
+
+- `channel.writeReadiness$(action)` exposes reactive channel-write dependencies, with `ConcordChannelNotReadyError` for
+  transient refusals before publication effects, so chat writes can proceed without the global authority wait.
+
+- `attentionReasons` accepts a caller-verified `root` for thread ownership and mentions, with `null` suppressing
+  unverified author-tag fallback when the root cannot be resolved.
+
+- Opt-in `:startup` debug traces distinguish local replay, relay and AUTH-handler work, dependencies, durable drainage
+  and readiness milestones without event content or key material.
+
+- `community.findMessage` finds an exact message in readable local channel storage, and `community.reply` chooses its
+  channel and inline or threaded reply route while returning the published id and route.
+
+- Channel handles expose `setSync`, `resetSync` and `syncStatus$` for independent current, live and historical message
+  acquisition, with client/community `channelSync` defaults and shared foreground-aware catchup admission.
+
+- Messaging and community administration writes accept an optional `signal` to cancel preparation while preserving
+  existing return values and completing delivery after their first committed step.
+
+- `groupThreads` in `/helpers` groups projected message rows into local threads with reply counts and millisecond
+  activity ordering while preserving caller metadata.
+
+- `attentionReasons` in `/helpers` selects mention, Role, reply and participated-thread attention from original message
+  tags, current edited text and caller-supplied context without loading data or owning notification state.
+
+- `effectiveRoleMentions` in `/helpers` applies current Role notification rules using caller-supplied standing Roles,
+  author permissions and ban state.
+
+- `standingRoles(state)` in `/helpers` and `community.standingRoles$` select verified current Roles without copying
+  authority filtering into apps.
+
+- `channel.pinEntry(id)` builds a pin proof from a locally visible message or threaded reply without exposing channel
+  keys.
+
+- `ConcordMessageDraft.roles` preserves Role mentions in every draft store and sends them through `sendMessage`.
+
+- `admin.createChannel` accepts a `topic` option of at most 1024 UTF-8 bytes in the channel's first edition.
+
+- `messageWindow$` and `timelineWindow$` take a `since` option (unix seconds) that reads only messages created at or
+  after that time and stops the local store scan there, so catching up costs only what is new.
+
+- Channel writes (`sendMessage`, `replyToThread`, `react`, `editMessage`, `deleteMessage`, and the community `messaging`
+  equivalents) now resolve to the published rumor id instead of nothing, as `sendEvent` already did.
+
+- `concord watch` is now a resumable wake-up feed for agents: it survives daemon restarts without losing or repeating
+  messages, filters to what concerns you with `--for-me` (mentions, Role mentions, replies, your threads, reactions),
+  narrows by channel or thread, and can block until the next event with `--once`, `--cursor` and `--timeout`.
+
+- `concord message send`, `message edit` and `thread` posts resolve `@name`, `@npub` and hex-pubkey mentions of members
+  and `@Role` mentions from a locally indexed member directory, and read commands show authors and mentions by name.
 
 - `sendMessage` takes a `roles` option to mention Roles by id, written as role tags beside text that names each Role.
 
@@ -16,6 +124,56 @@
 
 ### Fixed
 
+- Resident and window envelope views preserve `beforeProtocol` paging boundaries when applying committed updates.
+
+- Fresh bundle and Direct Invite recovery, including upgraded saved memberships without retirement history,
+  conservatively retire creator links older than the acquired root epoch and preserve that floor through ordinary
+  refoundings.
+
+- `banMembers(..., { refound: true })` checks held private-channel rotation authority and access before publishing the
+  ban or stripping roles.
+
+- `banMembers(..., { refound: true })` always blocks older invite links from receiving fresh keys, preserving that
+  protection across retries, late evidence and restarts.
+
+- Refounding installs the initiator's confirmed private-channel successors before completing, without requiring a relay
+  echo.
+
+- `admin.refound()` also rotates held legacy private-channel keys to evidenced channel-role holders and recorded
+  explicit deliveries, excluding banned members.
+
+- Rekey helpers validate severing marks and preserve them across chunk replacements so callers can identify rotations
+  that retire older invite links.
+
+- Envelope views filtered by `hasHeldSource` withdraw unconfirmed rows while reconciling updates from receipt-less
+  storage adapters.
+
+- Membership activity reconciles rejected committed updates instead of reporting stale ready state after a storage
+  revision gap or resident-budget overflow.
+
+- Channel windows retry stale local reads with capped backoff during sustained shared-storage changes without waiting
+  for another message in that channel.
+
+- Plane publications, including channel messages and community creation recovery, proceed after the first relay accepts
+  while remaining relay sends stay owned for drainage and delivery tracking.
+
+- `client.createNewCommunity` keeps setup private until confirmed and resumes interrupted creation with its saved
+  identity and publications on the next start instead of listing an incomplete community.
+
+- `client.leave` can remove a dissolved community while retaining verified dissolution evidence to reject stale
+  invitations and rejoining after cleanup or restart.
+
+- Community startup dispatches current authority acquisition before bulk catchup without waiting for every relay, and
+  `historySync: "off"` stops new predecessor message reads after epoch transitions while admitted writes drain.
+
+- Community and private channel live subscriptions now ask relays only for new gift wraps instead of re-downloading each
+  plane's full history every time they open, which cut redundant startup traffic and relay load.
+
+- Your own channel messages, Control changes and Guestbook entries that failed to publish, or reached only some relays,
+  are now re-sent unchanged to the missing community relays (with backoff, on reconnect and after restart) instead of
+  staying local, which also stops other members seeing gaps in role and invite history.
+- Role, Grant, overwrite and kick writes no longer fail with "channel policy mutation requires settled Control evidence"
+  while only an unrelated entity (such as a member's invite registry) is waiting on missing history.
 - `admin.activateRolesV2()` now stops an in-flight migration when its source Roles, Channels, epoch or verified state
   changes.
 

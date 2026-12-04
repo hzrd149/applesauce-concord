@@ -5,7 +5,12 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import type { ISigner } from "applesauce-signers";
 import { canonicalJson } from "../../helpers/community-list.ts";
 import { buildChannelRekey, deriveConcordKeys, readRekey } from "../../helpers/keys.ts";
-import { channelRotationAuthority, refoundAuthority, vacVerifier } from "../../helpers/permissions.ts";
+import {
+  channelRotationAuthority,
+  channelRotationVac,
+  refoundAuthority,
+  vacVerifier,
+} from "../../helpers/permissions.ts";
 import {
   base64ToBytes,
   decodeWrappedKey,
@@ -35,7 +40,7 @@ export class LosingRootRecovery {
   constructor(
     private readonly options: Pick<
       RefoundingInitiatorOptions,
-      "actor" | "signer" | "rekeySigner" | "store" | "authority" | "ledger" | "hooks"
+      "actor" | "signer" | "rekeySigner" | "store" | "authority" | "ledger" | "hooks" | "legacyRecipients"
     >,
     private readonly scope: Pick<
       RefoundingScope,
@@ -230,7 +235,7 @@ export class LosingRootRecovery {
           const recipients = [...new Set([actor, ...membership])].filter((pk) => !preparation.excluded.includes(pk));
           const vac = await this.wait(authority.vacFor(actor), proof.signal);
           assertCurrent();
-          if (!vacVerifier(this.view.state, PERM.MANAGE_CHANNELS)(actor, vac)) {
+          if (!channelRotationVac(this.view.state)(actor, vac)) {
             throw new Error("losing channel recovery authority unavailable");
           }
           const plan = await this.wait(
@@ -277,7 +282,7 @@ export class LosingRootRecovery {
           const citations = repair.wraps.map((wrap) => this.planner.rekeyCitation(wrap, savedRepair.rekeyKey));
           const assertRepair = () => {
             assertCurrent();
-            if (citations.some((vac) => !vacVerifier(this.view.state, PERM.MANAGE_CHANNELS)(actor, vac))) {
+            if (citations.some((vac) => !channelRotationVac(this.view.state)(actor, vac))) {
               throw new Error("channel repair citation no longer current");
             }
           };
@@ -338,6 +343,19 @@ export class LosingRootRecovery {
       for (const child of pending.channelRepairs ?? []) {
         for (const wrap of child.wraps) hooks.ingestRepair(child.next.id, wrap);
       }
+      if (this.options.legacyRecipients && !this.view.state.everyone && pending.preparation) {
+        const request = JSON.parse(pending.preparation.request) as { channels: Array<[string, string[]]> };
+        for (const child of pending.channelRepairs ?? []) {
+          const members = request.channels.find(([id]) => id === child.next.id)?.[1];
+          if (members) {
+            await this.options.legacyRecipients.record(
+              [child.next],
+              members.filter((member) => !pending.preparation!.excluded.includes(member)),
+              assertCurrent,
+            );
+          }
+        }
+      }
       await store.archive(pending, assertCurrent);
       await revalidateWinner();
       await store.remove();
@@ -347,6 +365,7 @@ export class LosingRootRecovery {
         warnings: [],
         evidence: pending.channelRepairs?.flatMap((child) => child.evidence) ?? [],
         commonRelays: common.commonRelays,
+        unrekeyedMembers: pending.unrekeyedMembers ?? [],
       };
     } catch (error) {
       if (authenticatedWinner && !proof.signal.aborted && !(error instanceof RefoundingPublicationError)) {

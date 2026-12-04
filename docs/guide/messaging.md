@@ -61,11 +61,31 @@ combineLatest([community.channelViews$, community.categories$])
 one. Looking it up does no network work. The handle keeps its identity across renames and privacy changes, and the
 community owns its sync and disposal.
 
+### Wait for a write
+
+Subscribe to `channel.writeReadiness$(action)` to enable a composer or wait for a channel operation; `action` is `send`
+(the default), `reply` (thread replies), `react`, `edit` or `delete`. It derives readiness from verified channel
+dependencies and held keys, independently of the community-wide `authoritative$` barrier and message history.
+
+```
+channel.writeReadiness$("send").subscribe(state => renderComposerState(state))
+await firstValueFrom(channel.writeReadiness$("react").pipe(filter(state => state.ready)))
+await channel.react(message, "✅")
+```
+
+Missing dependencies produce `loading`, `authority`, `read-key` or `writer-key`; known refusal produces `denied` or
+`unavailable`. Readiness can become false again, and edit/delete still check their target-specific authorization. Every
+publication rechecks the live route after signing and immediately before sending.
+
+A top-level `ConcordChannelNotReadyError` guarantees that the attempt made no publication effect: keep the draft and
+wait before retrying within your own deadline. A `ConcordPublicationError` can follow local storage or dispatch;
+preserve its message identity rather than automatically sending a new draft.
+
 ```
 channel = community.getChannel(channelId)
 channel.metadata$.subscribe(renderHeader)     // undefined once the channel disappears
 channel.messages$.subscribe(renderMessages)   // edits, deletes, bans and expiry already applied
-await channel.sendMessage({ text: "Hello", subject: "Optional post title" })
+id = await channel.sendMessage({ text: "Hello", subject: "Optional post title" })   // the new message's rumor id
 ```
 
 What a handle offers:
@@ -79,15 +99,85 @@ What a handle offers:
   filtered out.
 - `pins$`, `getPins`, `observePins`, `pinList` and `setPins`: see [Pins](./pins).
 - `sending$`: true while a `sendMessage` call on this handle is in progress.
-- Actions: `sendMessage`, `sendEvent`, `replyToThread`, `react`, `editMessage`, `deleteMessage` and `delete`.
+- Actions: `sendMessage`, `sendEvent`, `replyToThread`, `react`, `editMessage`, `deleteMessage` and `delete`. Each write
+  resolves to the rumor id it published, so you can track the new message without searching for it.
 - Private-channel actions: `grantAccess(member)`, `rotate({ keep, exclude })` and `leave()`. These reject on a public
   channel.
 
 `community.channelViews$` emits only the metadata records, if you do not need handles.
 
+Message publication resolves after local admission and the first relay acceptance, so a silent peer does not hold the
+composer open. Remaining relay sends continue in the background and remain part of shutdown drainage.
+
+### Cancel a pending write
+
+Pass a caller's `signal` to stop a send when its composer or RPC request goes away:
+
+```
+pending = new AbortController()
+id = await channel.sendMessage({ text: "Hello", signal: pending.signal })
+// On unmount or disconnect: pending.abort()
+```
+
+`sendEvent`, replies, reactions, edits, deletes and pin replacements also accept cancellation options; positional
+methods put them last, after optional emoji arguments. The community's `messaging` methods support the same behavior.
+Cancelling preparation rejects with the signal's reason and does not stop shared synchronization. An external signer or
+upload may finish later, but its cancelled result cannot publish the message.
+
+Cancellation stops at the first durable local echo or relay dispatch, whichever comes first. After that, the write
+continues and returns its normal publication outcome, even if the caller aborts; cancellation is not message recall.
+Existing rumor-id return values are unchanged. See [admin cancellation](./admin#cancel-a-pending-action) for multi-step
+actions.
+
 `messages$` skips equivalent message lists, and `lastMessage$` skips unchanged latest messages. Selected edits still
 notify even when their text is unchanged. Treat emitted lists and rumors as immutable; observe `timeline$()` separately
 for reaction updates.
+
+### Channel sync
+
+Choose automatic message acquisition on the channel itself, independently of observing cached messages:
+
+```
+// Client/community defaults can disable eager message acquisition before startup.
+client = new ConcordClient({ signer, channelSync: { current: false, live: false, history: false } })
+channel = community.getChannel(selectedId)
+channel.setSync({ current: true, live: true, priority: "foreground" })
+channel.syncStatus$.subscribe(renderAcquisitionActivity)
+channel.resetSync() // inherit the original community defaults again
+```
+
+`setSync` merges explicit overrides; omitted fields keep their previous settings. All handles for the same channel id
+share the policy, including across privacy and epoch changes. `current` enables finite accepted-epoch catchup and
+reconnect recovery; `live` enables ongoing accepted-epoch message subscriptions; `history` enables older readable epochs
+independently of both. `historySync: "off"` caps automatic historical reads, including continuations after a transition;
+the existing explicit `retryHistory()` remains an opt-in retry. Turning every lane off leaves cached observations usable
+and does not stop required authority, access or revocation evidence.
+
+`syncStatus$` separates current and historical activity from live selection: `"opened"` means a local subscription is
+open, not that a relay is serving it. Live-only mode skips finite catchup, reports possible gaps, and does not reuse an
+old reconnect boundary for message recovery. Finite `"settled"` activity is not proof of network completeness; inspect
+the community's existing `syncCoverage$` for relay read outcomes. This is unrelated to `community.channelSync$`, which
+describes permission inheritance.
+
+### Reply without choosing a channel
+
+```
+found = await community.findMessage(fullRumorId)      // { channel, rumor }, or undefined
+sent = await community.reply(fullRumorId, { text: "Answer", signal })
+renderSent(sent.id, sent.channel, sent.thread)       // thread is absent for inline chat replies
+```
+
+These methods look up exact lowercase 64-hex ids in readable local channel storage, not recent-message windows or remote
+history; they never enable channel synchronization. Unknown targets and ambiguous matches cannot publish. Lookup returns
+the authenticated original, not an edited display body, and accepts `{ signal }` as its second argument.
+
+Ordinary chat messages and inline quotes get chat replies. Legacy roots, titled posts, forum top-level posts and
+threaded replies get thread replies; replying to a child needs its matching root locally available in the same channel.
+This convenience routing policy is separate from forum-feed filtering.
+
+Pass existing channel send fields, including `signal`, but not `replyTo`: the target id chooses the parent. Chat replies
+support the usual files, Role mentions and subject; thread replies support text and custom emoji only, and reject files,
+Role mentions or a subject rather than silently dropping them.
 
 ## Public and private channels
 
@@ -124,9 +214,19 @@ The kinds you will see:
 - Anything else sent with `sendEvent` arrives unchanged.
 
 See [Kinds](../reference/kinds) for the full list. Sort messages with `rumorMs(rumor)` rather than `created_at`, so
-messages sent in the same second keep their order. Use `channel.timelineWindow$()` for a bounded window with room for
-older pages, or `channel.findRumor(id)` to resolve an individual message. Send through the channel rather than inserting
-rows into its database.
+messages sent in the same second keep their order. Use `channel.messageWindow$()` or `channel.timelineWindow$()` for a
+bounded window: pass the previous window's `next` as `before` for older pages, or `since` (unix seconds) to read only
+what arrived after a point, such as catching up after being offline. Use `channel.findRumor(id)` to resolve an
+individual message. Send through the channel rather than inserting rows into its database.
+
+Matching live windows share bounded acquisition while keeping subscriber outputs isolated. Covered changes update the
+resident candidates and affected edit, reaction and deletion evidence; older rows are fetched only when an edge needs
+refilling. Writes to other channels preserve cached windows, and long-lived windows reuse dependency-cache space as
+messages move out of view. A full displayed page does not imply complete history.
+
+Local reads retry automatically during concurrent storage changes. When a window is `provisional`, clear its previous
+rows: the current access or display policy may have withdrawn them. A new subscriber waits for reconciliation rather
+than receiving an outdated settled snapshot.
 
 ### Edits
 
@@ -153,6 +253,27 @@ canDelete(deleter, author) =
 ```
 
 A delete only hides the message from members. The encrypted wrap stays on relays.
+
+### Group local threads
+
+Use `groupThreads` from `/helpers` on one channel's authenticated, already projected message rows:
+
+```
+threads = groupThreads(rows)
+for (thread of threads) {
+  render(thread.root, thread.replies, thread.replyCount, thread.lastActivity)
+}
+forumFeed = threads.filter(thread => getSubject(thread.root.rumor) !== undefined)
+```
+
+The helper preserves each row's display content and other metadata; edits, deletes and reactions stay with your
+projection. Legacy kind 11 and titled kind 9 posts appear without replies; an untitled message becomes a thread when a
+genuine kind 1111 reply names it. Inline quotes alone never create threads or count as replies, but quoting does not
+erase a titled post or a genuine discussion. Forum feed filtering and participation filtering stay caller-owned.
+
+Threads sort by latest activity in Unix milliseconds, then root id; replies sort oldest first, then id. Duplicate rumor
+ids retain the first row. Missing roots are omitted, and counts cover only the supplied window, not complete relay
+history. Pass rows from one community and channel, not a combined community-wide timeline.
 
 ### Reactions, replies and threads
 
@@ -204,6 +325,48 @@ naming it and passing its id:
 ```
 await channel.sendMessage({ text: "@Moderators the spam is back", roles: [moderators.role_id] })
 ```
+
+For Role notifications, use `effectiveRoleMentions` from `/helpers` with the original rumor, currently standing Roles
+and the author's server-wide permission bits plus the required `{ authorBanned: boolean }` context. It applies CORD-04
+§8's tag, exact-name and mentionability rules, and returns Role ids in tag order. To ask whether it mentions the reader,
+use `ids.some(id => myRoleIds.has(id))`.
+
+```
+ids = effectiveRoleMentions({ tags: original.tags, content: currentText },
+    standingRoles(community.state$.value), authorPermissions, { authorBanned })
+mentionsMe = ids.some(id => myRoleIds.has(id))
+```
+
+For edited messages, keep the original Role tags and use the current displayed text, never the Edit's tags. The helper
+is synchronous and computes eligibility only: an Edit does not trigger a new notification.
+
+`standingRoles(state)` from `/helpers` selects verified current Roles; do not pass raw display `roles$`. Use
+`community.standingRoles$` for a deduplicated reactive selection that also updates when verification changes. For the
+author bit this helper uses, `community.admin.hasPerm(author, PERM.MENTION_EVERYONE) ? PERM.MENTION_EVERYONE : 0n`
+checks current authority, including the owner exception; get `authorBanned` from the snapshot's `banlist`. Intersect
+with the reader's currently supported Role ids, not a stale saved grant. Do not substitute
+`standingOf(author).permissions`: its display standing can retain bits from suspended `@everyone` evidence.
+
+For Mentions or unread selection over messages your app already holds, `attentionReasons` from `/helpers` combines
+direct mentions, held Role mentions, replies to the reader and activity in threads they started or joined:
+
+```
+reasons = attentionReasons(original, currentText, {
+  me, heldRoles: myRoleIds, roles: standingRoles(state),
+  authorPermissions, authorBanned, threads: participatedThreadIds, parentAuthor,
+  root: verifiedRoot ? { author: verifiedRoot.author, text: selectedRootText } : null
+})
+```
+
+Supply the actual quoted or immediate parent author's pubkey when known; an inline quote counts as `reply`, while only a
+threaded reply counts as `thread`. Resolve and verify its `E` root to select threads the reader authored or is mentioned
+in; your app chooses the root text used for mentions. Pass `null` when the root is unavailable; omitting `root` retains
+legacy matching against the reply's unverified `P` tag. Explicitly selected `threads` work independently. Direct
+mentions use `nostr:npub…` or `nostr:nprofile…` in current text, not bare `p` tags. Optional `names` enables
+case-insensitive `@name` matching for aliases your app explicitly considers unambiguous. Results contain each reason
+once; self-authored messages and banned authors return none. This helper does no I/O and owns no read cursor or
+participation state; reasons select discussion, never authorize an operator, and edits must not trigger a new
+notification.
 
 - `replyToThread(channelId, parent, text, emojis?)`: a threaded reply to a root, message or reply, with optional custom
   emoji.
@@ -267,7 +430,7 @@ Every channel handle keeps the composer's unsent draft: `channel.draft()` for th
 ```
 draft = community.getChannel(channelId).draft()
 draft.draft$.subscribe(value => showComposer(value))      // restores the saved draft on first subscribe
-await draft.set({ text, replyTo, subject, emojis, files }) // call on every edit; attachments included
+await draft.set({ text, replyTo, subject, emojis, roles, files }) // call on every edit; attachments included
 await draft.send({ onUploadProgress })                     // sends, then clears the draft
 await draft.clear()                                        // discard
 ```
@@ -288,8 +451,9 @@ Good to know:
 
 - `send()` clears the draft only if it was not edited while sending, so text typed during an upload is kept. If the send
   fails, the draft stays.
-- Thread reply drafts send text and custom emoji through `replyToThread`; `send()` rejects attachments, reply parents
-  and subjects.
+- Channel drafts retain Role ids in `roles`; `send()` validates them against current Roles and the `@Name` text.
+- Thread reply drafts send text and custom emoji through `replyToThread`; `send()` rejects attachments, reply parents,
+  subjects and Role mentions.
 - Drafts are stored as plaintext on the device; they are encrypted only when sent.
 - Saving the same attachment again does not rewrite it, so saving on every keystroke is fine.
 
@@ -314,3 +478,27 @@ Your app still has to clean up anything it stored itself; see [Storage and media
 - [Admin](./admin): channel creation, private channel rotation and permissions.
 - [Storage and media](./storage): the uploader and persistent stores.
 - [API reference on JSR](https://jsr.io/@applesauce/concord/doc) for exact signatures.
+
+## Unread messages
+
+Subscribe to `community.unread$` for sidebar badges or `client.unread$` for badges across communities. Each channel
+summary has separate counts for messages, mentions and replies in threads you participated in. Display a capped count as
+**99+**. Coverage describes the local query: a partial result can grow and an unavailable result has no usable count
+yet. Relay history can still arrive after a local read finishes.
+
+Open `channel.unreadMessages$` for an unread list or `community.unreadMentions$` for the Mentions inbox. Both are shared
+streams of visible messages, newest first, with no caller-supplied limit. The first local result includes existing
+unread messages. Opening a list leaves every message unread.
+
+When a user reads a page, pass its boundary back. A message arriving during the read stays unread, including one with
+the same timestamp. A sidebar can acknowledge the community snapshot it displayed in one operation.
+
+```ts
+await channel.markRead(displayedPage.readBoundary); // page from channel.messageWindow$()
+await community.markAllRead(displayedSummary); // summary from community.unread$
+```
+
+Read state uses the account's configured key-value storage and stays on this device. The first local open establishes
+the community baseline. On upgrade, previously held history starts read. Apps sharing storage across browser tabs use
+Web Locks for concurrent marks. In runtimes without Web Locks, give one tab or process exclusive ownership of that
+storage.

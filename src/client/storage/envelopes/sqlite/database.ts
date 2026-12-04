@@ -4,13 +4,11 @@ import { EnvelopeDatabaseBase, type EnvelopeRetentionOptions, resolveRetentionPo
 import { SqliteEnvelopeBackend } from "./backend.ts";
 
 /** SQLite envelope database settings. */
-export interface ConcordSQLiteEnvelopeOptions extends EnvelopeRetentionOptions {
-  /** SQL table name prefix; defaults to `concord_`. */
-  tablePrefix?: string;
-}
+export type ConcordSQLiteEnvelopeOptions = EnvelopeRetentionOptions;
 
 /**
- * Provide one app-owned SQLite connection dedicated to the adapter for an account/community pair.
+ * Provide one app-owned SQLite connection dedicated to the adapter for an account/community pair, on a database file
+ * of its own: its tables have plain names (`envelopes`, `rumors`, …).
  * `execute()` must always use the same connection so SQLite can enforce transactions. Do not execute statements
  * on that connection outside the adapter while it is active. Connections and at-rest encryption are app-managed.
  * For concurrent writers outside the current JS runtime, configure a suitable busy timeout on each connection.
@@ -41,7 +39,6 @@ export class SqliteEnvelopeDatabase extends EnvelopeDatabaseBase {
       new SqliteEnvelopeBackend(
         typeof database === "function" ? database : () => database,
         scope,
-        options.tablePrefix ?? "concord_",
       ),
       scope,
       options.retention,
@@ -54,12 +51,11 @@ export function createSqliteEnvelopeDatabaseFactory(
   open: ConcordSQLiteEnvelopeConnection,
   options: ConcordSQLiteEnvelopeOptions = {},
 ): ConcordEnvelopeDatabaseFactory {
-  const { tablePrefix } = options;
   const retention = resolveRetentionPolicy(options.retention);
   return (accountPubkey, communityId) =>
     new SqliteEnvelopeDatabase(
       () => open(accountPubkey, communityId),
       { accountPubkey, communityId },
-      { tablePrefix, retention },
+      { retention },
     );
 }

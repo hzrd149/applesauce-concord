@@ -2,6 +2,7 @@
 // helpers/pin-projection.ts and ./observe.ts); this module only wires state, stores and publication. Internal: it is
 // not exported from any barrel.
 import type { Rumor } from "applesauce-core/helpers/event";
+import { WriteOperation } from "../runtime/write-operation.ts";
 import { distinctUntilChanged, filter, map, of, startWith, Subject, switchMap } from "rxjs";
 import type { Observable, Subscription } from "rxjs";
 
@@ -216,9 +217,15 @@ export class CommunityPins {
    * moves while the call is signing is never overwritten. A message listed more than once is published once, at its
    * first position, from the copy whose bundled Edit is newest; an Edit its author deleted never counts as newest
    * (D-32), and a kept copy bundling one is published without its `edit` bundle (D-31). Build `entries` from
-   * `pins(channelId, { showBanned: true })`: a default read omits banned authors' pins, and this call would drop them.
+   * `pins(channelId, { showBanned: true, showExpired: true })`: a default read hides pins this call would drop.
    */
-  async setPins(channelId: string, entries: PinEntry[]): Promise<void> {
+  async setPins(
+    channelId: string,
+    entries: PinEntry[],
+    options?: import("../runtime/write-operation.ts").ConcordWriteOptions,
+  ): Promise<void> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     if (this.host.phase.value !== "live") throw new PinListNotReadyError(channelId, "not-synced");
     if (!this.canPin()) throw new Error("PIN_MESSAGES required");
     const initial = this.host.authority.current;
@@ -227,7 +234,7 @@ export class CommunityPins {
     if (entries.some((entry) => !verifyPinEntry(entry, channelId))) throw new Error("Invalid pin proof");
     const { ids, edits } = this.pinTargets(channelId, { available: true, entries });
     const evidence = ids.length
-      ? await this.host.channels.forChannel(channelId).effects(ids, edits)
+      ? await operation.wait(this.host.channels.forChannel(channelId).effects(ids, edits))
       : { rumors: [], complete: true };
     if (!evidence.complete) throw new Error("Pin evidence lookup is incomplete");
     const view = this.host.authority.current;
@@ -274,7 +281,7 @@ export class CommunityPins {
       headChanged: () => new PinListNotReadyError(channelId, "changed"),
       // CORD-04 §1: a first head over an edition current standing rejects climbs past it rather than tying at version 1.
       chainOver: readiness.head ? undefined : rejectedChainBase(history(), eid, state),
-    });
+    }, operation);
     // The messages this call newly pinned are this client's own pins: their deletion is upkept at once (D-08). Earlier
     // own pins stay on record while the published list still carries them.
     const published = collapsed.flatMap((entry) => this.reader.verify(entry, channelId)?.rumor.id ?? []);

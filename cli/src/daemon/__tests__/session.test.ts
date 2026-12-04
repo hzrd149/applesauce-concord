@@ -1,6 +1,8 @@
 import { expect } from "@std/expect";
 import { resolvePaths } from "../../paths.ts";
-import { Session } from "../session.ts";
+import { generateKey, loadStoredSigner, saveStoredSigner } from "../../signer.ts";
+import { BehaviorSubject } from "rxjs";
+import { clientWait, Session, STARTED } from "../session.ts";
 
 Deno.test("a session without a signer reports NO_SIGNER with a hint and rejects bad keys", async () => {
   const dir = await Deno.makeTempDir();
@@ -28,6 +30,47 @@ Deno.test("a session without a signer reports NO_SIGNER with a hint and rejects 
   await Deno.remove(dir, { recursive: true });
 });
 
+Deno.test("signer changes refuse to replace a stored identity without force", async () => {
+  const dir = await Deno.makeTempDir();
+  const paths = resolvePaths(dir);
+  const key = generateKey();
+  await saveStoredSigner(paths, { type: "key", key });
+  // Not started, so nothing activates: only the guard runs.
+  const handlers = new Session(paths).handlers();
+  const refused = { code: "SIGNER_EXISTS" };
+  await expect(Promise.resolve(handlers["signer.setKey"]!({ generate: true }, ctx()))).rejects.toMatchObject(refused);
+  await expect(Promise.resolve(handlers["signer.connect"]!({ uri: "bunker://x" }, ctx()))).rejects.toMatchObject(
+    refused,
+  );
+  await expect(Promise.resolve(handlers["signer.nostrconnect"]!({ relays: ["wss://r"] }, ctx()))).rejects
+    .toMatchObject(refused);
+  await expect(Promise.resolve(handlers["signer.logout"]!({}, ctx()))).rejects.toMatchObject(refused);
+  expect(await loadStoredSigner(paths)).toEqual({ type: "key", key });
+  await Deno.remove(dir, { recursive: true });
+});
+
 function ctx() {
-  return { emit: () => {}, signal: new AbortController().signal };
+  return { emit: () => {}, warn: () => {}, progress: () => {}, signal: new AbortController().signal };
 }
+
+Deno.test("clientWait serves community commands once restored, and membership commands only once started", async () => {
+  const restored$ = new BehaviorSubject(false);
+  let finish!: () => void;
+  const started = new Promise<void>((resolve) => finish = resolve);
+  const order: string[] = [];
+  const community = clientWait(restored$, started).then(() => order.push("community"));
+  const membership = clientWait(restored$, started, STARTED).then(() => order.push("membership"));
+  restored$.next(true);
+  await community;
+  expect(order).toEqual(["community"]);
+  finish();
+  await membership;
+  expect(order).toEqual(["community", "membership"]);
+});
+
+Deno.test("clientWait rejects with a failed start instead of waiting for a restore that never comes", async () => {
+  const started = Promise.reject(new Error("signer refused"));
+  started.catch(() => {});
+  const error = await clientWait(new BehaviorSubject(false), started).catch((e: Error) => e.message);
+  expect(error).toBe("signer refused");
+});

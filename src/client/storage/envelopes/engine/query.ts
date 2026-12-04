@@ -4,7 +4,19 @@
  */
 import type { Rumor } from "applesauce-core/helpers/event";
 import type { Filter } from "applesauce-core/helpers/filter";
-import { compareKey, type EnvelopeRow, type Key, type Transaction } from "../backend.ts";
+import {
+  compareKey,
+  type EnvelopeRange,
+  type EnvelopeRow,
+  type Key,
+  type RangeEntry,
+  type Rows,
+  type RumorRange,
+  type RumorRow,
+  type Transaction,
+} from "../backend.ts";
+import { envelopeInRange, envelopeKey, rumorInRange, rumorKeys, rumorScope } from "../derive.ts";
+import { inScope } from "../indexed.ts";
 import {
   type EnvelopeFilters,
   type EnvelopeGroup,
@@ -35,7 +47,34 @@ import {
   valueBytes,
 } from "../query.ts";
 import { checked, type EngineContext } from "./lifecycle.ts";
-import { hasScopedRumor } from "./rows.ts";
+
+// Keep the sorting prepass small even when many OR branches each contain a valid bounded ID list.
+const MAX_EXACT_IDS = 32;
+
+/**
+ * Sort only coordinates, not payloads. The transaction pins both passes; collect still enforces page byte/row
+ * budgets on the reread. At most 32 primary reads precede the first yield, independent of partition size.
+ */
+async function* exactRows<K extends "rumors" | "envelopes">(
+  tx: Transaction,
+  table: K,
+  partition: string,
+  ids: Iterable<string>,
+  select: (row: Rows[K]) => Key | undefined,
+  after?: Key,
+): AsyncGenerator<{ key: Key; row: Rows[K] }> {
+  const entries: { id: string; key: Key }[] = [];
+  for (const id of ids) {
+    const row = await tx.get(table, [partition, id]);
+    const key = row && select(row);
+    if (key && (!after || compareKey(key, after) > 0)) entries.push({ id, key });
+  }
+  entries.sort((a, b) => compareKey(a.key, b.key));
+  for (const { id, key } of entries) {
+    const row = await tx.get(table, [partition, id]);
+    if (row) yield { key, row };
+  }
+}
 
 /** A seek is safe only if the tag pair is necessary in every active OR branch. */
 function commonTagSeek(filters: ReturnType<typeof filterList>): [string, string] | undefined {
@@ -100,7 +139,7 @@ export function has(
   });
 }
 
-/** Project outer wrap coordinates using the existing author/time indexes and strict revision-pinned pages. */
+/** Project outer wrap coordinates in wrap order, with strict revision-pinned pages. */
 export function inventory(
   ctx: EngineContext,
   filter: Filter,
@@ -119,20 +158,16 @@ export function inventory(
     if (!Array.isArray(counts) || counts.length !== 1 || !Number.isSafeInteger(counts[0]) || counts[0] < 0) {
       throw new TypeError("Invalid inventory cursor");
     }
-    const prefix: Key = [scope.partition];
-    const singleAuthor = filter.authors?.length === 1;
-    if (singleAuthor) prefix.push(filter.authors![0]);
-    const lower = filter.until !== undefined ? [...prefix, -filter.until] : undefined;
-    const after = lower && (!start || compareKey(start.key, lower) < 0) ? lower : start?.key;
-    async function* scan() {
-      for await (const entry of tx.scan("envelopes", singleAuthor ? "address" : "order", prefix, after)) {
-        if (filter.since !== undefined && entry.row.value.wrapCreatedAt < filter.since) break;
-        yield entry;
-      }
-    }
+    const range: EnvelopeRange = {
+      partition: scope.partition,
+      order: "wrap",
+      ...(filter.authors?.length === 1 ? { wrapAddress: filter.authors[0] } : {}),
+      ...(filter.since === undefined ? {} : { since: filter.since }),
+      ...(filter.until === undefined ? {} : { until: filter.until }),
+    };
     // Use strict revision-pinned pages: a changed partition must restart its inventory.
     return collect(
-      scan(),
+      tx.envelopeRange(range, start?.key),
       ({ value }) => {
         if (!matchesScope(value, scope) || !matchesRumor(filter, value.wrap)) return;
         if (counts[0] >= (filter.limit ?? Infinity)) return;
@@ -149,7 +184,7 @@ export function inventory(
   });
 }
 
-/** Page exact envelope evidence in wrap order unless an indexed sweep order is selected. */
+/** Page exact envelope evidence in wrap order unless an insertion or expiry order is selected. */
 export function envelopes(
   ctx: EngineContext,
   query: EnvelopeQuery,
@@ -157,9 +192,12 @@ export function envelopes(
   page: Page,
 ): Promise<PageResult<StoredEnvelope>> {
   if (query.wrapIds) checkIds(query.wrapIds);
+  const rumorIds = query.rumorIds && [...new Set(query.rumorIds)].sort();
+  if (rumorIds && (rumorIds.length > MAX_EXACT_IDS || query.rumorId !== undefined)) {
+    return Promise.reject(new RangeError("Expected at most 32 rumor IDs and no single rumorId"));
+  }
   const afterRevision = query.addedAfterRevision;
   const throughRevision = query.addedThroughRevision;
-  const expiresBy = query.expiresBy;
   const byExpiry = query.order === "expiry";
   for (const revision of [afterRevision, throughRevision]) {
     if (
@@ -170,79 +208,90 @@ export function envelopes(
     }
   }
   const byInsertion = !byExpiry && (afterRevision !== undefined || throughRevision !== undefined);
+  if (rumorIds && (byExpiry || byInsertion)) {
+    return Promise.reject(new TypeError("Rumor ID batches are read only in wrap order"));
+  }
+  const order = byExpiry ? "expiry" : byInsertion ? "added" : "wrap";
   const ids = query.wrapIds && new Set(query.wrapIds);
   const acceptedSources = scope.sources && [...new Set(scope.sources.map(sourceKey))].sort();
   const acceptedKeys = acceptedSources && new Set(acceptedSources);
   const exactWrap = !byInsertion && ids && ids.size <= 1;
-  const indexedUnion = !exactWrap && !!acceptedSources && !byExpiry && !byInsertion && query.rumorId === undefined;
+  const indexedUnion = !exactWrap && !!acceptedSources && !byExpiry && !byInsertion && query.rumorId === undefined &&
+    !rumorIds;
   const name = binding("envelopes", ctx.identity, scope, query);
   return ctx.backend.run(false, async (tx) => {
     const state = await checked(tx, scope);
     const revision = state?.revision ?? 0;
     const start = pageStart(page, name, revision);
     if (!state) return { rows: [], revision };
-    const p = scope.partition;
-    const [index, prefix]: [string, Key] = byExpiry
-      ? ["expiry", [p]]
-      : byInsertion
-      ? scope.channelId === undefined ? ["added", [p]] : ["addedChannel", [p, scope.channelId]]
-      : query.rumorId !== undefined
-      ? ["relation", [p, query.rumorId]]
-      : query.wrapAddress !== undefined
-      ? ["address", [p, query.wrapAddress]]
-      : scope.hasHeldSource !== undefined
-      ? scope.channelId === undefined
-        ? ["heldSourceOrder", [p, Number(scope.hasHeldSource)]]
-        : ["heldSourceChannelOrder", [p, Number(scope.hasHeldSource), scope.channelId]]
-      : scope.channelId !== undefined && scope.disposition !== undefined
-      ? query.author === undefined
-        ? ["channel", [p, scope.channelId, scope.disposition]]
-        : ["author", [p, scope.channelId, scope.disposition, query.author]]
-      : scope.source !== undefined
-      ? ["sources", [p, sourceKey(scope.source)]]
-      : scope.planeType !== undefined && scope.channelId !== undefined && scope.epoch !== undefined
-      ? ["plane", [p, scope.planeType, scope.channelId, scope.epoch]]
-      : scope.disposition !== undefined
-      ? ["disposition", [p, scope.disposition]]
-      : scope.channelId !== undefined
-      ? ["channelOrder", [p, scope.channelId]]
-      : scope.planeType !== undefined
-      ? ["planeOrder", [p, scope.planeType]]
-      : ["order", [p]];
-    async function* exact(): AsyncGenerator<{ key: Key; row: EnvelopeRow }> {
-      if (ids?.size !== 1) return;
-      const row = await tx.get("envelopes", [p, ids.values().next().value!]);
-      const key = row && (byExpiry ? row.expiry : row.order);
-      if (row && key && (!start || compareKey(key, start.key) > 0)) yield { key, row };
-    }
     const baseline = start?.revision ?? revision;
     const upper = Math.min(throughRevision ?? baseline, baseline);
-    async function* scanned(): AsyncGenerator<{ key: Key; row: EnvelopeRow }> {
-      if (indexedUnion && acceptedSources) {
-        // One indexed cursor prefix at a time, in source-key order; emit duplicate wraps only under their
-        // first matching source. The continuation includes that source prefix and cannot cross scopes.
-        for (const key of acceptedSources) {
-          if (start && compareKey([key], [start.key[1]!]) < 0) continue;
-          const after = start?.key[1] === key ? start.key : undefined;
-          yield* tx.scan("envelopes", "sources", [p, key], after);
+    const range: EnvelopeRange = {
+      partition: scope.partition,
+      order,
+      ...(scope.channelId === undefined ? {} : { channelId: scope.channelId }),
+      ...(scope.disposition === undefined ? {} : { disposition: scope.disposition }),
+      ...(scope.planeType === undefined ? {} : { planeType: scope.planeType }),
+      ...(scope.epoch === undefined ? {} : { epoch: scope.epoch }),
+      ...(scope.hasHeldSource === undefined ? {} : { held: scope.hasHeldSource }),
+      ...(scope.source === undefined ? {} : { source: sourceKey(scope.source) }),
+      ...(query.author === undefined ? {} : { author: query.author }),
+      ...(query.rumorId === undefined ? {} : { rumorId: query.rumorId }),
+      ...(query.wrapAddress === undefined ? {} : { wrapAddress: query.wrapAddress }),
+      ...(byInsertion ? { addedThrough: upper } : {}),
+      ...(byInsertion && afterRevision !== undefined ? { addedAfter: afterRevision } : {}),
+      ...(byExpiry && query.expiresBy !== undefined ? { expiresBy: query.expiresBy } : {}),
+    };
+    async function* exact(): AsyncGenerator<RangeEntry<EnvelopeRow>> {
+      if (ids?.size !== 1) return;
+      const row = await tx.get("envelopes", [scope.partition, ids.values().next().value!]);
+      const key = row && envelopeKey(row, order);
+      if (row && key && (!start || compareKey(key, start.key) > 0)) yield { key, row };
+    }
+    async function* walked(): AsyncGenerator<RangeEntry<EnvelopeRow>> {
+      if (rumorIds && !(ids && ids.size <= MAX_EXACT_IDS)) {
+        // One rumor range at a time, in rumor-ID order; the continuation leads with the rumor ID.
+        for (const rumorId of rumorIds) {
+          if (start && compareKey([rumorId], [start.key[0]!]) < 0) continue;
+          const after = start?.key[0] === rumorId ? start.key.slice(1) : undefined;
+          for await (const entry of tx.envelopeRange({ ...range, rumorId }, after)) {
+            yield { ...entry, key: [rumorId, ...entry.key] };
+          }
         }
         return;
       }
-      const after = start?.key ??
-        (byInsertion && afterRevision !== undefined ? [...prefix, afterRevision + 1] : undefined);
-      for await (const candidate of tx.scan("envelopes", index, prefix, after)) {
-        if (byInsertion && candidate.row.addedRevision > upper) break;
-        if (byExpiry && expiresBy !== undefined && (candidate.key[1] as number) > expiresBy) break;
-        yield candidate;
+      if (ids && ids.size <= MAX_EXACT_IDS && !indexedUnion && !byInsertion) {
+        yield* exactRows(
+          tx,
+          "envelopes",
+          scope.partition,
+          ids,
+          (row) => envelopeInRange(row, range) ? envelopeKey(row, order) : undefined,
+          start?.key,
+        );
+        return;
       }
+      if (indexedUnion && acceptedSources) {
+        // One source at a time, in source-key order; emit duplicate wraps only under their first matching source.
+        // The continuation leads with that source and cannot cross scopes.
+        for (const source of acceptedSources) {
+          if (start && compareKey([source], [start.key[0]!]) < 0) continue;
+          const after = start?.key[0] === source ? start.key.slice(1) : undefined;
+          for await (const { key, row } of tx.envelopeRange({ ...range, source }, after)) {
+            yield { key: [source, ...key], row };
+          }
+        }
+        return;
+      }
+      yield* tx.envelopeRange(range, start?.key);
     }
     const result = await collect(
-      exactWrap ? exact() : scanned(),
+      exactWrap ? exact() : walked(),
       ({ value, addedRevision }, key) =>
         addedRevision <= upper && (afterRevision === undefined || addedRevision > afterRevision) &&
           (!indexedUnion || !value.sources.some((source) => {
             const other = sourceKey(source);
-            return acceptedKeys!.has(other) && other < (key[1] as string);
+            return acceptedKeys!.has(other) && other < (key[0] as string);
           })) &&
           matchesScope(value, scope) &&
           matchesEnvelope(value, query, ids)
@@ -263,50 +312,44 @@ async function* matchingRumors(
   scope: EnvelopeScope,
   filters: ReturnType<typeof filterList>,
   after?: Key,
-) {
+): AsyncGenerator<RangeEntry<RumorRow>> {
   const active = filters.filter((filter) => filter.limit !== 0 && !filter.search);
   if (!active.length) return;
   const p = scope.partition;
   const only = active.length === 1 ? active[0] : undefined;
-  const chosen = commonTagSeek(active);
-  const protocol = scope.order === "protocol";
-  const boundary = protocolBoundary(scope);
-  const [index, prefix]: [string, Key] = chosen
-    ? [protocol ? "chronologicalTags" : "tags", [p, ...chosen]]
-    : protocol
-    ? ["chronological", [p]]
-    : only?.authors?.length === 1
-    ? ["author", [p, only.authors[0]]]
-    : only?.kinds?.length === 1
-    ? ["kind", [p, only.kinds[0]]]
-    : ["order", [p]];
-  if (filters.length && filters.every((filter) => filter.ids)) {
-    const ids = [...new Set(filters.flatMap((filter) => filter.ids!))];
-    if (!ids.length) return;
-    if (ids.length === 1) {
-      const row = await tx.get("rumors", [p, ids[0]]);
-      if (!row) return;
-      const key = protocol ? row.chronological : row.order;
-      if (
-        (!after || compareKey(key, after) > 0) &&
-        (!boundary || compareKey(key, [p, ...boundary]) > 0)
-      ) yield { key, row };
-      return;
-    }
-  }
   const until = filters.every((filter) => filter.until !== undefined)
     ? Math.max(...filters.map((filter) => filter.until!))
     : undefined;
   const since = filters.every((filter) => filter.since !== undefined)
     ? Math.min(...filters.map((filter) => filter.since!))
     : undefined;
-  const bounded = !protocol;
-  const lower = boundary ? [...prefix, ...boundary] : bounded && until !== undefined ? [...prefix, -until] : undefined;
-  const start = lower && (!after || compareKey(after, lower) < 0) ? lower : after;
-  for await (const entry of tx.scan("rumors", index, prefix, start)) {
-    if (bounded && since !== undefined && entry.row.value.created_at < since) break;
-    yield entry;
+  const boundary = protocolBoundary(scope);
+  const tag = commonTagSeek(active);
+  const range: RumorRange = {
+    partition: p,
+    order: scope.order === "protocol" ? "protocol" : "nip01",
+    ...(tag ? { tag } : {}),
+    ...(only?.authors?.length === 1 ? { author: only.authors[0] } : {}),
+    ...(only?.kinds?.length === 1 ? { kind: only.kinds[0] } : {}),
+    ...(since === undefined ? {} : { since }),
+    ...(until === undefined ? {} : { until }),
+    ...(boundary ? { beforeProtocol: boundary } : {}),
+  };
+  const joined = rumorScope(scope);
+  if (filters.length && filters.every((filter) => filter.ids)) {
+    const ids = [...new Set(filters.flatMap((filter) => filter.ids!))];
+    if (!ids.length || ids.length > MAX_EXACT_IDS) {
+      if (!ids.length) return;
+    } else {
+      const select = (row: RumorRow) => rumorInRange(row, range) ? rumorKeys(row, range.order)[0] : undefined;
+      for await (const entry of exactRows(tx, "rumors", p, ids, select, after)) {
+        const { match, cost } = await inScope(tx, p, entry.row!.id, joined);
+        yield match ? { ...entry, cost } : { key: entry.key, cost };
+      }
+      return;
+    }
   }
+  yield* tx.rumorRange(joined ? { ...range, scope: joined } : range, after);
 }
 
 /** Read deduplicated rumors in NIP-01 order, or the requested CORD millisecond order. */
@@ -330,12 +373,12 @@ export function rumors(
     }
     return await collect(
       matchingRumors(tx, scope, list, start?.key),
-      async ({ value, addedRevision }) => {
+      ({ value, addedRevision }) => {
         if (addedRevision > (start?.revision ?? revision)) return;
         const matched = list.map((filter, index) =>
           counts[index] < (filter.limit ?? Infinity) && matchesRumor(filter, value)
         );
-        if (!matched.includes(true) || !await hasScopedRumor(tx, scope, value.id)) return;
+        if (!matched.includes(true)) return;
         for (let index = 0; index < matched.length; index++) if (matched[index]) counts[index]++;
         return value;
       },
@@ -354,30 +397,27 @@ export async function count(ctx: EngineContext, filters: EnvelopeFilters, scope:
   const list = filterList(filters);
   protocolBoundary(scope);
   const filter = list.length === 1 ? list[0] : undefined;
-  if (
-    filter && !scope.source && !scope.sources && scope.planeType === undefined && scope.channelId === undefined &&
-    scope.epoch === undefined && scope.disposition === undefined && scope.hasHeldSource === undefined &&
-    scope.beforeProtocol === undefined
-  ) {
-    const p = scope.partition;
+  if (filter && scope.beforeProtocol === undefined) {
     const restrictions = Object.entries(filter).filter(([key, value]) => key !== "limit" && value !== undefined);
-    let selector: [string, Key] | undefined;
-    if (!restrictions.length) selector = ["", [p]];
+    let range: RumorRange | undefined;
+    // Adapters that cannot join the scope in a native count decline it, and the count pages instead.
+    const joined = rumorScope(scope);
+    const base = { partition: scope.partition, order: "nip01" as const, ...(joined ? { scope: joined } : {}) };
+    if (!restrictions.length) range = base;
     else if (restrictions.length === 1) {
       const [key, values] = restrictions[0];
       if (Array.isArray(values) && values.length === 1) {
-        if (key === "authors" && typeof values[0] === "string") selector = ["author", [p, values[0]]];
-        else if (key === "kinds" && typeof values[0] === "number") selector = ["kind", [p, values[0]]];
+        if (key === "authors" && typeof values[0] === "string") range = { ...base, author: values[0] };
+        else if (key === "kinds" && typeof values[0] === "number") range = { ...base, kind: values[0] };
         else if ((key.startsWith("#") || key.startsWith("&")) && key.length > 1 && typeof values[0] === "string") {
-          selector = ["tags", [p, key.slice(1), values[0]]];
+          range = { ...base, tag: [key.slice(1), values[0]] };
         }
       }
     }
-    if (selector) {
-      const [index, prefix] = selector;
+    if (range) {
       const fast = await ctx.backend.run(false, async (tx) => {
         if (!await checked(tx, scope)) return 0;
-        return await tx.count?.("rumors", index, prefix);
+        return await tx.countRumors(range);
       });
       if (fast !== undefined) return Math.min(fast, filter.limit ?? Infinity);
     }
@@ -407,8 +447,12 @@ export function latest(
     const revision = state?.revision ?? 0;
     const start = pageStart(page, query, revision);
     if (!state) return { rows: [], revision };
-    const author = group === "author";
-    const prefix = author ? [scope.partition] : [scope.partition, group.slice(1)];
+    const joined = rumorScope(scope);
+    const range: RumorRange = {
+      partition: scope.partition,
+      ...(group === "author" ? { order: "author" as const } : { order: "tag" as const, groupTag: group.slice(1) }),
+      ...(joined ? { scope: joined } : {}),
+    };
     const tracker = { winner: (start?.state as { winner?: string } | undefined)?.winner };
     const rows: LatestRumor[] = [];
     let steps = 0;
@@ -416,24 +460,25 @@ export function latest(
     let last = start?.key;
     const max = page.maxBytes ?? MAX_VALUE_BYTES;
     const baseline = start?.revision ?? revision;
-    for await (const { key, row } of tx.scan("rumors", author ? "author" : "tags", prefix, start?.key)) {
-      const size = valueBytes(row);
-      if (bytes + size > max) {
-        if (!steps) throw new EnvelopePageBudgetError();
-        return { rows, revision, cursor: cursor(query, baseline, last!, tracker), changed: baseline !== revision };
+    for await (const { key, row, cost } of tx.rumorRange(range, start?.key)) {
+      if (row) {
+        const size = valueBytes(row);
+        if (bytes + size > max) {
+          if (!steps) throw new EnvelopePageBudgetError();
+          return { rows, revision, cursor: cursor(query, baseline, last!, tracker), changed: baseline !== revision };
+        }
+        bytes += size;
+        const value = key[0] as string;
+        if (
+          row.addedRevision <= baseline && tracker.winner !== value &&
+          list.some((filter) => matchesRumor(filter, row.value))
+        ) {
+          rows.push({ group: value, rumor: row.value });
+          tracker.winner = value;
+        }
       }
-      bytes += size;
       last = key;
-      const value = key[prefix.length] as string;
-      if (
-        row.addedRevision <= baseline && tracker.winner !== value && list.some((filter) =>
-          matchesRumor(filter, row.value)
-        ) &&
-        await hasScopedRumor(tx, scope, row.id)
-      ) {
-        rows.push({ group: value, rumor: row.value });
-        tracker.winner = value;
-      }
+      steps += cost ?? 0;
       if (++steps >= SCAN_BUDGET || rows.length >= page.limit || bytes >= max) {
         return { rows, revision, cursor: cursor(query, baseline, key, tracker), changed: baseline !== revision };
       }
@@ -462,33 +507,33 @@ export function held(
     let bytes = 0;
     const max = page.maxBytes ?? MAX_VALUE_BYTES;
     const baseline = start?.revision ?? revision;
-    for await (
-      const { key, row } of tx.scan(
-        "envelopes",
-        "held",
-        scope.channelId === undefined ? [scope.partition] : [scope.partition, scope.channelId],
-        last,
-      )
-    ) {
-      const size = valueBytes(row);
-      if (bytes + size > max) {
-        if (!steps) throw new EnvelopePageBudgetError();
-        return { rows, revision, cursor: cursor(query, baseline, last!, group), changed: baseline !== revision };
-      }
-      bytes += size;
-      const { value, addedRevision } = row;
-      if (addedRevision <= baseline && matchesScope(value, scope)) {
-        const channelId = value.plane.channelId!;
-        const author = byAuthor ? value.author : undefined;
-        if (!group || group.channelId !== channelId || group.author !== author) {
-          if (group) rows.push(group);
-          if (rows.length >= page.limit) {
-            return { rows, revision, cursor: cursor(query, baseline, last!), changed: baseline !== revision };
-          }
-          group = { channelId, author, count: 0, bytes: 0 };
+    const range: EnvelopeRange = {
+      partition: scope.partition,
+      order: "held",
+      ...(scope.channelId === undefined ? {} : { channelId: scope.channelId }),
+    };
+    for await (const { key, row } of tx.envelopeRange(range, last)) {
+      if (row) {
+        const size = valueBytes(row);
+        if (bytes + size > max) {
+          if (!steps) throw new EnvelopePageBudgetError();
+          return { rows, revision, cursor: cursor(query, baseline, last!, group), changed: baseline !== revision };
         }
-        group.count++;
-        group.bytes += value.size;
+        bytes += size;
+        const { value, addedRevision } = row;
+        if (addedRevision <= baseline && matchesScope(value, scope)) {
+          const channelId = value.plane.channelId!;
+          const author = byAuthor ? value.author : undefined;
+          if (!group || group.channelId !== channelId || group.author !== author) {
+            if (group) rows.push(group);
+            if (rows.length >= page.limit) {
+              return { rows, revision, cursor: cursor(query, baseline, last!), changed: baseline !== revision };
+            }
+            group = { channelId, author, count: 0, bytes: 0 };
+          }
+          group.count++;
+          group.bytes += value.size;
+        }
       }
       last = key;
       if (++steps >= SCAN_BUDGET || bytes >= max) {

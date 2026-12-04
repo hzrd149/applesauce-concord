@@ -112,12 +112,12 @@ for (const [name, open] of Object.entries(adapters)) {
         const peer = await a.openPartition("channel:a");
         const tiny = fixture(peer.partition, 1, { channel: "a", size: 512, ms: 100 });
         const large = fixture(peer.partition, 2, { channel: "a", size: 4 * MiB - 512, ms: 10_000 });
-        expect(await admit(peer, [tiny, large])).toEqual({ status: "applied", evicted: [] });
+        expect(await admit(peer, [tiny, large])).toMatchObject({ status: "applied", evicted: [] });
         for (const channel of ["c", "d", "e"]) {
           const lease = await a.openPartition(`channel:${channel}`);
           expect(
             await admit(lease, [fixture(lease.partition, 3, { channel, size: 4 * MiB, ms: 10_000 })]),
-          ).toEqual({ status: "applied", evicted: [] });
+          ).toMatchObject({ status: "applied", evicted: [] });
         }
         const target = fixture(l.partition, 10, { channel: "b", size: 4 * MiB, ms: 10_000 });
         await a.put([target], l);

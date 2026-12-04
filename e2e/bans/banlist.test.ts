@@ -63,6 +63,90 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
 }
 
 describe("batch bans (BAN-01, D-09)", () => {
+  for (const access of [false, true]) {
+    it(`preflights Roles v2 BAN-only channel rotation (access=${access})`, async () => {
+      const owner = await ownerEngine();
+      await owner.community.admin.activateRolesV2();
+      const target = new PrivateKeySigner(generateSecretKey());
+      const targetKey = await target.getPublicKey();
+      const targetRole = await owner.community.admin.createRole("Target", "k", PERM.PIN_MESSAGES);
+      await owner.community.admin.grantRoles(targetKey, [targetRole]);
+      const id = await owner.community.admin.createChannel("private", { private: true });
+      const signer = new PrivateKeySigner(generateSecretKey());
+      const pubkey = await signer.getPublicKey();
+      const role = await owner.community.admin.createRole("Moderator", "V", BAN_STAFF);
+      await owner.community.admin.grantRoles(pubkey, [role]);
+      if (access) {
+        await owner.community.admin.setChannelOverwrite(id, { kind: "member", id: pubkey }, PERM.VIEW_CHANNEL, 0n);
+      }
+      const moderator = await memberEngine(owner, { signer, pubkey });
+      try {
+        const before = moderator.net.published.length;
+        if (access) {
+          const prior = moderator.community.material.channels.find((channel) => channel.id === id)!;
+          const result = await moderator.community.admin.banMembers([targetKey], { refound: true });
+          expect(result.refounding?.epoch).toBe(1);
+          expect(moderator.community.material.channels.find((channel) => channel.id === id)!.key).not.toBe(prior.key);
+          expect(moderator.community.state$.value.banlist.has(targetKey)).toBe(true);
+        } else {
+          await expect(moderator.community.admin.banMembers([targetKey], { refound: true }))
+            .rejects.toThrow("cannot safely rotate a held private channel without current access");
+          expect(moderator.net.published.length).toBe(before);
+          expect(moderator.community.state$.value.banlist.has(targetKey)).toBe(false);
+          expect(moderator.community.state$.value.grants.get(targetKey)).toEqual([targetRole]);
+        }
+      } finally {
+        await disposeAll(owner, moderator);
+      }
+    });
+  }
+  it("installs same-coordinate account sever policy even when the engine already holds control signing", async () => {
+    const saved: Array<CommunityState["material"]> = [];
+    const owner = await ownerEngine({
+      onMaterialChange: (material) => {
+        saved.push(material);
+      },
+    });
+    try {
+      const link = await owner.community.admin.createInvite({ base: "https://example.com" });
+      await owner.community.admin.refound({ keep: [owner.pubkey] });
+      const current = owner.community.material;
+      const before = saved.length;
+      await owner.community.restoreHeldControl({ ...current, last_sever_epoch: current.root_epoch });
+      expect(owner.community.material.last_sever_epoch).toBe(current.root_epoch);
+      expect(saved.length).toBeGreaterThan(before);
+      expect(saved.at(-1)?.last_sever_epoch).toBe(current.root_epoch);
+      await owner.community.restoreHeldControl(current);
+      expect(owner.community.material.last_sever_epoch).toBe(current.root_epoch);
+      await expect(owner.community.refreshInviteBundles([link])).rejects.toThrow("retired");
+    } finally {
+      await disposeAll(owner);
+    }
+  });
+  for (const sever of [false, true]) {
+    it(`preserves a pending rotation before a new ban (sever=${sever})`, async () => {
+      const owner = await ownerEngine();
+      const target = randomMember();
+      try {
+        owner.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked: test" }]);
+        await expect(owner.community.admin.refound({ keep: [owner.pubkey], exclude: [target], sever }))
+          .rejects.toThrow(/majority/);
+        owner.net.setPublishOutcome(() => undefined);
+        const before = owner.net.published.length;
+        await expect(owner.community.admin.banMembers([target], { refound: true })).rejects.toBeInstanceOf(
+          BanMembersError,
+        );
+        expect(owner.net.published.length).toBe(before);
+        expect(owner.community.state$.value.banlist.has(target)).toBe(false);
+        const pending = (await owner.pending.load())!;
+        await owner.community.admin.refound({ keep: [owner.pubkey, target], sever: !sever });
+        expect(owner.community.material.root_epoch).toBe(pending.plan.newEpoch);
+        expect(await owner.pending.load()).toBeNull();
+      } finally {
+        await disposeAll(owner);
+      }
+    });
+  }
   it("banMembers publishes one Banlist edition, strips each role holder and returns the banned members", async () => {
     const owner = await ownerEngine();
     try {
@@ -147,6 +231,8 @@ describe("batch bans (BAN-01, D-09)", () => {
         return decoded ? parseRekey(decoded) : null;
       });
       expect(rotations).toHaveLength(1);
+      expect(rotations.every((rotation) => rotation?.sever)).toBe(true);
+      expect(owner.community.material.last_sever_epoch).toBe(material.root_epoch + 1);
       const locators = new Set(rotations.flatMap((rotation) => rotation?.blobs.map(({ locator }) => locator) ?? []));
       const locate = (member: string) =>
         rekeyLocator(owner.pubkey, member, ROOT_SCOPE_HEX, BigInt(material.root_epoch + 1));
@@ -175,7 +261,9 @@ describe("batch bans (BAN-01, D-09)", () => {
     try {
       // Every relay refuses the root roll, leaving an authenticated, resumable record.
       owner.net.setPublishOutcome(() => [{ ok: false, from: "wss://fake", message: "blocked: test" }]);
-      await expect(owner.community.admin.refound({ keep: [owner.pubkey, exposed] })).rejects.toThrow(/majority/);
+      await expect(owner.community.admin.refound({ keep: [owner.pubkey, exposed], sever: true })).rejects.toThrow(
+        /majority/,
+      );
       owner.net.setPublishOutcome(() => undefined);
       const record = (await owner.pending.load())!;
       const from = owner.net.published.length;

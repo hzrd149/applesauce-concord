@@ -242,7 +242,13 @@ export function createUserAuthHandler(
 /** Look up a relay's status in a `pool.status$` snapshot, tolerating un/normalized
  *  URLs. */
 export function lookupRelayStatus(statuses: Record<string, RelayStatus>, url: string): RelayStatus | undefined {
-  return statuses[normalizeURL(url)] ?? statuses[url];
+  let normalized = url;
+  try {
+    normalized = normalizeURL(url);
+  } catch {
+    // An unparsable configured relay has no status of its own.
+  }
+  return statuses[normalized] ?? statuses[url];
 }
 
 /**

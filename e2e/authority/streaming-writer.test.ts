@@ -24,6 +24,8 @@ import { channelAccessGroupKey, controlSignerGroupKey } from "@/helpers/crypto.t
 import { controlPairScope, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
 import { rewrapSeal } from "@/operations/gift-wrap.ts";
 import { PERM, VSK } from "@/types.ts";
+import type { ConcordChannelSyncPolicy } from "@/client/index.ts";
+import { channelRumors } from "../fixtures/envelopes.ts";
 
 const RELAY = "wss://writer-authority.invalid/";
 const SLOW = "wss://writer-authority-slow.invalid/";
@@ -60,6 +62,7 @@ async function fixture(includeMemberAtMint = false) {
   const disks = createMemoryEnvelopeDatabaseFactory();
   const signed = new Subject<NostrEvent>();
   const published: NostrEvent[] = [];
+  const requests: string[][] = [];
   const settled = gate();
   const controlCoverage = gate();
   let parkCore = false;
@@ -69,6 +72,7 @@ async function fixture(includeMemberAtMint = false) {
   const request = (url: string, filters: Filter[]) =>
     defer(() => {
       const authors = new Set(filters.flatMap((entry) => entry.authors ?? []));
+      requests.push([...authors]);
       const read = () => from(db.getByFilters(filters).filter(({ id }) => !omitted.has(id)));
       // Current startup can batch Control and Access with other planes. Only the exact
       // backstop proof read (Control, Guestbook and this channel's Access) counts here.
@@ -102,7 +106,14 @@ async function fixture(includeMemberAtMint = false) {
     },
   } as unknown as RelayPool;
   const opened: Array<{ community: ConcordCommunity; eventStore: EventStore }> = [];
-  function open(account: ISigner = signer, slow = false, pubkey = owner, durable = true) {
+  function open(
+    account: ISigner = signer,
+    slow = false,
+    pubkey = owner,
+    durable = true,
+    channelSync?: Partial<ConcordChannelSyncPolicy>,
+    historySync: "off" | "background" = "off",
+  ) {
     const eventStore = new EventStore();
     const community = new ConcordCommunity({
       material: { ...material, relays: slow ? [RELAY, SLOW] : [RELAY] },
@@ -110,7 +121,8 @@ async function fixture(includeMemberAtMint = false) {
       pool,
       signer: account,
       eventStore,
-      historySync: "off",
+      historySync,
+      channelSync,
       storage: memoryStorage(),
       envelopeDatabaseFactory: durable ? disks : undefined,
     });
@@ -181,6 +193,7 @@ async function fixture(includeMemberAtMint = false) {
         signed.next(wrap);
       }),
     published,
+    requests,
     join,
     open,
     close,
@@ -194,6 +207,56 @@ async function fixture(includeMemberAtMint = false) {
     deliveries: (from: number) =>
       published.slice(from).flatMap((wrap) => openChannelAccess(wrap, plane)?.delivery ?? []),
   };
+}
+
+for (const current of [false, true]) {
+  it(`public writer windows separate current=${current} from history=${!current} in the same community epoch`, async () => {
+    const f = await fixture(true);
+    try {
+      const publisher = f.open(f.signer, false, f.owner, false, { current: false, live: false, history: false });
+      await publisher.start();
+      await firstValueFrom(publisher.authoritative$.pipe(filter(Boolean)));
+      await waitFor(() => publisher.getChannel(f.channel) !== undefined);
+      await publisher.getChannel(f.channel)!.sendMessage({ text: "old writer" });
+      const oldWriter = publisher.state$.value.controlVerification!.writerLedgers!.get(f.channel)!.activeWriter!.writer;
+      await publisher.mintChannelWriters(f.channel);
+      await publisher.getChannel(f.channel)!.sendMessage({ text: "current writer" });
+      const active = publisher.state$.value.controlVerification!.writerLedgers!.get(f.channel)!.activeWriter!.writer;
+      expect(active).not.toBe(oldWriter);
+      publisher.dispose();
+      await publisher.drain();
+      f.requests.length = 0;
+      const reader = f.open(
+        f.signer,
+        false,
+        f.owner,
+        false,
+        { current: false, live: false, history: false },
+        "background",
+      );
+      await reader.start();
+      await firstValueFrom(reader.authoritative$.pipe(filter(Boolean)));
+      await waitFor(() =>
+        reader.state$.value.controlVerification?.writerLedgers?.get(f.channel)?.activeWriter?.writer === active
+      );
+      // Activate against the accepted ledger; an earlier incremental Control projection can legitimately expose
+      // a writer that was current before its successor arrived, without authorizing new history reads afterward.
+      reader.getChannel(f.channel)!.setSync({ current, live: false, history: !current });
+      await waitFor(async () =>
+        (await channelRumors(reader, f.channel)).some((rumor) =>
+          rumor.content === (current ? "current writer" : "old writer")
+        )
+      );
+      const content = (await channelRumors(reader, f.channel)).map((rumor) => rumor.content);
+      expect(content.includes("current writer")).toBe(current);
+      expect(content.includes("old writer")).toBe(!current);
+      expect(f.requests.some((authors) => authors.includes(active))).toBe(current);
+      expect(f.requests.some((authors) => authors.includes(oldWriter))).toBe(!current);
+      expect(f.requests.some((authors) => authors.includes(f.access))).toBe(true);
+    } finally {
+      await f.close();
+    }
+  });
 }
 
 function deliveryOrder(f: Awaited<ReturnType<typeof fixture>>) {
@@ -210,7 +273,7 @@ function deliveryOrder(f: Awaited<ReturnType<typeof fixture>>) {
 
 describe("Roles v2 effects during accepted-current streaming", () => {
   for (const mode of ["fresh Control", "current-source rewrap", "Guestbook only"] as const) {
-    it(`keeps ${mode} provisional while allowing reads and self-standing`, async () => {
+    it(`keeps ${mode} admin effects provisional while eligible chat progresses`, async () => {
       const f = await fixture();
       f.block();
       const reader = f.open(f.signer, true);
@@ -251,9 +314,13 @@ describe("Roles v2 effects during accepted-current streaming", () => {
         await expect(reader.admin.setChannelPrivacy(f.channel, true)).rejects.toThrow(
           "authority is still synchronizing",
         );
-        await expect(reader.getChannel(f.channel)!.sendMessage({ text: "provisional" })).rejects.toThrow(
-          "authority is still synchronizing",
-        );
+        const channel = reader.getChannel(f.channel)!;
+        await firstValueFrom(channel.writeReadiness$().pipe(filter((value) => value.ready)));
+        expect(await firstValueFrom(reader.authoritative$)).toBe(false);
+        const id = await channel.sendMessage({ text: "verified channel before slow peer settles" });
+        expect(id).toMatch(/^[0-9a-f]{64}$/);
+        expect(await firstValueFrom(reader.authoritative$)).toBe(false);
+        expect(reader.syncCoverage$.value.get(f.keys.control.pk)?.state).not.toBe("complete");
         await expect(reader.admin.editMetadata({ name: "provisional" })).rejects.toThrow(
           "authority is still synchronizing",
         );
@@ -328,6 +395,7 @@ describe("Roles v2 effects during accepted-current streaming", () => {
         f.deliver(...wrongSource);
         await settle();
         expect(decryptStarted).toBe(false);
+        expect((await firstValueFrom(reader.getChannel(f.channel)!.writeReadiness$())).ready).toBe(false);
         await expect(reader.getChannel(f.channel)!.sendMessage({ text: "no writer proof yet" })).rejects.toThrow();
 
         f.deliver(...(mode === "policy first" ? access : ledger));
@@ -340,14 +408,9 @@ describe("Roles v2 effects during accepted-current streaming", () => {
           parked.release();
           await drain;
         } else {
-          await waitFor(async () => {
-            try {
-              await reader.getChannel(f.channel)!.sendMessage({ text: `certified after ${mode}` });
-              return true;
-            } catch {
-              return false;
-            }
-          });
+          const channel = reader.getChannel(f.channel)!;
+          await firstValueFrom(channel.writeReadiness$().pipe(filter((value) => value.ready)));
+          await channel.sendMessage({ text: `certified after ${mode}` });
           const active = reader.state$.value.controlVerification?.writerLedgers?.get(f.channel)?.activeWriter;
           expect(f.published.at(-1)?.pubkey).toBe(active?.writer);
         }

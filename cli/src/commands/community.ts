@@ -1,7 +1,35 @@
 import { Command } from "@cliffy/command";
 import { withDaemon } from "../context.ts";
 import { fields, output, short, shortNpub, table } from "../output.ts";
-import type { CommunityInfo, CommunitySummary } from "../rpc/types.ts";
+import type { ChannelDto, CommunityInfo, CommunityOverview, CommunitySummary, RoleDto } from "../rpc/types.ts";
+
+/** Print a community's live roles, as `community roles` and `role list` show them. */
+export function renderRoles(roles: RoleDto[]): void {
+  table(
+    ["id", "name", "rank", "permissions"],
+    roles.filter((r) => !r.deleted).map((r) => [short(r.id), r.name, r.position, r.permissions.join(" ")]),
+  );
+}
+
+function renderOverview(o: CommunityOverview): void {
+  console.log(o.name ?? short(o.id));
+  if (o.description) console.log(o.description);
+  const group = (title: string, channels: ChannelDto[]) => {
+    if (!channels.length) return;
+    console.log(`\n${title}`);
+    const width = Math.max(...channels.map((c) => (c.name ?? "").length)) + 1;
+    for (const c of channels) {
+      const type = `${c.private ? "private " : ""}${c.view}`;
+      console.log(
+        `  ${`#${c.name}`.padEnd(width + 1)}  ${type.padEnd(13)}  ${c.topic?.replace(/\s+/g, " ") ?? ""}`.trimEnd(),
+      );
+    }
+  };
+  for (const category of o.categories) group(category.name ?? short(category.id), category.channels);
+  group(o.categories.length ? "(no category)" : "Channels", o.channels);
+  const roles = o.roles.map((r) => `${r.name} (${r.position})`);
+  if (roles.length) console.log(`\nRoles: ${roles.join(", ")}`);
+}
 
 function renderSummary(c: CommunitySummary): void {
   fields([
@@ -27,6 +55,7 @@ function renderInfo(c: CommunityInfo): void {
   fields([
     ["owner", c.owner && shortNpub(c.owner)],
     ["relays", c.relays],
+    ["profiles", `${c.profiles.known}/${c.profiles.members} known`],
     ["usable", c.usable],
     ["authoritative", c.authoritative],
     ["dissolved", c.dissolved || undefined],
@@ -94,28 +123,60 @@ export const communityCommand = new Command()
       output(options, await rpc.call("community.leave", { community }), ({ left }) => console.log(`left ${left}`));
     })
   )
+  .command(
+    "dissolve <community:string>",
+    "Permanently dissolve a community you own; members keep read-only history (no undo).",
+  )
+  .option("--confirm <id:string>", "The community's full id, typed back.", { required: true })
+  .action((options, community) =>
+    withDaemon(options, async (rpc) => {
+      const result = await rpc.call("community.dissolve", { community, confirm: options.confirm });
+      output(options, result, ({ dissolved }) => console.log(`dissolved ${dissolved}`));
+    })
+  )
   .command("info <community:string>", "Show metadata, relays, status and sync coverage.")
   .action((options, community) =>
     withDaemon(options, async (rpc) => output(options, await rpc.call("community.info", { community }), renderInfo))
   )
-  .command("members <community:string>", "List members, their nicknames, roles and bans.")
+  .command(
+    "overview <community:string>",
+    "What the community and each channel are for: description, channels by category with topics, and roles.",
+  )
+  .action((options, community) =>
+    withDaemon(
+      options,
+      async (rpc) => output(options, await rpc.call("community.overview", { community }), renderOverview),
+    )
+  )
+  .command("edit <community:string>", "Change the community's name or description (needs MANAGE_METADATA).")
+  .option("--name <name:string>", "New name.")
+  .option("--description <text:string>", "New description.", { conflicts: ["no-description"] })
+  .option("--no-description", "Clear the description.")
+  .action((options, community) =>
+    withDaemon(options, async (rpc) => {
+      const edited = await rpc.call("community.edit", {
+        community,
+        name: options.name,
+        // cliffy sets `description: false` for --no-description.
+        description: options.description === false ? null : options.description,
+      });
+      output(options, edited, renderSummary);
+    })
+  )
+  .command("members <community:string>", "List members, the names to @mention them by, roles and bans.")
   .action((options, community) =>
     withDaemon(options, async (rpc) => {
       output(options, await rpc.call("community.members", { community }), (members) =>
         table(
-          ["npub", "nickname", "owner", "roles", "banned"],
-          members.map((m) => [m.npub, m.nickname, m.owner ? "yes" : "", m.roles.join(", "), m.banned ? "yes" : ""]),
+          ["npub", "name", "owner", "roles", "banned"],
+          members.map((m) => [m.npub, m.name, m.owner ? "yes" : "", m.roles.join(", "), m.banned ? "yes" : ""]),
         ));
     })
   )
   .command("roles <community:string>", "List roles and their permissions.")
   .action((options, community) =>
     withDaemon(options, async (rpc) => {
-      output(options, await rpc.call("community.roles", { community }), (roles) =>
-        table(
-          ["id", "name", "rank", "permissions"],
-          roles.filter((r) => !r.deleted).map((r) => [short(r.id), r.name, r.position, r.permissions.join(" ")]),
-        ));
+      output(options, await rpc.call("community.roles", { community }), renderRoles);
     })
   )
   .command("wait <community:string>", "Wait until a community reaches a sync phase.")

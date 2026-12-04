@@ -1,15 +1,17 @@
 import { Command } from "@cliffy/command";
 import { withDaemon } from "../context.ts";
-import { output, short, shortNpub, table, time } from "../output.ts";
+import { output, short, table, time } from "../output.ts";
 import type { ThreadViewDto } from "../rpc/types.ts";
-import { renderMessage, textFrom } from "./message.ts";
+import { renderContent, renderMessage, reportMentions, textFrom, who } from "./message.ts";
 
 function renderThread(view: ThreadViewDto): void {
   const { root, replies } = view;
   console.log(
-    `${root.subject ?? "(untitled)"}  ${short(root.id, 8)}  ${shortNpub(root.author)}  ${time(root.createdAt)}`,
+    `${root.subject ?? "(untitled)"}  ${short(root.id, 8)}  ${who(root.author, root.authorName)}  ${
+      time(root.createdAt)
+    }`,
   );
-  console.log(`\n${root.content}\n`);
+  console.log(`\n${renderContent(root)}\n`);
   console.log(replies.length ? `${replies.length} repl${replies.length === 1 ? "y" : "ies"}:` : "(no replies)");
   replies.forEach(renderMessage);
 }
@@ -31,8 +33,8 @@ export const threadCommand = new Command()
             ["id", "title", "author", "replies", "active"],
             list.map((t) => [
               short(t.id, 8),
-              t.subject ?? t.content.slice(0, 40),
-              shortNpub(t.author),
+              t.subject ?? renderContent({ content: t.content }).replace(/\s+/g, " ").slice(0, 40),
+              who(t.author, t.authorName),
               t.replies,
               time(t.lastActivity),
             ]),
@@ -53,11 +55,21 @@ export const threadCommand = new Command()
   )
   .command("new <community:string> <channel:string> <title:string> [text:string]", "Start a thread.")
   .option("--stdin", "Read the post body from stdin.")
+  .option("--no-mentions", "Send the text verbatim instead of resolving @ mentions.")
   .action(async (options, community, channel, title, text) => {
     const body = await textFrom(text, options.stdin);
     await withDaemon(options, async (rpc) => {
-      const sent = await rpc.call("message.send", { community, channel, text: body, subject: title });
-      output(options, sent, ({ id }) => console.log(id ? `started ${id}` : "started"));
+      const sent = await rpc.call("message.send", {
+        community,
+        channel,
+        text: body,
+        subject: title,
+        raw: !options.mentions,
+      });
+      output(options, sent, ({ id, mentions }) => {
+        console.log(`started ${id}`);
+        reportMentions(mentions);
+      });
     });
   })
   .command(
@@ -65,10 +77,14 @@ export const threadCommand = new Command()
     "Reply to a thread (root id, prefix or title) or to a reply in it (id or prefix).",
   )
   .option("--stdin", "Read the reply from stdin.")
+  .option("--no-mentions", "Send the text verbatim instead of resolving @ mentions.")
   .action(async (options, community, channel, target, text) => {
     const body = await textFrom(text, options.stdin);
     await withDaemon(options, async (rpc) => {
-      const sent = await rpc.call("thread.reply", { community, channel, target, text: body });
-      output(options, sent, ({ id, thread }) => console.log(`replied ${id || "(pending)"} in ${short(thread, 8)}`));
+      const sent = await rpc.call("thread.reply", { community, channel, target, text: body, raw: !options.mentions });
+      output(options, sent, ({ id, thread, mentions }) => {
+        console.log(`replied ${id} in ${short(thread, 8)}`);
+        reportMentions(mentions);
+      });
     });
   });

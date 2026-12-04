@@ -76,12 +76,11 @@ describe("RefoundingPlanner (CORD-06 §3)", () => {
     expect(planner.authorizes(everyone, shared, undefined)).toBe(false);
   });
 
-  it("bundles each held private channel to the entitled recipients and rejects ineligible requests", () => {
+  it("rotates legacy private channels only to evidenced entitled members", () => {
     const { owner, alice, channel, material, state, planner } = fixture();
     const now = { keys: deriveConcordKeys(material, state.channels), state };
-    expect(planner.bundleChannelRekeys(now, { keep: [owner, alice] }, [owner, alice]).channelRekeys).toEqual([
-      { channelId: channel.id, keep: [owner] },
-    ]);
+    expect(planner.bundleChannelRekeys(now, { keep: [owner, alice] }, [owner, alice]).channelRekeys)
+      .toEqual([{ channelId: channel.id, keep: [owner] }]);
     expect(() =>
       planner.bundleChannelRekeys(
         now,
@@ -103,6 +102,43 @@ describe("RefoundingPlanner (CORD-06 §3)", () => {
       requests: [{ channelId: channel.id, keep: [alice, bob, alice] }, { channelId: "cd".repeat(32), keep: [alice] }],
     });
     expect(rekeys).toEqual([{ channel, recipients: [owner, alice] }]);
+  });
+
+  it("keeps legacy channel-role and exact-key delivery holders, reports other members, and excludes banned holders", () => {
+    const { owner, alice, channel, material, state } = fixture();
+    const delivered = member();
+    const unknown = member();
+    const banned = member();
+    state.members = new Set([owner, alice, delivered, unknown, banned]);
+    state.roles = [{
+      role_id: "role",
+      name: "Readers",
+      position: 1,
+      color: 0,
+      permissions: "0",
+      scope: {
+        kind: "channel",
+        channel_id: channel.id,
+      },
+    }];
+    state.grants.set(alice, ["role"]);
+    state.banlist.add(banned);
+    const planner = new RefoundingPlanner(owner, () => [delivered, banned]);
+    const recipients = [owner, alice, delivered, unknown];
+    const request = planner.bundleChannelRekeys(
+      { keys: deriveConcordKeys(material, state.channels), state },
+      { keep: recipients, exclude: [banned] },
+      recipients,
+    );
+    expect(request.channelRekeys).toEqual([{ channelId: channel.id, keep: [owner, alice, delivered] }]);
+    const intent = planner.intent(state, request, recipients);
+    const plan = { rekeyWraps: [], compactionWraps: [], newEpoch: 1 } as unknown as RefoundingPlan;
+    expect(planner.preparedRecord(material, plan, state, intent, [channel.id], [], "fingerprint").unrekeyedMembers)
+      .toEqual([{ channelId: channel.id, members: [unknown] }]);
+    expect(planner.authorizes(state, intent, undefined)).toBe(true);
+    expect(planner.authorizes({ ...state, members: new Set() }, intent, undefined)).toBe(true);
+    state.grants.delete(alice);
+    expect(planner.authorizes(state, intent, undefined)).toBe(false);
   });
 
   it("records a prepared Refounding with a canonical request and staff snapshot", () => {

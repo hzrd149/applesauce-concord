@@ -20,19 +20,10 @@ it("IndexedDB uses one fixed schema with partition-local indexed cursors that ad
     await db.run(true, async (tx) => {
       for (const partition of ["channel", "channel:neighbor"]) {
         for (let i = 1; i <= 16; i++) {
-          const value = { id: String(i), content: "", kind: 9, pubkey: "author", created_at: i, tags: [] };
-          const order = [partition, -i, value.id];
-          await tx.put("rumors", {
-            partition,
-            id: value.id,
-            addedRevision: i,
-            order,
-            chronological: order,
-            author: [partition, value.pubkey, -i, value.id],
-            kind: [partition, value.kind, -i, value.id],
-            tags: [makeKey(partition, i)],
-            value,
-          });
+          // The backend derives the `tags` key [partition, "channel", "example", -created_at, id] from the value.
+          const tags = [["channel", "example"]];
+          const value = { id: String(i), content: "", kind: 9, pubkey: "author", created_at: i, tags };
+          await tx.put("rumors", { partition, id: value.id, addedRevision: i, ms: i * 1000, value });
         }
       }
     });

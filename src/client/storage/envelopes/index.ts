@@ -12,15 +12,7 @@ export {
   createSqliteEnvelopeDatabaseFactory,
   SqliteEnvelopeDatabase,
 } from "./sqlite/database.ts";
-export {
-  createEnvelopeDatabase,
-  type CreateEnvelopeDatabaseOptions,
-  DEFAULT_RETENTION_POLICY,
-  type EnvelopeRetentionOptions,
-  type RetentionPolicy,
-} from "./implementation.ts";
-export { compareKey, ENVELOPE_SCHEMA_VERSION, envelopeTableSchema } from "./backend.ts";
-export type { Backend, Key, Rows, Table, TableSchema, Transaction } from "./backend.ts";
+export { DEFAULT_RETENTION_POLICY, type EnvelopeRetentionOptions, type RetentionPolicy } from "./implementation.ts";
 export { ConcordEnvelopePartition, ConcordEnvelopeStore, EnvelopeOperationError } from "./store.ts";
 export type {
   ConcordEnvelopeStoreOptions,

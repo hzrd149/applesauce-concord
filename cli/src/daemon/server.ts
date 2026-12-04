@@ -8,6 +8,10 @@ export interface HandlerContext {
   emit(data: unknown): void;
   /** Aborted when the caller disconnects or the daemon shuts down. */
   signal: AbortSignal;
+  /** Attach a warning to the result: it is usable but partial. Repeats are sent once. */
+  warn(message: string): void;
+  /** Tell the caller now what a slow request is waiting on. */
+  progress(message: string): void;
 }
 
 /** A method handler: receives decoded params, returns the JSON-safe result. */
@@ -100,12 +104,20 @@ export class RpcServer {
           "Is the daemon older than the CLI? Run `concord daemon restart`.",
         );
       }
+      const warnings = new Set<string>();
       const ctx: HandlerContext = {
         emit: (data) => void writer.write({ jsonrpc: "2.0", method: "stream", params: { id, data } }),
         signal,
+        warn: (message) => warnings.add(message),
+        progress: (message) => void writer.write({ jsonrpc: "2.0", method: "progress", params: { id, message } }),
       };
       const result = await handler(request.params ?? {}, ctx);
-      await writer.write({ jsonrpc: "2.0", id, result: result ?? null });
+      await writer.write({
+        jsonrpc: "2.0",
+        id,
+        result: result ?? null,
+        ...(warnings.size ? { warnings: [...warnings] } : {}),
+      });
     } catch (error) {
       const e = toCliError(error);
       await writer.write({

@@ -3,8 +3,14 @@ import { openDatabase, requestResult as result, transactionCommitted } from "../
 import { type Backend, compareKey, type Key, type Rows, schema, type Table, type Transaction } from "../backend.ts";
 import { ChangeFanout, type ChangeFanoutMember } from "../change-fanout.ts";
 import type { EnvelopeChange } from "../database.ts";
+import { deriveRow, relationOf, storedRow } from "../derive.ts";
+import { withRanges } from "../indexed.ts";
 
-const version = 1;
+/**
+ * 1: original layout. 2: no `scopes` index; rumor records carry `ms`. 3: cursor keys are logical order tuples, so
+ * persisted take-back scan cursors are dropped.
+ */
+const version = 4;
 const tables = Object.keys(schema) as Table[];
 const localChanges = new ChangeFanout<undefined>(() => undefined);
 const realm = (): string => (realmId ??= crypto.randomUUID());
@@ -15,11 +21,13 @@ function adapter(tx: IDBTransaction): Transaction {
     const store = tx.objectStore(table);
     return index ? store.index(index) : store;
   }
-  return {
-    get: <K extends Table>(table: K, key: Key): Promise<Rows[K] | undefined> =>
-      result<Rows[K] | undefined>(tx.objectStore(table).get(key)),
+  return withRanges({
+    get: async <K extends Table>(table: K, key: Key): Promise<Rows[K] | undefined> => {
+      const row = await result<Rows[K] | undefined>(tx.objectStore(table).get(key));
+      return row && storedRow(table, row);
+    },
     put: async (table, row) => {
-      await result(tx.objectStore(table).put(row));
+      await result(tx.objectStore(table).put(deriveRow(table, row)));
     },
     delete: async (table, key) => {
       await result(tx.objectStore(table).delete(key));
@@ -33,14 +41,64 @@ function adapter(tx: IDBTransaction): Transaction {
       const request = sourceFor(table, index).openCursor(prefixRange(prefix, resume ? after : undefined));
       let cursor = await result(request);
       while (cursor) {
-        yield { key: cursor.key as Key, row: cursor.value as Rows[K] };
+        yield { key: cursor.key as Key, row: storedRow(table, cursor.value as Rows[K]) };
         // Advance only on demand; callers may delete the row while the cursor is parked.
         const advance = result(request);
         cursor.continue();
         cursor = await advance;
       }
     },
+  });
+}
+
+/** Re-derive every stored row in place, inside the version-change transaction, with callbacks only. */
+function rewrite(store: IDBObjectStore, next: (row: Record<string, unknown>) => unknown): void {
+  const request = store.openCursor();
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (!cursor) return;
+    cursor.update(next(cursor.value));
+    cursor.continue();
   };
+}
+
+/** Version 2 drops the combinatorial `scopes` index and records each rumor's protocol time. */
+function migrateFromV1(upgrade: IDBTransaction): void {
+  const envelopes = upgrade.objectStore("envelopes");
+  if (envelopes.indexNames.contains("scopes")) envelopes.deleteIndex("scopes");
+  const relations = upgrade.objectStore("relations");
+  rewrite(envelopes, (row) => {
+    const record = storedRow("envelopes", row as unknown as Rows["envelopes"]);
+    relations.put(relationOf(record.value));
+    return deriveRow("envelopes", record);
+  });
+  // A version-one rumor row keeps its protocol time only in its chronological key, `[partition, -ms, id]`.
+  rewrite(upgrade.objectStore("rumors"), (row) => {
+    const ms = -(row.chronological as Key)[1];
+    return deriveRow("rumors", storedRow("rumors", { ...row, ms } as unknown as Rows["rumors"]));
+  });
+}
+
+/** Restart persisted take-back scans: their cursors hold keys of the previous layout. */
+function forgetScanCursors(upgrade: IDBTransaction): void {
+  rewrite(upgrade.objectStore("takeBack"), (row) => {
+    const value = row.value as { type?: string; cursor?: string };
+    if (value.type !== "scan" || value.cursor === undefined) return row;
+    const { cursor: _, ...rest } = value;
+    return { ...row, value: rest };
+  });
+}
+
+/** Version 4 deletes the envelope `chronological` and `judgment` indexes, which no query reads, and their row keys. */
+function dropUnusedIndexes(upgrade: IDBTransaction, oldVersion: number): void {
+  const envelopes = upgrade.objectStore("envelopes");
+  for (const name of ["chronological", "judgment"]) {
+    if (envelopes.indexNames.contains(name)) envelopes.deleteIndex(name);
+  }
+  // A version-one store was already re-derived without them.
+  if (oldVersion >= 2) {
+    rewrite(envelopes, (row) => deriveRow("envelopes", storedRow("envelopes", row as unknown as Rows["envelopes"])));
+  }
 }
 
 function prefixRange(prefix: Key, after?: Key): IDBKeyRange {
@@ -157,14 +215,20 @@ export class IndexedDBEnvelopeBackend implements Backend {
 
   private open(): Promise<IDBDatabase> {
     if (this.opening) return this.opening;
-    const opening: Promise<IDBDatabase> = openDatabase(this.name, version, (db) => {
-      for (const table of tables) {
-        const { primary, indexes } = schema[table];
-        const store = db.createObjectStore(table, { keyPath: primary });
-        for (const [name, { keyPath, multiEntry }] of Object.entries(indexes)) {
-          store.createIndex(name, keyPath, { multiEntry });
+    const opening: Promise<IDBDatabase> = openDatabase(this.name, version, (db, oldVersion, upgrade) => {
+      if (oldVersion === 0) {
+        for (const table of tables) {
+          const { primary, indexes } = schema[table];
+          const store = db.createObjectStore(table, { keyPath: primary });
+          for (const [name, { keyPath, multiEntry }] of Object.entries(indexes)) {
+            store.createIndex(name, keyPath, { multiEntry });
+          }
         }
+        return;
       }
+      if (oldVersion < 2) migrateFromV1(upgrade);
+      if (oldVersion < 3) forgetScanCursors(upgrade);
+      if (oldVersion < 4) dropUnusedIndexes(upgrade, oldVersion);
     }, {
       // The browser still owns a blocked request. Don't enqueue retries behind it until it settles.
       onBlocked: () => new Error("IndexedDB envelope database open is blocked by another connection"),

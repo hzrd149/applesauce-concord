@@ -27,7 +27,8 @@ import { publicSource, sourceKey } from "../evidence.ts";
 import { binding, checkBatch, checkIds, valueBytes } from "../query.ts";
 import { bump, type EngineContext, own } from "./lifecycle.ts";
 import { write } from "./transaction.ts";
-import { checkEnvelopeBatch, insert, removeOne, rowOf, validateProjection } from "./rows.ts";
+import { WriteEffects } from "./receipts.ts";
+import { checkEnvelopeBatch, insert, putEnvelope, removeOne, validateProjection } from "./rows.ts";
 
 /** Held-message caps applied when a transition holds new envelopes (CORD-03 §1). */
 export interface RetentionPolicy {
@@ -179,9 +180,14 @@ async function applyTransition(
     throw new EnvelopeConflictError("Envelope relation set changed");
   }
   const p = state.partition;
+  const effects = new WriteEffects();
+  effects.track(state, {
+    partition: p,
+    generation: state.generation,
+  });
   const fresh = new Set<string>();
   for (const envelope of input.put ?? []) {
-    const inserted = await insert(tx, envelope, p, state.revision + 1);
+    const inserted = await insert(tx, envelope, p, state.revision + 1, (row) => effects.row(row));
     if (inserted) changes.push(inserted);
     if (inserted?.type === "inserted") fresh.add(envelope.wrapId);
   }
@@ -213,7 +219,10 @@ async function applyTransition(
         !row.value.sources.some((source) => sourceKey(source) === admission.sourceKey)
       )
     ) throw new EnvelopeConflictError("Unknown source admission");
-    if (JSON.stringify(projection) === JSON.stringify(row.value.projection)) continue;
+    if (JSON.stringify(projection) === JSON.stringify(row.value.projection)) {
+      effects.row(row.value);
+      continue;
+    }
     const value = { ...row.value, projection };
     if (projection.disposition === "held") {
       if (!value.plane.channelId) throw new TypeError("Held envelope must have a channel");
@@ -225,7 +234,8 @@ async function applyTransition(
       await detachHeld(tx, p, row.id);
       newHolds.delete(row.id);
     }
-    await tx.put("envelopes", rowOf(value, row.addedRevision));
+    await putEnvelope(tx, row.addedRevision, value);
+    effects.row(value);
     changes.push({
       partition: p,
       type: "updated",
@@ -240,6 +250,7 @@ async function applyTransition(
   }
   for (const id of new Set(input.remove ?? [])) {
     await removeOne(tx, p, id, (row) => {
+      effects.remove(row);
       changes.push({
         partition: p,
         type: "removed",
@@ -249,14 +260,14 @@ async function applyTransition(
     });
     newHolds.delete(id);
   }
-  const evicted = newHolds.size ? await evict(policy, tx, state, input, newHolds, changes) : [];
+  const evicted = newHolds.size ? await evict(policy, tx, state, input, newHolds, changes, effects) : [];
   await updateTakeBack(tx, state, input.takeBack);
   if (changes.some((change) => change.type === "inserted" && change.partition === p)) {
     state.insertionRevision = state.revision + 1;
   }
   if (changes.some((change) => change.partition === p)) await bump(tx, state);
   if (stillCurrent && !stillCurrent()) throw new EnvelopeConflictError("Retention proof changed");
-  return { status: "applied", evicted };
+  return { status: "applied", evicted, receipts: effects.finish(changes) };
 }
 
 async function evict(
@@ -266,6 +277,7 @@ async function evict(
   input: RetentionTransition,
   newHolds: ReadonlyMap<string, StoredEnvelope>,
   changes: EnvelopeChange[],
+  effects: WriteEffects,
 ): Promise<{ partition: string; wrapId: string }[]> {
   // CORD-03 §1: author, channel, and then community caps; furthest date first.
   const nowMs = input.nowMs ?? Date.now();
@@ -281,9 +293,12 @@ async function evict(
     } else if (!checkedLeases.has(partition)) {
       const lease = input.evictionLeases?.find((candidate) => candidate.partition === partition);
       if (!lease) throw new EnvelopeConflictError("Holding capacity depends on an unleased partition");
-      checkedLeases.set(partition, await own(tx, lease));
+      const state = await own(tx, lease);
+      checkedLeases.set(partition, state);
+      effects.track(state, lease);
     }
     await removeOne(tx, partition, wrapId, (row) => {
+      effects.remove(row);
       changes.push({
         partition,
         type: "removed",

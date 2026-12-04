@@ -135,6 +135,9 @@ export function retentionSavepoint(tx: Transaction): { transaction: Transaction;
     count: tx.count?.bind(tx),
     exists: tx.exists?.bind(tx),
     scan: (table, index, prefix, after) => tx.scan(table, index, prefix, after),
+    envelopeRange: (range, after) => tx.envelopeRange(range, after),
+    rumorRange: (range, after) => tx.rumorRange(range, after),
+    countRumors: (range) => tx.countRumors(range),
     put: async (table, row) => {
       const key = table === "lifecycle"
         ? [Reflect.get(row, "partition")]

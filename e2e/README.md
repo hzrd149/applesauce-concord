@@ -14,9 +14,11 @@ Run them all with `deno task test:e2e`, one area with `deno task test e2e/<area>
 - `bans/` — Banlist writes: batch bans, serialized and rate-limited editions, rank checks, and re-healing bans lost to
   concurrent heads across restarts and devices.
 - `channels/` — Channel handles: categories and sidebar moves, forum posts and view modes, private channels and their
-  status, private history after a channel goes public, typing/voice ephemerals, and pins.
+  status, private history after a channel goes public, community-wide local reply routing, typing/voice ephemerals, and
+  pins.
 - `client/` — `ConcordClient` as a whole: community management and joins (`client.test.ts`), owned lifecycle and
-  disposal, background diagnostics, and per-account envelope storage and erasure.
+  disposal, creation recovery beside silent publishing peers, leaving dissolved communities with persistent terminal
+  evidence, background diagnostics, and per-account envelope storage and erasure.
 - `community/` — the broad `ConcordCommunity` suite: reads, permissions, wire conformance, relay extras, scoped AUTH and
   publish answerability.
 - `community-list/` — the Community List: offline writes and retries, restart and repack recovery, mirror hydration,
@@ -25,11 +27,14 @@ Run them all with `deno task test:e2e`, one area with `deno task test e2e/<area>
 - `invites/` — direct invites and re-invites across epochs.
 - `protocol/` — wire-level round trips: a full gift-wrap genesis-to-tamper walk and document conformance through the
   client.
-- `publishing/` — guarded publication: local admission versus relay acceptance, and stage-labelled required publishes.
+- `publishing/` — guarded publication: local admission versus relay acceptance, caller cancellation and committed
+  multi-step actions, and stage-labelled required publishes.
 - `refounding/` — Refounding: discarding stored records, repairing a losing Refounding on restart, and receive races.
 - `relays/` — relay sets: client extra relays and community metadata relay migration.
 - `sync/` — current-first and multi-epoch startup, exact-pin recovery beside stalled peers, deep correction, archive
-  retries, independent community and late-writer reads beside unfinished peers, membership replay, cold replay from
-  durable envelopes, and the cold Control benchmark (`control-cold.bench.ts`, run with `deno bench`).
+  retries, independent channel acquisition policies and client-wide catchup admission, community and late-writer reads
+  beside unfinished peers, membership replay, privacy-safe startup timing across retained/empty caches and
+  healthy/silent/AUTH peers, channel-write readiness before peer completion, cold replay from durable envelopes, and the
+  cold Control benchmark (`control-cold.bench.ts`, run with `deno bench`).
 
 `fixtures/` holds shared envelope and plane fixtures; it contains no tests.

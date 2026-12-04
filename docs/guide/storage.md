@@ -36,21 +36,21 @@ holding its interface and the prebuilt stores:
 
 ### Reconciliation inventory
 
-The inventory is a filtered view of retained envelopes, not another persisted cache. Built-in databases use their
-existing indexes, so upgrading requires no schema migration or backfill. Deleting an envelope also removes it from the
-inventory. Control evidence is replayed locally before its IDs suppress relay downloads; channel messages stay in scoped
-storage.
+The inventory is a filtered view of retained envelopes, not another persisted cache: built-in databases answer it from
+their envelope indexes, and deleting an envelope also removes it from the inventory. Control evidence is replayed
+locally before its IDs suppress relay downloads; channel messages stay in scoped storage.
 
-Custom `ConcordEnvelopeDatabase` implementations must implement `inventory()` against the outer wrapper fields, applying
-the requested NIP-01 filter and storage scope with revision-pinned pagination. `createEnvelopeDatabase()` supplies this
-behavior for custom backends. Full API details live in the JSR documentation.
+Full API details live in the JSR documentation.
 
-## Remembering list decryptions
+## Remembering decryptions
 
-Pass an optional `decryptionCache` to `ConcordClient` to avoid asking the signer to decrypt unchanged Community and
-Invite Lists after reloads. It uses applesauce's `EncryptedContentCache` interface: `getItem(eventId)` returns plaintext
-or `null`, and `setItem(eventId, plaintext)` stores it. Protect this storage: it contains community keys and private
-invite signing keys. The app owns cache retention and clearing on logout.
+Pass an optional `decryptionCache` to `ConcordClient` so the signer is never asked twice for the same plaintext, even
+after reloads. Every decryption the client requests goes through it: Community and Invite Lists by event id, and every
+other signer decryption (rekeys, channel key deliveries, writer and history material) by a hash of the account, peer and
+ciphertext. It uses applesauce's `EncryptedContentCache` interface: `getItem(key)` returns plaintext or `null`, and
+`setItem(key, plaintext)` stores it. Protect this storage: it contains community, channel and invite keys. The app owns
+cache retention and clearing on logout. Without a cache, repeated decryptions are still reused within the session, and
+concurrent requests for the same ciphertext share one signer call. `client.signer` is this caching wrapper.
 
 With `autoUnlock: false`, lists remain locked until explicitly unlocked, even when cached. Fragment unlocking and
 `client.invites.unlock()` use the configured cache; standalone list casts accept it as `.unlock(signer, cache)`, and
@@ -203,32 +203,23 @@ const envelopeDatabaseFactory = Envelopes.createSqliteEnvelopeDatabaseFactory(
 );
 ```
 
-With SQLite, supply a dedicated connection and close it after the adapter has closed. With memory, reuse one
+With SQLite, supply a dedicated connection to its own database file for each account and community, and close it after
+the adapter has closed. The tables have fixed names, so two communities cannot share one file. With memory, reuse one
 `createMemoryEnvelopeDatabaseFactory()` instance to share data across opens in the same process.
 
-Each factory, and `createEnvelopeDatabase`, also takes a `retention` option to change how many not-yet-visible messages
-are held per community, channel and author, for example `{ retention: { authorMaxCount: 20 } }`; omitted caps keep
-`Envelopes.DEFAULT_RETENTION_POLICY`.
+Each factory also takes a `retention` option to change how many not-yet-visible messages are held per community, channel
+and author, for example `{ retention: { authorMaxCount: 20 } }`; omitted caps keep `Envelopes.DEFAULT_RETENTION_POLICY`.
 
-### Custom storage engines
+The built-in SQLite and IndexedDB stores upgrade an existing database in place the first time it opens; stored messages
+are kept. A SQLite file created with a custom `tablePrefix` is refused rather than opened empty. SQLite reuses the space
+an upgrade frees but does not return it to the disk until the app runs `VACUUM`.
 
-To store messages somewhere else, implement a `Backend`: a handful of indexed tables (`Envelopes.envelopeTableSchema`)
-with atomic, serialized transactions that can get, put, delete and scan by key prefix in `compareKey` order. Then let
-`createEnvelopeDatabase` build the database on top of it; generations, fencing, retention and paging all stay in the
-library.
-
-```ts
-const envelopeDatabaseFactory = (account, community) =>
-  Envelopes.createEnvelopeDatabase(openMyBackend(account, community), {
-    accountPubkey: account,
-    communityId: community,
-  });
-```
-
-Open every handle for the same account and community on the same data, publish `notify()`ed changes to all of their
-`changes$`, and pass `{ volatile: true }` when the data does not survive a restart. `ConcordEnvelopeDatabase` is the
-interface the library implements; type against it, but don't implement it yourself. Treat rows as opaque values
-addressed only through the schema's key paths; a new `ENVELOPE_SCHEMA_VERSION` is a breaking change for custom backends.
+Retention changes expose committed receipts through `changes$` and successful `transition` results. They describe the
+final rows and removals per partition, including evictions, so consumers can update local views from the write itself.
+Use a complete receipt only against its matching generation and previous revision; reconcile missing or incomplete
+receipts from storage instead. A removed wrap does not imply every copy of its rumor is gone. Channel admission uses
+these committed rows directly for durable-input notifications, falling back to confirmation reads when receipts are
+unavailable or incomplete.
 
 ### Standalone private channels
 
@@ -286,12 +277,23 @@ Covered views incorporate committed insertions and relay observations directly i
 unchanged duplicates do not require a confirmation scan. Evidence views also merge arrivals while hydrating older cached
 rows. Persistence acknowledgment is separate from hydration coverage and protocol authority.
 
-Channel timelines ignore writes known to affect only other channels, even when they share a public-history partition.
-Relay-observation updates do not reload timelines or replay membership activity; visibility changes still refresh the
-affected projections.
+Evidence views with complete, bounded wrap coverage also apply retention changes and removals directly, retaining
+another wrap when the displayed representative disappears. Resident and window views can reuse a matching wrap supplied
+by the same commit; otherwise they recover missing representatives from storage. Removing a nonresident rumor does not
+reload these views. With receipt-less adapters, disposition and held-source filters withdraw unconfirmed rows until
+storage reconciles their visibility.
 
-History-preserving updates keep activity-derived members visible while membership activity reconciles. Actual source
-restrictions and removals still invalidate affected membership evidence immediately.
+Small exact-ID rumor and envelope queries use bounded primary-key reads, so resolving a few known messages does not scan
+unrelated history.
+
+Channel timelines ignore writes known to affect only other channels, even when they share a public-history partition.
+Relay-observation updates do not reload timelines or replay covered membership activity; visibility changes still
+refresh the affected projections.
+
+Covered membership activity applies committed additions, source changes and removals directly, keeping unaffected
+members visible without replaying the partition. Missing coverage, revision gaps and exceeded resident budgets trigger
+reconciliation instead of reporting the old activity as ready; source restrictions and removals withdraw affected
+membership evidence immediately.
 
 Channel readiness updates reuse resident content rather than restarting timeline reads. Membership readiness alone does
 not restart channel visibility work; changed membership and access evidence still do.

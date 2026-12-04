@@ -141,6 +141,7 @@ function snapshot(value: Record<string, unknown>, encode: boolean, embedded: boo
   // CORD-02 §8: invite-only fields and transition-local state never enter membership snapshots.
   for (const field of ["prev_root", "icon", "expires_at", "creator_npub", "label"]) delete out[field];
   delete out.private_history;
+  if (!Number.isSafeInteger(out.last_sever_epoch) || (out.last_sever_epoch as number) < 0) delete out.last_sever_epoch;
   // CORD-02 §8: two anchors, never the intermediate root/key or lineage cache.
   const heldRoots = encode ? [] : historyEntries(out.held_roots);
   if (heldRoots.length) out.held_roots = heldRoots;

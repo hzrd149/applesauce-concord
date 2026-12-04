@@ -20,6 +20,7 @@ export function parseExpiry(input: string, now: number = Date.now()): number {
 
 function renderInvite(invite: InviteDto): void {
   fields([
+    ["id", invite.id],
     ["url", invite.url],
     ["label", invite.label],
     ["community", invite.communityId],
@@ -57,9 +58,9 @@ export const inviteCommand = new Command()
     withDaemon(options, async (rpc) => {
       output(options, await rpc.call("invite.list", { community }), (invites) =>
         table(
-          ["token", "community", "label", "expires", "revoked", "url"],
+          ["id", "community", "label", "expires", "revoked", "url"],
           invites.map((i) => [
-            short(i.token, 8),
+            short(i.id, 8),
             short(i.communityId),
             i.label,
             i.expiresAt ? time(i.expiresAt) : "never",
@@ -69,7 +70,7 @@ export const inviteCommand = new Command()
         ));
     })
   )
-  .command("revoke <invite:string>", "Revoke one of your links by token or URL.")
+  .command("revoke <invite:string>", "Revoke one of your links by the id `invite list` prints, its label, or its URL.")
   .action((options, invite) =>
     withDaemon(options, async (rpc) => output(options, await rpc.call("invite.revoke", { invite }), renderInvite))
   )

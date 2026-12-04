@@ -16,8 +16,8 @@ export const DAEMON_PERMISSIONS: string[] = [
 export interface ConnectOptions {
   /** Spawn a background daemon when none is listening (default true). */
   autostart?: boolean;
-  /** Enable library debug logging in a spawned daemon. */
-  debug?: boolean;
+  /** Enable library debug logging in a spawned daemon: every Concord trace, or the {@link debugPattern} given. */
+  debug?: boolean | string;
   /** How long to wait for a spawned daemon's socket, in ms. */
   timeout?: number;
   /** Entry module to spawn; defaults to the CLI's `main.ts`. */
@@ -79,6 +79,15 @@ const LAUNCHER = 'log="$1"; shift; ' +
   'if command -v setsid >/dev/null 2>&1; then exec setsid "$@" >>"$log" 2>&1 </dev/null; ' +
   'else exec "$@" >>"$log" 2>&1 </dev/null; fi';
 
+/**
+ * The `DEBUG` pattern for `--debug [scope]`: every Concord trace by default; a bare word such as `startup` selects
+ * that trace (`applesauce:concord*:startup`); anything with `:` or `*` is passed through as a full pattern.
+ */
+export function debugPattern(debug: true | string): string {
+  if (debug === true || debug === "") return "applesauce:concord*";
+  return /[:*,\s]/.test(debug) ? debug : `applesauce:concord*:${debug}`;
+}
+
 /** Spawn a detached background daemon; resolves once the process is started (not yet listening). */
 export async function spawnDaemon(paths: Paths, options: ConnectOptions = {}): Promise<Deno.ChildProcess> {
   await ensureDirs(paths);
@@ -87,7 +96,7 @@ export async function spawnDaemon(paths: Paths, options: ConnectOptions = {}): P
   const entry = options.entry ?? (launcher ? new URL(launcher) : new URL("../../main.ts", import.meta.url));
   const { args, cwd } = daemonArgs(paths, entry);
   const env: Record<string, string> = {};
-  if (options.debug) env.DEBUG = "applesauce:concord*";
+  if (options.debug) env.DEBUG = debugPattern(options.debug);
   const child = new Deno.Command("sh", {
     args: ["-c", LAUNCHER, "concord-daemon", paths.log, Deno.execPath(), ...args],
     cwd,

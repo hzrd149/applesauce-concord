@@ -12,6 +12,7 @@ export type ConcordDiagnosticStage =
   | "invite-refresh"
   | "mirror-read"
   | "mirror-write"
+  | "community-create"
   | "community-list-save"
   | "community-list-restore"
   | "fragment-subscription"

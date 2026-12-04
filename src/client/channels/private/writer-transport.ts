@@ -23,7 +23,7 @@ import { type HistoryCheckpoints, historyReadScope } from "../../sync/history-ch
 
 /** What {@link PrivateWriterTransport} reads from relays with and admits through. */
 export interface PrivateWriterTransportOptions
-  extends Pick<PrivateChannelScope, "channelId" | "historySync" | "failed"> {
+  extends Pick<PrivateChannelScope, "channelId" | "historySync" | "sync" | "failed"> {
   /** Roles v2 restricted Chat policy; the transport runs only when present. */
   readonly writerChat?: Pick<PrivateChannelWriterChat, "policy" | "readHistory" | "receiveDelivery">;
   readonly state: Readonly<
@@ -84,7 +84,10 @@ export class PrivateWriterTransport {
 
   /** Read every source again, including ones already completed: live ingress dropped some of their wraps. */
   async resync(): Promise<void> {
-    if (!this.options.state.readable() || this.options.state.historical) return;
+    if (
+      !this.options.state.readable() || this.options.state.historical ||
+      this.options.sync?.get(this.options.channelId).current === false
+    ) return;
     // Overflow must not cancel the read already repairing the same sources.
     await this.work;
     if (!this.options.state.readable() || this.options.state.historical || this.options.state.disposed) return;
@@ -100,7 +103,8 @@ export class PrivateWriterTransport {
     if (state.historical || state.removalPending || state.disposed || !state.started || !writerChat) return;
     const policy = writerChat.policy();
     const ledger = policy?.ledger;
-    const history = this.options.historySync !== "off" || this.manualHistory;
+    const syncPolicy = this.options.sync?.get(this.options.channelId);
+    const history = syncPolicy?.history ?? (this.options.historySync !== "off" || this.manualHistory);
     const currentRead = keys.readKeys(false)[0];
     this.sessionReadKeys.add(currentRead.address);
     const activeWriter = ledger && ledger !== "unavailable" ? ledger.activeWriter : undefined;
@@ -120,6 +124,8 @@ export class PrivateWriterTransport {
       access?.key.pk,
       auth?.pk,
       relays,
+      syncPolicy?.current,
+      history,
     ]);
     if (signature === this.snapshot) return;
     this.snapshot = signature;
@@ -185,6 +191,7 @@ export class PrivateWriterTransport {
         });
       }
       for (const { read, selected, current } of groups) {
+        if (current ? syncPolicy?.current === false : !history) continue;
         if (controller.signal.aborted) break;
         const sources = new Map<string, ChannelChatSource[]>();
         for (const { writer, epoch } of selected) {
@@ -200,34 +207,45 @@ export class PrivateWriterTransport {
         const key = JSON.stringify([authors, read.address, read.epoch, auth?.pk, relays]);
         if (this.completed.has(key)) continue;
         const info = keys.sourceInfo({ read, channelId: this.options.channelId });
-        const run = (parent: AbortSignal) =>
-          jobs.read(
-            (signal) =>
-              streamAuthorBatch(
-                {
-                  ...context(signal),
-                  route: async (_info, decoded, _report, incoming) => {
-                    if (signal.aborted) return;
-                    const wrap = incoming ?? eventStore.getEvent(decoded.wrapId);
-                    const expected = decoded.wrapAuthor ? sources.get(decoded.wrapAuthor) : undefined;
-                    if (!expected) return;
-                    await this.options.queue.queue(async () => {
+        const run = (parent: AbortSignal) => {
+          const acquire = (parent: AbortSignal) =>
+            jobs.read(
+              (signal) =>
+                streamAuthorBatch(
+                  {
+                    ...context(signal),
+                    route: async (_info, decoded, _report, incoming) => {
                       if (signal.aborted) return;
-                      for (const candidate of expected) {
-                        const source = keys.refresh(candidate);
-                        const chat = source && bindOpenedChannelChat(decoded, source);
-                        if (!chat) continue;
-                        await this.options.admit.accept(wrap, chat);
-                        break;
-                      }
-                    });
+                      const wrap = incoming ?? eventStore.getEvent(decoded.wrapId);
+                      const expected = decoded.wrapAuthor ? sources.get(decoded.wrapAuthor) : undefined;
+                      if (!expected) return;
+                      await this.options.queue.queue(async () => {
+                        if (signal.aborted) return;
+                        for (const candidate of expected) {
+                          const source = keys.refresh(candidate);
+                          const chat = source && bindOpenedChannelChat(decoded, source);
+                          if (!chat) continue;
+                          await this.options.admit.accept(wrap, chat);
+                          break;
+                        }
+                      });
+                    },
                   },
-                },
-                authors,
-                new Map(authors.map((author) => [author, info])),
-              ),
-            parent,
-          );
+                  authors,
+                  new Map(authors.map((author) => [author, info])),
+                ),
+              parent,
+            );
+          return this.options.sync
+            ? this.options.sync.run(
+              this.options.channelId,
+              current ? "current" : "history",
+              parent,
+              acquire,
+              current ? authors[0] : `writer:${read.address}`,
+            )
+            : acquire(parent);
+        };
         const batch = await (!current && this.options.checkpoints
           ? this.options.checkpoints.run(
             `writer:${authors.map((author) => historyReadScope(author, info)).sort().join(":")}:${

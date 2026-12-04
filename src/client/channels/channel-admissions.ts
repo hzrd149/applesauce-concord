@@ -5,7 +5,7 @@ import type { StoredEnvelope } from "../storage/envelopes/database.ts";
 
 /**
  * One fact about a channel input that became durable history. An input first arrives without `row`, as soon as it is
- * retained; once its stored history row is read back, the same input arrives again with `row`.
+ * retained; once its committed history row is available, the same input arrives again with `row`.
  */
 export interface ChannelAdmission {
   /** The channel the input belongs to. */

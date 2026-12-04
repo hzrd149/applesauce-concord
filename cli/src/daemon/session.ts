@@ -1,6 +1,6 @@
 import { ConcordClient, type ConcordCommunity } from "@applesauce/concord/client";
 import { STOCK_RELAYS } from "@applesauce/concord/helpers";
-import { firstValueFrom, type Observable, timeout } from "rxjs";
+import { filter, firstValueFrom, type Observable, Subscription, take, timeout } from "rxjs";
 import { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { createEventLoaderForStore } from "applesauce-loaders/loaders";
@@ -17,6 +17,7 @@ import {
   loadStoredSigner,
   NSEC_ENV,
   parseSecretKey,
+  pubkeyOf,
   saveStoredSigner,
   type StoredSigner,
   toNpub,
@@ -24,19 +25,30 @@ import {
 import { AccountStorage } from "../storage/sqlite.ts";
 import type { DaemonSession, Handlers } from "./main.ts";
 import { log } from "./main.ts";
+import { MemberDirectory } from "./directory.ts";
 import { clientHandlers } from "./methods/index.ts";
+import { loadMemberProfile } from "./methods/profile.ts";
 
 type Signer = PrivateKeySigner | NostrConnectSigner;
+
+/** How long the member directory waits on relays for one member's profile. */
+const PROFILE_LOAD_WAIT = 15_000;
 
 /** What method handlers may use from the session. */
 export interface SessionAccess {
   readonly paths: Paths;
-  /** The running client, once `start()` has resolved; throws `NO_SIGNER` or `NOT_READY` otherwise. */
-  client(): Promise<ConcordClient>;
+  /**
+   * The running client, as soon as its joined communities are restored from local storage (`restored$`), or with
+   * `started` once `start()` has resolved: the account-level relay reads (Community List, Invite List, inbox) that
+   * membership and invite commands depend on. Throws `NO_SIGNER` or `NOT_READY` otherwise.
+   */
+  client(options?: ClientWait): Promise<ConcordClient>;
   /** The current config. */
   config(): Promise<CliConfig>;
   /** The signed-in user's public-event access; throws `NO_SIGNER` without a signer. Works when the client failed. */
   profiles(): Promise<ProfileAccess>;
+  /** The local member/profile index of the running client; throws like `client()`. */
+  directory(): Promise<MemberDirectory>;
 }
 
 /** Everything profile handlers need to read and publish the user's own public (non-Concord) events. */
@@ -47,6 +59,29 @@ export interface ProfileAccess {
   readonly signer: Signer;
   /** Publish to `relays` (or the fallback relays) plus extra relays; resolves the relays that accepted it. */
   publish(event: NostrEvent, relays?: string[]): Promise<string[]>;
+}
+
+/** What `client()` waits for. */
+export interface ClientWait {
+  /** Wait for the whole `start()`, not just the restored communities. */
+  started?: boolean;
+}
+
+/** `client()` for membership and invite commands, which depend on the account's relay reads. */
+export const STARTED: ClientWait = { started: true };
+
+/**
+ * Resolve when the client is usable for `wait`: restored (its joined communities' engines exist, without the Community
+ * List read's relay round of up to 15 s), or with `started` once `start()` resolved. A start that fails never
+ * restores, so its rejection ends either wait.
+ */
+export async function clientWait(
+  restored$: Observable<boolean>,
+  started: Promise<void>,
+  wait: ClientWait = {},
+): Promise<void> {
+  if (wait.started) return await started;
+  await Promise.race([firstValueFrom(restored$.pipe(filter(Boolean))), started]);
 }
 
 const NO_SIGNER_HINT =
@@ -62,6 +97,8 @@ export class Session implements DaemonSession, SessionAccess {
   #clientError?: string;
   #storage?: AccountStorage;
   #profiles?: ProfileAccess;
+  #directory?: MemberDirectory;
+  #removals?: Subscription;
   #lane: Promise<unknown> = Promise.resolve();
 
   constructor(readonly paths: Paths) {}
@@ -77,6 +114,14 @@ export class Session implements DaemonSession, SessionAccess {
     void this.#queue(() => this.#restore());
   }
 
+  /**
+   * Start with a signer held only in memory, ignoring and never writing the data directory's stored signer. For
+   * one-off tools that take a key interactively; the daemon itself always uses {@link start}.
+   */
+  startWith(signer: PrivateKeySigner): void {
+    void this.#queue(() => this.#activate(signer, "key"));
+  }
+
   async status(): Promise<{ signer: SignerStatus; client: ClientStatusDto | null; clientError?: string }> {
     return {
       signer: this.#signerStatus,
@@ -85,8 +130,8 @@ export class Session implements DaemonSession, SessionAccess {
     };
   }
 
-  async client(): Promise<ConcordClient> {
-    // Wait for any in-flight signer transition, then for the client's startup.
+  async client(options: ClientWait = {}): Promise<ConcordClient> {
+    // Wait for any in-flight signer transition, then for the client: restored, or fully started.
     await this.#lane;
     const client = this.#client;
     if (!client) {
@@ -94,7 +139,7 @@ export class Session implements DaemonSession, SessionAccess {
       throw this.#noSigner();
     }
     try {
-      await this.#clientReady;
+      await clientWait(client.restored$, this.#clientReady ?? Promise.resolve(), options);
     } catch (error) {
       throw new CliError(
         "NOT_READY",
@@ -103,6 +148,12 @@ export class Session implements DaemonSession, SessionAccess {
       );
     }
     return client;
+  }
+
+  async directory(): Promise<MemberDirectory> {
+    await this.client();
+    if (!this.#directory) throw new CliError("NOT_READY", "The member directory is not running");
+    return this.#directory;
   }
 
   config(): Promise<CliConfig> {
@@ -203,6 +254,14 @@ export class Session implements DaemonSession, SessionAccess {
       autoSaveCommunityList: true,
     });
     this.#client = client;
+    // Index members' names in the background so mentions and display names resolve locally.
+    this.#directory = new MemberDirectory({
+      client,
+      store: eventStore,
+      cache: this.#storage.profiles,
+      load: (member) => loadMemberProfile(eventStore, member, PROFILE_LOAD_WAIT),
+    });
+    this.#removals = logRemovals(client, log);
     log(`client starting for ${toNpub(pubkey)}`);
     this.#clientReady = client.start().then(
       () => log("client ready"),
@@ -219,6 +278,10 @@ export class Session implements DaemonSession, SessionAccess {
     const client = this.#client;
     this.#client = undefined;
     this.#clientReady = undefined;
+    this.#directory?.dispose();
+    this.#directory = undefined;
+    this.#removals?.unsubscribe();
+    this.#removals = undefined;
     if (client) {
       const communities = client.communities$.value
         .map((state) => client.getCommunity(state.material.community_id))
@@ -237,6 +300,25 @@ export class Session implements DaemonSession, SessionAccess {
     this.#signer = undefined;
     if (signer instanceof NostrConnectSigner) await signer.close().catch(() => {});
     this.#signerStatus = { type: "none", state: "none" };
+  }
+
+  /**
+   * Refuse to replace a stored identity unless `force`: the old local key would be gone for good, as happened when one
+   * agent ran `set-key` in another's data directory. Setting the same key again is allowed.
+   */
+  async #guardSigner(force: boolean | undefined, pubkey?: string): Promise<void> {
+    if (force) return;
+    const stored = await loadStoredSigner(this.paths);
+    if (!stored) return;
+    if (pubkey && stored.type === "key" && pubkeyOf(stored.key) === pubkey) return;
+    const who = this.#signerStatus.npub ?? (stored.type === "key" ? toNpub(pubkeyOf(stored.key)) : "a remote signer");
+    throw new CliError(
+      "SIGNER_EXISTS",
+      `This data directory already signs as ${who}`,
+      stored.type === "key"
+        ? "Use another --data-dir for a new identity, or pass --force to delete this key for good."
+        : "Use another --data-dir for a new identity, or pass --force to replace it.",
+    );
   }
 
   /** Replace the persisted signer (or clear it) and rebuild the client. */
@@ -267,11 +349,14 @@ export class Session implements DaemonSession, SessionAccess {
     return {
       ...clientHandlers(this),
       "signer.status": () => this.#signerStatus,
-      "signer.setKey": ({ key, generate }) => {
+      "signer.setKey": async ({ key, generate, force }) => {
         if (!key && !generate) throw new CliError("BAD_REQUEST", "Pass a key or ask to generate one");
-        return this.#replaceSigner({ type: "key", key: key ? parseSecretKey(key) : generateKey() });
+        const hex = key ? parseSecretKey(key) : generateKey();
+        await this.#guardSigner(force, pubkeyOf(hex));
+        return this.#replaceSigner({ type: "key", key: hex });
       },
-      "signer.connect": async ({ uri }, ctx) => {
+      "signer.connect": async ({ uri, force }, ctx) => {
+        await this.#guardSigner(force);
         const options = { pool: this.#pool, onAuth: async (url: string) => ctx.emit({ auth: url }) };
         const trimmed = uri.trim();
         let signer: NostrConnectSigner;
@@ -294,8 +379,10 @@ export class Session implements DaemonSession, SessionAccess {
         }
         return this.#replaceSigner({ type: "bunker", nbunksec: signer.getNbunksec() }, signer);
       },
-      "signer.nostrconnect": async ({ relays, name, timeout }, ctx) => {
+      "signer.nostrconnect": async ({ relays, name, timeout, force }, ctx) => {
         if (!relays.length) throw new CliError("BAD_REQUEST", "Pass at least one relay for the remote signer");
+        // Before the handshake, so nobody approves a connection that is then refused.
+        await this.#guardSigner(force);
         const signer = new NostrConnectSigner({
           relays,
           signer: new PrivateKeySigner(),
@@ -315,7 +402,10 @@ export class Session implements DaemonSession, SessionAccess {
         }
         return this.#replaceSigner({ type: "bunker", nbunksec: signer.getNbunksec() }, signer);
       },
-      "signer.logout": () => this.#replaceSigner(undefined),
+      "signer.logout": async ({ force }) => {
+        if ((await loadStoredSigner(this.paths))?.type === "key") await this.#guardSigner(force);
+        return this.#replaceSigner(undefined);
+      },
       "config.get": () => this.config(),
       "config.set": async ({ key, values }) => {
         const spec = CONFIG_KEYS[key];
@@ -408,4 +498,34 @@ function withTimeout<T>(promise: Promise<T>, ms: number, signal: AbortSignal): P
     abort.addEventListener("abort", onAbort, { once: true });
     promise.then(resolve, reject).finally(() => abort.removeEventListener("abort", onAbort));
   });
+}
+
+/**
+ * Write one daemon-log line for each community a Refounding excludes this account from (banned with --refound). The
+ * client then drops it and its local history, so without this the community just vanishes from `community list`.
+ */
+export function logRemovals(
+  client: Pick<ConcordClient, "communities$" | "getCommunity">,
+  write: (line: string) => void,
+): Subscription {
+  const seen = new Set<string>();
+  const bag = new Subscription();
+  bag.add(client.communities$.subscribe((states) => {
+    for (const state of states) {
+      const id = state.material.community_id;
+      const community = seen.has(id) ? undefined : client.getCommunity(id);
+      if (!community) continue;
+      seen.add(id);
+      bag.add(
+        community.status$.pipe(filter((s) => s.phase === "removed"), take(1)).subscribe(() =>
+          write(
+            `removed from community ${id.slice(0, 12)} (${
+              state.metadata?.name ?? "unnamed"
+            }): a Refounding excluded this account, so the community and its local history were dropped`,
+          )
+        ),
+      );
+    }
+  }));
+  return bag;
 }

@@ -1,5 +1,20 @@
 import type { ChannelKey, CommunityListCommunity, JoinMaterial, PrivateHistoryRead } from "../types.ts";
 
+/** Read a trusted account snapshot's accepted sever watermark; malformed extensions carry no policy. */
+export function lastSeverEpoch(material: { last_sever_epoch?: unknown }): number {
+  const epoch = material.last_sever_epoch;
+  return typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch > 0 ? epoch : 0;
+}
+
+/**
+ * CORD-06 §3: fresh material cannot prove that earlier epochs never severed.
+ * Until account policy is known, retire links older than the acquired root.
+ */
+export function inviteRetirementEpoch(material: JoinMaterial): number {
+  const epoch = material.last_sever_epoch;
+  return typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 0 ? epoch : material.root_epoch;
+}
+
 /** A malformed local archive record cannot grant a route or fence a current key. */
 export function isPrivateHistoryRead(read: unknown): read is PrivateHistoryRead {
   if (!read || typeof read !== "object") return false;

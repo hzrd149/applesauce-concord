@@ -12,6 +12,6 @@ export async function write<T>(
 ): Promise<T> {
   const changes: EnvelopeChange[] = [];
   const result = await backend.run(true, (tx) => work(tx, changes));
-  if (changes.length) backend.notify(changes);
+  if (changes.length) backend.notify(structuredClone(changes));
   return result;
 }

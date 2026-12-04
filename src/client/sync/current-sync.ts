@@ -34,12 +34,18 @@ import { sameMaterialCoordinate } from "./root-coordinate.ts";
 import { type CurrentRelayMigration, RelayMigration } from "./relay-migration.ts";
 import type { EpochResult } from "./epoch-selection.ts";
 import { syncAuthorityEpoch } from "./current-authority-read.ts";
+import { StartupTrace } from "./startup-trace.ts";
 import type { StreamBatch, StreamSyncContext } from "./sync-stream.ts";
 import type { EpochWalkInputs, PlaneIngress, SyncRead } from "./context.ts";
 import type { ControlRecoveryScope } from "./control-recovery.ts";
+import type { ChannelSyncPolicies } from "../channels/sync-policy.ts";
 
 /** Exact requested capabilities; unrelated view emissions must preserve these values. */
 export interface CurrentRoutes {
+  /** Channel ids for local live activity reporting, separate from relay coverage. */
+  liveChannels?: ReadonlyMap<string, string>;
+  /** Selected live-only message authors whose native reconnect filters use a fresh boundary. */
+  freshAuthors?: string[];
   live: string[];
   auth: string[];
   data: ReadonlyMap<string, PlaneInfo>;
@@ -72,6 +78,7 @@ export interface StartupHooks {
 }
 
 export interface CurrentSyncOptions {
+  channelSync?: ChannelSyncPolicies;
   terminalReady: () => Promise<void>;
   /** The held community transport; each read snapshots its live relay set. */
   transport: SyncRead;
@@ -191,6 +198,9 @@ export class CurrentSync {
   readonly #migration?: RelayMigration;
   #refreshing = false;
   #refreshRequested = false;
+  #authorityDispatched = false;
+  readonly #policyOwner = Symbol("community-current");
+  #trace?: StartupTrace;
 
   constructor(private readonly options: CurrentSyncOptions) {
     if (options.migration) {
@@ -224,6 +234,10 @@ export class CurrentSync {
   }
   get readReady(): boolean {
     return this.#readReady;
+  }
+  /** Initial authority transport was dispatched (or its finite attempt ended); not EOSE/readiness. */
+  get messageReady(): boolean {
+    return this.#readReady && this.#authorityDispatched;
   }
   get authorityPending(): boolean {
     return this.#pending.value;
@@ -348,7 +362,7 @@ export class CurrentSync {
     const relays = sorted(input.relays);
     if (this.#wave && this.#wave.key !== this.#scopeKey(relays)) this.#wave.cancel();
     const targets = { ...input, live, auth, relays };
-    const key = JSON.stringify([live, auth, relays]);
+    const key = JSON.stringify([live, auth, relays, input.freshAuthors]);
     if (key !== this.#liveKey || !this.#live || this.#live.closed) this.#openLive(targets, key);
     else if (allowSameKeyRestart) this.#live.retry();
     const authSet = new Set(auth);
@@ -356,7 +370,12 @@ export class CurrentSync {
     const changed: string[] = [];
     for (const [author, info] of input.data) {
       if (next.size >= MAX_DATA_REQUESTS) break;
-      const key = JSON.stringify([relays, authSet.has(author), planeKey(author, info)]);
+      const key = JSON.stringify([
+        relays,
+        authSet.has(author),
+        planeKey(author, info),
+        info.channelId && this.options.channelSync?.get(info.channelId).priority,
+      ]);
       const existing = this.#selected.get(author);
       const request = existing?.key === key ? existing : { key, info, relays };
       next.set(author, request);
@@ -367,6 +386,18 @@ export class CurrentSync {
     }
     const previous = this.#selected;
     this.#selected = next;
+    const channelIds = new Set(
+      [...previous.values(), ...next.values()].flatMap(({ info }) =>
+        info.type === "channel" && info.channelId ? [info.channelId] : []
+      ),
+    );
+    for (const id of channelIds) {
+      this.options.channelSync?.selectCurrent(
+        id,
+        [...next].filter(([, { info }]) => info.type === "channel" && info.channelId === id).map(([author]) => author),
+        this.#policyOwner,
+      );
+    }
     let stoppedCoverage: Map<string, ConcordPlaneSyncCoverage> | undefined;
     for (const [author, request] of previous) {
       if (next.get(author) === request) continue;
@@ -380,7 +411,12 @@ export class CurrentSync {
           stoppedCoverage.set(author, { ...existing, state: "incomplete" });
         }
         const queued = this.#queued.delete(author);
-        if (queued || job) this.options.forwardHistory?.(author, request.info);
+        if (
+          (queued || job) &&
+          (!request.info.channelId || this.options.channelSync?.get(request.info.channelId).history !== false)
+        ) {
+          this.options.forwardHistory?.(author, request.info);
+        }
       }
     }
     if (stoppedCoverage) this.#coverage.next(stoppedCoverage);
@@ -413,6 +449,7 @@ export class CurrentSync {
   observeDataGap(author: string, recoverable: boolean, cause: unknown): void {
     const request = this.#selected.get(author);
     if (!request || this.#cancel.signal.aborted) return;
+    if (request.info.channelId) this.options.channelSync?.gap(request.info.channelId);
     if (recoverable && !this.#queued.has(author)) {
       this.#queued.set(author, request);
       this.#pumpData();
@@ -484,6 +521,11 @@ export class CurrentSync {
     this.#live = undefined;
     this.#liveKey = undefined;
     this.#queued.clear();
+    for (
+      const id of new Set([...this.#selected.values()].flatMap(({ info }) => info.channelId ? [info.channelId] : []))
+    ) {
+      this.options.channelSync?.selectCurrent(id, [], this.#policyOwner);
+    }
     this.#selected.clear();
     this.#liveDataGaps.clear();
     this.#dataOverflow = false;
@@ -531,7 +573,10 @@ export class CurrentSync {
   #reportUsable(): void {
     if (this.#cancel.signal.aborted || !this.#readReady || this.#usable.value) return;
     if (this.#phase.value === "syncing") this.#setPhase("live");
-    if (!this.#cancel.signal.aborted) this.#usable.next(true);
+    if (!this.#cancel.signal.aborted) {
+      this.#usable.next(true);
+      this.#trace?.mark("usable", "accepted");
+    }
   }
 
   #openLive(routes: CurrentRoutes, key: string): void {
@@ -543,6 +588,7 @@ export class CurrentSync {
       relays: routes.relays,
       authors: routes.live,
       auth: routes.auth,
+      freshAuthors: routes.freshAuthors,
       onAuthRequired: signers.onAuthRequired,
       next: (wire) => {
         if (this.#live !== branch || !this.#readReady) return;
@@ -553,7 +599,22 @@ export class CurrentSync {
         }
       },
       error: (cause) => this.#liveError(cause),
-      recovered: () => this.#events.next({ type: "relay-recovered" }),
+      recovered: () => {
+        this.#events.next({ type: "relay-recovered" });
+        for (const [author, request] of this.#selected) {
+          if (request.info.type === "channel") this.#queued.set(author, request);
+        }
+        this.#pumpData();
+      },
+      changed: () => {
+        for (const id of new Set(routes.liveChannels?.values())) {
+          const opened = [...routes.liveChannels ?? []].some(([author, channel]) =>
+            channel === id && this.#live?.listening(author)
+          );
+          this.options.channelSync?.live(id, opened);
+        }
+      },
+      clock: this.options.walkInputs().now,
     });
     branch.start();
   }
@@ -567,11 +628,11 @@ export class CurrentSync {
   }
 
   #pumpData(): void {
-    if (this.#cancel.signal.aborted) return;
+    if (this.#cancel.signal.aborted || !this.#authorityDispatched) return;
     for (const [author, request] of this.#queued) {
       const { key, info, relays } = request;
-      // Bound logical producers independently of transport completion:
-      // a pending peer for one author must not prevent another author's healthy relay read.
+      // Bound descriptor owners; the shared channel policy separately limits actual logical producers.
+      // Relay sources within an admitted read still progress independently.
       if (this.#data.size >= MAX_DATA_REQUESTS) break;
       if (this.#data.has(author)) continue;
       this.#queued.delete(author);
@@ -594,6 +655,8 @@ export class CurrentSync {
           }
         },
         current,
+        undefined,
+        this.options.channelSync,
       );
       const progress = lane.progress$.subscribe(({ batch }) => {
         if (current()) this.recordCoverage(author, "current", batch, undefined, info.epoch, true);
@@ -632,14 +695,22 @@ export class CurrentSync {
   async #walk(): Promise<void> {
     const { options } = this;
     const signal = this.#cancel.signal;
+    const trace = this.#trace = new StartupTrace(options.transport.logger, { scope: "startup" });
+    trace.mark("startup", "started");
     try {
       await options.terminalReady();
       if (signal.aborted) return;
       options.startup.prepare();
       if (signal.aborted) return;
       this.#readReady = true;
+      this.#authorityDispatched = false;
       this.refresh();
-      options.startup.opened();
+      const opened = () => {
+        if (this.#authorityDispatched || signal.aborted || !this.#readReady) return;
+        this.#authorityDispatched = true;
+        options.startup.opened();
+        this.#pumpData();
+      };
       let retries = 0;
       while (!signal.aborted && this.#readReady) {
         if (this.#detached.size >= (options.maxDetachedReads ?? 4)) {
@@ -679,6 +750,10 @@ export class CurrentSync {
         let settleCurrent: Promise<unknown> | undefined;
         const current = () => !readSignal.aborted && sameMaterialCoordinate(initial, options.material$.value);
         const read = syncAuthorityEpoch(context, initial, undefined, {
+          onTransportStart: () => {
+            if (!current()) return;
+            opened();
+          },
           resolveControlEvidence: (pending, recovery) => options.resolveControl(initial, pending, recovery),
           pendingControl$: options.pendingControl$?.pipe(filter(current)),
           incoming: {
@@ -714,6 +789,11 @@ export class CurrentSync {
         }).catch((error) => {
           if (!scope.signal.aborted) throw error;
         });
+        // Empty, skipped or failed transports must not leave the bulk gate parked forever.
+        void read.finally(() => {
+          if (!current()) return;
+          opened();
+        }).catch(() => {});
         // A different accepted coordinate need not wait for a cancelled
         // wave's already-dispatched writes. The transport owner tracks and
         // drains those writes independently, including on teardown.
@@ -772,16 +852,20 @@ export class CurrentSync {
         if (!this.#usable.value) this.#reportUsable();
         if (signal.aborted) return;
         this.#authoritative.next(true);
+        trace.mark("authoritative", "accepted");
         options.startup.settled();
         this.refresh();
         return;
       }
     } catch (cause) {
+      trace.mark("startup", signal.aborted ? "cancelled" : "error");
       if (signal.aborted) return;
       this.#started = false;
       this.pause();
       this.#events.next({ type: "startup-error", cause });
       if (!signal.aborted) this.#setPhase("error");
+    } finally {
+      trace.mark("startup", signal.aborted ? "cancelled" : "finished");
     }
   }
 }

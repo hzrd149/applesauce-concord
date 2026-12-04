@@ -1,6 +1,6 @@
 import { CliError, type ErrorCode } from "./errors.ts";
 import { LineWriter, readLines } from "./framing.ts";
-import { isResponse, isStreamEvent } from "./protocol.ts";
+import { isProgress, isResponse, isStreamEvent } from "./protocol.ts";
 import type { MethodName, Params, Result } from "./methods.ts";
 
 interface Pending {
@@ -16,6 +16,11 @@ export class RpcClient implements Disposable {
   readonly #writer: LineWriter;
   readonly #reader: Promise<void>;
   #closed = false;
+
+  /** Receives each warning the daemon attaches to a result. */
+  onWarning: (message: string) => void = () => {};
+  /** Receives progress notes while a request waits on something slow. */
+  onProgress: (message: string) => void = () => {};
 
   private constructor(private readonly conn: Deno.UnixConn) {
     this.#writer = new LineWriter(conn.writable.getWriter());
@@ -50,7 +55,9 @@ export class RpcClient implements Disposable {
   async #read(): Promise<void> {
     try {
       for await (const message of readLines(this.conn.readable)) {
-        if (isStreamEvent(message)) {
+        if (isProgress(message)) {
+          if (this.#pending.has(message.params.id)) this.onProgress(message.params.message);
+        } else if (isStreamEvent(message)) {
           this.#pending.get(message.params.id)?.onEvent?.(message.params.data);
         } else if (isResponse(message)) {
           const pending = this.#pending.get(message.id);
@@ -61,7 +68,10 @@ export class RpcClient implements Disposable {
             pending.reject(
               new CliError((data?.code ?? "INTERNAL") as ErrorCode, message.error.message, data?.hint, data?.details),
             );
-          } else pending.resolve(message.result);
+          } else {
+            for (const warning of message.warnings ?? []) this.onWarning(warning);
+            pending.resolve(message.result);
+          }
         }
       }
     } catch {

@@ -98,6 +98,8 @@ import type {
   WriterPostingMaterial,
 } from "../../helpers/channel-chat.ts";
 import { channelPartition } from "../storage/envelopes/partitions.ts";
+import { ChannelSyncPolicies, type ConcordChannelSyncPolicy, type ConcordChannelSyncStatus } from "./sync-policy.ts";
+import { ChannelCatchupScheduler } from "../sync/channel-catchup.ts";
 
 /** Account-scoped writer policy; the engine never treats a held secret as Roster authority. */
 export interface PrivateChannelWriterChat {
@@ -108,10 +110,12 @@ export interface PrivateChannelWriterChat {
   /** Omit when the owning community runs access-plane transport itself. */
   readonly receiveDelivery?: (received: ReceivedChannelDelivery) => void | Promise<void>;
   /** Durable writer admission and take-backs for a generation-scoped channel. */
-  readonly scopedAccess: Pick<
-    ChannelAccess,
-    "admit" | "refresh" | "allowsTransient" | "observe" | "readWindow" | "invalidations"
-  >;
+  readonly scopedAccess:
+    & Pick<
+      ChannelAccess,
+      "admit" | "refresh" | "allowsTransient" | "observe" | "readWindow" | "invalidations"
+    >
+    & Partial<Pick<ChannelAccess, "admitWithRow">>;
 }
 
 /** Verified delivery on the accepted root's forward rekey address. */
@@ -201,6 +205,10 @@ export interface PrivateChannelAuthority {
 }
 
 interface PrivateChannelOptions {
+  /** Initial automatic message policy for a standalone private engine. */
+  channelSync?: Partial<ConcordChannelSyncPolicy>;
+  /** @internal Community-owned channel-id policy shared with stable handles. */
+  sharedSync?: ChannelSyncPolicies;
   /**
    * The community authority this channel reads. `.value` is read synchronously wherever a decision is made or
    * rechecked; each emission marks an authority change, so retained rekeys are retried without a retransmission and
@@ -293,6 +301,10 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
  * consumers read {@link timeline} for ban-aware inputs, or the scoped partition for diagnostics.
  */
 export class ConcordPrivateChannel {
+  private readonly sync: ChannelSyncPolicies;
+  private readonly syncOwner: symbol = Symbol("private-current");
+  /** Local acquisition activity, separate from authority lifecycle and relay coverage. */
+  readonly syncStatus$: Observable<ConcordChannelSyncStatus>;
   /** The channel's current epoch (bumps on each adopted Rekey). */
   readonly epoch$: ValueStream<number>;
   /** The channel's sync-lifecycle phase (idle → syncing → live; removed/error). */
@@ -356,7 +368,7 @@ export class ConcordPrivateChannel {
    *  never shared with the parent community (T-15-01). */
   private signers: StreamSigners;
 
-  private liveSub?: Subscription;
+  private liveSub?: LiveCapabilities;
   /** Reacts to every later `extraRelays` emission (D-08/D-09): re-opens the live
    *  subscription once one already exists, so a no-op emission before the
    *  channel has ever gone live cannot prematurely open its socket, and a real
@@ -383,6 +395,7 @@ export class ConcordPrivateChannel {
 
   /** Schedule a fresh optional history pass, preserving retained messages. */
   retryHistory(): void {
+    this.sync.retryHistory();
     if (this.state.disposed) return;
     this.historyCheckpoints.retry();
     this.workers.retryHistory();
@@ -438,6 +451,14 @@ export class ConcordPrivateChannel {
     );
     this.state = new PrivateChannelState(this.lifecycle, key, options.cleanupBlocked);
     this.jobs = new PrivateChannelJobs();
+    this.sync = options.sharedSync ?? new ChannelSyncPolicies(
+      options.channelSync ?? {},
+      options.historySync !== "off",
+      new ChannelCatchupScheduler(),
+      options.authority.value.material.community_id,
+      () => this.refreshSync(),
+    );
+    this.syncStatus$ = this.sync.observe(this.id).pipe(takeUntil(this.timelineDisposed$));
     this.banSnapshots = new PrivateChannelBans(!options.writerChat, options.bans !== undefined);
     this.activity = new PrivateHistoryActivity(this.historySyncing$);
     this.historyCheckpoints = new HistoryCheckpoints(async () => options.partition);
@@ -451,6 +472,7 @@ export class ConcordPrivateChannel {
       eventStore: options.eventStore,
       writerChat: options.writerChat,
       historySync: options.historySync,
+      sync: this.sync,
       now: options.now,
       state: this.state,
       jobs: this.jobs,
@@ -470,6 +492,7 @@ export class ConcordPrivateChannel {
       notify: () => this.rotation.notify(),
     });
     this.workers = new PrivateChannelSyncWorkers({
+      sync: this.sync,
       checkpoints: this.historyCheckpoints,
       ...pick(scope, ["channelId", "authority", "historySync", "state", "jobs", "activity", "reads", "failed"]),
       ledger,
@@ -501,6 +524,7 @@ export class ConcordPrivateChannel {
       ephemeralInput: this.ephemeralInput,
     });
     this.writerTransport = new PrivateWriterTransport({
+      sync: this.sync,
       checkpoints: this.historyCheckpoints,
       ...pick(scope, ["channelId", "writerChat", "historySync", "state", "jobs", "reads", "eventStore", "failed"]),
       ledger,
@@ -510,6 +534,7 @@ export class ConcordPrivateChannel {
       admit,
     });
     this.archive = new PrivateArchiveRead({
+      sync: this.sync,
       checkpoints: this.historyCheckpoints,
       ...pick(scope, ["channelId", "writerChat", "historySync", "state", "jobs", "activity", "reads", "failed"]),
       keys,
@@ -606,6 +631,7 @@ export class ConcordPrivateChannel {
         },
         (info, decoded, wrap) => this.ledger.noteIncoming(info, decoded, wrap),
         (author, recoverable) => {
+          this.sync.gap(this.id);
           if (recoverable) this.workers.noteMessageGap(author);
         },
       );
@@ -661,6 +687,26 @@ export class ConcordPrivateChannel {
   /** The channel's stable id — unchanged across rekeys, unlike its key and epoch. */
   get channelId(): string {
     return this.id;
+  }
+
+  /** Merge explicit message acquisition overrides; required authority evidence remains independent. */
+  setSync(policy: Partial<ConcordChannelSyncPolicy>): void {
+    this.sync.set(this.id, policy);
+  }
+
+  /** Restore inherited message acquisition defaults. */
+  resetSync(): void {
+    this.sync.set(this.id, {}, true);
+  }
+
+  /** @internal Reconcile optional messages without restarting required authority acquisition. */
+  refreshSync(): void {
+    if (!this.state.started || this.state.disposed) return;
+    this.workers.refreshSync();
+    this.writerTransport.stop();
+    this.openLive();
+    this.writerTransport.start();
+    this.archive.start();
   }
 
   private get channelKey(): ChannelKey {
@@ -833,6 +879,7 @@ export class ConcordPrivateChannel {
   setHistorical(): void {
     if (this.state.disposed || this.state.historical || this.state.accessFenced) return;
     this.lifecycle.historical = true;
+    this.sync.selectCurrent(this.id, [], this.syncOwner);
     this.lifecycle.authorityRevision++;
     this.ledger.clear();
     this.walkRevision++;
@@ -900,7 +947,11 @@ export class ConcordPrivateChannel {
     const teardown = this.teardown;
     teardown.own("disposed", () => this.lifecycle.disposed = true);
     teardown.own("lifetime", () => this.lifetime.abort());
-    teardown.own("cancellation", () => this.jobs.abort());
+    teardown.own("cancellation", () => {
+      if (!this.opts.sharedSync) this.sync.dispose();
+      else this.sync.selectCurrent(this.id, [], this.syncOwner);
+      this.jobs.abort();
+    });
     teardown.own("writer-transport", () => this.writerTransport.abort());
     teardown.own("retention-timer", () => this.retention.cancelTimer());
     teardown.own("writer-evidence", () => this.writerEvidence.clear());
@@ -1128,11 +1179,17 @@ export class ConcordPrivateChannel {
       ? ledger.activeWriter.writer
       : undefined;
     const access = this.writerCapability.accessPlane()?.key;
+    const syncPolicy = this.sync.get(this.id);
+    this.sync.selectCurrent(
+      this.id,
+      syncPolicy.current ? [this.keys.current.pk, ...(active ? [active] : [])] : [],
+      this.syncOwner,
+    );
     const authors = [
       ...new Set([
-        this.keys.current.pk,
+        ...(syncPolicy.live ? [this.keys.current.pk] : []),
         ...rekeys.map(({ key }) => key.pk),
-        ...(active ? [active] : []),
+        ...(active && syncPolicy.live ? [active] : []),
         ...(access ? [access.pk] : []),
       ]),
     ];
@@ -1148,7 +1205,9 @@ export class ConcordPrivateChannel {
     // neither actually changed.
     const targets = this.transport();
     const authenticates = active ? this.writerCapability.writerAuthKey(active) !== undefined : false;
-    const sig = `${[...authors].sort().join(",")}|${[...targets].sort().join(",")}|${authenticates}`;
+    const sig = `${[...authors].sort().join(",")}|${
+      [...targets].sort().join(",")
+    }|${authenticates}|${syncPolicy.current}`;
     if (sig === this.liveAuthors && this.liveSub && !this.liveSub.closed) return;
     this.liveAuthors = sig;
     this.signers.register([this.keys.current, ...rekeys.map(({ key }) => key), ...(access ? [access] : [])]);
@@ -1159,6 +1218,20 @@ export class ConcordPrivateChannel {
       authors,
       auth: active && !authenticates ? authors.filter((author) => author !== active) : authors,
       onAuthRequired: this.writerCapability.onWriterAuthRequired,
+      clock: this.opts.now,
+      freshAuthors: syncPolicy.current ? [] : [this.keys.current.pk, ...(active ? [active] : [])],
+      recovered: () => {
+        if (this.sync.get(this.id).current) {
+          this.workers.startMessageJobs();
+          void this.writerTransport.resync().catch((cause) => this.backgroundFailed(cause));
+        }
+      },
+      changed: () =>
+        this.sync.live(
+          this.id,
+          this.liveSub?.listening(this.keys.current.pk) === true ||
+            (!!active && this.liveSub?.listening(active) === true),
+        ),
       next: (event) => this.ingest(event),
       error: (cause) => {
         if (subscription.allTerminated) this.failRotation(cause);

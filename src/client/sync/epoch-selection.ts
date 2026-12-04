@@ -245,6 +245,19 @@ export async function readIncomingOwnerSuccessor(
     return { kind: "none" };
   }
   const winner = lowest.find((outcome) => outcome.next.material.control_root !== undefined) ?? first;
+  // CORD-06 §3: these authenticated chunks share the owner's exact continuity
+  // point; timestamp grouping must not hide a late sever mark.
+  const sever = [...generations.values()].some((chunks) => chunks.some(({ parsed }) => parsed.sever));
+  if (sever) {
+    winner.next = deriveConcordKeys(
+      {
+        ...winner.next.material,
+        last_sever_epoch: Math.max(winner.next.material.last_sever_epoch ?? 0, winner.epoch),
+      },
+      channels,
+      winner.next,
+    );
+  }
   // CORD-06 §3: validated losing successors are readable archives, not
   // accepted lineage, and never carry their own predecessor retirement cut.
   const losing = new Map<string, HeldRootEntry>();
@@ -258,6 +271,7 @@ export async function readIncomingOwnerSuccessor(
       prev_root: material.community_root,
       refounder: owner,
       candidate_id: `${owner}:${ROOT_SCOPE_HEX}:${nextEpoch}:${commitment}`,
+      ...(sever ? { sever: true } : {}),
       ...(pair.control_pk !== undefined ? { control_pk: pair.control_pk } : {}),
       ...(pair.control_root !== undefined ? { control_root: pair.control_root } : {}),
     });

@@ -67,6 +67,35 @@ export function selectedControlHead(state: CommunityState, eid: string): Verifie
   return head;
 }
 
+/** Shared active-Roster candidate selection; keep display Roles out of authority when their support is suspended. */
+function verifiedRoleCandidates(state: CommunityState): Role[] {
+  const verification = state.controlVerification;
+  return state.roles.filter((role) =>
+    verification?.heads.get(role.role_id)?.vsk === (state.everyone ? VSK.ROLE_V2 : VSK.ROLE) &&
+    !verification.suspended.has(role.role_id)
+  );
+}
+
+/**
+ * Currently standing, nondeleted Roles from a verified folded snapshot (CORD-04 §§1–2, §8).
+ *
+ * Unlike display `roles$`, this excludes suspended Roles and mismatched or missing selected-head evidence.
+ * Uses the active legacy or Roles v2 Roster without resolving new authority or changing the snapshot.
+ * Missing or foreign-community verification returns no Roles.
+ */
+export function standingRoles(state: CommunityState): Role[] {
+  const verification = state.controlVerification;
+  if (!verification || verification.communityId !== state.material.community_id) return [];
+  return verifiedRoleCandidates(state).filter((role) => {
+    if (role.deleted) return false;
+    try {
+      return selectedControlHead(state, role.role_id) !== undefined;
+    } catch {
+      return false;
+    }
+  });
+}
+
 /**
  * A member's effective rank and permissions from the owner-rooted role and grant chain.
  *
@@ -81,12 +110,7 @@ export function controlStanding(view: ControlWriteView, member: string): Standin
   const eid = grantLocator(hexToBytes(view.material.community_id), member);
   const supported = verification?.communityId === state.material.community_id && !state.banlist.has(member) &&
     !verification.suspended.has(eid) && (state.everyone || verification.heads.get(eid)?.vsk === VSK.GRANT);
-  const roles = new Map<string, Role>(
-    state.roles.filter((r) =>
-      verification?.heads.get(r.role_id)?.vsk === (state.everyone ? VSK.ROLE_V2 : VSK.ROLE) &&
-      !verification.suspended.has(r.role_id)
-    ).map((r) => [r.role_id, r]),
-  );
+  const roles = new Map<string, Role>(verifiedRoleCandidates(state).map((role) => [role.role_id, role]));
   return resolveStanding(
     member,
     state.material.owner,

@@ -1,8 +1,8 @@
 import { ensureDirs, type Paths } from "../paths.ts";
-import { CliError } from "../rpc/errors.ts";
 import type { MethodName, Params, Result } from "../rpc/methods.ts";
 import type { DaemonStatus } from "../rpc/types.ts";
 import { VERSION } from "../version.ts";
+import { SourceWatch } from "../source.ts";
 import { type Handler, type HandlerContext, RpcServer } from "./server.ts";
 
 /** Typed handler for one method. */
@@ -64,6 +64,8 @@ export async function runDaemon(paths: Paths, options: RunDaemonOptions = {}): P
   }
 
   const startedAt = Math.floor(Date.now() / 1000);
+  // The commit this daemon loaded its code from, compared with the checkout on request.
+  const source = await SourceWatch.start();
   const session = (options.session ?? emptySession)(paths);
   const stopped = Promise.withResolvers<void>();
   const stop = () => stopped.resolve();
@@ -75,10 +77,12 @@ export async function runDaemon(paths: Paths, options: RunDaemonOptions = {}): P
     dataDir: paths.dataDir,
     socket: paths.socket,
     ...(await session.status()),
+    source: await source.check(),
   });
 
   const core: Handlers = {
     "daemon.status": status,
+    "daemon.source": () => source.check(),
     "daemon.stop": () => {
       setTimeout(stop, 0);
       return { stopping: true };
@@ -135,15 +139,4 @@ export async function runDaemon(paths: Paths, options: RunDaemonOptions = {}): P
 /** Timestamped daemon log line (stdout goes to the daemon log when backgrounded). */
 export function log(message: string): void {
   console.log(`${new Date().toISOString()} ${message}`);
-}
-
-/** Throw unless the session has a running client. */
-export function requireValue<T>(
-  value: T | undefined | null,
-  code: "NO_SIGNER" | "NOT_READY",
-  message: string,
-  hint?: string,
-): T {
-  if (value === undefined || value === null) throw new CliError(code, message, hint);
-  return value;
 }

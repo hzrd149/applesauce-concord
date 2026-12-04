@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import type { ConcordChannelMessage, ConcordInviteLink } from "@applesauce/concord/client";
+import { npubEncode } from "applesauce-core/helpers/pointers";
 import { inviteDto, messageDto, roleDto } from "../dto.ts";
 
 Deno.test("inviteDto never carries the link signer secret", () => {
@@ -18,6 +19,7 @@ Deno.test("inviteDto never carries the link signer secret", () => {
   const dto = inviteDto(link);
   expect(JSON.stringify(dto)).not.toContain("secret");
   expect(dto).toEqual({
+    id: "p",
     token: "t",
     communityId: "c",
     url: link.url,
@@ -54,6 +56,24 @@ Deno.test("messageDto groups reactions by content and reads reply and subject ta
     subject: "Topic",
     edited: true,
     reactions: [{ content: "+", count: 2, authors: ["bob", "carol"] }, { content: "🔥", count: 1, authors: ["bob"] }],
+    mentions: [],
+    roles: [],
+  });
+});
+
+Deno.test("messageDto names the author, nostr-link mentions and role tags", () => {
+  const alice = "a1".repeat(32);
+  const bob = "b0".repeat(32);
+  const npub = npubEncode(bob);
+  const message = {
+    rumor: { id: "m", pubkey: alice, content: "", kind: 9, created_at: 1, tags: [["role", "r1"], ["role", "r1"]] },
+    content: `hi nostr:${npub} and nostr:${npub} @Mods`,
+  } as unknown as ConcordChannelMessage;
+  const names = { user: (pk: string) => pk === alice ? "alice" : undefined, role: () => "Mods" };
+  expect(messageDto(message, names)).toMatchObject({
+    authorName: "alice",
+    mentions: [{ pubkey: bob, name: undefined }],
+    roles: [{ id: "r1", name: "Mods" }],
   });
 });
 

@@ -1696,7 +1696,15 @@ for (const mode of ["background", "off", "truncated", "partial", "retry", "tombs
         });
         try {
           await restored.start();
-          await settle();
+          // start() exposes usable projections, not completion of asynchronous restored authority evidence.
+          await waitFor(async () => !!await restored.getChannel(f.channelId)!.findRumor(message.rumorId));
+          await waitFor(() =>
+            proof === "valid"
+              ? restored.canDo(PERM.BAN)
+              : !!restored.state$.value.controlVerification?.pending.some((entry) =>
+                entry.eid === lostHead.eid && entry.version === 4 && entry.hash === lostHead.hash
+              )
+          );
           expect(restored.phase$.value).toBe("live");
           expect(await restored.getChannel(f.channelId)!.findRumor(message.rumorId)).toBeDefined();
           expect(restored.canDo(PERM.BAN)).toBe(proof === "valid");
@@ -1850,7 +1858,8 @@ it("a private key minted on a corrected branch remains writeable after a cold re
     const community = new ConcordCommunity({ ...options, material, pool: net.pool, eventStore });
     try {
       await community.start();
-      await settle();
+      // start() exposes usable reads; restoring a key does not clear the separate write-authority barrier.
+      await firstValueFrom(community.authoritative$.pipe(filter(Boolean)));
       if (mode === "mint") id = await community.admin.createChannel("new private", { private: true });
       expect(community.getChannel(id!)).toBeDefined();
       const held = community.material.channels.find((entry) => entry.id === id)!;

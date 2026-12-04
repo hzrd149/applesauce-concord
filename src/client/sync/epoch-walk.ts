@@ -227,16 +227,20 @@ async function walkEpochs(
         if (result.selectedTransition) selectedTransitions.push(result.selectedTransition);
         chain = [...chain.slice(0, i + 1), result.reReadAdopted.material];
       } else if (result.reReadAdopted && next && result.reReadAdopted.epoch === next.root_epoch) {
+        const matching = result.reReadAdopted.material.community_root === next.community_root &&
+          result.reReadAdopted.material.control_pk === next.control_pk;
+        const sever = matching ? result.reReadAdopted.material.last_sever_epoch ?? 0 : 0;
         if (
-          result.selectedTransition && result.reReadAdopted.material.community_root === next.community_root &&
-          result.reReadAdopted.material.control_pk === next.control_pk && next.control_root === undefined &&
-          result.reReadAdopted.material.control_root !== undefined
+          result.selectedTransition && matching &&
+          ((next.control_root === undefined && result.reReadAdopted.material.control_root !== undefined) ||
+            sever > (next.last_sever_epoch ?? 0))
         ) selectedTransitions.push(result.selectedTransition);
         // Preserve newly discovered losing pairs even when down-only selection
         // keeps the already settled root. Never copy the losing control pair.
         chain = chain.map((entry, index) =>
           index <= i ? entry : ({
             ...entry,
+            ...(sever > (entry.last_sever_epoch ?? 0) ? { last_sever_epoch: sever } : {}),
             ...(index === i + 1 && result.reReadAdopted!.material.community_root === entry.community_root &&
                 result.reReadAdopted!.material.control_pk === entry.control_pk && entry.control_root === undefined &&
                 result.reReadAdopted!.material.control_root !== undefined
@@ -297,7 +301,10 @@ function mergeRootHistory(left: HeldRootEntry[], right: HeldRootEntry[]): HeldRo
       entry.candidate_id,
     ]);
     const old = entries.get(id);
-    entries.set(id, old?.control_root ? old : entry);
+    entries.set(id, {
+      ...(old?.control_root ? old : entry),
+      ...(old?.sever === true || entry.sever === true ? { sever: true } : {}),
+    });
   }
   return [...entries.values()];
 }

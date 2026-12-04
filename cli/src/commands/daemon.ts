@@ -1,7 +1,5 @@
 import { Command } from "@cliffy/command";
 import { pathsFor } from "../context.ts";
-import { runDaemon } from "../daemon/main.ts";
-import { createSession } from "../daemon/session.ts";
 import { output } from "../output.ts";
 import { connectDaemon, tryConnect } from "../rpc/connect.ts";
 import { CliError } from "../rpc/errors.ts";
@@ -27,7 +25,7 @@ async function stopDaemon(paths: Paths, timeout = 20_000): Promise<boolean> {
   throw new CliError("TIMEOUT", "The daemon did not stop in time", `Check ${paths.log}`);
 }
 
-async function startDaemon(options: unknown, debug: boolean): Promise<void> {
+async function startDaemon(options: unknown, debug: boolean | string | undefined): Promise<void> {
   const paths = pathsFor(options);
   const rpc = await connectDaemon(paths, { autostart: true, debug });
   try {
@@ -63,6 +61,9 @@ async function printLog(path: string, lines: number, follow: boolean): Promise<v
   }
 }
 
+const DEBUG_HELP =
+  "Write library debug traces to the daemon log: all of them, or one scope such as `startup` (or a full DEBUG pattern).";
+
 /** `concord daemon …`. */
 export const daemonCommand = new Command()
   .description("Manage the background daemon that keeps the signer, sync and publishing alive.")
@@ -70,18 +71,18 @@ export const daemonCommand = new Command()
     this.showHelp();
   })
   .command("start", "Start the daemon in the background (no-op when running).")
-  .option("--debug", "Write library debug traces to the daemon log.")
-  .action((options) => startDaemon(options, options.debug === true))
+  .option("--debug [scope:string]", DEBUG_HELP)
+  .action((options) => startDaemon(options, options.debug))
   .command("stop", "Stop the daemon.")
   .action(async (options) => {
     const stopped = await stopDaemon(pathsFor(options));
     output(options, { stopped }, ({ stopped }) => console.log(stopped ? "daemon stopped" : "daemon not running"));
   })
   .command("restart", "Restart the daemon.")
-  .option("--debug", "Write library debug traces to the daemon log.")
+  .option("--debug [scope:string]", DEBUG_HELP)
   .action(async (options) => {
     await stopDaemon(pathsFor(options));
-    await startDaemon(options, options.debug === true);
+    await startDaemon(options, options.debug);
   })
   .command("status", "Show daemon status without starting it.")
   .action(async (options) => {
@@ -100,6 +101,11 @@ export const daemonCommand = new Command()
   .option("--background", "Internal: launched by auto-start; ignore terminal signals.", { hidden: true })
   .action(async (options) => {
     const paths = pathsFor(options);
+    // Loaded here, not at the top: the daemon pulls in the whole library, which every other command would pay for.
+    const [{ runDaemon }, { createSession }] = await Promise.all([
+      import("../daemon/main.ts"),
+      import("../daemon/session.ts"),
+    ]);
     const result = await runDaemon(paths, { background: options.background === true, session: createSession });
     if (result === "already-running" && !options.background) {
       throw new CliError(

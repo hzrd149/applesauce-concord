@@ -5,16 +5,20 @@ import type { EnvelopeChange, PartitionState, StoredEnvelope, TakeBackRecord } f
 /** Scalar components of a compound database key. */
 export type Key = (string | number)[];
 
-/** Encoded envelope and index keys. Numeric times are negated to sort newest first with ascending ID ties. */
+/** Stored envelope record. Backends derive its index keys ({@link EnvelopeIndexRow}) and never persist them. */
 export interface EnvelopeRow {
   partition: string;
   id: string;
   rumorId: string;
   addedRevision: number;
+  value: StoredEnvelope;
+}
+
+/** Envelope index keys. Numeric times are negated to sort newest first with ascending ID ties. */
+export interface EnvelopeIndexRow extends EnvelopeRow {
   added: Key;
   addedChannel: Key;
   order: Key;
-  chronological: Key;
   relation: Key;
   address: Key;
   plane: Key;
@@ -23,35 +27,53 @@ export interface EnvelopeRow {
   channel: Key;
   author: Key;
   disposition: Key;
-  judgment: Key;
   expiry?: Key;
   held?: Key;
   heldSourceOrder: Key;
   heldSourceChannelOrder: Key;
-  scopes: Key[];
   sources: Key[];
-  value: StoredEnvelope;
 }
 
-/** Rumor wire fields retain no adapter-specific cache data. */
+/** Stored rumor record; `ms` is the protocol time of the envelope that first stored it. */
 export interface RumorRow {
   partition: string;
   id: string;
   addedRevision: number;
+  ms: number;
+  value: Rumor;
+}
+
+/** Rumor index keys, derived from the stored record. */
+export interface RumorIndexRow extends RumorRow {
   order: Key;
   chronological: Key;
   author: Key;
   kind: Key;
   tags: Key[];
-  chronologicalTags?: Key[];
-  value: Rumor;
+  chronologicalTags: Key[];
 }
 
-/** Partition-local link; keeping this separate permits last-envelope deletion without scanning. */
+/** The scope fields of one envelope, kept on its relation so rumor reads can match a scope without its payload. */
+export interface RelationScope {
+  planeType: string;
+  channelId?: string;
+  epoch?: number;
+  disposition: string;
+  /** Whether the envelope has a held source (`hasHeldSource`). */
+  held: boolean;
+  /** `sourceKey` of every verified source. */
+  sources: string[];
+}
+
+/**
+ * Partition-local rumor-to-wrap link, rewritten with every write of its envelope. It permits last-envelope deletion
+ * without scanning and scope checks without reading envelopes.
+ */
 export interface RelationRow {
   partition: string;
   rumorId: string;
   wrapId: string;
+  scope: RelationScope;
 }
 
 /** One durable operational record in a content partition. */
@@ -99,8 +121,8 @@ export interface BudgetRow {
 }
 
 /**
- * Row value stored in each table. Custom backends treat rows as opaque structured-cloneable values and address them
- * only through the {@link envelopeTableSchema} key paths; their fields are the engine's internal index encoding.
+ * Record stored in each table. Backends index a record by its derived keys (`deriveRow`), persist and return only the
+ * record itself, and accept any record they returned back unchanged.
  */
 export interface Rows {
   envelopes: EnvelopeRow;
@@ -121,9 +143,6 @@ export interface TableSchema {
   indexes: Record<string, { keyPath: string | string[]; multiEntry?: boolean }>;
 }
 
-/** Version of {@link envelopeTableSchema}; any change to it is breaking for custom backends. */
-export const ENVELOPE_SCHEMA_VERSION = 1 as const;
-
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
     for (const child of Object.values(value)) deepFreeze(child);
@@ -132,7 +151,7 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-/** Fixed version-one schema, deeply frozen. All content keys start with the opaque partition name. */
+/** Fixed schema, deeply frozen. Index key paths name {@link EnvelopeIndexRow}/{@link RumorIndexRow} fields. All content keys start with the opaque partition name. */
 export const schema: Record<Table, TableSchema> = deepFreeze({
   envelopes: {
     primary: ["partition", "id"],
@@ -140,7 +159,6 @@ export const schema: Record<Table, TableSchema> = deepFreeze({
       order: { keyPath: "order" },
       added: { keyPath: "added" },
       addedChannel: { keyPath: "addedChannel" },
-      chronological: { keyPath: "chronological" },
       relation: { keyPath: "relation" },
       address: { keyPath: "address" },
       plane: { keyPath: "plane" },
@@ -149,12 +167,10 @@ export const schema: Record<Table, TableSchema> = deepFreeze({
       channel: { keyPath: "channel" },
       author: { keyPath: "author" },
       disposition: { keyPath: "disposition" },
-      judgment: { keyPath: "judgment" },
       expiry: { keyPath: "expiry" },
       held: { keyPath: "held" },
       heldSourceOrder: { keyPath: "heldSourceOrder" },
       heldSourceChannelOrder: { keyPath: "heldSourceChannelOrder" },
-      scopes: { keyPath: "scopes", multiEntry: true },
       sources: { keyPath: "sources", multiEntry: true },
     },
   },
@@ -187,7 +203,91 @@ export const schema: Record<Table, TableSchema> = deepFreeze({
 });
 
 /**
- * One serialized transaction over the {@link envelopeTableSchema} tables.
+ * Envelope order. Keys are logical tuples without the partition, identical in every adapter:
+ * - `wrap`: `[-wrapCreatedAt, wrapId]`, newest wrap first;
+ * - `added`: `[addedRevision, wrapId]`, insertion order;
+ * - `expiry`: `[expiresAt, -wrapCreatedAt, wrapId]`, only envelopes with an expiry;
+ * - `held`: `[channelId, author, -ms, rumorId, wrapId]`, only held envelopes.
+ */
+export type EnvelopeOrder = "wrap" | "added" | "expiry" | "held";
+
+/** Envelopes of one partition matching every supplied field, in `order`. */
+export interface EnvelopeRange {
+  partition: string;
+  order: EnvelopeOrder;
+  channelId?: string;
+  disposition?: string;
+  planeType?: string;
+  epoch?: number;
+  /** `hasHeldSource` of the envelope. */
+  held?: boolean;
+  /** One `sourceKey` the envelope must carry. */
+  source?: string;
+  author?: string;
+  rumorId?: string;
+  wrapAddress?: string;
+  /** Insertion revisions `> addedAfter` (order `added` only). */
+  addedAfter?: number;
+  /** Insertion revisions `<= addedThrough` (order `added` only). */
+  addedThrough?: number;
+  /** Expiry at or before this time (order `expiry` only). */
+  expiresBy?: number;
+  /** Outer wrap time bounds, in seconds (order `wrap` only). */
+  since?: number;
+  until?: number;
+}
+
+/**
+ * Rumor order. Keys are logical tuples without the partition:
+ * - `nip01`: `[-created_at, id]`;
+ * - `protocol`: `[-ms, id]`, CORD millisecond order;
+ * - `author`: `[pubkey, -created_at, id]`, grouped by author;
+ * - `tag`: `[value, -created_at, id]` of the `groupTag` tag, grouped by value.
+ */
+export type RumorOrder = "nip01" | "protocol" | "author" | "tag";
+
+/** Envelope scope fields a rumor must have at least one matching envelope for (the rumor-to-envelope join). */
+export interface RumorScope {
+  planeType?: string;
+  channelId?: string;
+  epoch?: number;
+  disposition?: string;
+  held?: boolean;
+  /** `sourceKey`s; an envelope must carry at least one. */
+  sources?: string[];
+}
+
+/** Rumors of one partition matching every supplied field, in `order`. */
+export interface RumorRange {
+  partition: string;
+  order: RumorOrder;
+  /** Tag name grouped by `tag` order. */
+  groupTag?: string;
+  /** A `[name, value]` pair the rumor must carry. */
+  tag?: [string, string];
+  author?: string;
+  kind?: number;
+  /** `created_at` bounds, in seconds. */
+  since?: number;
+  until?: number;
+  /** Only rumors strictly after this `[-ms, id]` protocol key (order `protocol` only). */
+  beforeProtocol?: Key;
+  scope?: RumorScope;
+}
+
+/**
+ * One step of a range walk. A missing `row` means the adapter inspected an entry outside the range; it still advances
+ * the walk so callers can bound work and resume after `key`.
+ */
+export interface RangeEntry<T> {
+  key: Key;
+  row?: T;
+  /** Extra rows the adapter read to decide this entry, such as relation rows of a scope join; counted as steps. */
+  cost?: number;
+}
+
+/**
+ * One serialized transaction over the {@link schema} tables.
  *
  * Rows are structured-cloneable values; return independently owned copies. Keys order as {@link compareKey} does, and
  * an index name is one of the table's schema indexes, or `""` for its primary key.
@@ -199,7 +299,7 @@ export interface Transaction {
   count?(table: Table, index: string, prefix: Key): Promise<number>;
   /** Optional native index existence check without walking the entire range or loading payloads. */
   exists?(table: Table, index: string, prefix: Key): Promise<boolean>;
-  /** Insert or replace a row and maintain every index; a multi-entry index path holds an array of keys. */
+  /** Insert or replace a record and maintain every index of its derived row; multi-entry paths hold key arrays. */
   put<K extends Table>(table: K, row: Rows[K]): Promise<void>;
   /** Delete a row by its full primary key; a missing row is not an error. */
   delete(table: Table, key: Key): Promise<void>;
@@ -213,11 +313,17 @@ export interface Transaction {
     prefix: Key,
     after?: Key,
   ): AsyncIterable<{ key: Key; row: Rows[K] }>;
+  /** Walk envelopes in a range, strictly after the logical key `after`. */
+  envelopeRange(range: EnvelopeRange, after?: Key): AsyncIterable<RangeEntry<EnvelopeRow>>;
+  /** Walk rumors in a range, strictly after the logical key `after`. */
+  rumorRange(range: RumorRange, after?: Key): AsyncIterable<RangeEntry<RumorRow>>;
+  /** Count rumors in a range without reading payloads, or `undefined` when the adapter cannot. */
+  countRumors(range: RumorRange): Promise<number | undefined>;
 }
 
 /**
- * Minimal storage seam behind `createEnvelopeDatabase`: indexed tables with atomic, serialized transactions.
- * Generations, fencing, retention, take-back and paging all run in the shared engine on top of it.
+ * Internal storage seam of the built-in adapters: tables with atomic, serialized transactions. Generations, fencing,
+ * retention, take-back and paging all run in the shared engine on top of it.
  */
 export interface Backend {
   /** Committed changes from every handle on the same data; live views refresh from it. */
@@ -232,12 +338,6 @@ export interface Backend {
   /** Release resources after in-flight transactions finish and complete `changes$`; never erase data. */
   close(): Promise<void>;
 }
-
-/**
- * The fixed table and index schema a custom {@link Backend} must store, at {@link ENVELOPE_SCHEMA_VERSION}. It is
- * deeply frozen and shared with the built-in adapters.
- */
-export const envelopeTableSchema: Readonly<Record<Table, TableSchema>> = schema;
 
 /** Compare compound keys using IndexedDB's ordering for numbers, strings and array prefixes. */
 export function compareKey(a: Key, b: Key): number {

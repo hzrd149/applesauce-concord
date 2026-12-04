@@ -15,7 +15,7 @@ Feed `llms-full.txt` to your context when you need the whole guide at once. Exac
 generated [JSR API docs](https://jsr.io/@applesauce/concord/doc).
 
 To exercise the library against live relays without writing code, use the [`concord` command line](./guide/cli): it runs
-a background client per identity and prints `--json` for scripting.
+a background client per identity and prints `--json` for scripting. Mention members there with `@name` or `@npub1…`.
 
 ## Rules
 

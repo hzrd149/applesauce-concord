@@ -19,6 +19,7 @@ it("an upload finished after rotation cannot publish under a new root or epoch",
   const release = deferred<void>();
   let sent = 0;
   const messaging = new CommunityMessaging({
+    assertReady: () => {},
     authority: {
       get current() {
         const channels = [{ channel_id: id, name: "General", private: false }];
@@ -74,6 +75,7 @@ async function roleHarness(roles: Role[]) {
   const drafts: { tags: string[][] }[] = [];
   const channels = [{ channel_id: id, name: "General", private: false }];
   const messaging = new CommunityMessaging({
+    assertReady: () => {},
     authority: {
       current: {
         revision: 0,
@@ -120,6 +122,50 @@ it("writes one role tag per distinct mentioned Role named in the text (CORD-03 Â
   const { id, messaging, drafts } = await roleHarness([mods]);
   await messaging.sendMessage(id, "@Moderators look", { roles: [mods.role_id, mods.role_id] });
   expect(drafts[0].tags.filter((tag) => tag[0] === "role")).toEqual([["role", mods.role_id]]);
+});
+
+it("resolves each channel write to the published rumor ID", async () => {
+  const { id, messaging } = await roleHarness([]);
+  const target = { id: "ab".repeat(32), pubkey: "01".repeat(32), kind: 9, created_at: 1, content: "x", tags: [] };
+  expect(await messaging.sendMessage(id, "hi")).toBe("rumor");
+  expect(await messaging.replyToThread(id, target, "reply")).toBe("rumor");
+  expect(await messaging.react(id, target, "+")).toBe("rumor");
+  expect(await messaging.editMessage(id, target, "edited")).toBe("rumor");
+  expect(await messaging.deleteMessage(id, target)).toBe("rumor");
+});
+
+it("keeps the existing return shape and refuses every already-cancelled messaging entry point", async () => {
+  const { id, messaging, drafts } = await roleHarness([]);
+  const target = { id: "ab".repeat(32), pubkey: "01".repeat(32), kind: 9, created_at: 1, content: "x", tags: [] };
+  const caller = new AbortController();
+  caller.abort();
+  const options = { signal: caller.signal };
+  const attempts = [
+    () => messaging.sendEvent(id, target, options),
+    () => messaging.sendMessage(id, "hi", options),
+    () => messaging.sendMessage(id, "hi", null, undefined, undefined, options),
+    () => messaging.sendThread(id, "title", "body", options),
+    () => messaging.replyToThread(id, target, "reply", undefined, options),
+    () => messaging.react(id, target, "+", options),
+    () => messaging.editMessage(id, target, "edited", undefined, options),
+    () => messaging.deleteMessage(id, target, options),
+  ];
+  for (const attempt of attempts) {
+    await expect(attempt()).rejects.toBe(caller.signal.reason);
+  }
+  expect(drafts).toEqual([]);
+});
+
+it("cancels an unresolved caller draft without publishing when that draft later settles", async () => {
+  const { id, messaging, drafts } = await roleHarness([]);
+  const source = deferred<{ kind: number; content: string; tags: string[][]; created_at: number }>();
+  const caller = new AbortController();
+  const result = messaging.sendEvent(id, source.promise, { signal: caller.signal }).catch((error: unknown) => error);
+  caller.abort();
+  expect(await result).toBe(caller.signal.reason);
+  source.resolve({ kind: 9, content: "late", tags: [], created_at: 1 });
+  await source.promise;
+  expect(drafts).toEqual([]);
 });
 
 it("rejects role mentions the text does not name, unknown or deleted Roles, and over 16 tags", async () => {

@@ -22,6 +22,8 @@ export interface ConcordInviteLink {
   channels?: string[];
   /** Unix seconds, matching the CORD-05 Invite List wire field. */
   createdAt: number;
+  /** Community root epoch when minted; absent means 0 (CORD-05 §4). */
+  epoch?: number;
   /** Unix seconds (D-05), matching the CommunityInvite bundle field. */
   expiresAt?: number;
   /** Whether a tombstone exists for this token. Derived on read from the tombstone list

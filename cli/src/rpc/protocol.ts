@@ -10,7 +10,8 @@ export interface RpcRequest {
 
 /** A JSON-RPC 2.0 response from the daemon; for a streaming method it also ends the stream. */
 export type RpcResponse =
-  | { jsonrpc: "2.0"; id: number; result: unknown }
+  /** `warnings` (an extension) flags a result that is usable but partial, such as a read made mid-sync. */
+  | { jsonrpc: "2.0"; id: number; result: unknown; warnings?: string[] }
   | { jsonrpc: "2.0"; id: number; error: { code: number; message: string; data?: ErrorData } };
 
 /** A stream event for the request `id`, sent zero or more times before that request's response. */
@@ -18,6 +19,21 @@ export interface RpcStreamEvent {
   jsonrpc: "2.0";
   method: "stream";
   params: { id: number; data: unknown };
+}
+
+/** Progress for the request `id` while it waits on something slow; shown to the user, never part of the result. */
+export interface RpcProgress {
+  jsonrpc: "2.0";
+  method: "progress";
+  params: { id: number; message: string };
+}
+
+/** Narrow an arbitrary parsed line to a progress note. */
+export function isProgress(message: unknown): message is RpcProgress {
+  if (typeof message !== "object" || message === null) return false;
+  const m = message as Record<string, unknown>;
+  const params = m.params as { id?: unknown; message?: unknown } | undefined;
+  return m.method === "progress" && typeof params?.id === "number" && typeof params.message === "string";
 }
 
 /** Narrow an arbitrary parsed line to a request. */

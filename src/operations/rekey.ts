@@ -29,6 +29,9 @@ export function includeRekeyChunk(
   ms: number = Date.now(),
 ): EventOperation {
   assertChunkIndex(index, count);
+  if (rotation.sever && rotation.scope.kind !== "root") {
+    throw new Error("only base rotations can sever invite links");
+  }
   const { created_at, ms: remainder } = splitTime(ms);
   const scopeHex = bytesToHex(rekeyScopeId(rotation.scope));
   const tags = modifyPublicTags(
@@ -41,6 +44,7 @@ export function includeRekeyChunk(
     // A non-owner rotation cites the Grant it acts under (CORD-04 `vac`, D-08),
     // mirroring includeKickTarget/vacFor; the owner omits it entirely.
     rotation.vac ? addNameValueTag(["vac", ...rotation.vac], false) : undefined,
+    rotation.sever ? setSingletonTag(["sever", "1"]) : undefined,
   );
   return async (draft) => ({ ...(await tags(draft)), created_at, content: JSON.stringify(blobs) });
 }

@@ -4,6 +4,7 @@ import type {
   ConcordEnvelopeDatabase,
   ConcordEnvelopeDatabaseFactory,
   Envelope,
+  EnvelopeChange,
   EnvelopeSource,
   Page,
   PageResult,
@@ -97,6 +98,142 @@ export function envelopeDatabaseConformance(name: string, create: () => ConcordE
         }
       });
     }
+
+    scoped(
+      "retention receipts expose final committed rows and removals, isolated from observers",
+      async (db, lease) => {
+        const kept = fixture(lease.partition, 1);
+        const removed = fixture(lease.partition, 2);
+        const changes: EnvelopeChange[] = [];
+        const mutator = db.changes$.subscribe((change) => {
+          if (change.receipt?.rows[0]) change.receipt.rows[0].rumor.content = "observer mutation";
+        });
+        const observer = db.changes$.subscribe((change) => changes.push(change));
+        try {
+          const result = await db.transition({
+            put: [kept, removed],
+            mark: [kept, removed].map(({ wrapId }) => ({
+              wrapId,
+              expectedRevision: 0,
+              projection: { disposition: "history", judgmentRevision: 1 },
+            })),
+            remove: [removed.wrapId],
+          }, lease);
+          expect(result.status).toBe("applied");
+          if (result.status !== "applied") throw new Error("missing commit");
+          expect(result.receipts).toHaveLength(1);
+          const receipt = result.receipts![0];
+          expect(receipt.complete).toBe(true);
+          expect(receipt.rows.map(({ wrapId }) => wrapId)).toEqual([kept.wrapId]);
+          expect(receipt.rows[0].projection.disposition).toBe("history");
+          expect(receipt.rows[0].rumor.content).toBe("");
+          expect(receipt.removed).toEqual([{ wrapId: removed.wrapId, rumorId: removed.rumorId, channelId: "chat" }]);
+          expect(receipt.revision).toBe(receipt.previousRevision + 1);
+          expect(changes[0].receipt).toEqual(receipt);
+          expect(changes.every(({ writeId }) => writeId === receipt.id)).toBe(true);
+          expect((await db.envelopes({}, lease, { limit: 10 })).rows).toEqual(receipt.rows);
+
+          changes.length = 0;
+          expect(await db.mark([kept.wrapId], { disposition: "hidden", judgmentRevision: 2 }, lease, 1)).toBe(true);
+          expect(changes[0].receipt?.rows[0].projection.disposition).toBe("hidden");
+          expect(changes[0].receipt?.evidenceUpdated).toBe(true);
+          changes.length = 0;
+          expect(await db.remove([kept.wrapId], lease)).toBe(1);
+          expect(changes[0].receipt?.rows).toEqual([]);
+          expect(changes[0].receipt?.removed).toEqual([{
+            wrapId: kept.wrapId,
+            rumorId: kept.rumorId,
+            channelId: "chat",
+          }]);
+        } finally {
+          mutator.unsubscribe();
+          observer.unsubscribe();
+        }
+      },
+    );
+
+    scoped("receipt overflow is explicit without truncating the committed transaction", async (db, lease) => {
+      const existing = fixture(lease.partition, 999);
+      await db.put([existing], lease);
+      const result = await db.transition({
+        put: Array.from({ length: 512 }, (_, i) => fixture(lease.partition, i)),
+        mark: [{
+          wrapId: existing.wrapId,
+          expectedRevision: 0,
+          projection: { disposition: "history", judgmentRevision: 1 },
+        }],
+      }, lease);
+      if (result.status !== "applied") throw new Error("missing commit");
+      expect(result.receipts).toHaveLength(1);
+      expect(result.receipts![0]).toMatchObject({
+        complete: false,
+        rows: [],
+        removed: [],
+        evidenceUpdated: true,
+      });
+      expect(await db.count({}, lease)).toBe(513);
+    });
+
+    scoped("concurrent retention commits carry ordered revisions and one receipt per write", async (db, lease) => {
+      const changes: EnvelopeChange[] = [];
+      const sub = db.changes$.subscribe((change) => changes.push(change));
+      try {
+        const results = await Promise.all([1, 2].map((n) =>
+          db.transition({
+            put: [fixture(lease.partition, n)],
+            mark: [{
+              wrapId: fixture(lease.partition, n).wrapId,
+              expectedRevision: 0,
+              projection: { disposition: "history", judgmentRevision: 1 },
+            }],
+          }, lease)
+        ));
+        const receipts = results.flatMap((result) => result.status === "applied" ? result.receipts ?? [] : [])
+          .sort((a, b) => a.revision - b.revision);
+        expect(receipts).toHaveLength(2);
+        expect(receipts[1].previousRevision).toBe(receipts[0].revision);
+        expect(new Set(receipts.map(({ id }) => id)).size).toBe(2);
+        for (const receipt of receipts) {
+          expect(changes.filter((change) => change.receipt?.id === receipt.id)).toHaveLength(1);
+          expect(changes.filter((change) => change.writeId === receipt.id)).toHaveLength(2);
+        }
+      } finally {
+        sub.unsubscribe();
+      }
+    });
+
+    scoped("failed retention transactions publish no receipt or intermediate row", async (db, lease) => {
+      const changes: EnvelopeChange[] = [];
+      const sub = db.changes$.subscribe((change) => changes.push(change));
+      const row = fixture(lease.partition, 1);
+      try {
+        await expect(db.transition({
+          put: [row],
+          mark: [{
+            wrapId: row.wrapId,
+            expectedRevision: 99,
+            projection: { disposition: "history", judgmentRevision: 100 },
+          }],
+        }, lease)).rejects.toThrow(EnvelopeConflictError);
+        expect(changes).toEqual([]);
+        expect((await db.envelopes({}, lease, { limit: 1 })).rows).toEqual([]);
+        await expect(db.transition({ put: [row] }, lease, () => false)).rejects.toThrow(EnvelopeConflictError);
+        expect(changes).toEqual([]);
+        let checks = 0;
+        await expect(db.transition({ put: [row] }, lease, () => ++checks === 1)).rejects.toThrow(EnvelopeConflictError);
+        expect(changes).toEqual([]);
+        expect((await db.envelopes({}, lease, { limit: 1 })).rows).toEqual([]);
+        await expect(db.transition({ put: [row] }, { ...lease, generation: "stale" })).rejects.toThrow();
+        expect(changes).toEqual([]);
+        await db.closePartition(lease);
+        await db.erasePartition(lease);
+        changes.length = 0;
+        await expect(db.transition({ put: [row] }, lease)).rejects.toThrow();
+        expect(changes).toEqual([]);
+      } finally {
+        sub.unsubscribe();
+      }
+    });
 
     scoped("inventory matches outer filters and limits across pages without projecting rumors", async (db, lease) => {
       const rows = Array.from({ length: 6 }, (_, i) => fixture(lease.partition, i, { wrapAt: i }));
@@ -485,10 +622,19 @@ export function envelopeDatabaseConformance(name: string, create: () => ConcordE
       const holds = Array.from({ length: 51 }, (_, i) => fixture(lease.partition, i, { ms: i === 0 ? 0 : 10_000 + i }));
       const held = { disposition: "held" as const, judgmentRevision: 1 };
       const mark = holds.map(({ wrapId }) => ({ wrapId, expectedRevision: 0, projection: held }));
-      expect(await db.transition({ put: holds, mark, nowMs: 10_000 }, lease)).toEqual({
+      const own = await db.transition({ put: holds, mark, nowMs: 10_000 }, lease);
+      expect(own).toMatchObject({
         status: "applied",
         evicted: [{ partition: lease.partition, wrapId: holds[0].wrapId }],
       });
+      if (own.status !== "applied") throw new Error("missing retention commit");
+      expect(own.receipts).toHaveLength(1);
+      expect(own.receipts![0].rows.map(({ wrapId }) => wrapId)).toEqual(holds.slice(1).map(({ wrapId }) => wrapId));
+      expect(own.receipts![0].removed).toEqual([{
+        wrapId: holds[0].wrapId,
+        rumorId: holds[0].rumorId,
+        channelId: "chat",
+      }]);
       expect((await db.held(lease, { limit: 4 }, true)).rows[0]).toMatchObject({ count: 50, bytes: 25_000 });
       const leases: PartitionLease[] = [];
       for (let i = 0; i < 4; i++) {
@@ -501,10 +647,28 @@ export function envelopeDatabaseConformance(name: string, create: () => ConcordE
           nowMs: 10_000,
           evictionLeases: leases,
         }, l);
-        expect(result).toEqual({
+        expect(result).toMatchObject({
           status: "applied",
           evicted: i === 3 ? [{ partition: leases[0].partition, wrapId: value.wrapId }] : [],
         });
+        if (result.status !== "applied") throw new Error("missing retention commit");
+        expect(result.receipts).toHaveLength(i === 3 ? 2 : 1);
+        for (const receipt of result.receipts!) {
+          expect(receipt.complete).toBe(true);
+          expect(receipt.revision).toBe(receipt.previousRevision + 1);
+          expect(receipt.revision).toBe((await db.partitionState(receipt.lease.partition))!.revision);
+          if (receipt.lease.partition === l.partition) {
+            expect(receipt.rows.map(({ wrapId }) => wrapId)).toEqual([value.wrapId]);
+          } else {
+            expect(receipt.lease).toEqual(leases[0]);
+            expect(receipt.rows).toEqual([]);
+            expect(receipt.removed).toEqual([{
+              wrapId: value.wrapId,
+              rumorId: value.rumorId,
+              channelId: "other:0",
+            }]);
+          }
+        }
       }
       await db.closePartition(leases[1]);
       const extra = await db.openPartition("extra");

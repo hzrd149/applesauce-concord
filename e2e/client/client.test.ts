@@ -954,6 +954,7 @@ describe("ConcordClient community list (DI, no network)", () => {
           event.tags.some((t) => t[0] === "vsk" && t[1] === "9"),
       );
       expect(bundleTombstone).toBeDefined();
+      expect(bundleTombstone!.created_at).toBeGreaterThan(invite.createdAt);
 
       const saves = inviteListPublishes(published);
       expect(saves).toHaveLength(1);
@@ -1101,6 +1102,7 @@ describe("ConcordClient community list (DI, no network)", () => {
           event.tags.some((t) => t[0] === "vsk" && t[1] === "9"),
       );
       expect(bundleTombstone).toBeDefined();
+      expect(bundleTombstone!.created_at).toBeGreaterThan(invite.createdAt);
 
       const saves = inviteListPublishes(published);
       const doc = await decryptInviteList(signer, saves.at(-1)!);

@@ -1,6 +1,8 @@
 import { Observable, Subject } from "rxjs";
 import { type Backend, compareKey, type Key, type Rows, schema, type Table, type Transaction } from "../backend.ts";
 import type { ConcordEnvelopeDatabaseFactory, EnvelopeChange, EnvelopeDatabaseIdentity } from "../database.ts";
+import { deriveRow, storedRow } from "../derive.ts";
+import { withRanges } from "../indexed.ts";
 import { EnvelopeDatabaseBase, type EnvelopeRetentionOptions, resolveRetentionPolicy } from "../implementation.ts";
 
 type Row = Rows[Table];
@@ -68,14 +70,14 @@ class MemoryState {
   }
 }
 
-class MemoryTransaction implements Transaction {
+class MemoryTransaction implements Omit<Transaction, "envelopeRange" | "rumorRange" | "countRumors"> {
   readonly undo = new Map<Table, Map<string, Row | undefined>>();
 
   constructor(private readonly state: MemoryState, private readonly write: boolean) {}
 
   async get<K extends Table>(table: K, key: Key): Promise<Rows[K] | undefined> {
-    const row = this.state.tables.get(table)!.rows.get(JSON.stringify(key));
-    return structuredClone(row) as Rows[K] | undefined;
+    const row = this.state.tables.get(table)!.rows.get(JSON.stringify(key)) as Rows[K] | undefined;
+    return row && structuredClone(storedRow(table, row));
   }
 
   async count(table: Table, index: string, prefix: Key): Promise<number> {
@@ -97,7 +99,7 @@ class MemoryTransaction implements Transaction {
   }
 
   async put<K extends Table>(table: K, row: Rows[K]): Promise<void> {
-    this.replace(table, JSON.stringify(primary(table, row)), structuredClone(row));
+    this.replace(table, JSON.stringify(primary(table, row)), deriveRow(table, structuredClone(row)));
   }
 
   async delete(table: Table, key: Key): Promise<void> {
@@ -117,7 +119,7 @@ class MemoryTransaction implements Transaction {
       const entry = entries[last ? seek(entries, last) : seek(entries, prefix, true)];
       if (!entry || compareKey(prefix, entry.key.slice(0, prefix.length)) !== 0) return;
       last = entry.key;
-      yield { key: [...entry.key], row: structuredClone(rows.get(entry.id)) as Rows[K] };
+      yield { key: [...entry.key], row: structuredClone(storedRow(table, rows.get(entry.id) as Rows[K])) };
     }
   }
 
@@ -164,7 +166,7 @@ class MemoryBackend implements Backend {
     const operation = this.state.tail.then(async () => {
       const tx = new MemoryTransaction(this.state, write);
       try {
-        return await work(tx);
+        return await work(withRanges(tx));
       } catch (error) {
         tx.rollback();
         throw error;

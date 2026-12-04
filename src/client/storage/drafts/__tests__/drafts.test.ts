@@ -1,7 +1,7 @@
 import "fake-indexeddb/auto";
 import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
-import type { ConcordDraftAddress, ConcordDraftStore } from "@/client/storage/drafts/types.ts";
+import { type ConcordDraftAddress, type ConcordDraftStore, snapshotDraft } from "@/client/storage/drafts/types.ts";
 import { createKeyValueDraftStore, createMemoryDraftStore } from "@/client/storage/drafts/key-value.ts";
 import { createIndexedDBDraftStore } from "@/client/storage/drafts/indexeddb/store.ts";
 import { createSQLiteDraftStore } from "@/client/storage/drafts/sqlite/store.ts";
@@ -88,6 +88,7 @@ for (const backend of backends) {
           replyTo: { id: "p", author: "q" },
           subject: "title",
           emojis: [{ shortcode: "x", url: "https://x" }],
+          roles: ["role-a", "role-b"],
           files: [file],
         });
         await store.set(thread, { text: "reply" });
@@ -97,6 +98,7 @@ for (const backend of backends) {
         expect(restored?.replyTo).toEqual({ id: "p", author: "q" });
         expect(restored?.subject).toBe("title");
         expect(restored?.emojis).toEqual([{ shortcode: "x", url: "https://x" }]);
+        expect(restored?.roles).toEqual(["role-a", "role-b"]);
         if (backend.files) {
           expect(restored?.files).toHaveLength(1);
           const [copy] = restored!.files!;
@@ -134,10 +136,34 @@ for (const backend of backends) {
         await close();
       }
     });
+
+    it("copies role ids and removes them when replaced with an empty or legacy draft", async () => {
+      const { store, close } = backend.open();
+      try {
+        const roles = ["role-a"];
+        await store.set(channel, { text: "@Role", roles });
+        roles.push("role-b");
+        const restored = await store.get(channel);
+        expect(restored?.roles).toEqual(["role-a"]);
+        expect(Object.isFrozen(restored?.roles)).toBe(true);
+        await store.set(channel, { text: "no mentions", roles: [] });
+        expect(await store.get(channel)).toEqual({ text: "no mentions" });
+        await store.set(channel, { text: "legacy" });
+        expect(await store.get(channel)).toEqual({ text: "legacy" });
+      } finally {
+        await close();
+      }
+    });
   });
 }
 
 describe("persistent draft store core", () => {
+  it("rejects malformed role fields without requiring live Role state at save time", () => {
+    for (const roles of [null, "role-a", [1], ["role-a", null]]) {
+      expect(() => snapshotDraft({ text: "draft", roles })).toThrow("Invalid channel draft");
+    }
+    expect(snapshotDraft({ text: "draft", roles: ["not-yet-validated"] }).roles).toEqual(["not-yet-validated"]);
+  });
   it("does not rewrite an unchanged attachment and removes orphaned bytes", async () => {
     const records = keyValue<string>();
     const files = keyValue<Blob>();

@@ -122,6 +122,7 @@ export const INVITE_LIST_INVITE_FIELDS: readonly [
   "label",
   "channels",
   "created_at",
+  "epoch",
   "expires_at",
 ] = [
   "token",
@@ -131,6 +132,7 @@ export const INVITE_LIST_INVITE_FIELDS: readonly [
   "label",
   "channels",
   "created_at",
+  "epoch",
   "expires_at",
 ] as const satisfies readonly (keyof InviteListInvite)[];
 
@@ -181,6 +183,12 @@ export function validateInviteListInvite(raw: unknown): InviteListInviteValidati
     return { ok: false, field: "channels", reason: "invalid" };
   }
   if (
+    value.epoch !== undefined &&
+    (typeof value.epoch !== "number" || !Number.isSafeInteger(value.epoch) || value.epoch < 0)
+  ) {
+    return { ok: false, field: "epoch", reason: "invalid" };
+  }
+  if (
     value.expires_at !== undefined &&
     (typeof value.expires_at !== "number" || !Number.isSafeInteger(value.expires_at) || value.expires_at < 0)
   ) {
@@ -197,6 +205,7 @@ export function validateInviteListInvite(raw: unknown): InviteListInviteValidati
   if (value.label !== undefined) result.label = value.label as string;
   if (value.channels !== undefined) result.channels = value.channels as string[];
   if (value.expires_at !== undefined) result.expires_at = value.expires_at as number;
+  if (value.epoch !== undefined) result.epoch = value.epoch as number;
   return { ok: true, value: result };
 }
 

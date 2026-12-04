@@ -22,7 +22,7 @@ import { rumorMs } from "@/helpers/stream.ts";
 import { ConcordCommunity } from "@/client/community.ts";
 import { buildInviteBundle, buildInviteLink, newInviteToken } from "@/helpers/invite-bundle.ts";
 import { InviteBundleFactory } from "@/factories/invite-bundle.ts";
-import { communityListMirrorKey } from "@/client/storage/key-value/keys.ts";
+import { communityListMirrorKey, pendingCreationsKey } from "@/client/storage/key-value/keys.ts";
 
 import { settle, settleFlush } from "@/client/__tests__/settle.ts";
 
@@ -156,7 +156,7 @@ describe("Resumable joins (D-34)", () => {
     }
   });
 
-  it("a createNewCommunity() rejected after it recorded the membership keeps it saved (D-34, model seed 40)", async () => {
+  it("a createNewCommunity() rejected before confirmed genesis retains private intent, not membership", async () => {
     const real = new PrivateKeySigner(generateSecretKey());
     const pubkey = await real.getPublicKey();
     const { signer, fail } = sealFailing(real);
@@ -170,12 +170,12 @@ describe("Resumable joins (D-34)", () => {
 
       fail(true);
       const error = await client.createNewCommunity("B", "", ["wss://fake"]).then(() => undefined, (e) => e);
-      expect((error as Error)?.message).toBe("signer declined");
+      expect((error as Error)?.message).toContain("genesis-1");
       await settleFlush();
-      expect(internals(client).communities.size).toBe(1);
-      const [cid] = internals(client).communities.keys();
-      expect(await mirrorIds(storage, pubkey)).toEqual([cid]);
-      expect(await publishedIds(real, net.published)).toEqual(new Set([cid]));
+      expect(internals(client).communities.size).toBe(0);
+      expect(await mirrorIds(storage, pubkey)).toEqual([]);
+      expect(await publishedIds(real, net.published)).toEqual(new Set());
+      expect(JSON.parse((await storage.getItem(pendingCreationsKey(pubkey)))!).length).toBe(1);
       expect(client.communityListDirty$.value).toBe(false);
       // No retry: a second createNewCommunity() founds another community (D-36).
     } finally {

@@ -32,6 +32,7 @@ export interface PrivateChannelScope {
   readonly writerChat?: PrivateChannelWriterChat;
   /** `"off"` limits held and archived reads to this session's capabilities. */
   readonly historySync?: "background" | "off";
+  readonly sync?: import("../sync-policy.ts").ChannelSyncPolicies;
   /** The community clock time-bounded evidence is judged against; defaults to the wall clock. */
   readonly now?: () => number;
   /** The engine's read-only lifecycle view and accepted key; only the facade and key adoption write them. */

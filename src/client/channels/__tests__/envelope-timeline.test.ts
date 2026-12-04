@@ -2,8 +2,12 @@ import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
 import { FakeTime } from "@std/testing/time";
 import { getEventHash, type Rumor } from "applesauce-core/helpers/event";
+import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject, filter, firstValueFrom, NEVER, of, Subject } from "rxjs";
 import { settle } from "@/client/__tests__/settle.ts";
+import { deferred } from "@/client/__tests__/test-utils.ts";
+import { createPinProof } from "@/helpers/pins.ts";
+import { sealRumor } from "@/operations/gift-wrap.ts";
 import type {
   Envelope,
   EnvelopeFilters,
@@ -14,6 +18,7 @@ import type {
   PartitionLease,
 } from "@/client/storage/envelopes/database.ts";
 import { sourceKey } from "@/client/storage/envelopes/evidence.ts";
+import { StaleEnvelopeCursorError } from "@/client/storage/envelopes/database.ts";
 import { MemoryEnvelopeDatabase } from "@/client/storage/envelopes/memory/database.ts";
 import { ConcordEnvelopeStore } from "@/client/storage/envelopes/store.ts";
 import { ChannelAccess } from "@/client/channels/channel-access.ts";
@@ -21,8 +26,10 @@ import type { ChannelVisibilityPolicy } from "@/client/channels/channel-visibili
 import {
   type ChannelDisplayPolicy,
   type ChannelTimelineSource,
+  type ChannelWindow,
   EnvelopeChannelTimeline,
 } from "@/client/channels/envelope-timeline.ts";
+import type { ConcordChannelMessage } from "@/client/channels/messages.ts";
 
 const channel = "a".repeat(64);
 const other = "b".repeat(64);
@@ -36,6 +43,7 @@ const origin: EnvelopeSource = { rootId: "root", rootEpoch: 0, controlAddress: o
 class ReadCounter extends MemoryEnvelopeDatabase {
   rumorReads: { filters: EnvelopeFilters; scope: EnvelopeScope; limit: number; returned: number }[] = [];
   originRows = 0;
+  originReads = 0;
 
   override async rumors(filters: EnvelopeFilters, scope: EnvelopeScope, page: Page) {
     const result = await super.rumors(filters, scope, page);
@@ -45,19 +53,29 @@ class ReadCounter extends MemoryEnvelopeDatabase {
 
   override async envelopes(query: EnvelopeQuery, scope: EnvelopeScope, page: Page) {
     const result = await super.envelopes(query, scope, page);
-    if (query.rumorId) this.originRows += result.rows.length;
+    if (query.rumorId || query.rumorIds) {
+      this.originReads++;
+      this.originRows += result.rows.length;
+    }
     return result;
   }
 }
 
-function envelope(lease: PartitionLease, offset: number, kind = 9, tags: string[][] = [], id = channel): Envelope {
+function envelope(
+  lease: PartitionLease,
+  offset: number,
+  kind = 9,
+  tags: string[][] = [],
+  id = channel,
+  content = String(offset),
+): Envelope {
   const at = now - 10_000 + offset;
   const created_at = Math.floor(at / 1000);
   const template = {
     created_at,
     pubkey: author,
     kind,
-    content: String(offset),
+    content,
     tags: [["channel", id], ["epoch", "0"], ["ms", String(at % 1000)], ...tags],
   };
   const rumor: Rumor = { ...template, id: getEventHash(template) };
@@ -84,7 +102,7 @@ function envelope(lease: PartitionLease, offset: number, kind = 9, tags: string[
   };
 }
 
-async function fixture(withPrivate = false) {
+async function fixture(withPrivate = false, pinProof?: ChannelTimelineSource["pinProof"]) {
   const db = new ReadCounter();
   const publicLease = await db.openPartition("channels");
   const privateLease = withPrivate ? await db.openPartition(`channel:${channel}`) : undefined;
@@ -120,6 +138,7 @@ async function fixture(withPrivate = false) {
   const source = (lease: PartitionLease): ChannelTimelineSource => ({
     changes$: access.invalidations(channel, lease),
     read: (query, current) => access.readWindow(channel, lease, query, current),
+    pinProof,
   });
   const sources = new BehaviorSubject<readonly ChannelTimelineSource[]>([
     source(publicLease),
@@ -137,6 +156,7 @@ async function fixture(withPrivate = false) {
     publicLease,
     privateLease: privateLease!,
     display,
+    sources,
     projection,
     async store(lease: PartitionLease, rows: Envelope[], disposition: "history" | "held" = "history") {
       await db.transition({
@@ -173,6 +193,561 @@ async function fixture(withPrivate = false) {
   };
 }
 
+it("maintains shared candidate prefixes and only reacquires affected effects and missing edges", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const history = Array.from({ length: 30 }, (_, i) => envelope(f.publicLease, i));
+    await f.store(f.publicLease, history);
+    let latest: ChannelWindow<ConcordChannelMessage> | undefined;
+    const first = f.projection.messages$({ limit: 12 }).subscribe((value) => {
+      latest = value;
+    });
+    await settle();
+    const baseline = f.db.rumorReads.length;
+    const unchanged = latest?.rows[0];
+    const second = f.projection.messages$({ limit: 12 }).subscribe((value) => {
+      if (value.rows[0]) value.rows[0].rumor.content = "subscriber mutation";
+    });
+    try {
+      await settle();
+      expect(f.db.rumorReads.length).toBe(baseline);
+      expect(latest?.rows[0].content).toBe("29");
+      expect(latest?.rows[0].rumor.content).toBe("29");
+      const added = envelope(f.publicLease, 50);
+      await f.store(f.publicLease, [added]);
+      await settle();
+      expect(latest?.rows[0].rumor.id).toBe(added.rumorId);
+      expect(latest?.rows[1]).toBe(unchanged);
+      const reads = f.db.rumorReads.slice(baseline);
+      expect(reads.length).toBeLessThan(8);
+      expect(
+        reads.every(({ filters }) =>
+          (Array.isArray(filters) ? filters : [filters]).every((filter) => filter.ids || filter["#e"])
+        ),
+      ).toBe(true);
+      const beforeReaction = f.db.rumorReads.length;
+      const reaction = envelope(f.publicLease, 51, 7, [["e", added.rumorId]]);
+      await f.store(f.publicLease, [reaction]);
+      await settle();
+      expect(latest?.rows[0].reactions?.map(({ id }) => id)).toEqual([reaction.rumorId]);
+      expect(f.db.rumorReads.length - beforeReaction).toBeLessThan(5);
+      // Each removal refills just the missing older edge.
+      await f.db.remove([added.wrapId], f.publicLease);
+      await settle();
+      const beforeEdge = f.db.rumorReads.length;
+      await f.db.remove([history[29].wrapId], f.publicLease);
+      await settle();
+      expect(latest?.rows.map(({ rumor }) => rumor.id)).toEqual(
+        history.slice(17, 29).reverse().map(({ rumorId }) => rumorId),
+      );
+      const edges = f.db.rumorReads.slice(beforeEdge).filter(({ filters }) =>
+        (Array.isArray(filters) ? filters : [filters]).some((filter) => !filter.ids && !filter["#e"])
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0].scope.beforeProtocol).toBeDefined();
+      expect(edges[0].limit).toBe(1);
+      expect(latest?.complete).toBe(false);
+    } finally {
+      first.unsubscribe();
+      second.unsubscribe();
+    }
+    const beforeRestart = f.db.rumorReads.length;
+    const restart = f.projection.messages$({ limit: 12 }).subscribe();
+    await settle();
+    expect(f.db.rumorReads.length).toBeGreaterThan(beforeRestart);
+    restart.unsubscribe();
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("keeps multi-page message windows bounded when older retained history grows", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const history = Array.from({ length: 320 }, (_, i) => envelope(f.publicLease, i));
+    await f.store(f.publicLease, history);
+    const window = f.projection.messages$({ limit: 72 });
+    let latest: ChannelWindow<ConcordChannelMessage> | undefined;
+    const sub = window.subscribe((page) => latest = page);
+    try {
+      await settle();
+      const initial = latest!;
+      expect(initial).toBeDefined();
+      expect(initial.provisional).not.toBe(true);
+      expect(initial.rows.map(({ rumor }) => rumor.id)).toEqual(
+        history.slice(248).reverse().map(({ rumorId }) => rumorId),
+      );
+      expect(initial.complete).toBe(false);
+      // Each page of candidates fetches its wraps in one batched read, not one read per message.
+      expect(f.db.originReads).toBeLessThan(16);
+      const beforeEdit = f.db.rumorReads.length;
+      const beforeOrigins = f.db.originRows;
+      const edit = envelope(f.publicLease, 400, 3302, [["e", history[319].rumorId]]);
+      await f.store(f.publicLease, [edit]);
+      await settle();
+      const edited = latest!;
+      expect(edited.provisional).not.toBe(true);
+      expect(edited.rows[0]?.edit?.id).toBe(edit.rumorId);
+      expect(edited.rows[0].content).toBe("400");
+      const reads = f.db.rumorReads.slice(beforeEdit);
+      expect(
+        reads.every(({ filters }) =>
+          (Array.isArray(filters) ? filters : [filters]).every((filter) => filter.ids || filter["#e"])
+        ),
+      ).toBe(true);
+      expect(reads.reduce((total, read) => total + read.returned, 0)).toBeLessThan(8);
+      expect(f.db.originRows - beforeOrigins).toBeLessThan(8);
+
+      const beforeRemoval = f.db.rumorReads.length;
+      await f.db.remove([history[319].wrapId], f.publicLease);
+      await settle();
+      const refilled = latest!;
+      expect(refilled.provisional).not.toBe(true);
+      expect(refilled.rows.map(({ rumor }) => rumor.id)).toEqual(
+        history.slice(247, 319).reverse().map(({ rumorId }) => rumorId),
+      );
+      const edges = f.db.rumorReads.slice(beforeRemoval).filter(({ filters }) =>
+        (Array.isArray(filters) ? filters : [filters]).some((filter) => !filter.ids && !filter["#e"])
+      );
+      expect(edges.length).toBe(1);
+      expect(edges[0].limit).toBe(1);
+      expect(edges[0].returned).toBe(1);
+      expect(refilled.complete).toBe(false);
+    } finally {
+      sub.unsubscribe();
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("incremental messages equal fresh indexed reads across edits, deletions, gaps and query boundaries", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture(true);
+  try {
+    const history = Array.from({ length: 24 }, (_, i) => envelope(f.publicLease, i));
+    await f.store(f.publicLease, history);
+    const options = { limit: 5, before: { ms: history[20].ms, id: history[20].rumorId } };
+    let latest: ChannelWindow<ConcordChannelMessage> | undefined;
+    const sub = f.projection.messages$(options).subscribe((value) => latest = value);
+    try {
+      await settle();
+      for (let step = 0; step < 24; step++) {
+        const target = history[19 - step % 5];
+        switch (step % 6) {
+          case 0:
+            await f.store(f.publicLease, [envelope(f.publicLease, 100 + step, 3302, [["e", target.rumorId]])]);
+            break;
+          case 1:
+            await f.store(f.privateLease, [envelope(f.privateLease, 100 + step, 7, [["e", target.rumorId]])]);
+            break;
+          case 2:
+            await f.store(f.publicLease, [envelope(f.publicLease, 100 + step, 5, [["e", target.rumorId]])]);
+            break;
+          case 3:
+            // A filtered-out commit creates a revision gap, requiring conservative reconciliation on the next hint.
+            await f.store(f.publicLease, [envelope(f.publicLease, 100 + step, 9, [], other)]);
+            await f.store(f.publicLease, [envelope(f.publicLease, 100 + step, 7, [["e", target.rumorId]])]);
+            break;
+          case 4:
+            await f.db.remove([target.wrapId], f.publicLease);
+            break;
+          case 5:
+            await f.store(f.privateLease, [{ ...target, partition: f.privateLease.partition }]);
+            break;
+        }
+        await settle();
+        const fresh = new EnvelopeChannelTimeline(channel, f.sources, f.display, f.closed);
+        const expected = await firstValueFrom(fresh.messages$(options).pipe(filter((page) => !page.provisional)));
+        expect(latest).toEqual(expected);
+      }
+    } finally {
+      sub.unsubscribe();
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("recovers alternate wraps after removal without reloading an unaffected window", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const message = envelope(f.publicLease, 0);
+    const alternate = {
+      ...message,
+      wrapId: "1".repeat(64),
+      wrapCreatedAt: message.wrapCreatedAt + 1,
+      wrap: { ...message.wrap!, id: "1".repeat(64), created_at: message.wrapCreatedAt + 1 },
+    };
+    await f.store(f.publicLease, [message, alternate]);
+    let latest: Rumor[] = [];
+    const sub = f.projection.timeline$().subscribe((value) => latest = value);
+    try {
+      await settle();
+      const baseline = f.db.rumorReads.length;
+      await f.db.remove([alternate.wrapId], f.publicLease);
+      await settle();
+      expect(latest.map(({ id }) => id)).toEqual([message.rumorId]);
+      expect(f.db.rumorReads.length - baseline).toBe(1);
+      await f.db.remove([message.wrapId], f.publicLease);
+      await settle();
+      expect(latest).toEqual([]);
+    } finally {
+      sub.unsubscribe();
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("does not turn an uncertain effect prefix into complete deletion evidence by reading past it", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const target = envelope(f.publicLease, 0);
+    await f.store(f.publicLease, [target]);
+    const source = f.sources.value[0];
+    let edges = 0;
+    f.sources.next([{
+      ...source,
+      read: async (query, current) => {
+        const page = await source.read(query, current);
+        if (Array.isArray(query.filters) && query.filters.some(({ kinds }) => kinds?.includes(5))) {
+          if (query.before) edges++;
+          return {
+            ...page!,
+            complete: query.before !== undefined,
+            cursor: undefined,
+            scannedThrough: { ms: target.ms, id: target.rumorId },
+          };
+        }
+        return page;
+      },
+    }]);
+    const window = await firstValueFrom(f.projection.messages$().pipe(filter((page) => !page.provisional)));
+    expect(window.rows).toEqual([]);
+    expect(window.complete).toBe(false);
+    expect(edges).toBe(0);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("does not replay a settled pre-removal window to a subscriber joining during reconciliation", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture();
+  const entered = deferred(), release = deferred();
+  let pause = false;
+  try {
+    const target = envelope(f.publicLease, 0);
+    await f.store(f.publicLease, [target]);
+    const source = f.sources.value[0];
+    f.sources.next([{
+      ...source,
+      read: async (query, current) => {
+        if (pause) {
+          entered.resolve();
+          await release.promise;
+        }
+        return source.read(query, current);
+      },
+    }]);
+    const active = f.projection.messages$().subscribe();
+    try {
+      await settle();
+      pause = true;
+      await f.db.remove([target.wrapId], f.publicLease);
+      await entered.promise;
+      const observed: ChannelWindow<ConcordChannelMessage>[] = [];
+      const joined = f.projection.messages$().subscribe((value) => observed.push(value));
+      try {
+        expect(observed).toEqual([]);
+        release.resolve();
+        await settle();
+        expect(observed.at(-1)?.rows).toEqual([]);
+        expect(observed.at(-1)?.complete).toBe(true);
+      } finally {
+        joined.unsubscribe();
+      }
+    } finally {
+      active.unsubscribe();
+    }
+  } finally {
+    release.resolve();
+    await f.dispose();
+  }
+});
+
+it("reconciles an in-flight window through continuity before using a stale storage cursor", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const rows = Array.from({ length: 13 }, (_, index) => envelope(f.publicLease, index));
+    await f.store(f.publicLease, rows);
+    const original = f.sources.value[0];
+    let changed = false;
+    let stale = 0;
+    f.sources.next([{
+      ...original,
+      read: async (query, current) => {
+        try {
+          const page = await original.read(query, current);
+          if (!changed && page?.cursor) {
+            changed = true;
+            // A different public channel shares this partition, but emits no invalidation for ours.
+            await f.store(f.publicLease, [envelope(f.publicLease, 100, 9, [], other)]);
+          }
+          return page;
+        } catch (error) {
+          if (error instanceof StaleEnvelopeCursorError) stale++;
+          throw error;
+        }
+      },
+    }]);
+    const values: Rumor[][] = [];
+    const sub = f.projection.timeline$().subscribe((value) => values.push(value));
+    try {
+      await settle();
+      expect(changed).toBe(true);
+      // The continuity fence restarts initial acquisition before a revision-bound cursor reaches storage.
+      expect(stale).toBe(0);
+      expect(values.at(-1)?.map(({ id }) => id)).toEqual([...rows].reverse().map(({ rumorId }) => rumorId));
+    } finally {
+      sub.unsubscribe();
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("bounds stale-window retries and cancels them on unsubscribe", async () => {
+  using time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    let reads = 0;
+    const started = deferred(), release = deferred();
+    f.sources.next([{
+      changes$: NEVER,
+      read: () => {
+        reads++;
+        return Promise.reject(new StaleEnvelopeCursorError());
+      },
+    }]);
+    const sub = f.projection.timeline$().subscribe();
+    await settle();
+    expect(reads).toBe(4);
+    sub.unsubscribe();
+    await time.tickAsync(2000);
+    expect(reads).toBe(4);
+    f.sources.next([{
+      changes$: NEVER,
+      read: async () => {
+        reads++;
+        started.resolve();
+        await release.promise;
+        throw new StaleEnvelopeCursorError();
+      },
+    }]);
+    const cancelled = f.projection.timeline$().subscribe();
+    await started.promise;
+    cancelled.unsubscribe();
+    release.resolve();
+    await settle();
+    expect(reads).toBe(5);
+    const disposed = f.projection.timeline$().subscribe();
+    await settle();
+    expect(reads).toBe(9);
+    f.closed.next();
+    expect(disposed.closed).toBe(true);
+    await time.tickAsync(2000);
+    expect(reads).toBe(9);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("backs off sustained stale reads and recovers without another channel invalidation", async () => {
+  using time = new FakeTime(now);
+  const f = await fixture();
+  const changes = new Subject<void>();
+  try {
+    const row = envelope(f.publicLease, 0);
+    await f.store(f.publicLease, [row]);
+    const original = f.sources.value[0];
+    let failing = true;
+    let failures = 0;
+    f.sources.next([{
+      ...original,
+      changes$: changes,
+      read: (query, current) => {
+        if (failing) {
+          failures++;
+          return Promise.reject(new StaleEnvelopeCursorError());
+        }
+        return original.read(query, current);
+      },
+    }]);
+    const values: Rumor[][] = [];
+    const sub = f.projection.timeline$().subscribe((value) => values.push(value));
+    try {
+      await settle();
+      expect(failures).toBe(4);
+      for (const [index, delay] of [250, 500, 1000, 1000].entries()) {
+        await time.tickAsync(delay - 1);
+        expect(failures).toBe(4 + index);
+        await time.tickAsync(1);
+        expect(failures).toBe(5 + index);
+      }
+      failing = false;
+      await time.tickAsync(1000);
+      await settle();
+      expect(values.at(-1)?.map(({ id }) => id)).toEqual([row.rumorId]);
+
+      // A fresh invalidation supersedes a pending timer rather than waiting for its backoff.
+      failing = true;
+      changes.next();
+      await settle();
+      expect(failures).toBe(12);
+      failing = false;
+      changes.next();
+      await settle();
+      const emissions = values.length;
+      await time.tickAsync(1000);
+      expect(values.length).toBe(emissions);
+
+      // Scope withdrawal clears rows immediately and cancels the old source's retry.
+      failing = true;
+      changes.next();
+      await settle();
+      f.sources.next([]);
+      expect(values.at(-1)).toEqual([]);
+      await settle();
+      const withdrawnFailures = failures;
+      await time.tickAsync(2000);
+      expect(failures).toBe(withdrawnFailures);
+      expect(values.at(-1)).toEqual([]);
+    } finally {
+      sub.unsubscribe();
+    }
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("pinEntry verifies proof ids, requires complete evidence and respects moderator deletion", async () => {
+  using _time = new FakeTime(now);
+  const signer = new PrivateKeySigner(new Uint8Array(32).fill(1));
+  const key = new Uint8Array(32).fill(2);
+  let proof: ReturnType<typeof createPinProof> | undefined;
+  const f = await fixture(false, () => proof);
+  try {
+    const base = envelope(f.publicLease, 0);
+    const draft = { ...base.rumor, pubkey: await signer.getPublicKey() };
+    const rumor = { ...draft, id: getEventHash(draft) };
+    const seal = await sealRumor(key, signer)(rumor);
+    const row = { ...base, rumor, rumorId: rumor.id, author: rumor.pubkey, seal, sealKind: seal.kind };
+    await f.store(f.publicLease, [row]);
+    proof = createPinProof(seal, key);
+    expect((await f.projection.pinEntry(rumor.id)).seal).toEqual(structuredClone(seal));
+
+    const forged = { ...rumor, content: "different signed message" };
+    proof = createPinProof(await sealRumor(key, signer)(forged), key);
+    await expect(f.projection.pinEntry(rumor.id)).rejects.toThrow("not visible");
+
+    proof = createPinProof(seal, key);
+    const original = f.sources.value[0];
+    f.sources.next([{
+      ...original,
+      read: (query, current) =>
+        Array.isArray(query.filters) && query.filters.some(({ kinds }) => kinds?.includes(5))
+          ? Promise.resolve({ rows: [], complete: false, takeBackPending: false })
+          : original.read(query, current),
+    }]);
+    await expect(f.projection.pinEntry(rumor.id)).rejects.toThrow("not visible");
+    f.sources.next([original]);
+    expect((await f.projection.pinEntry(rumor.id)).seal).toEqual(structuredClone(seal));
+    f.display.next({ ...f.display.value, canModerate: () => true });
+    await f.store(f.publicLease, [
+      envelope(f.publicLease, 1, 5, [["e", rumor.id], ["vac", "grant", "1", "hash"]]),
+    ]);
+    await expect(f.projection.pinEntry(rumor.id)).rejects.toThrow("not visible");
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("pinEntry rejects an in-flight lookup on disposal and drains the bounded read", async () => {
+  const f = await fixture();
+  const started = deferred(), release = deferred();
+  try {
+    const row = envelope(f.publicLease, 0);
+    await f.store(f.publicLease, [row]);
+    const original = f.sources.value[0];
+    f.sources.next([{
+      ...original,
+      read: async (query, current) => {
+        started.resolve();
+        await release.promise;
+        return original.read(query, current);
+      },
+    }]);
+    const pending = expect(f.projection.pinEntry(row.rumorId)).rejects.toThrow();
+    await started.promise;
+    f.closed.next();
+    await pending;
+  } finally {
+    release.resolve();
+    await settle();
+    await f.dispose();
+  }
+});
+
+it("pinEntry never discloses banned, hidden, expired, held-only or retired-source rows", async () => {
+  using _time = new FakeTime(now);
+  let disclosures = 0;
+  const f = await fixture(false, () => {
+    disclosures++;
+    return undefined;
+  });
+  try {
+    const message = envelope(f.publicLease, 0);
+    await f.store(f.publicLease, [message]);
+    const judgment = {
+      communityId: "group",
+      owner,
+      ledger: undefined,
+      rootEpoch: 0,
+      nowMs: now,
+      canSend: () => true,
+      isMember: () => true,
+      manages: () => false,
+      isBanned: () => true,
+      departures: () => [],
+    };
+    f.policy({ judgment });
+    await expect(f.projection.pinEntry(message.rumorId)).rejects.toThrow("not visible");
+    f.policy({ judgment: { ...judgment, isBanned: () => false }, hidden: () => true });
+    await expect(f.projection.pinEntry(message.rumorId)).rejects.toThrow("not visible");
+    f.policy({ hidden: undefined, acceptsSource: () => false });
+    await expect(f.projection.pinEntry(message.rumorId)).rejects.toThrow("not visible");
+    f.policy({ acceptsSource: () => true });
+    const expired = envelope(f.publicLease, 1, 9, [["expiration", String(now / 1000 - 1)]]);
+    const held = envelope(f.publicLease, 2);
+    await f.store(f.publicLease, [expired]);
+    await f.store(f.publicLease, [held], "held");
+    f.policy({ judgment: { ...judgment, isBanned: () => false, canSend: () => false } });
+    await expect(f.projection.pinEntry(expired.rumorId)).rejects.toThrow("not visible");
+    await expect(f.projection.pinEntry(held.rumorId)).rejects.toThrow("not visible");
+    expect(disclosures).toBe(0);
+    expect(f.db.rumorReads.every(({ scope, limit }) => scope.channelId === channel && limit <= 12)).toBe(true);
+  } finally {
+    await f.dispose();
+  }
+});
+
 it("targets effects outside the latest page and refills after a deletion without loading whole chat or foreign rows", async () => {
   const f = await fixture();
   try {
@@ -200,6 +775,27 @@ it("targets effects outside the latest page and refills after a deletion without
     );
     expect(f.db.rumorReads.reduce((sum, part) => sum + part.returned, 0)).toBeLessThan(25);
     expect(f.db.originRows).toBeLessThan(25);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("reads only messages created since a time, stopping the store scan at that bound", async () => {
+  const f = await fixture();
+  try {
+    // One post per second, oldest first.
+    const posts = Array.from({ length: 100 }, (_, i) => envelope(f.publicLease, -100_000 + i * 1_000));
+    await f.store(f.publicLease, posts);
+    const since = posts[90].rumor.created_at;
+    const result = await firstValueFrom(
+      f.projection.messages$({ limit: 128, since }).pipe(filter((page) => !page.provisional)),
+    );
+    expect(result.rows.map(({ rumor }) => rumor.id)).toEqual(posts.slice(90).reverse().map((post) => post.rumorId));
+    expect(result.complete).toBe(true);
+    expect(result.next).toBeUndefined();
+    // The scan stopped at the bound instead of reading the 90 older posts.
+    expect(f.db.rumorReads.reduce((sum, part) => sum + part.returned, 0)).toBeLessThan(25);
+    expect(() => f.projection.messages$({ since: -1 }).subscribe({ error: () => {} })).not.toThrow();
   } finally {
     await f.dispose();
   }
@@ -553,3 +1149,77 @@ for (const restrictObserved of [true, false]) {
     );
   }
 }
+
+it("seeds thirteen local channel badges from the join baseline without reading old timeline rows", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const channels = Array.from({ length: 13 }, (_, i) => i.toString(16).padStart(64, "0"));
+    for (const id of channels) {
+      await f.store(f.publicLease, [
+        ...Array.from({ length: 50 }, (_, i) => envelope(f.publicLease, i, 9, [], id)),
+        envelope(f.publicLease, 9100, 9, [], id),
+      ]);
+    }
+    const snapshots = await Promise.all(channels.map((id) => {
+      const source: ChannelTimelineSource = {
+        changes$: f.access.invalidations(id, f.publicLease),
+        read: (query, current) => f.access.readWindow(id, f.publicLease, query, current),
+      };
+      const projection = new EnvelopeChannelTimeline(id, of([source]), f.display, f.closed);
+      return firstValueFrom(
+        projection.unread$(
+          { account: reader, community: "group", channel: id, ids: new Set(), joinedMs: now - 1000 },
+          "summary",
+          () => ({
+            me: reader,
+            roles: [],
+            heldRoles: new Set(),
+            threads: new Set(),
+            authorPermissions: 0n,
+            authorBanned: false,
+          }),
+        ).pipe(
+          filter((v) => v.summary.messages.coverage === "ready"),
+        ),
+      );
+    }));
+    expect(snapshots.every((s) => s.summary.messages.count === 1 && s.rows.length === 0)).toBe(true);
+    expect(f.db.rumorReads.reduce((n, r) => n + r.returned, 0)).toBe(13);
+  } finally {
+    await f.dispose();
+  }
+});
+
+it("continues local unread lists and mention counts past the 99+ badge cap", async () => {
+  using _time = new FakeTime(now);
+  const f = await fixture();
+  try {
+    const rows = Array.from(
+      { length: 151 },
+      (_, i) => envelope(f.publicLease, i, 9, [], channel, i === 0 ? "@Reader" : String(i)),
+    );
+    for (let i = 0; i < rows.length; i += 40) await f.store(f.publicLease, rows.slice(i, i + 40));
+    const state = { account: reader, community: "group", channel, ids: new Set<string>(), joinedMs: now - 10001 };
+    const context = () => ({
+      me: reader,
+      names: ["Reader"],
+      roles: [],
+      heldRoles: new Set<string>(),
+      threads: new Set<string>(),
+      authorPermissions: 0n,
+      authorBanned: false,
+    });
+    const read = (view: "summary" | "messages" | "mentions") =>
+      firstValueFrom(
+        f.projection.unread$(state, view, context).pipe(filter((v) => v.summary.messages.coverage === "ready")),
+      );
+    const summary = await read("summary");
+    expect(summary.summary.messages).toEqual({ count: 100, capped: true, coverage: "ready" });
+    expect(summary.summary.mentions.count).toBe(1);
+    expect((await read("mentions")).rows.map((row) => row.rumor.id)).toEqual([rows[0].rumorId]);
+    expect((await read("messages")).rows.length).toBe(151);
+  } finally {
+    await f.dispose();
+  }
+});

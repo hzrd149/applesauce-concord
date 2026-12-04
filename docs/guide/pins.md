@@ -29,18 +29,26 @@ Good to know:
 ## Change the list
 
 `await channel.setPins(entries)` replaces the whole list. Only members with `PIN_MESSAGES`, and the owner, may pin (see
-[Admin](./admin)). Build a new entry from a message's original seal with `createPinProof`.
+[Admin](./admin)). Build an entry with `await channel.pinEntry(messageId)`, using the original message or threaded
+reply's rumor id. This reads locally visible history without fetching from relays or publishing anything; it rejects
+when the message is hidden, deleted, expired or its opening key is unavailable. The entry proves the original message,
+without an edit bundle; normal pin display and automatic upkeep still apply newer edits.
 
-To add, remove or reorder one pin, read the current list with `showBanned: true`, change it and write the `entry` values
-back. Never start from a default read: it hides banned authors' pins, so writing it back would drop them for everyone.
+To add, remove or reorder one pin, read the current list with `showBanned: true` and `showExpired: true`, change it and
+write the `entry` values back. A default read hides banned authors' and expired pins, so writing it back would drop them
+for everyone.
 
 ```
-current = await channel.getPins({ showBanned: true })
+newEntry = await channel.pinEntry(messageId)
+current = await channel.getPins({ showBanned: true, showExpired: true })
 await channel.setPins([...current.map((pin) => pin.entry), newEntry])
 ```
 
 If `setPins` throws `PinListNotReadyError`, the community is not synced yet or the list changed underneath you; wait for
 the community to go live, re-read and try again.
+
+This read-then-replace sequence is not atomic: another curator's changes between `getPins` and `setPins` can be lost.
+The signing-time head guard does not protect that earlier read; re-read before replacing and check the resulting list.
 
 ## Automatic upkeep
 

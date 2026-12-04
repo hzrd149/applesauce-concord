@@ -353,6 +353,8 @@ export interface HeldKeyEntry {
  * grants historical read capability, never current authority or canonical selection.
  */
 export interface HeldRootEntry extends HeldKeyEntry {
+  /** Validated sever mark belonging to this candidate, not an accepted account policy. */
+  sever?: boolean;
   /** Validated predecessor read root at epoch minus one; absent on older saved history. */
   prev_root?: string;
   /** Stable authenticated rotation identifier for retained candidate evidence. */
@@ -400,6 +402,11 @@ export interface PrivateHistoryRead {
 
 /** Everything needed to read a community: its identity, root key, epoch, channels and relays. */
 export interface JoinMaterial {
+  /**
+   * Private invite-retirement floor, never invite capability: highest accepted sever epoch,
+   * or the acquired root epoch when earlier policy is unknown; explicit zero records a known floor of zero.
+   */
+  last_sever_epoch?: number;
   /** The community's identifier, derived from the owner and their salt. */
   community_id: string;
   /** The owner's pubkey — the root of every authority chain in the community. */
@@ -439,9 +446,11 @@ export interface JoinMaterial {
 }
 
 /** The join material an invite link hands over, plus the link's own presentation and limits (CORD-05 §1). */
-export interface InviteBundle
-  extends
-    Omit<JoinMaterial, "control_root" | "held_roots" | "prev_root" | "rev" | "unheld_channels" | "private_history"> {
+export interface InviteBundle extends
+  Omit<
+    JoinMaterial,
+    "control_root" | "held_roots" | "prev_root" | "rev" | "unheld_channels" | "private_history" | "last_sever_epoch"
+  > {
   /** Legacy member-safe history accepted on input; ordinary producers grant the current epoch only. */
   held_roots?: HeldKeyEntry[];
   /** The community icon, so a join preview can render before the invitee joins. */
@@ -505,6 +514,8 @@ export interface InviteListInvite {
   channels?: string[];
   /** Unix seconds the link was minted. */
   created_at: number;
+  /** Community root epoch when this link was minted; absent means 0 (CORD-05 §4). */
+  epoch?: number;
   /** Optional unix-seconds expiry (D-05; CORD-05 §4 magnitude reading). */
   expires_at?: number;
   /** Round-trip escape hatch, so another client's future fields survive this client's edits. */

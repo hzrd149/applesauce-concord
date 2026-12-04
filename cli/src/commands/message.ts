@@ -1,8 +1,41 @@
 import { Command } from "@cliffy/command";
 import { withDaemon } from "../context.ts";
-import { output, outputLine, short, shortNpub, time } from "../output.ts";
+import { output, short, shortNpub, time } from "../output.ts";
 import { CliError } from "../rpc/errors.ts";
-import type { MessageDto } from "../rpc/types.ts";
+import type { MentionsDto, MessageDto } from "../rpc/types.ts";
+import { normalizeToPubkey } from "applesauce-core/helpers/pointers";
+
+/** A member as `@name`, or their short npub when no name is known. */
+export function who(pubkey: string, name?: string): string {
+  return name ? `@${name}` : shortNpub(pubkey);
+}
+
+/** The message text with `nostr:npub…`/`nostr:nprofile…` links shown as `@name`. */
+export function renderContent(m: Pick<MessageDto, "content" | "mentions">): string {
+  const names = new Map((m.mentions ?? []).map((mention) => [mention.pubkey, mention.name]));
+  return m.content.replace(/nostr:((?:npub|nprofile)1[02-9ac-hj-np-z]+)/gi, (link, bech32: string) => {
+    const pubkey = normalizeToPubkey(bech32.toLowerCase());
+    return pubkey ? who(pubkey, names.get(pubkey)) : link;
+  });
+}
+
+/** Print what a sent text mentioned, and warn on stderr about `@` tokens that matched nobody. */
+export function reportMentions(mentions: MentionsDto): void {
+  const named = [
+    ...mentions.users.map((u) => who(u.pubkey, u.name)),
+    ...mentions.roles.map((r) => `@${r.name ?? r.id.slice(0, 8)} (role)`),
+  ];
+  if (named.length) console.log(`mentioned ${named.join(", ")}`);
+  for (const token of mentions.unresolved) {
+    const close = mentions.suggestions?.[token];
+    console.error(
+      `warning: ${token} matched no member or role and was sent as plain text` +
+        (close
+          ? ` (did you mean ${close.map((n) => `@${n}`).join(", ")}?)`
+          : " (mention by npub, or check `concord community members`)"),
+    );
+  }
+}
 
 /** Print one message as a chat line. */
 export function renderMessage(m: MessageDto): void {
@@ -14,7 +47,9 @@ export function renderMessage(m: MessageDto): void {
   ].filter(Boolean).join(" ");
   const subject = m.subject ? `[${m.subject}] ` : "";
   console.log(
-    `${time(m.createdAt)}  ${short(m.id, 8)}  ${shortNpub(m.author)}  ${subject}${m.content}${meta ? `  ${meta}` : ""}`,
+    `${time(m.createdAt)}  ${short(m.id, 8)}  ${who(m.author, m.authorName)}  ${subject}${renderContent(m)}${
+      meta ? `  ${meta}` : ""
+    }`,
   );
 }
 
@@ -27,7 +62,7 @@ export async function textFrom(text: string | undefined, stdin: boolean | undefi
 
 /** `concord message …`. Channels are referenced by id, id prefix or name; messages by id or id prefix. */
 export const messageCommand = new Command()
-  .description("Read, send, react to, edit and delete channel messages.")
+  .description("Read, send, react to, edit, delete and pin channel messages.")
   .action(function () {
     this.showHelp();
   })
@@ -39,10 +74,27 @@ export const messageCommand = new Command()
       output(options, messages, (list) => list.length ? list.forEach(renderMessage) : console.log("(no messages)"));
     })
   )
+  .command("show <community:string> <channel:string> <message:string>", "Print one message in full.")
+  .action((options, community, channel, message) =>
+    withDaemon(options, async (rpc) => {
+      output(options, await rpc.call("message.show", { community, channel, message }), (m) => {
+        const subject = m.subject ? `  [${m.subject}]` : "";
+        console.log(
+          `${time(m.createdAt)}  ${m.id}  ${who(m.author, m.authorName)}${subject}${m.edited ? "  (edited)" : ""}`,
+        );
+        if (m.thread) console.log(`in thread ${m.thread}`);
+        else if (m.replyTo) console.log(`reply to ${m.replyTo}`);
+        console.log(`\n${renderContent(m)}`);
+        if (m.reactions.length) console.log(`\n${m.reactions.map((r) => `${r.content}×${r.count}`).join(" ")}`);
+      });
+    })
+  )
   .command("send <community:string> <channel:string> [text:string]", "Send a message.")
   .option("--stdin", "Read the message text from stdin.")
   .option("--reply-to <message:string>", "Reply to a message (id or id prefix).")
   .option("--subject <title:string>", "Forum post title.")
+  .option("--inline", "Allow --reply-to on a thread message (quote it in chat instead of replying in the thread).")
+  .option("--no-mentions", "Send the text verbatim instead of resolving @name, @npub and @hex mentions.")
   .action(async (options, community, channel, text) => {
     const body = await textFrom(text, options.stdin);
     await withDaemon(options, async (rpc) => {
@@ -52,41 +104,79 @@ export const messageCommand = new Command()
         text: body,
         replyTo: options.replyTo,
         subject: options.subject,
+        raw: !options.mentions,
+        inline: options.inline,
       });
-      output(options, sent, ({ id }) => console.log(id ? `sent ${id}` : "sent"));
+      output(options, sent, ({ id, mentions }) => {
+        console.log(`sent ${id}`);
+        reportMentions(mentions);
+      });
     });
   })
   .command("react <community:string> <channel:string> <message:string> <reaction:string>", "React to a message.")
   .action((options, community, channel, message, reaction) =>
     withDaemon(options, async (rpc) => {
       const result = await rpc.call("message.react", { community, channel, message, reaction });
-      output(options, result, ({ id }) => console.log(`reacted to ${id}`));
+      output(options, result, ({ id, target }) => console.log(`reacted ${id} on ${short(target, 8)}`));
     })
   )
   .command("edit <community:string> <channel:string> <message:string> [text:string]", "Edit your own message.")
   .option("--stdin", "Read the new text from stdin.")
+  .option("--no-mentions", "Send the text verbatim instead of resolving @ mentions.")
   .action(async (options, community, channel, message, text) => {
     const body = await textFrom(text, options.stdin);
     await withDaemon(options, async (rpc) => {
-      const result = await rpc.call("message.edit", { community, channel, message, text: body });
-      output(options, result, ({ id }) => console.log(`edited ${id}`));
+      const result = await rpc.call("message.edit", {
+        community,
+        channel,
+        message,
+        text: body,
+        raw: !options.mentions,
+      });
+      output(options, result, ({ id, target, mentions }) => {
+        console.log(`edited ${id} on ${short(target, 8)}`);
+        reportMentions(mentions);
+      });
     });
   })
   .command("delete <community:string> <channel:string> <message:string>", "Delete a message.")
   .action((options, community, channel, message) =>
     withDaemon(options, async (rpc) => {
       const result = await rpc.call("message.delete", { community, channel, message });
-      output(options, result, ({ id }) => console.log(`deleted ${id}`));
+      output(options, result, ({ id, target }) => console.log(`deleted ${id} on ${short(target, 8)}`));
     })
   )
-  .command("follow <community:string> <channel:string>", "Print new messages as they arrive (Ctrl-C to stop).")
-  .option("--history <n:integer>", "Also print this many recent messages first.", { default: 0 })
+  .command("pins <community:string> <channel:string>", "Print the channel's pinned messages, in list order.")
+  .option("--all", "Include expired pins and pins by banned authors.")
   .action((options, community, channel) =>
     withDaemon(options, async (rpc) => {
-      await rpc.stream(
-        "message.follow",
-        { community, channel, history: options.history },
-        (data) => outputLine(options, data as MessageDto, renderMessage),
-      );
+      const pins = await rpc.call("message.pins", { community, channel, all: options.all });
+      output(options, pins, (list) => {
+        if (!list.length) return console.log("(no pins)");
+        for (const p of list) {
+          const subject = p.subject ? `[${p.subject}] ` : "";
+          const meta = [p.edited ? "(edited)" : "", p.expiresAt ? `expires ${time(p.expiresAt)}` : ""]
+            .filter(Boolean).join(" ");
+          console.log(
+            `${time(p.createdAt)}  ${short(p.id, 8)}  ${who(p.author, p.authorName)}  ${subject}${renderContent(p)}${
+              meta ? `  ${meta}` : ""
+            }`,
+          );
+        }
+      });
+    })
+  )
+  .command("pin <community:string> <channel:string> <message:string>", "Pin a message (needs PIN_MESSAGES).")
+  .action((options, community, channel, message) =>
+    withDaemon(options, async (rpc) => {
+      const result = await rpc.call("message.pin", { community, channel, message });
+      output(options, result, ({ pinned }) => console.log(`pinned ${pinned}`));
+    })
+  )
+  .command("unpin <community:string> <channel:string> <message:string>", "Remove a pin (needs PIN_MESSAGES).")
+  .action((options, community, channel, message) =>
+    withDaemon(options, async (rpc) => {
+      const result = await rpc.call("message.unpin", { community, channel, message });
+      output(options, result, ({ unpinned }) => console.log(`unpinned ${unpinned}`));
     })
   );

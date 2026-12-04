@@ -1,3 +1,27 @@
+import type { Observable } from "rxjs";
+
+/** A certified content-irrelevant commit in the same partition generation. */
+export interface ChannelContinuity {
+  readonly previousRevision: number;
+  readonly revision: number;
+}
+
+const continuityFeeds = new WeakMap<Observable<unknown>, Observable<ChannelContinuity>>();
+
+/** Attach an optional internal feed without changing scoped invalidation emissions or their consumers. */
+export function withChannelContinuity(
+  changes: Observable<unknown>,
+  continuity: Observable<ChannelContinuity>,
+): Observable<unknown> {
+  continuityFeeds.set(changes, continuity);
+  return changes;
+}
+
+/** Only timeline residents consume continuity; ordinary visibility observers remain channel-scoped. */
+export function channelContinuity(changes: Observable<unknown>): Observable<ChannelContinuity> | undefined {
+  return continuityFeeds.get(changes);
+}
+
 /** Internal channel hints; storage content changes retain their own exact commit hints. */
 export interface ChannelInvalidation {
   readonly type: "channel";

@@ -3,6 +3,7 @@ import { type HistoryCheckpoints, historyReadScope, unobservedHistoryBatch } fro
 import { relaySet } from "applesauce-core/helpers/relays";
 
 import type { PlaneInfo } from "../../helpers/keys.ts";
+import type { ChannelSyncPolicies } from "../channels/sync-policy.ts";
 import {
   streamAuthorBatch,
   streamAuthorIngress,
@@ -48,6 +49,7 @@ function coordinate(author: string, info: PlaneInfo): string {
     info.readAddress,
     info.communityId,
     info.owner,
+    info.writerReads?.map((read) => [read.address, read.epoch, read.beforeMs, Array.from(read.convKey)]),
     Array.from(info.convKey),
   ]);
 }
@@ -92,7 +94,7 @@ function combined(batches: Iterable<StreamBatch>, expected: readonly string[]): 
  * Internal finite data jobs, not an authority walker or live subscription.
  *
  * At most 256 outstanding descriptors are retained per owner. Each descriptor starts its
- * relay reads independently; another source's transport or persistence cannot hold admission.
+ * relay reads independently after optional shared channel admission; another relay source cannot hold its siblings.
  * Completed source promises are released; retained per-relay results contain only counters/status,
  * never event history. Ingress count and byte budgets apply per stream, not globally:
  * aggregate pending work scales with active descriptors and their relay sets.
@@ -123,11 +125,21 @@ export class DataSync {
     private readonly onCoverage: DataSyncCoverage,
     private readonly isCurrent: (author: string, info: PlaneInfo) => boolean = () => true,
     private readonly history?: (info: PlaneInfo) => HistoryCheckpoints | undefined,
+    private readonly policies: ChannelSyncPolicies | undefined = undefined,
   ) {}
 
   /** Permit explicit history retries to bypass process-local successful-read deduplication. */
   retryHistory(): void {
     this.completed.clear();
+  }
+
+  /** Retire superseded descriptors before a refreshed history snapshot queues replacement reads. */
+  refresh(): void {
+    for (const job of this.jobs.values()) {
+      if (!this.isCurrent(job.author, job.info)) {
+        job.controller.abort(cancelled());
+      }
+    }
   }
 
   /**
@@ -239,18 +251,22 @@ export class DataSync {
             const controller = new AbortController();
             const history = effectivePriority === "history" ? this.history?.(info) : undefined;
             const parent = AbortSignal.any([this.controller.signal, controller.signal, this.context().signal]);
-            const result = (history
-              ? history.run(`data:${historyReadScope(author, info)}`, parent, (signal) => {
-                const readController = new AbortController();
-                const cancel = () => readController.abort(signal.reason);
-                signal.addEventListener("abort", cancel, { once: true });
-                if (signal.aborted) cancel();
-                return this.run(author, info, readController).finally(() =>
-                  signal.removeEventListener("abort", cancel)
-                );
-              })
-              : this.run(author, info, controller)).then((batch) => {
-                if (!batch) this.onCoverage(author, unobservedHistoryBatch());
+            const read = (signal: AbortSignal) => {
+              const readController = new AbortController();
+              const cancel = () => readController.abort(signal.reason);
+              signal.addEventListener("abort", cancel, { once: true });
+              if (signal.aborted) cancel();
+              return this.run(author, info, readController).finally(() => signal.removeEventListener("abort", cancel));
+            };
+            const run = (signal: AbortSignal = parent) =>
+              history ? history.run(`data:${historyReadScope(author, info)}`, signal, read) : read(signal);
+            const lane = effectivePriority === "history" ? "history" : "current";
+            const result = (info.type === "channel" && info.channelId && this.policies
+              ? this.policies.run(info.channelId, lane, parent, run, author)
+              : run()).then((batch) => {
+                if (!batch) {
+                  this.onCoverage(author, unobservedHistoryBatch());
+                }
               });
             job = { author, info, priority: effectivePriority, controller, result, rebased: false };
             this.jobs.set(key, job);
@@ -258,9 +274,12 @@ export class DataSync {
               () => {
                 this.jobs.delete(key);
                 this.completed.add(key);
-                if (this.completed.size > 256) this.completed.delete(this.completed.values().next().value!);
+                if (this.completed.size > 256) {
+                  this.completed.delete(this.completed.values().next().value!);
+                }
               },
-              () => this.jobs.delete(key),
+              () =>
+                this.jobs.delete(key),
             );
           }
           results.push(job.result);

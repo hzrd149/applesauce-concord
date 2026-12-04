@@ -20,6 +20,8 @@ import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 import { settle, waitFor } from "@/client/__tests__/settle.ts";
 import { seedChatHistory, signedChatEnvelope } from "@/client/__tests__/envelope-fixtures.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "@/client/storage/envelopes/memory/database.ts";
+import { readStateKey } from "@/client/storage/key-value/keys.ts";
+import { npubEncode } from "applesauce-core/helpers/pointers";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { createMemoryDraftStore } from "@/client/storage/drafts/key-value.ts";
 import type { ConcordDraftStore } from "@/client/storage/drafts/types.ts";
@@ -35,7 +37,7 @@ const EMOJIS = [
   { shortcode: "unused", url: "https://example.test/unused.png" },
 ];
 
-async function setup(draftStore?: ConcordDraftStore) {
+async function setup(draftStore?: ConcordDraftStore, joinedMs?: number) {
   const signer = new PrivateKeySigner();
   const peer = new PrivateKeySigner(new Uint8Array(32).fill(0xdd));
   const pubkey = await signer.getPublicKey();
@@ -74,9 +76,10 @@ async function setup(draftStore?: ConcordDraftStore) {
   const feed = new Subject<NostrEvent>();
   pool.pool.subscription = (_relays, filters) => {
     if (typeof filters === "function" || isObservable(filters)) throw new Error("Expected concrete filters");
-    return feed.pipe(
-      filter((event) => (Array.isArray(filters) ? filters : [filters]).some((f) => matchFilter(f, event))),
-    );
+    // `feed` carries wraps published after the request opened; some tests then wind FakeTime back to 1970, so the
+    // live request's real-time `since` bound does not apply to them.
+    const live = (Array.isArray(filters) ? filters : [filters]).map(({ since: _since, ...rest }) => rest);
+    return feed.pipe(filter((event) => live.some((f) => matchFilter(f, event))));
   };
   const versions = new Map<string, number>();
   const factory = createMemoryEnvelopeDatabaseFactory();
@@ -92,13 +95,20 @@ async function setup(draftStore?: ConcordDraftStore) {
       ...draft,
       tags: draft.tags.filter(([name]) => name !== "channel" && name !== "epoch"),
     }, visibility);
+  const storage = memoryStorage();
+  if (joinedMs !== undefined) {
+    await storage.setItem(
+      readStateKey(pubkey, genesis.material.community_id),
+      JSON.stringify({ joinedMs, channels: [] }),
+    );
+  }
   const community = new ConcordCommunity({
     material: genesis.material,
     signer,
     pubkey,
     pool: pool.pool,
     eventStore,
-    storage: memoryStorage(),
+    storage,
     historySync: "off",
     pinUpkeep: false,
     draftStore,
@@ -749,16 +759,44 @@ describe("community-owned channel objects", () => {
     try {
       const channel = f.community.getChannel(A)!;
       const calls: unknown[] = [];
-      channel.sendMessage = async (options) => void calls.push(options);
+      channel.sendMessage = async (options) => {
+        calls.push(options);
+        return "";
+      };
       const file = new File(["x"], "x");
-      await channel.draft().set({ text: "hi", subject: "title", files: [file] });
+      await channel.draft().set({ text: "hi @Mods", subject: "title", files: [file], roles: ["mods"] });
       await channel.draft().send({ subject: "override" });
-      expect(calls).toEqual([{ text: "hi", subject: "override", files: [file], emojis: undefined }]);
+      expect(calls).toEqual([{
+        text: "hi @Mods",
+        subject: "override",
+        files: [file],
+        emojis: undefined,
+        roles: ["mods"],
+      }]);
       expect(await channel.draft().load()).toBeUndefined();
 
       await channel.draft("root").set({ text: "reply", files: [file] });
       await expect(channel.draft("root").send()).rejects.toThrow("text and custom emoji only");
       expect((await channel.draft("root").load())?.text).toBe("reply");
+
+      await channel.draft("root").set({ text: "@Mods reply", roles: ["mods"] });
+      await expect(channel.draft("root").send()).rejects.toThrow("do not support role mentions");
+      expect(await channel.draft("root").load()).toEqual({ text: "@Mods reply", roles: ["mods"] });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("validates restored draft role mentions when sending and keeps rejected drafts", async () => {
+    const store = createMemoryDraftStore();
+    const f = await setup(store);
+    try {
+      const draft = f.community.getChannel(A)!.draft();
+      const saved = { text: "@Unknown hello", roles: ["dd".repeat(32)] };
+      await store.set(draft.address, saved);
+      await expect(draft.send()).rejects.toThrow(TypeError);
+      expect(await draft.load()).toEqual(saved);
+      expect(await store.get(draft.address)).toEqual(saved);
     } finally {
       await f.close();
     }
@@ -773,4 +811,61 @@ describe("community-owned channel objects", () => {
     await expect(draft.load()).rejects.toThrow("disposed");
     expect(await store.get(draft.address)).toEqual({ text: "keep" });
   });
+});
+
+it("exposes unread badges, complete lists, mentions and explicit observed marks on public handles", async () => {
+  const f = await setup(undefined, 0);
+  try {
+    const channel = f.community.getChannel(A)!;
+    const now = 100;
+    const first = await f.put(A, rumor(A, "nostr:" + npubEncode(f.community.pubkey), now));
+    const page = await firstValueFrom(channel.messageWindow$().pipe(filter((v) => v.rows.length === 1), timeout(3000)));
+    const second = await f.put(A, rumor(A, "late at the same time", now));
+    const inbox = await firstValueFrom(
+      f.community.unreadMentions$.pipe(filter((rows) => rows.length === 1), timeout(3000)),
+    );
+    expect(inbox[0].rumor.id).toBe(first.rumor.id);
+    const summary = await firstValueFrom(
+      f.community.unread$.pipe(filter((v) => v.messages.count === 2), timeout(3000)),
+    );
+    expect(summary.mentions.count).toBe(1);
+    await channel.markRead(page.readBoundary);
+    const rows = await firstValueFrom(channel.unreadMessages$.pipe(timeout(3000)));
+    expect(rows.map((row) => row.rumor.id)).toEqual([second.rumor.id]);
+    await f.community.markAllRead(summary);
+    expect(await firstValueFrom(channel.unreadMessages$.pipe(timeout(3000)))).toEqual([]);
+    const root = await f.put(A, rumor(A, "my thread", now + 1), "public", f.owner);
+    const reply = await f.put(
+      A,
+      rumor(A, "reply", now + 2, 1111, [
+        ["E", root.rumor.id],
+        ["K", "9"],
+        ["P", root.rumor.pubkey],
+        ["e", root.rumor.id],
+        ["k", "9"],
+        ["p", root.rumor.pubkey],
+      ]),
+    );
+    const discussion = await firstValueFrom(
+      channel.unread$.pipe(filter((v) => v.threadReplies.count === 1), timeout(3000)),
+    );
+    expect(discussion.messages.count).toBe(0);
+    expect(discussion.mentions.count).toBe(1);
+    const addressed = await firstValueFrom(
+      f.community.unreadMentions$.pipe(filter((rows) => rows.length === 1), timeout(3000)),
+    );
+    expect(addressed[0].rumor.id).toBe(reply.rumor.id);
+    const visible: (readonly ConcordChannelMessage[])[] = [];
+    const subscription = f.community.unreadMentions$.subscribe((rows) => visible.push(rows));
+    try {
+      await waitFor(() => visible.at(-1)?.length === 1);
+      await f.updateChannel(A, { private: true });
+      await waitFor(() => visible.at(-1)?.length === 0);
+      expect(await firstValueFrom(channel.unreadMessages$)).toEqual([]);
+    } finally {
+      subscription.unsubscribe();
+    }
+  } finally {
+    await f.close();
+  }
 });

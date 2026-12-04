@@ -3,6 +3,7 @@
 
 import { BehaviorSubject, defer, type Observable, ReplaySubject, switchMap, takeUntil } from "rxjs";
 import type { ConcordSendMessageOptions } from "./messaging.ts";
+import { WriteOperation } from "../runtime/write-operation.ts";
 import {
   type ConcordDraftAddress,
   type ConcordDraftStore,
@@ -107,7 +108,9 @@ export class ConcordChannelDraft {
    * @throws if disposed, there is no draft to send, or sending fails
    */
   async send(options: ConcordSendMessageOptions = {}): Promise<void> {
-    const snapshot = await this.load();
+    const operation = WriteOperation.from(options);
+    operation.check();
+    const snapshot = await operation.wait(this.load());
     if (!snapshot || (snapshot.text.trim() === "" && !snapshot.files?.length)) {
       throw new Error("No channel draft to send");
     }

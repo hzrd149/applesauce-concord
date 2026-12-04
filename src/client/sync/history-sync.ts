@@ -58,6 +58,17 @@ const MAX_RETRIES = 3;
 const ADJACENT_PROOF_DEADLINE_MS = 8_000;
 const ARCHIVE_LIMIT = 64;
 
+/** Both optional producers share receipts; different identities would make them repeatedly invalidate each other. */
+function dataInput(relays: string, info: PlaneInfo): string {
+  return canonicalJson([
+    relays,
+    info.retiredAt,
+    info.beforeMs,
+    info.writerEpoch,
+    info.writerReads?.map((read) => [read.address, read.epoch, read.beforeMs]),
+  ]);
+}
+
 /** The community facts history reads; each read composes one coherent {@link HistoryView}. */
 export type HistoryRuntime = Pick<CommunityRuntime, "material" | "authority" | "authorityPhase" | "lifecycle">;
 
@@ -77,6 +88,8 @@ export interface HistoryView {
 
 /** Transport, ingress, and material-lane boundaries; ranking and staging remain in this engine. */
 export interface HistorySyncOptions {
+  /** Optional historical writer windows, independently selected from current subscriptions. */
+  channelPlanes?: () => ReadonlyMap<string, PlaneInfo>;
   /** Receipts for optional reads only; never used by authority proof acquisition. */
   checkpoints?: (info: PlaneInfo) => import("./history-checkpoints.ts").HistoryCheckpoints;
   retainHistory?: SeedHistoryOptions["retain"];
@@ -140,6 +153,11 @@ function authorityInput(a: HistoryView, b: HistoryView): boolean {
 
 /** Optional historical capability replay and branch correction; never a current-read readiness barrier. */
 export class HistorySync {
+  /** Policy changes invalidate optional message receipts, not authority proof receipts. */
+  refreshData(): void {
+    this.#covered.clear();
+    this.start();
+  }
   readonly #recovery: SeedHistory;
   readonly #recoveryData = new Set<Promise<void>>();
   readonly #options: HistorySyncOptions;
@@ -741,7 +759,7 @@ export class HistorySync {
     const picked = new Map<string, PlaneInfo>();
     const inputs = new Map<string, string>();
     for (const [author, info] of planes) {
-      const id = canonicalJson([relays, info.retiredAt, info.beforeMs]);
+      const id = dataInput(relays, info);
       if (this.#covered.get(author) === id) continue;
       picked.set(author, info);
       inputs.set(author, id);
@@ -770,7 +788,11 @@ export class HistorySync {
       this.#planes = { input, value: historicalPlaneIndex(material, channels, this.#archives) };
     }
     if (register) this.#options.transport.signers.register(this.#planes.value.signers);
-    return new Map([...this.#recovery.planes(), ...this.#planes.value.planes]);
+    return new Map([
+      ...this.#recovery.planes(),
+      ...this.#planes.value.planes,
+      ...this.#options.channelPlanes?.() ?? [],
+    ]);
   }
 
   /** Recovered segments must not queue behind a never-completing archived data batch. */
@@ -779,7 +801,7 @@ export class HistorySync {
     const planes = this.#recovery.planes();
     for (const [author, info] of planes) {
       if (this.#recoveryData.size >= 64) break;
-      const id = canonicalJson([this.#relayIdentity(), info.retiredAt, info.beforeMs]);
+      const id = dataInput(this.#relayIdentity(), info);
       if (this.#covered.get(author) === id) continue;
       this.#covered.set(author, id);
       const work = this.#options.data([author], new Map([[author, info]])).catch((cause) => {

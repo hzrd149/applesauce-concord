@@ -43,6 +43,18 @@ export function defaultDataDir(): string {
   return `${userHome}/.local/share/concord`;
 }
 
+/**
+ * The data directory of a named profile: `concord-<name>` beside the default data directory (so
+ * `~/.local/share/concord-bellows`), one identity per profile.
+ */
+export function profileDataDir(name: string, base: string = defaultDataDir()): string {
+  if (!/^[\w.-]{1,64}$/.test(name) || name.startsWith(".")) {
+    throw new Error(`Invalid profile name "${name}": use letters, digits, '.', '_' or '-'`);
+  }
+  const parent = base.replace(/\/+$/, "").replace(/\/[^/]*$/, "") || "/";
+  return `${parent === "/" ? "" : parent}/concord-${name}`;
+}
+
 function absolute(path: string): string {
   if (path.startsWith("/")) return path.replace(/\/+$/, "") || "/";
   return `${Deno.cwd()}/${path}`.replace(/\/\.\//g, "/").replace(/\/+$/, "");

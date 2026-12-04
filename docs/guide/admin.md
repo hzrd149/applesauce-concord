@@ -7,6 +7,29 @@ action, and the key rotations that actually cut someone off.
 It assumes you have a running community from the [client](./client) and know the vocabulary from [concepts](./concepts).
 Full signatures live in the [JSR API docs](https://jsr.io/@applesauce/concord/doc).
 
+## Cancel a pending action
+
+Administrative writes accept an optional caller `signal`, in existing options or a final cancellation-options argument:
+
+```
+await community.admin.editMetadata({ name: "Team" }, { signal })
+await community.admin.createChannel("planning", { private: true, signal })
+await community.admin.refound({ keep: remainingMembers, signal })
+```
+
+Cancellation abandons only preparation, not shared synchronization, and does not change when an action requires settled
+authority. Once an action invokes its first durable write or relay dispatch, its remaining stages continue under the
+usual authority checks and return their existing outcomes. This includes completing a role reduction, key rotation or
+invite registration after its first committed step.
+
+Refounding commits when saving its signed pending operation; resuming an existing saved operation continues its
+reconciliation. A pre-aborted request starts neither new work nor a resume. An uncancellable external signer may hold a
+bounded preparation slot until it settles; cancellation cannot force it to finish or make `drain` report completion.
+
+`unban` is different: it records its suppression intent synchronously when called, which commits the operation even
+while its publication is queued. Only a pre-aborted signal prevents that intent; aborting afterwards does not stop the
+queued unban. Explicit pending-Refounding discard and writer-epoch minting do not accept caller cancellation.
+
 ## Changing relays
 
 `community.admin.editMetadata({ relays })` publishes a relay change that members adopt automatically after folding it.
@@ -104,6 +127,16 @@ community.canModerate$(member, PERM.KICK | PERM.MANAGE_ROLES).subscribe((allowed
 
 Gating UI is not enough: authority can change while a write is being prepared, so always handle a rejected promise.
 
+### Recover missing Control evidence
+
+A missing predecessor suspends that entity until its authenticated edition is recovered from a relay or a member's
+retained copy. Keep the original signed evidence intact and let normal synchronization validate it; creating a
+replacement edition or clearing local state does not repair the chain.
+
+An unrelated invite-registry gap does not block an otherwise eligible kick of a roleless member. A kick that strips
+Roles still waits for the evidence needed to preserve that member's decisions. Registry edits and Refounding are not
+force-repair operations; if the matching predecessor cannot be recovered, the library has no forced-recovery path.
+
 ## Read roles, grants, bans and members
 
 These observables on the community are derived from the folded state:
@@ -138,13 +171,14 @@ All of these need `MANAGE_CHANNELS`:
 ```ts
 const general = await community.admin.createChannel("general");
 const mods = await community.admin.createChannel("mod-room", { private: true });
-const ideas = await community.admin.createChannel("ideas", { view: "forum" });
+const ideas = await community.admin.createChannel("ideas", { view: "forum", topic: "Share your ideas" });
 
 community.admin.grantChannelAccess(mods, alice); // send the private channel's key as a Direct Invite
 community.admin.deleteChannel(general); // permanent; the id is never reused
 ```
 
-Use `editChannel` to rename a channel or set its topic. Pass `null` to clear `topic`, `category` or `position`; other
+Pass `topic` to `createChannel` to include a non-empty topic of at most 1024 UTF-8 bytes in its first edition. Use
+`editChannel` to rename a channel or change its topic. Pass `null` to clear `topic`, `category` or `position`; other
 fields are kept. On Roles v2, use `createCategory` and `setChannelSync` to share a category's access rules, and
 `setChannelOverwrite` to allow or deny bits for everyone, one Role or one member. Use `setChannelPrivacy` to switch
 between public and private without replacing the channel. The switch does not make previously public messages secret,
@@ -225,7 +259,7 @@ Good to know:
 
 - **A ban is cooperative.** Honest clients drop a banned member's events and refuse their rejoin, but the member keeps
   every key they already hold and can still decrypt new traffic. **To actually remove access, refound** (or
-  `banMembers(..., { refound: true })`), and rotate any private channels they could read.
+  `banMembers(..., { refound: true })`); this also rotates every private channel whose key you hold.
 - A kicked member also keeps their keys, and reappears in `members$` if they post again.
 - If two admins edit the banlist at once and your ban is lost, your client re-applies it automatically.
 - Banning a pin curator does not change the channel's pins; see [pins](./pins).
@@ -260,15 +294,21 @@ const members = await firstValueFrom(community.members$);
 const result = await community.admin.refound({
   keep: [...members],
   exclude: [mallory],
-  channelRekeys: [{ channelId: modRoom, keep: modRoomMembers }], // optional: rotate private channels too
 });
 ```
 
 - **Who can:** the owner, or a member with `BAN` who strictly outranks everyone in `exclude`.
 - **`keep`:** who receives the new root. You are always included and `exclude` is subtracted. Being kept grants no staff
   power.
-- **`channelRekeys`:** private channels to rotate in the same step, each with its own readership (needs
-  `MANAGE_CHANNELS`). Private channels you do not name keep their old key, so excluded members can still read them.
+- **Private channels:** every held private channel rotates automatically for the kept members allowed to read it;
+  `channelRekeys` is optional and cannot add recipients outside that readership.
+- **Invite containment:** `banMembers(members, { refound: true })` always retires older invite links; use `sever: true`
+  with `refound` to request the same behavior explicitly.
+- **Legacy private access:** channel-role holders and explicit key deliveries recorded on this device receive the new
+  key; unknown readers are not guessed from membership or join attribution, and `result.unrekeyedMembers` lists known
+  retained members not rekeyed per channel so you can review and restore access.
+- **Preflight:** a ban with refounding checks held-channel access and rotation authority before publishing the ban or
+  stripping roles; a compatible saved operation keeps its original preparation on resume.
 - **State carries over:** the current metadata, roles, grants, channels, banlist and invite registries move into the new
   epoch, so kept members start with full state.
 

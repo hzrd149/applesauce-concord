@@ -36,6 +36,7 @@ async function harness(phase: ConcordSyncPhase = "syncing") {
       authorityPhase: asValueStream(new BehaviorSubject(phase)),
     },
     membership: {
+      applyActivityReceipt: () => false,
       // Held open until released; a replay that starts after disposal settles at once.
       replay: (partition, input) =>
         lifecycle.active
@@ -70,34 +71,40 @@ async function harness(phase: ConcordSyncPhase = "syncing") {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("MembershipHydrator", () => {
-  it("ignores committed relay observations but still replays changed visibility and removals", async () => {
+  it("replays refused receipts including insertions and observations, visibility changes and removals", async () => {
     const h = await harness();
     const partition = await h.store.partition("channels");
     const sub = partition.changes$.subscribe((change) => h.hydrator.activityChanged(change));
     try {
       const row = fixture("channels", 1);
       await partition.add(row);
-      await partition.add({ ...row, relays: [...row.relays, { url: "wss://another.example", type: "returned" }] });
-      await settle();
-      expect(h.replays).toHaveLength(0);
-      await partition.mark([row.wrapId], { disposition: "history", judgmentRevision: 1 }, 0);
       await settle();
       expect(h.replays).toHaveLength(1);
       h.replays[0].done();
       await settle();
-      await partition.remove([row.wrapId]);
+      await partition.add({ ...row, relays: [...row.relays, { url: "wss://another.example", type: "returned" }] });
       await settle();
       expect(h.replays).toHaveLength(2);
       h.replays[1].done();
       await settle();
-      h.hydrator.activityChanged({ partition: "channels", type: "updated" });
+      await partition.mark([row.wrapId], { disposition: "history", judgmentRevision: 1 }, 0);
       await settle();
       expect(h.replays).toHaveLength(3);
       h.replays[2].done();
       await settle();
+      await partition.remove([row.wrapId]);
+      await settle();
+      expect(h.replays).toHaveLength(4);
+      h.replays[3].done();
+      await settle();
+      h.hydrator.activityChanged({ partition: "channels", type: "updated" });
+      await settle();
+      expect(h.replays).toHaveLength(5);
+      h.replays[4].done();
+      await settle();
       h.hydrator.activityChanged({ type: "reset" });
       await settle();
-      expect(h.replays.slice(3).map(({ name }) => name)).toEqual(membershipActivityPartitions(h.material).slice(0, 6));
+      expect(h.replays.slice(5).map(({ name }) => name)).toEqual(membershipActivityPartitions(h.material).slice(0, 6));
     } finally {
       sub.unsubscribe();
       await h.close();

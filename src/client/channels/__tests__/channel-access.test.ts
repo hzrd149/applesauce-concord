@@ -224,6 +224,45 @@ async function scenario(database?: MemoryEnvelopeDatabase) {
   };
 }
 
+it("carries final admission rows without confirmation reads and leaves receipt-less writes explicitly unknown", async () => {
+  const s = await scenario();
+  const access = s.access();
+  const transition = s.db.transition.bind(s.db);
+  const envelopes = s.db.envelopes.bind(s.db);
+  let committed = false;
+  let stripReceipt = false;
+  let confirmationReads = 0;
+  s.db.envelopes = (...args) => {
+    if (committed) confirmationReads++;
+    return envelopes(...args);
+  };
+  s.db.transition = async (...args) => {
+    const result = await transition(...args);
+    committed = true;
+    return stripReceipt && result.status === "applied" ? { status: "applied", evicted: result.evicted } : result;
+  };
+  try {
+    const first = await s.post();
+    const admitted = await access.admitWithRow(first, s.lease);
+    expect(admitted.status).toBe("history");
+    expect(admitted.row?.wrapId).toBe(first.wrapId);
+    expect(admitted.row?.projection.disposition).toBe("history");
+    expect(confirmationReads).toBe(0);
+    committed = false;
+    stripReceipt = true;
+    const second = await access.admitWithRow(await s.post(start + 1001), s.lease);
+    expect(second.status).toBe("history");
+    expect(second.row).toBeUndefined();
+    expect(confirmationReads).toBe(0);
+  } finally {
+    s.db.transition = transition;
+    s.db.envelopes = envelopes;
+    access.dispose();
+    await access.drain();
+    await s.close();
+  }
+});
+
 it("revalidates concurrent admissions at one partition after committed writes change the visibility policy", async () => {
   const s = await scenario();
   const access = s.access();

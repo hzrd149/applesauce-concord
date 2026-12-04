@@ -38,6 +38,8 @@ export interface CommunityInfo extends CommunitySummary {
   usable: boolean;
   authoritative: boolean;
   dissolved: boolean;
+  /** How many members' public profiles the daemon has indexed locally for mentions. */
+  profiles: { known: number; members: number };
   /** Per plane-author coverage outcomes, summarized. */
   coverage: { author: string; lane: string; outcome: string; epoch?: number }[];
   /** Control evidence the community is still missing; while unsettled, policy writes (roles, grants, kicks) refuse. */
@@ -58,6 +60,21 @@ export interface ClientStatusDto {
 }
 
 /** `status` / `daemon.status`. */
+/** The daemon's build identity against its checkout. */
+export interface SourceStatus {
+  /** The commit the daemon started from, when it runs from a git checkout. */
+  commit?: string;
+  /** The commit that checkout is at now. */
+  checkout?: string;
+  /**
+   * `stale`: code under cli/, src/ or the Deno config changed since the daemon started (proven by git). `current`: it
+   * did not. `unknown`: no checkout (a compiled or published build) or git could not compare.
+   */
+  state: "current" | "stale" | "unknown";
+  /** The one-line advice to show when `stale`. */
+  warning?: string;
+}
+
 export interface DaemonStatus {
   pid: number;
   version: string;
@@ -68,6 +85,25 @@ export interface DaemonStatus {
   client: ClientStatusDto | null;
   /** Why the client is not running, when it is not. */
   clientError?: string;
+  /** The code the daemon runs against its checkout; absent from daemons that predate the check. */
+  source?: SourceStatus;
+}
+
+/** How a channel acquires messages (the library's channel sync policy). */
+export interface ChannelSyncPolicyDto {
+  current: boolean;
+  live: boolean;
+  history: boolean;
+  priority: "foreground" | "background";
+}
+
+/** `channel sync`: the effective policy and local acquisition activity, not proof of network completeness. */
+export interface ChannelSyncDto {
+  policy: ChannelSyncPolicyDto;
+  current: "disabled" | "idle" | "queued" | "running" | "settled" | "incomplete";
+  live: "disabled" | "selected" | "opened" | "stopped";
+  history: "disabled" | "idle" | "queued" | "running" | "settled" | "incomplete";
+  gaps: boolean;
 }
 
 /** A channel row. */
@@ -105,12 +141,30 @@ export interface MessageDto {
   subject?: string;
   edited: boolean;
   reactions: { content: string; count: number; authors: string[] }[];
+  /** The author's community nickname or profile name, when known locally. */
+  authorName?: string;
+  /** Members the text mentions with `nostr:` links, in order. */
+  mentions?: { pubkey: string; name?: string }[];
+  /** Roles the message mentions (`role` tags). */
+  roles?: { id: string; name?: string }[];
+}
+
+/** What a sent message mentioned. */
+export interface MentionsDto {
+  users: { pubkey: string; name?: string }[];
+  roles: { id: string; name?: string }[];
+  /** `@` tokens that matched no member or Role and were sent as plain text. */
+  unresolved: string[];
+  /** Per unresolved token, known names it is a prefix of. */
+  suggestions?: Record<string, string[]>;
 }
 
 /** A forum thread: its root post plus a reply summary. */
 export interface ThreadDto {
   id: string;
   author: string;
+  /** The author's community nickname or profile name, when known locally. */
+  authorName?: string;
   createdAt: number;
   subject?: string;
   content: string;
@@ -134,6 +188,8 @@ export interface MemberDto {
   banned: boolean;
   /** Community nickname, when one is set. */
   nickname?: string;
+  /** What to write after `@` to mention them: their nickname, else their public profile name, when known locally. */
+  name?: string;
 }
 
 /** Public profile fields the CLI can set (NIP-01 kind 0 / NIP-24 keys). */
@@ -179,10 +235,15 @@ export interface RoleDto {
   position: string;
   permissions: string[];
   deleted: boolean;
+  /** Whether anyone may ping it with @Name (Roles v2). */
+  mentionable?: boolean;
+  color?: number;
 }
 
 /** An invite link owned by this user. */
 export interface InviteDto {
+  /** The link's public signer key: its identifier. The token is secret key material, not an id. */
+  id: string;
   token: string;
   communityId: string;
   url: string;
@@ -203,9 +264,143 @@ export interface DirectInviteDto {
   expiresAt?: number;
 }
 
-/** One event on a `watch` stream. */
+/** Why a watched message concerns the watcher. */
+export type WatchReason = "mention" | "role" | "reply" | "thread";
+
+/** Where a watched message or reaction happened, with display names for agents and people. */
+export interface WatchPlace {
+  community: string;
+  communityName?: string;
+  channel: string;
+  channelName?: string;
+}
+
+/** A new message (or threaded reply) on a `watch` stream. */
+export interface WatchMessageEvent extends WatchPlace {
+  type: "message";
+  /** The thread root's title, for a threaded reply. */
+  threadSubject?: string;
+  /** Why it concerns the watcher; empty when it doesn't. */
+  reasons: WatchReason[];
+  message: MessageDto;
+}
+
+/** A new reaction to one of the watcher's messages. */
+export interface WatchReactionEvent extends WatchPlace {
+  type: "reaction";
+  /** The reaction rumor's id. */
+  id: string;
+  createdAt: number;
+  author: string;
+  authorName?: string;
+  content: string;
+  /** The reacted-to message. */
+  message: string;
+  /** Start of the reacted-to message's text. */
+  excerpt: string;
+}
+
+/** One event on a `watch` stream. `ready` marks the end of the catch-up backlog. */
 export type WatchEvent =
+  | WatchMessageEvent
+  | WatchReactionEvent
+  | { type: "ready" }
+  /**
+   * A message `--for-me` judged and left out. Only the cursor uses it: whether a message is for the watcher can change
+   * later (it joins the thread), and a resumed stream must not deliver an old message for that.
+   */
+  | { type: "seen"; id: string; createdAt: number }
+  /**
+   * Catch-up for one channel stopped before reaching `since`, so messages older than `oldest` (unix seconds; absent
+   * when nothing was read) may never be delivered: the daemon was still loading the channel, or more than the catch-up
+   * limit arrived since the cursor. Live delivery continues normally.
+   */
+  | (WatchPlace & { type: "gap"; reason: "loading" | "limit"; since: number; oldest?: number })
   | { type: "client"; status: ClientStatusDto }
   | { type: "community"; id: string; status: CommunityStatusDto }
   | { type: "channels"; id: string; channels: ChannelDto[] }
-  | { type: "message"; community: string; channel: string; message: MessageDto };
+  /**
+   * A community joined or created after the watch started (only when watching every joined community); it is watched
+   * from the same cursor. `created` when the watcher owns it.
+   */
+  | { type: "community-added"; community: string; communityName?: string; reason: "joined" | "created" }
+  /**
+   * A watched community is gone: `left`, `dissolved`, or `removed` (a Refounding excluded you: banned with
+   * --refound). The stream stops watching it.
+   */
+  | {
+    type: "community-removed";
+    community: string;
+    communityName?: string;
+    reason: "left" | "dissolved" | "removed";
+  };
+
+/** What a `watch` stream delivers, and where it resumes. */
+export interface WatchParams {
+  /** One community (id, prefix or name). With neither this nor `communities`, every joined community. */
+  community?: string;
+  /** Exactly these communities (ids, prefixes or names); not with `community`. */
+  communities?: string[];
+  /** Only these channels (needs `community`). */
+  channels?: string[];
+  /** Only this thread: its root id or an id prefix (needs `community`). */
+  thread?: string;
+  /** Deliver messages and reactions created at or after this unix time (default: now). */
+  since?: number;
+  /** Ids already delivered at or after `since`. */
+  skip?: string[];
+  /** Also replay this many recent messages per channel, whatever their age. */
+  history?: number;
+  /** Only events that concern the watcher (any {@link WatchReason}, or a reaction). */
+  forMe?: boolean;
+  /**
+   * Which threads' replies count as the watcher's (reason `thread`): `owned` (default), threads it started or whose root's
+   * first line mentions it (the owner line); `joined`, also every thread it has replied in.
+   */
+  threads?: "owned" | "joined";
+  /** Include the watcher's own messages. */
+  self?: boolean;
+  /** Include reactions to the watcher's messages. */
+  reactions?: boolean;
+  /** Include channel-list changes. */
+  channelEvents?: boolean;
+  /** Include client and community status changes. */
+  status?: boolean;
+}
+
+/** What a write that acts on an existing message returns. */
+export interface WriteResult {
+  /** The published event. */
+  id: string;
+  /** The message it reacts to, edits or deletes. */
+  target: string;
+}
+
+/** A verified pin. */
+export interface PinDto {
+  /** The pinned message's id. */
+  id: string;
+  author: string;
+  authorName?: string;
+  createdAt: number;
+  /** The text to show, from the author's newest edit when there is one. */
+  content: string;
+  subject?: string;
+  edited: boolean;
+  /** Unix seconds, when the message expires. */
+  expiresAt?: number;
+  /** Members the text mentions with `nostr:` links, in order. */
+  mentions: { pubkey: string; name?: string }[];
+}
+
+/** `community overview`: what the community and each channel are for. */
+export interface CommunityOverview {
+  id: string;
+  name?: string;
+  description?: string;
+  /** Categories in sidebar order, each with its channels. */
+  categories: { id: string; name?: string; channels: ChannelDto[] }[];
+  /** Channels filed under no category. */
+  channels: ChannelDto[];
+  roles: RoleDto[];
+}

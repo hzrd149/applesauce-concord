@@ -41,7 +41,7 @@ interface HostCommit {
 }
 
 /** No relay traffic: the seams isolate the actual commit barriers. */
-const pool = { subscription: () => NEVER } as unknown as RelayPool;
+const pool = { subscription: () => NEVER, status$: NEVER } as unknown as RelayPool;
 
 it("abandoned private preparation restores durable keys and releases the next material transition", async () => {
   const signer = new PrivateKeySigner(new Uint8Array(32).fill(31));

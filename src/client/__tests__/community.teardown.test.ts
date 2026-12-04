@@ -14,6 +14,7 @@ import { fakeRelayPool } from "./test-utils.ts";
 
 // The order sealCommunity() and dispose() tore services down in by hand before CommunityLifecycle owned it.
 const SEAL = [
+  "rebroadcast",
   "signals",
   "writers",
   "refounding",
@@ -30,6 +31,7 @@ const SEAL = [
 ];
 const DISPOSE = [
   "guestbook-retention",
+  "rebroadcast",
   "publisher",
   "ledger",
   "ingress",

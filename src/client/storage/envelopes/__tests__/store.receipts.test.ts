@@ -56,6 +56,7 @@ it("maintains covered evidence through insertions, relay merges and duplicates w
     expect(db.reads).toBe(baseline);
     await partition.remove([observed.wrapId]);
     expect((await ready()).rows.some(({ wrapId }) => wrapId === observed.wrapId)).toBe(false);
+    expect(db.reads).toBe(baseline);
   } finally {
     sub.unsubscribe();
     store.dispose();
@@ -63,6 +64,37 @@ it("maintains covered evidence through insertions, relay merges and duplicates w
     await db.close();
   }
 });
+
+for (const maxRows of [1, 8]) {
+  it(`recovers an evidence representative ${maxRows === 1 ? "by bounded refill without wrap coverage" : "from covered wraps without reading"}`, async () => {
+    const db = new CountingDatabase();
+    const store = new ConcordEnvelopeStore(db);
+    const partition = await store.partition("channels");
+    const first = fixture("channels", 1, { wrapAt: 20 });
+    const second = { ...fixture("channels", 2, { wrapAt: 10, rumor: 1 }), seal: first.seal };
+    await partition.transition({ put: [first, second] });
+    const view = partition.view$({}, { ...budget, maxRows }, { disposition: "pending" });
+    const sub = view.subscribe();
+    const ready = () => firstValueFrom(view.pipe(filter(({ hydration }) => hydration.status === "ready")));
+    try {
+      expect((await ready()).rows.map(({ wrapId }) => wrapId)).toEqual([first.wrapId]);
+      const baseline = db.reads;
+      await partition.mark([first.wrapId], { disposition: "history", judgmentRevision: 1 }, 0);
+      expect((await ready()).rows.map(({ wrapId }) => wrapId)).toEqual([second.wrapId]);
+      if (maxRows === 1) expect(db.reads).toBeGreaterThan(baseline);
+      else expect(db.reads).toBe(baseline);
+      const afterMark = db.reads;
+      await partition.remove([second.wrapId]);
+      expect((await ready()).rows).toEqual([]);
+      expect(db.reads).toBe(afterMark);
+    } finally {
+      sub.unsubscribe();
+      store.dispose();
+      await store.drain();
+      await db.close();
+    }
+  });
+}
 
 it("merges committed arrivals into an in-flight hydration without restarting the baseline", async () => {
   const db = new CountingDatabase();

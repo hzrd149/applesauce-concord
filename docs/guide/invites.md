@@ -77,8 +77,9 @@ What the manager offers:
 - `unlock()` and `refresh()`: decrypt the list, or fetch it again from relays.
 - `dirty$`: true while local changes are not yet saved to a relay; call `save()` to try again.
 
-Each link has `url`, `label`, `channels`, `communityId`, `createdAt`, `expiresAt` and `revoked`. Its `token` and
-`signerSk` are secrets; never publish them.
+Each link has `url`, `label`, `channels`, `communityId`, `createdAt`, `expiresAt` and `revoked`. Its optional `epoch`
+records the community epoch when it was minted, stays unchanged on refresh, and defaults to 0 for older links. Its
+`token` and `signerSk` are secrets; never publish them.
 
 ## Revoke a link
 
@@ -106,8 +107,15 @@ bundle yourself, use `getInviteBundleExpiry(bundle)` (returns seconds) or `isInv
 ## Refresh bundles
 
 A bundle contains the community root, so it goes stale when the community is refounded (see [Admin](./admin)). The
-client refreshes every link it knows about after a Refounding, and shared URLs keep working. Links made on another
-device are only included once your Invite List is unlocked.
+client refreshes eligible links after an ordinary Refounding, so shared URLs keep working.
+
+A Severing Refounding, including every `banMembers` call with `refound: true`, permanently blocks refresh of links
+minted before that epoch and attempts to revoke your older links, including after restart or a late Invite List unlock.
+Links minted at that epoch or later stay valid, so you can deliberately reopen the community by creating a new invite.
+
+Fresh bundle or Direct Invite recovery, and upgraded saved memberships without private retirement history,
+conservatively retire links older than the acquired root epoch and keep that floor through later ordinary refoundings;
+create a new link to reopen sharing after recovery.
 
 A private-channel rotation does not refresh links. If a link grants a channel you rotated, refresh it yourself:
 

@@ -109,6 +109,7 @@ describe("operation-owned failures through client and community", () => {
       const h = await running();
       try {
         const community = await h.client.createNewCommunity("Planes", "", ["wss://fake"]);
+        await authorityReady(community);
         await community.publishToPlane({ plane: "control" }, controlRumor, { plaintext: true });
         h.fake.setPublishOutcome(failWith(1059, outcome));
         const error = await rejected(community.publishToPlane({ plane: "control" }, controlRumor, { plaintext: true }));
@@ -129,6 +130,7 @@ describe("operation-owned failures through client and community", () => {
       const h = await running();
       try {
         const community = await h.client.createNewCommunity("Rekey", "", ["wss://fake"]);
+        await authorityReady(community);
         const id = await community.admin.createChannel("secret", { private: true });
         await settle();
         const before = community.material.channels.find((channel) => channel.id === id);
@@ -148,6 +150,7 @@ describe("operation-owned failures through client and community", () => {
       const h = await running();
       try {
         const community = await h.client.createNewCommunity("Grant", "", ["wss://fake"]);
+        await authorityReady(community);
         const id = await community.admin.createChannel("granted", { private: true });
         await settle();
         h.fake.setPublishOutcome(failWith(1059, outcome));
@@ -300,6 +303,7 @@ describe("operation-owned failures through client and community", () => {
       const h = await running();
       try {
         const community = await h.client.createNewCommunity("Late", "", ["wss://fake"]);
+        await authorityReady(community);
         const id = action === "grant" ? await community.admin.createChannel("granted", { private: true }) : "";
         await settle();
         const gate = new Gate<Parameters<RelayPool["publish"]>, Awaited<ReturnType<RelayPool["publish"]>>>();

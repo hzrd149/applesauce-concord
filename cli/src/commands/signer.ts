@@ -79,6 +79,7 @@ export const signerCommand = new Command()
   .option("--nsec <key:string>", "nsec or hex private key (visible in shell history; prefer --stdin).")
   .option("--stdin", "Read the key from stdin.")
   .option("--generate", "Generate a new key.")
+  .option("--force", "Replace an identity this data directory already has (a local key is deleted for good).")
   .action(async (options) => {
     let key = options.nsec;
     if (options.stdin) key = await readStdin();
@@ -87,13 +88,18 @@ export const signerCommand = new Command()
       key = await Secret.prompt("nsec or hex private key");
     }
     await withDaemon(options, async (rpc) => {
-      output(options, await rpc.call("signer.setKey", { key, generate: options.generate }), renderSigner);
+      output(
+        options,
+        await rpc.call("signer.setKey", { key, generate: options.generate, force: options.force }),
+        renderSigner,
+      );
     });
   })
   .command("connect <uri:string>", "Use a NIP-46 remote signer from a bunker:// URI or an nbunksec1… session.")
+  .option("--force", "Replace an identity this data directory already has (a local key is deleted for good).")
   .action((options, uri) =>
     withDaemon(options, async (rpc) => {
-      output(options, await rpc.stream("signer.connect", { uri }, onSignerEvent), renderSigner);
+      output(options, await rpc.stream("signer.connect", { uri, force: options.force }, onSignerEvent), renderSigner);
     })
   )
   .command("login", "Log in with a remote signer app (Amber, nsec.app, …) by scanning a QR code.")
@@ -103,6 +109,7 @@ export const signerCommand = new Command()
   .option("--name <name:string>", "App name shown in the signer app.", { default: "concord-cli" })
   .option("--no-qr", "Print only the link, not a QR code.")
   .option("--timeout <seconds:integer>", "How long to wait for the signer app.", { default: 300 })
+  .option("--force", "Replace an identity this data directory already has (a local key is deleted for good).")
   .action(async (options) => {
     const interactive = Deno.stdin.isTerminal() && Deno.stderr.isTerminal() && !globals(options).json;
     const relays = options.relay?.length ? options.relay : await askRelays(interactive);
@@ -113,7 +120,7 @@ export const signerCommand = new Command()
     await withDaemon(options, async (rpc) => {
       const status = await rpc.stream(
         "signer.nostrconnect",
-        { relays, name: options.name, timeout: options.timeout * 1000 },
+        { relays, name: options.name, timeout: options.timeout * 1000, force: options.force },
         (data) => onLoginEvent(data, showQr),
       );
       if (!globals(options).json && status.npub) console.error(`\nLogged in as ${status.npub}\n`);
@@ -121,6 +128,10 @@ export const signerCommand = new Command()
     });
   })
   .command("logout", "Forget the signer and stop the client (local data is kept).")
+  .option("--force", "Needed to forget a local key, which deletes it for good.")
   .action((options) =>
-    withDaemon(options, async (rpc) => output(options, await rpc.call("signer.logout", {}), renderSigner))
+    withDaemon(
+      options,
+      async (rpc) => output(options, await rpc.call("signer.logout", { force: options.force }), renderSigner),
+    )
   );

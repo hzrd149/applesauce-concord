@@ -83,6 +83,8 @@ async function currentSourceScenario(incomplete = false): Promise<void> {
   const messagesReady = new Promise<void>((resolve) => releaseMessages = resolve);
   const live = new Subject<NostrEvent>();
   const requested = new Set<string>();
+  const starts = new Map<string, number>();
+  const cancelled = new Set<string>();
   let active = 0;
   const liveReplayed = new Set<string>();
   const liveHead = rows.getByFilters({ authors: [keys.control.pk] })[0];
@@ -101,7 +103,12 @@ async function currentSourceScenario(incomplete = false): Promise<void> {
         defer(() => {
           active++;
           if (url === HEALTHY) {
-            for (const filter of filters) for (const author of filter.authors ?? []) requested.add(author);
+            for (const filter of filters) {
+              for (const author of filter.authors ?? []) {
+                requested.add(author);
+                starts.set(author, (starts.get(author) ?? 0) + 1);
+              }
+            }
           }
           const source = url === HEALTHY
             ? filters.some((filter) => filter.authors?.some((author) => dataAuthors.has(author)))
@@ -110,7 +117,12 @@ async function currentSourceScenario(incomplete = false): Promise<void> {
             : filters.some((filter) => filter.authors?.some((author) => dataAuthors.has(author)))
             ? silent
             : silentAuthority;
-          return source.pipe(finalize(() => active--));
+          return source.pipe(finalize(() => {
+            active--;
+            if (url === SILENT) {
+              for (const filter of filters) for (const author of filter.authors ?? []) cancelled.add(author);
+            }
+          }));
         }),
     }),
   } as unknown as RelayPool;
@@ -141,6 +153,48 @@ async function currentSourceScenario(incomplete = false): Promise<void> {
       await time.tickAsync(1);
     }
     const authors = channels.map((channel) => keys.channels.get(channel.channel_id)!.pk);
+    if (!incomplete) {
+      const admitted = authors.filter((author) => requested.has(author));
+      expect(admitted).toHaveLength(4);
+      const first = await Promise.all(
+        channels.filter((channel) => admitted.includes(keys.channels.get(channel.channel_id)!.pk))
+          .map((channel) => channelRumors(community, channel.channel_id)),
+      );
+      expect(first.every((rows) => rows.length > 0)).toBe(true);
+      const foreground = community.getChannel(channels[4].channel_id)!;
+      const statuses: string[] = [];
+      const status = foreground.syncStatus$.subscribe((value) => statuses.push(value.current));
+      const selectedAt = Date.now();
+      foreground.setSync({ priority: "foreground" });
+      for (let turn = 0; turn < 20; turn++) {
+        await settle();
+        await time.tickAsync(1);
+      }
+      expect(statuses).toContain("queued");
+      expect(requested.has(authors[4])).toBe(true);
+      expect((await channelRumors(community, foreground.id)).length).toBeGreaterThan(0);
+      expect(statuses).toContain("running");
+      expect(Date.now() - selectedAt).toBeLessThan(1000); // No 30s loader deadline was released.
+      const victims = admitted.filter((author) => cancelled.has(author));
+      expect(victims).toHaveLength(1);
+      expect(silentAuthority.observed).toBe(true); // Required authority is never a preemption victim.
+      const victimId = channels.find((channel) => keys.channels.get(channel.channel_id)!.pk === victims[0])!.channel_id;
+      expect(await channelRumors(community, victimId)).toHaveLength(1);
+      status.unsubscribe();
+      // Queued background work, including the cancelled victim, is eventually re-read through normal loader bounds.
+      await time.tickAsync(30_100);
+      for (let turn = 0; turn < 20; turn++) {
+        await settle();
+        await time.tickAsync(1);
+      }
+      await time.tickAsync(30_100);
+      for (let turn = 0; turn < 20; turn++) {
+        await settle();
+        await time.tickAsync(1);
+      }
+      expect(starts.get(victims[0])).toBeGreaterThanOrEqual(2);
+      expect(await channelRumors(community, victimId)).toHaveLength(1); // Durable replay does not duplicate content.
+    }
     expect(authors.filter((author) => requested.has(author))).toHaveLength(channels.length);
     // Initial live replay is real but deliberately too small to explain twelve visible channels.
     expect(liveReplayed.size).toBeLessThanOrEqual(1);
@@ -165,8 +219,15 @@ async function currentSourceScenario(incomplete = false): Promise<void> {
     }
     for (const author of authors) {
       const coverage = community.syncCoverage$.value.get(author);
-      expect(coverage?.state).toBe(incomplete ? "incomplete" : "complete");
-      expect(coverage?.error).toBeUndefined();
+      if (incomplete) {
+        expect(coverage?.state).toBe("incomplete");
+        expect(coverage?.error).toBeUndefined();
+      } else {
+        expect(coverage?.relays[HEALTHY]?.state).toBe("complete");
+        expect(coverage?.state).not.toBe("syncing");
+        // Timed-out sources remain incomplete/error; later sibling EOSE cannot upgrade their receipt.
+        if (coverage?.relays[SILENT]?.state !== "complete") expect(coverage?.state).not.toBe("complete");
+      }
     }
   } finally {
     community.dispose();
@@ -181,7 +242,7 @@ async function currentSourceScenario(incomplete = false): Promise<void> {
   }
 }
 
-it("twelve current channels progress on a healthy relay while live replay is capped and a peer stays silent", async () => {
+it("a fifth foreground channel preempts one background channel before silent-peer timeout and preserves background replay", async () => {
   await currentSourceScenario();
 });
 

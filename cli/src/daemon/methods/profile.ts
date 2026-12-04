@@ -15,6 +15,16 @@ import type { SessionAccess } from "../session.ts";
 /** How long to look for a user's relay list and profile on relays. */
 const LOAD_WAIT = 10_000;
 
+/** Wait for one store load to finish or time out. */
+async function settle(
+  load: ReturnType<NonNullable<EventStore["eventLoader"]>> | undefined,
+  wait: number,
+): Promise<void> {
+  if (!load) return;
+  await lastValueFrom(from(load).pipe(timeout({ first: wait, each: wait })), { defaultValue: undefined })
+    .catch(() => undefined);
+}
+
 /**
  * Load `pubkey`'s NIP-65 outboxes, then their kind 0 with those outboxes as relay hints, and wait for that load to
  * finish so the store holds the newest profile the relays returned (an update must merge into it, not an older copy).
@@ -25,12 +35,19 @@ export async function loadProfile(
   wait = LOAD_WAIT,
 ): Promise<{ event?: NostrEvent; outboxes: string[] }> {
   const outboxes = await castUser(pubkey, store).outboxes$.$first(wait, undefined) ?? [];
-  const load = store.eventLoader?.({ kind: kinds.Metadata, pubkey, relays: outboxes });
-  if (load) {
-    await lastValueFrom(from(load).pipe(timeout({ first: wait, each: wait })), { defaultValue: undefined })
-      .catch(() => undefined);
-  }
+  await settle(store.eventLoader?.({ kind: kinds.Metadata, pubkey, relays: outboxes }), wait);
   return { event: store.getReplaceable(kinds.Metadata, pubkey), outboxes };
+}
+
+/**
+ * Background load of a community member's profile: ask the fallback relays right away and, in parallel, the member's
+ * outboxes once their relay list arrives, so a member without a relay list is still named within seconds.
+ */
+export async function loadMemberProfile(store: EventStore, pubkey: string, wait = LOAD_WAIT): Promise<void> {
+  await Promise.all([
+    settle(store.eventLoader?.({ kind: kinds.Metadata, pubkey }), wait),
+    loadProfile(store, pubkey, wait),
+  ]);
 }
 
 function profileDto(pubkey: string, event: NostrEvent | undefined, outboxes: string[]): ProfileDto {

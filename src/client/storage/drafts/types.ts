@@ -12,6 +12,8 @@ export interface ConcordMessageDraft {
   subject?: string;
   /** Custom emoji used in the text. */
   emojis?: Emoji[];
+  /** Role ids mentioned by name in the text; validated against current Roles when sent through `sendMessage`. */
+  roles?: readonly string[];
   /** Attachments staged for sending. */
   files?: readonly File[];
 }
@@ -70,6 +72,8 @@ export function snapshotDraft(value: unknown): Readonly<ConcordMessageDraft> {
     (draft.replyTo !== undefined && !isReplyTo(draft.replyTo)) ||
     (draft.subject !== undefined && typeof draft.subject !== "string") ||
     (draft.emojis !== undefined && (!Array.isArray(draft.emojis) || !draft.emojis.every(isEmoji))) ||
+    (draft.roles !== undefined &&
+      (!Array.isArray(draft.roles) || !draft.roles.every((role) => typeof role === "string"))) ||
     (draft.files !== undefined && (!Array.isArray(draft.files) || !draft.files.every((file) => file instanceof File)))
   ) {
     throw new Error(INVALID);
@@ -79,6 +83,7 @@ export function snapshotDraft(value: unknown): Readonly<ConcordMessageDraft> {
   if (draft.replyTo) snapshot.replyTo = Object.freeze({ id: draft.replyTo.id, author: draft.replyTo.author });
   if (draft.subject !== undefined) snapshot.subject = draft.subject;
   if (draft.emojis?.length) snapshot.emojis = Object.freeze(structuredClone(draft.emojis)) as Emoji[];
+  if (draft.roles?.length) snapshot.roles = Object.freeze([...draft.roles]);
   if (draft.files?.length) snapshot.files = Object.freeze([...draft.files]);
   return Object.freeze(snapshot);
 }

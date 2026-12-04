@@ -79,9 +79,12 @@ function canonical(value: unknown): unknown {
   return Object.fromEntries(Object.keys(record).sort().map((key) => [key, canonical(record[key])]));
 }
 
+/** Version of cursor keys; a cursor minted under another layout of keys no longer belongs to its query. */
+const CURSOR_FORMAT = 2;
+
 /** Canonical, size-bounded query binding for opaque cursors. */
 export function binding(...args: unknown[]): string {
-  const result = JSON.stringify(canonical(args));
+  const result = JSON.stringify(canonical([CURSOR_FORMAT, ...args]));
   if (valueBytes(result) > 128 * 1024) throw new RangeError("Envelope query exceeds its byte limit");
   return result;
 }
@@ -144,6 +147,7 @@ export function matchesEnvelope(
 ): boolean {
   return (!ids || ids.has(envelope.wrapId)) &&
     (query.rumorId === undefined || query.rumorId === envelope.rumorId) &&
+    (query.rumorIds === undefined || query.rumorIds.includes(envelope.rumorId)) &&
     (query.wrapAddress === undefined || query.wrapAddress === envelope.wrapAddress) &&
     (query.author === undefined || query.author === envelope.author) &&
     (query.minMs === undefined || query.minMs <= envelope.ms) &&
@@ -196,9 +200,9 @@ export function matchesRumor(filter: Filter, rumor: Rumor): boolean {
   return true;
 }
 
-/** Collect one bounded page from an indexed scan, projecting rows and minting a continuation cursor. */
+/** Collect one bounded page from a range walk, projecting rows and minting a continuation cursor. */
 export async function collect<T, R>(
-  input: AsyncIterable<{ key: Key; row: T }>,
+  input: AsyncIterable<{ key: Key; row?: T; cost?: number }>,
   project: (row: T, key: Key) => R | undefined | Promise<R | undefined>,
   page: Page,
   query: string,
@@ -213,13 +217,23 @@ export async function collect<T, R>(
   let bytes = 0;
   let last = after;
   const max = page.maxBytes ?? MAX_VALUE_BYTES;
-  for await (const { key, row } of input) {
+  for await (const { key, row, cost } of input) {
+    // An inspected entry outside the range costs a step but no bytes, and the cursor still moves past it.
+    if (row === undefined) {
+      steps += cost ?? 0;
+      last = key;
+      if (++steps >= SCAN_BUDGET) {
+        return { rows, revision, cursor: cursor(query, baseline, key, state), changed: revision !== baseline };
+      }
+      continue;
+    }
     const size = valueBytes(row);
     if (bytes + size > max) {
       if (steps === 0) throw new EnvelopePageBudgetError();
       return { rows, revision, cursor: cursor(query, baseline, last!, state), changed: revision !== baseline };
     }
     bytes += size;
+    steps += cost ?? 0;
     const value = await project(row, key);
     if (value !== undefined) {
       rows.push(value);

@@ -4,7 +4,7 @@ import type { EventTemplate } from "applesauce-core/helpers/event";
 import { getPublicKey } from "../../helpers/crypto-provider.ts";
 import type { ISigner } from "applesauce-signers";
 import { hexToBytes } from "@noble/hashes/utils.js";
-import type { Subscription } from "rxjs";
+import { EMPTY, merge, type Observable, type Subscription } from "rxjs";
 import { type ChannelDelivery, channelDeliveryBlobs } from "../../helpers/channel-access.ts";
 import { channelRestrictionRequired } from "../../helpers/channel-permissions.ts";
 import { canonicalJson } from "../../helpers/community-list.ts";
@@ -12,7 +12,7 @@ import { channelAccessGroupKey, channelGroupKey, writerGroupKey } from "../../he
 import { controlPairScope, type PlaneInfo } from "../../helpers/keys.ts";
 import { communityChannelPermissions, refoundAuthority } from "../../helpers/permissions.ts";
 import { signWriterCertificate } from "../../helpers/writers.ts";
-import { type ChannelKey, type CommunityState, type ConcordSyncPhase, type JoinMaterial, PERM } from "../../types.ts";
+import { type ChannelKey, type CommunityState, type JoinMaterial, PERM } from "../../types.ts";
 import type { ChannelAdministration } from "../administration/channel-administration.ts";
 import { requirePublishAck } from "../runtime/required-publish.ts";
 import { sameMaterialCoordinate } from "../sync/root-coordinate.ts";
@@ -33,7 +33,9 @@ import type { WriterOutbox, WriterRuntime, WriterWork } from "./writer-work.ts";
  * a policy write requires it.
  */
 export interface WriterDeliveryServiceOptions {
-  /** Who acts, committed material, the accepted view, the authority phase (replays run only live) and the effect gate. */
+  /** Existing hydration and Access evidence invalidations for bounded local delivery replay. */
+  readonly changes$?: Observable<unknown>;
+  /** Who acts, committed material, the accepted view, the authority phase and the effect gate. */
   readonly runtime: Pick<WriterRuntime, "self" | "material" | "authority" | "authorityPhase" | "assertEffect">;
   /** Resolves once the accepted authority view matches `material`. */
   waitForAuthorityView(material: JoinMaterial): Promise<void>;
@@ -62,16 +64,24 @@ export class WriterDeliveryService {
   private readonly writerDeliveryReplays = new Map<string, Promise<void>>();
   private readonly writerDeliveryReplayProofs = new Map<string, { scope: string; revision: number }>();
   private readonly removals: Subscription;
+  private readonly replays: Subscription;
 
   /** @param options The live inputs and ports. */
   constructor(private readonly options: WriterDeliveryServiceOptions) {
     // A committed removal forgets the channel's capabilities; the replay proof judged from them goes with them.
     this.removals = options.capabilities.removed$.subscribe((id) => this.writerDeliveryReplayProofs.delete(id));
+    this.replays = merge(options.runtime.authority.view$, options.changes$ ?? EMPTY).subscribe(() => {
+      for (const channel of this.state.channels) {
+        // Replay already owns failure reporting and drainage; do not attach another waiter on every invalidation.
+        void this.replayHeldWriterDelivery(channel.channel_id);
+      }
+    });
   }
 
   /** Stop forgetting replay proofs on removal. */
   dispose(): void {
     this.removals.unsubscribe();
+    this.replays.unsubscribe();
   }
 
   private get material(): JoinMaterial {
@@ -110,10 +120,6 @@ export class WriterDeliveryService {
     return this.options.work.sealed;
   }
 
-  private authorityPhase(): ConcordSyncPhase {
-    return this.options.runtime.authorityPhase.value;
-  }
-
   private transport(): string[] {
     return this.options.outbox.relays();
   }
@@ -141,7 +147,7 @@ export class WriterDeliveryService {
    * @returns The bounded replay, or nothing when none is needed or allowed.
    */
   replayHeldWriterDelivery(channelId: string): Promise<void> | undefined {
-    if (this.disposed || this.sealed || this.authorityPhase() !== "live") return;
+    if (this.disposed || this.sealed || !this.options.runtime.authority.hydrated) return;
     const previous = this.writerDeliveryReplays.get(channelId);
     if (previous) return previous;
     const policy = this.writerPolicy(channelId);
@@ -184,7 +190,7 @@ export class WriterDeliveryService {
         const previous = this.writerDeliveryReplayProofs.get(channelId);
         let revision: number | undefined;
         const current = () =>
-          !invalidated && !this.disposed && !this.sealed && this.authorityPhase() === "live" &&
+          !invalidated && !this.disposed && !this.sealed && this.options.runtime.authority.hydrated &&
           sameMaterialCoordinate(branch, this.material) && sameMaterialCoordinate(branch, this.state.material);
         for await (const page of this.options.ingest.readAccessEvidence(info, key.pk, branch)) {
           if (!current()) return;
@@ -316,7 +322,9 @@ export class WriterDeliveryService {
     key: ChannelKey,
     members: readonly string[],
     check?: () => void,
+    operation?: import("../runtime/write-operation.ts").WriteOperation,
   ): Promise<void> {
+    operation?.check();
     check?.();
     if (!this.signer.nip44 || members.length === 0) return;
     this.assertAuthorityEffect();
@@ -335,32 +343,31 @@ export class WriterDeliveryService {
     );
     if (!membersToRead.length || !isEntitled(this.pubkey, PERM.VIEW_CHANNEL)) return;
     const timestamp = Math.floor(Date.now() / 1000);
-    const wraps = [
-      ...await buildChannelAccessWraps({
-        plane,
-        epoch: key.epoch,
-        material: { kind: "read", secret: hexToBytes(key.key) },
-        recipients: membersToRead,
-        createdAt: timestamp,
-      }, signer),
-    ];
+    const building = buildChannelAccessWraps({
+      plane,
+      epoch: key.epoch,
+      material: { kind: "read", secret: hexToBytes(key.key) },
+      recipients: membersToRead,
+      createdAt: timestamp,
+    }, signer);
+    const wraps = [...await (operation ? operation.wait(building) : building)];
     const history = membersToRead.filter((member) => isEntitled(member, PERM.READ_MESSAGE_HISTORY));
     if (history.length) {
       for (const old of key.held ?? []) {
         const read = channelGroupKey(hexToBytes(old.key), hexToBytes(channelId), old.epoch);
-        wraps.push(
-          ...await buildChannelAccessWraps({
-            plane,
-            epoch: old.epoch,
-            material: { kind: "history", address: read.pk, convKey: read.convKey },
-            recipients: history,
-            createdAt: timestamp,
-          }, signer),
-        );
+        const buildingHistory = buildChannelAccessWraps({
+          plane,
+          epoch: old.epoch,
+          material: { kind: "history", address: read.pk, convKey: read.convKey },
+          recipients: history,
+          createdAt: timestamp,
+        }, signer);
+        wraps.push(...await (operation ? operation.wait(buildingHistory) : buildingHistory));
       }
     }
     this.signers.register([channelAccessGroupKey(plane.root, hexToBytes(channelId), plane.rootEpoch)]);
     const assertDeliveryCurrent = () => {
+      operation?.check();
       check?.();
       this.assertAuthorityEffect();
       if (
@@ -374,7 +381,7 @@ export class WriterDeliveryService {
     for (const wrap of wraps) {
       requirePublishAck(
         "channel read access",
-        await this.publisher.sendUnchanged(this.transport(), wrap, assertDeliveryCurrent),
+        await this.publisher.sendUnchanged(this.transport(), wrap, assertDeliveryCurrent, undefined, operation),
       );
     }
   }

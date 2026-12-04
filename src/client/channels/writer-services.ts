@@ -1,4 +1,5 @@
 import type { ISigner } from "applesauce-signers";
+import { merge } from "rxjs";
 import type { ValueStream } from "../runtime/value-stream.ts";
 import { pick } from "../runtime/pick.ts";
 import type { AccountCleanupCoordinator } from "../storage/cleanup-coordinator.ts";
@@ -28,7 +29,7 @@ export interface WriterServicesOptions {
   /** The private engines writers adopt keys into, read posts from and route private writes through. */
   readonly privateChannels: Pick<
     PrivateChannelHost,
-    "get" | "fenced" | "adoptDeliveredKey" | "assertPrivateWrite"
+    "get" | "fenced" | "adoptDeliveredKey" | "assertPrivateWrite" | "status$"
   >;
   /** Account cleanup: blocks a channel's writers while it runs, and fences writes. */
   readonly cleanup: AccountCleanupCoordinator;
@@ -112,6 +113,7 @@ export function buildWriterServices(writer: WriterContext, options: WriterServic
     ingest,
     ledger,
     channelAdministration: options.channelAdministration,
+    changes$: writer.changes$,
   });
   const writeRoute = new WriterWriteRoute({
     ...pick(writer, ["runtime", "keys", "work", "policy", "capabilities", "channelAccess", "history", "membership"]),
@@ -119,6 +121,7 @@ export function buildWriterServices(writer: WriterContext, options: WriterServic
     channels: { ...channels, assertPrivateWrite: (id) => privateChannels.assertPrivateWrite(id) },
     cleanup,
     selfDeleteProof: options.selfDeleteProof,
+    changes$: merge(writer.changes$, writer.capabilities.changes$, writer.membership.view$, privateChannels.status$),
   });
   const backstop = new WriterBackstopService({
     ...pick(writer, ["runtime", "policy"]),

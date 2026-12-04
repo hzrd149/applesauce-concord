@@ -1,5 +1,6 @@
 import { Drafts, Envelopes } from "@applesauce/concord/client";
 import type { ConcordDraftStore, ConcordEnvelopeDatabaseFactory, ConcordStorage } from "@applesauce/concord/client";
+import type { NostrEvent } from "applesauce-core/helpers/event";
 import { ensurePrivateDir } from "../paths.ts";
 
 type Value = Drafts.ConcordSQLiteValue;
@@ -29,10 +30,16 @@ export interface SqliteHandle {
   driver: Drafts.ConcordSQLiteDatabase;
 }
 
-/** Open a SQLite file in WAL mode with a busy timeout, wrapped as a `ConcordSQLiteDatabase` driver. */
-export function openSqlite(path: string): SqliteHandle {
+/**
+ * Open a SQLite file in WAL mode with a busy timeout, wrapped as a `ConcordSQLiteDatabase` driver. `durable` fsyncs
+ * every commit (`synchronous = FULL`), so a completed write survives power loss as well as a process crash; without it
+ * (`NORMAL`) a power loss can roll back the last commits.
+ */
+export function openSqlite(path: string, { durable = false }: { durable?: boolean } = {}): SqliteHandle {
   const db = new Database(path);
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;");
+  db.exec(
+    `PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA synchronous = ${durable ? "FULL" : "NORMAL"};`,
+  );
   const driver: Drafts.ConcordSQLiteDatabase = {
     execute: (sql, params = []) => db.prepare(sql).all(...params),
   };
@@ -54,18 +61,54 @@ export function sqliteKeyValue(db: DatabaseSync): ConcordStorage {
   };
 }
 
-/** Durable storage for one account: key/value, drafts, and one envelope database file per community. */
+/** The newest public profile (kind 0) seen per pubkey, so member names survive daemon restarts. */
+export interface ProfileCache {
+  /** Every cached profile event. */
+  all(): NostrEvent[];
+  /** Keep `event` when it is newer than the cached profile of its author. */
+  put(event: NostrEvent): void;
+}
+
+/** A {@link ProfileCache} in one SQLite table. */
+export function sqliteProfileCache(db: DatabaseSync): ProfileCache {
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS profiles (pubkey TEXT PRIMARY KEY, created_at INTEGER NOT NULL, event TEXT NOT NULL)",
+  );
+  const all = db.prepare("SELECT event FROM profiles");
+  const put = db.prepare(
+    "INSERT INTO profiles (pubkey, created_at, event) VALUES (?, ?, ?) ON CONFLICT(pubkey) DO UPDATE SET " +
+      "created_at = excluded.created_at, event = excluded.event WHERE excluded.created_at > profiles.created_at",
+  );
+  return {
+    all: () =>
+      (all.all() as { event: string }[]).flatMap((row) => {
+        try {
+          return [JSON.parse(row.event) as NostrEvent];
+        } catch {
+          return [];
+        }
+      }),
+    put: (event) => void put.run(event.pubkey, event.created_at, JSON.stringify(event)),
+  };
+}
+
+/** Durable storage for one account: key/value, drafts, member profiles, and one envelope database file per community. */
 export class AccountStorage {
   readonly storage: ConcordStorage;
   readonly draftStore: ConcordDraftStore;
   readonly envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory;
+  readonly profiles: ProfileCache;
   readonly #main: SqliteHandle;
   readonly #envelopes = new Map<string, SqliteHandle>();
 
   private constructor(readonly dir: string) {
-    this.#main = openSqlite(`${dir}/account.sqlite`);
+    // The account file holds what relays cannot give back: community keys and membership, and the library's records
+    // of work already sent (such as a community creation in progress). Losing its last commit to a power cut could
+    // leave a published community with no keys, so it is durable. Envelope files are re-fetchable from relays.
+    this.#main = openSqlite(`${dir}/account.sqlite`, { durable: true });
     this.storage = sqliteKeyValue(this.#main.db);
     this.draftStore = Drafts.createSQLiteDraftStore(this.#main.driver);
+    this.profiles = sqliteProfileCache(this.#main.db);
     // The library needs one dedicated connection per account/community pair.
     this.envelopeDatabaseFactory = Envelopes.createSqliteEnvelopeDatabaseFactory((_account, communityId) => {
       let handle = this.#envelopes.get(communityId);

@@ -53,6 +53,8 @@ export interface ChannelVisibilityQuery {
 export interface ChannelVisibilityWindow {
   readonly rows: readonly ChannelVisibleRow[];
   readonly revision?: string;
+  /** Storage revision covered by this page, separate from the display-policy revision. */
+  readonly storageRevision?: number;
   readonly cursor?: string;
   readonly scannedThrough?: { readonly ms: number; readonly id: string };
   readonly complete: boolean;

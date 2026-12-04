@@ -13,7 +13,13 @@ import { foldControl } from "@/helpers/control.ts";
 import { grantLocator } from "@/helpers/crypto.ts";
 import { computeEditionHash } from "@/helpers/editions.ts";
 import { GIFT_WRAP_KIND } from "@/helpers/gift-wrap.ts";
-import { buildRefounding, type ConcordKeys, deriveConcordKeys, wrapForTarget } from "@/helpers/keys.ts";
+import {
+  buildRefounding,
+  type ConcordKeys,
+  deriveConcordKeys,
+  readChannelRekey,
+  wrapForTarget,
+} from "@/helpers/keys.ts";
 import { refoundAuthority } from "@/helpers/permissions.ts";
 import { type JoinMaterial, PERM, type RumorTemplate, VSK } from "@/types.ts";
 import type { SnapshotIdentity } from "@/client/state/membership-projections.ts";
@@ -692,12 +698,117 @@ it("Dissolution sheds bounded queued work and ignores a late signer result", asy
     await expect(initiator.refound({ keep: [] })).rejects.toThrow("refounding action queue is full");
     f.dissolve();
     initiator.dispose();
-    await Promise.all([running, ...queued, initiator.idle()]);
+    await Promise.all([running, ...queued]);
+    expect(await Promise.race([initiator.idle().then(() => true), Promise.resolve(false)])).toBe(false);
     expect(f.sent).toEqual([]);
     expect(await f.store.load()).toBeNull();
   } finally {
     release.open();
   }
+  await initiator.idle();
+});
+
+it("caller cancellation retains a blocked signer reservation and bounded cancelled queue entries until preparation drains", async () => {
+  const f = await fixture();
+  const started = gate();
+  const release = gate();
+  const initiator = new RefoundingInitiator({ ...f.options, signer: pausingSigner(f.signer, started, release) });
+  const caller = new AbortController();
+  const running = initiator.refound({ keep: [], signal: caller.signal }).catch((error: unknown) => error);
+  await started.promise;
+  caller.abort();
+  expect(await running).toBe(caller.signal.reason);
+  const cancelled: Promise<unknown>[] = [];
+  try {
+    for (let i = 0; i < 8; i++) {
+      const queued = new AbortController();
+      const result = initiator.refound({ keep: [], signal: queued.signal }).catch((error: unknown) => error);
+      queued.abort();
+      expect(await result).toBe(queued.signal.reason);
+      cancelled.push(result);
+    }
+    await expect(initiator.refound({ keep: [] })).rejects.toThrow("refounding action queue is full");
+    expect(await Promise.race([initiator.idle().then(() => true), Promise.resolve(false)])).toBe(false);
+    expect(f.sent).toEqual([]);
+    expect(await f.store.load()).toBeNull();
+  } finally {
+    release.open();
+  }
+  await Promise.all(cancelled);
+  await initiator.idle();
+  expect(f.sent).toEqual([]);
+  expect(await f.store.load()).toBeNull();
+  initiator.dispose();
+});
+
+it("ignores caller cancellation after invoking the durable Refounding journal save", async () => {
+  const f = await fixture();
+  const caller = new AbortController();
+  const invoked = gate();
+  const release = gate();
+  const save = f.store.save.bind(f.store);
+  let first = true;
+  f.store.save = async (record, check) => {
+    if (first) {
+      first = false;
+      invoked.open();
+      await release.promise;
+    }
+    await save(record, check);
+  };
+  const initiator = new RefoundingInitiator(f.options);
+  const result = initiator.refound({ keep: [], signal: caller.signal });
+  await invoked.promise;
+  caller.abort();
+  expect(f.sent).toEqual([]);
+  release.open();
+  await result;
+  await initiator.idle();
+  expect(f.sent.length).toBeGreaterThan(0);
+  expect(await f.store.load()).toBeNull();
+  initiator.dispose();
+});
+
+it("treats an existing Refounding journal as committed reconciliation, but rejects pre-aborted admission", async () => {
+  const f = await fixture();
+  const first = new RefoundingInitiator(f.options);
+  f.setPublish(() => []);
+  await expect(first.refound({ keep: [] })).rejects.toBeInstanceOf(RefoundingPublicationError);
+  await first.idle();
+  first.dispose();
+  const saved = await f.store.load();
+  expect(saved).not.toBeNull();
+  const caller = new AbortController();
+  caller.abort();
+  const resumed = new RefoundingInitiator(f.options);
+  const sent = f.sent.length;
+  await expect(resumed.refound({ keep: [], signal: caller.signal })).rejects.toBe(caller.signal.reason);
+  expect(f.sent).toHaveLength(sent);
+  const active = new AbortController();
+  const load = f.store.load.bind(f.store);
+  // Abort on the first actor check after the stored journal has been discovered.
+  let loaded = false;
+  f.store.load = async (check) => {
+    const record = await load(check);
+    loaded = true;
+    return record;
+  };
+  const signer = {
+    getPublicKey: () => {
+      if (loaded) active.abort();
+      return f.signer.getPublicKey();
+    },
+    signEvent: f.signer.signEvent.bind(f.signer),
+    nip44: f.signer.nip44,
+  };
+  const completion = new RefoundingInitiator({ ...f.options, signer });
+  f.setPublish(() => f.response());
+  await completion.refound({ keep: [], signal: active.signal });
+  await completion.idle();
+  expect(active.signal.aborted).toBe(true);
+  expect(await load()).toBeNull();
+  resumed.dispose();
+  completion.dispose();
 });
 
 it("Disposal does not report an already-sent publication as drained, or adopt it after settlement", async () => {
@@ -724,6 +835,47 @@ it("Disposal does not report an already-sent publication as drained, or adopt it
   await initiator.idle();
   expect(f.proposals).toEqual([]);
   expect((await f.store.load())?.rotationId).toBe(f.sent[0].id);
+});
+
+it("Refounding automatically rotates held legacy private channels without a channelRekeys option (CORD-06 §3)", async () => {
+  const f = await fixture("private");
+  const excluded = new PrivateKeySigner(generateSecretKey());
+  const excludedPubkey = await excluded.getPublicKey();
+  expect(f.current().state.everyone).toBeUndefined();
+  const initiator = new RefoundingInitiator(f.options);
+  // Keep the prepared artifacts durable so the exact channel delivery can be inspected.
+  f.setPublish(() => []);
+  await expect(initiator.refound({ keep: [f.actor], exclude: [excludedPubkey], sever: true }))
+    .rejects.toBeInstanceOf(RefoundingPublicationError);
+  const pending = (await f.store.load())!;
+  expect(JSON.parse(pending.preparation!.request).sever).toBe(true);
+  expect(pending.preparation?.channelIds).toEqual([f.channel.id]);
+  const events = pending.plan.channelRekeyWraps.map((wrap) => {
+    const key = pending.plan.channelRekeyKeys.find((key) => key.pk === wrap.pubkey)!;
+    return decodeReceivedWrap(wrap, { type: "rekey", convKey: key.convKey })!;
+  });
+  expect(events.length).toBeGreaterThan(0);
+  const kept = await readChannelRekey(f.channel, events, () => true, f.actor, f.signer);
+  expect(kept.kind).toBe("adopt");
+  if (kept.kind !== "adopt") throw new Error("missing retained private channel");
+  expect(kept.next.key).not.toBe(f.channel.key);
+  expect(kept.next.epoch).toBe(f.channel.epoch + 1);
+  const removed = await readChannelRekey(f.channel, events, () => true, excludedPubkey, excluded, () => true);
+  expect(removed.kind).toBe("removed");
+  initiator.dispose();
+  // Cold retry uses the original signed intent, not the new caller's options,
+  // and installs the private successor even though no relay echoes the rekey.
+  f.setPublish(() => f.response());
+  const cold = new RefoundingInitiator({ ...f.options, store: f.openStore() });
+  try {
+    await cold.refound({ keep: [f.actor, excludedPubkey], sever: false });
+    expect(f.material().last_sever_epoch).toBe(1);
+    expect(f.material().channels[0].key).toBe(kept.next.key);
+    expect(f.material().channels[0].epoch).toBe(kept.next.epoch);
+    expect(f.material().channels[0].held).toContainEqual(expect.objectContaining({ key: f.channel.key, epoch: 0 }));
+  } finally {
+    cold.dispose();
+  }
 });
 
 it("cold Refounding retries the exact signed losing-branch channel repair using only persisted winning evidence", async () => {

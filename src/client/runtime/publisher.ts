@@ -4,10 +4,13 @@ import type { PublishOptions, PublishResponse, RelayPool } from "applesauce-rela
 import type { ISigner } from "applesauce-signers";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { type ConcordKeys, planeKeyFor, wrapForTarget, type WrapTarget } from "../../helpers/keys.ts";
-import { requiredPublishError, type RequiredPublishErrorFactory, requirePublishAck } from "./required-publish.ts";
+import { RequiredPublishError, requiredPublishError, type RequiredPublishErrorFactory } from "./required-publish.ts";
 import type { RoutedChannelChat } from "../../helpers/channel-chat.ts";
 import type { StreamSigners } from "./auth.ts";
 import { getExpirationTimestamp } from "applesauce-core/helpers/expiration";
+import { type ConcordWriteOptions, WriteOperation } from "./write-operation.ts";
+import { type AcceptedPublication, publishUntilAccepted } from "./accepted-publication.ts";
+import { ChannelReadinessPending, ConcordChannelNotReadyError } from "../channels/write-readiness.ts";
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
   let resolve!: (value: T) => void;
@@ -23,7 +26,9 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
 export type PlaneDraft = { kind: number; content: string; tags: string[][]; created_at?: number };
 
 /** Options for publishing to a Concord plane. */
-export interface PlanePublishOptions {
+export interface PlanePublishOptions extends ConcordWriteOptions {
+  /** @internal Shared cancellation boundary for a multi-step operation. */
+  operation?: WriteOperation;
   /** Require the seal policy to agree with this explicit value. */
   plaintext?: boolean;
   /** Send a transient wrap without a local durable echo. */
@@ -53,14 +58,30 @@ interface PublisherOptions {
   keys: () => ConcordKeys;
   relays: () => string[];
   messageExpiration: () => number | undefined;
-  route: (target: WrapTarget, rumor: PlaneDraft) => Promise<PublishPermission>;
+  route: (target: WrapTarget, rumor: PlaneDraft, operation?: WriteOperation) => Promise<PublishPermission>;
   echo: (event: NostrEvent, acceptedRelays?: readonly string[]) => Promise<void>;
+  /** Told which relays accepted a durable publish (possibly none), after its local echo. */
+  acked?: (event: NostrEvent, acceptedRelays: readonly string[]) => Promise<void>;
   terminalSettled: () => Promise<void> | undefined;
   report: (plane: WrapTarget["plane"], error: unknown) => void;
   maxPending?: number;
   signingTimeoutMs?: number;
   /** Builds a required-acknowledgment failure; defaults to the base `RequiredPublishError`. */
   requiredError?: RequiredPublishErrorFactory;
+  /** Internal fresh-creation persistence boundary, after authorization and before any dispatch/local admission. */
+  journal?: PublicationJournal;
+}
+
+/** Internal host-owned preparation of exact, durable founding artifacts; never a publication permission. */
+export interface PublicationJournal {
+  readonly targets: readonly string[];
+  /** Only re-admit this exact artifact when the owning operation already durably recorded acceptance. */
+  confirmed(target: WrapTarget, draft: PlaneDraft): boolean;
+  prepare(
+    target: WrapTarget,
+    draft: PlaneDraft,
+    assertCurrent: () => void,
+  ): Promise<{ wrap: NostrEvent; rumorId: string }>;
 }
 
 /**
@@ -114,12 +135,19 @@ export class Publisher {
     return { waitForAuth: [event.pubkey], onAuthRequired: signers.onAuthRequired };
   }
 
+  /** Report a publish's accepting relays; reporting never fails the publication. */
+  async #acked(wrap: NostrEvent, responses: readonly PublishResponse[]): Promise<void> {
+    await this.options.acked?.(wrap, responses.filter(({ ok }) => ok).map(({ from }) => from))
+      .catch((error) => this.options.log("recording acks for wrap=%s failed: %O", wrap.id.slice(0, 8), error));
+  }
+
   /** Send a prepared artifact without signing or changing its bytes. */
   sendUnchanged(
     relays: string[],
     wrap: NostrEvent,
     assertCurrent?: () => void,
     options?: PublishOptions,
+    operation?: WriteOperation,
   ): Promise<PublishResponse[]> {
     if (this.closed) return Promise.reject(new Error("community disposed during publication"));
     if (this.pending.size >= (this.options.maxPending ?? 32)) {
@@ -129,6 +157,7 @@ export class Publisher {
     const work = Promise.resolve().then(() => {
       if (this.closed) throw new Error("community disposed during publication");
       assertCurrent?.();
+      operation?.commit();
       return this.options.pool.publish(relays, wrap, options ?? this.streamOptions(wrap));
     }).finally(() => this.pending.delete(id));
     this.pending.set(id, work);
@@ -141,6 +170,12 @@ export class Publisher {
    * an acknowledgment or a cancellation of that send.
    */
   publish(target: WrapTarget, draft: PlaneDraft, options: PlanePublishOptions = {}): Promise<string> {
+    const operation = options.operation ?? WriteOperation.from(options);
+    try {
+      operation.check();
+    } catch (error) {
+      return Promise.reject(error);
+    }
     if (this.closed) return Promise.reject(new Error("community disposed during publication"));
     if (this.pending.size >= (this.options.maxPending ?? 32)) {
       return Promise.reject(new Error("plane publication capacity exhausted"));
@@ -152,6 +187,10 @@ export class Publisher {
       timedOut = true;
       result.reject(new Error("plane signing or route preparation timed out"));
     }, this.options.signingTimeoutMs ?? 30_000);
+    const removeAbort = operation.onAbort((reason) => {
+      clearTimeout(timer);
+      result.reject(reason);
+    });
     this.preparing.set(id, () => {
       clearTimeout(timer);
       this.pending.delete(id);
@@ -159,12 +198,21 @@ export class Publisher {
     });
     // Install ownership before invoking callbacks that could synchronously reenter publication.
     let signed: { rumorId: string; wrapId: string } | undefined;
+    let publication: AcceptedPublication | undefined;
+    let acknowledgedWrap: NostrEvent | undefined;
+    const recordedRelays = new Set<string>();
+    const recordAcks = async (wrap: NostrEvent, responses: PublishResponse[]) => {
+      await this.#acked(wrap, responses);
+      for (const response of responses) if (response.ok) recordedRelays.add(response.from);
+      acknowledgedWrap = wrap;
+    };
     const work = Promise.resolve().then(async () => {
       const assertAdmitted = () => {
+        operation.check();
         if (this.closed || timedOut) throw new Error("plane publication is no longer active");
       };
       assertAdmitted();
-      const permission = await this.options.route(target, draft);
+      const permission = await this.options.route(target, draft, operation);
       assertAdmitted();
       const keys = this.options.keys();
       const key = permission.route ? undefined : planeKeyFor(keys, target);
@@ -174,24 +222,28 @@ export class Publisher {
         if (key) {
           const current = planeKeyFor(this.options.keys(), target);
           if (key.pk !== current.pk || bytesToHex(key.convKey) !== bytesToHex(current.convKey)) {
+            if (target.plane === "channel") throw new ChannelReadinessPending(target.channelId, "authority");
             throw new Error("plane key changed during publication");
           }
         }
         options.assertCurrent?.();
       };
       assertCurrent();
-      const { wrap, rumorId, key: signedWith } = await wrapForTarget(
-        keys,
-        target,
-        this.options.signer,
-        permission.route?.draft ?? draft,
-        {
-          ...options,
-          channelRoute: permission.route,
-          messageExpiration: this.options.messageExpiration(),
-          assertCurrent,
-        },
-      );
+      const prepared = this.options.journal
+        ? { ...await this.options.journal.prepare(target, draft, assertCurrent), key: planeKeyFor(keys, target) }
+        : await wrapForTarget(
+          keys,
+          target,
+          this.options.signer,
+          permission.route?.draft ?? draft,
+          {
+            ...options,
+            channelRoute: permission.route,
+            messageExpiration: this.options.messageExpiration(),
+            assertCurrent,
+          },
+        );
+      const { wrap, rumorId, key: signedWith } = prepared;
       signed = { rumorId, wrapId: wrap.id };
       this.preparing.delete(id);
       clearTimeout(timer);
@@ -200,15 +252,29 @@ export class Publisher {
       assertAdmitted();
       this.preparing.delete(id);
       const echo = () => this.options.echo(wrap);
+      if (this.options.journal?.confirmed(target, draft)) {
+        assertCurrent();
+        operation.commit();
+        await echo();
+        assertCurrent();
+        result.resolve(rumorId);
+        return;
+      }
       if (options.requiredAckStage) {
         const requiredError = this.options.requiredError ?? requiredPublishError;
-        let responses;
-        try {
-          responses = await this.options.pool.publish(this.options.relays(), wrap, this.streamOptions(wrap));
-        } catch (cause) {
-          throw requiredError(options.requiredAckStage, [], { cause });
-        }
-        requirePublishAck(options.requiredAckStage, responses, requiredError);
+        operation.commit();
+        publication = publishUntilAccepted(
+          this.options.pool,
+          this.options.relays(),
+          wrap,
+          this.streamOptions(wrap),
+          options.requiredAckStage,
+          requiredError,
+        );
+        const responses = await publication.accepted.catch((cause) => {
+          if (cause instanceof RequiredPublishError) throw cause;
+          throw requiredError(options.requiredAckStage!, [], { cause });
+        });
         if (!options.ephemeral) {
           try {
             if (this.closed) throw new Error("local echo unavailable after disposal");
@@ -216,22 +282,30 @@ export class Publisher {
           } catch (error) {
             throw new PublishedLocalEchoError(wrap.id, error);
           }
+          await recordAcks(wrap, responses);
         }
       } else {
         // An authority edition can revoke the very credential that authorizes
         // sending it. Recheck immediately before send, then apply its echo.
         const sendFirst = target.plane === "control" || target.plane === "dissolved";
-        if (!options.ephemeral && !sendFirst) await echo();
+        if (!options.ephemeral && !sendFirst) {
+          operation.commit();
+          await echo();
+        }
         assertCurrent();
         const expiry = target.plane === "channel" ? getExpirationTimestamp(wrap) : undefined;
         if (expiry !== undefined && expiry <= Date.now() / 1000) {
           throw new Error("channel publication expired before sending");
         }
-        const sent = (async () => {
-          const responses = await this.options.pool.publish(this.options.relays(), wrap, this.streamOptions(wrap));
-          requirePublishAck("plane-publish", responses);
-          return responses;
-        })();
+        operation.commit();
+        publication = publishUntilAccepted(
+          this.options.pool,
+          this.options.relays(),
+          wrap,
+          this.streamOptions(wrap),
+          "plane-publish",
+        );
+        const sent = publication.accepted;
         // The action, rather than a global diagnostic feed, owns late rejection.
         void sent.catch(() => {});
         try {
@@ -243,19 +317,31 @@ export class Publisher {
           result.reject(new ConcordPublicationError(rumorId, wrap.id, { ...target }, error, sent));
         }
         await sent.catch(() => {});
+        if (!options.ephemeral) {
+          await recordAcks(wrap, await sent.catch(() => []));
+        }
         return;
       }
       if (target.plane === "dissolved") await this.options.terminalSettled();
       result.resolve(rumorId);
     }).catch((error) => {
       result.reject(
-        signed && !options.requiredAckStage && !(error instanceof ConcordPublicationError)
+        error instanceof ChannelReadinessPending && !operation.hasCommitted
+          ? new ConcordChannelNotReadyError(error.channelId, error.reason)
+          : signed && !options.requiredAckStage && !(error instanceof ConcordPublicationError)
           ? new ConcordPublicationError(signed.rumorId, signed.wrapId, { ...target }, error)
           : error,
       );
-    }).finally(() => {
+    }).finally(async () => {
+      removeAbort();
       clearTimeout(timer);
       this.preparing.delete(id);
+      // First acceptance releases the action, never its capacity or drainage ownership.
+      if (publication) {
+        const responses = await publication.settled;
+        const additional = responses.filter(({ ok, from }) => ok && !recordedRelays.has(from));
+        if (acknowledgedWrap && additional.length) await this.#acked(acknowledgedWrap, additional);
+      }
       this.pending.delete(id);
     });
     this.pending.set(id, work);

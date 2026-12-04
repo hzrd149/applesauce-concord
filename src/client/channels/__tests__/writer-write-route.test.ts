@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { it } from "@std/testing/bdd";
-import { EMPTY } from "rxjs";
+import { EMPTY, Subject } from "rxjs";
 import { stub } from "@std/testing/mock";
 import type { JoinMaterial } from "@/types.ts";
 import type { MembershipProjectionView } from "@/client/state/membership-projections.ts";
@@ -14,10 +14,16 @@ import { readEnvelopeSource } from "@/client/sync/history-evidence.ts";
 import { decodeReceivedWrap } from "@/client/sync/receive.ts";
 import { ChannelAccess } from "@/client/channels/channel-access.ts";
 import { WriterWriteRoute } from "@/client/channels/writer-write-route.ts";
+import { ConcordPublicationError, Publisher } from "@/client/runtime/publisher.ts";
+import { ConcordChannelNotReadyError } from "@/client/channels/write-readiness.ts";
+import { StreamSigners } from "@/client/runtime/auth.ts";
+import { deferred } from "@/client/__tests__/test-utils.ts";
+import { logger } from "@/logger.ts";
 import { channelId, chat, neverExpected, writerFixture } from "./writer-fixture.ts";
 
 async function fixture(material$?: Parameters<typeof writerFixture>[0]) {
   const f = await writerFixture(material$);
+  const changes = new Subject<void>();
   let selfDelete = false;
   let membershipView: MembershipProjectionView | undefined;
   const channelAccess = new ChannelAccess({
@@ -29,6 +35,7 @@ async function fixture(material$?: Parameters<typeof writerFixture>[0]) {
     reread: () => EMPTY,
   });
   const route: WriterWriteRoute = new WriterWriteRoute({
+    changes$: changes,
     runtime: f.runtime,
     keys: () => f.keys,
     work: f.work,
@@ -50,6 +57,7 @@ async function fixture(material$?: Parameters<typeof writerFixture>[0]) {
   return {
     ...f,
     route,
+    changes,
     // The community disposes the writers' shared work when it seals.
     dissolve: () => {
       f.lifecycle.seal();
@@ -59,9 +67,122 @@ async function fixture(material$?: Parameters<typeof writerFixture>[0]) {
     setMembership: (view: MembershipProjectionView) => membershipView = view,
     close: async () => {
       channelAccess.dispose();
+      changes.complete();
       await f.close();
     },
   };
+}
+
+it("readiness follows held channel dependencies without consulting the global effect gate", async () => {
+  const f = await fixture();
+  using _global = stub(f.runtime, "assertEffect", () => {
+    throw new Error("unrelated relay is pending");
+  });
+  const values: unknown[] = [];
+  const observation = f.route.observeReadiness(channelId, "send").subscribe((value) => values.push(value));
+  try {
+    expect(values.at(-1)).toEqual({ ready: true });
+    const key = f.keys.channels.get(channelId)!;
+    f.keys.channels.delete(channelId);
+    f.changes.next();
+    expect(values.at(-1)).toEqual({ ready: false, reason: "read-key" });
+    f.keys.channels.set(channelId, key);
+    f.changes.next();
+    expect(values.at(-1)).toEqual({ ready: true });
+    const prepared = await f.route.prepareWrite(channelId, {
+      ...chat,
+      tags: [["channel", channelId], ["epoch", String(f.keys.material.root_epoch)]],
+    });
+    prepared.assertCurrent();
+    f.suspend();
+    f.changes.next();
+    expect(values.at(-1)).toEqual({ ready: false, reason: "authority" });
+    expect(prepared.assertCurrent).toThrow("channel write is not ready");
+    f.dissolve();
+    f.changes.next();
+    expect(values.at(-1)).toEqual({ ready: false, reason: "unavailable" });
+  } finally {
+    observation.unsubscribe();
+    await f.close();
+  }
+});
+
+it("the prepared route rejects a read-key change even when its writer address stays fixed", async () => {
+  const f = await fixture();
+  try {
+    const prepared = await f.route.prepareWrite(channelId, {
+      ...chat,
+      tags: [["channel", channelId], ["epoch", String(f.keys.material.root_epoch)]],
+    });
+    const key = f.keys.channels.get(channelId)!;
+    f.keys.channels.set(channelId, { ...key, convKey: new Uint8Array(32).fill(99) });
+    expect(prepared.assertCurrent).toThrow("channel write is not ready: authority");
+  } finally {
+    await f.close();
+  }
+});
+
+for (const boundary of ["signer", "echo"] as const) {
+  it(`never broadcasts an envelope whose read epoch advances during ${boundary}`, async () => {
+    const f = await fixture();
+    const entered = deferred();
+    const release = deferred();
+    let broadcasts = 0;
+    let echoes = 0;
+    const publisher = new Publisher({
+      pool: {
+        publish: async () => {
+          broadcasts++;
+          return [];
+        },
+      },
+      signer: {
+        getPublicKey: () => f.signer.getPublicKey(),
+        signEvent: async (draft) => {
+          if (boundary === "signer") {
+            entered.resolve();
+            await release.promise;
+          }
+          return f.signer.signEvent(draft);
+        },
+      },
+      signers: new StreamSigners(),
+      log: logger,
+      keys: () => f.keys,
+      relays: () => ["wss://race.test/"],
+      messageExpiration: () => undefined,
+      route: (_target, draft) => f.route.prepareWrite(channelId, draft),
+      echo: async () => {
+        echoes++;
+        if (boundary === "echo") {
+          entered.resolve();
+          await release.promise;
+        }
+      },
+      terminalSettled: () => undefined,
+      report: () => {},
+    });
+    const failed = publisher.publish({ plane: "channel", channelId }, {
+      ...chat,
+      tags: [["channel", channelId], ["epoch", String(f.keys.material.root_epoch)]],
+    }).catch((error: unknown) => error);
+    try {
+      await entered.promise;
+      const key = f.keys.channels.get(channelId)!;
+      f.keys.channels.set(channelId, { ...key, convKey: new Uint8Array(32).fill(99) });
+      f.keys.channelEpochs.set(channelId, f.keys.material.root_epoch + 1);
+      release.resolve();
+      const error = await failed;
+      expect(error).toBeInstanceOf(boundary === "signer" ? ConcordChannelNotReadyError : ConcordPublicationError);
+      expect(broadcasts).toBe(0);
+      expect(echoes).toBe(boundary === "signer" ? 0 : 1);
+    } finally {
+      release.resolve();
+      publisher.dispose();
+      await publisher.drain(Date.now() + 1000);
+      await f.close();
+    }
+  });
 }
 
 it("channel publication recomputes permissions after obtaining the initial write route", async () => {
@@ -74,7 +195,7 @@ it("channel publication recomputes permissions after obtaining the initial write
     expect(prepared.route?.address).toBe(f.keys.channels.get(channelId)?.pk);
     prepared.assertCurrent();
     f.suspend();
-    expect(prepared.assertCurrent).toThrow(/channel posting authority/);
+    expect(prepared.assertCurrent).toThrow(/channel write is not ready: authority/);
   } finally {
     await f.close();
   }

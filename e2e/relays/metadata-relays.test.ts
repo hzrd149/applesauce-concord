@@ -216,6 +216,7 @@ describe("metadata relay migration", () => {
       const [client, restarted] = clients;
       await client.start();
       const community = await client.createNewCommunity("Saved", "", [OLD]);
+      await firstValueFrom(community.authoritative$.pipe(filter(Boolean), timeout(3000)));
       await settle();
       const before = client.memberships().entries[0].current.rev ?? 0;
       await community.admin.editMetadata({ relays: [NEW] });

@@ -63,3 +63,43 @@ Deno.test("streams events before the result and aborts the handler when the call
     expect((await done).code).toBe("DAEMON_UNAVAILABLE");
   });
 });
+
+Deno.test("delivers a handler's warnings once each, before resolving its result", async () => {
+  await withServer({
+    "daemon.status": (_params, ctx) => {
+      ctx.warn("still loading");
+      ctx.warn("still loading");
+      return { ok: true };
+    },
+    "daemon.stop": () => ({ stopping: true }),
+  }, async (socket) => {
+    const rpc = await RpcClient.connect(socket);
+    const warnings: string[] = [];
+    rpc.onWarning = (message) => warnings.push(message);
+    expect(await rpc.call("daemon.status", {})).toEqual({ ok: true });
+    expect(warnings).toEqual(["still loading"]);
+    await rpc.call("daemon.stop", {});
+    expect(warnings).toEqual(["still loading"]);
+    await rpc.close();
+  });
+});
+
+Deno.test("delivers progress notes while a request is still running", async () => {
+  const gate = Promise.withResolvers<void>();
+  await withServer({
+    "daemon.status": async (_params, ctx) => {
+      ctx.progress("waiting on authority");
+      await gate.promise;
+      return { ok: true };
+    },
+  }, async (socket) => {
+    const rpc = await RpcClient.connect(socket);
+    const noted = Promise.withResolvers<string>();
+    rpc.onProgress = (message) => noted.resolve(message);
+    const result = rpc.call("daemon.status", {});
+    expect(await noted.promise).toBe("waiting on authority");
+    gate.resolve();
+    expect(await result).toEqual({ ok: true });
+    await rpc.close();
+  });
+});

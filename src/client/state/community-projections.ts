@@ -5,6 +5,7 @@ import { arrangeChannels, type ChannelGroup, sortChannels } from "../../helpers/
 import type { ChannelOverwrite } from "../../helpers/channel-permissions.ts";
 import { hasChannelKey } from "../../helpers/community.ts";
 import { communityChannelPermissions } from "../../helpers/permissions.ts";
+import { standingRoles } from "../../helpers/control-write.ts";
 import { sameRelaySet } from "../../helpers/relays.ts";
 import {
   type CommunityMetadata,
@@ -55,6 +56,7 @@ export interface CommunityProjections<C> {
   readonly rolesV2$: Observable<boolean>;
   channelPermissions$(channelId: string, member: string): Observable<bigint | undefined>;
   readonly roles$: Observable<Role[]>;
+  readonly standingRoles$: Observable<Role[]>;
   readonly grants$: Observable<Map<string, string[]>>;
   readonly banlist$: Observable<Set<string>>;
   readonly inviteLinks$: Observable<Set<string>>;
@@ -107,6 +109,12 @@ function sameOverwrites(a: readonly ChannelOverwrite[], b: readonly ChannelOverw
       rule.target.kind === b[i].target.kind &&
       (rule.target.kind === "everyone" || rule.target.id === (b[i].target as { id?: string }).id)
     );
+}
+
+/** The fold rebuilds Role objects; preserve notifications only for actual selected Role content changes. */
+function sameRoles(a: readonly Role[], b: readonly Role[]): boolean {
+  return a === b ||
+    (a.length === b.length && a.every((role, index) => JSON.stringify(role) === JSON.stringify(b[index])));
 }
 
 /**
@@ -180,6 +188,11 @@ export function buildCommunityProjections<C>(sources: CommunityProjectionSources
         takeUntil(disposed$),
       ),
     roles$: slice((s) => s.roles),
+    standingRoles$: state$.pipe(
+      map(standingRoles),
+      distinctUntilChanged<Role[]>(sameRoles),
+      takeUntil(disposed$),
+    ),
     grants$: slice((s) => s.grants),
     banlist$: slice((s) => s.banlist),
     inviteLinks$: slice((s) => s.inviteLinks),

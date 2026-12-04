@@ -15,7 +15,8 @@ import type { PrivateSyncReads } from "./sync-workers.ts";
 import { type HistoryCheckpoints, historyReadScope } from "../../sync/history-checkpoints.ts";
 
 /** What {@link PrivateArchiveRead} reads with and admits through. */
-export interface PrivateArchiveReadOptions extends Pick<PrivateChannelScope, "channelId" | "historySync" | "failed"> {
+export interface PrivateArchiveReadOptions
+  extends Pick<PrivateChannelScope, "channelId" | "historySync" | "sync" | "failed"> {
   readonly checkpoints?: HistoryCheckpoints;
   /** Roles v2 restricted Chat policy; its writer windows are read too once the engine is historical. */
   readonly writerChat?: Pick<PrivateChannelWriterChat, "policy">;
@@ -56,6 +57,11 @@ export class PrivateArchiveRead {
   /** Start, restart or keep the archive pass for the current coordinate. */
   start(): void {
     const { state, keys, writerChat, reads: syncReads, jobs, activity, admit, channelId } = this.options;
+    if (this.options.sync?.get(channelId).history === false) {
+      this.controller?.abort();
+      this.coordinate = undefined;
+      return;
+    }
     if ((this.options.historySync === "off" && !this.manualHistory) || state.disposed) return;
     const reads = keys.archived();
     if (!reads.length) {
@@ -92,28 +98,33 @@ export class PrivateArchiveRead {
         if (state.disposed || controller.signal.aborted) return;
         const authors = [...new Set(sources.map((source) => source.writer?.writer ?? read.address))];
         const info = keys.sourceInfo(key);
-        const run = (parent: AbortSignal) =>
-          jobs.read((signal) =>
-            streamAuthorBatch(
-              {
-                ...syncReads.context(signal),
-                // Holds no key, so these reads wait for and answer no AUTH.
-                signers: new StreamSigners(),
-                route: async (_info, decoded, _report, wrap) => {
-                  if (signal.aborted || state.removalPending || !wrap) return;
-                  for (const candidate of sources) {
-                    const source = keys.refresh(candidate);
-                    const chat = source && bindOpenedChannelChat(decoded, source);
-                    if (!source || !chat || decoded.ms >= (source.read.beforeMs ?? Infinity)) continue;
-                    if (writerChat) await admit.accept(wrap, chat);
-                    else await admit.retain(info, decoded, wrap, true);
-                    break;
-                  }
+        const run = (parent: AbortSignal) => {
+          const acquire = (parent: AbortSignal) =>
+            jobs.read((signal) =>
+              streamAuthorBatch(
+                {
+                  ...syncReads.context(signal),
+                  // Holds no key, so these reads wait for and answer no AUTH.
+                  signers: new StreamSigners(),
+                  route: async (_info, decoded, _report, wrap) => {
+                    if (signal.aborted || state.removalPending || !wrap) return;
+                    for (const candidate of sources) {
+                      const source = keys.refresh(candidate);
+                      const chat = source && bindOpenedChannelChat(decoded, source);
+                      if (!source || !chat || decoded.ms >= (source.read.beforeMs ?? Infinity)) continue;
+                      if (writerChat) await admit.accept(wrap, chat);
+                      else await admit.retain(info, decoded, wrap, true);
+                      break;
+                    }
+                  },
                 },
-              },
-              authors,
-              new Map(authors.map((author) => [author, info])),
-            ), parent);
+                authors,
+                new Map(authors.map((author) => [author, info])),
+              ), parent);
+          return this.options.sync
+            ? this.options.sync.run(channelId, "history", parent, acquire, `archive:${read.address}`)
+            : acquire(parent);
+        };
         const batch = this.options.checkpoints
           ? await this.options.checkpoints.run(
             `archive:${authors.map((author) => historyReadScope(author, info)).sort().join(":")}:${

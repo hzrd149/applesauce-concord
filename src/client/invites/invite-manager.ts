@@ -112,6 +112,8 @@ export interface ConcordInviteManagerOptions {
 
 /** What the caller chooses when minting a new invite link. */
 export interface CreateInviteOptions {
+  /** Cancels issuance before its first relay dispatch; already dispatched registration and local recording continue. */
+  signal?: AbortSignal;
   /** Base URL the shareable invite link is built on. */
   base: string;
   /** Optional label, kept in the creator's Invite List and also carried in the published bundle, so
@@ -412,7 +414,11 @@ export class ConcordInviteManager {
     // publishes in this file have different authors, so this deliberately takes the
     // link's own handler rather than `this.userOnAuthRequired`. Do not conflate them.
     this.signers.addSecretKey(hexToBytes(invite.signerSk));
-    const signed = finalizeEvent(await InviteBundleFactory.revoke(), hexToBytes(invite.signerSk));
+    const draft = await InviteBundleFactory.revoke();
+    const signed = finalizeEvent({
+      ...draft,
+      created_at: Math.max(draft.created_at, invite.createdAt) + 1,
+    }, hexToBytes(invite.signerSk));
     // The revoke path merges the extras onto the LINK's own bootstrap relays
     // (falling back to this manager's default set), never the manager's set
     // directly (D-12) — the base-vs-merged split is kept visible here.
@@ -631,6 +637,7 @@ function fromInviteListInvite(invite: InviteListInvite, tombstones: InviteListTo
     label: invite.label,
     channels: invite.channels,
     createdAt: invite.created_at,
+    ...(invite.epoch !== undefined ? { epoch: invite.epoch } : {}),
     expiresAt: invite.expires_at,
     revoked: tombstones.some((t) => t.token === invite.token),
   };
@@ -646,6 +653,7 @@ function toInviteListInvite(invite: ConcordInviteLink | InviteListInvite): Invit
     label: invite.label,
     channels: invite.channels,
     created_at: invite.createdAt,
+    ...(invite.epoch !== undefined ? { epoch: invite.epoch } : {}),
     expires_at: invite.expiresAt,
   };
 }

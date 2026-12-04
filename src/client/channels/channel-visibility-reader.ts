@@ -7,6 +7,7 @@ import {
   type EnvelopeSource,
   type PartitionLease,
   StaleEnvelopeCursorError,
+  type StoredEnvelope,
 } from "../storage/envelopes/database.ts";
 import { sourceKey } from "../storage/envelopes/evidence.ts";
 import { valueBytes } from "../storage/envelopes/query.ts";
@@ -31,7 +32,12 @@ import {
   visibleChat,
 } from "./channel-visibility.ts";
 import type { ChannelTakeBackWorker } from "./channel-take-back-worker.ts";
-import { additiveContent, type ChannelInvalidation, readinessOnly } from "./channel-invalidation.ts";
+import {
+  additiveContent,
+  type ChannelInvalidation,
+  readinessOnly,
+  withChannelContinuity,
+} from "./channel-invalidation.ts";
 
 /** What {@link ChannelVisibilityReader} pages, judges and is invalidated by. */
 export interface ChannelVisibilityReaderOptions {
@@ -186,7 +192,7 @@ export class ChannelVisibilityReader {
   invalidations(channelId: string, lease: PartitionLease): Observable<unknown> {
     const key = identity(lease, channelId);
     const { options } = this;
-    return merge(
+    const changes = merge(
       options.changed$.pipe(
         filter((changed) => typeof changed === "string" ? changed === key : changed.key === key),
         // Policy/readiness hints used to be immutable strings; keep the replacement objects subscriber-owned.
@@ -197,6 +203,21 @@ export class ChannelVisibilityReader {
         ? [options.clock$.pipe(map((): ChannelInvalidation => ({ type: "channel", key, reason: "clock" })))]
         : []),
     ).pipe(takeUntil(options.stopped$));
+    const continuity = options.database.changes$.pipe(
+      filter(({ receipt }) =>
+        !!receipt && receipt.complete !== false &&
+        receipt.lease.partition === lease.partition && receipt.lease.generation === lease.generation &&
+        (receipt.observationOnly === true ||
+          !receipt.rows.some((row) => !row.plane.channelId || row.plane.channelId === channelId) &&
+            !receipt.removed?.some((row) => !row.channelId || row.channelId === channelId))
+      ),
+      map(({ receipt }) => ({
+        previousRevision: receipt!.previousRevision,
+        revision: receipt!.revision,
+      })),
+      takeUntil(options.stopped$),
+    );
+    return withChannelContinuity(changes, continuity);
   }
 
   /** Exact commit hints narrow invalidation; unknown changes and resets remain conservative. */
@@ -209,8 +230,11 @@ export class ChannelVisibilityReader {
           if (change.type === "reset") return true;
           if (change.receipt) {
             receiptId = change.receipt.id;
-            return change.receipt.observationOnly !== true &&
-              change.receipt.rows.some((row) => row.plane.channelId === channelId || !row.plane.channelId);
+            return change.receipt.complete === false || change.receipt.observationOnly !== true &&
+                (
+                  change.receipt.removed?.some((row) => !row.channelId || row.channelId === channelId) ||
+                  change.receipt.rows.some((row) => row.plane.channelId === channelId || !row.plane.channelId)
+                );
           }
           if (change.writeId && change.writeId === receiptId) return false;
           return change.observationOnly !== true && (!change.channelIds || change.channelIds.includes(channelId));
@@ -219,7 +243,7 @@ export class ChannelVisibilityReader {
           change.receipt
             // The receipt represents the whole batch, not just the first row whose hint carries it.
             // An existing source may have tightened even when that first row was an ordinary insertion.
-            ? { ...change, additive: change.receipt.evidenceUpdated === false }
+            ? { ...change, additive: change.receipt.complete !== false && change.receipt.evidenceUpdated === false }
             : change
         ),
       );
@@ -260,6 +284,7 @@ export class ChannelVisibilityReader {
     let cursor = cursorForCurrentPolicy(start, policy);
     let scannedThrough: ChannelVisibilityWindow["scannedThrough"];
     let uncertain = false;
+    let storageRevision: number | undefined;
     const now = this.options.now();
     let usedBytes = 0;
     for (let i = 0; i < MAX_WINDOW_PAGES && rows.length < limit && current(); i++) {
@@ -269,16 +294,33 @@ export class ChannelVisibilityReader {
         cursor,
         maxBytes: MAX_WINDOW_BYTES,
       });
+      if (storageRevision !== undefined && storageRevision !== batch.revision) throw new StaleEnvelopeCursorError();
+      storageRevision = batch.revision;
+      // Every wrap of the page's rumors in one read; a page whose wraps do not fit falls back to per-rumor paging.
+      const grouped = new Map<string, StoredEnvelope[]>();
+      if (batch.rows.length && current()) {
+        const all = await database.envelopes({ rumorIds: batch.rows.map(({ id }) => id) }, target, {
+          limit: PAGE * 4,
+          maxBytes: MAX_WINDOW_BYTES,
+        });
+        if (all.revision !== storageRevision) throw new StaleEnvelopeCursorError();
+        if (!all.cursor) {
+          for (const row of batch.rows) grouped.set(row.id, []);
+          for (const envelope of all.rows) grouped.get(envelope.rumorId)?.push(envelope);
+        }
+      }
       for (const [index, rumor] of batch.rows.entries()) {
         let best: ChannelVisibleRow | undefined;
         let relation: string | undefined;
+        const known = grouped.get(rumor.id);
         for (let j = 0; j < MAX_WINDOW_PAGES && current(); j++) {
-          const related = await database.envelopes({ rumorId: rumor.id }, target, {
+          const related = known ? undefined : await database.envelopes({ rumorId: rumor.id }, target, {
             limit: PAGE,
             cursor: relation,
             maxBytes: MAX_WINDOW_BYTES,
           });
-          for (const candidate of related.rows) {
+          if (related && related.revision !== storageRevision) throw new StaleEnvelopeCursorError();
+          for (const candidate of known ?? related!.rows) {
             let scrub: string | undefined;
             if (
               includePinSelfScrubs && candidate.rumor.kind === 5 && chatAuthorBanned(candidate, policy.judgment) &&
@@ -311,7 +353,7 @@ export class ChannelVisibilityReader {
                 visible.status === best.status && candidate.wrapCreatedAt > best.envelope.wrapCreatedAt)
             ) best = visible;
           }
-          relation = related.cursor;
+          relation = related?.cursor;
           if (!relation) break;
         }
         if (relation) {
@@ -329,6 +371,7 @@ export class ChannelVisibilityReader {
             return {
               rows,
               revision: policy.revision,
+              storageRevision,
               complete: false,
               cursor: windowCursor(cursor, policy),
               scannedThrough,
@@ -348,6 +391,7 @@ export class ChannelVisibilityReader {
     return {
       rows,
       revision: policy.revision,
+      storageRevision,
       complete: cursor === undefined && !uncertain,
       cursor: windowCursor(cursor, policy),
       scannedThrough,

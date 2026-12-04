@@ -23,6 +23,7 @@ import type { Publisher } from "../runtime/publisher.ts";
 import { explicitAncestors } from "../sync/historical.ts";
 import { syncAuthorBatch, type SyncBatch } from "../sync/sync-batch.ts";
 import type { SyncRead } from "../sync/context.ts";
+import { type ConcordWriteOptions, WriteOperation } from "../runtime/write-operation.ts";
 
 interface ConversionEvidence {
   evidenceRecoveryKey?: string;
@@ -44,6 +45,7 @@ interface ChannelAdministrationOptions<S> {
       content: string,
       required: boolean | string,
       guard: { expectedHead: string; check(): void },
+      options?: ConcordWriteOptions,
     ): Promise<void>;
   };
   publisher: Pick<Publisher, "sendUnchanged">;
@@ -79,9 +81,11 @@ export class ChannelAdministration<S = never> {
   }
 
   /** CORD-03 §2: convert a Roles v2 channel, leaving prior capabilities readable only where already held. */
-  async setChannelPrivacy(channelId: string, makePrivate: boolean): Promise<void> {
+  async setChannelPrivacy(channelId: string, makePrivate: boolean, options?: ConcordWriteOptions): Promise<void> {
+    const operation = WriteOperation.from(options);
+    operation.check();
     const { actor, authority, ledger, editions, channelKeys } = this.#o;
-    await authority.ready();
+    await operation.wait(authority.ready());
     authority.assertEffect();
     const initial = ledger.current.material;
     const state = authority.current();
@@ -106,6 +110,7 @@ export class ChannelAdministration<S = never> {
       ...details
     } = current;
     const checkCoordinate = () => {
+      operation.check();
       authority.assertEffect();
       if (
         !sameActionCoordinate(initial, ledger.current.material) ||
@@ -122,12 +127,13 @@ export class ChannelAdministration<S = never> {
         JSON.stringify({ ...details, private: false }),
         true,
         guard,
+        operation,
       );
       return;
     }
     const known = initial.channels.find((held) => held.id === channelId);
     const knownKey = canonicalJson(known);
-    const vac = await editions.vacFor(actor);
+    const vac = await operation.wait(editions.vacFor(actor));
     const recipients: string[] = [];
     const projectPrivacy = (latest: CommunityState): CommunityState => ({
       ...latest,
@@ -159,7 +165,7 @@ export class ChannelAdministration<S = never> {
     for (const plane of privateHistoryPlanes(initial).values()) {
       if (plane.channelId === channelId && plane.epoch !== undefined) from = Math.max(from, plane.epoch);
     }
-    const epoch = await this.#latestPrivateEpoch(channelId, from, check);
+    const epoch = await operation.wait(this.#latestPrivateEpoch(channelId, from, check));
     const now = Date.now();
     const latest = authority.current();
     const projected = projectPrivacy(latest);
@@ -171,7 +177,7 @@ export class ChannelAdministration<S = never> {
     if (!recipients.includes(actor) || !recipients.includes(initial.owner)) {
       throw new Error("private conversion has no authorized owner or creator");
     }
-    const plan = await buildChannelRekey(
+    const plan = await operation.wait(buildChannelRekey(
       initial,
       {
         id: channelId,
@@ -181,18 +187,19 @@ export class ChannelAdministration<S = never> {
       },
       this.#o.signer,
       { recipients, self: actor, vac, assertCurrent: check },
-    );
+    ));
     check();
     this.#o.signers.register([plan.rekeyKey]);
     for (const wrap of plan.rekeyWraps) {
       requirePublishAck(
         "private channel conversion",
-        await this.#o.publisher.sendUnchanged(this.#o.transport(), wrap, check),
+        await this.#o.publisher.sendUnchanged(this.#o.transport(), wrap, check, undefined, operation),
       );
     }
     // The synthetic predecessor is the public continuity commitment, not private history.
     const next = { ...plan.next, held: known ? [known, ...known.held ?? []] : undefined };
     const evidence = channelKeys.prepareConversionEvidence?.(initial, next);
+    operation.commit();
     if (
       !await this.#o.proposeMaterial(initial, (held) => ({
         ...held,
@@ -221,20 +228,27 @@ export class ChannelAdministration<S = never> {
         const held = ledger.current.material.channels.find(({ id }) => id === channelId);
         if (held?.key !== next.key || held.epoch !== next.epoch) throw new Error("private conversion superseded");
       },
-    });
+    }, operation);
   }
 
   /** CORD-06 §2: rotate a private channel; excluded targets require strict rank. */
-  async rotateChannel(channelId: string, opts: { keep: string[]; exclude?: string[] }): Promise<void> {
+  async rotateChannel(
+    channelId: string,
+    opts: { keep: string[]; exclude?: string[]; signal?: AbortSignal },
+    options?: ConcordWriteOptions,
+  ): Promise<void> {
+    const operation = WriteOperation.from(options ?? opts);
+    operation.check();
     const { actor, authority, ledger, channelKeys, editions, publisher } = this.#o;
     const keep = [...opts.keep];
     const excluded = new Set(opts.exclude);
-    await authority.ready();
+    await operation.wait(authority.ready());
     const initial = ledger.current.material;
     const state = authority.current();
     const modern = Boolean(state.everyone);
     const manage = channelRotationAuthority(state);
     const checkCoordinate = () => {
+      operation.check();
       authority.assertActive();
       if (modern || authority.current().everyone) authority.assertEffect();
       channelKeys.assertPrivateWrite(channelId);
@@ -256,7 +270,7 @@ export class ChannelAdministration<S = never> {
       !modern ||
       recipients.every((pk) => ((communityChannelPermissions(latest, channelId, pk) ?? 0n) & PERM.VIEW_CHANNEL) !== 0n);
     if (!eligible(state)) throw new Error("channel rotation cannot deliver to an ineligible recipient");
-    const vac = await editions.vacFor(actor);
+    const vac = await operation.wait(editions.vacFor(actor));
     const checkAuthority = () => {
       checkCoordinate();
       const latest = authority.current();
@@ -275,18 +289,18 @@ export class ChannelAdministration<S = never> {
         throw new Error("channel rotation was superseded");
       }
     };
-    const plan = await buildChannelRekey(initial, channelKey, this.#o.signer, {
+    const plan = await operation.wait(buildChannelRekey(initial, channelKey, this.#o.signer, {
       recipients,
       self: actor,
       vac,
       assertCurrent: check,
-    });
+    }));
     check();
     this.#o.signers.register([plan.rekeyKey]);
     const relays = this.#o.transport();
     for (const wrap of plan.rekeyWraps) {
       check();
-      const published = publisher.sendUnchanged(relays, wrap, check);
+      const published = publisher.sendUnchanged(relays, wrap, check, undefined, operation);
       requirePublishAck("private channel rotation", await published);
     }
     const isSelected = () => {

@@ -41,7 +41,7 @@ async function fixture() {
     index: number,
     count: number,
     ms: number,
-    options?: { signer?: PrivateKeySigner; source?: ConcordKeys; prevCommit?: string },
+    options?: { signer?: PrivateKeySigner; source?: ConcordKeys; prevCommit?: string; sever?: boolean },
   ) => {
     const template = await includeRekeyChunk(
       {
@@ -49,6 +49,7 @@ async function fixture() {
         prevEpoch: high.prevEpoch,
         newEpoch: high.newEpoch,
         prevCommit: options?.prevCommit ?? high.prevCommit,
+        sever: options?.sever,
       },
       blobs,
       index,
@@ -65,6 +66,105 @@ async function fixture() {
   return { keys, reader, self, pubkey, high, low, stamp };
 }
 
+it("unions sever marks across owner generations, including a late chunk without our blob", async () => {
+  const f = await fixture();
+  const opening = await f.stamp(f.low.blobs, 1, 2, 10_000);
+  const late = await f.stamp([], 2, 2, 11_000, { sever: true });
+  const retry = await f.stamp([], 2, 2, 12_000);
+  for (const events of [[opening, late], [late, retry, opening]]) {
+    const ordinary = await readRekey(f.keys, events, () => true, f.self, f.reader, []);
+    const fast = await readIncomingOwnerSuccessor(f.keys, events, f.self, f.reader, []);
+    for (const outcome of [ordinary, fast]) {
+      expect(outcome.kind).toBe("adopt");
+      if (outcome.kind === "adopt") expect(outcome.next.material.last_sever_epoch).toBe(1);
+    }
+  }
+});
+
+it("proof-checks a late same-key sever enrichment without staging a sibling or reopening higher keys", async () => {
+  const f = await fixture();
+  const opening = await f.stamp(f.low.blobs, 1, 2, 10_000);
+  const accepted = await readIncomingOwnerSuccessor(f.keys, [opening], f.self, f.reader, []);
+  if (accepted.kind !== "adopt") throw new Error("fixture did not adopt");
+  const events = [opening, await f.stamp([], 2, 2, 11_000, { sever: true })];
+  let held = accepted.next;
+  let commits = 0;
+  const exactRead = (keys: ConcordKeys) => keys.nextBaseRekey.key.pk === f.keys.nextBaseRekey.key.pk ? events : [];
+  const engine = new RootRotation({
+    ...rotationReads(() => ({
+      keys: held,
+      state: foldControl([], held.material),
+      live: true,
+      pending: true,
+      predecessors: new Set([f.keys.nextBaseRekey.key.pk]),
+    })),
+    readEvidence: exactRead,
+    admittedEvidence: exactRead,
+    controlEvidence: () => undefined,
+    signer: f.reader,
+    self: f.self,
+    predecessorReadable: () => true,
+    stageSibling: () => {
+      throw new Error("policy enrichment is not a sibling");
+    },
+    commit: async (next, _initial, proof) => {
+      expect(await proof!.preflight!()).toBe(true);
+      expect(proof!.current!()).toBe(true);
+      held = next;
+      commits++;
+      return true;
+    },
+    retain: () => Promise.resolve(false),
+    removed: () => {
+      throw new Error("unexpected removal");
+    },
+    adopted: () => {},
+    onFailure: (error) => {
+      throw error;
+    },
+  });
+  try {
+    engine.latch(1, new Uint8Array(32).fill(0x44));
+    engine.notify();
+    await engine.drain();
+    expect(commits).toBe(1);
+    expect(held.material.last_sever_epoch).toBe(1);
+    expect(held.material.community_root).toBe(accepted.next.material.community_root);
+    engine.notify();
+    await engine.drain();
+    expect(commits).toBe(1);
+  } finally {
+    engine.dispose();
+    await engine.drain();
+  }
+});
+
+it("keeps a validated candidate's sever provenance through persistence and an unmarked retry", async () => {
+  const f = await fixture();
+  const marked = await f.stamp(f.high.blobs, 1, 1, 10_000, { sever: true });
+  const retry = await f.stamp(f.low.blobs, 1, 1, 11_000);
+  const stalled = {
+    getPublicKey: f.reader.getPublicKey.bind(f.reader),
+    signEvent: f.reader.signEvent.bind(f.reader),
+    nip44: {
+      encrypt: f.reader.nip44.encrypt.bind(f.reader.nip44),
+      decrypt: (author: string, ciphertext: string) =>
+        ciphertext === f.low.blobs[0].wrapped
+          ? Promise.reject(new Error("signer temporarily unavailable"))
+          : f.reader.nip44.decrypt(author, ciphertext),
+    },
+  };
+  const parked = await readRekey(f.keys, [marked, retry], () => true, f.self, stalled, []);
+  expect(parked.kind).toBe("none");
+  if (parked.kind !== "none" || !parked.retainedMaterial) throw new Error("missing candidate evidence");
+  expect(parked.retainedMaterial.last_sever_epoch).toBeUndefined();
+  const restored = deriveConcordKeys(JSON.parse(JSON.stringify(parked.retainedMaterial)), []);
+  const result = await readRekey(restored, [retry], () => true, f.self, f.reader, []);
+  if (result.kind !== "adopt") throw new Error("missing resumed winner");
+  expect(result.next.material.community_root).toBe("44".repeat(32));
+  expect(result.next.material.last_sever_epoch).toBe(1);
+});
+
 it("opens a positive owner delivery without waiting for absent chunks but never infers removal from them", async () => {
   const f = await fixture();
   const chunk = await f.stamp(f.low.blobs, 1, 2, 10_000);
@@ -77,6 +177,43 @@ it("opens a positive owner delivery without waiting for absent chunks but never 
   expect(
     (await readRekey(f.keys, [absent, anotherStamp], () => true, f.self, f.reader, [], () => true)).kind,
   ).toBe("none");
+});
+
+it("does not apply a losing rotator's sever policy, but never resurrects links retired on an accepted sibling", async () => {
+  const f = await fixture();
+  const other = new PrivateKeySigner(new Uint8Array(32).fill(8));
+  const actor = await other.getPublicKey();
+  const plaintext = await f.reader.nip44.decrypt(f.pubkey, f.high.blobs[0].wrapped);
+  const high = await f.stamp(
+    [{
+      locator: rekeyLocator(actor, f.self, ROOT_SCOPE_HEX, 1n),
+      wrapped: await other.nip44.encrypt(f.self, plaintext),
+    }],
+    1,
+    1,
+    10_000,
+    { signer: other, sever: true },
+  );
+  const low = await f.stamp(f.low.blobs, 1, 1, 10_000);
+  const read = (events: typeof high[], held?: ConcordKeys["material"]) =>
+    readRekey(f.keys, events, () => true, f.self, f.reader, [], undefined, () => true, held);
+  const first = await read([low, high]);
+  expect(first.kind).toBe("adopt");
+  if (first.kind !== "adopt") throw new Error("missing winner");
+  expect(first.next.material.community_root).toBe("44".repeat(32));
+  // Explicit zero preserves the known pre-rotation floor, without accepting the losing sever mark.
+  expect(first.next.material.last_sever_epoch).toBe(0);
+  expect(first.next.material.held_roots?.find((root) => root.key === "55".repeat(32))?.sever).toBe(true);
+  const severed = await read([high]);
+  if (severed.kind !== "adopt") throw new Error("missing higher sibling");
+  expect(severed.next.material.last_sever_epoch).toBe(1);
+  const corrected = await read([low, high], severed.next.material);
+  if (corrected.kind !== "adopt") throw new Error("missing correction");
+  expect(corrected.next.material.community_root).toBe("44".repeat(32));
+  expect(corrected.next.material.last_sever_epoch).toBe(1);
+  const refused = await readRekey(f.keys, [low, high], (rotator) => rotator === f.pubkey, f.self, f.reader, []);
+  if (refused.kind !== "adopt") throw new Error("missing authorized winner");
+  expect(refused.next.material.last_sever_epoch).toBe(0);
 });
 
 it("unions distinct owner chunks at one index without hiding contradictory recipient ciphertexts", async () => {

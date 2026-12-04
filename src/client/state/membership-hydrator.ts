@@ -45,7 +45,7 @@ export interface MembershipHydratorOptions {
   /** Committed material, lifecycle, and the authority phase predecessor reads wait for. */
   runtime: Pick<CommunityRuntime, "lifecycle" | "material" | "authorityPhase">;
   /** The membership projections hydrated here. */
-  membership: Pick<MembershipProjections, "replay" | "invalidate" | "setCoverage">;
+  membership: Pick<MembershipProjections, "replay" | "invalidate" | "setCoverage" | "applyActivityReceipt">;
   /** Opens a local envelope partition. */
   partition(name: string): Promise<ConcordEnvelopePartition>;
   /** The relays predecessor Guestbook reads dial; a changed set retries predecessors once more. */
@@ -79,6 +79,7 @@ export class MembershipHydrator {
   readonly #baseWork = new Set<Promise<void>>();
   readonly #archiveReads = new Map<string, Promise<void>>();
   readonly #attemptedArchives = new Set<string>();
+  readonly #activityWrites = new Map<string, string>();
 
   /** Emits after hydration changes what membership coverage can claim; re-publish it with {@link publishCoverage}. */
   readonly coverage$: Observable<void> = this.#coverage.asObservable();
@@ -125,6 +126,19 @@ export class MembershipHydrator {
 
   /** Reconcile changed activity; only potentially destructive changes withdraw resident evidence first. */
   activityChanged(change: EnvelopeChange): void {
+    const plane = change.partition ? parsePartition(change.partition)?.type : undefined;
+    if (change.partition && (plane === "channels" || plane === "channel")) {
+      if (change.receipt) {
+        this.#activityWrites.set(change.partition, change.receipt.id);
+        if (this.#activityWrites.size > 512) this.#activityWrites.delete(this.#activityWrites.keys().next().value!);
+        if (this.#options.membership.applyActivityReceipt(change.receipt)) return;
+        // Refusal also covers revision gaps and budget overflow on additive writes. The missing
+        // interval may contain withdrawals; an old ready bucket cannot attest the current revision.
+        this.invalidateActivity(change.partition);
+        return;
+      }
+      if (change.writeId && this.#activityWrites.get(change.partition) === change.writeId) return;
+    }
     if (
       change.type !== "removed" && change.type !== "reset" &&
       (change.type !== "updated" || change.observationOnly === true)
@@ -133,7 +147,6 @@ export class MembershipHydrator {
       for (const name of membershipActivityPartitions(this.#material)) this.invalidateActivity(name);
       return;
     }
-    const plane = change.partition ? parsePartition(change.partition)?.type : undefined;
     if (plane === "channels" || plane === "channel") {
       // A put receipt describes the whole batch, not just the first notification.
       // Source changes can withdraw evidence even when that first row was additive.
