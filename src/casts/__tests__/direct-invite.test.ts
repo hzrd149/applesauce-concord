@@ -53,9 +53,9 @@ describe("direct invite cast", () => {
     const store = new EventStore();
     try {
       const invite = castEvent(rumor, ConcordDirectInvite, store);
-      expect(invite.expiresAt).toBe(expires_at);
-      expect(invite.expired(500_000)).toBe(false);
-      expect(invite.expired(2_000_000)).toBe(true);
+      expect(invite.expiresAt).toBe(1000);
+      expect(invite.expired(1000)).toBe(false);
+      expect(invite.expired(1001)).toBe(true);
     } finally {
       store.dispose();
     }

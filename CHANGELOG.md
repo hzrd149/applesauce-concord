@@ -124,6 +124,9 @@
 
 ### Fixed
 
+- Invite previews and joins now always read bundle expiry in Unix milliseconds; Invite List entries and `expiresAt` API
+  fields remain in Unix seconds.
+
 - Resident and window envelope views preserve `beforeProtocol` paging boundaries when applying committed updates.
 
 - Fresh bundle and Direct Invite recovery, including upgraded saved memberships without retirement history,

@@ -96,9 +96,10 @@ leaving a community. `community.admin.revokeInvite(link)` does the same for a li
 
 ## Expiry
 
-The bundle's `expires_at` is in **Unix milliseconds**. Everything else is in **Unix seconds**: the `expiresAt` option
-and field, Invite List entries and the Direct Invite fields. `client.invites.create` converts for you. When reading a
-bundle yourself, use `getInviteBundleExpiry(bundle)` (returns seconds) or `isInviteBundleExpired(bundle, unixNow())`.
+The bundle's `expires_at` is always in **Unix milliseconds**, even for small values. Everything else is in **Unix
+seconds**: the `expiresAt` option and field, Invite List entries and the Direct Invite fields. `client.invites.create`
+converts for you. When reading a bundle yourself, use `getInviteBundleExpiry(bundle)` (returns seconds) or
+`isInviteBundleExpired(bundle, unixNow())`.
 
 - Joining an expired invite fails with `"invite expired"`. A preview can still be shown.
 - Nothing revokes an expired link for you: it stays on relays and in `live$`. Revoke it if you want it gone.

@@ -729,18 +729,10 @@ export function validateInviteBundle(bundle: InviteBundle | undefined): InviteBu
   return rebuilt;
 }
 
-/** Bundle `expires_at` values below this are legacy unix seconds, not milliseconds: a millisecond timestamp only
- *  drops under it for dates before March 1973. */
-const LEGACY_SECONDS_EXPIRY_LIMIT = 100_000_000_000;
-
-/**
- * A bundle's expiry in unix SECONDS, or `undefined` when it sets none. The wire field is unix milliseconds
- * (CORD-05 §1); a value below 1e11 is read as legacy unix seconds so links minted before the change keep their dates.
- */
+/** A bundle's expiry in whole Unix seconds, converted from Unix milliseconds (CORD-05 §1), or `undefined` if absent. */
 export function getInviteBundleExpiry(bundle: Pick<InviteBundle, "expires_at">): number | undefined {
   const raw = bundle.expires_at;
-  if (raw === undefined) return undefined;
-  return raw < LEGACY_SECONDS_EXPIRY_LIMIT ? raw : Math.floor(raw / 1000);
+  return raw === undefined ? undefined : Math.floor(raw / 1000);
 }
 
 /** Whether a bundle's expiry has passed as of `now` (unix seconds). Always false when it sets none. */

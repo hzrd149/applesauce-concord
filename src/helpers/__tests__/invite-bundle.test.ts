@@ -335,8 +335,8 @@ describe("validateInviteBundle cardinality and text bounds (12.3-12)", () => {
     // string is always false, silently bypassing the expiry check.
   });
 
-  it("validates a legitimate future unix-seconds expires_at unchanged", () => {
-    const futureExpiry = 4_000_000_000; // hand-derived: far future unix-seconds value
+  it("validates a future unix-milliseconds expires_at unchanged", () => {
+    const futureExpiry = 4_000_000_000_000;
     const bundle = { ...validOwnerFields, channels: [], relays: [], expires_at: futureExpiry } as InviteBundle;
     const result = validateInviteBundle(bundle);
     expect(result?.expires_at).toBe(futureExpiry);
@@ -705,15 +705,17 @@ describe("expires_at unit (CORD-05 §1: the bundle's is unix ms)", () => {
     expect(getInviteBundleExpiry(result!)).toBe(1_735_689_600);
   });
 
-  it("reads a legacy unix-seconds expires_at as seconds", () => {
-    expect(getInviteBundleExpiry({ expires_at: 1_722_400_000 })).toBe(1_722_400_000);
+  it("also converts small millisecond timestamps to whole seconds", () => {
+    expect(getInviteBundleExpiry({ expires_at: 1_722_400_999 })).toBe(1_722_400);
+    expect(getInviteBundleExpiry({ expires_at: 0 })).toBe(0);
     expect(getInviteBundleExpiry({})).toBeUndefined();
   });
 
-  it("judges expiry in seconds for both spellings", () => {
+  it("compares the millisecond expiry with a seconds clock", () => {
     expect(isInviteBundleExpired({ expires_at: 1_000_000_000_000 }, 1_000_000_001)).toBe(true);
     expect(isInviteBundleExpired({ expires_at: 1_000_000_000_000 }, 999_999_999)).toBe(false);
-    expect(isInviteBundleExpired({ expires_at: 1_000_000_000 }, 1_000_000_001)).toBe(true);
+    expect(isInviteBundleExpired({ expires_at: 1_000_000_999 }, 1_000_000)).toBe(false);
+    expect(isInviteBundleExpired({ expires_at: 1_000_000_999 }, 1_000_001)).toBe(true);
     expect(isInviteBundleExpired({}, 1_000_000_001)).toBe(false);
   });
 

@@ -1046,7 +1046,6 @@ export class ConcordClient {
     this.assertLifecycle(lifecycle); // a joinByLink() fetch may span a restart: never renew or queue a later lifecycle
     this.renewListRead();
     this.log("join requested community=%s", bundle.community_id.slice(0, 8));
-    // CORD-05 §1: the bundle's expires_at is unix ms (legacy seconds still read); compare in seconds.
     if (isInviteBundleExpired(bundle, unixNow())) throw new Error("invite expired");
 
     const material: JoinMaterial = {

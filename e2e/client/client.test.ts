@@ -1937,9 +1937,8 @@ describe("ConcordClient.joinByLink (CORD-05 §1 expires_at join-time check)", ()
     }
   });
 
-  // Links minted before the switch wrote unix seconds; those keep their dates.
-  it("still refuses a legacy unix-seconds expires_at in the past", async () => {
-    const { bundleEvent, link } = await mintExpiringInviteEvent(unixNow() - 100);
+  it("refuses an expired bundle even if reading the timestamp as seconds would allow joining", async () => {
+    const { bundleEvent, link } = await mintExpiringInviteEvent(unixNow() + 86_400);
     const joined = await joinWith(bundleEvent);
     try {
       await expect(joined.client.joinByLink(link)).rejects.toThrow(/invite expired/);

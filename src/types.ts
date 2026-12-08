@@ -460,7 +460,7 @@ export interface InviteBundle extends
   /** The community description, for the join preview (Armada writes it). */
   description?: string;
   /** Optional unix-milliseconds expiry (CORD-05 §1); past it the preview still renders but joining refuses. Read it
-   *  through `getInviteBundleExpiry`, which also accepts legacy unix-seconds values. */
+   *  through `getInviteBundleExpiry` for the equivalent in whole Unix seconds. */
   expires_at?: number;
   /** The npub that minted the link, for join attribution. */
   creator_npub?: string;
