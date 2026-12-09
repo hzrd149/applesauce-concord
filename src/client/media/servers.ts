@@ -176,12 +176,12 @@ function snapshotTargets(
     let latest: ConcordUploadTargets | undefined;
     const subscription = new Subscription();
     let refresh: Subscription | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
     const finish = (value?: ConcordUploadTargets, error?: unknown) => {
       if (done) return;
       done = true;
-      if (timer !== undefined) clearTimeout(timer);
+      if (waitTimer !== undefined) clearTimeout(waitTimer);
       subscription.unsubscribe();
       signal?.removeEventListener("abort", onAbort);
       if (error === undefined) return resolve(value ?? { servers: [], source: "none", fallback: [] });
@@ -209,7 +209,7 @@ function snapshotTargets(
     }));
     replaying = false;
     if (done) return;
-    if (!canLoad || (latest && latest.source !== "none")) return finish(latest);
-    timer = setTimeout(() => finish(latest), USER_MEDIA_SERVERS_WAIT_MS);
+    if (!canLoad || (latest && latest.source !== "none")) finish(latest);
+    else waitTimer = setTimeout(() => finish(latest), USER_MEDIA_SERVERS_WAIT_MS);
   });
 }
