@@ -3,6 +3,7 @@ import type { SessionAccess } from "../session.ts";
 import { channelHandlers } from "./channel.ts";
 import { communityHandlers } from "./community.ts";
 import { inviteHandlers } from "./invite.ts";
+import { mediaHandlers } from "./media.ts";
 import { metadataHandlers } from "./metadata.ts";
 import { nicknameHandlers } from "./nickname.ts";
 import { profileHandlers } from "./profile.ts";
@@ -17,6 +18,7 @@ export function clientHandlers(session: SessionAccess): Handlers {
     ...communityHandlers(session),
     ...channelHandlers(session),
     ...inviteHandlers(session),
+    ...mediaHandlers(session),
     ...metadataHandlers(session),
     ...nicknameHandlers(session),
     ...profileHandlers(session),

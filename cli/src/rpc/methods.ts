@@ -10,6 +10,7 @@ import type {
   DaemonStatus,
   DirectInviteDto,
   InviteDto,
+  MediaFileDto,
   MemberDto,
   MentionsDto,
   MessageDto,
@@ -137,8 +138,16 @@ export interface Methods {
     /**
      * `raw` sends the text verbatim, without resolving `@` mentions. A `replyTo` that is a thread root or a threaded
      * reply fails `BAD_REQUEST` (answer it with `thread.reply`) unless `inline` asks for an inline chat quote anyway.
+     * `files` are absolute paths the daemon reads, encrypts and uploads before sending; with files, `text` may be empty.
      */
-    params: ChannelRef & { text: string; replyTo?: string; subject?: string; raw?: boolean; inline?: boolean };
+    params: ChannelRef & {
+      text: string;
+      replyTo?: string;
+      subject?: string;
+      raw?: boolean;
+      inline?: boolean;
+      files?: string[];
+    };
     result: { id: string; mentions: MentionsDto };
   };
   /** Write results: `id` is the event this call published, `target` the message it acted on. */
@@ -164,10 +173,21 @@ export interface Methods {
   /**
    * Reply to a message anywhere in the community: the library picks its channel and whether the reply is a chat quote
    * or a thread reply. `message` is a full id, or an id prefix among each readable channel's latest 2000 messages.
+   * `files` (absolute paths) need a chat reply: a thread target fails `BAD_REQUEST`.
    */
   "message.reply": {
-    params: CommunityRef & { message: string; text: string; raw?: boolean };
+    params: CommunityRef & { message: string; text: string; raw?: boolean; files?: string[] };
     result: { id: string; channel: string; channelName?: string; thread?: string; mentions: MentionsDto };
+  };
+
+  /**
+   * Download, verify and decrypt one attachment of a message (`index`, default 0, or its `url`) and save it to
+   * `output`: an absolute file path or existing directory, by default the data directory's `media/`, named by content
+   * hash. `maxBytes` caps the download (default 32 MiB).
+   */
+  "media.get": {
+    params: ChannelRef & { message: string; index?: number; url?: string; output?: string; maxBytes?: number };
+    result: MediaFileDto;
   };
 
   "invite.create": {

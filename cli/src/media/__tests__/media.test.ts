@@ -1,0 +1,124 @@
+import { expect } from "@std/expect";
+import { decryptMedia, normalizeMediaAttachment } from "@applesauce/concord/helpers";
+import type { EventTemplate } from "applesauce-core/helpers/event";
+import { Media } from "@applesauce/concord/client";
+import type { UploadBlob } from "../blossom.ts";
+import { encryptMedia } from "../encrypt.ts";
+import { extensionFor, mimeFor } from "../mime.ts";
+import { publicMediaTransport } from "../transport.ts";
+import { createBlossomUploader, NoBlossomServersError } from "../uploader.ts";
+
+const sign = (draft: EventTemplate) =>
+  Promise.resolve({ ...draft, id: "e".repeat(64), pubkey: "f".repeat(64), sig: "0".repeat(128) });
+
+async function sha256Hex(bytes: BufferSource): Promise<string> {
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)))
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** An SDK upload stand-in: each server either stores the blob or throws. */
+function servers(behavior: Record<string, "ok" | "fail" | "wrong-hash">) {
+  const calls: { server: string; auth: unknown; type: string }[] = [];
+  const upload = (async (server: string | URL, blob: Blob, options?: { auth?: unknown }) => {
+    const origin = new URL(server).origin;
+    calls.push({ server: origin, auth: options?.auth, type: blob.type });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (behavior[origin] === "fail") throw new Error("HTTP 500");
+    const sha256 = behavior[origin] === "wrong-hash" ? "0".repeat(64) : await sha256Hex(bytes);
+    return { url: `${origin}/${sha256}`, sha256, size: bytes.byteLength, uploaded: 0 };
+  }) as unknown as UploadBlob;
+  return { calls, upload };
+}
+
+Deno.test("encryptMedia output decrypts with the library's decryptMedia", async () => {
+  const plaintext = new TextEncoder().encode("hello attachment");
+  const encrypted = await encryptMedia(plaintext);
+  expect(encrypted.ciphertext).not.toEqual(plaintext);
+  const decrypted = await decryptMedia(
+    encrypted.ciphertext,
+    normalizeMediaAttachment({
+      url: "https://blossom.example/x",
+      type: "text/plain",
+      sha256: encrypted.sha256,
+      originalSha256: encrypted.originalSha256,
+      encryption: encrypted.encryption,
+    }),
+  );
+  expect(new TextDecoder().decode(decrypted)).toBe("hello attachment");
+});
+
+Deno.test("the uploader stores only ciphertext and returns an encrypted attachment", async () => {
+  const { calls, upload } = servers({ "https://a.example": "ok" });
+  const uploader = createBlossomUploader({
+    servers: () => Promise.resolve([new URL("https://a.example")]),
+    sign,
+    upload,
+  });
+  const phases: string[] = [];
+  const file = new File([new TextEncoder().encode("secret text")], "note.txt", { type: "text/plain" });
+  const attachment = await uploader.upload(file, "c".repeat(64), { onProgress: (phase) => phases.push(phase) });
+  expect(phases).toEqual(["encrypting", "uploading"]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].type).toBe("application/octet-stream");
+  expect((calls[0].auth as { kind: number }).kind).toBe(24242);
+  expect(attachment.type).toBe("text/plain");
+  expect(attachment.encryption?.algorithm).toBe("aes-gcm");
+  expect(attachment.url).toBe(`https://a.example/${attachment.sha256}`);
+  expect(attachment.originalSha256).toBe(await sha256Hex(new TextEncoder().encode("secret text")));
+});
+
+Deno.test("the uploader falls back past failing servers and servers that store a different hash", async () => {
+  const { calls, upload } = servers({
+    "https://a.example": "fail",
+    "https://b.example": "wrong-hash",
+    "https://c.example": "ok",
+  });
+  const uploader = createBlossomUploader({
+    servers: () =>
+      Promise.resolve(["https://a.example", "https://b.example", "https://c.example"].map((u) => new URL(u))),
+    sign,
+    upload,
+  });
+  const attachment = await uploader.upload(new File(["x"], "x.bin"), "c".repeat(64));
+  expect(calls.map((c) => c.server)).toEqual(["https://a.example", "https://b.example", "https://c.example"]);
+  expect(attachment.url?.startsWith("https://c.example/")).toBe(true);
+});
+
+Deno.test("the uploader reports every server's failure, and a missing server list", async () => {
+  const { upload } = servers({ "https://a.example": "fail" });
+  const failing = createBlossomUploader({
+    servers: () => Promise.resolve([new URL("https://a.example")]),
+    sign,
+    upload,
+  });
+  await expect(failing.upload(new File(["x"], "x"), "c")).rejects.toThrow("https://a.example: HTTP 500");
+  const none = createBlossomUploader({ servers: () => Promise.resolve([]), sign, upload });
+  await expect(none.upload(new File(["x"], "x"), "c")).rejects.toBeInstanceOf(NoBlossomServersError);
+});
+
+Deno.test("the public transport allows any public HTTPS origin and refuses local and plaintext ones", async () => {
+  const allowed: string[][] = [];
+  const transport = publicMediaTransport((options) => {
+    allowed.push([...options.allowedOrigins]);
+    return Media.createFetchMediaTransport(options);
+  });
+  const signal = new AbortController().signal;
+  for (const url of ["http://blossom.example/x", "https://localhost/x", "https://10.0.0.1/x", "not a url"]) {
+    await expect(transport(url, { signal, maxBytes: 10 })).rejects.toThrow("Media download failed");
+  }
+  // A public origin builds a transport allowing exactly that origin (the fetch itself is not exercised here).
+  const fake = publicMediaTransport((options) => {
+    allowed.push([...options.allowedOrigins]);
+    return () => Promise.resolve(new Uint8Array([1]));
+  });
+  expect(await fake("https://blossom.example/abc", { signal, maxBytes: 10 })).toEqual(new Uint8Array([1]));
+  expect(allowed.at(-1)).toEqual(["https://blossom.example/"]);
+});
+
+Deno.test("mime types follow file extensions both ways", () => {
+  expect(mimeFor("photo.JPG")).toBe("image/jpeg");
+  expect(mimeFor("README")).toBe("application/octet-stream");
+  expect(extensionFor("image/jpeg")).toBe("jpg");
+  expect(extensionFor("text/plain; charset=utf-8")).toBe("txt");
+  expect(extensionFor(undefined)).toBe("bin");
+});

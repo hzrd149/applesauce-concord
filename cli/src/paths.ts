@@ -19,6 +19,8 @@ export interface Paths {
   signer: string;
   /** Per-account storage directories (`<accounts>/<pubkey>/`). */
   accounts: string;
+  /** Decrypted attachments `media get` saves by default; created with mode 0700. */
+  media: string;
 }
 
 // AF_UNIX sun_path is 108 bytes on Linux and 104 on macOS; keep headroom for the NUL terminator.
@@ -78,6 +80,7 @@ export function resolvePaths(dataDir: string = defaultDataDir()): Paths {
     config: `${dir}/config.json`,
     signer: `${dir}/signer.json`,
     accounts: `${dir}/accounts`,
+    media: `${dir}/media`,
   };
 }
 

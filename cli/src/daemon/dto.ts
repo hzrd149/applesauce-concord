@@ -5,9 +5,9 @@ import type {
   ConcordInviteLink,
 } from "@applesauce/concord/client";
 import type { Role } from "@applesauce/concord";
-import { permNames } from "@applesauce/concord/helpers";
+import { type MediaAttachment, parseImeta, permNames } from "@applesauce/concord/helpers";
 import { normalizeToPubkey } from "applesauce-core/helpers/pointers";
-import type { ChannelDto, CommunitySummary, InviteDto, MessageDto, RoleDto } from "../rpc/types.ts";
+import type { AttachmentDto, ChannelDto, CommunitySummary, InviteDto, MessageDto, RoleDto } from "../rpc/types.ts";
 import type { NameLookup } from "./directory.ts";
 import { communityStatus, current } from "./session.ts";
 
@@ -34,6 +34,32 @@ const NOSTR_LINK = /nostr:((?:npub|nprofile)1[02-9ac-hj-np-z]+)/gi;
 export function contentMentions(content: string): string[] {
   const pubkeys = [...content.matchAll(NOSTR_LINK)].map((m) => normalizeToPubkey(m[1].toLowerCase()));
   return [...new Set(pubkeys.filter((pubkey): pubkey is string => !!pubkey))];
+}
+
+/** A message's attachments, in tag order, each with the library's parsed form (which holds the decryption key). */
+export function messageAttachments(rumor: { tags: string[][] }): { dto: AttachmentDto; attachment: MediaAttachment }[] {
+  let parsed: Map<string, MediaAttachment>;
+  try {
+    parsed = parseImeta(rumor.tags);
+  } catch {
+    return [];
+  }
+  return [...parsed].map(([url, attachment], index) => ({ dto: attachmentDto(url, attachment, index), attachment }));
+}
+
+/** An attachment row, copied field by field so the decryption key and raw `imeta` tag never leave the daemon. */
+function attachmentDto(url: string, attachment: MediaAttachment, index: number): AttachmentDto {
+  const encryption = attachment.encryption;
+  return {
+    index,
+    url,
+    type: attachment.type,
+    size: attachment.size,
+    dim: attachment.dimensions,
+    alt: attachment.alt,
+    sha256: attachment.originalSha256,
+    encrypted: !!encryption && !attachment.encryptionError,
+  };
 }
 
 /**
@@ -63,7 +89,13 @@ export function messageDto(message: ConcordChannelMessage, names?: NameLookup): 
     mentions: contentMentions(message.content).map((pubkey) => ({ pubkey, name: names?.user(pubkey) })),
     roles: [...new Set(rumor.tags.filter((t) => t[0] === "role" && t[1]).map((t) => t[1]))]
       .map((id) => ({ id, name: names?.role(id) })),
+    ...withAttachments(rumor),
   };
+}
+
+function withAttachments(rumor: { tags: string[][] }): { attachments?: AttachmentDto[] } {
+  const attachments = messageAttachments(rumor).map((a) => a.dto);
+  return attachments.length ? { attachments } : {};
 }
 
 /** A role row with decoded permission names. */

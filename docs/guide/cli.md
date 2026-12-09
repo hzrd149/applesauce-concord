@@ -197,6 +197,32 @@ The daemon keeps every member's nickname and public profile indexed locally (loa
 restarts), so sending never waits on relays; `community info` shows how many profiles it knows. Read commands show
 mentions and authors by name, and `--json` messages carry `authorName`, `mentions` and `roles`.
 
+### Files and images
+
+Attach files with `--file` (repeatable); the text may then be left out. The daemon encrypts each file with a fresh key
+and uploads only the ciphertext to your Blossom servers, taken from the server list (kind 10063) your identity
+publishes. Without one, sending files fails with a hint. A file may be up to 100 MiB.
+
+```sh
+concord message send Team general "screenshot of the bug" --file ./bug.png
+concord message send Team general --file report.pdf --file data.csv
+concord reply Team 049d8fdf --file fix.patch      # chat replies only: thread replies carry no files
+```
+
+Messages with files show `[2 files: image/png, application/pdf]` in `message list`, and `message show` lists them with
+their index. In `--json` output each message carries `attachments` (index, URL, type, size, `encrypted`), never the
+decryption keys. `media get` downloads one, checks its hash, decrypts it and saves it, printing the path:
+
+```sh
+concord media get Team general 049d8fdf             # the first attachment, saved under <data dir>/media/
+concord media get Team general 049d8fdf -i 1 -o ~/Downloads/
+concord --json media get Team general 049d8fdf | jq -r .path   # then open the file
+```
+
+Files are named by their content hash, so fetching one twice reuses the same path. Downloads come from any public HTTPS
+server, never from local or private addresses; attachments sent without encryption are refused. Downloads stop at 32 MiB
+unless you pass `--max-bytes`.
+
 ## Forum threads
 
 A forum channel holds threads: titled posts with threaded replies. A thread is named by its root id, a unique id prefix

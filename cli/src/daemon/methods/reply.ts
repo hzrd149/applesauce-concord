@@ -6,6 +6,7 @@ import { pick, resolveCommunity } from "../resolve.ts";
 import { current, type SessionAccess } from "../session.ts";
 import { LOCAL_SCAN, readMessages } from "./channel.ts";
 import { writeWhenReady } from "./write-ready.ts";
+import { loadFiles, uploadProgress, withUploads } from "./uploads.ts";
 
 /** What the library says when a thread reply carries role tags; it refuses before publishing anything. */
 const THREAD_TEXT_ONLY = /support text and custom emoji only/;
@@ -40,19 +41,33 @@ export function replyHandlers(session: SessionAccess): Handlers {
       // Wait on the target's channel, not the whole community. A threaded target gets a thread reply, anything else a
       // chat reply; the library makes the final choice and rechecks before publishing either way.
       const found = await community.findMessage(id, { signal: ctx.signal }).catch(() => undefined);
+      const files = await loadFiles(params.files);
+      if (!params.text && !files) throw new CliError("BAD_REQUEST", "Pass the reply text or at least one file");
       const directory = await session.directory();
       const send = (roles: boolean) => {
         const prepared = prepareText(directory, community, params.text, { raw: params.raw, roles });
         const sent = community.reply(id, {
           text: prepared.text,
           roles: prepared.roles.length ? prepared.roles : undefined,
+          files,
+          onUploadProgress: files && uploadProgress(ctx),
           signal: ctx.signal,
         });
         return sent.then((result) => ({ ...result, mentions: prepared.mentions }));
       };
       let result;
       const attempt = () =>
-        send(true).catch((error: Error) => {
+        withUploads(() => send(true)).catch((error: Error) => {
+          if (THREAD_TEXT_ONLY.test(error.message) && files) {
+            // Thread replies carry text and emoji only; retrying without roles would still refuse the files.
+            throw new CliError(
+              "BAD_REQUEST",
+              "Files cannot be attached to a thread reply",
+              `Send them in chat quoting the message: \`concord message send <community> <channel> --reply-to ${
+                id.slice(0, 8)
+              } --inline --file …\``,
+            );
+          }
           // The target is in a thread, where Role tags are not allowed: keep role mentions as plain text.
           if (THREAD_TEXT_ONLY.test(error.message)) return send(false);
           throw error;

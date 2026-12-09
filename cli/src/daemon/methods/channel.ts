@@ -12,6 +12,7 @@ import { prepareText } from "../mentions.ts";
 import { current, type SessionAccess } from "../session.ts";
 import { whenAuthoritative } from "./community.ts";
 import { writeWhenReady } from "./write-ready.ts";
+import { loadFiles, uploadProgress, withUploads } from "./uploads.ts";
 
 /** Resolve a channel handle; throws `NOT_FOUND` when it is not listed or not readable. */
 export async function resolveChannel(
@@ -378,18 +379,24 @@ export function channelHandlers(session: SessionAccess): Handlers {
           } "…"\`, or pass --inline to quote it in chat anyway.`,
         );
       }
+      const files = await loadFiles(params.files);
+      if (!params.text && !files) throw new CliError("BAD_REQUEST", "Pass the message text or at least one file");
       const { text, roles, mentions } = prepareText(await session.directory(), community, params.text, {
         raw: params.raw,
         roles: true,
       });
-      const id = await writeWhenReady(channel, "send", ctx, () =>
-        channel.sendMessage({
-          text,
-          subject: params.subject,
-          replyTo: replyTo && { id: replyTo.id, author: replyTo.pubkey },
-          roles,
-          signal: ctx.signal,
-        }));
+      const id = await withUploads(() =>
+        writeWhenReady(channel, "send", ctx, () =>
+          channel.sendMessage({
+            text,
+            subject: params.subject,
+            replyTo: replyTo && { id: replyTo.id, author: replyTo.pubkey },
+            roles,
+            files,
+            onUploadProgress: files && uploadProgress(ctx),
+            signal: ctx.signal,
+          }))
+      );
       return { id, mentions };
     },
     "message.react": async (params, ctx) => {

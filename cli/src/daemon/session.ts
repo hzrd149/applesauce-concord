@@ -28,11 +28,17 @@ import { log } from "./main.ts";
 import { MemberDirectory } from "./directory.ts";
 import { clientHandlers } from "./methods/index.ts";
 import { loadMemberProfile } from "./methods/profile.ts";
+import { castUser } from "applesauce-common/casts/user";
+import { createBlossomUploader } from "../media/uploader.ts";
+import { publicMediaTransport } from "../media/transport.ts";
 
 type Signer = PrivateKeySigner | NostrConnectSigner;
 
 /** How long the member directory waits on relays for one member's profile. */
 const PROFILE_LOAD_WAIT = 15_000;
+
+/** How long an upload waits on relays for the user's Blossom server list. */
+const SERVER_LIST_WAIT = 10_000;
 
 /** What method handlers may use from the session. */
 export interface SessionAccess {
@@ -263,6 +269,14 @@ export class Session implements DaemonSession, SessionAccess {
       relays: config.relays?.length ? config.relays : undefined,
       extraRelays: config.extraRelays?.length ? config.extraRelays : undefined,
       historySync: config.historySync,
+      // Attachments go to the user's Blossom servers (kind 10063). Communities cannot name servers of their own yet;
+      // once they can, theirs come first.
+      uploader: createBlossomUploader({
+        servers: async () =>
+          (await castUser(pubkey, eventStore).blossomServers$.$first(SERVER_LIST_WAIT, undefined)) ?? [],
+        sign: (draft) => signer.signEvent(draft),
+      }),
+      mediaTransport: publicMediaTransport(),
       // Headless: nobody is around to answer an unlock prompt or an "unsaved changes" banner.
       autoUnlock: true,
       autoSaveCommunityList: true,

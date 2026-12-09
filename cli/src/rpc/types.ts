@@ -147,6 +147,39 @@ export interface MessageDto {
   mentions?: { pubkey: string; name?: string }[];
   /** Roles the message mentions (`role` tags). */
   roles?: { id: string; name?: string }[];
+  /** Files attached to the message (NIP-92 `imeta`), in tag order; absent when there are none. */
+  attachments?: AttachmentDto[];
+}
+
+/** A file attached to a message, without its decryption key; read it with `media.get`. */
+export interface AttachmentDto {
+  /** Position among the message's attachments, for `media.get`. */
+  index: number;
+  url: string;
+  /** MIME type of the decrypted file. */
+  type?: string;
+  /** Size in bytes of the stored (encrypted) blob. */
+  size?: number;
+  /** `<width>x<height>` for images and video. */
+  dim?: string;
+  alt?: string;
+  /** Hex SHA-256 of the decrypted file. */
+  sha256?: string;
+  /** Whether it carries usable decryption parameters; unencrypted attachments are never downloaded. */
+  encrypted: boolean;
+}
+
+/** A decrypted attachment `media.get` saved. */
+export interface MediaFileDto {
+  /** The message it is attached to. */
+  message: string;
+  index: number;
+  url: string;
+  type?: string;
+  /** Bytes written. */
+  size: number;
+  /** Absolute path of the saved file. */
+  path: string;
 }
 
 /** What a sent message mentioned. */

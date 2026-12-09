@@ -90,3 +90,61 @@ Deno.test("roleDto decodes permission names and tolerates a malformed mask", () 
   expect(roleDto(role as never).permissions).toEqual(["BAN"]);
   expect(roleDto({ ...role, permissions: "x" } as never).permissions).toEqual([]);
 });
+
+Deno.test("messageDto lists attachments in tag order without their decryption keys", () => {
+  const key = "ab".repeat(32);
+  const nonce = "cd".repeat(16);
+  const rumor = {
+    id: "a".repeat(64),
+    pubkey: "b".repeat(64),
+    content: "look\nhttps://blossom.example/1\nhttps://blossom.example/2",
+    kind: 9,
+    created_at: 1,
+    tags: [
+      [
+        "imeta",
+        "url https://blossom.example/1",
+        "m image/png",
+        "x " + "1".repeat(64),
+        "ox " + "2".repeat(64),
+        "size 1234",
+        "dim 640x480",
+        "encryption-algorithm aes-gcm",
+        `decryption-key ${key}`,
+        `decryption-nonce ${nonce}`,
+      ],
+      ["imeta", "url https://blossom.example/2", "m application/pdf"],
+    ],
+  };
+  const dto = messageDto({ rumor, content: rumor.content } as unknown as ConcordChannelMessage);
+  expect(dto.attachments).toEqual([
+    {
+      index: 0,
+      url: "https://blossom.example/1",
+      type: "image/png",
+      size: 1234,
+      dim: "640x480",
+      alt: undefined,
+      sha256: "2".repeat(64),
+      encrypted: true,
+    },
+    {
+      index: 1,
+      url: "https://blossom.example/2",
+      type: "application/pdf",
+      size: undefined,
+      dim: undefined,
+      alt: undefined,
+      sha256: undefined,
+      encrypted: false,
+    },
+  ]);
+  const json = JSON.stringify(dto);
+  expect(json).not.toContain(key);
+  expect(json).not.toContain(nonce);
+});
+
+Deno.test("messageDto has no attachments field for a message without imeta", () => {
+  const rumor = { id: "a".repeat(64), pubkey: "b".repeat(64), content: "hi", kind: 9, created_at: 1, tags: [] };
+  expect("attachments" in messageDto({ rumor, content: "hi" } as unknown as ConcordChannelMessage)).toBe(false);
+});

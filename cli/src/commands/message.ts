@@ -4,6 +4,7 @@ import { output, short, shortNpub, time } from "../output.ts";
 import { CliError } from "../rpc/errors.ts";
 import type { MentionsDto, MessageDto } from "../rpc/types.ts";
 import { normalizeToPubkey } from "applesauce-core/helpers/pointers";
+import { resolve } from "@std/path";
 
 /** A member as `@name`, or their short npub when no name is known. */
 export function who(pubkey: string, name?: string): string {
@@ -37,9 +38,23 @@ export function reportMentions(mentions: MentionsDto): void {
   }
 }
 
+/** `[2 files: image/png, application/pdf]`, or empty without attachments. */
+export function renderAttachments(m: Pick<MessageDto, "attachments">): string {
+  const list = m.attachments ?? [];
+  if (!list.length) return "";
+  const types = list.map((a) => a.type ?? "file").join(", ");
+  return `[${list.length} file${list.length === 1 ? "" : "s"}: ${types}]`;
+}
+
+/** Absolute paths for `--file` values, resolved here because the daemon runs in another directory. */
+export function filePaths(files: string[] | undefined): string[] | undefined {
+  return files?.length ? files.map((file) => resolve(file)) : undefined;
+}
+
 /** Print one message as a chat line. */
 export function renderMessage(m: MessageDto): void {
   const meta = [
+    renderAttachments(m),
     m.thread ? `in thread ${short(m.thread, 8)}` : "",
     m.replyTo && m.replyTo !== m.thread ? `↪ ${short(m.replyTo, 8)}` : "",
     m.edited ? "(edited)" : "",
@@ -53,10 +68,17 @@ export function renderMessage(m: MessageDto): void {
   );
 }
 
-/** The message body from the argument or stdin. */
-export async function textFrom(text: string | undefined, stdin: boolean | undefined): Promise<string> {
+/** The message body from the argument or stdin; empty is allowed only when `allowEmpty` (files are attached). */
+export async function textFrom(
+  text: string | undefined,
+  stdin: boolean | undefined,
+  allowEmpty = false,
+): Promise<string> {
   if (stdin) return (await new Response(Deno.stdin.readable).text()).replace(/\n$/, "");
-  if (text === undefined || text === "") throw new CliError("BAD_REQUEST", "Pass the message text or --stdin");
+  if (text === undefined || text === "") {
+    if (allowEmpty) return "";
+    throw new CliError("BAD_REQUEST", "Pass the message text or --stdin");
+  }
   return text;
 }
 
@@ -86,6 +108,14 @@ export const messageCommand = new Command()
         else if (m.replyTo) console.log(`reply to ${m.replyTo}`);
         console.log(`\n${renderContent(m)}`);
         if (m.reactions.length) console.log(`\n${m.reactions.map((r) => `${r.content}×${r.count}`).join(" ")}`);
+        if (m.attachments?.length) {
+          console.log("\nattachments (read with `concord media get`):");
+          for (const a of m.attachments) {
+            const details = [a.type, a.size !== undefined ? `${a.size} B` : "", a.dim, a.encrypted ? "" : "unencrypted"]
+              .filter(Boolean).join(", ");
+            console.log(`  ${a.index}  ${a.url}${details ? `  (${details})` : ""}${a.alt ? `  "${a.alt}"` : ""}`);
+          }
+        }
       });
     })
   )
@@ -95,8 +125,12 @@ export const messageCommand = new Command()
   .option("--subject <title:string>", "Forum post title.")
   .option("--inline", "Allow --reply-to on a thread message (quote it in chat instead of replying in the thread).")
   .option("--no-mentions", "Send the text verbatim instead of resolving @name, @npub and @hex mentions.")
+  .option("--file <path:string>", "Attach a file, encrypted and uploaded to your Blossom servers (repeatable).", {
+    collect: true,
+  })
   .action(async (options, community, channel, text) => {
-    const body = await textFrom(text, options.stdin);
+    const files = filePaths(options.file);
+    const body = await textFrom(text, options.stdin, !!files);
     await withDaemon(options, async (rpc) => {
       const sent = await rpc.call("message.send", {
         community,
@@ -106,9 +140,10 @@ export const messageCommand = new Command()
         subject: options.subject,
         raw: !options.mentions,
         inline: options.inline,
+        files,
       });
       output(options, sent, ({ id, mentions }) => {
-        console.log(`sent ${id}`);
+        console.log(`sent ${id}${files ? ` (${files.length} file${files.length === 1 ? "" : "s"})` : ""}`);
         reportMentions(mentions);
       });
     });
