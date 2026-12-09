@@ -258,9 +258,16 @@ export class ControlAdministration {
   async setMediaServers(servers: readonly string[] | null, options?: ConcordWriteOptions): Promise<void> {
     const patch = mediaServersPatch(servers);
     const current = this.editions.state().metadata as Record<string, unknown> | undefined;
-    // Clearing a list that is not there publishes nothing.
-    if (patch[COMMUNITY_MEDIA_SERVERS_FIELD as keyof CommunityMetadata] === undefined) {
-      if (current?.[COMMUNITY_MEDIA_SERVERS_FIELD] === undefined) return WriteOperation.from(options).check();
+    // Clearing a list that is not there publishes nothing, after the same permission check a publish would make.
+    if (
+      patch[COMMUNITY_MEDIA_SERVERS_FIELD as keyof CommunityMetadata] === undefined &&
+      current?.[COMMUNITY_MEDIA_SERVERS_FIELD] === undefined
+    ) {
+      WriteOperation.from(options).check();
+      if (!this.editions.canDo(PERM.MANAGE_METADATA)) {
+        throw new Error("missing current permission or verified authority");
+      }
+      return;
     }
     await this.editMetadata(patch, options);
   }

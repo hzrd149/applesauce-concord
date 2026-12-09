@@ -8,6 +8,10 @@
   `community.mediaServers$` (entries that are not http(s) URLs, carry credentials, or come after the first 8 valid ones
   are ignored) and write them with `community.admin.setMediaServers` or `mediaServersPatch`.
 
+- `ConcordUploader.upload(file, communityId, options)` now always receives `options`, with the required
+  `options.targets` saying which servers to upload to; implementations must use it, and code that calls an uploader
+  directly must pass `{ targets: await community.resolveUploadTargets() }`.
+
 - Call `channel.unreadMessages$()` and `community.unreadMentions$()` instead of subscribing to the properties directly;
   each returns the newest 100 unread rows by default and accepts `{ limit }` independently of badge counts.
 

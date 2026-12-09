@@ -358,16 +358,19 @@ The library decides where each upload goes and passes it as `options.targets`:
 - otherwise the uploading user's Blossom server list (kind 10063), read through the event store.
 
 ```ts
-const { servers, source } = options.targets;
-// source: "community" | "user" | "none"
-for (const server of servers) {
-  try {
-    return await uploadTo(server, ciphertext);
-  } catch {
-    // try the next one
+import type { Media } from "@applesauce/concord/client";
+
+async function uploadToTargets(ciphertext: Blob, options: Media.ConcordUploadOptions) {
+  const { servers, source } = options.targets; // source: "community" | "user" | "none"
+  for (const server of servers) {
+    try {
+      return await uploadTo(server, ciphertext); // your Blossom upload
+    } catch {
+      // try the next one
+    }
   }
+  throw new Error(source === "none" ? "no media server configured" : "no media server accepted the upload");
 }
-throw new Error("no media server accepted the upload");
 ```
 
 When every community server refuses, fail and let the user retry: the admin chose where community media lives. The

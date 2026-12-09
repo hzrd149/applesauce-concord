@@ -2,9 +2,16 @@ import { describe, it } from "@std/testing/bdd";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 import { EventStore } from "applesauce-core";
+import type { NostrEvent } from "applesauce-core/helpers/event";
 import { PrivateKeySigner } from "applesauce-signers";
-import { BehaviorSubject, concat, NEVER, of, Subject } from "rxjs";
-import { snapshotUploadTargets, uploadTargets$, USER_MEDIA_SERVERS_WAIT_MS } from "@/client/media/servers.ts";
+import { BehaviorSubject, Observable, of, Subject } from "rxjs";
+import {
+  snapshotUploadTargets,
+  uploadTargets$,
+  USER_LIST_BACKGROUND_LOAD_MS,
+  USER_LIST_MISS_TTL_MS,
+  USER_MEDIA_SERVERS_WAIT_MS,
+} from "@/client/media/servers.ts";
 import type { ConcordUploadTargets } from "@/helpers/media-servers.ts";
 
 async function serverList(signer: PrivateKeySigner, servers: string[], created_at: number) {
@@ -16,31 +23,43 @@ async function serverList(signer: PrivateKeySigner, servers: string[], created_a
   });
 }
 
-/** A store whose loader never answers, so lists only arrive when a test adds them; records each requested kind. */
+/** A store whose loader never answers, so lists only arrive when a test adds them; counts requests and cancellations. */
 function loadingStore() {
   const store = new EventStore();
-  const requested: number[] = [];
+  const loads = { requested: [] as number[], active: 0, activeLists: 0, cancelled: 0 };
   store.eventLoader = (pointer) => {
-    requested.push((pointer as { kind: number }).kind);
-    return NEVER;
+    const kind = (pointer as { kind: number }).kind;
+    loads.requested.push(kind);
+    return new Observable<NostrEvent>(() => {
+      loads.active++;
+      if (kind === 10063) loads.activeLists++;
+      return () => {
+        loads.active--;
+        if (kind === 10063) loads.activeLists--;
+        loads.cancelled++;
+      };
+    });
   };
-  return { store, requested };
+  return { store, loads };
 }
 
-const PUBKEY = "ab".repeat(32);
-const user: ConcordUploadTargets = { servers: ["https://u.test/"], source: "user", fallback: [] };
-const none: ConcordUploadTargets = { servers: [], source: "none", fallback: [] };
+async function user() {
+  const signer = new PrivateKeySigner();
+  return { signer, pubkey: await signer.getPublicKey() };
+}
+
+const NONE: ConcordUploadTargets = { servers: [], source: "none", fallback: [] };
+const USER: ConcordUploadTargets = { servers: ["https://u.test/"], source: "user", fallback: [] };
 
 describe("uploadTargets$", () => {
   it("follows the community list and the user's kind 10063 list as each changes", async () => {
-    const signer = new PrivateKeySigner();
-    const pubkey = await signer.getPublicKey();
+    const { signer, pubkey } = await user();
     const store = new EventStore();
     const community = new BehaviorSubject<string[]>([]);
     const seen: ConcordUploadTargets[] = [];
     const sub = uploadTargets$(community, store, pubkey).subscribe((value) => seen.push(value));
 
-    expect(seen.at(-1)).toEqual(none);
+    expect(seen.at(-1)).toEqual(NONE);
     store.add(await serverList(signer, ["https://u1.test", "http://u2.onion"], 1));
     expect(seen.at(-1)).toEqual({ servers: ["https://u1.test/", "http://u2.onion/"], source: "user", fallback: [] });
     community.next(["https://c.test/", "http://u2.onion/"]);
@@ -60,72 +79,123 @@ describe("uploadTargets$", () => {
   });
 
   it("never asks the loader for the user's list while the community sets servers", () => {
-    const { store, requested } = loadingStore();
-    const sub = uploadTargets$(of(["https://c.test/"]), store, PUBKEY).subscribe();
-    expect(requested).toEqual([]);
+    const { store, loads } = loadingStore();
+    const sub = uploadTargets$(of(["https://c.test/"]), store, "ab".repeat(32)).subscribe();
+    expect(loads.requested).toEqual([]);
     sub.unsubscribe();
     store.dispose();
   });
 });
 
 describe("snapshotUploadTargets", () => {
-  it("resolves at once when servers are known", async () => {
-    const { store } = loadingStore();
-    expect(await snapshotUploadTargets(new BehaviorSubject(user), { eventStore: store, pubkey: PUBKEY })).toEqual(user);
+  it("resolves at once from community servers, taking fallback only from a cached list", async () => {
+    const { signer, pubkey } = await user();
+    const { store, loads } = loadingStore();
+    expect(await snapshotUploadTargets(of(["https://c.test/"]), { eventStore: store, pubkey })).toEqual({
+      servers: ["https://c.test/"],
+      source: "community",
+      fallback: [],
+    });
+    store.add(await serverList(signer, ["https://u.test"], 1));
+    expect((await snapshotUploadTargets(of(["https://c.test/"]), { eventStore: store, pubkey })).fallback).toEqual([
+      "https://u.test/",
+    ]);
+    expect(loads.requested).not.toContain(10063);
     store.dispose();
   });
 
-  it("does not wait when the store cannot load", async () => {
+  it("resolves at once from a cached user list, or with none when the store cannot load", async () => {
+    const { signer, pubkey } = await user();
     const store = new EventStore();
-    expect(await snapshotUploadTargets(new BehaviorSubject(none), { eventStore: store, pubkey: PUBKEY })).toEqual(none);
+    expect(await snapshotUploadTargets(of([]), { eventStore: store, pubkey })).toEqual(NONE);
+    store.add(await serverList(signer, ["https://u.test"], 1));
+    expect(await snapshotUploadTargets(of([]), { eventStore: store, pubkey })).toEqual(USER);
     store.dispose();
   });
 
-  it("settles on the last synchronously replayed value, not the placeholder before a cached list", async () => {
-    const { store } = loadingStore();
-    const withFallback = { servers: ["https://c.test/"], source: "community" as const, fallback: ["https://u.test/"] };
-    const placeholder = { ...withFallback, fallback: [] };
-    const options = { eventStore: store, pubkey: PUBKEY };
-    expect(await snapshotUploadTargets(of(none, user), options)).toEqual(user);
-    expect(await snapshotUploadTargets(concat(of(placeholder, withFallback), NEVER), options)).toEqual(withFallback);
-    store.dispose();
-  });
-
-  it("waits for a loading list, stops at the bound, and does not wait again for a missed list", async () => {
+  it("waits for a loading list", async () => {
     using time = new FakeTime();
+    const { signer, pubkey } = await user();
     const { store } = loadingStore();
-    const options = { eventStore: store, pubkey: PUBKEY };
-    const source = new BehaviorSubject(none);
-    const arriving = snapshotUploadTargets(source, options);
+    const arriving = snapshotUploadTargets(of([]), { eventStore: store, pubkey });
     await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS - 1);
-    source.next(user);
-    expect(await arriving).toEqual(user);
+    store.add(await serverList(signer, ["https://u.test"], 1));
+    expect(await arriving).toEqual(USER);
+    store.dispose();
+  });
 
-    const missing = snapshotUploadTargets(new BehaviorSubject(none), options);
+  it("after a miss keeps loading in the background, stops waiting, and uses a list that arrives late", async () => {
+    using time = new FakeTime();
+    const { signer, pubkey } = await user();
+    const { store, loads } = loadingStore();
+    const options = { eventStore: store, pubkey };
+
+    const missing = snapshotUploadTargets(of([]), options);
     await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
-    expect(await missing).toEqual(none);
+    expect(await missing).toEqual(NONE);
+    // The upload was answered, but the list's load is still running.
+    expect(loads.activeLists).toBeGreaterThan(0);
+    const requests = loads.requested.length;
+    const cancelled = loads.cancelled;
 
-    // The miss is remembered for this store and user: the next upload resolves without a timer.
+    // Later uploads do not wait, and neither start nor cancel loader requests.
     let settled = false;
-    const next = snapshotUploadTargets(new BehaviorSubject(none), options).then((value) => (settled = true, value));
+    const next = snapshotUploadTargets(of([]), options).then((value) => (settled = true, value));
     await time.tickAsync(0);
     expect(settled).toBe(true);
-    expect(await next).toEqual(none);
-    // A list that turns up later is still used.
-    expect(await snapshotUploadTargets(new BehaviorSubject(user), options)).toEqual(user);
+    expect(await next).toEqual(NONE);
+    expect(loads.requested.length).toBe(requests);
+    expect(loads.cancelled).toBe(cancelled);
+
+    // A slow relay answers within the background window: the list is in the store and used from then on.
+    store.add(await serverList(signer, ["https://u.test"], 1));
+    expect(await snapshotUploadTargets(of([]), options)).toEqual(USER);
+    store.dispose();
+  });
+
+  it("ends the background load after its bound and waits again once the miss expires", async () => {
+    using time = new FakeTime();
+    const { pubkey } = await user();
+    const { store, loads } = loadingStore();
+    const options = { eventStore: store, pubkey };
+
+    const missing = snapshotUploadTargets(of([]), options);
+    await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
+    await missing;
+    expect(loads.activeLists).toBeGreaterThan(0);
+    // The background load ends at its bound; the store then releases the idle model after its own keep-warm period.
+    await time.tickAsync(USER_LIST_BACKGROUND_LOAD_MS + store.modelKeepWarm);
+    expect(loads.activeLists).toBe(0);
+
+    await time.tickAsync(USER_LIST_MISS_TTL_MS);
+    let settled = false;
+    const again = snapshotUploadTargets(of([]), options).then(() => settled = true);
+    await time.tickAsync(0);
+    expect(settled).toBe(false); // the miss expired: this upload waits for the list again
+    await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
+    await again;
+    await time.tickAsync(USER_LIST_BACKGROUND_LOAD_MS);
     store.dispose();
   });
 
   it("rejects with the abort reason, ending the subscription and the timer", async () => {
-    const { store } = loadingStore();
+    const { pubkey } = await user();
+    const { store, loads } = loadingStore();
     const controller = new AbortController();
-    const source = new Subject<ConcordUploadTargets>();
-    const options = { eventStore: store, pubkey: PUBKEY, signal: controller.signal };
-    const pending = snapshotUploadTargets(source, options);
+    const community = new Subject<string[]>();
+    const options = { eventStore: store, pubkey, signal: controller.signal };
+    const pending = snapshotUploadTargets(community, options);
     controller.abort(new Error("stop"));
     await expect(pending).rejects.toThrow("stop");
-    expect(source.observed).toBe(false);
-    await expect(snapshotUploadTargets(NEVER, options)).rejects.toThrow("stop");
+    expect(community.observed).toBe(false);
+    await expect(snapshotUploadTargets(of([]), options)).rejects.toThrow("stop");
+
+    const waiting = new AbortController();
+    const loading = snapshotUploadTargets(of([]), { eventStore: store, pubkey, signal: waiting.signal });
+    expect(loads.activeLists).toBeGreaterThan(0);
+    waiting.abort(new Error("later"));
+    // The 5 s timer is cleared (the op sanitizer would flag it otherwise); the store's idle model ends on dispose.
+    await expect(loading).rejects.toThrow("later");
     store.dispose();
   });
 });

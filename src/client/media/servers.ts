@@ -3,15 +3,45 @@
 import { castUser } from "applesauce-common/casts";
 import { BLOSSOM_SERVER_LIST_KIND, getBlossomServersFromList } from "applesauce-common/helpers/blossom";
 import type { EventStore } from "applesauce-core";
-import { combineLatest, distinctUntilChanged, filter, map, merge, Observable, of, Subscription, switchMap } from "rxjs";
+import {
+  combineLatest,
+  distinctUntilChanged,
+  filter,
+  map,
+  merge,
+  Observable,
+  of,
+  Subscription,
+  switchMap,
+  takeUntil,
+} from "rxjs";
 import { chooseUploadTargets, type ConcordUploadTargets, sameUploadTargets } from "../../helpers/media-servers.ts";
 
 /** How long an upload waits for the user's server list when the community sets none and the list is still loading. */
 export const USER_MEDIA_SERVERS_WAIT_MS = 5_000;
+/** How long a missed user list stops later uploads from waiting for it again. */
+export const USER_LIST_MISS_TTL_MS: number = 10 * 60_000;
+/** How long a missed list keeps loading in the background, so a slow relay's answer still lands in the store. */
+export const USER_LIST_BACKGROUND_LOAD_MS = 60_000;
 
-/** Users whose list a wait already missed, per store: later uploads this session stop waiting for it. A list that
- *  arrives later is still used, since every resolution reads the store first. */
-const missedUserLists = new WeakMap<EventStore, Set<string>>();
+/** Users whose list a wait missed, per store, with when the miss expires. While it holds, uploads read only the store
+ *  (no wait, no loader request); a list that arrives meanwhile is still used. */
+const missedUserLists = new WeakMap<EventStore, Map<string, number>>();
+
+function isMissed(eventStore: EventStore, pubkey: string): boolean {
+  const users = missedUserLists.get(eventStore);
+  const until = users?.get(pubkey);
+  if (until === undefined) return false;
+  if (Date.now() < until) return true;
+  users!.delete(pubkey);
+  return false;
+}
+
+function recordMiss(eventStore: EventStore, pubkey: string): void {
+  let users = missedUserLists.get(eventStore);
+  if (!users) missedUserLists.set(eventStore, users = new Map());
+  users.set(pubkey, Date.now() + USER_LIST_MISS_TTL_MS);
+}
 
 /**
  * The user's own media servers from their newest kind 10063 list, through the store's loader when it has one.
@@ -51,18 +81,21 @@ export function cachedUserMediaServers$(eventStore: EventStore, pubkey: string):
 
 /**
  * The live targets for one community. While the community sets servers the user's list is only read from the store
- * (for `fallback`); otherwise it is loaded through the store's loader while observed.
+ * (for `fallback`); otherwise it is loaded through the store's loader while observed, unless `loadUser` is false.
  */
 export function uploadTargets$(
   community$: Observable<string[]>,
   eventStore: EventStore,
   pubkey: string,
+  loadUser = true,
 ): Observable<ConcordUploadTargets> {
   return community$.pipe(
     switchMap((community) =>
       combineLatest([
         of(community),
-        community.length > 0 ? cachedUserMediaServers$(eventStore, pubkey) : userMediaServers$(eventStore, pubkey),
+        community.length > 0 || !loadUser
+          ? cachedUserMediaServers$(eventStore, pubkey)
+          : userMediaServers$(eventStore, pubkey),
       ])
     ),
     map(([community, user]) => chooseUploadTargets(community, user)),
@@ -78,35 +111,51 @@ export interface SnapshotUploadTargetsOptions {
   pubkey: string;
   /** Abandons the wait with the signal's reason, ending the list subscription and the timer. */
   signal?: AbortSignal;
+  /** Ends any background load of a missed list, e.g. when the community is disposed. */
+  until?: Observable<unknown>;
 }
 
 /**
- * Snapshot the targets one upload should use. Resolves at once when the community sets servers, when the user's list
- * is already in the store, when the store cannot load, or when an earlier wait this session already missed the list.
- * Otherwise waits up to {@link USER_MEDIA_SERVERS_WAIT_MS} for the list, then resolves with whatever is known
- * (possibly `source: "none"`), so a missing list never hangs an upload.
+ * Snapshot the targets one upload should use from the community's normalized servers. Resolves at once when the
+ * community sets servers, when the user's list is already in the store, or when the store cannot load. Otherwise waits
+ * up to {@link USER_MEDIA_SERVERS_WAIT_MS} for the list, then resolves with whatever is known (possibly
+ * `source: "none"`), so a missing list never hangs an upload. After such a miss the list keeps loading in the
+ * background for {@link USER_LIST_BACKGROUND_LOAD_MS}, and for {@link USER_LIST_MISS_TTL_MS} later uploads read only
+ * the store instead of waiting (or starting and cancelling loader requests) again.
  */
 export function snapshotUploadTargets(
-  source: Observable<ConcordUploadTargets>,
+  community$: Observable<string[]>,
   options: SnapshotUploadTargetsOptions,
 ): Promise<ConcordUploadTargets> {
   const { signal, eventStore, pubkey } = options;
   if (signal?.aborted) return Promise.reject(signal.reason);
-  const missed = missedUserLists.get(eventStore)?.has(pubkey) ?? false;
-  const canWait = eventStore.eventLoader !== undefined && !missed;
+  const canWait = eventStore.eventLoader !== undefined && !isMissed(eventStore, pubkey);
+  let source = uploadTargets$(community$, eventStore, pubkey, canWait);
+  if (options.until) source = source.pipe(takeUntil(options.until));
   return new Promise<ConcordUploadTargets>((resolve, reject) => {
     let latest: ConcordUploadTargets | undefined;
     const subscription = new Subscription();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
+    let detached = false;
+    const stop = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      detached = false;
+      subscription.unsubscribe();
+    };
+    const settle = (value?: ConcordUploadTargets) => {
+      done = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(value ?? { servers: [], source: "none", fallback: [] });
+    };
     const finish = (value?: ConcordUploadTargets, error?: unknown) => {
       if (done) return;
+      stop();
+      if (error === undefined) return settle(value);
       done = true;
-      if (timer !== undefined) clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
-      subscription.unsubscribe();
-      if (error !== undefined) reject(error);
-      else resolve(value ?? { servers: [], source: "none", fallback: [] });
+      reject(error);
     };
     const onAbort = () => finish(undefined, signal!.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -116,21 +165,26 @@ export function snapshotUploadTargets(
     subscription.add(source.subscribe({
       next: (value) => {
         latest = value;
-        if (!replaying && value.source !== "none") finish(value);
+        if (detached) {
+          // The missed list arrived after all: it is in the store now, so the miss no longer applies.
+          if (value.source !== "none") {
+            missedUserLists.get(eventStore)?.delete(pubkey);
+            stop();
+          }
+        } else if (!replaying && value.source !== "none") finish(value);
       },
-      error: (error) => finish(undefined, error),
-      complete: () => finish(latest),
+      error: (error) => (detached ? stop() : finish(undefined, error)),
+      complete: () => (detached ? stop() : finish(latest)),
     }));
     replaying = false;
     if (done) return;
-    if ((latest && latest.source !== "none") || !canWait) finish(latest);
-    else {
-      timer = setTimeout(() => {
-        let users = missedUserLists.get(eventStore);
-        if (!users) missedUserLists.set(eventStore, users = new Set());
-        users.add(pubkey);
-        finish(latest);
-      }, USER_MEDIA_SERVERS_WAIT_MS);
-    }
+    if ((latest && latest.source !== "none") || !canWait) return finish(latest);
+    timer = setTimeout(() => {
+      // Missed: answer the upload now, but keep the load running detached so a late list still lands in the store.
+      recordMiss(eventStore, pubkey);
+      detached = true;
+      settle(latest);
+      timer = setTimeout(stop, USER_LIST_BACKGROUND_LOAD_MS);
+    }, USER_MEDIA_SERVERS_WAIT_MS);
   });
 }

@@ -257,9 +257,10 @@ mentions and authors by name, and `--json` messages carry `authorName`, `mention
 ### Files and images
 
 Attach files with `--file` (repeatable); the text may then be left out. The daemon encrypts each file with a fresh key
-and uploads only the ciphertext to your Blossom servers, taken from the server list (kind 10063) your identity
-publishes. Without one, sending files fails with a hint. A file may be just under 32 MiB, the most other clients
-download by default.
+and uploads only the ciphertext to the community's media servers when it sets any, otherwise to the Blossom server list
+(kind 10063) your identity publishes. There are no built-in defaults: with neither list, sending files fails with a
+hint, and if every community server refuses, the send fails rather than using your own servers. A file may be just under
+32 MiB, the most other clients download by default.
 
 ```sh
 concord message send Team general "screenshot of the bug" --file ./bug.png

@@ -49,8 +49,8 @@ export async function withUploads<T>(send: () => Promise<T>): Promise<T> {
       throw new CliError(
         "BAD_REQUEST",
         "No Blossom server to upload the files to",
-        "Publish a Blossom server list (kind 10063) for this identity, for example from a Nostr client's media " +
-          "settings.",
+        "Ask an admin to set the community's media servers, or publish a Blossom server list (kind 10063) for this " +
+          "identity, for example from a Nostr client's media settings.",
       );
     }
     throw error;

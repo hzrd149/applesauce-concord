@@ -94,6 +94,8 @@ describe("admin.setMediaServers", () => {
   it("requires MANAGE_METADATA", async () => {
     const f = await harness({ asOwner: false });
     await expect(f.admin.setMediaServers(["https://a.test"])).rejects.toThrow("missing current permission");
+    // The no-op clear still refuses a member without the permission.
+    await expect(f.admin.setMediaServers(null)).rejects.toThrow("missing current permission");
     expect(f.published).toEqual([]);
   });
 });
