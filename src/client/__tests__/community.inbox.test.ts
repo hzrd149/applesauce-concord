@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { finalizeEvent, type NostrEvent, verifyWrappedEvent } from "applesauce-core/helpers/event";
 import { generateSecretKey, getPublicKey } from "applesauce-core/helpers/keys";
+import { mergeRelaySets } from "applesauce-core/helpers/relays";
 import { PrivateKeySigner } from "applesauce-signers";
 import { concat, from, NEVER, of, throwError } from "rxjs";
 import { FakeTime } from "@std/testing/time";
@@ -73,7 +74,7 @@ async function lookup(
       request: (relays, filters) => {
         requested = true;
         requestStarted.resolve();
-        expect(relays).toEqual([...new Set([...transport, ...STOCK_RELAYS])]);
+        expect(relays).toEqual(mergeRelaySets(transport, STOCK_RELAYS));
         expect(filters).toEqual([
           { kinds: [10050], authors: [member], limit: 1 },
           { kinds: [10002], authors: [member], limit: 1 },
