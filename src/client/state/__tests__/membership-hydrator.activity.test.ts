@@ -48,6 +48,7 @@ it("keeps public members stable for additive activity and observations, but imme
     epoch$: of(0),
     material$: of(material),
     transport: () => [],
+    communityRelays: () => [],
     pool: {} as RelayPool, // Only members$ is subscribed; no relay machinery is used.
     phase$: of("live"),
     error$: of(null),
@@ -202,6 +203,7 @@ for (const additive of ["insertion", "observation"] as const) {
           epoch$: of(0),
           material$: of(material),
           transport: () => [],
+          communityRelays: () => [],
           pool: {} as RelayPool,
           phase$: of("live"),
           error$: of(null),

@@ -575,10 +575,17 @@ export class ConcordCommunity {
    * Empty before metadata and keys spawn engines; entries disappear on deletion, removal or key drop.
    * Completes on community disposal. */
   readonly privateChannelStatus$: Observable<ReadonlyMap<string, ConcordPrivateChannelStatus>>;
-  /** The relays this community currently dials: its protocol relays (or the client defaults)
-   *  merged with `extraRelays` and session-local migration overlap; never written into content. */
+  /** The relays this community currently dials: {@link communityRelays$} merged with `extraRelays` and the previous
+   *  relays a relay change keeps reading for the rest of the session; never written into content. URLs are
+   *  normalized (`wss://relay.example/`). */
   get relays$(): Observable<string[]> {
     return this.projections.relays$;
+  }
+  /** The community's own relays: the set its membership snapshot holds and new invite bundles carry, adopted from
+   *  verified metadata, else the invite's relays, else the client defaults it was joined or created with. Excludes
+   *  `extraRelays` and session-only migration relays; URLs are normalized (`wss://relay.example/`). */
+  get communityRelays$(): Observable<string[]> {
+    return this.projections.communityRelays$;
   }
 
   /** Every action that requires authority — metadata, channels, roles, members,
@@ -1079,6 +1086,7 @@ export class ConcordCommunity {
         epoch$: this.epoch$,
         material$: this.material$,
         transport: () => this.transport(),
+        communityRelays: () => this.relays(),
         pool: this.pool,
         phase$: this.phase$,
         error$: this.error$,
@@ -3447,7 +3455,11 @@ export class ConcordCommunity {
   /** The community's protocol relay set — its own relays, or the client defaults when it
    *  names none. This is the only relay set ever written into published content. */
   private relays(): string[] {
-    return this.material.relays.length ? this.material.relays : this.defaultRelays;
+    // Normalized on read too, so a snapshot saved before intake normalization reads in the same form. A set with no
+    // parseable URL stays verbatim, so its publications fail at the relays rather than silently targeting nothing.
+    const relays = this.material.relays.length ? this.material.relays : this.defaultRelays;
+    const normalized = mergeRelaySets(relays);
+    return normalized.length ? normalized : relays;
   }
 
   /** The merged transport target for this community: {@link relays}'s protocol

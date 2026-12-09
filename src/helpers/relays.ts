@@ -1,6 +1,7 @@
 import { errorMessage } from "../logger.ts";
 import type { Debugger } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
+import { normalizeRelayUrl } from "applesauce-core/helpers/relays";
 import { catchError, distinctUntilChanged, isObservable, type Observable, of, startWith } from "rxjs";
 
 import { logger } from "../logger.ts";
@@ -22,19 +23,27 @@ const log = logger.extend("extra-relays");
 export type ExtraRelaysOption = string[] | Observable<string[]>;
 
 /** Content equality for relay-URL arrays, comparing deduplicated membership
- *  (order- and multiplicity-insensitive). Mirrors the `sameSet` comparator
- *  convention used elsewhere in concord's client layer (see
- *  `packages/concord/src/client/community.ts`), so an array rebuilt with the
- *  same members in a different order/instance — or with duplicate entries —
- *  does not read as a change, while a genuine membership difference is never
- *  masked by a duplicate on either side. */
+ *  (order- and multiplicity-insensitive) after applesauce's relay URL
+ *  normalization, so `wss://relay.example` and `wss://relay.example/` name the
+ *  same relay. An entry that does not parse as a relay URL compares verbatim.
+ *  An array rebuilt with the same members in a different order/instance — or
+ *  with duplicate entries — does not read as a change, while a genuine
+ *  membership difference is never masked by a duplicate on either side. */
 export function sameRelaySet(a: string[], b: string[]): boolean {
   if (a === b) return true;
-  const setA = new Set(a);
-  const setB = new Set(b);
+  const setA = new Set(a.map(relayKey));
+  const setB = new Set(b.map(relayKey));
   if (setA.size !== setB.size) return false;
   for (const value of setB) if (!setA.has(value)) return false;
   return true;
+}
+
+function relayKey(url: string): string {
+  try {
+    return normalizeRelayUrl(url);
+  } catch {
+    return url;
+  }
 }
 
 /**

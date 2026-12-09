@@ -33,6 +33,11 @@ describe("sameRelaySet", () => {
   it("is true for the same deduplicated membership even when one side repeats a member", () => {
     expect(sameRelaySet(["x", "x"], ["x"])).toBe(true);
   });
+
+  it("treats spellings of one relay URL as the same member", () => {
+    expect(sameRelaySet(["ws://localhost:10547"], ["ws://LOCALHOST:10547/"])).toBe(true);
+    expect(sameRelaySet(["wss://a.example.com"], [RELAY_A, "wss://a.example.com"])).toBe(true);
+  });
 });
 
 describe("toRelaysObservable", () => {

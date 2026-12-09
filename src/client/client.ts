@@ -43,6 +43,7 @@ import { castUser, type User } from "applesauce-core/casts";
 import { isEvent, type NostrEvent } from "applesauce-core/helpers/event";
 import { verifyWrappedEvent } from "../helpers/crypto-provider.ts";
 import type { EncryptedContentCache } from "applesauce-core/helpers/encrypted-content-cache";
+import { mergeRelaySets } from "applesauce-core/helpers/relays";
 import { unixNow } from "applesauce-core/helpers/time";
 import { type RelayAuthHandler, RelayPool } from "applesauce-relay";
 import { createEventLoaderForStore, type UnifiedEventLoader } from "applesauce-loaders/loaders";
@@ -817,13 +818,11 @@ export class ConcordClient {
       // whose premise is that community content is end-to-end encrypted. The
       // community id is traced below once `createCommunity` resolves, and that is
       // the stable handle to correlate on.
-      this.log("creating community relays=%d", (relays.length ? relays : this.environment.defaultRelays).length);
-      const genesis = await createCommunity({
-        ownerPubkey: this.pubkey,
-        name,
-        description,
-        relays: relays.length ? relays : this.environment.defaultRelays,
-      });
+      // Normalized like every held community relay set; a list with no parseable URL stays verbatim and fails to publish.
+      const normalized = mergeRelaySets(relays);
+      const own = normalized.length ? normalized : relays.length ? relays : this.environment.defaultRelays;
+      this.log("creating community relays=%d", own.length);
+      const genesis = await createCommunity({ ownerPubkey: this.pubkey, name, description, relays: own });
       this.assertLifecycle(lifecycle);
       let record: PendingCreation;
       try {
@@ -963,7 +962,7 @@ export class ConcordClient {
     // app's own configured relays below. Filtering down to nothing falls through
     // to `this.environment.defaultRelays`, exactly like an absent bootstrap set.
     const safeBootstrapRelays = filterRelays(parsed.bootstrapRelays, this.environment.networkPolicy);
-    const relays = safeBootstrapRelays.length ? safeBootstrapRelays : this.environment.defaultRelays;
+    const relays = safeBootstrapRelays.length ? mergeRelaySets(safeBootstrapRelays) : this.environment.defaultRelays;
     // D-05 (second leak surface in this file, mirroring plan 04's createInvite protocol/
     // transport split): `relays` above stays the unmerged bootstrap-or-default selection and
     // flows on, UNCHANGED, into `joinFromBundle` below — it becomes the joined community's
@@ -1062,8 +1061,9 @@ export class ConcordClient {
       root_epoch: bundle.root_epoch,
       channels: bundle.channels ?? [],
       // The bundle's relays are untrusted, so the network policy applies; fallbacks are trusted app relays or
-      // already-filtered bootstrap relays, never gated. Copy either branch so communities share no mutable array.
-      relays: bundleRelays.length ? bundleRelays : [...fallbackRelays],
+      // already-filtered bootstrap relays, never gated, and already normalized. Normalize the bundle's like every held
+      // community relay set. Copy either branch so communities share no mutable array.
+      relays: bundleRelays.length ? mergeRelaySets(bundleRelays) : [...fallbackRelays],
       name: bundle.name,
       // Canonicalize to [] (invite bundles omit held_roots) so this join material
       // is byte-identical to what the engine's `buildChain` settles on — otherwise

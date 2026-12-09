@@ -1869,7 +1869,7 @@ describe("ConcordClient.joinByLink (INVITE-01 collapse-then-tombstone, D-01/D-02
       // JoinMaterial.relays via joinFromBundle's fallback branch.
       const community = await client.joinByLink(link);
       expect(community.communityId).toBe(cid);
-      expect(community.material.relays).toEqual(["wss://joiner-default.example.com"]);
+      expect(community.material.relays).toEqual(["wss://joiner-default.example.com/"]);
       expect(community.material.relays.some((r) => r.includes("evil"))).toBe(false);
       expect(community.material.relays.some((r) => r.includes("not-a-relay-blob"))).toBe(false);
 
@@ -2405,7 +2405,7 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
       // relays — proving the bundle now passes through the validator on this
       // path, without asserting an unrealistic "always empty" outcome.
       const community = await client.joinByBundle(bundle);
-      expect(community.material.relays).toEqual(["wss://joiner-default.example.com"]);
+      expect(community.material.relays).toEqual(["wss://joiner-default.example.com/"]);
       expect(community.material.relays.some((r) => r.includes("junk"))).toBe(false);
 
       client.stop();
@@ -2448,7 +2448,7 @@ describe("ConcordClient joinByBundle validation, relay gate relocation, and Comm
       // a LAN host by default, so it would have been silently dropped, publishing
       // `material.relays: []`.
       const community = await client.joinByBundle(bundle);
-      expect(community.material.relays).toEqual([lanRelay]);
+      expect(community.material.relays).toEqual([`${lanRelay}/`]);
 
       client.stop();
     } finally {
@@ -2830,7 +2830,7 @@ describe("ConcordClient recordJoin — D-07 byte ceiling removed, IN-01/IN-04 (1
       const bundle = buildInviteBundle({ ...genesis.material, relays: [] }, { name: "NoRelays" });
       const community = await client.joinByBundle(bundle);
 
-      expect(community.material.relays).toEqual(defaultRelays);
+      expect(community.material.relays).toEqual(["wss://joiner-default.example.com/"]);
       // Non-vacuity: pre-fix, `relays: bundle.relays.length ? bundle.relays :
       // fallbackRelays` stored `this.defaultRelays` by REFERENCE — this asserts
       // reference inequality, which `toEqual` alone cannot.

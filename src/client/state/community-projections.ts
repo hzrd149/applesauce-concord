@@ -36,6 +36,8 @@ export interface CommunityProjectionSources<C> {
   readonly material$: Observable<unknown>;
   /** The merged transport relay set. */
   transport(): string[];
+  /** The community's own relay set, normalized. */
+  communityRelays(): string[];
   /** Whose sockets {@link CommunityProjections.connected$} watches. */
   readonly pool: RelayPool;
   readonly phase$: Observable<ConcordSyncPhase>;
@@ -64,6 +66,7 @@ export interface CommunityProjections<C> {
   readonly inviteLinks$: Observable<Set<string>>;
   readonly members$: Observable<Set<string>>;
   readonly relays$: Observable<string[]>;
+  readonly communityRelays$: Observable<string[]>;
   readonly connected$: Observable<boolean>;
   readonly status$: Observable<ConcordCommunityStatus>;
 }
@@ -157,6 +160,13 @@ export function buildCommunityProjections<C>(sources: CommunityProjectionSources
     takeUntil(disposed$),
     shareReplay({ bufferSize: 1, refCount: true }),
   );
+  // Only committed material changes the community's own set; extras and migration overlap never reach it.
+  const communityRelays$ = sources.material$.pipe(
+    map(() => sources.communityRelays()),
+    distinctUntilChanged(sameRelaySet),
+    takeUntil(disposed$),
+    shareReplay({ bufferSize: 1, refCount: true }),
+  );
   const connected$ = relays$.pipe(
     switchMap((relays) => connectedRelays$(sources.pool, relays)),
     takeUntil(disposed$),
@@ -208,6 +218,7 @@ export function buildCommunityProjections<C>(sources: CommunityProjectionSources
       distinctUntilChanged((before, after) => sameSet(before, after)),
     ),
     relays$,
+    communityRelays$,
     connected$,
     status$: combineLatest({
       phase: sources.phase$,

@@ -43,6 +43,7 @@ async function harness() {
     epoch$: of(0),
     material$: of(material),
     transport: () => [],
+    communityRelays: () => [],
     pool: {} as RelayPool, // Only state-derived reads are subscribed here.
     phase$: of("live"),
     error$: of(null),

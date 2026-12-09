@@ -27,7 +27,7 @@ it("creation and restart recovery confirm setup while a publishing peer remains 
     storage,
     eventStore: firstStore,
     pool: failed.pool,
-    relays: ["wss://healthy", "wss://silent"],
+    relays: ["wss://healthy/", "wss://silent/"],
     watchDirectInvites: false,
     historySync: "off",
   });
@@ -53,10 +53,10 @@ it("creation and restart recovery confirm setup while a publishing peer remains 
       ),
     ).toBe(true);
     attempts.push(wire);
-    if (relays.includes("wss://silent")) {
-      if (releasing) return [{ ok: false, from: "wss://silent" }];
+    if (relays.includes("wss://silent/")) {
+      if (releasing) return [{ ok: false, from: "wss://silent/" }];
       // A healthy relay accepts even when this aggregated call cannot yet finish.
-      if (relays.includes("wss://healthy")) await publish(["wss://healthy"], wire, options);
+      if (relays.includes("wss://healthy/")) await publish(["wss://healthy/"], wire, options);
       return await new Promise<PublishResponse[]>((resolve) => parked.push(resolve));
     }
     return await publish(relays, wire, options);
@@ -67,7 +67,7 @@ it("creation and restart recovery confirm setup while a publishing peer remains 
     storage,
     eventStore: store,
     pool: net.pool,
-    relays: ["wss://healthy", "wss://silent"],
+    relays: ["wss://healthy/", "wss://silent/"],
     watchDirectInvites: false,
     historySync: "off",
   });
@@ -83,7 +83,7 @@ it("creation and restart recovery confirm setup while a publishing peer remains 
     expect(JSON.parse((await storage.getItem(pendingCreationsKey(account)))!)).toEqual([]);
   } finally {
     releasing = true;
-    for (const finish of parked) finish([{ ok: false, from: "wss://silent" }]);
+    for (const finish of parked) finish([{ ok: false, from: "wss://silent/" }]);
     client.dispose();
     store.dispose();
     await settle();

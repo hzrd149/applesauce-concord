@@ -94,18 +94,18 @@ async function join(networkPolicy: NetworkPolicy | undefined, via: "link" | "bun
 describe("network policy on joins", () => {
   it("joinByLink drops a LAN bootstrap and bundle relay by default", async () => {
     const { relays, requested } = await join(undefined, "link");
-    expect(relays).toEqual([PUBLIC]);
+    expect(relays).toEqual([`${PUBLIC}/`]);
     expect(requested.flat().some((relay) => relay.includes("192.168.1.20"))).toBe(false);
   });
 
   it("joinByLink keeps the LAN relay an app policy allows, for the bundle fetch and the joined community", async () => {
     const { relays, requested } = await join(LAN_POLICY, "link");
-    expect(relays).toEqual([LAN, PUBLIC]);
-    expect(requested.some((targets) => targets.includes(LAN) && targets.includes(PUBLIC))).toBe(true);
+    expect(relays).toEqual([`${LAN}/`, `${PUBLIC}/`]);
+    expect(requested.some((targets) => targets.includes(`${LAN}/`) && targets.includes(`${PUBLIC}/`))).toBe(true);
   });
 
   it("joinByBundle filters the bundle's relays with the client's policy", async () => {
-    expect((await join(undefined, "bundle")).relays).toEqual([PUBLIC]);
-    expect((await join(LAN_POLICY, "bundle")).relays).toEqual([LAN, PUBLIC]);
+    expect((await join(undefined, "bundle")).relays).toEqual([`${PUBLIC}/`]);
+    expect((await join(LAN_POLICY, "bundle")).relays).toEqual([`${LAN}/`, `${PUBLIC}/`]);
   });
 });

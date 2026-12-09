@@ -30,7 +30,8 @@ Run them all with `deno task test:e2e`, one area with `deno task test e2e/<area>
 - `publishing/` — guarded publication: local admission versus relay acceptance, caller cancellation and committed
   multi-step actions, and stage-labelled required publishes.
 - `refounding/` — Refounding: discarding stored records, repairing a losing Refounding on restart, and receive races.
-- `relays/` — relay sets: client extra relays and community metadata relay migration.
+- `relays/` — relay sets: client extra relays, community metadata relay migration, and the community's own relays versus
+  the relays it dials after a fresh join or a widened network policy.
 - `sync/` — current-first and multi-epoch startup, exact-pin recovery beside stalled peers, deep correction, archive
   retries, independent channel acquisition policies and client-wide catchup admission, community and late-writer reads
   beside unfinished peers, membership replay, privacy-safe startup timing across retained/empty caches and

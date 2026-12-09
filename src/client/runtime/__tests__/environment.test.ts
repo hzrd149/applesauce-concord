@@ -1,3 +1,4 @@
+import { mergeRelaySets } from "applesauce-core/helpers/relays";
 import { expect } from "@std/expect";
 import { describe, it } from "@std/testing/bdd";
 import { EventStore } from "applesauce-core";
@@ -32,7 +33,7 @@ describe("resolveCommunityEnvironment", () => {
   it("applies the library defaults once and selects the history mode per community", () => {
     const material = { community_id: "a" } as JoinMaterial;
     const defaults = resolveCommunityEnvironment({ storage: memoryStorage(), relays: [] });
-    expect(defaults.defaultRelays).toBe(STOCK_RELAYS);
+    expect(defaults.defaultRelays).toEqual(mergeRelaySets(STOCK_RELAYS));
     expect(defaults.historySync(material)).toBe("background");
     expect(defaults.pinUpkeep).toBe(true);
     const selected = resolveCommunityEnvironment({
@@ -41,7 +42,7 @@ describe("resolveCommunityEnvironment", () => {
       historySync: (held) => held.community_id === "a" ? "off" : "background",
       pinUpkeep: false,
     });
-    expect(selected.defaultRelays).toEqual(["wss://a.example"]);
+    expect(selected.defaultRelays).toEqual(["wss://a.example/"]);
     expect(selected.historySync(material)).toBe("off");
     expect(selected.historySync({ community_id: "b" } as JoinMaterial)).toBe("background");
     expect(selected.pinUpkeep).toBe(false);

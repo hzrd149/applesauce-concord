@@ -38,7 +38,9 @@ entries and discard malformed or non-`ws(s)://` URLs and hosts the client's `net
 and private addresses); plain `ws://` and `.onion` relays are kept. An unusable or empty list leaves the current set
 intact.
 
-Subscribe to `community.relays$` to display the relays this device currently uses.
+Subscribe to `community.communityRelays$` to display the community's own relays, or `community.relays$` for every relay
+this device currently uses: the community's plus the client's `extraRelays` and, for the rest of the session, the relays
+it moved away from. Both hold URLs in applesauce's normalized form (`wss://relay.example/`).
 
 The adopted relays are saved in the membership snapshot and used in new invite bundles. Publish the updated Community
 List with `client.saveCommunityList()`, or enable `autoSaveCommunityList`, to share that snapshot with your other

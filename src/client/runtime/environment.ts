@@ -4,6 +4,7 @@
 
 import type { ExtraRelaysOption } from "../../helpers/relays.ts";
 import type { Debugger } from "applesauce-core";
+import { mergeRelaySets } from "applesauce-core/helpers/relays";
 import { ExtraRelays } from "./extra-relays.ts";
 import { STOCK_RELAYS } from "../../helpers/invite-bundle.ts";
 import type { JoinMaterial } from "../../types.ts";
@@ -61,7 +62,7 @@ export interface CommunityEnvironment {
   readonly mediaFactory: ConcordMediaStoreFactory;
   /** Envelope database factory. */
   readonly envelopeDatabaseFactory: ConcordEnvelopeDatabaseFactory;
-  /** Fallback relays when a community defines none. */
+  /** Fallback relays when a community defines none, normalized (`wss://relay.example/`). */
   readonly defaultRelays: string[];
   /** The one transport-only extras holder every engine sharing this environment merges from. */
   readonly extras: ExtraRelays;
@@ -95,6 +96,12 @@ function guardMediaTransport(transport: ConcordMediaTransport, policy: NetworkPo
   };
 }
 
+/** The relays normalized, or verbatim when none parses (they then fail at the pool, not by targeting nothing). */
+function normalizedOr(relays: string[]): string[] {
+  const normalized = mergeRelaySets(relays);
+  return normalized.length ? normalized : relays;
+}
+
 /**
  * Apply the library defaults to `options` once. The extras holder subscribes to the app's source on first read of
  * {@link CommunityEnvironment.extras}, so an owner that fails before reading it holds no subscription.
@@ -116,7 +123,7 @@ export function resolveCommunityEnvironment(
     storage: options.storage ? normalizeStorage(options.storage) : defaultStorage(),
     mediaFactory: options.mediaFactory ?? createMemoryMediaStoreFactory(),
     envelopeDatabaseFactory: options.envelopeDatabaseFactory ?? createMemoryEnvelopeDatabaseFactory(),
-    defaultRelays: options.relays?.length ? options.relays : STOCK_RELAYS,
+    defaultRelays: options.relays?.length ? normalizedOr(options.relays) : mergeRelaySets(STOCK_RELAYS),
     get extras(): ExtraRelays {
       if (!extras) {
         extras = new ExtraRelays(options.extraRelays, log?.extend("extra-relays"));

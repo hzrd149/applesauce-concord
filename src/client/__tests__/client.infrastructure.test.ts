@@ -49,7 +49,7 @@ it("client-created store loads missing events through the supplied pool", async 
     const loaded = await lastValueFrom(from(store.eventLoader!({ id: event.id })));
     expect(loaded?.id).toBe(event.id);
     expect(store.getEvent(event.id)?.id).toBe(event.id);
-    expect(request.calls[0].args[0]).toContain("wss://relay.example.com");
+    expect(request.calls[0].args[0]).toContain("wss://relay.example.com/");
   } finally {
     client.dispose();
     request.restore();

@@ -38,6 +38,8 @@ const CANARY_RELAY = `wss://${CANARY_HOST}`;
 // canary and the default STOCK_RELAYS, so a targeted equality assertion below
 // can never pass by coincidence.
 const PROTOCOL_RELAYS = ["wss://protocol-one.test", "wss://protocol-two.test"];
+/** {@link PROTOCOL_RELAYS} as the client holds them: normalized. */
+const HELD_RELAYS = ["wss://protocol-one.test/", "wss://protocol-two.test/"];
 
 interface RecordedTarget {
   relays: string[];
@@ -255,7 +257,7 @@ describe("ConcordClient extra-relays targeted per-write assertions (D-05)", () =
     try {
       const parsed = parseInviteLink(invite.url);
       expect(parsed.bootstrapRelays.length).toBeGreaterThan(0);
-      expect(parsed.bootstrapRelays).toEqual(PROTOCOL_RELAYS);
+      expect(parsed.bootstrapRelays).toEqual(HELD_RELAYS);
     } finally {
       teardown(harness);
     }
@@ -272,7 +274,7 @@ describe("ConcordClient extra-relays targeted per-write assertions (D-05)", () =
       expect(bundleEvent).toBeDefined();
       const bundle = getInviteBundle(bundleEvent!, hexToBytes(invite.token));
       expect(bundle.relays.length).toBeGreaterThan(0);
-      expect(bundle.relays).toEqual(PROTOCOL_RELAYS);
+      expect(bundle.relays).toEqual(HELD_RELAYS);
     } finally {
       teardown(harness);
     }
@@ -284,7 +286,7 @@ describe("ConcordClient extra-relays targeted per-write assertions (D-05)", () =
 
     try {
       expect(community2.material.relays.length).toBeGreaterThan(0);
-      expect(community2.material.relays).toEqual(PROTOCOL_RELAYS);
+      expect(community2.material.relays).toEqual(HELD_RELAYS);
     } finally {
       teardown(harness);
     }
@@ -305,7 +307,7 @@ describe("ConcordClient extra-relays targeted per-write assertions (D-05)", () =
       expect(parsed.entries.length).toBeGreaterThan(0);
       const entry = parsed.entries.find((c) => c.community_id === community1.communityId);
       expect(entry).toBeDefined();
-      expect(entry!.current.relays).toEqual(PROTOCOL_RELAYS);
+      expect(entry!.current.relays).toEqual(HELD_RELAYS);
     } finally {
       teardown(harness);
     }
