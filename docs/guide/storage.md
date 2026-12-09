@@ -351,7 +351,8 @@ uploader = {
 ```
 
 It is used by `sendMessage` and `replyToThread` with files, by drafts sent with files, and by `setCommunityImage`. Each
-throws before publishing if no uploader is set. For every file the library:
+throws before publishing if no uploader is set. Files larger than `Media.MAX_UPLOAD_BYTES` (the 32 MiB default read
+limit less the 16-byte GCM tag) are refused before anything is encrypted. For every other file the library:
 
 - encrypts it with AES-256-GCM under a fresh random key and nonce (`encryptMedia` from `@applesauce/concord/helpers`);
 - hands the uploader only the ciphertext, as `application/octet-stream`, with its SHA-256;

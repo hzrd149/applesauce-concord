@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import { ConcordCommunityAdmin, ControlAdministration } from "@/client/administration/admin.ts";
 import { ControlEditionWriter } from "@/client/administration/edition-writer.ts";
-import type { ConcordUploadOptions, ConcordUploadResult } from "@/client/media/uploader.ts";
+import { type ConcordUploadOptions, type ConcordUploadResult, MAX_UPLOAD_BYTES } from "@/client/media/uploader.ts";
 import { decryptMedia, normalizeBlobPointer } from "@/helpers/media.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { foldControl } from "@/helpers/control.ts";
@@ -226,6 +226,14 @@ describe("admin.setCommunityImage encryption", () => {
     const f = await harness();
     f.hooks.uploadUrl = () => `https://c.test/${"0".repeat(64)}.png`;
     await expect(f.admin.setCommunityImage("icon", new Blob(["png"]))).rejects.toThrow("different hash");
+    expect(f.published).toEqual([]);
+  });
+
+  it("refuses an image over the upload limit before encrypting or uploading it", async () => {
+    const f = await harness();
+    const huge = Object.defineProperty(new Blob(["png"]), "size", { value: MAX_UPLOAD_BYTES + 1 });
+    await expect(f.admin.setCommunityImage("banner", huge)).rejects.toBeInstanceOf(RangeError);
+    expect(f.uploads).toEqual([]);
     expect(f.published).toEqual([]);
   });
 });

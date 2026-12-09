@@ -1,4 +1,4 @@
-import type { ConcordCommunity, ConcordUploadProgress } from "@applesauce/concord/client";
+import { type ConcordCommunity, type ConcordUploadProgress, Media } from "@applesauce/concord/client";
 import { basename, isAbsolute } from "@std/path";
 import { CliError } from "../../rpc/errors.ts";
 import { BlossomUploadRefusedError } from "../../media/blossom.ts";
@@ -6,12 +6,8 @@ import { mimeFor } from "../../media/mime.ts";
 import { NoBlossomServersError } from "../../media/uploader.ts";
 import type { HandlerContext } from "../server.ts";
 
-/**
- * The largest file one attachment may be: the library's default download limit of 32 MiB of ciphertext, less the
- * 16-byte AES-GCM tag, so clients on default limits can open it. TODO: take it from the library once it exports
- * `DEFAULT_MEDIA_MAX_BYTES`.
- */
-export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024 - 16;
+/** The largest file one attachment may be: the library's own upload limit, checked here before a file is read. */
+export const MAX_UPLOAD_BYTES: number = Media.MAX_UPLOAD_BYTES;
 
 /** Read the files to attach: absolute paths to regular files within {@link MAX_UPLOAD_BYTES}, typed by extension. */
 export async function loadFiles(paths: readonly string[] | undefined): Promise<File[] | undefined> {

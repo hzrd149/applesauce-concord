@@ -19,6 +19,13 @@
   path ends in a different 64-hex hash is refused, and `onProgress` is gone because the library reports both the
   `"encrypting"` and `"uploading"` phases.
 
+- `sendMessage`, `replyToThread`, draft sends and `setCommunityImage` now reject a file larger than the new
+  `Media.MAX_UPLOAD_BYTES` (32 MiB less 16 bytes) with a `RangeError` before encrypting or uploading it, since members
+  on the default read limit could not open it.
+
+- A custom `CryptoBackend` built without `createCryptoBackend` must now also provide `encryptAesGcm`, which the library
+  uses with the backend's `randomBytes` and `digest` to encrypt uploads.
+
 - Call `channel.unreadMessages$()` and `community.unreadMentions$()` instead of subscribing to the properties directly;
   each returns the newest 100 unread rows by default and accepts `{ limit }` independently of badge counts.
 
@@ -81,7 +88,8 @@
 
 - `encryptMedia(bytesOrBlob)` in `@applesauce/concord/helpers` encrypts one file with AES-256-GCM under a fresh key and
   nonce and returns the ciphertext, its `sha256`, the plaintext's `originalSha256` and the `encryption` fields that
-  `decryptMedia` and `parseImeta` read.
+  `decryptMedia` and `parseImeta` read, using the installed crypto backend (its new `encryptAesGcm` capability,
+  `randomBytes` and `digest`) so apps without WebCrypto can supply their own.
 - Thread replies can carry encrypted file attachments: pass `files` (and optionally `onUploadProgress`) in the options
   of `channel.replyToThread`, `community.messaging.replyToThread` or `community.reply`, or save them on a thread reply
   draft, and they upload and land in `imeta` tags exactly as on `sendMessage`, readable with `channel.media.load`.

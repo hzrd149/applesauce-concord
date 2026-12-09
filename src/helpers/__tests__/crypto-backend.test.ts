@@ -29,7 +29,8 @@ import {
 import { signWriterCertificate, verifyWriterCertificate } from "@/helpers/writers.ts";
 import { getWrapRumor } from "@/helpers/gift-wrap.ts";
 import { rewrapSeal } from "@/operations/gift-wrap.ts";
-import { decryptMedia } from "@/helpers/media.ts";
+import { decryptMedia, encryptMedia } from "@/helpers/media.ts";
+import { stub } from "@std/testing/mock";
 import { StreamSigners } from "@/client/runtime/auth.ts";
 import { createPinProof, verifyPinEntry } from "@/helpers/pins.ts";
 
@@ -261,6 +262,42 @@ describe("crypto backend", () => {
     release();
     expect(await pending).toEqual(plain);
     expect(hashes).toBe(2);
+  });
+
+  it("encrypts media through the backend's randomness, encryption and digest, without WebCrypto", async () => {
+    const calls: string[] = [];
+    // A stand-in backend with no WebCrypto underneath: "encryption" appends the nonce, digest is synchronous SHA-256.
+    setCryptoBackend(createCryptoBackend({
+      randomBytes: (length) => (calls.push(`random:${length}`), new Uint8Array(length).fill(length)),
+      encryptAesGcm: (bytes, key, iv) => {
+        calls.push(`encrypt:${key.length}:${iv.length}`);
+        return Promise.resolve(new Uint8Array([...bytes, ...iv]));
+      },
+      digest: (bytes) => (calls.push("digest"), Promise.resolve(sha256(bytes))),
+    }));
+    const unavailable = () => {
+      throw new Error("WebCrypto must not be used");
+    };
+    using _random = stub(crypto, "getRandomValues", unavailable);
+    using _import = stub(crypto.subtle, "importKey", unavailable);
+    using _encrypt = stub(crypto.subtle, "encrypt", unavailable);
+    using _digest = stub(crypto.subtle, "digest", unavailable);
+    const plain = new TextEncoder().encode("custom backend file");
+    const encrypted = await encryptMedia(plain);
+    expect(calls).toEqual(["random:32", "random:16", "encrypt:32:16", "digest", "digest"]);
+    expect(encrypted.ciphertext).toEqual(new Uint8Array([...plain, ...new Uint8Array(16).fill(16)]));
+    expect(encrypted.encryption).toEqual({ algorithm: "aes-gcm", key: "20".repeat(32), nonce: "10".repeat(16) });
+    expect(encrypted.sha256).toBe(bytesToHex(sha256(encrypted.ciphertext)));
+    expect(encrypted.originalSha256).toBe(bytesToHex(sha256(plain)));
+  });
+
+  it("the default backend's media encryption round-trips through its decryption", async () => {
+    const backend = createCryptoBackend();
+    const [key, iv] = [backend.randomBytes(32), backend.randomBytes(16)];
+    const plain = new TextEncoder().encode("default backend");
+    const ciphertext = await backend.encryptAesGcm(plain, key, iv);
+    expect(ciphertext.length).toBe(plain.length + 16);
+    expect(await backend.decryptAesGcm(ciphertext, key, iv)).toEqual(plain);
   });
 
   it("fails closed on media digest rejection and rejects mismatches before decryption", async () => {

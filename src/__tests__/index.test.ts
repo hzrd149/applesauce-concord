@@ -141,6 +141,7 @@ describe("concord exports", () => {
   });
   it("exposes media implementations without exposing resolver or service constructors", () => {
     expect(Object.keys(client.Media).sort()).toEqual([
+      "MAX_UPLOAD_BYTES",
       "createFetchMediaTransport",
       "createIndexedDBMediaStoreFactory",
       "createMemoryMediaStoreFactory",

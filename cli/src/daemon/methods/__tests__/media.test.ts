@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import type { ConcordMediaResult, ConcordUploadTargets } from "@applesauce/concord/client";
+import { type ConcordMediaResult, type ConcordUploadTargets, Media } from "@applesauce/concord/client";
 import { BehaviorSubject, of } from "rxjs";
 import { BlossomUploadRefusedError } from "../../../media/blossom.ts";
 import { NoBlossomServersError } from "../../../media/uploader.ts";
@@ -11,6 +11,7 @@ import { channelHandlers, shellWord } from "../channel.ts";
 import { mediaHandlers } from "../media.ts";
 import { replyHandlers } from "../reply.ts";
 import { threadHandlers } from "../thread.ts";
+import { MAX_UPLOAD_BYTES } from "../uploads.ts";
 
 const communityId = "c".repeat(64);
 const owner = "a".repeat(64);
@@ -223,7 +224,11 @@ Deno.test("message.send refuses bad file paths and an empty message before sendi
   try {
     const { seen, session } = world(dir);
     const send = channelHandlers(session)["message.send"]!;
-    for (const files of [["relative.png"], [`${dir}/missing.png`], [dir]]) {
+    // A sparse file one byte over the library's upload limit, which the CLI shares.
+    expect(MAX_UPLOAD_BYTES).toBe(Media.MAX_UPLOAD_BYTES);
+    await Deno.writeFile(`${dir}/huge.bin`, new Uint8Array());
+    await Deno.truncate(`${dir}/huge.bin`, MAX_UPLOAD_BYTES + 1);
+    for (const files of [["relative.png"], [`${dir}/missing.png`], [dir], [`${dir}/huge.bin`]]) {
       expect(await code(Promise.resolve(send({ ...ref, text: "hi", raw: true, files }, ctx().context))))
         .toBe("BAD_REQUEST");
     }

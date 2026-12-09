@@ -26,3 +26,4 @@ export type {
   ConcordMediaUnavailableReason,
 } from "../../media/types.ts";
 export { createFetchMediaTransport } from "../../media/transport.ts";
+export { MAX_UPLOAD_BYTES } from "../../media/uploader.ts";

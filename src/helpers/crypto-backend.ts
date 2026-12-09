@@ -65,6 +65,8 @@ export interface CryptoBackend {
   readonly deriveGroupKey: (input: GroupKeyInput) => GroupKey;
   /** SHA-256 at an async media boundary. */
   readonly digest: (bytes: Uint8Array) => Promise<Uint8Array>;
+  /** AES-256-GCM authenticated encryption, returning the ciphertext with its 128-bit tag appended. */
+  readonly encryptAesGcm: (bytes: Uint8Array, key: Uint8Array, iv: Uint8Array) => Promise<Uint8Array>;
   /** AES-256-GCM authenticated decryption with a 128-bit tag. */
   readonly decryptAesGcm: (bytes: Uint8Array, key: Uint8Array, iv: Uint8Array) => Promise<Uint8Array>;
 }
@@ -134,6 +136,16 @@ export function createCryptoBackend(overrides: CryptoBackendOverrides = {}): Cry
     deriveGroupKey: options.deriveGroupKey ?? ((input) => deriveGroupKeyDefault(input, backend)),
     digest: options.digest ??
       (async (bytes) => new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes)))),
+    encryptAesGcm: options.encryptAesGcm ?? (async (bytes, rawKey, iv) => {
+      const key = await crypto.subtle.importKey("raw", new Uint8Array(rawKey), "AES-GCM", false, ["encrypt"]);
+      return new Uint8Array(
+        await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: new Uint8Array(iv), tagLength: 128 },
+          key,
+          new Uint8Array(bytes),
+        ),
+      );
+    }),
     decryptAesGcm: options.decryptAesGcm ?? (async (bytes, rawKey, iv) => {
       const key = await crypto.subtle.importKey("raw", new Uint8Array(rawKey), "AES-GCM", false, ["decrypt"]);
       return new Uint8Array(

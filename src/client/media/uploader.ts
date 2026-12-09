@@ -3,6 +3,11 @@
 import { encryptMedia } from "../../helpers/media.ts";
 import type { AttachmentEncryption, MediaAttachment } from "../../helpers/imeta.ts";
 import type { ConcordUploadTargets } from "../../helpers/media-servers.ts";
+import { DEFAULT_MEDIA_MAX_BYTES } from "./resolver.ts";
+
+/** The largest file the library uploads: the default 32 MiB read limit for ciphertext, less the 16-byte AES-GCM tag,
+ *  so members on default limits can open it. Larger files are refused before they are encrypted. */
+export const MAX_UPLOAD_BYTES: number = DEFAULT_MEDIA_MAX_BYTES - 16;
 
 /** Progress for a batch of attachments sent with a chat message. */
 export interface ConcordUploadProgress {
@@ -89,6 +94,9 @@ export async function uploadEncrypted(
     onPhase?: (phase: ConcordUploadProgress["phase"]) => void;
   },
 ): Promise<ConcordUploadedAttachment> {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new RangeError(`File is larger than the ${MAX_UPLOAD_BYTES}-byte attachment limit (32 MiB less 16 bytes)`);
+  }
   options.onPhase?.("encrypting");
   const encrypted = await encryptMedia(file);
   options.signal?.throwIfAborted();

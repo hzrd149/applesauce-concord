@@ -123,27 +123,25 @@ export interface EncryptedMedia {
   readonly encryption: AttachmentEncryption & { readonly algorithm: "aes-gcm" };
 }
 
-async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
-  return bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
-}
-
 /**
- * Encrypt one file with AES-256-GCM under a fresh random 32-byte key and 16-byte nonce, using WebCrypto. Never reuse
- * the result's key for another file; decrypt with {@link decryptMedia}.
+ * Encrypt one file with AES-256-GCM under a fresh random 32-byte key and 16-byte nonce, through the installed crypto
+ * backend (WebCrypto by default) for randomness, encryption and hashing. Never reuse the result's key for another
+ * file; decrypt with {@link decryptMedia}.
  *
  * @param plaintext The file's bytes; not modified.
  * @returns The ciphertext, both hashes and the encryption parameters.
  */
 export async function encryptMedia(plaintext: Uint8Array | Blob): Promise<EncryptedMedia> {
+  const backend = getCryptoBackend();
   const bytes = plaintext instanceof Blob ? new Uint8Array(await plaintext.arrayBuffer()) : new Uint8Array(plaintext);
-  const keyBytes = crypto.getRandomValues(new Uint8Array(32));
-  const nonce = crypto.getRandomValues(new Uint8Array(16));
-  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
-  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, bytes));
+  const keyBytes = backend.randomBytes(32);
+  const nonce = backend.randomBytes(16);
+  if (keyBytes.length !== 32 || nonce.length !== 16) throw new Error("Crypto backend returned short random bytes");
+  const ciphertext = new Uint8Array(await backend.encryptAesGcm(bytes, keyBytes, nonce));
   return {
     ciphertext,
-    sha256: await sha256Hex(ciphertext),
-    originalSha256: await sha256Hex(bytes),
+    sha256: bytesToHex(await backend.digest(ciphertext)),
+    originalSha256: bytesToHex(await backend.digest(bytes)),
     encryption: { algorithm: "aes-gcm", key: bytesToHex(keyBytes), nonce: bytesToHex(nonce) },
   };
 }

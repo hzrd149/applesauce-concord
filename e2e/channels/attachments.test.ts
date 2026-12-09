@@ -15,12 +15,14 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { filter, firstValueFrom } from "rxjs";
 
 import { ConcordCommunity } from "@/client/community.ts";
-import type {
-  ConcordUploader,
-  ConcordUploadOptions,
-  ConcordUploadProgress,
-  ConcordUploadResult,
+import {
+  type ConcordUploader,
+  type ConcordUploadOptions,
+  type ConcordUploadProgress,
+  type ConcordUploadResult,
+  MAX_UPLOAD_BYTES,
 } from "@/client/media/uploader.ts";
+import { DEFAULT_MEDIA_MAX_BYTES } from "@/client/media/resolver.ts";
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
@@ -228,6 +230,30 @@ it("an upload whose Blossom-style url names another hash is refused before anyth
       f.channel.sendMessage({ text: "x", files: [new File(["x"], "x.txt")] }),
     ).rejects.toThrow("uploader stored a blob whose url names a different hash");
     expect(await firstValueFrom(f.channel.messages$)).toEqual(before);
+  } finally {
+    f.dispose();
+  }
+});
+
+it("a file over the read limit less the GCM tag is refused before it is encrypted or uploaded", async () => {
+  const f = await setup();
+  try {
+    expect(MAX_UPLOAD_BYTES).toBe(DEFAULT_MEDIA_MAX_BYTES - 16);
+    // A Blob reporting an oversized length, so the test allocates nothing.
+    const sized = (size: number) => Object.defineProperty(new Blob(["x"]), "size", { value: size });
+    const progress: string[] = [];
+    const before = await firstValueFrom(f.channel.messages$);
+    await expect(f.channel.sendMessage({
+      text: "too big",
+      files: [sized(MAX_UPLOAD_BYTES + 1)],
+      onUploadProgress: (p) => progress.push(p.phase),
+    })).rejects.toThrow(`larger than the ${MAX_UPLOAD_BYTES}-byte attachment limit`);
+    expect(progress).toEqual([]);
+    expect(f.uploads).toEqual([]);
+    expect(await firstValueFrom(f.channel.messages$)).toEqual(before);
+    // A file exactly at the limit is not refused by size (here its real bytes are tiny).
+    await f.channel.sendMessage({ text: "", files: [sized(MAX_UPLOAD_BYTES)] });
+    expect(f.uploads).toHaveLength(1);
   } finally {
     f.dispose();
   }
