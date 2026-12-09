@@ -132,29 +132,18 @@ export function validateMediaServers(servers: readonly string[]): string[] {
 
 /**
  * A metadata patch that sets (or, for `null` or an empty list, clears) the community's media servers, for combining
- * with other fields in one `editMetadata` edition:
- * `admin.editMetadata({ relays, ...mediaServersPatch(metadata, urls) })`.
+ * with other fields in one `editMetadata` edition: `admin.editMetadata({ relays, ...mediaServersPatch(urls) })`.
+ * `editMetadata` merges `custom` key by key into the current metadata, so every other client's custom key is kept
+ * (CORD-02 §6 round-trip rule) and clearing removes only this key. The list's caps keep it far inside the entity's
+ * shared size budget.
  *
- * The patch carries a whole new `custom` object built from `metadata.custom`, so pass the latest metadata: every other
- * client's custom key is kept (CORD-02 §6 round-trip rule). Clearing removes only the server list, and drops `custom`
- * only when that list was its last key. A malformed `custom` (not a plain object) is replaced when setting a list and
- * left alone when clearing. The list's caps keep it far inside the entity's shared size budget.
- *
- * @param metadata The community's current metadata.
  * @param servers The servers to set, validated by {@link validateMediaServers}; `null` or empty clears the list.
- * @returns The patch: `{ custom }`, or `{}` when nothing changes.
+ * @returns `{ custom: { blossom_servers: list } }`, with `undefined` for the list when clearing.
  * @throws Like {@link validateMediaServers}.
  */
-export function mediaServersPatch(
-  metadata: CommunityMetadata | undefined,
-  servers: readonly string[] | null,
-): Partial<CommunityMetadata> {
+export function mediaServersPatch(servers: readonly string[] | null): Partial<CommunityMetadata> {
   const list = servers === null ? [] : validateMediaServers(servers);
-  const custom = customOf(metadata);
-  if (list.length > 0) return { custom: { ...custom, [COMMUNITY_MEDIA_SERVERS_KEY]: list } };
-  if (!custom || !(COMMUNITY_MEDIA_SERVERS_KEY in custom)) return {};
-  const { [COMMUNITY_MEDIA_SERVERS_KEY]: _removed, ...rest } = custom;
-  return { custom: Object.keys(rest).length > 0 ? rest : undefined };
+  return { custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: list.length > 0 ? list : undefined } };
 }
 
 /**

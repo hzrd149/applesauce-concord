@@ -125,13 +125,47 @@ describe("editMetadata and media servers", () => {
     expect(f.published[0].description).toBe("new");
   });
 
-  it("sets relays and servers in one edition through mediaServersPatch", async () => {
-    const metadata = { name: "Media", relays: [], custom: { rules: "Be kind" } };
-    const f = await harness({ metadata });
-    await f.admin.editMetadata({ relays: ["wss://r.test"], ...mediaServersPatch(metadata, ["https://a.test"]) });
+  it("sets relays and servers in one edition, keeping a custom key the caller never saw", async () => {
+    // `rules` was added by another client after the caller's snapshot; the patch carries no snapshot at all.
+    const f = await harness({ metadata: { custom: { rules: "Be kind" } } });
+    await f.admin.editMetadata({ relays: ["wss://r.test"], ...mediaServersPatch(["https://a.test"]) });
     expect(f.published).toHaveLength(1);
     expect(f.published[0].relays).toEqual(["wss://r.test"]);
     expect(f.published[0].custom).toEqual({ rules: "Be kind", [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] });
+  });
+});
+
+describe("editMetadata custom merge", () => {
+  const servers = { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] };
+
+  it("merges custom key by key, keeping the server list and other clients' keys", async () => {
+    const f = await harness({ metadata: { custom: { ...servers, "vector/rules": "Be kind" } } });
+    await f.admin.editMetadata({ description: "d", custom: { theme: "dark" } });
+    expect(f.published[0].custom).toEqual({ ...servers, "vector/rules": "Be kind", theme: "dark" });
+  });
+
+  it("removes only a key set to undefined, and drops custom once its last key goes", async () => {
+    const f = await harness({ metadata: { custom: { ...servers, theme: "dark" } } });
+    await f.admin.editMetadata({ custom: { theme: undefined } });
+    expect(f.published[0].custom).toEqual(servers);
+
+    const last = await harness({ metadata: { custom: { theme: "dark" } } });
+    await last.admin.editMetadata({ custom: { theme: undefined } });
+    expect("custom" in last.published[0]).toBe(false);
+  });
+
+  it("treats a malformed current custom as empty", async () => {
+    for (const custom of [null, "text", ["x"]]) {
+      const f = await harness({ metadata: { custom } });
+      await f.admin.editMetadata({ custom: { theme: "dark" } });
+      expect(f.published[0].custom).toEqual({ theme: "dark" });
+    }
+  });
+
+  it("leaves a malformed custom untouched by edits that do not mention custom", async () => {
+    const f = await harness({ metadata: { custom: ["x"] } });
+    await f.admin.editMetadata({ description: "d" });
+    expect(f.published[0].custom).toEqual(["x"]);
   });
 });
 

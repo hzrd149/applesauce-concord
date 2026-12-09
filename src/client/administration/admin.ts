@@ -18,6 +18,7 @@ import {
 import { MAX_PAUSE_SECONDS, PAUSE_SIGNAL_ID } from "../../helpers/control.ts";
 import {
   chooseUploadTargets,
+  COMMUNITY_MEDIA_SERVERS_KEY,
   type ConcordUploadTargets,
   getCommunityMediaServers,
   mediaServersPatch,
@@ -159,6 +160,14 @@ async function publishMoves(
 /** Control administration accepts authority and publication ports, never the aggregate feature API. */
 export interface ControlAdministrationOptions extends ControlEditionWriterOptions, ControlOperationPorts {}
 
+/** Metadata `custom` when it is a plain object; a malformed value (null, array, scalar) counts as absent. */
+function customOf(metadata: CommunityMetadata | undefined): Record<string, unknown> | undefined {
+  const custom: unknown = metadata?.custom;
+  return custom !== null && typeof custom === "object" && !Array.isArray(custom)
+    ? custom as Record<string, unknown>
+    : undefined;
+}
+
 /** The feature-independent ports Control administration needs beyond the edition writer. */
 export interface ControlOperationPorts {
   /** Publish a Guestbook action on the accepted route. */
@@ -210,13 +219,22 @@ export class ControlAdministration {
   }
 
   /** Patch the community metadata, merging over the current value so unrelated fields
-   *  survive (CORD-02 §6's round-trip rule). Byte caps are asserted on the merged result. */
+   *  survive (CORD-02 §6's round-trip rule). `custom` merges key by key: a key set to `undefined` is removed, the rest
+   *  of the current `custom` (other clients' keys) is kept, and `custom` is dropped once empty; a malformed current
+   *  `custom` counts as empty. There is no way to replace `custom` wholesale: remove keys individually. Byte caps are
+   *  asserted on the merged result. */
   async editMetadata(patch: Partial<CommunityMetadata>, options?: ConcordWriteOptions): Promise<void> {
     const operation = WriteOperation.from(options);
     operation.check();
     const material = this.editions.material;
     const current = this.editions.state().metadata ?? { name: material.name, relays: material.relays };
     const next: CommunityMetadata = { ...current, ...patch };
+    if (patch.custom === undefined) next.custom = current.custom;
+    else {
+      const custom: Record<string, unknown> = { ...customOf(current), ...patch.custom };
+      for (const key of Object.keys(custom)) if (custom[key] === undefined) delete custom[key];
+      next.custom = Object.keys(custom).length > 0 ? custom : undefined;
+    }
     // D-03: asserted against the MERGED `next`, not `patch` — `patch` alone
     // would leave a bypass, since setCommunityImage/removeCommunityImage
     // below call this with a patch that only touches an image field, and the
@@ -253,12 +271,13 @@ export class ControlAdministration {
   /** Set the servers the community's uploads go to, replacing the whole list; `null` or an empty list clears it so
    *  uploads use each member's own server list (clearing an absent list publishes nothing). Every entry must be an http(s)
    *  URL without credentials (at most 8). Requires MANAGE_METADATA. To change other metadata in the same edition, spread
-   *  `mediaServersPatch(metadata, urls)` into {@link editMetadata} instead. Stored in `custom.blossom_servers`, keeping
-   *  every other custom key. */
+   *  `mediaServersPatch(urls)` into {@link editMetadata} instead. Stored in `custom.blossom_servers`, keeping every
+   *  other custom key. */
   async setMediaServers(servers: readonly string[] | null, options?: ConcordWriteOptions): Promise<void> {
-    const patch = mediaServersPatch(this.editions.state().metadata, servers);
+    const patch = mediaServersPatch(servers);
+    const cleared = patch.custom?.[COMMUNITY_MEDIA_SERVERS_KEY] === undefined;
     // Clearing a list that is not there publishes nothing, after the same permission check a publish would make.
-    if (Object.keys(patch).length === 0) {
+    if (cleared && customOf(this.editions.state().metadata)?.[COMMUNITY_MEDIA_SERVERS_KEY] === undefined) {
       WriteOperation.from(options).check();
       if (!this.editions.canDo(PERM.MANAGE_METADATA)) {
         throw new Error("missing current permission or verified authority");
@@ -1113,7 +1132,9 @@ export class ConcordCommunityAdmin {
   }
 
   /** Patch the community metadata, merging over the current value so unrelated fields
-   *  survive (CORD-02 §6's round-trip rule). Byte caps are asserted on the merged result. */
+   *  survive (CORD-02 §6's round-trip rule). `custom` merges key by key: a key set to `undefined` is removed, other
+   *  keys are kept, and `custom` is dropped once empty. There is no wholesale replacement of `custom`. Byte caps are
+   *  asserted on the merged result. */
   editMetadata(patch: Partial<CommunityMetadata>, options?: ConcordWriteOptions): Promise<void> {
     return this.#control.editMetadata(patch, options);
   }
@@ -1126,8 +1147,8 @@ export class ConcordCommunityAdmin {
   /** Set the servers the community's uploads go to, replacing the whole list; `null` or an empty list clears it so
    *  uploads use each member's own server list (clearing an absent list publishes nothing). Every entry must be an http(s)
    *  URL without credentials (at most 8). Requires MANAGE_METADATA. To change other metadata in the same edition, spread
-   *  `mediaServersPatch(metadata, urls)` into {@link editMetadata} instead. Stored in `custom.blossom_servers`, keeping
-   *  every other custom key. */
+   *  `mediaServersPatch(urls)` into {@link editMetadata} instead. Stored in `custom.blossom_servers`, keeping every
+   *  other custom key. */
   setMediaServers(servers: readonly string[] | null, options?: ConcordWriteOptions): Promise<void> {
     return this.#control.setMediaServers(servers, options);
   }

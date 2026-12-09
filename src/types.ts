@@ -207,7 +207,8 @@ export interface BlobPointer {
   hash: string;
 }
 /** The community's own profile — the vsk 0 control entity (CORD-02 §6). Its media servers live in
- *  `custom.blossom_servers`: read them with `getCommunityMediaServers` and write them with `mediaServersPatch`. */
+ *  `custom.blossom_servers`: read them with `getCommunityMediaServers` and write them with `mediaServersPatch`.
+ *  `editMetadata` merges `custom` key by key. */
 export interface CommunityMetadata {
   /** Durable Chat lifetime in seconds; absent, zero or malformed means off (CORD-08 §1). */
   message_expiration?: number;

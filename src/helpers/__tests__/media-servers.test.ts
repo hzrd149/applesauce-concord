@@ -215,36 +215,15 @@ describe("chooseUploadTargets", () => {
 });
 
 describe("mediaServersPatch", () => {
-  const base = { name: "Test", relays: [] } as CommunityMetadata;
-
-  it("sets the list under custom, keeping other custom keys", () => {
-    const current = { ...base, custom: { rules: "Be kind", "vector/theme": "dark" } };
-    expect(mediaServersPatch(current, ["https://a.test"])).toEqual({
-      custom: { rules: "Be kind", "vector/theme": "dark", [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] },
-    });
-    expect(mediaServersPatch(base, ["https://a.test"])).toEqual({
+  it("sets only the list key under custom", () => {
+    expect(mediaServersPatch(["https://a.test"])).toEqual({
       custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] },
     });
-    expect(() => mediaServersPatch(base, ["ftp://a.test"])).toThrow(TypeError);
+    expect(() => mediaServersPatch(["ftp://a.test"])).toThrow(TypeError);
   });
 
-  it("clears only the list, dropping custom when the list was its last key", () => {
-    const shared = metadata(["https://a.test/"], { rules: "Be kind" });
-    expect(mediaServersPatch(shared, null)).toEqual({ custom: { rules: "Be kind" } });
-    expect(mediaServersPatch(shared, [])).toEqual({ custom: { rules: "Be kind" } });
-    expect(mediaServersPatch(metadata(["https://a.test/"]), null)).toEqual({ custom: undefined });
-    // Nothing to clear: no change at all.
-    expect(mediaServersPatch(base, null)).toEqual({});
-    expect(mediaServersPatch({ ...base, custom: { rules: "x" } }, null)).toEqual({});
-  });
-
-  it("replaces a malformed custom when setting and leaves it alone when clearing", () => {
-    for (const custom of [null, "text", ["x"]]) {
-      const current = { ...base, custom } as unknown as CommunityMetadata;
-      expect(mediaServersPatch(current, ["https://a.test"])).toEqual({
-        custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] },
-      });
-      expect(mediaServersPatch(current, null)).toEqual({});
-    }
+  it("clears with an undefined list key", () => {
+    expect(mediaServersPatch(null)).toEqual({ custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: undefined } });
+    expect(mediaServersPatch([])).toEqual({ custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: undefined } });
   });
 });

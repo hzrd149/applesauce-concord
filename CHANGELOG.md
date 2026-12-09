@@ -8,7 +8,10 @@
   stored in `custom.blossom_servers` until the Concord spec defines a field for them, read with
   `getCommunityMediaServers` or `community.mediaServers$` (entries that are not http(s) URLs, carry credentials, or come
   after the first 8 valid ones are ignored) and written with `community.admin.setMediaServers` or
-  `mediaServersPatch(metadata, urls)`, which keep other `custom` keys.
+  `mediaServersPatch(urls)`, which keep other `custom` keys.
+
+- `community.admin.editMetadata` now merges `custom` key by key instead of replacing it, so other clients' keys survive
+  an edit; set a key to `undefined` to remove it.
 
 - `ConcordUploader.upload(file, communityId, options)` now always receives `options`, with the required
   `options.targets` saying which servers to upload to; implementations must use it, and code that calls an uploader
