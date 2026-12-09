@@ -39,7 +39,8 @@ export const statusCommand = new Command()
     await withDaemon(options, async (rpc) => {
       output(options, await rpc.call("daemon.status", {}), renderStatus);
       if (!options.watch) return;
-      await rpc.stream("watch", {}, (data) => {
+      // Status changes only arrive on a watch stream that asks for them; without `status` the daemon sends none.
+      await rpc.stream("watch", { status: true }, (data) => {
         const event = data as WatchEvent;
         if (event.type !== "client" && event.type !== "community") return;
         outputLine(options, event, (e) => {

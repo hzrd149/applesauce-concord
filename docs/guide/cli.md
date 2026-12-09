@@ -70,6 +70,7 @@ Sync, signer sessions and publishing need to stay alive between commands, so a b
 
 ```sh
 concord status              # daemon, signer, and each community's phase and epoch
+concord status --watch      # keep printing client and community status changes
 concord daemon logs -f      # follow the daemon log
 concord daemon restart --debug   # restart with library debug traces in the log
 concord daemon restart --debug startup   # only the startup timing trace

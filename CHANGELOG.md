@@ -183,6 +183,9 @@
 - `admin.activateRolesV2()` now stops an in-flight migration when its source Roles, Channels, epoch or verified state
   changes.
 
+- The CLI's `concord status --watch` now asks its watch stream for status changes, so it keeps printing client and
+  community phase updates after the initial snapshot instead of falling silent.
+
 ## 0.3.0 - 2026-11-30
 
 ### Breaking Changes
