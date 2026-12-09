@@ -411,6 +411,7 @@ describe("concord exports", () => {
       "encodePinList",
       "encodeWrappedKey",
       "encryptBundle",
+      "encryptMedia",
       "epochKeyCommitment",
       "everyoneLocator",
       "filterRelays",

@@ -3,8 +3,14 @@ import { describe, it } from "@std/testing/bdd";
 import { stub } from "@std/testing/mock";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { decryptMedia, mediaCacheKey, normalizeBlobPointer, normalizeMediaAttachment } from "@/helpers/media.ts";
-import { MediaAttachmentError } from "@/helpers/imeta.ts";
+import {
+  decryptMedia,
+  encryptMedia,
+  mediaCacheKey,
+  normalizeBlobPointer,
+  normalizeMediaAttachment,
+} from "@/helpers/media.ts";
+import { MediaAttachmentError, parseImeta } from "@/helpers/imeta.ts";
 
 describe("media helpers", () => {
   const key = "AB".repeat(32);
@@ -93,6 +99,50 @@ describe("media helpers", () => {
     ) await expect(decryptMedia(ciphertext, invalid)).rejects.toThrow("Media integrity verification failed");
     ciphertext[0] ^= 1;
     await expect(decryptMedia(ciphertext, { ...d, ciphertextHash: undefined })).rejects.toThrow();
+  });
+
+  it("encryptMedia output round-trips through imeta and decryptMedia, from bytes or a Blob", async () => {
+    const plaintext = new TextEncoder().encode("hello attachment");
+    for (const input of [plaintext, new Blob([plaintext], { type: "text/plain" })]) {
+      const encrypted = await encryptMedia(input);
+      expect(encrypted.ciphertext.byteLength).toBe(plaintext.byteLength + 16);
+      expect(encrypted.ciphertext.subarray(0, plaintext.byteLength)).not.toEqual(plaintext);
+      expect(encrypted.sha256).toBe(bytesToHex(sha256(encrypted.ciphertext)));
+      expect(encrypted.originalSha256).toBe(bytesToHex(sha256(plaintext)));
+      // The wire form a message carries: NIP-92 imeta with Concord's encryption fields.
+      const [parsed] = parseImeta([[
+        "imeta",
+        "url https://blossom.example/" + encrypted.sha256,
+        "m text/plain",
+        `x ${encrypted.sha256}`,
+        `ox ${encrypted.originalSha256}`,
+        `encryption-algorithm ${encrypted.encryption.algorithm}`,
+        `decryption-key ${encrypted.encryption.key}`,
+        `decryption-nonce ${encrypted.encryption.nonce}`,
+      ]]).values();
+      expect(parsed.encryptionError).toBeUndefined();
+      expect(await decryptMedia(encrypted.ciphertext, normalizeMediaAttachment(parsed))).toEqual(plaintext);
+      // A community image pointer carries the same key and nonce with the plaintext hash.
+      const pointer = normalizeBlobPointer({
+        url: "https://blossom.example/" + encrypted.sha256,
+        key: encrypted.encryption.key,
+        nonce: encrypted.encryption.nonce,
+        hash: encrypted.originalSha256,
+      });
+      expect(await decryptMedia(encrypted.ciphertext, pointer)).toEqual(plaintext);
+    }
+    expect(plaintext).toEqual(new TextEncoder().encode("hello attachment"));
+  });
+
+  it("encryptMedia uses a fresh key and nonce for every file", async () => {
+    const bytes = new TextEncoder().encode("same file");
+    const [a, b] = [await encryptMedia(bytes), await encryptMedia(bytes)];
+    expect(a.encryption.key).not.toBe(b.encryption.key);
+    expect(a.encryption.nonce).not.toBe(b.encryption.nonce);
+    expect(a.sha256).not.toBe(b.sha256);
+    expect(a.originalSha256).toBe(b.originalSha256);
+    expect(a.encryption.key).toMatch(/^[0-9a-f]{64}$/);
+    expect(a.encryption.nonce).toMatch(/^[0-9a-f]{32}$/);
   });
 
   for (const inputType of ["Uint8Array", "Buffer"] as const) {
