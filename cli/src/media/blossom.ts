@@ -1,12 +1,21 @@
 // INTERIM: remove when the core library ships a Blossom upload adapter; keep it if core declines to.
-import { Actions, createUploadAuth, type Signer as BlossomSign } from "blossom-client-sdk";
-
-const { uploadBlob } = Actions;
+import {
+  type BlobDescriptor,
+  createUploadAuth,
+  encodeAuthorizationHeader,
+  HTTPError,
+  type SignedEvent,
+  type Signer as BlossomSign,
+} from "blossom-client-sdk";
 
 export type { BlossomSign };
 
-/** The SDK's single-server upload. */
-export type UploadBlob = typeof uploadBlob;
+/** One server's upload: store `blob` on `server` with the signed authorization, resolving the server's descriptor. */
+export type UploadBlob = (
+  server: URL,
+  blob: Blob,
+  options: { auth: SignedEvent; signal?: AbortSignal },
+) => Promise<BlobDescriptor>;
 
 /** A blob stored on a Blossom server. */
 export interface BlossomBlob {
@@ -15,16 +24,73 @@ export interface BlossomBlob {
   size: number;
 }
 
+/** Thrown when every server refused an upload; `servers` are the origins tried, in order. */
+export class BlossomUploadRefusedError extends Error {
+  override name = "BlossomUploadRefusedError";
+  constructor(readonly servers: string[], readonly failures: string[]) {
+    super(`Every Blossom server refused the upload (${failures.join("; ")})`);
+  }
+}
+
+/** The authorization header in standard, padded base64, for servers that only decode that form. */
+function paddedAuthorizationHeader(auth: SignedEvent): string {
+  const token = encodeAuthorizationHeader(auth).slice("Nostr ".length).replace(/-/g, "+").replace(/_/g, "/");
+  return `Nostr ${token}${"=".repeat((4 - token.length % 4) % 4)}`;
+}
+
+/** Preflight answers that still allow a plain `PUT /upload`: servers without (or with a stricter) BUD-06 check. Size,
+ *  type and payment refusals stay final, so a refused file is not sent only to be refused again. */
+function tryPutAfter(status: number): boolean {
+  return status >= 400 && status < 500 && ![402, 413, 415].includes(status);
+}
+
+/**
+ * Upload one blob with BUD-06 preflight (`HEAD /upload`) and BUD-02 `PUT /upload`. Unlike the SDK's `uploadBlob`, a
+ * preflight refusal such as 400 or 405 still attempts the upload, and a 401 to the BUD-11 base64url token is retried
+ * once with padded standard base64, which some servers require.
+ */
+export function createUploadBlob(fetcher: typeof fetch = fetch): UploadBlob {
+  return async (server, blob, { auth, signal }) => {
+    const url = new URL("/upload", server);
+    const sha256 = auth.tags.find((tag) => tag[0] === "x")?.[1] ?? "";
+    const headers = (authorization: string): Record<string, string> => ({
+      "Authorization": authorization,
+      "X-SHA-256": sha256,
+    });
+    const tokens = [encodeAuthorizationHeader(auth), paddedAuthorizationHeader(auth)];
+    const preflight = await fetcher(url, {
+      method: "HEAD",
+      signal,
+      headers: {
+        ...headers(tokens[0]),
+        "X-Content-Length": String(blob.size),
+        ...(blob.type ? { "X-Content-Type": blob.type } : {}),
+      },
+    });
+    await preflight.body?.cancel();
+    if (!preflight.ok && !tryPutAfter(preflight.status)) await HTTPError.handleErrorResponse(preflight);
+    let response: Response | undefined;
+    for (const token of tokens) {
+      await response?.body?.cancel();
+      response = await fetcher(url, { method: "PUT", body: blob, signal, headers: headers(token) });
+      if (response.status !== 401) break;
+    }
+    await HTTPError.handleErrorResponse(response!);
+    return await response!.json() as BlobDescriptor;
+  };
+}
+
 /**
  * Upload `blob` (whose hex SHA-256 is `sha256`) to the first server that accepts it, trying each in order. A server
- * that reports a different hash counts as a failure. Throws with every server's error.
+ * that reports a different hash counts as a failure. Throws {@link BlossomUploadRefusedError} with every server's
+ * error.
  */
 export async function uploadToServers(
   servers: readonly URL[],
   blob: Blob,
   sha256: string,
   sign: BlossomSign,
-  { signal, upload = uploadBlob }: { signal?: AbortSignal; upload?: UploadBlob } = {},
+  { signal, upload = createUploadBlob() }: { signal?: AbortSignal; upload?: UploadBlob } = {},
 ): Promise<BlossomBlob> {
   if (!servers.length) throw new Error("No Blossom servers to upload to");
   // One authorization covers the blob on every server.
@@ -38,8 +104,9 @@ export async function uploadToServers(
       return { url: stored.url, sha256, size: stored.size };
     } catch (error) {
       if (signal?.aborted) throw error;
-      failures.push(`${server.origin}: ${(error as Error).message}`);
+      const reason = error instanceof HTTPError ? `HTTP ${error.status} ${error.message}` : (error as Error).message;
+      failures.push(`${server.origin}: ${reason}`);
     }
   }
-  throw new Error(`Every Blossom server refused the upload (${failures.join("; ")})`);
+  throw new BlossomUploadRefusedError(servers.map((server) => server.origin), failures);
 }

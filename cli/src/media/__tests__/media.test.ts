@@ -3,7 +3,7 @@ import { decryptMedia, normalizeMediaAttachment } from "@applesauce/concord/help
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import { Media } from "@applesauce/concord/client";
 import type { ConcordUploadTargets } from "@applesauce/concord/client";
-import type { UploadBlob } from "../blossom.ts";
+import { BlossomUploadRefusedError, createUploadBlob, type UploadBlob, uploadToServers } from "../blossom.ts";
 import { encryptMedia } from "../encrypt.ts";
 import { extensionFor, mimeFor } from "../mime.ts";
 import { publicMediaTransport } from "../transport.ts";
@@ -109,6 +109,80 @@ Deno.test("the uploader never falls back from refusing community servers to the 
   };
   await expect(uploader.upload(new File(["x"], "x"), "c", { targets: community })).rejects.toThrow("HTTP 500");
   expect(calls.map((c) => c.server)).toEqual(["https://community.example"]);
+});
+
+/** A Blossom server stand-in for `fetch`: answers the preflight with `head`, and stores PUTs whose token it accepts. */
+function blossomFetch(head: number, accepts: (authorization: string) => boolean = () => true) {
+  const requests: { method: string; authorization: string }[] = [];
+  const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    const authorization = headers.get("authorization") ?? "";
+    requests.push({ method: init?.method ?? "GET", authorization });
+    if (init?.method === "HEAD") return new Response(null, { status: head, headers: { "x-reason": "no preflight" } });
+    if (!accepts(authorization)) return new Response(null, { status: 401, headers: { "x-reason": "invalid token" } });
+    const bytes = new Uint8Array(await (init!.body as Blob).arrayBuffer());
+    const sha256 = await sha256Hex(bytes);
+    return Response.json({
+      url: new URL(`/${sha256}`, input as URL).href,
+      sha256,
+      size: bytes.byteLength,
+      uploaded: 1,
+    });
+  }) as typeof fetch;
+  return { requests, fetcher };
+}
+
+const decodeToken = (authorization: string) =>
+  JSON.parse(atob(authorization.slice(6).replace(/-/g, "+").replace(/_/g, "/")));
+
+Deno.test("an upload still PUTs after a refused or unsupported preflight, but not after a size refusal", async () => {
+  const blob = new Blob([new Uint8Array([1, 2, 3])]);
+  const sha256 = await sha256Hex(new Uint8Array([1, 2, 3]));
+  for (const head of [200, 400, 404, 405]) {
+    const { requests, fetcher } = blossomFetch(head);
+    const stored = await uploadToServers([new URL("https://a.example/")], blob, sha256, sign, {
+      upload: createUploadBlob(fetcher),
+    });
+    expect(stored).toEqual({ url: `https://a.example/${sha256}`, sha256, size: 3 });
+    expect(requests.map((r) => r.method)).toEqual(["HEAD", "PUT"]);
+    // BUD-11 base64url without padding first.
+    expect(requests[1].authorization).toMatch(/^Nostr [A-Za-z0-9_-]+$/);
+    expect(decodeToken(requests[1].authorization).kind).toBe(24242);
+  }
+  const { requests, fetcher } = blossomFetch(413);
+  await expect(uploadToServers([new URL("https://a.example/")], blob, sha256, sign, {
+    upload: createUploadBlob(fetcher),
+  })).rejects.toThrow("https://a.example: HTTP 413 no preflight");
+  expect(requests.map((r) => r.method)).toEqual(["HEAD"]);
+});
+
+Deno.test("an upload retries a refused token once in padded standard base64", async () => {
+  const bytes = new Uint8Array([4, 5]);
+  const sha256 = await sha256Hex(bytes);
+  // Grow the content until the event's JSON needs base64 padding.
+  let auth = await sign({ kind: 24242, created_at: 1, content: "", tags: [["t", "upload"], ["x", sha256]] });
+  while (JSON.stringify(auth).length % 3 === 0) auth = { ...auth, content: auth.content + "a" };
+  const { requests, fetcher } = blossomFetch(404, (authorization) => authorization.endsWith("="));
+  const stored = await createUploadBlob(fetcher)(new URL("https://a.example/"), new Blob([bytes]), { auth });
+  expect(stored.sha256).toBe(sha256);
+  const puts = requests.filter((r) => r.method === "PUT");
+  expect(puts).toHaveLength(2);
+  expect(puts[0].authorization).toMatch(/^Nostr [A-Za-z0-9_-]+$/);
+  expect(puts[1].authorization).toMatch(/^Nostr [A-Za-z0-9+/]+=+$/);
+  expect(decodeToken(puts[1].authorization)).toEqual(auth);
+});
+
+Deno.test("every server refusing names the servers tried", async () => {
+  const { fetcher } = blossomFetch(500);
+  const refused = await uploadToServers(
+    [new URL("https://a.example/"), new URL("https://b.example/")],
+    new Blob(["x"]),
+    "0".repeat(64),
+    sign,
+    { upload: createUploadBlob(fetcher) },
+  ).catch((error) => error);
+  expect(refused).toBeInstanceOf(BlossomUploadRefusedError);
+  expect(refused.servers).toEqual(["https://a.example", "https://b.example"]);
 });
 
 Deno.test("the public transport allows any public HTTP(S) origin and refuses local and malformed ones", async () => {

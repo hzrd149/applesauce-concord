@@ -172,6 +172,9 @@
 
 ### Fixed
 
+- `concord message send --file` and `concord reply --file` now upload to Blossom servers that refuse the BUD-06
+  upload check or the unpadded authorization token, such as flower-cache and `nak serve --blossom`.
+
 - `concord daemon restart` now starts a usable replacement even when the previous daemon takes time to shut down.
 - `concord watch` reconnects when the daemon replaces its client in-process (a `config set` reload or a signer change)
   instead of silently watching the disposed one, and never resumes a cursor across signers: `watch` takes a `signer`
