@@ -31,6 +31,7 @@ import { loadMemberProfile } from "./methods/profile.ts";
 import { castUser } from "applesauce-common/casts/user";
 import { createBlossomUploader } from "../media/uploader.ts";
 import { publicMediaTransport } from "../media/transport.ts";
+import { type MediaRetirement, removeTree, retireMedia } from "./media-files.ts";
 
 type Signer = PrivateKeySigner | NostrConnectSigner;
 
@@ -111,6 +112,7 @@ export class Session implements DaemonSession, SessionAccess {
   #profiles?: ProfileAccess;
   #directory?: MemberDirectory;
   #removals?: Subscription;
+  #mediaFiles?: MediaRetirement;
   #lane: Promise<unknown> = Promise.resolve();
   /** Emits the running client after every queued signer/client transition; see {@link SessionAccess.replaced$}. */
   readonly #replaced = new Subject<ConcordClient | undefined>();
@@ -269,8 +271,8 @@ export class Session implements DaemonSession, SessionAccess {
       relays: config.relays?.length ? config.relays : undefined,
       extraRelays: config.extraRelays?.length ? config.extraRelays : undefined,
       historySync: config.historySync,
-      // Attachments go to the user's Blossom servers (kind 10063). Communities cannot name servers of their own yet;
-      // once they can, theirs come first.
+      // Attachments go to the user's Blossom servers (kind 10063). TODO: try the community's own server list first
+      // once the library exposes it as a first-class API.
       uploader: createBlossomUploader({
         servers: async () =>
           (await castUser(pubkey, eventStore).blossomServers$.$first(SERVER_LIST_WAIT, undefined)) ?? [],
@@ -300,6 +302,8 @@ export class Session implements DaemonSession, SessionAccess {
       },
     );
     this.#clientReady.catch(() => {});
+    // Decrypted attachments live only as long as their community stays joined.
+    this.#mediaFiles = retireMedia(client, this.paths.media, this.#clientReady, log);
   }
 
   async #deactivate(): Promise<void> {
@@ -310,6 +314,8 @@ export class Session implements DaemonSession, SessionAccess {
     this.#directory = undefined;
     this.#removals?.unsubscribe();
     this.#removals = undefined;
+    this.#mediaFiles?.unsubscribe();
+    this.#mediaFiles = undefined;
     if (client) {
       const communities = client.communities$.value
         .map((state) => client.getCommunity(state.material.community_id))
@@ -355,11 +361,20 @@ export class Session implements DaemonSession, SessionAccess {
       if (Deno.env.get(NSEC_ENV)) {
         throw new CliError("BAD_REQUEST", `${NSEC_ENV} is set for the daemon and overrides the stored signer`);
       }
+      const before = this.#signerStatus.pubkey;
       await this.#deactivate();
-      if (stored) await saveStoredSigner(this.paths, stored);
-      else await clearStoredSigner(this.paths);
-      if (live && stored) await this.#activate(live, stored.type);
-      else await this.#restore();
+      try {
+        if (stored) await saveStoredSigner(this.paths, stored);
+        else await clearStoredSigner(this.paths);
+        if (live && stored) await this.#activate(live, stored.type);
+        else await this.#restore();
+      } finally {
+        // A logout or a new identity takes every decrypted attachment of the old one with it, even when the new one
+        // fails to start. Nothing can save into media/ meanwhile: downloads wait for this transition.
+        if (!stored || before !== this.#signerStatus.pubkey) {
+          await removeTree(this.paths.media).catch((error) => log(`media cleanup failed: ${error.message}`));
+        }
+      }
       return this.#signerStatus;
     });
   }

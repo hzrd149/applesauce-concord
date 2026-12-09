@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import type { ConcordMediaResult } from "@applesauce/concord/client";
-import { BehaviorSubject, of } from "rxjs";
+import { BehaviorSubject, of, Subject } from "rxjs";
 import { NoBlossomServersError } from "../../../media/uploader.ts";
 import { resolvePaths } from "../../../paths.ts";
 import { CliError } from "../../../rpc/errors.ts";
@@ -39,6 +39,7 @@ function world(dataDir: string, options: {
   send?: () => Promise<string>;
   reply?: () => Promise<unknown>;
 } = {}) {
+  const memberships = { entries: [{ community_id: communityId }], tombstones: [] as { community_id: string }[] };
   const seen: { send?: Record<string, unknown>; reply?: Record<string, unknown>; loads: string[] } = { loads: [] };
   const channel = {
     id: "ch",
@@ -77,6 +78,7 @@ function world(dataDir: string, options: {
   const client = {
     communities$: new BehaviorSubject([{ material: { community_id: communityId }, metadata: { name: "Test" } }]),
     getCommunity: () => community,
+    memberships: () => memberships,
   };
   const session = {
     paths: resolvePaths(dataDir),
@@ -87,7 +89,7 @@ function world(dataDir: string, options: {
         lookup: () => ({ user: () => undefined, role: () => undefined }),
       }),
   } as unknown as SessionAccess;
-  return { seen, session };
+  return { seen, session, memberships };
 }
 
 function ctx() {
@@ -194,7 +196,7 @@ Deno.test("message.reply refuses files for a thread target instead of retrying w
   }
 });
 
-Deno.test("media.get saves the decrypted file under media/, named by content hash", async () => {
+Deno.test("media.get saves the decrypted file under media/<community>/, named by content hash", async () => {
   const dir = await Deno.makeTempDir();
   try {
     const { seen, session } = world(dir);
@@ -205,7 +207,7 @@ Deno.test("media.get saves the decrypted file under media/, named by content has
       type: string;
       index: number;
     };
-    expect(file.path).toBe(`${dir}/media/${plainHash}.png`);
+    expect(file.path).toBe(`${dir}/media/${communityId}/${plainHash}.png`);
     expect(file).toMatchObject({ size: 3, type: "image/png", index: 0 });
     expect(await Deno.readFile(file.path)).toEqual(new Uint8Array([1, 2, 3]));
     expect((await Deno.stat(file.path)).mode! & 0o777).toBe(0o600);
@@ -263,6 +265,40 @@ Deno.test("media.get maps unavailable reads and bad selections to error codes", 
     expect(await code(Promise.resolve(get({ ...ref, message: bare.id }, ctx().context)))).toBe("NOT_FOUND");
     expect(await code(Promise.resolve(get({ ...ref, message: message.id, output: "rel/path" }, ctx().context))))
       .toBe("BAD_REQUEST");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("media.get drops a default-saved file when the community is left or the client replaced meanwhile", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const leaving = world(dir, {
+      load: () => {
+        leaving.memberships.tombstones.push({ community_id: communityId });
+        return { status: "ready", blob: new Blob([new Uint8Array([1])]) };
+      },
+    });
+    const get = mediaHandlers(leaving.session)["media.get"]!;
+    expect(await code(Promise.resolve(get({ ...ref, message: message.id }, ctx().context)))).toBe("NOT_FOUND");
+    expect([...Deno.readDirSync(`${dir}/media/${communityId}`)]).toEqual([]);
+    // A file the user named is theirs to keep.
+    const kept = await get({ ...ref, message: message.id, output: `${dir}/kept.png` }, ctx().context);
+    expect(await Deno.readFile((kept as { path: string }).path)).toEqual(new Uint8Array([1]));
+
+    const replaced$ = new Subject<undefined>();
+    const swapping = world(dir, {
+      load: () => {
+        replaced$.next(undefined);
+        return { status: "ready", blob: new Blob([new Uint8Array([2])]) };
+      },
+    });
+    const session = { ...swapping.session, paths: swapping.session.paths, replaced$ } as SessionAccess;
+    expect(
+      await code(Promise.resolve(mediaHandlers(session)["media.get"]!({ ...ref, message: message.id }, ctx().context))),
+    )
+      .toBe("NOT_FOUND");
+    expect([...Deno.readDirSync(`${dir}/media/${communityId}`)]).toEqual([]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

@@ -5,8 +5,12 @@ import { mimeFor } from "../../media/mime.ts";
 import { NoBlossomServersError } from "../../media/uploader.ts";
 import type { HandlerContext } from "../server.ts";
 
-/** The largest file one attachment may be. */
-export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+/**
+ * The largest file one attachment may be: the library's default download limit of 32 MiB of ciphertext, less the
+ * 16-byte AES-GCM tag, so clients on default limits can open it. TODO: take it from the library once it exports
+ * `DEFAULT_MEDIA_MAX_BYTES`.
+ */
+export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024 - 16;
 
 /** Read the files to attach: absolute paths to regular files within {@link MAX_UPLOAD_BYTES}, typed by extension. */
 export async function loadFiles(paths: readonly string[] | undefined): Promise<File[] | undefined> {
@@ -18,7 +22,10 @@ export async function loadFiles(paths: readonly string[] | undefined): Promise<F
     if (!info) throw new CliError("BAD_REQUEST", `No such file: ${path}`);
     if (!info.isFile) throw new CliError("BAD_REQUEST", `Not a regular file: ${path}`);
     if (info.size > MAX_UPLOAD_BYTES) {
-      throw new CliError("BAD_REQUEST", `${path} is larger than ${MAX_UPLOAD_BYTES / 1024 / 1024} MiB`);
+      throw new CliError(
+        "BAD_REQUEST",
+        `${path} is larger than the ${MAX_UPLOAD_BYTES}-byte attachment limit (32 MiB less 16 bytes)`,
+      );
     }
     const name = basename(path);
     files.push(new File([await Deno.readFile(path)], name, { type: mimeFor(name) }));

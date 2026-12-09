@@ -110,3 +110,25 @@ Deno.test("a session announces every in-process client replacement, and which id
   await session.dispose();
   await Deno.remove(dir, { recursive: true });
 });
+
+Deno.test("a new identity or a logout deletes the saved media of the old one", async () => {
+  const dir = await Deno.makeTempDir();
+  const paths = resolvePaths(dir);
+  await saveConfig(paths, { relays: ["ws://127.0.0.1:1"] });
+  await saveStoredSigner(paths, { type: "key", key: generateKey() });
+  const session = new Session(paths);
+  const save = () => Deno.mkdir(`${paths.media}/${"c".repeat(64)}`, { recursive: true });
+  session.start();
+  await save();
+  await session.handlers()["signer.setKey"]!({ generate: true, force: true }, ctx());
+  expect(await exists(paths.media)).toBe(false);
+  await save();
+  await session.handlers()["signer.logout"]!({ force: true }, ctx());
+  expect(await exists(paths.media)).toBe(false);
+  await session.dispose();
+  await Deno.remove(dir, { recursive: true });
+});
+
+function exists(path: string): Promise<boolean> {
+  return Deno.stat(path).then(() => true, () => false);
+}

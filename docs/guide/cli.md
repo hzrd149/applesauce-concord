@@ -258,7 +258,8 @@ mentions and authors by name, and `--json` messages carry `authorName`, `mention
 
 Attach files with `--file` (repeatable); the text may then be left out. The daemon encrypts each file with a fresh key
 and uploads only the ciphertext to your Blossom servers, taken from the server list (kind 10063) your identity
-publishes. Without one, sending files fails with a hint. A file may be up to 100 MiB.
+publishes. Without one, sending files fails with a hint. A file may be up to 32 MiB, the most other clients download by
+default.
 
 ```sh
 concord message send Team general "screenshot of the bug" --file ./bug.png
@@ -271,7 +272,7 @@ their index. In `--json` output each message carries `attachments` (index, URL, 
 decryption keys. `media get` downloads one, checks its hash, decrypts it and saves it, printing the path:
 
 ```sh
-concord media get Team general 049d8fdf             # the first attachment, saved under <data dir>/media/
+concord media get Team general 049d8fdf             # the first attachment, saved under <data dir>/media/<community id>/
 concord media get Team general 049d8fdf -i 1 -o ~/Downloads/
 concord --json media get Team general 049d8fdf | jq -r .path   # then open the file
 ```
@@ -279,6 +280,13 @@ concord --json media get Team general 049d8fdf | jq -r .path   # then open the f
 Files are named by their content hash, so fetching one twice reuses the same path. Downloads come from any public HTTPS
 server, never from local or private addresses; attachments sent without encryption are refused. Downloads stop at 32 MiB
 unless you pass `--max-bytes`.
+
+Files saved to the default location are a local cache of decrypted content, and the daemon deletes them:
+
+- for one community, when it is left, here or on another device, or a Refounding removes you;
+- all of them, when the identity logs out or changes.
+
+A dissolved community stays joined, so its files stay. Files saved with `-o` are yours, and the CLI never touches them.
 
 ## Forum threads
 
