@@ -6,18 +6,24 @@ import type { EventStore } from "applesauce-core";
 import { kinds } from "applesauce-core/helpers/event";
 import { getOutboxes } from "applesauce-core/helpers/mailboxes";
 import {
+  catchError,
   combineLatest,
+  defer,
   distinctUntilChanged,
+  EMPTY,
   filter,
   finalize,
   from,
+  ignoreElements,
   map,
   merge,
   Observable,
   of,
+  share,
   Subscription,
   switchMap,
   takeUntil,
+  tap,
   timer,
 } from "rxjs";
 import { chooseUploadTargets, type ConcordUploadTargets, sameUploadTargets } from "../../helpers/media-servers.ts";
@@ -29,25 +35,37 @@ export const USER_MEDIA_SERVERS_WAIT_MS: number = 5_000;
  *  lands in the store for the next upload. */
 export const USER_LIST_BACKGROUND_LOAD_MS: number = 60_000;
 
+/** The refresh of each user's list in flight, per store: snapshots that overlap share one load. */
+const userListRefreshes = new WeakMap<EventStore, Map<string, Observable<never>>>();
+
 /**
- * Ask the store's loader for the user's newest list (hinting their outboxes when the store holds them), adding what it finds to the store, until the load completes,
- * {@link USER_LIST_BACKGROUND_LOAD_MS} passes or `until` emits. Calls `done` once the load ends for any reason.
+ * The user's list refresh in flight, started by its first subscriber and shared by every snapshot until it ends: it
+ * asks the store's loader for the newest list (hinting the user's outboxes when the store holds them) and adds what it
+ * finds to the store. It completes when the load ends or {@link USER_LIST_BACKGROUND_LOAD_MS} passes, and stops early
+ * once every snapshot has detached.
  */
-function refreshUserList(
-  eventStore: EventStore,
-  pubkey: string,
-  until: Observable<unknown> | undefined,
-  done: () => void,
-): Subscription {
-  // The user's outboxes, when the store knows them, are where another app most likely published a newer list.
-  const mailboxes = eventStore.getReplaceable(kinds.RelayList, pubkey);
-  const relays = mailboxes ? getOutboxes(mailboxes) : undefined;
-  const load = eventStore.eventLoader!({ kind: BLOSSOM_SERVER_LIST_KIND, pubkey, relays });
-  return from(load).pipe(
+function userListRefresh(eventStore: EventStore, pubkey: string): Observable<never> {
+  let users = userListRefreshes.get(eventStore);
+  if (!users) userListRefreshes.set(eventStore, users = new Map());
+  const existing = users.get(pubkey);
+  if (existing) return existing;
+  const refresh: Observable<never> = defer(() => {
+    // The user's outboxes, when the store knows them, are where another app most likely published a newer list.
+    const mailboxes = eventStore.getReplaceable(kinds.RelayList, pubkey);
+    const relays = mailboxes ? getOutboxes(mailboxes) : undefined;
+    return from(eventStore.eventLoader!({ kind: BLOSSOM_SERVER_LIST_KIND, pubkey, relays }));
+  }).pipe(
     takeUntil(timer(USER_LIST_BACKGROUND_LOAD_MS)),
-    until ? takeUntil(until) : (source) => source,
-    finalize(done),
-  ).subscribe({ next: (event) => event && eventStore.add(event), error: () => {} });
+    tap((event) => event && eventStore.add(event)),
+    ignoreElements(),
+    catchError(() => EMPTY),
+    finalize(() => {
+      if (users.get(pubkey) === refresh) users.delete(pubkey);
+    }),
+    share(),
+  );
+  users.set(pubkey, refresh);
+  return refresh;
 }
 
 /**
@@ -136,7 +154,8 @@ export interface SnapshotUploadTargetsOptions {
   eventStore: EventStore;
   /** The user whose list is awaited. */
   pubkey: string;
-  /** Abandons the wait with the signal's reason, ending the list subscription, its load and the timer. */
+  /** Abandons the wait with the signal's reason, ending the list subscription, the timer, and the load unless another
+   *  snapshot shares it. */
   signal?: AbortSignal;
   /** Ends the background refresh of the user's list, e.g. when the community is disposed. */
   until?: Observable<unknown>;
@@ -185,7 +204,8 @@ function snapshotTargets(
       subscription.unsubscribe();
       signal?.removeEventListener("abort", onAbort);
       if (error === undefined) return resolve(value ?? { servers: [], source: "none", fallback: [] });
-      // An abandoned wait ends its load too; an answered one leaves it to finish in the background.
+      // An abandoned wait detaches from the load (ending it when no other snapshot shares it); an answered one leaves
+      // it to finish in the background.
       refresh?.unsubscribe();
       reject(error);
     };
@@ -193,7 +213,9 @@ function snapshotTargets(
     signal?.addEventListener("abort", onAbort, { once: true });
     const startRefresh = () => {
       if (refresh || !canLoad) return;
-      refresh = refreshUserList(eventStore, pubkey, options.until, () => finish(latest));
+      let shared = userListRefresh(eventStore, pubkey);
+      if (options.until) shared = shared.pipe(takeUntil(options.until));
+      refresh = shared.subscribe({ complete: () => finish(latest) });
     };
     // Values the source replays synchronously (cached lists) are settled together, so the first placeholder emission
     // never wins over a list the store already holds.

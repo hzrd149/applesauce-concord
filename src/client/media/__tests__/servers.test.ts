@@ -228,6 +228,38 @@ describe("snapshotUploadTargets", () => {
     store.dispose();
   });
 
+  it("shares one refresh between overlapping snapshots, ending it only when the last one detaches", async () => {
+    using time = new FakeTime();
+    const { signer, pubkey } = await user();
+    const { store, loads, answer } = loadingStore();
+    const lists = () => loads.requested.filter((kind) => kind === 10063).length;
+
+    // Two waits and a cached-list upload in the background: one load between them.
+    const aborted = new AbortController();
+    const first = snapshotUploadTargets(of([]), { eventStore: store, pubkey, signal: aborted.signal });
+    const second = snapshotUploadTargets(of([]), { eventStore: store, pubkey });
+    expect(lists()).toBe(1);
+    // Abandoning one wait leaves the load running for the other.
+    aborted.abort(new Error("gone"));
+    await expect(first).rejects.toThrow("gone");
+    expect(loads.activeLists).toBe(1);
+    answer(await serverList(signer, ["https://u.test"], 1));
+    expect(await second).toEqual(USER);
+    expect(loads.activeLists).toBe(0);
+
+    // Once that load has ended, the next snapshot starts a fresh one.
+    const until = new Subject<void>();
+    expect(await snapshotUploadTargets(of([]), { eventStore: store, pubkey, until })).toEqual(USER);
+    expect(await snapshotUploadTargets(of([]), { eventStore: store, pubkey, until })).toEqual(USER);
+    expect(lists()).toBe(2);
+    expect(loads.activeLists).toBe(1);
+    // Both detach when their community is disposed, and the shared load ends with its bound's timer.
+    until.next();
+    expect(loads.activeLists).toBe(0);
+    store.dispose();
+    expect(time.next()).toBe(false);
+  });
+
   it("rejects with the abort reason, ending the subscription and the timer", async () => {
     const { pubkey } = await user();
     const { store, loads } = loadingStore();
