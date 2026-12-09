@@ -283,8 +283,9 @@ was mentioned and any `unresolved` tokens.
 ## Watch for activity
 
 `concord watch` streams new messages as one line each (one JSON object with `--json`), naming the community, channel,
-author and, for thread replies, the thread title. It reconnects on its own when the daemon restarts and resumes where it
-stopped, so nothing is missed or repeated.
+author and, for thread replies, the thread title. It reconnects on its own when the daemon restarts or replaces its
+client in-process (a `config set` reload, a signer change) and resumes where it stopped, so nothing is missed or
+repeated.
 
 ```sh
 concord watch Team                       # every new message in Team
@@ -319,10 +320,12 @@ concord watch Team --for-me --cursor me --once --timeout 30m
 ```
 
 `--cursor <name>` saves the resume point in the data directory, so a later run picks up exactly after the last event it
-printed. `--once` prints the waiting backlog and exits, or waits for the next event when there is none; `--count n`
-exits after n events; `--timeout` exits with code 3 when nothing arrived in time. `--heartbeat 5m` prints a `heartbeat`
-line (`{"type":"heartbeat"}` with `--json`) after five minutes without output, so a supervisor can tell an idle feed
-from a hung one; it never counts as an event.
+printed. The cursor remembers which signer it was saved under: when the daemon signs as someone else, the watch starts
+over from now (with a note on stderr) instead of silently resuming another identity's cursor. `--once` prints the
+waiting backlog and exits, or waits for the next event when there is none; `--count n` exits after n events; `--timeout`
+exits with code 3 when nothing arrived in time. `--heartbeat 5m` prints a `heartbeat` line (`{"type":"heartbeat"}` with
+`--json`) after five minutes without output, so a supervisor can tell an idle feed from a hung one; it never counts as
+an event.
 
 ```sh
 concord cursor list                  # saved cursors and where each resumes
@@ -339,6 +342,10 @@ stable across restarts and safe for deduplication. Keep your own cursor:
 
 - Messages can arrive late and out of order, so resume from about ten minutes before the newest event you have handled
   and pass the ids you handled in that window as `skip`. A message that arrives later than that window is not delivered.
+- Pass `signer` (the pubkey your cursor belongs to) with the resume point: if the daemon signs as someone else, the
+  stream ends instead of resuming, so drop your cursor and start over.
+- The stream also ends when the daemon replaces its client in-process (a config reload or signer change): reconnect and
+  resume as after a restart, re-checking `signer.status` first.
 - With `forMe`, a `{"type":"seen","id","createdAt"}` event marks a message judged and left out. Count it as handled: it
   needs no action, and recording it stops a later change (you join its thread) from delivering an old message.
 - Catch-up reads at most 2,000 messages per channel from what the daemon holds locally. When it stops before `since`,

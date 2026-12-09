@@ -99,11 +99,12 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function runWatch(options: unknown, params: WatchParams, run: WatchRun = {}): Promise<number> {
   const paths = pathsFor(options);
   const { autostart } = globals(options);
-  const start = run.since !== undefined
-    ? { since: run.since }
-    : (run.cursor ? await loadCursor(paths, run.cursor) : undefined) ??
-      { since: Math.floor(Date.now() / 1000) - 2 };
-  const tracker = new CursorTracker(start);
+  const saved = run.cursor ? await loadCursor(paths, run.cursor) : undefined;
+  const start = run.since !== undefined ? { since: run.since } : saved ?? { since: Math.floor(Date.now() / 1000) - 2 };
+  let tracker = new CursorTracker(start);
+  // The identity the cursor belongs to: a daemon that signs as someone else gets a fresh start, never the old
+  // identity's cursor.
+  let identity = saved?.signer;
   const finished = Promise.withResolvers<number>();
   let exit: number | undefined;
   const finish = (code: number) => {
@@ -146,7 +147,9 @@ export async function runWatch(options: unknown, params: WatchParams, run: Watch
       if (!tracker.record(id, at)) return;
       if (run.cursor) {
         const cursor = tracker.saved;
-        saving = saving.then(() => saveCursor(paths, run.cursor!, cursor)).catch((e) => note(`cursor: ${e.message}`));
+        saving = saving.then(() => saveCursor(paths, run.cursor!, { ...cursor, signer: identity })).catch((e) =>
+          note(`cursor: ${e.message}`)
+        );
       }
       // Judged and left out: remember it so a resume never delivers it, but print nothing.
       if (event.type === "seen") return;
@@ -190,7 +193,22 @@ export async function runWatch(options: unknown, params: WatchParams, run: Watch
       if (connected) note("reconnected; resuming");
       connected = true;
       try {
-        const stream = rpc.stream("watch", { ...params, ...tracker.cursor }, (data) => {
+        // Learn who the daemon signs as before streaming: a changed signer means this run's cursor belongs to
+        // another identity, so start over instead of silently resuming it under the new one.
+        const status = await rpc.call("signer.status", {}).catch(() => undefined);
+        const signer = status?.state === "ready" ? status.pubkey : undefined;
+        if (signer && signer !== identity) {
+          if (identity !== undefined) {
+            tracker = new CursorTracker({ since: run.since ?? Math.floor(Date.now() / 1000) - 2 });
+            note(
+              `the daemon now signs as ${shortNpub(signer)}; ${
+                run.cursor ? `cursor "${run.cursor}"` : "the watch"
+              } starts over`,
+            );
+          }
+          identity = signer;
+        }
+        const stream = rpc.stream("watch", { ...params, ...tracker.cursor, signer: identity }, (data) => {
           if ((data as WatchEvent).type === "ready") {
             backoff = 500;
             live = true;

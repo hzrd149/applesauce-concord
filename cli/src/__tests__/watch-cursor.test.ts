@@ -48,6 +48,23 @@ Deno.test("named cursors round-trip and reject path-like names", async () => {
   }
 });
 
+Deno.test("a saved cursor remembers which signer it belongs to, and drops a malformed one", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const paths = resolvePaths(dir);
+    const signer = "a".repeat(64);
+    await saveCursor(paths, "inbox", { since: 5, delivered: [["x", 7]], signer });
+    expect(await loadCursor(paths, "inbox")).toEqual({ since: 5, delivered: [["x", 7]], signer });
+    await Deno.writeTextFile(
+      `${paths.dataDir}/cursors/inbox.json`,
+      JSON.stringify({ since: 1, delivered: [], signer: 5 }),
+    );
+    expect(await loadCursor(paths, "inbox")).toEqual({ since: 1, delivered: [] });
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("a reloaded cursor keeps skipping what it delivered until the window passes it", () => {
   const first = new CursorTracker({ since: 1_000 });
   first.record("a", 1_100);

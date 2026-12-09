@@ -71,7 +71,7 @@ function fake(backlog: ConcordChannelMessage[]) {
     client: () => Promise.resolve(client),
     directory: () => Promise.reject(new Error("none")),
   } as unknown as SessionAccess;
-  return { live, session, community };
+  return { live, session, community, client };
 }
 
 async function watch(
@@ -257,6 +257,7 @@ async function start(session: SessionAccess, params: WatchParams) {
   return {
     events,
     settle,
+    done: run,
     kinds: () =>
       events.filter((e) => e.type !== "ready" && e.type !== "seen").map((e) =>
         e.type === "message"
@@ -341,4 +342,67 @@ Deno.test("watch refuses community together with communities, and channel filter
   await expect(start(w.session, { communities: ["Alpha", "Beta"], channels: ["general"] })).rejects.toThrow(
     "needs a single community",
   );
+});
+
+/** A session double whose client the test swaps in-process, the way a config reload or signer change does. */
+function replaceable(initial: ReturnType<typeof fake>) {
+  const replaced = new Subject<unknown>();
+  let client: unknown = initial.client;
+  const session = {
+    client: () => Promise.resolve(client),
+    directory: () => Promise.reject(new Error("none")),
+    replaced$: replaced,
+  } as unknown as SessionAccess;
+  return {
+    session,
+    /** Install the client a reload or signer change built, and tell the session's watchers. */
+    swap: (next: unknown) => {
+      client = next;
+      replaced.next(next);
+    },
+  };
+}
+
+Deno.test("watch ends when a config reload replaces the client, and a later call resumes on the replacement", async () => {
+  const a = fake([msg("m1", 110)]);
+  const b = fake([msg("m1", 110), msg("m2", 120)]);
+  const { session, swap } = replaceable(a);
+  const s = await start(session, { since: 100, skip: ["m1"] });
+  swap(b.client); // a config.set reloaded the same identity onto a fresh client
+  await s.done; // the stream ended instead of silently watching the disposed client
+  // Cleanup: late arrivals on the disposed client reach nobody.
+  a.live.next([msg("late", 130)]);
+  await s.settle();
+  expect(s.kinds()).toEqual([]);
+  // The caller reconnects: the new stream watches the replacement and resumes without repeats.
+  const t = await start(session, { since: 100, skip: ["m1"] });
+  expect(t.kinds()).toEqual(["message Test m2"]);
+  await t.stop();
+});
+
+Deno.test("watch ends when the signer changes identity, and refuses to resume another identity's cursor", async () => {
+  const other = "d".repeat(64);
+  const a = fake([msg("m1", 110)]);
+  const b = fake([msg("theirs", 115)]);
+  b.client.pubkey = other; // the daemon now signs as someone else
+  const { session, swap } = replaceable(a);
+  const s = await start(session, { since: 100, signer: me });
+  swap(b.client);
+  await s.done;
+  // Reconnecting with the old identity's cursor is refused: no backlog, no ready, no resume. (A plain call, since
+  // `start` waits for a ready that a refused stream never emits.)
+  const refusedEvents: WatchEvent[] = [];
+  const abort = new AbortController();
+  const refused = watchHandlers(session)["watch"]!({ since: 100, skip: ["m1"], signer: me }, {
+    emit: (event) => refusedEvents.push(event as WatchEvent),
+    signal: abort.signal,
+    warn: () => {},
+    progress: () => {},
+  });
+  expect(await refused).toBe(null);
+  expect(refusedEvents).toEqual([]);
+  // The new identity's own watch runs normally.
+  const t = await start(session, { since: 100, signer: other });
+  expect(t.kinds()).toEqual(["message Test theirs"]);
+  await t.stop();
 });

@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import { resolvePaths } from "../../paths.ts";
 import { generateKey, loadStoredSigner, saveStoredSigner } from "../../signer.ts";
+import { saveConfig } from "../../config.ts";
 import { BehaviorSubject } from "rxjs";
 import { clientWait, Session, STARTED } from "../session.ts";
 
@@ -73,4 +74,39 @@ Deno.test("clientWait rejects with a failed start instead of waiting for a resto
   started.catch(() => {});
   const error = await clientWait(new BehaviorSubject(false), started).catch((e: Error) => e.message);
   expect(error).toBe("signer refused");
+});
+
+Deno.test("a session announces every in-process client replacement, and which identity runs", async () => {
+  const dir = await Deno.makeTempDir();
+  const paths = resolvePaths(dir);
+  // An unroutable relay: the client starts offline, without any external traffic.
+  await saveConfig(paths, { relays: ["ws://127.0.0.1:1"] });
+  await saveStoredSigner(paths, { type: "key", key: generateKey() });
+  const session = new Session(paths);
+  const seen: (string | undefined)[] = [];
+  const sub = session.replaced$!.subscribe((client) => seen.push(client?.pubkey));
+  const until = async (count: number) => {
+    for (let i = 0; i < 500 && seen.length < count; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  session.start();
+  await until(1); // the restored client
+  const first = seen[0];
+  // A config change reloads the client in-process: a new instance for the same identity.
+  await session.handlers()["config.set"]!({ key: "relays", values: ["ws://127.0.0.1:2"] }, ctx());
+  await until(2);
+  expect(seen[1]).toBe(first);
+  // Replacing the signer replaces the identity.
+  await session.handlers()["signer.setKey"]!({ generate: true, force: true }, ctx());
+  await until(3);
+  expect(seen[2]).toBeTruthy();
+  expect(seen[2]).not.toBe(first);
+  // Logging out leaves no client at all.
+  await session.handlers()["signer.logout"]!({ force: true }, ctx());
+  await until(4);
+  expect(seen[3]).toBeUndefined();
+  sub.unsubscribe();
+  await session.dispose();
+  await Deno.remove(dir, { recursive: true });
 });

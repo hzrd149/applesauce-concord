@@ -427,38 +427,72 @@ export function watchHandlers(session: SessionAccess): Handlers {
       if (params.community && params.communities?.length) {
         throw new CliError("BAD_REQUEST", "Pass community or communities, not both");
       }
-      const client = await session.client();
-      const directory = await session.directory().catch(() => undefined);
-      // Channels catch up in parallel; hold the backlog and send it in time order.
-      let backlog: WatchEvent[] | undefined = [];
-      const watcher = new Watcher(
-        client,
-        params,
-        (event) => backlog ? backlog.push(event) : ctx.emit(event),
-        directory,
-      );
-      try {
-        if (params.status) watcher.watchStatus();
-        if (params.community) {
-          const community = resolveCommunity(client, params.community);
-          const channels = params.channels?.length
-            ? new Set(await Promise.all(params.channels.map((ref) => resolveChannelId(community, ref))))
-            : undefined;
-          await watcher.watchSome([community], channels);
-        } else if (params.communities?.length) {
-          await watcher.watchSome(params.communities.map((ref) => resolveCommunity(client, ref)));
-        } else {
-          await watcher.watchAll();
+      // The client this stream ends up watching. A transition that replaces it before `client()` resolves does not
+      // matter: `client()` waits for the transition and returns the client that now runs.
+      let watched: ConcordClient | undefined;
+      // A config reload or signer change replaces the client in-process and disposes the watched one, so end the
+      // stream (the CLI reconnects and resumes) instead of silently watching a dead client.
+      let replaced = false;
+      const gone = Promise.withResolvers<void>();
+      const sub = session.replaced$?.subscribe((next) => {
+        if (watched !== undefined && next !== watched) {
+          replaced = true;
+          gone.resolve();
         }
-        for (const event of backlog.sort((a, b) => createdAt(a) - createdAt(b))) ctx.emit(event);
-        backlog = undefined;
-        ctx.emit({ type: "ready" } satisfies WatchEvent);
-        await new Promise<void>((resolve) => {
-          if (ctx.signal.aborted) resolve();
-          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
-        });
+      });
+      try {
+        const client = await session.client();
+        watched = client;
+        // A cursor belongs to one identity: when the daemon signs as someone else, end the stream without resuming
+        // it, so the caller starts over instead of silently crossing identities with the old cursor.
+        if (params.signer && params.signer !== client.pubkey) return null;
+        const directory = await session.directory().catch(() => undefined);
+        // Channels catch up in parallel; hold the backlog and send it in time order.
+        let backlog: WatchEvent[] | undefined = [];
+        const watcher = new Watcher(
+          client,
+          params,
+          (event) => backlog ? backlog.push(event) : ctx.emit(event),
+          directory,
+        );
+        try {
+          const caughtUp = (async () => {
+            if (params.status) watcher.watchStatus();
+            if (params.community) {
+              const community = resolveCommunity(client, params.community);
+              const channels = params.channels?.length
+                ? new Set(await Promise.all(params.channels.map((ref) => resolveChannelId(community, ref))))
+                : undefined;
+              await watcher.watchSome([community], channels);
+            } else if (params.communities?.length) {
+              await watcher.watchSome(params.communities.map((ref) => resolveCommunity(client, ref)));
+            } else {
+              await watcher.watchAll();
+            }
+          })();
+          // A replacement mid-catch-up ends the stream without sending the dead client's partial backlog, and its
+          // errors stop mattering: the caller resumes on the replacement.
+          const catchUp = caughtUp.catch((error) => {
+            if (replaced) return;
+            throw error;
+          });
+          await Promise.race([catchUp, gone.promise]);
+          if (replaced) return null;
+          for (const event of backlog.sort((a, b) => createdAt(a) - createdAt(b))) ctx.emit(event);
+          backlog = undefined;
+          ctx.emit({ type: "ready" } satisfies WatchEvent);
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              if (ctx.signal.aborted) resolve();
+              else ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+            }),
+            gone.promise,
+          ]);
+        } finally {
+          watcher.close();
+        }
       } finally {
-        watcher.close();
+        sub?.unsubscribe();
       }
       return null;
     },

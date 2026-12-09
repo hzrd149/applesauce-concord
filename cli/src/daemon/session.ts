@@ -1,6 +1,6 @@
 import { ConcordClient, type ConcordCommunity } from "@applesauce/concord/client";
 import { STOCK_RELAYS } from "@applesauce/concord/helpers";
-import { filter, firstValueFrom, type Observable, Subscription, take, timeout } from "rxjs";
+import { filter, firstValueFrom, type Observable, Subject, Subscription, take, timeout } from "rxjs";
 import { EventStore } from "applesauce-core";
 import type { NostrEvent } from "applesauce-core/helpers/event";
 import { createEventLoaderForStore } from "applesauce-loaders/loaders";
@@ -49,6 +49,12 @@ export interface SessionAccess {
   profiles(): Promise<ProfileAccess>;
   /** The local member/profile index of the running client; throws like `client()`. */
   directory(): Promise<MemberDirectory>;
+  /**
+   * Emits the client that now runs after each in-process signer/client transition (`config.set` reloads it, signer
+   * changes replace it), or `undefined` once none runs. A stream left watching the previous instance would be
+   * watching a disposed client, so it must end instead. Absent from sessions that never replace their client.
+   */
+  readonly replaced$?: Observable<ConcordClient | undefined>;
 }
 
 /** Everything profile handlers need to read and publish the user's own public (non-Concord) events. */
@@ -100,12 +106,20 @@ export class Session implements DaemonSession, SessionAccess {
   #directory?: MemberDirectory;
   #removals?: Subscription;
   #lane: Promise<unknown> = Promise.resolve();
+  /** Emits the running client after every queued signer/client transition; see {@link SessionAccess.replaced$}. */
+  readonly #replaced = new Subject<ConcordClient | undefined>();
 
   constructor(readonly paths: Paths) {}
 
+  /** The running client, emitted after each in-process replacement; `undefined` once none runs. */
+  get replaced$(): Observable<ConcordClient | undefined> {
+    return this.#replaced;
+  }
+
   /** Run signer/client transitions one at a time. */
   #queue<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.#lane.then(fn, fn);
+    // Emit once the transition settled, so watchers see the client that now runs, not an in-between state.
+    const next = this.#lane.then(fn, fn).finally(() => this.#replaced.next(this.#client));
     this.#lane = next.catch(() => {});
     return next;
   }

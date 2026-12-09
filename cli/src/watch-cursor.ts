@@ -11,6 +11,11 @@ export interface WatchCursor {
 export interface SavedCursor {
   since: number;
   delivered: [id: string, createdAt: number][];
+  /**
+   * The pubkey whose events this cursor holds, when known. A watch run by a daemon that signs as someone else
+   * starts over instead of resuming it.
+   */
+  signer?: string;
 }
 
 /**
@@ -102,12 +107,14 @@ export async function loadCursor(paths: Paths, name: string): Promise<SavedCurso
   }
   const value = JSON.parse(text) as Partial<SavedCursor>;
   if (typeof value.since !== "number" || !Array.isArray(value.delivered)) return undefined;
-  return {
+  const loaded: SavedCursor = {
     since: value.since,
     delivered: value.delivered.filter((d): d is [string, number] =>
       Array.isArray(d) && typeof d[0] === "string" && typeof d[1] === "number"
     ),
   };
+  if (typeof value.signer === "string") loaded.signer = value.signer;
+  return loaded;
 }
 
 /** Save a named cursor atomically (write, then rename over the old one). */

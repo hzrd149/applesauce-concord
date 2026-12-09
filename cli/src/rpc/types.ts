@@ -349,6 +349,11 @@ export interface WatchParams {
   since?: number;
   /** Ids already delivered at or after `since`. */
   skip?: string[];
+  /**
+   * The pubkey this cursor belongs to. When the daemon signs as someone else, the stream ends instead of resuming
+   * it, so the caller can start over rather than silently cross identities.
+   */
+  signer?: string;
   /** Also replay this many recent messages per channel, whatever their age. */
   history?: number;
   /** Only events that concern the watcher (any {@link WatchReason}, or a reaction). */
