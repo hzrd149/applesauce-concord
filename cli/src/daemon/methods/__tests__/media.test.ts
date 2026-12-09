@@ -86,11 +86,24 @@ function world(dataDir: string, options: {
     getCommunity: () => community,
     memberships: () => memberships,
   };
-  /** What `session.client()` serves; a test swaps it to act out a signer or config transition. */
-  const running: { client: unknown } = { client };
+  /**
+   * What `session.client()` and `session.profiles()` serve; a test swaps them to act out a signer or config
+   * transition. A `client` that is an Error is a client that failed to start.
+   */
+  const running: { client: unknown; pubkey?: string; settled?: Promise<void> } = { client, pubkey: owner };
   const session = {
     paths: resolvePaths(dataDir),
-    client: () => running.client ? Promise.resolve(running.client) : Promise.reject(new CliError("NO_SIGNER", "none")),
+    client: async () => {
+      await running.settled;
+      if (running.client instanceof Error) throw running.client;
+      if (!running.client) throw new CliError("NO_SIGNER", "none");
+      return running.client;
+    },
+    profiles: async () => {
+      await running.settled;
+      if (!running.pubkey) throw new CliError("NO_SIGNER", "none");
+      return { pubkey: running.pubkey };
+    },
     directory: () =>
       Promise.resolve({
         get: () => ({ members: [], roles: [] }),
@@ -331,22 +344,63 @@ Deno.test("media.get keeps a file across a config reload or the same key set aga
 Deno.test("media.get drops a file, and media/, when the identity changes or logs out meanwhile", async () => {
   const dir = await Deno.makeTempDir();
   try {
-    for (const next of [(client: object) => ({ ...client, pubkey: "b".repeat(64) }), () => undefined]) {
+    for (const pubkey of ["b".repeat(64), undefined]) {
       const swapping = world(dir, {
         load: () => {
-          swapping.running.client = next(swapping.client);
+          swapping.running.pubkey = pubkey;
+          swapping.running.client = pubkey ? { ...swapping.client, pubkey } : undefined;
           return { status: "ready", blob: new Blob([new Uint8Array([2])]) };
         },
       });
-      expect(
-        await code(
-          Promise.resolve(
-            mediaHandlers(swapping.session)["media.get"]!({ ...ref, message: message.id }, ctx().context),
-          ),
-        ),
-      ).toBe("NOT_FOUND");
+      const get = mediaHandlers(swapping.session)["media.get"]!;
+      const error = await Promise.resolve(get({ ...ref, message: message.id }, ctx().context)).catch((e) => e);
+      expect([error.code, error.message]).toEqual(["NOT_FOUND", "The identity changed while the file downloaded"]);
       expect(await exists(`${dir}/media`)).toBe(false);
     }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("media.get keeps a file when a reload for the same identity leaves no running client", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    // A config change with a bad relay: the signer stays, the new client fails to start.
+    const failing = world(dir, {
+      load: () => {
+        failing.running.client = new CliError("NOT_READY", "Client failed to start");
+        return { status: "ready", blob: new Blob([new Uint8Array([1, 2, 3])]) };
+      },
+    });
+    const file = await mediaHandlers(failing.session)["media.get"]!({ ...ref, message: message.id }, ctx().context);
+    expect(await Deno.readFile((file as { path: string }).path)).toEqual(new Uint8Array([1, 2, 3]));
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("media.get drops a file when a transition never settles and the call is cancelled", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const abort = new AbortController();
+    const hanging = world(dir, {
+      load: () => {
+        hanging.running.settled = new Promise(() => {});
+        return { status: "ready", blob: new Blob([new Uint8Array([1])]) };
+      },
+    });
+    const { context } = ctx();
+    const pending = Promise.resolve(
+      mediaHandlers(hanging.session)["media.get"]!({ ...ref, message: message.id }, {
+        ...context,
+        signal: abort.signal,
+      }),
+    ).catch((e) => e);
+    // Let the write land, then cancel the wait for the transition.
+    while (!await exists(`${dir}/media/${owner}/${communityId}`)) await Promise.resolve();
+    abort.abort();
+    expect((await pending).code).toBe("NOT_FOUND");
+    expect(await exists(`${dir}/media`)).toBe(false);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

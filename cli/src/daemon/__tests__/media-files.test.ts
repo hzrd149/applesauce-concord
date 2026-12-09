@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import type { ConcordClient } from "@applesauce/concord/client";
 import { BehaviorSubject } from "rxjs";
+import { FakeTime } from "@std/testing/time";
 import { communityMediaDir, partPath, retireMedia } from "../media-files.ts";
 
 type Memberships = { entries: { community_id: string }[]; tombstones: { community_id: string }[]; locked: boolean };
@@ -187,12 +188,19 @@ Deno.test("retireMedia accepts a missing media dir and old tombstones", () =>
   }));
 
 Deno.test("retireMedia's bounded idle returns while a deletion is still pending", async () => {
-  const { client } = fakeClient([]);
-  // A media dir that never exists: nothing is pending, so both forms resolve at once.
-  const retirement = retireMedia(client, "/nonexistent-concord-media", me, never, () => {});
-  await retirement.idle(10);
-  await retirement.idle();
-  retirement.unsubscribe();
+  using time = new FakeTime();
+  const { client, leave } = fakeClient([a]);
+  // A deletion that never settles, as a stuck filesystem call would.
+  const stuck = retireMedia(client, "/nonexistent-concord-media", me, never, () => {}, () => new Promise(() => {}));
+  leave(a);
+  let returned = false;
+  const idle = stuck.idle(5_000).then(() => returned = true);
+  await time.tickAsync(4_999);
+  expect(returned).toBe(false);
+  await time.tickAsync(1);
+  await idle;
+  expect(returned).toBe(true);
+  stuck.unsubscribe();
 });
 
 Deno.test("communityMediaDir refuses ids that are not 64 lowercase hex characters", () => {

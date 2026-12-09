@@ -287,7 +287,8 @@ Files saved to the default location are a local cache of decrypted content, and 
 - all of them, when the identity logs out or changes, including a daemon restarted with another key.
 
 Rejoining a community starts with an empty cache. A dissolved community stays joined, so its files stay. Files saved
-with `-o` are yours, and the CLI never touches them.
+with `-o` are yours, and the CLI never touches them, unless you save them inside `media/`: the CLI manages that folder
+and may delete anything placed there.
 
 ## Forum threads
 

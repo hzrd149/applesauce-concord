@@ -51,7 +51,8 @@ export interface MediaRetirement {
  * Refounding removal); a re-join makes it live again with an empty folder. Once `started` resolves and the list is
  * unlocked, every entry that is not a live community's folder is removed, which catches leaves made while the daemon
  * was down, as are temporary files an earlier daemon left behind. A dissolved community stays joined, so its files
- * stay. Nothing membership-based is deleted while a locked list fragment may hide memberships.
+ * stay. Nothing membership-based is deleted while a locked list fragment may hide memberships. `remove` deletes one
+ * path (tests replace it).
  */
 export function retireMedia(
   client: Pick<ConcordClient, "memberships$" | "memberships">,
@@ -59,6 +60,7 @@ export function retireMedia(
   pubkey: string,
   started: Promise<void>,
   log: (line: string) => void,
+  remove: (path: string) => Promise<void> = removeTree,
 ): MediaRetirement {
   const root = join(mediaDir, pubkey);
   const pending = new Set<Promise<void>>();
@@ -80,7 +82,7 @@ export function retireMedia(
       if (sweep && (stopped || client.memberships().locked)) return false;
       const path = join(dir, entry.name);
       // An entry deleted meanwhile (a leave, a logout) is fine; the sweep goes on with the rest.
-      if (!keep(entry)) await removeTree(path);
+      if (!keep(entry)) await remove(path);
       else if (sweep) await prune(path, (file) => !stalePart(file.name)).catch(notFound);
     }
     return true;
@@ -109,7 +111,7 @@ export function retireMedia(
     for (const id of [...live, ...tombstones.map((tombstone) => tombstone.community_id)]) {
       if (now.has(id) || removed.has(id) || !HEX64.test(id)) continue;
       removed.add(id);
-      track(removeTree(communityMediaDir(mediaDir, pubkey, id)));
+      track(remove(communityMediaDir(mediaDir, pubkey, id)));
     }
     for (const id of now) removed.delete(id);
     live = now;

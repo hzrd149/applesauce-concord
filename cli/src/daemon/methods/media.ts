@@ -71,20 +71,59 @@ async function target(
   return info?.isDirectory ? join(output, name) : output;
 }
 
+/** How long a finished download waits for a signer or config transition to settle before it gives up its file. */
+const OWNERSHIP_WAIT = 10_000;
+
+/** `work`, or `undefined` once `signal` aborts or `ms` pass. */
+async function bounded<T>(work: Promise<T>, ms: number, signal: AbortSignal): Promise<T | undefined> {
+  let timer: number | undefined;
+  let onAbort = () => {};
+  const stop = new Promise<undefined>((resolve) => {
+    onAbort = () => resolve(undefined);
+    timer = setTimeout(onAbort, ms);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, stop]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
- * Whether a default-saved file still belongs: once any signer or config transition has settled, the same identity
- * runs and the community is a live membership. Otherwise the cleanup for it already ran, or is about to.
+ * Why a default-saved file must go once any signer or config transition has settled, or `""` to keep it. A missing or
+ * different signer means the old identity's cache was wiped; a community missing from the live memberships means its
+ * folder was deleted. A client that is not running cannot tell, so the file stays for the next sweep. A transition
+ * that does not settle in time, or a cancelled call, drops the file: ownership was not confirmed.
  */
-async function stillOwned(session: SessionAccess, pubkey: string, communityId: string): Promise<boolean> {
-  const client = await session.client().catch(() => undefined);
-  return client?.pubkey === pubkey &&
-    client.memberships().entries.some((entry) => entry.community_id === communityId);
+async function unowned(
+  session: SessionAccess,
+  pubkey: string,
+  communityId: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const verdict = await bounded(
+    (async () => {
+      const owner = await session.profiles().then((profiles) => profiles.pubkey, () => undefined);
+      if (owner !== pubkey) return "The identity changed while the file downloaded";
+      const client = await session.client().catch(() => undefined);
+      if (client && !client.memberships().entries.some((entry) => entry.community_id === communityId)) {
+        return "The community was left while the file downloaded";
+      }
+      return "";
+    })(),
+    OWNERSHIP_WAIT,
+    signal,
+  );
+  return verdict ?? "The daemon could not confirm the file's identity in time, so the file was not kept";
 }
 
 /** Delete a dropped file, then its folders up to `media/` while they are empty, so no folder name is left behind. */
 async function drop(media: string, path: string): Promise<void> {
   await Deno.remove(path).catch(() => {});
-  for (let dir = dirname(path); dir.startsWith(media); dir = dirname(dir)) {
+  for (let dir = dirname(path); dir !== dirname(media); dir = dirname(dir)) {
     if (!await Deno.remove(dir).then(() => true, () => false)) return;
   }
 }
@@ -133,10 +172,11 @@ export function mediaHandlers(session: SessionAccess): Handlers {
       const name = `${hash}.${extensionFor(dto.type)}`;
       const path = await target(media, pubkey, community.communityId, params.output, name);
       await writeAtomic(path, bytes);
-      if (params.output === undefined && !await stillOwned(session, pubkey, community.communityId)) {
-        // The cleanup for this community or identity already ran: drop the file instead of leaving it behind.
+      const why = params.output === undefined ? await unowned(session, pubkey, community.communityId, ctx.signal) : "";
+      if (why) {
+        // The cleanup for this community or identity already ran, or cannot be ruled out: drop the file.
         await drop(media, path);
-        throw new CliError("NOT_FOUND", "The community was left, or the identity changed, while the file downloaded");
+        throw new CliError("NOT_FOUND", why);
       }
       return { message: rumor.id, index: dto.index, url: dto.url, type: dto.type, size: bytes.byteLength, path };
     },
