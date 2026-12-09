@@ -7,9 +7,10 @@ import { resolvePaths } from "../../../paths.ts";
 import { CliError } from "../../../rpc/errors.ts";
 import type { HandlerContext } from "../../server.ts";
 import type { SessionAccess } from "../../session.ts";
-import { channelHandlers } from "../channel.ts";
+import { channelHandlers, shellWord } from "../channel.ts";
 import { mediaHandlers } from "../media.ts";
 import { replyHandlers } from "../reply.ts";
+import { threadHandlers } from "../thread.ts";
 
 const communityId = "c".repeat(64);
 const owner = "a".repeat(64);
@@ -35,6 +36,31 @@ const message = {
   ],
 };
 const bare = { ...message, id: "e".repeat(64), tags: [] };
+/** A thread reply to `message` carrying one encrypted attachment. */
+const threadReply = {
+  id: "f".repeat(64),
+  kind: 1111,
+  pubkey: owner,
+  created_at: 2,
+  content: "in thread\nhttps://blossom.example/3",
+  tags: [
+    ["K", "9"],
+    ["E", message.id, "", message.pubkey],
+    ["P", message.pubkey],
+    ["k", "9"],
+    ["e", message.id, "", message.pubkey],
+    ["p", message.pubkey],
+    [
+      "imeta",
+      "url https://blossom.example/3",
+      "m text/plain",
+      "encryption-algorithm aes-gcm",
+      `decryption-key ${"ef".repeat(32)}`,
+      `decryption-nonce ${"01".repeat(16)}`,
+    ],
+  ],
+};
+const rumors = [message, bare, threadReply];
 
 /** One channel holding `message`, whose writes and media reads are scripted. */
 function world(dataDir: string, options: {
@@ -49,27 +75,37 @@ function world(dataDir: string, options: {
     entries: [{ community_id: communityId }] as { community_id: string }[],
     tombstones: [] as { community_id: string }[],
   };
-  const seen: { send?: Record<string, unknown>; reply?: Record<string, unknown>; loads: string[] } = { loads: [] };
+  const seen: {
+    send?: Record<string, unknown>;
+    reply?: Record<string, unknown>;
+    thread?: Record<string, unknown>;
+    loads: string[];
+  } = { loads: [] };
   const channel = {
     id: "ch",
     sendMessage: (opts: Record<string, unknown>) => {
       seen.send = opts;
       return options.send?.() ?? Promise.resolve("w".repeat(64));
     },
-    findRumor: (ref: string) => Promise.resolve([message, bare].find((m) => m.id === ref)),
+    replyToThread: (parent: { id: string }, text: string, _emojis: unknown, opts: Record<string, unknown>) => {
+      seen.thread = { parent: parent.id, text, ...opts };
+      return options.reply?.() ?? Promise.resolve("t".repeat(64));
+    },
+    findRumor: (ref: string) => Promise.resolve(rumors.find((m) => m.id === ref)),
     messageWindow$: () =>
       of({
-        rows: [message, bare].map((rumor) => ({ rumor, content: rumor.content })),
+        rows: rumors.map((rumor) => ({ rumor, content: rumor.content })),
         provisional: false,
         complete: true,
       }),
     writeReadiness$: () => options.readiness ?? new BehaviorSubject({ ready: true }),
     media: {
-      load: (attachment: { url?: string }) => {
+      load: (attachment: { url?: string }, opts?: { onDownload?: () => void }) => {
         seen.loads.push(attachment.url ?? "");
-        return Promise.resolve(
-          options.load?.(attachment) ?? { status: "ready", blob: new Blob([new Uint8Array([1, 2, 3])]) },
-        );
+        const result = options.load?.(attachment) ?? { status: "ready", blob: new Blob([new Uint8Array([1, 2, 3])]) };
+        // Like the library: a download is announced only when one starts, never for a refused host.
+        if (result.status === "ready") opts?.onDownload?.();
+        return Promise.resolve(result);
       },
     },
   };
@@ -294,24 +330,31 @@ Deno.test("message.send checks upload servers only once the channel is ready and
   }
 });
 
-Deno.test("message.reply with files to a thread target says so before checking upload servers", async () => {
+Deno.test("message.reply with files to a thread target sends them in the thread reply", async () => {
   const dir = await Deno.makeTempDir();
   try {
     await Deno.writeTextFile(`${dir}/a.txt`, "a");
     const comment = { ...bare, kind: 1111 };
+    const found = {
+      channel: { id: "ch", writeReadiness$: () => new BehaviorSubject({ ready: true }) },
+      rumor: comment,
+    };
+    const params = { community: "Test", message: comment.id, text: "", raw: true, files: [`${dir}/a.txt`] };
+    // No upload server: the check inside the write-ready path fails before anything is sent.
+    const none = world(dir, { targets: { servers: [], source: "none", fallback: [] }, found });
+    const error = await Promise.resolve(replyHandlers(none.session)["message.reply"]!(params, ctx().context))
+      .catch((e) => e);
+    expect([error.code, error.hint]).toEqual(["BAD_REQUEST", expect.stringContaining("concord profile blossom set")]);
+    expect(none.seen.reply).toBeUndefined();
+
     const { seen, session } = world(dir, {
-      targets: { servers: [], source: "none", fallback: [] },
-      found: { channel: { id: "ch", writeReadiness$: () => new BehaviorSubject({ ready: true }) }, rumor: comment },
+      found,
+      reply: () => Promise.resolve({ id: "r".repeat(64), channel: "ch", thread: message.id }),
     });
-    const error = await Promise.resolve(
-      replyHandlers(session)["message.reply"]!(
-        { community: "Test", message: comment.id, text: "", raw: true, files: [`${dir}/a.txt`] },
-        ctx().context,
-      ),
-    ).catch((e) => e);
-    expect(error.code).toBe("BAD_REQUEST");
-    expect(error.message).toBe("Files cannot be attached to a thread reply");
-    expect(seen.reply).toBeUndefined();
+    const sent = await replyHandlers(session)["message.reply"]!(params, ctx().context);
+    expect(sent).toMatchObject({ id: "r".repeat(64), thread: message.id });
+    expect((seen.reply!.files as File[]).map((f) => f.name)).toEqual(["a.txt"]);
+    expect(typeof seen.reply!.onUploadProgress).toBe("function");
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -337,23 +380,96 @@ Deno.test("message.send turns refused community media servers into an allow-host
   }
 });
 
-Deno.test("message.reply refuses files for a thread target instead of retrying without them", async () => {
+Deno.test("message.reply keeps the files when a thread target makes it retry without role tags", async () => {
   const dir = await Deno.makeTempDir();
   try {
     await Deno.writeTextFile(`${dir}/a.txt`, "a");
+    const drafts: Record<string, unknown>[] = [];
     let attempts = 0;
-    const { session } = world(dir, {
+    const w = world(dir, {
       reply: () => {
-        attempts++;
-        return Promise.reject(new Error("Thread replies support text and custom emoji only"));
+        drafts.push(w.seen.reply!);
+        return attempts++ ? Promise.resolve({ id: "r".repeat(64), channel: "ch", thread: message.id }) : Promise.reject(
+          new TypeError("Thread replies support text, files and custom emoji only, not roles or subject"),
+        );
       },
     });
-    const pending = replyHandlers(session)["message.reply"]!(
+    await replyHandlers(w.session)["message.reply"]!(
       { community: "Test", message: message.id, text: "", raw: true, files: [`${dir}/a.txt`] },
       ctx().context,
     );
-    expect(await code(Promise.resolve(pending))).toBe("BAD_REQUEST");
-    expect(attempts).toBe(1);
+    expect(attempts).toBe(2);
+    expect(drafts.map((draft) => (draft.files as File[]).length)).toEqual([1, 1]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("message.send --reply-to a thread reply points at thread reply with shell-quoted names", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(`${dir}/a.txt`, "a");
+    const { seen, session } = world(dir);
+    const error = await Promise.resolve(
+      channelHandlers(session)["message.send"]!(
+        {
+          community: "Test",
+          channel: "general",
+          replyTo: threadReply.id,
+          text: "",
+          raw: true,
+          files: [`${dir}/a.txt`],
+        },
+        ctx().context,
+      ),
+    ).catch((e) => e);
+    expect(error.code).toBe("BAD_REQUEST");
+    expect(error.hint).toContain('`concord thread reply Test general ffffffff "…" --file …`');
+    expect(seen.send).toBeUndefined();
+    expect(shellWord("Dev Team's")).toBe(`'Dev Team'\\''s'`);
+    expect(shellWord("general")).toBe("general");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("thread.reply --file uploads the files with the thread reply once the channel is ready", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(`${dir}/photo.png`, "png bytes");
+    const params = { ...ref, target: threadReply.id, text: "", raw: true, files: [`${dir}/photo.png`] };
+    const none = world(dir, { targets: { servers: [], source: "none", fallback: [] } });
+    expect(await code(Promise.resolve(threadHandlers(none.session)["thread.reply"]!(params, ctx().context))))
+      .toBe("BAD_REQUEST");
+    expect(none.seen.thread).toBeUndefined();
+
+    const { seen, session } = world(dir);
+    const { context, progress } = ctx();
+    const sent = await threadHandlers(session)["thread.reply"]!(params, context);
+    // A reply to a reply answers in its thread, whose root is the reply's `E` tag.
+    expect(sent).toMatchObject({ id: "t".repeat(64), thread: message.id });
+    expect(seen.thread).toMatchObject({ parent: threadReply.id, text: "" });
+    expect((seen.thread!.files as File[]).map((f) => [f.name, f.type])).toEqual([["photo.png", "image/png"]]);
+    (seen.thread!.onUploadProgress as (p: unknown) => void)({ total: 1, done: 0, phase: "encrypting" });
+    expect(progress).toEqual(["encrypting file 1/1"]);
+    expect(await code(Promise.resolve(threadHandlers(session)["thread.reply"]!({ ...params, files: [] }, context))))
+      .toBe("BAD_REQUEST");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("a thread reply's DTO lists its attachments, and media.get fetches one by the reply's id", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const { seen, session } = world(dir);
+    const shown = await channelHandlers(session)["message.show"]!({ ...ref, message: threadReply.id }, ctx().context);
+    expect((shown as { attachments?: unknown[] }).attachments).toEqual([
+      { index: 0, url: "https://blossom.example/3", type: "text/plain", encrypted: true },
+    ]);
+    const file = await mediaHandlers(session)["media.get"]!({ ...ref, message: threadReply.id }, ctx().context);
+    expect(file).toMatchObject({ message: threadReply.id, index: 0, url: "https://blossom.example/3", size: 3 });
+    expect(seen.loads).toEqual(["https://blossom.example/3"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -376,6 +492,20 @@ Deno.test("media.get saves the decrypted file under media/<identity>/<community>
     expect((await Deno.stat(file.path)).mode! & 0o777).toBe(0o600);
     expect(seen.loads).toEqual(["https://blossom.example/1"]);
     expect(progress).toEqual(["downloading https://blossom.example/1"]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("media.get reports no download for a host the network policy refuses", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const { session } = world(dir, { load: () => ({ status: "unavailable", reason: "refused" }) });
+    const { context, progress } = ctx();
+    const error = await Promise.resolve(mediaHandlers(session)["media.get"]!({ ...ref, message: message.id }, context))
+      .catch((e) => e);
+    expect([error.code, error.hint]).toEqual(["PERMISSION", expect.stringContaining("allow-hosts")]);
+    expect(progress).toEqual([]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

@@ -85,6 +85,11 @@ export async function readMessages(
   return rows;
 }
 
+/** `value` as one POSIX shell word for a copyable hint: as is when plain, else single-quoted. */
+export function shellWord(value: string): string {
+  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
 /**
  * Whether a message belongs to a thread, so answering it with an inline chat quote is almost certainly a slip: a
  * threaded reply (kind 1111), a legacy thread (kind 11), a titled post, or any top-level post in a forum channel.
@@ -374,9 +379,11 @@ export function channelHandlers(session: SessionAccess): Handlers {
         throw new CliError(
           "BAD_REQUEST",
           `${replyTo.id.slice(0, 8)} is part of a thread; a chat reply would quote it outside the thread`,
-          `Answer in the thread with \`concord thread reply ${params.community} ${params.channel} ${
-            replyTo.id.slice(0, 8)
-          } "…"\`, or pass --inline to quote it in chat anyway.`,
+          `Answer in the thread with \`concord thread reply ${shellWord(params.community)} ${
+            shellWord(params.channel)
+          } ${replyTo.id.slice(0, 8)} "…"${
+            params.files?.length ? " --file …" : ""
+          }\`, or pass --inline to quote it in chat anyway.`,
         );
       }
       const files = await loadFiles(params.files);

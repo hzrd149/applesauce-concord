@@ -4,12 +4,12 @@ import type { Handlers } from "../main.ts";
 import { prepareText } from "../mentions.ts";
 import { pick, resolveCommunity } from "../resolve.ts";
 import { current, type SessionAccess } from "../session.ts";
-import { isThreadMessage, LOCAL_SCAN, readMessages } from "./channel.ts";
+import { LOCAL_SCAN, readMessages } from "./channel.ts";
 import { writeWhenReady } from "./write-ready.ts";
 import { checkUploadTargets, loadFiles, uploadProgress, withUploads } from "./uploads.ts";
 
 /** What the library says when a thread reply carries role tags; it refuses before publishing anything. */
-const THREAD_TEXT_ONLY = /support text and custom emoji only/;
+const THREAD_NO_ROLES = /^Thread replies support .*not roles/;
 
 /** A full message id, or the one message across the community's readable channels whose id starts with `ref`. */
 export async function resolveCommunityMessage(
@@ -55,16 +55,6 @@ export function replyHandlers(session: SessionAccess): Handlers {
         });
         return sent.then((result) => ({ ...result, mentions: prepared.mentions }));
       };
-      const filesInThread = () =>
-        new CliError(
-          "BAD_REQUEST",
-          "Files cannot be attached to a thread reply",
-          `Send them in chat quoting the message: \`concord message send <community> <channel> --reply-to ${
-            id.slice(0, 8)
-          } --inline --file …\``,
-        );
-      // A thread target refuses files whatever the servers: say so before checking where they would go.
-      if (files && found && await isThreadMessage(community, found.channel.id, found.rumor)) throw filesInThread();
       let result;
       const attempt = () =>
         withUploads(async () => {
@@ -72,10 +62,9 @@ export function replyHandlers(session: SessionAccess): Handlers {
           await checkUploadTargets(community, files, ctx.signal);
           return await send(true);
         }).catch((error: Error) => {
-          // Thread replies carry text and emoji only; retrying without roles would still refuse the files.
-          if (THREAD_TEXT_ONLY.test(error.message) && files) throw filesInThread();
-          // The target is in a thread, where Role tags are not allowed: keep role mentions as plain text.
-          if (THREAD_TEXT_ONLY.test(error.message)) return send(false);
+          // The target is in a thread, where Role tags are not allowed: keep role mentions as plain text. The files
+          // were not uploaded yet, since the library refuses Role tags first.
+          if (THREAD_NO_ROLES.test(error.message)) return withUploads(() => send(false));
           throw error;
         });
       try {

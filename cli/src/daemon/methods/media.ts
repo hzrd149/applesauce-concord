@@ -167,8 +167,12 @@ export function mediaHandlers(session: SessionAccess): Handlers {
         );
       }
       const { dto, attachment } = chosen;
-      ctx.progress(`downloading ${dto.url}`);
-      const result = await channel.media.load(attachment, { signal: ctx.signal, maxBytes: params.maxBytes });
+      const result = await channel.media.load(attachment, {
+        signal: ctx.signal,
+        maxBytes: params.maxBytes,
+        // Only once the library's network policy allowed the host and the file is not cached.
+        onDownload: () => ctx.progress(`downloading ${dto.url}`),
+      });
       if (result.status !== "ready") {
         if (result.reason === "aborted") throw new CliError("TIMEOUT", "The download was cancelled");
         const [code, why, hint] = REASONS[result.reason];

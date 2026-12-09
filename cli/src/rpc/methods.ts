@@ -170,15 +170,15 @@ export interface Methods {
   "message.unpin": { params: ChannelRef & { message: string }; result: { unpinned: string } };
   "thread.list": { params: ChannelRef & { limit?: number }; result: ThreadDto[] };
   "thread.show": { params: ChannelRef & { thread: string; limit?: number }; result: ThreadViewDto };
-  /** Reply to a thread root or to any reply in it. */
+  /** Reply to a thread root or to any reply in it. `files` are absolute paths the daemon reads, encrypts and uploads. */
   "thread.reply": {
-    params: ChannelRef & { target: string; text: string; raw?: boolean };
+    params: ChannelRef & { target: string; text: string; raw?: boolean; files?: string[] };
     result: { id: string; thread: string; mentions: MentionsDto };
   };
   /**
    * Reply to a message anywhere in the community: the library picks its channel and whether the reply is a chat quote
    * or a thread reply. `message` is a full id, or an id prefix among each readable channel's latest 2000 messages.
-   * `files` (absolute paths) need a chat reply: a thread target fails `BAD_REQUEST`.
+   * `files` are absolute paths the daemon reads, encrypts and uploads, for a chat or a thread reply alike.
    */
   "message.reply": {
     params: CommunityRef & { message: string; text: string; raw?: boolean; files?: string[] };

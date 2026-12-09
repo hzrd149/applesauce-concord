@@ -2,7 +2,7 @@ import { Command } from "@cliffy/command";
 import { withDaemon } from "../context.ts";
 import { output, short, table, time } from "../output.ts";
 import type { ThreadViewDto } from "../rpc/types.ts";
-import { renderContent, renderMessage, reportMentions, textFrom, who } from "./message.ts";
+import { filePaths, renderContent, renderMessage, reportMentions, textFrom, who } from "./message.ts";
 
 function renderThread(view: ThreadViewDto): void {
   const { root, replies } = view;
@@ -78,12 +78,27 @@ export const threadCommand = new Command()
   )
   .option("--stdin", "Read the reply from stdin.")
   .option("--no-mentions", "Send the text verbatim instead of resolving @ mentions.")
+  .option("--file <path:string>", "Attach a file, encrypted and uploaded to your Blossom servers (repeatable).", {
+    collect: true,
+  })
   .action(async (options, community, channel, target, text) => {
-    const body = await textFrom(text, options.stdin);
+    const files = filePaths(options.file);
+    const body = await textFrom(text, options.stdin, !!files);
     await withDaemon(options, async (rpc) => {
-      const sent = await rpc.call("thread.reply", { community, channel, target, text: body, raw: !options.mentions });
+      const sent = await rpc.call("thread.reply", {
+        community,
+        channel,
+        target,
+        text: body,
+        raw: !options.mentions,
+        files,
+      });
       output(options, sent, ({ id, thread, mentions }) => {
-        console.log(`replied ${id} in ${short(thread, 8)}`);
+        console.log(
+          `replied ${id} in ${short(thread, 8)}${
+            files ? ` (${files.length} file${files.length === 1 ? "" : "s"})` : ""
+          }`,
+        );
         reportMentions(mentions);
       });
     });

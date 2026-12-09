@@ -74,6 +74,8 @@
 - Thread replies can carry encrypted file attachments: pass `files` (and optionally `onUploadProgress`) in the options
   of `channel.replyToThread`, `community.messaging.replyToThread` or `community.reply`, or save them on a thread reply
   draft, and they upload and land in `imeta` tags exactly as on `sendMessage`, readable with `channel.media.load`.
+- `concord thread reply` takes `--file`, and `concord reply`/`message reply --file` to a message in a thread now sends a
+  thread reply with the files instead of failing; the daemon's `thread.reply` method takes an optional `files` list.
 - `channel.media.load` takes an `onDownload` callback that fires only when the file is actually fetched, never for a
   cached file or a host the network policy refuses.
 
@@ -186,6 +188,9 @@
 
 - `channel.media.load` and community image reads now check the client's `networkPolicy` before calling a custom
   `mediaTransport`, so a refused host reports `"refused"` without the transport being asked.
+
+- `concord media get` no longer prints a downloading line for an attachment whose host the network policy refuses, and
+  the `message send --reply-to` hint for a thread message now quotes community and channel names that need it.
 
 - `concord message list` and the other human message views no longer show the file URLs a message with attachments
   carries as its text; `--json` content is unchanged.

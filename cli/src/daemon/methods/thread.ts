@@ -1,4 +1,5 @@
-import type { ConcordChannelMessage } from "@applesauce/concord/client";
+import type { ConcordChannel, ConcordChannelMessage } from "@applesauce/concord/client";
+import type { Rumor } from "applesauce-core/helpers/event";
 import { getSubject, type GroupedThread, groupThreads } from "@applesauce/concord/helpers";
 import { CliError } from "../../rpc/errors.ts";
 import type { ThreadDto } from "../../rpc/types.ts";
@@ -7,8 +8,10 @@ import { prepareText } from "../mentions.ts";
 import type { Handlers } from "../main.ts";
 import { pick, resolveCommunity } from "../resolve.ts";
 import type { SessionAccess } from "../session.ts";
+import type { HandlerContext } from "../server.ts";
 import { findExact, LOCAL_SCAN, readMessages, resolveChannel } from "./channel.ts";
 import { writeWhenReady } from "./write-ready.ts";
+import { checkUploadTargets, loadFiles, uploadProgress, withUploads } from "./uploads.ts";
 
 const THREAD_REPLY = 1111;
 
@@ -72,6 +75,27 @@ export function threadHandlers(session: SessionAccess): Handlers {
     return { client, community, channel, messages, threads: groupThreads(messages) };
   };
 
+  /** Wait for the channel, check the files have somewhere to go, then publish the thread reply. */
+  const replyWhenReady = (
+    community: Parameters<typeof checkUploadTargets>[0],
+    channel: ConcordChannel,
+    parent: Rumor,
+    text: string,
+    files: File[] | undefined,
+    ctx: HandlerContext,
+  ) =>
+    withUploads(() =>
+      writeWhenReady(channel, "reply", ctx, async () => {
+        // Once the channel is ready, the community's media servers have loaded too.
+        await checkUploadTargets(community, files, ctx.signal);
+        return await channel.replyToThread(parent, text, undefined, {
+          files,
+          onUploadProgress: files && uploadProgress(ctx),
+          signal: ctx.signal,
+        });
+      })
+    );
+
   return {
     "thread.list": async (params, ctx) => {
       const { community, threads } = await open(params, ctx.warn);
@@ -90,6 +114,8 @@ export function threadHandlers(session: SessionAccess): Handlers {
       };
     },
     "thread.reply": async (params, ctx) => {
+      const files = await loadFiles(params.files);
+      if (!params.text && !files) throw new CliError("BAD_REQUEST", "Pass the reply text or at least one file");
       const client = await session.client();
       const exactCommunity = resolveCommunity(client, params.community);
       const exactChannel = (await resolveChannel(exactCommunity, params.channel)).channel;
@@ -101,12 +127,7 @@ export function threadHandlers(session: SessionAccess): Handlers {
         const { text, mentions } = prepareText(await session.directory(), exactCommunity, params.text, {
           raw: params.raw,
         });
-        const id = await writeWhenReady(
-          exactChannel,
-          "reply",
-          ctx,
-          () => exactChannel.replyToThread(exact, text, undefined, { signal: ctx.signal }),
-        );
+        const id = await replyWhenReady(exactCommunity, exactChannel, exact, text, files, ctx);
         return { id, thread: root, mentions };
       }
       const { community, channel, messages, threads } = await open(params, ctx.warn);
@@ -126,12 +147,7 @@ export function threadHandlers(session: SessionAccess): Handlers {
         root = target.rumor.id;
       }
       const { text, mentions } = prepareText(await session.directory(), community, params.text, { raw: params.raw });
-      const id = await writeWhenReady(
-        channel,
-        "reply",
-        ctx,
-        () => channel.replyToThread(target.rumor, text, undefined, { signal: ctx.signal }),
-      );
+      const id = await replyWhenReady(community, channel, target.rumor, text, files, ctx);
       return { id, thread: root, mentions };
     },
   };

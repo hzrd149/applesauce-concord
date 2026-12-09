@@ -43,7 +43,9 @@ function world(threaded: boolean, refuse?: string) {
       calls.push({ id, draft });
       if (refuse) return Promise.reject(new Error(refuse));
       if (threaded && draft.roles?.length) {
-        return Promise.reject(new TypeError("Thread replies support text and custom emoji only, not roles"));
+        return Promise.reject(
+          new TypeError("Thread replies support text, files and custom emoji only, not roles or subject"),
+        );
       }
       return Promise.resolve({ id: "r".repeat(64), channel: "ch", ...(threaded ? { thread: C } : {}) });
     },

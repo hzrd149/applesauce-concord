@@ -282,7 +282,8 @@ may be just under 32 MiB, the most other clients download by default.
 ```sh
 concord message send Team general "screenshot of the bug" --file ./bug.png
 concord message send Team general --file report.pdf --file data.csv
-concord reply Team 049d8fdf --file fix.patch      # or `message reply`; chat replies only: thread replies carry no files
+concord reply Team 049d8fdf --file fix.patch      # or `message reply`; in its thread when the message has one
+concord thread reply Team ideas "Release" --file plan.pdf
 ```
 
 Set where files go with these commands; each upload picks up a list changed elsewhere without a daemon restart.
@@ -303,7 +304,8 @@ and carries `attachments`, never the decryption keys:
 - `sha256`, the hash of the decrypted file;
 - `size`, the size in bytes of the encrypted blob on the server.
 
-`media get` downloads one, checks its hash, decrypts it and saves it, printing the path:
+`media get` downloads one, checks its hash, decrypts it and saves it, printing the path; a thread reply's attachments
+are fetched by the reply's id like any message's:
 
 ```sh
 concord media get Team general 049d8fdf             # the first attachment, saved under <data dir>/media/<pubkey>/<community id>/
@@ -313,8 +315,8 @@ concord --json media get Team general 049d8fdf | jq -r .path   # then open the f
 
 Files are named by their content hash, so fetching one twice reuses the same path. Downloads come from any public HTTP
 or HTTPS server, including `.onion` hosts when the daemon runs behind a Tor proxy, and from local or private addresses
-only when `allow-hosts` lists them; attachments sent without encryption are refused. Downloads stop at 32 MiB unless you
-pass `--max-bytes`.
+only when `allow-hosts` lists them, and a refused host fails before any download starts; attachments sent without
+encryption are refused. Downloads stop at 32 MiB unless you pass `--max-bytes`.
 
 Files saved to the default location are a local cache of decrypted content, and the daemon deletes them:
 
@@ -337,6 +339,7 @@ concord thread list Team ideas            # threads, most recently active first,
 concord thread show Team ideas "Release"  # the post and its replies, oldest first
 concord thread reply Team ideas "Release" "Docs first"
 concord thread reply Team ideas 5ccbc695 "Answering that reply"   # a reply to a reply
+concord thread reply Team ideas "Release" "Draft attached" --file draft.md   # files as in `message send`
 ```
 
 Threads work in chat channels too: `thread reply` takes any message id and starts a thread off it, and `thread list`
