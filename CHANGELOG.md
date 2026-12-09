@@ -127,6 +127,10 @@
 
 ### Fixed
 
+- Community-level `messaging.replyToThread`, `react`, `editMessage` and `deleteMessage` now reject a full rumor target
+  whose `channel` tag names a different channel before anything is signed, matching the channel-handle guard, while
+  bare-id and `{ id, kind }` edit targets keep publishing without a cross-channel lookup.
+
 - Invite previews and joins now always read bundle expiry in Unix milliseconds; Invite List entries and `expiresAt` API
   fields remain in Unix seconds.
 

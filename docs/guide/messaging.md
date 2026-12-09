@@ -377,6 +377,10 @@ notification.
   rank.
 - `sendEvent(channelId, template, opts?)`: any event template or factory result; returns the new rumor id.
 
+A full rumor passed as the target of a reply, reaction, edit or delete must carry the same channel's id in its `channel`
+tag, or the write rejects before anything is built or signed — the same guard a channel handle applies. Bare ids and
+`{ id, kind }` edit targets carry no binding, so an edit by id still never searches other channels' stores.
+
 Good to know:
 
 - Sends appear locally before relay settlement; await the action to catch publication failures, whose

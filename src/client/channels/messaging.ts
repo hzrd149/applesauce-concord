@@ -125,6 +125,15 @@ function sendMessageArguments(
   return { replyTo: undefined, options: third as ConcordSendMessageOptions };
 }
 
+/** Reject a target that binds itself to another channel through its `channel` tag (CORD-03 §3), matching the
+ *  channel-handle guard. Bare ids and `{ id, kind }` pairs carry no binding and stay allowed; nothing here looks a
+ *  target up in another channel's store. */
+function assertTargetChannel(channelId: string, target: string | Pick<Rumor, "id" | "kind">): void {
+  if (typeof target === "string") return;
+  const bound = (target as Partial<Pick<Rumor, "tags">>).tags?.find((tag) => tag[0] === "channel")?.[1];
+  if (bound !== undefined && bound !== channelId) throw new Error("Message belongs to another channel");
+}
+
 /** The message publishing actions of one community. */
 export class CommunityMessaging {
   constructor(private readonly host: CommunityMessagingOptions) {}
@@ -292,34 +301,46 @@ export class CommunityMessaging {
   }
 
   /** Reply to a channel thread with a NIP-22 kind 1111 comment and optional custom emoji definitions; resolves to the
-   *  reply's rumor ID. */
-  replyToThread(
+   *  reply's rumor ID. A parent whose `channel` tag names another channel rejects before anything is built or
+   *  signed. */
+  async replyToThread(
     channelId: string,
     parent: Rumor,
     body: string,
     emojis?: Emoji[],
     options?: ConcordWriteOptions,
   ): Promise<string> {
+    assertTargetChannel(channelId, parent);
     return this.publishBound(channelId, 1111, () => CommentFactory.create(parent, body, { emojis }), options);
   }
 
-  /** React to a message with an emoji or a custom emoji reference; resolves to the reaction's rumor ID. */
-  react(channelId: string, target: Rumor, reaction: string | Emoji, options?: ConcordWriteOptions): Promise<string> {
+  /** React to a message with an emoji or a custom emoji reference; resolves to the reaction's rumor ID. A target
+   *  whose `channel` tag names another channel rejects before anything is built or signed. */
+  async react(
+    channelId: string,
+    target: Rumor,
+    reaction: string | Emoji,
+    options?: ConcordWriteOptions,
+  ): Promise<string> {
+    assertTargetChannel(channelId, target);
     return this.publishBound(channelId, 7, () => ReactionFactory.create(target, reaction), options);
   }
 
   /** Publish a replacement body for one of our own messages. `target` is the message rumor or its id. The edit's
    *  `k` tag names the target's kind (9, 1111, or 11 for a legacy root) when known: the rumor's own kind, or for a
    *  bare id the kind of the retained message in the channel store (no `k` when it is not retained). Receivers never
-   *  require `k`. Readers apply the edit; the original rumor remains on relays. Optional emoji definitions describe
-   *  custom emoji used in the replacement body. Resolves to the edit's rumor ID. */
-  editMessage(
+   *  require `k`. A full rumor target whose `channel` tag names another channel rejects; bare ids and `{ id, kind }`
+   *  targets carry no binding, and nothing looks them up outside this channel's store. Readers apply the edit; the
+   *  original rumor remains on relays. Optional emoji definitions describe custom emoji used in the replacement body.
+   *  Resolves to the edit's rumor ID. */
+  async editMessage(
     channelId: string,
     target: string | Pick<Rumor, "id" | "kind">,
     text: string,
     emojis?: Emoji[],
     options?: ConcordWriteOptions,
   ): Promise<string> {
+    assertTargetChannel(channelId, target);
     return this.publishBound(channelId, 3302, async () => {
       const id = typeof target === "string" ? target : target.id;
       const [original] = await this.host.channels.forChannel(channelId).retainedTargets([id]);
@@ -335,8 +356,10 @@ export class CommunityMessaging {
   }
 
   /** Request deletion of a message. A request, not an erasure — relays and peers that
-   *  already hold the rumor decide whether to honour it. Resolves to the deletion request's rumor ID. */
+   *  already hold the rumor decide whether to honour it. Resolves to the deletion request's rumor ID. A target whose
+   *  `channel` tag names another channel rejects before any moderation check or publication. */
   async deleteMessage(channelId: string, target: Rumor, options?: ConcordWriteOptions): Promise<string> {
+    assertTargetChannel(channelId, target);
     const operation = new WriteOperation(options?.signal);
     operation.check();
     const initial = this.coordinate(channelId);

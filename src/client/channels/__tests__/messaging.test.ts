@@ -134,6 +134,32 @@ it("resolves each channel write to the published rumor ID", async () => {
   expect(await messaging.deleteMessage(id, target)).toBe("rumor");
 });
 
+it("rejects full rumors bound to another channel through every community-level write", async () => {
+  const { id, messaging, drafts } = await roleHarness([]);
+  const elsewhere = {
+    id: "ab".repeat(32),
+    pubkey: "01".repeat(32),
+    kind: 9,
+    created_at: 1,
+    content: "x",
+    tags: [["channel", "bb".repeat(32)]],
+  };
+  await expect(messaging.replyToThread(id, elsewhere, "reply")).rejects.toThrow("another channel");
+  await expect(messaging.react(id, elsewhere, "+")).rejects.toThrow("another channel");
+  await expect(messaging.editMessage(id, elsewhere, "edited")).rejects.toThrow("another channel");
+  await expect(messaging.deleteMessage(id, elsewhere)).rejects.toThrow("another channel");
+  expect(drafts).toEqual([]);
+  // The channel's own binding, bare ids and `{ id, kind }` pairs still publish.
+  const local = { ...elsewhere, tags: [["channel", id]] };
+  expect(await messaging.replyToThread(id, local, "reply")).toBe("rumor");
+  expect(await messaging.react(id, local, "+")).toBe("rumor");
+  expect(await messaging.deleteMessage(id, local)).toBe("rumor");
+  expect(await messaging.editMessage(id, local, "edited")).toBe("rumor");
+  expect(await messaging.editMessage(id, local.id, "edited")).toBe("rumor");
+  expect(await messaging.editMessage(id, { id: local.id, kind: 9 }, "edited")).toBe("rumor");
+  expect(drafts).toHaveLength(6);
+});
+
 it("keeps the existing return shape and refuses every already-cancelled messaging entry point", async () => {
   const { id, messaging, drafts } = await roleHarness([]);
   const target = { id: "ab".repeat(32), pubkey: "01".repeat(32), kind: 9, created_at: 1, content: "x", tags: [] };
