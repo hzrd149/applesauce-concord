@@ -4,6 +4,8 @@ import llmstxt from "vitepress-plugin-llms";
 export default defineConfig({
   title: "@applesauce/concord",
   description: "A reactive Concord protocol client and toolkit for building end-to-end-encrypted Nostr communities.",
+  // Project-page deploys (GitHub Pages) serve the site under a subpath; local dev stays at the root.
+  base: Deno.env.get("DOCS_BASE") ?? "/",
   cleanUrls: true,
   lastUpdated: true,
   vite: {
