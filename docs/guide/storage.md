@@ -452,7 +452,8 @@ if (icon.status === "ready") {
 Reads are explicit: incoming messages never trigger downloads. The client selects partitions from current channel
 visibility and verifies authenticated decryption and supplied hashes before retaining ciphertext. Missing encryption
 never falls back to plaintext. Images accept PNG, JPEG, GIF and WebP signatures, not SVG or HTTP Content-Type.
-Unavailable outcomes carry a reason; a later explicit read retries. A changed icon/banner returns `stale`.
+Unavailable outcomes carry a reason; a later explicit read retries. A changed icon/banner returns `stale`. Pass
+`onDownload` to learn when a read actually goes to the network: it is not called for a cache hit or a refused host.
 
 Without a factory, reads use bounded session-memory ciphertext storage; without a transport they are cache-only. The
 fetch transport accepts only explicitly allowlisted HTTP or HTTPS origins (so `.onion` servers work through a

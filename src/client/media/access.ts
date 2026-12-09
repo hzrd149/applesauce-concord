@@ -8,6 +8,7 @@ import type { ConcordMediaStoreFactory } from "../storage/media/store.ts";
 import { ConcordMediaResolver } from "./resolver.ts";
 import { channelMedia, communityMedia, type ConcordChannelMedia, type ConcordCommunityMedia } from "./services.ts";
 import type { ConcordMediaTransport } from "./types.ts";
+import type { NetworkPolicy } from "../../helpers/network-policy.ts";
 
 /** What {@link CommunityMediaAccess} reads to decide which partition, if any, a channel's media resolves from. */
 export interface CommunityMediaAccessOptions {
@@ -17,6 +18,8 @@ export interface CommunityMediaAccessOptions {
   factory: ConcordMediaStoreFactory;
   /** Optional explicit ciphertext transport. */
   transport?: ConcordMediaTransport;
+  /** Which media hosts downloads may reach; checked before the transport is called. */
+  networkPolicy?: NetworkPolicy;
   /** Accepted Control state, committed keys, lifecycle and authority settledness. */
   runtime: Pick<
     CommunityRuntime,
@@ -47,7 +50,12 @@ export class CommunityMediaAccess {
   constructor(options: CommunityMediaAccessOptions) {
     this.#options = options;
     const { runtime, cleanup, communityId } = options;
-    this.#resolver = new ConcordMediaResolver({ communityId, factory: options.factory, transport: options.transport });
+    this.#resolver = new ConcordMediaResolver({
+      communityId,
+      factory: options.factory,
+      transport: options.transport,
+      networkPolicy: options.networkPolicy,
+    });
     this.community = communityMedia(
       this.#resolver,
       (kind) => runtime.current().metadata?.[kind],

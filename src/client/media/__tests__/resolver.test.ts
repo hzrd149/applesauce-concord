@@ -92,6 +92,32 @@ describe("media load bounds and in-flight sharing", () => {
 });
 
 describe("media resolver", () => {
+  it("refuses a host the network policy refuses before calling the transport or reporting a download", async () => {
+    const { ciphertext, plaintext } = await fixture();
+    const fetched: string[] = [];
+    const cache = new Map<string, Uint8Array>();
+    const resolver = new ConcordMediaResolver({
+      communityId: "community",
+      factory: factory({ get: async (key) => cache.get(key), put: async (key, value) => void cache.set(key, value) }),
+      transport: (url) => (fetched.push(url), Promise.resolve(ciphertext)),
+      networkPolicy: (url) => url.hostname !== "example.com",
+    });
+    let started = 0;
+    const onDownload = () => started++;
+    expect(await resolver.load(partition, descriptor, { onDownload })).toEqual({
+      status: "unavailable",
+      reason: "refused",
+    });
+    expect([fetched, started]).toEqual([[], 0]);
+    const allowed = { ...descriptor, url: "https://media.test/private" };
+    expect(await bytes(await resolver.load(partition, allowed, { onDownload }))).toEqual(plaintext);
+    expect([fetched, started]).toEqual([["https://media.test/private"], 1]);
+    // A cache hit never reports a download.
+    expect(await bytes(await resolver.load(partition, allowed, { onDownload }))).toEqual(plaintext);
+    expect(started).toBe(1);
+    resolver.dispose();
+  });
+
   it("loads verified cache hits without any transport and applies safe descriptor MIME", async () => {
     const { ciphertext, plaintext } = await fixture();
     const resolver = new ConcordMediaResolver({

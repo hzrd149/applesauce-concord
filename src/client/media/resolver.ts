@@ -11,6 +11,7 @@ import type {
   ConcordMediaTransport,
   ConcordMediaUnavailableReason,
 } from "./types.ts";
+import { allowsURL, type NetworkPolicy } from "../../helpers/network-policy.ts";
 
 /** Default ciphertext byte bound for one media load. */
 export const DEFAULT_MEDIA_MAX_BYTES: number = 32 * 1024 * 1024;
@@ -54,17 +55,24 @@ function unavailable(reason: ConcordMediaUnavailableReason): ConcordMediaResult 
 
 /** Community-owned ciphertext resolution and generation retirement; never owns the injected factory. */
 export class ConcordMediaResolver {
-  #options: { communityId: string; factory: ConcordMediaStoreFactory; transport?: ConcordMediaTransport };
+  #options: {
+    communityId: string;
+    factory: ConcordMediaStoreFactory;
+    transport?: ConcordMediaTransport;
+    networkPolicy?: NetworkPolicy;
+  };
   #active = new Set<{ partition: string; controller: AbortController }>();
   #inflight = new MediaInFlight<ConcordMediaResult>();
   #generation = new Map<string, number>();
   #disposed = false;
 
-  /** Configure this community's storage and optional explicit transport. */
+  /** Configure this community's storage, optional explicit transport, and the network policy downloads must pass. */
   constructor(options: {
     communityId: string;
     factory: ConcordMediaStoreFactory;
     transport?: ConcordMediaTransport;
+    /** Checked before the transport is called; a refused URL resolves `refused`. Omitted, the transport decides. */
+    networkPolicy?: NetworkPolicy;
   }) {
     this.#options = options;
   }
@@ -193,6 +201,9 @@ export class ConcordMediaResolver {
           }
         }
         if (!this.#options.transport) return unavailable("transport-unavailable");
+        const policy = this.#options.networkPolicy;
+        if (policy && !allowsURL(policy, normalized.url, "media")) return unavailable("refused");
+        options.onDownload?.();
         let bytes: Uint8Array;
         try {
           const downloaded = await wait(() =>

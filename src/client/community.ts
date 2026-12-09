@@ -1138,6 +1138,7 @@ export class ConcordCommunity {
         communityId: options.material.community_id,
         factory: mediaFactory,
         transport: environment.mediaTransport,
+        networkPolicy: environment.networkPolicy,
         runtime: this.runtime,
         cleanup: this.cleanupCoordinator,
         lifecycle: this.lifecycle,

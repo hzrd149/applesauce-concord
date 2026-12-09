@@ -71,6 +71,9 @@
 
 ### Added
 
+- `channel.media.load` takes an `onDownload` callback that fires only when the file is actually fetched, never for a
+  cached file or a host the network policy refuses.
+
 - `concord community media-servers show|set|clear` reads and changes the servers a community's uploads go to, and
   `community info` lists them; `concord profile blossom show|set` reads and publishes your own Blossom server list (kind
   10063); the daemon serves them as `community.mediaServers`, `community.setMediaServers`, `profile.blossomServers` and
@@ -177,6 +180,9 @@
   `--json` output; see the Command line guide.
 
 ### Fixed
+
+- `channel.media.load` and community image reads now check the client's `networkPolicy` before calling a custom
+  `mediaTransport`, so a refused host reports `"refused"` without the transport being asked.
 
 - `concord message list` and the other human message views no longer show the file URLs a message with attachments
   carries as its text; `--json` content is unchanged.

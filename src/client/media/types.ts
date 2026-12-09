@@ -6,6 +6,9 @@ export interface ConcordMediaLoadOptions {
   maxBytes?: number;
   /** Total deadline in milliseconds; defaults to 30 seconds. */
   timeoutMs?: number;
+  /** Called when the download starts: the cache missed and the network policy allowed the URL. Never called for a
+   *  cache hit or a refused host. An unsignaled call that joins an identical load already in flight is not told. */
+  onDownload?: () => void;
 }
 
 /** Value-free reason encrypted media could not be delivered. */
