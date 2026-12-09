@@ -28,12 +28,19 @@ async function serverList(signer: PrivateKeySigner, servers: string[], created_a
  */
 function loadingStore() {
   const store = new EventStore();
-  const loads = { requested: [] as number[], active: 0, activeLists: 0, cancelled: 0 };
+  const loads = {
+    requested: [] as number[],
+    hints: [] as (string[] | undefined)[],
+    active: 0,
+    activeLists: 0,
+    cancelled: 0,
+  };
   const pending = new Set<(events: NostrEvent[]) => void>();
   const answer = (...events: NostrEvent[]) => [...pending].forEach((end) => end(events));
   store.eventLoader = (pointer) => {
     const kind = (pointer as { kind: number }).kind;
     loads.requested.push(kind);
+    loads.hints.push((pointer as { relays?: string[] }).relays);
     return new Observable<NostrEvent>((subscriber) => {
       const end = (events: NostrEvent[]) => {
         pending.delete(end);
@@ -157,6 +164,7 @@ describe("snapshotUploadTargets", () => {
     const { store, loads, answer } = loadingStore();
     const options = { eventStore: store, pubkey };
     store.add(await serverList(signer, ["https://old.test"], 1));
+    store.add(await signer.signEvent({ kind: 10002, created_at: 1, content: "", tags: [["r", "wss://out.test"]] }));
 
     // The cached list answers at once; the refresh runs in the background.
     expect(await snapshotUploadTargets(of([]), options)).toEqual({ ...USER, servers: ["https://old.test/"] });
@@ -165,6 +173,8 @@ describe("snapshotUploadTargets", () => {
     expect(loads.activeLists).toBe(0);
     expect(await snapshotUploadTargets(of([]), options)).toEqual(USER);
     expect(loads.requested.filter((kind) => kind === 10063)).toHaveLength(2);
+    // Each refresh asks the user's outboxes too.
+    expect(loads.hints.at(-1)).toEqual(["wss://out.test/"]);
     await time.tickAsync(USER_LIST_BACKGROUND_LOAD_MS);
     store.dispose();
   });

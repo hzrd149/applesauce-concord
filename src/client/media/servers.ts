@@ -3,6 +3,8 @@
 import { castUser } from "applesauce-common/casts";
 import { BLOSSOM_SERVER_LIST_KIND, getBlossomServersFromList } from "applesauce-common/helpers/blossom";
 import type { EventStore } from "applesauce-core";
+import { kinds } from "applesauce-core/helpers/event";
+import { getOutboxes } from "applesauce-core/helpers/mailboxes";
 import {
   combineLatest,
   distinctUntilChanged,
@@ -28,7 +30,7 @@ export const USER_MEDIA_SERVERS_WAIT_MS: number = 5_000;
 export const USER_LIST_BACKGROUND_LOAD_MS: number = 60_000;
 
 /**
- * Ask the store's loader for the user's newest list, adding what it finds to the store, until the load completes,
+ * Ask the store's loader for the user's newest list (hinting their outboxes when the store holds them), adding what it finds to the store, until the load completes,
  * {@link USER_LIST_BACKGROUND_LOAD_MS} passes or `until` emits. Calls `done` once the load ends for any reason.
  */
 function refreshUserList(
@@ -37,7 +39,10 @@ function refreshUserList(
   until: Observable<unknown> | undefined,
   done: () => void,
 ): Subscription {
-  const load = eventStore.eventLoader!({ kind: BLOSSOM_SERVER_LIST_KIND, pubkey });
+  // The user's outboxes, when the store knows them, are where another app most likely published a newer list.
+  const mailboxes = eventStore.getReplaceable(kinds.RelayList, pubkey);
+  const relays = mailboxes ? getOutboxes(mailboxes) : undefined;
+  const load = eventStore.eventLoader!({ kind: BLOSSOM_SERVER_LIST_KIND, pubkey, relays });
   return from(load).pipe(
     takeUntil(timer(USER_LIST_BACKGROUND_LOAD_MS)),
     until ? takeUntil(until) : (source) => source,
