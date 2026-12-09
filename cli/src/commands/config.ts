@@ -9,6 +9,7 @@ function renderConfig(config: CliConfig): void {
     ["extra-relays", config.extraRelays?.length ? config.extraRelays : "(none)"],
     ["history-sync", config.historySync ?? "background"],
     ["invite-base", config.inviteBase ?? `${DEFAULT_INVITE_BASE} (default)`],
+    ["allow-hosts", config.allowHosts?.length ? config.allowHosts : "(none: local and private hosts are refused)"],
   ]);
 }
 

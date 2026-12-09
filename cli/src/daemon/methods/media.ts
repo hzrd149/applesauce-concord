@@ -24,6 +24,11 @@ const REASONS: Record<Exclude<ConcordMediaUnavailableReason, "aborted">, [ErrorC
     "Check the URL's server is reachable and still holds the file, then retry.",
   ],
   "timeout": ["TIMEOUT", "the download timed out", "Retry."],
+  "refused": [
+    "PERMISSION",
+    "the attachment's server is on a local or private network, which is refused by default",
+    "Allow its host with `concord config set allow-hosts <host>` if you trust it.",
+  ],
   "too-large": ["BAD_REQUEST", "the file is larger than the download limit", "Raise it with --max-bytes."],
   "unencrypted": [
     "BAD_REQUEST",

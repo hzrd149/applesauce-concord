@@ -7,6 +7,8 @@ import type { UploadBlob } from "../blossom.ts";
 import { encryptMedia } from "../encrypt.ts";
 import { extensionFor, mimeFor } from "../mime.ts";
 import { publicMediaTransport } from "../transport.ts";
+import { parseHosts } from "../../config.ts";
+import { allowHostsPolicy } from "../../network.ts";
 import { createBlossomUploader, NoBlossomServersError } from "../uploader.ts";
 
 const sign = (draft: EventTemplate) =>
@@ -111,18 +113,26 @@ Deno.test("the uploader never falls back from refusing community servers to the 
 
 Deno.test("the public transport allows any public HTTP(S) origin and refuses local and malformed ones", async () => {
   const allowed: string[][] = [];
-  const transport = publicMediaTransport((options) => {
-    allowed.push([...options.allowedOrigins]);
-    return Media.createFetchMediaTransport(options);
+  const transport = publicMediaTransport({
+    create: (options) => {
+      allowed.push([...options.allowedOrigins]);
+      return Media.createFetchMediaTransport(options);
+    },
   });
   const signal = new AbortController().signal;
-  for (const url of ["https://localhost/x", "http://10.0.0.1/x", "ftp://blossom.example/x", "not a url"]) {
+  for (const url of ["ftp://blossom.example/x", "not a url"]) {
     await expect(transport(url, { signal, maxBytes: 10 })).rejects.toThrow("Media download failed");
   }
+  // A local host is a policy refusal, which keeps its own name so the library reports it as "refused".
+  for (const url of ["https://localhost/x", "http://10.0.0.1/x", "http://printer.local/x"]) {
+    await expect(transport(url, { signal, maxBytes: 10 })).rejects.toMatchObject({ name: "ConcordMediaRefused" });
+  }
   // A public origin builds a transport allowing exactly that origin (the fetch itself is not exercised here).
-  const fake = publicMediaTransport((options) => {
-    allowed.push([...options.allowedOrigins]);
-    return () => Promise.resolve(new Uint8Array([1]));
+  const fake = publicMediaTransport({
+    create: (options) => {
+      allowed.push([...options.allowedOrigins]);
+      return () => Promise.resolve(new Uint8Array([1]));
+    },
   });
   expect(await fake("https://blossom.example/abc", { signal, maxBytes: 10 })).toEqual(new Uint8Array([1]));
   expect(allowed.at(-1)).toEqual(["https://blossom.example/"]);
@@ -130,6 +140,31 @@ Deno.test("the public transport allows any public HTTP(S) origin and refuses loc
   for (const url of ["http://blossom.example/abc", `${onion}/abc`]) {
     expect(await fake(url, { signal, maxBytes: 10 })).toEqual(new Uint8Array([1]));
     expect(allowed.at(-1)).toEqual([`${new URL(url).origin}/`]);
+  }
+});
+
+Deno.test("allow-hosts lets the public transport download from a local Blossom server", async () => {
+  const fetched: string[] = [];
+  const fetchStub = (input: string | URL | Request) => {
+    fetched.push(String(input));
+    return Promise.resolve(new Response(new Uint8Array([7])));
+  };
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchStub as typeof fetch;
+  try {
+    const signal = new AbortController().signal;
+    const refused = publicMediaTransport();
+    await expect(refused("http://localhost:24242/abc", { signal, maxBytes: 10 })).rejects.toMatchObject({
+      name: "ConcordMediaRefused",
+    });
+    const transport = publicMediaTransport({ networkPolicy: allowHostsPolicy(parseHosts(["localhost"])) });
+    expect(await transport("http://localhost:24242/abc", { signal, maxBytes: 10 })).toEqual(new Uint8Array([7]));
+    await expect(transport("http://10.0.0.1/abc", { signal, maxBytes: 10 })).rejects.toMatchObject({
+      name: "ConcordMediaRefused",
+    });
+    expect(fetched).toEqual(["http://localhost:24242/abc"]);
+  } finally {
+    globalThis.fetch = original;
   }
 });
 

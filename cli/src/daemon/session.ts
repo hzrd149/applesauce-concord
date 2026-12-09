@@ -30,6 +30,7 @@ import { clientHandlers } from "./methods/index.ts";
 import { loadMemberProfile } from "./methods/profile.ts";
 import { createBlossomUploader } from "../media/uploader.ts";
 import { publicMediaTransport } from "../media/transport.ts";
+import { allowHostsPolicy } from "../network.ts";
 import { type MediaRetirement, removeTree, retireMedia } from "./media-files.ts";
 
 type Signer = PrivateKeySigner | NostrConnectSigner;
@@ -260,6 +261,7 @@ export class Session implements DaemonSession, SessionAccess {
         return accepted;
       },
     };
+    const networkPolicy = allowHostsPolicy(config.allowHosts);
     const client = new ConcordClient({
       signer,
       pool: this.#pool,
@@ -272,7 +274,8 @@ export class Session implements DaemonSession, SessionAccess {
       historySync: config.historySync,
       // Attachments go to the community's media servers, else the identity's kind 10063 list (resolved by the library).
       uploader: createBlossomUploader({ sign: (draft) => signer.signEvent(draft) }),
-      mediaTransport: publicMediaTransport(),
+      networkPolicy,
+      mediaTransport: publicMediaTransport({ networkPolicy }),
       // Headless: nobody is around to answer an unlock prompt or an "unsaved changes" banner.
       autoUnlock: true,
       autoSaveCommunityList: true,

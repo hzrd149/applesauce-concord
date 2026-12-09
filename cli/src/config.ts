@@ -10,6 +10,8 @@ export interface CliConfig {
   historySync?: "background" | "off";
   /** Base URL used when minting invite links. */
   inviteBase?: string;
+  /** Local or private hosts that relays from invites and community metadata, media downloads and uploads may reach. */
+  allowHosts?: string[];
 }
 
 /** Default base for invite links minted by the CLI; a reserved placeholder until `invite-base` is configured. */
@@ -29,6 +31,7 @@ export const CONFIG_KEYS: Record<
       return value;
     },
   },
+  "allow-hosts": { field: "allowHosts", parse: parseHosts },
   "invite-base": {
     field: "inviteBase",
     parse: ([value]) => {
@@ -46,6 +49,25 @@ export function parseRelays(values: string[]): string[] {
     if (url.protocol !== "wss:" && url.protocol !== "ws:") throw new Error(`Not a relay URL: ${relay}`);
   }
   return relays;
+}
+
+/**
+ * Split hosts (comma or whitespace separated) and normalize each the way a URL parser would, so `LOCALHOST`,
+ * `localhost:10547` and `http://localhost:24242/` all name `localhost`. Ports and paths are ignored; IPv6 literals
+ * need brackets (`[fd00::1]`).
+ */
+export function parseHosts(values: string[]): string[] {
+  const hosts = values.flatMap((value) => value.split(/[\s,]+/)).filter(Boolean).map((entry) => {
+    let hostname: string;
+    try {
+      hostname = new URL(entry.includes("://") ? entry : `http://${entry}`).hostname;
+    } catch {
+      throw new Error(`Not a host: ${entry}`);
+    }
+    if (!hostname) throw new Error(`Not a host: ${entry}`);
+    return hostname.replace(/\.$/, "");
+  });
+  return [...new Set(hosts)];
 }
 
 /** Read the config file; a missing file is an empty config. */

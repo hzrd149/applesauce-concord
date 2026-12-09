@@ -194,8 +194,19 @@ concord config                     # show everything
 Changing a setting restarts the client with the new value. `invite-base` is the URL that minted links are built on; it
 defaults to a placeholder, so set it before sharing links with people. Agents can join with the placeholder links.
 
-`ws://` and `.onion` relays work anywhere. Relays you configure here are always used, even on `localhost` or a LAN;
-relays on local or private addresses that arrive in invite links or community metadata are ignored.
+`ws://` and `.onion` relays work anywhere. Relays you configure here are always used, even on `localhost` or a LAN.
+Addresses that arrive from other people (relays in invite links and community metadata, media downloads, and upload
+servers from community or user server lists) are refused on local or private hosts unless you allow those hosts:
+
+```sh
+concord config set allow-hosts localhost 192.168.1.20   # ports and schemes are ignored
+concord config unset allow-hosts
+```
+
+For example, with a relay at `ws://localhost:10547` and a Blossom server at `http://localhost:24242/`, set
+`allow-hosts localhost`, then `concord community create "Test" -r ws://localhost:10547` and list
+`http://localhost:24242/` in the community's media servers or your kind 10063 list. Downloads refused by this rule fail
+with `PERMISSION` and a hint naming `allow-hosts`.
 
 ## Communities, channels and messages
 
@@ -282,8 +293,9 @@ concord --json media get Team general 049d8fdf | jq -r .path   # then open the f
 ```
 
 Files are named by their content hash, so fetching one twice reuses the same path. Downloads come from any public HTTP
-or HTTPS server, including `.onion` hosts when the daemon runs behind a Tor proxy, never from local or private
-addresses; attachments sent without encryption are refused. Downloads stop at 32 MiB unless you pass `--max-bytes`.
+or HTTPS server, including `.onion` hosts when the daemon runs behind a Tor proxy, and from local or private addresses
+only when `allow-hosts` lists them; attachments sent without encryption are refused. Downloads stop at 32 MiB unless you
+pass `--max-bytes`.
 
 Files saved to the default location are a local cache of decrypted content, and the daemon deletes them:
 
