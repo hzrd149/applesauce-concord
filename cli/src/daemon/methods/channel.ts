@@ -12,7 +12,7 @@ import { prepareText } from "../mentions.ts";
 import { current, type SessionAccess } from "../session.ts";
 import { whenAuthoritative } from "./community.ts";
 import { writeWhenReady } from "./write-ready.ts";
-import { loadFiles, uploadProgress, withUploads } from "./uploads.ts";
+import { checkUploadTargets, loadFiles, uploadProgress, withUploads } from "./uploads.ts";
 
 /** Resolve a channel handle; throws `NOT_FOUND` when it is not listed or not readable. */
 export async function resolveChannel(
@@ -386,8 +386,10 @@ export function channelHandlers(session: SessionAccess): Handlers {
         roles: true,
       });
       const id = await withUploads(() =>
-        writeWhenReady(channel, "send", ctx, () =>
-          channel.sendMessage({
+        writeWhenReady(channel, "send", ctx, async () => {
+          // Once the channel is ready, the community's media servers have loaded too.
+          await checkUploadTargets(community, files, ctx.signal);
+          return await channel.sendMessage({
             text,
             subject: params.subject,
             replyTo: replyTo && { id: replyTo.id, author: replyTo.pubkey },
@@ -395,7 +397,9 @@ export function channelHandlers(session: SessionAccess): Handlers {
             files,
             onUploadProgress: files && uploadProgress(ctx),
             signal: ctx.signal,
-          })), { files, community, signal: ctx.signal });
+          });
+        })
+      );
       return { id, mentions };
     },
     "message.react": async (params, ctx) => {

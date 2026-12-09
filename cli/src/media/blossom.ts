@@ -24,10 +24,14 @@ export interface BlossomBlob {
   size: number;
 }
 
-/** Thrown when every server refused an upload; `servers` are the origins tried, in order. */
+/**
+ * Thrown when every server refused an upload; `servers` are the origins tried, in order. `retryable` is true when
+ * every failure was a network error or a 5xx answer, which a later retry may get past; a 4xx answer or a wrong hash
+ * is a refusal a retry will meet again.
+ */
 export class BlossomUploadRefusedError extends Error {
   override name = "BlossomUploadRefusedError";
-  constructor(readonly servers: string[], readonly failures: string[]) {
+  constructor(readonly servers: string[], readonly failures: string[], readonly retryable: boolean = false) {
     super(`Every Blossom server refused the upload (${failures.join("; ")})`);
   }
 }
@@ -58,8 +62,10 @@ export function createUploadBlob(fetcher: typeof fetch = fetch): UploadBlob {
       "X-SHA-256": sha256,
     });
     const tokens = [encodeAuthorizationHeader(auth), paddedAuthorizationHeader(auth)];
+    // A redirect fails the request, so an upload never lands on a host the server picked instead of the one asked.
     const preflight = await fetcher(url, {
       method: "HEAD",
+      redirect: "error",
       signal,
       headers: {
         ...headers(tokens[0]),
@@ -72,7 +78,7 @@ export function createUploadBlob(fetcher: typeof fetch = fetch): UploadBlob {
     let response: Response | undefined;
     for (const token of tokens) {
       await response?.body?.cancel();
-      response = await fetcher(url, { method: "PUT", body: blob, signal, headers: headers(token) });
+      response = await fetcher(url, { method: "PUT", redirect: "error", body: blob, signal, headers: headers(token) });
       if (response.status !== 401) break;
     }
     await HTTPError.handleErrorResponse(response!);
@@ -96,6 +102,7 @@ export async function uploadToServers(
   // One authorization covers the blob on every server.
   const auth = await createUploadAuth(sign, sha256);
   const failures: string[] = [];
+  let retryable = true;
   for (const server of servers) {
     signal?.throwIfAborted();
     try {
@@ -105,8 +112,10 @@ export async function uploadToServers(
     } catch (error) {
       if (signal?.aborted) throw error;
       const reason = error instanceof HTTPError ? `HTTP ${error.status} ${error.message}` : (error as Error).message;
+      // A network failure or a 5xx may pass on retry; an HTTP refusal or a wrong hash will not.
+      if (error instanceof HTTPError ? error.status < 500 : !(error instanceof TypeError)) retryable = false;
       failures.push(`${server.origin}: ${reason}`);
     }
   }
-  throw new BlossomUploadRefusedError(servers.map((server) => server.origin), failures);
+  throw new BlossomUploadRefusedError(servers.map((server) => server.origin), failures, retryable);
 }

@@ -9,6 +9,8 @@ export type ErrorCode =
   | "PERMISSION"
   | "SIGNER_EXISTS"
   | "TIMEOUT"
+  /** A remote server refused the request, and retrying will meet the same refusal. */
+  | "REFUSED"
   | "DAEMON_UNAVAILABLE"
   | "INTERNAL";
 

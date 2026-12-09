@@ -188,8 +188,9 @@
 - `onUploadProgress` from `sendMessage` and `community.reply` now reports each file's phase once, even when the uploader
   also announces the phase the library already reported.
 - `concord message send --file` and `concord reply --file` report each file's encrypting and uploading once and in
-  order, fail at once with a hint when there is no upload server, and report every server refusing the files with a
-  `TIMEOUT` error naming them instead of `INTERNAL`.
+  order, fail with a hint before encrypting anything when there is no upload server, and report every server refusing
+  the files with an error naming them instead of `INTERNAL`: the new `REFUSED` code when retrying would be refused
+  again, `TIMEOUT` when the servers were unreachable or failed with server errors; uploads never follow redirects.
 
 - `concord message send --file` and `concord reply --file` now upload to Blossom servers that refuse the BUD-06 upload
   check or the unpadded authorization token, such as flower-cache and `nak serve --blossom`.

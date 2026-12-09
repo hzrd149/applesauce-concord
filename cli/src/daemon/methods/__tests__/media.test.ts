@@ -41,7 +41,9 @@ function world(dataDir: string, options: {
   load?: (attachment: { url?: string }) => ConcordMediaResult;
   send?: () => Promise<string>;
   reply?: () => Promise<unknown>;
-  targets?: ConcordUploadTargets;
+  targets?: ConcordUploadTargets | (() => ConcordUploadTargets);
+  readiness?: BehaviorSubject<{ ready: boolean; reason?: string }>;
+  found?: unknown;
 } = {}) {
   const memberships = {
     entries: [{ community_id: communityId }] as { community_id: string }[],
@@ -61,7 +63,7 @@ function world(dataDir: string, options: {
         provisional: false,
         complete: true,
       }),
-    writeReadiness$: () => new BehaviorSubject({ ready: true }),
+    writeReadiness$: () => options.readiness ?? new BehaviorSubject({ ready: true }),
     media: {
       load: (attachment: { url?: string }) => {
         seen.loads.push(attachment.url ?? "");
@@ -76,9 +78,12 @@ function world(dataDir: string, options: {
     channels$: new BehaviorSubject([channel]),
     channelViews$: new BehaviorSubject([{ channel_id: "ch", name: "general" }]),
     getChannel: () => channel,
-    findMessage: () => Promise.resolve(undefined),
+    findMessage: () => Promise.resolve(options.found),
     resolveUploadTargets: () =>
-      Promise.resolve(options.targets ?? { servers: ["https://b.example/"], source: "user", fallback: [] }),
+      Promise.resolve(
+        (typeof options.targets === "function" ? options.targets() : options.targets) ??
+          { servers: ["https://b.example/"], source: "user", fallback: [] },
+      ),
     reply: (_id: string, opts: Record<string, unknown>) => {
       seen.reply = opts;
       return options.reply?.() ?? Promise.resolve({ id: "r".repeat(64), channel: "ch" });
@@ -231,23 +236,82 @@ Deno.test("message.send with files and no upload server fails before sending, wi
   }
 });
 
-Deno.test("every server refusing the files names them in the error", async () => {
+Deno.test("every server refusing the files is REFUSED, and only unreachable servers are TIMEOUT", async () => {
   const dir = await Deno.makeTempDir();
   try {
     await Deno.writeTextFile(`${dir}/a.txt`, "a");
-    const refused = new BlossomUploadRefusedError(["https://b.example"], ["https://b.example: HTTP 400 nope"]);
-    const { session } = world(dir, { send: () => Promise.reject(refused) });
+    const send = (error: Error) =>
+      Promise.resolve(
+        channelHandlers(world(dir, { send: () => Promise.reject(error) }).session)["message.send"]!(
+          { ...ref, text: "", raw: true, files: [`${dir}/a.txt`] },
+          ctx().context,
+        ),
+      ).catch((e) => e);
+    const refused = await send(
+      new BlossomUploadRefusedError(["https://b.example"], ["https://b.example: HTTP 400 nope"], false),
+    );
+    expect(refused).toBeInstanceOf(CliError);
+    expect(refused.code).toBe("REFUSED");
+    expect(refused.message).toContain("https://b.example");
+    expect(refused.hint).toContain("refused again");
+    expect(refused.data).toEqual(["https://b.example: HTTP 400 nope"]);
+
+    const unreachable = await send(
+      new BlossomUploadRefusedError(["https://b.example"], ["https://b.example: HTTP 503"], true),
+    );
+    expect(unreachable.code).toBe("TIMEOUT");
+    expect(unreachable.hint).toContain("retry");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("message.send checks upload servers only once the channel is ready and the metadata has loaded", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(`${dir}/a.txt`, "a");
+    const readiness = new BehaviorSubject<{ ready: boolean; reason?: string }>({ ready: false, reason: "loading" });
+    // Before the community's state loads, its media servers are unknown.
+    let loaded = false;
+    const { seen, session } = world(dir, {
+      readiness,
+      targets: () =>
+        loaded
+          ? { servers: ["https://c.example/"], source: "community", fallback: [] }
+          : { servers: [], source: "none", fallback: [] },
+    });
+    const sending = channelHandlers(session)["message.send"]!(
+      { ...ref, text: "", raw: true, files: [`${dir}/a.txt`] },
+      ctx().context,
+    );
+    await Promise.resolve();
+    loaded = true;
+    readiness.next({ ready: true });
+    await sending;
+    expect((seen.send!.files as File[]).length).toBe(1);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("message.reply with files to a thread target says so before checking upload servers", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(`${dir}/a.txt`, "a");
+    const comment = { ...bare, kind: 1111 };
+    const { seen, session } = world(dir, {
+      targets: { servers: [], source: "none", fallback: [] },
+      found: { channel: { id: "ch", writeReadiness$: () => new BehaviorSubject({ ready: true }) }, rumor: comment },
+    });
     const error = await Promise.resolve(
-      channelHandlers(session)["message.send"]!(
-        { ...ref, text: "", raw: true, files: [`${dir}/a.txt`] },
+      replyHandlers(session)["message.reply"]!(
+        { community: "Test", message: comment.id, text: "", raw: true, files: [`${dir}/a.txt`] },
         ctx().context,
       ),
     ).catch((e) => e);
-    expect(error).toBeInstanceOf(CliError);
-    expect(error.code).toBe("TIMEOUT");
-    expect(error.message).toContain("https://b.example");
-    expect(error.hint).toContain("retry");
-    expect(error.data).toEqual(["https://b.example: HTTP 400 nope"]);
+    expect(error.code).toBe("BAD_REQUEST");
+    expect(error.message).toBe("Files cannot be attached to a thread reply");
+    expect(seen.reply).toBeUndefined();
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

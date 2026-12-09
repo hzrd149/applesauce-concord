@@ -113,11 +113,11 @@ Deno.test("the uploader never falls back from refusing community servers to the 
 
 /** A Blossom server stand-in for `fetch`: answers the preflight with `head`, and stores PUTs whose token it accepts. */
 function blossomFetch(head: number, accepts: (authorization: string) => boolean = () => true) {
-  const requests: { method: string; authorization: string }[] = [];
+  const requests: { method: string; authorization: string; redirect?: RequestRedirect }[] = [];
   const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
     const authorization = headers.get("authorization") ?? "";
-    requests.push({ method: init?.method ?? "GET", authorization });
+    requests.push({ method: init?.method ?? "GET", authorization, redirect: init?.redirect });
     if (init?.method === "HEAD") return new Response(null, { status: head, headers: { "x-reason": "no preflight" } });
     if (!accepts(authorization)) return new Response(null, { status: 401, headers: { "x-reason": "invalid token" } });
     const bytes = new Uint8Array(await (init!.body as Blob).arrayBuffer());
@@ -183,6 +183,44 @@ Deno.test("every server refusing names the servers tried", async () => {
   ).catch((error) => error);
   expect(refused).toBeInstanceOf(BlossomUploadRefusedError);
   expect(refused.servers).toEqual(["https://a.example", "https://b.example"]);
+  // Only 5xx answers: a retry may get through.
+  expect(refused.retryable).toBe(true);
+});
+
+Deno.test("a refusal is retryable only when every failure was a network error or a 5xx answer", async () => {
+  const servers = [new URL("https://a.example/"), new URL("https://b.example/")];
+  const blob = new Blob(["x"]);
+  const failing = (fail: (server: URL) => Error): UploadBlob => (server) => Promise.reject(fail(server));
+  const unreachable = await uploadToServers(servers, blob, "0".repeat(64), sign, {
+    upload: failing(() => new TypeError("fetch failed")),
+  }).catch((error) => error);
+  expect(unreachable.retryable).toBe(true);
+  // One 4xx refusal (too large) among network errors: retrying meets the same refusal.
+  const { fetcher } = blossomFetch(413);
+  const upload = createUploadBlob(fetcher);
+  const mixed = await uploadToServers(servers, blob, "0".repeat(64), sign, {
+    upload: (server, b, options) =>
+      server.origin === "https://a.example"
+        ? Promise.reject(new TypeError("fetch failed"))
+        : upload(server, b, options),
+  }).catch((error) => error);
+  expect(mixed.retryable).toBe(false);
+  expect(mixed.failures[1]).toContain("HTTP 413");
+});
+
+Deno.test("an upload refuses redirects, so a server cannot send the file to another host", async () => {
+  const { requests, fetcher } = blossomFetch(200);
+  const redirecting = ((input: string | URL | Request, init?: RequestInit) =>
+    // What fetch does with `redirect: "error"` when the server answers with a redirect.
+    init?.method === "PUT" && init.redirect === "error"
+      ? (requests.push({ method: "PUT", authorization: "", redirect: init.redirect }),
+        Promise.reject(new TypeError("redirect")))
+      : fetcher(input, init)) as typeof fetch;
+  const refused = await uploadToServers([new URL("https://a.example/")], new Blob(["x"]), "0".repeat(64), sign, {
+    upload: createUploadBlob(redirecting),
+  }).catch((error) => error);
+  expect(refused).toBeInstanceOf(BlossomUploadRefusedError);
+  expect(requests.map((r) => [r.method, r.redirect])).toEqual([["HEAD", "error"], ["PUT", "error"]]);
 });
 
 Deno.test("the public transport allows any public HTTP(S) origin and refuses local and malformed ones", async () => {

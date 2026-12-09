@@ -274,8 +274,10 @@ mentions and authors by name, and `--json` messages carry `authorName`, `mention
 Attach files with `--file` (repeatable); the text may then be left out. The daemon encrypts each file with a fresh key
 and uploads only the ciphertext to the community's media servers when it sets any, otherwise to the Blossom server list
 (kind 10063) your identity publishes. There are no built-in defaults: with neither list, sending files fails with a
-hint, and if every community server refuses, the send fails with a `TIMEOUT` error naming the servers tried rather than
-using your own servers. A file may be just under 32 MiB, the most other clients download by default.
+hint, and if every community server refuses, the send fails rather than using your own servers. The error names the
+servers tried: `REFUSED` when a server turned the file down, so a retry would be refused again, or `TIMEOUT` when none
+could be reached or each failed with a server error, so a retry may get through. Uploads never follow redirects. A file
+may be just under 32 MiB, the most other clients download by default.
 
 ```sh
 concord message send Team general "screenshot of the bug" --file ./bug.png
@@ -299,8 +301,9 @@ and carries `attachments`, never the decryption keys:
 
 - `index`, `url`, `type` (of the decrypted file), `dim`, `alt` and `encrypted`;
 - `sha256`, the hash of the decrypted file;
-- `size`, the size in bytes of the encrypted blob on the server. `media get` downloads one, checks its hash, decrypts it
-  and saves it, printing the path:
+- `size`, the size in bytes of the encrypted blob on the server.
+
+`media get` downloads one, checks its hash, decrypts it and saves it, printing the path:
 
 ```sh
 concord media get Team general 049d8fdf             # the first attachment, saved under <data dir>/media/<pubkey>/<community id>/
@@ -401,11 +404,11 @@ concord nickname set Team "Bob" --member npub1…
 
 Every command takes `--json`. Results print as one JSON document; streaming commands (`watch`, `status --watch`) print
 one JSON object per line. Errors go to stderr as `{"error":{"code","message","hint"}}` with a non-zero exit code; codes
-include `NO_SIGNER`, `SIGNER_EXISTS`, `NOT_FOUND`, `AMBIGUOUS`, `NOT_READY` and `TIMEOUT`. A result that is usable but
-possibly partial, such as a read while the daemon is still on its first sync, comes with `warning: …` on stderr
-(`{"warning": "…"}` with `--json`), and the command still exits 0. A write that has to wait, typically the first one
-after a daemon start while the community syncs, says so on stderr with a `… waiting` line (`{"progress": "…"}` with
-`--json`).
+include `NO_SIGNER`, `SIGNER_EXISTS`, `NOT_FOUND`, `AMBIGUOUS`, `NOT_READY`, `TIMEOUT` and `REFUSED` (a server refused
+and retrying will not help). A result that is usable but possibly partial, such as a read while the daemon is still on
+its first sync, comes with `warning: …` on stderr (`{"warning": "…"}` with `--json`), and the command still exits 0. A
+write that has to wait, typically the first one after a daemon start while the community syncs, says so on stderr with a
+`… waiting` line (`{"progress": "…"}` with `--json`).
 
 Message writes print the verb and then the id of the event just published, such as `sent 8e62…` or
 `replied 6179… in dd270b92`. Reactions, edits and deletes add `on` and the message they acted on. With `--json` the new
