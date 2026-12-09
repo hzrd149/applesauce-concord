@@ -6,6 +6,7 @@ import type { ChannelOverwrite } from "../../helpers/channel-permissions.ts";
 import { hasChannelKey } from "../../helpers/community.ts";
 import { communityChannelPermissions } from "../../helpers/permissions.ts";
 import { standingRoles } from "../../helpers/control-write.ts";
+import { getCommunityMediaServers } from "../../helpers/media-servers.ts";
 import { sameRelaySet } from "../../helpers/relays.ts";
 import {
   type CommunityMetadata,
@@ -47,6 +48,7 @@ export interface CommunityProjectionSources<C> {
 export interface CommunityProjections<C> {
   readonly dissolved$: Observable<boolean>;
   readonly metadata$: Observable<CommunityMetadata | undefined>;
+  readonly mediaServers$: Observable<string[]>;
   readonly channelViews$: Observable<ChannelView[]>;
   readonly channels$: Observable<C[]>;
   readonly categories$: Observable<readonly CategoryDocument[]>;
@@ -162,6 +164,10 @@ export function buildCommunityProjections<C>(sources: CommunityProjectionSources
   return {
     dissolved$,
     metadata$: slice((s) => s.metadata),
+    mediaServers$: state$.pipe(
+      map((s) => getCommunityMediaServers(s.metadata)),
+      distinctUntilChanged((a, b) => a.length === b.length && a.every((url, i) => url === b[i])),
+    ),
     channelViews$,
     channels$: channelViews$.pipe(
       map((channels) => channels.map((channel) => sources.channel(channel.channel_id))),

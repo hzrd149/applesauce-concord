@@ -17,6 +17,13 @@ import {
 } from "../../helpers/crypto.ts";
 import { MAX_PAUSE_SECONDS, PAUSE_SIGNAL_ID } from "../../helpers/control.ts";
 import {
+  COMMUNITY_MEDIA_SERVERS_FIELD,
+  type ConcordMediaServers,
+  getCommunityMediaServers,
+  resolveMediaServers,
+  validateMediaServers,
+} from "../../helpers/media-servers.ts";
+import {
   hasPerm,
   isStaffPermissionMask,
   parsePermissions,
@@ -167,6 +174,8 @@ export interface ControlOperationPorts {
   ) => Promise<void>;
   /** Media uploader (encrypt + upload). Required to set community images. */
   uploader?: ConcordUploader;
+  /** Where the community's uploads go; without it, only the community's own servers are offered to the uploader. */
+  uploadServers?: () => Promise<ConcordMediaServers>;
   /** Prepare recipient-bound staff root ciphertext with the Grant author's signer (CORD-04 §3).
    * Required for staff-result Grants in explicit split material; legacy Grants omit delivery. */
   prepareControlWrap?: (recipient: string) => Promise<string | undefined>;
@@ -222,8 +231,12 @@ export class ControlAdministration {
   async setCommunityImage(which: "icon" | "banner", file: Blob, options?: ConcordWriteOptions): Promise<void> {
     const operation = WriteOperation.from(options);
     operation.check();
-    if (!this.opts.uploader) throw new Error("no uploader configured: cannot set community image");
-    const att = await operation.wait(this.opts.uploader.upload(file, this.editions.material.community_id));
+    const uploader = this.opts.uploader;
+    if (!uploader) throw new Error("no uploader configured: cannot set community image");
+    const servers = await operation.wait(
+      this.opts.uploadServers?.() ?? resolveMediaServers(getCommunityMediaServers(this.editions.state().metadata), []),
+    );
+    const att = await operation.wait(uploader.upload(file, this.editions.material.community_id, { servers }));
     if (!att.encryption || !att.originalSha256 || !att.url) {
       throw new Error("uploader did not return an encrypted attachment");
     }
@@ -234,6 +247,14 @@ export class ControlAdministration {
       hash: att.originalSha256,
     };
     await this.editMetadata({ [which]: pointer }, operation);
+  }
+
+  /** Set the servers the community's uploads go to, replacing the whole list; `null` or an empty list clears it so
+   *  uploads use each member's own server list. Every entry must be an https URL (at most 8). Requires MANAGE_METADATA. */
+  async setMediaServers(servers: readonly string[] | null, options?: ConcordWriteOptions): Promise<void> {
+    const list = servers === null ? [] : validateMediaServers(servers);
+    const patch = { [COMMUNITY_MEDIA_SERVERS_FIELD]: list.length > 0 ? list : undefined };
+    await this.editMetadata(patch as Partial<CommunityMetadata>, options);
   }
 
   /** Clear the icon or banner. The blob itself is not deleted from its host — only the
@@ -1089,6 +1110,12 @@ export class ConcordCommunityAdmin {
   /** Encrypt an image via the uploader and publish it as the icon or banner. */
   setCommunityImage(which: "icon" | "banner", file: Blob, options?: ConcordWriteOptions): Promise<void> {
     return this.#control.setCommunityImage(which, file, options);
+  }
+
+  /** Set the servers the community's uploads go to, replacing the whole list; `null` or an empty list clears it so
+   *  uploads use each member's own server list. Every entry must be an https URL (at most 8). Requires MANAGE_METADATA. */
+  setMediaServers(servers: readonly string[] | null, options?: ConcordWriteOptions): Promise<void> {
+    return this.#control.setMediaServers(servers, options);
   }
 
   /** Clear the icon or banner. The blob itself is not deleted from its host — only the

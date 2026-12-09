@@ -350,6 +350,30 @@ uploader = {
 
 It is used by `sendMessage` with files and by `setCommunityImage`. Both throw before publishing if no uploader is set.
 
+### Choosing servers
+
+The library decides where each upload goes and passes it as `options.servers`:
+
+- the community's own media servers, when an admin has set them (`community.admin.setMediaServers`);
+- otherwise the uploading user's Blossom server list (kind 10063), read through the event store.
+
+```ts
+const { servers, source, fallback } = options.servers;
+// source: "community" | "user" | "none"
+for (const server of servers) {
+  try {
+    return await uploadTo(server, ciphertext);
+  } catch {
+    // try the next one
+  }
+}
+throw new Error("no media server accepted the upload");
+```
+
+When the community sets servers, `fallback` holds the user's other servers. Recommended: do not use it silently; the
+admin chose where community media lives, so fail and let the user retry or opt in. With `source: "none"` use your own
+defaults or ask the user to add a server. Show the current choice with `community.uploadServers$`.
+
 **Never upload plaintext.** `sendMessage` does not check that your uploader returned `encryption`; if it returns only a
 `url`, the message points at a public plaintext file. Encrypt every file with AES-GCM and a fresh key and nonce.
 `setCommunityImage` also needs the plaintext hash as `originalSha256`.
@@ -359,15 +383,18 @@ It is used by `sendMessage` with files and by `setCommunityImage`. Both throw be
 ```ts
 const blossomUploader = {
   async upload(file, communityId, options) {
-    options?.onProgress?.("encrypting");
+    options.onProgress?.("encrypting");
     const plain = await file.arrayBuffer();
     const keyBytes = crypto.getRandomValues(new Uint8Array(32));
     const nonce = crypto.getRandomValues(new Uint8Array(16));
     const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
     const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, plain);
 
-    options?.onProgress?.("uploading");
-    const blob = await uploadToBlossom(new Blob([cipher], { type: "application/octet-stream" }));
+    options.onProgress?.("uploading");
+    const blob = await uploadToBlossom(
+      options.servers.servers,
+      new Blob([cipher], { type: "application/octet-stream" }),
+    );
 
     return {
       url: blob.url,
@@ -381,9 +408,9 @@ const blossomUploader = {
 };
 ```
 
-`communityId` lets you choose servers or credentials per community. Calling `onProgress` lets `sendMessage`'s
-`onUploadProgress` show whether a file is being encrypted or uploaded. To read attachments back, see
-[Messaging](./messaging).
+`options.servers` says where to upload and `communityId` lets you pick credentials per community. Calling `onProgress`
+lets `sendMessage`'s `onUploadProgress` show whether a file is being encrypted or uploaded. To read attachments back,
+see [Messaging](./messaging).
 
 ## Reading encrypted media
 

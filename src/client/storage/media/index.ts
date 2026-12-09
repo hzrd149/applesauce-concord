@@ -4,6 +4,7 @@
  * @module
  */
 export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "../../media/uploader.ts";
+export type { ConcordMediaServers, ConcordMediaServerSource } from "../../../helpers/media-servers.ts";
 export type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "./store.ts";
 export { createMemoryMediaStoreFactory } from "./memory.ts";
 export {

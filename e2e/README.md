@@ -20,7 +20,7 @@ Run them all with `deno task test:e2e`, one area with `deno task test e2e/<area>
   disposal, creation recovery beside silent publishing peers, leaving dissolved communities with persistent terminal
   evidence, background diagnostics, and per-account envelope storage and erasure.
 - `community/` — the broad `ConcordCommunity` suite: reads, permissions, wire conformance, relay extras, scoped AUTH and
-  publish answerability.
+  publish answerability, and upload routing to community media servers.
 - `community-list/` — the Community List: offline writes and retries, restart and repack recovery, mirror hydration,
   memberships, and model-based interleaving tests (`sync.model.test.ts`).
 - `expiration/` — envelope expiry, purge timers and scheduled purges (CORD-08).

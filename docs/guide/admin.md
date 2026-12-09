@@ -156,10 +156,12 @@ All of these need `MANAGE_METADATA`:
 community.admin.editMetadata({ description: "Weekly book club", custom: { theme: "dark" } });
 community.admin.setCommunityImage("icon", file); // encrypts and uploads via the configured uploader
 community.admin.removeCommunityImage("banner"); // drops the pointer; the blob stays on its host
+community.admin.setMediaServers(["https://blossom.example.com"]); // where this community's uploads go; null clears
 ```
 
 `editMetadata` merges the patch over the current metadata. Put app-specific fields under `custom`; other top-level
-fields are reserved for the protocol. Uploads are covered in [storage](./storage).
+fields are reserved for the protocol. `setMediaServers` takes up to 8 https URLs and rejects anything else; read the
+list back with `community.mediaServers$`. Uploads are covered in [storage](./storage#media-uploads).
 
 `setPause(paused, until?)` (needs `MANAGE_CHANNELS`) publishes a community pause. While `activePause(state, now)`
 returns a pause, hide messages from non-staff members sent after it began.
