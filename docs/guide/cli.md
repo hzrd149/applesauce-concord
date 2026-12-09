@@ -6,25 +6,89 @@ so it is also a quick way to test the library against real relays.
 
 ## Install and run
 
-On Linux or macOS (x64 or ARM64), install a standalone `concord` from
-[GitHub Releases](https://github.com/hzrd149/applesauce-concord/releases). Pick one:
+Choose one install method. On Linux or macOS (x64 or ARM64), the direct binary, npm and Bun options all use the same
+native executable from [GitHub Releases](https://github.com/hzrd149/applesauce-concord/releases); none needs Deno. These
+downloads start with the first stable `vX.Y.Z` release that includes `install.sh` and the platform assets. Earlier tags
+do not gain binaries. Until a suitable release is available, [run from source](#run-from-source).
+
+**Direct binary** — the installer selects the platform, verifies SHA-256 and writes `~/.local/bin/concord`. Put
+`~/.local/bin` on your `PATH`.
 
 ```sh
-# Direct binary: verifies SHA-256 and installs into ~/.local/bin (add it to PATH).
 curl -fsSL https://github.com/hzrd149/applesauce-concord/releases/latest/download/install.sh | sh
+```
 
-# Global npm or Bun install of the same native executable; no Deno runtime needed.
+To pin a release, set `tag` to a published version that has CLI assets. Pin both the installer and the binary:
+
+```sh
+tag=vX.Y.Z
+curl -fsSL "https://github.com/hzrd149/applesauce-concord/releases/download/$tag/install.sh" | CONCORD_VERSION="$tag" sh
+```
+
+**Global npm or Bun** — choose your manager. The installer gives it the tagged, platform-specific `.tgz` from GitHub;
+the package is not fetched by name from the npm registry.
+
+```sh
+# npm
 curl -fsSL https://github.com/hzrd149/applesauce-concord/releases/latest/download/install.sh | sh -s -- npm
+
+# Bun
 curl -fsSL https://github.com/hzrd149/applesauce-concord/releases/latest/download/install.sh | sh -s -- bun
 ```
 
-For a pinned installation, use `/releases/download/vX.Y.Z/install.sh` and pass `CONCORD_VERSION=vX.Y.Z` to `sh`.
-Alternatively, download `concord-<os>-<arch>` and its `.sha256` from the tag, verify the checksum, then install the
-executable as `concord` on `PATH`.
+**Deno / JSR** — once `@applesauce/concord-cli` is published to JSR, install the command below. It uses Deno at runtime
+and is released separately from the GitHub binaries.
 
-Use `concord update` to reinstall the latest stable release through the original install method. Agents can preview the
-choice with `concord update --dry-run --json`; `--method deno|npm|bun|binary` selects it explicitly. After an update,
-run `concord daemon restart` for each active profile so its daemon picks up the new executable.
+```sh
+deno install -g -A --no-config --no-lock -n concord jsr:@applesauce/concord-cli
+```
+
+Run `concord --help` to check the installation. Then [choose a signer](#choose-a-signer) and
+[join or create a community](#communities-channels-and-messages).
+
+## Update
+
+```sh
+concord update --dry-run --json   # show which install method was detected
+concord update
+```
+
+The updater replaces a direct binary at its current path, reinstalls a GitHub tarball through npm or Bun, or reinstalls
+the current JSR release through Deno. If it cannot identify the manager, select the one you used, for example
+`concord update --method npm` (choices: `npm`, `bun`, `deno`, `binary`).
+
+Restart each **running** daemon with the same profile or data directory it started with so it picks up the new code:
+
+```sh
+concord daemon restart                 # default directory, or the current CONCORD_HOME
+concord --profile work daemon restart  # example named profile
+```
+
+## Uninstall
+
+First stop the daemon for each identity you use. `daemon stop` is safe if that daemon is already stopped:
+
+```sh
+concord daemon stop
+concord --profile work daemon stop                # repeat for your named profiles
+concord --data-dir /path/to/profile daemon stop   # repeat for custom directories
+```
+
+Then run the command for your installation:
+
+| Installation  | Uninstall command                                  |
+| ------------- | -------------------------------------------------- |
+| Direct binary | `rm "$HOME/.local/bin/concord"` (or your own path) |
+| Deno / JSR    | `deno uninstall -g concord`                        |
+| Global npm    | `npm uninstall --global @applesauce/concord-cli`   |
+| Global Bun    | `bun remove --global @applesauce/concord-cli`      |
+
+These commands remove the executable and leave your identity, configuration, memberships and history in the profile data
+directories. Keep those directories to reuse them after reinstalling.
+
+## Run from source
+
+::: details Repository launcher, local checkout and compilation
 
 With Deno 2.9 or newer you can also run the latest repository version without installing it:
 
@@ -49,25 +113,16 @@ concord() {
 concord status --json
 ```
 
-Published releases and local checkouts can also be run with Deno:
+From a local checkout:
 
 ```sh
-deno run -A jsr:@applesauce/concord-cli --help
-
-# install a `concord` command (requires Deno at runtime)
-deno install -g -A -n concord jsr:@applesauce/concord-cli
-
-# from a checkout of this repository
 deno install
 deno task cli --help
 ```
 
-### Compile a standalone binary
-
-From a checkout:
+To compile a standalone binary from that checkout:
 
 ```sh
-deno install
 deno task cli:compile
 ./.artifacts/concord --help
 ```
@@ -82,6 +137,8 @@ To choose an output path or cross-compile, invoke Deno directly:
 deno compile --allow-read --allow-write --allow-env --allow-net --allow-sys --allow-run \
   --target aarch64-apple-darwin --output .artifacts/concord-macos-arm64 cli/main.ts
 ```
+
+:::
 
 ## The daemon
 

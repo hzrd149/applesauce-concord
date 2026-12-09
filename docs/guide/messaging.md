@@ -8,8 +8,7 @@ All examples assume a running `community` from `client.joinByLink`, `client.getC
 
 ## List channels
 
-`community.channels$` emits the community's live channels in sidebar order; deleted channels never appear. Each entry
-carries:
+`community.channelViews$` emits channel metadata in sidebar order; deleted channels never appear. Each entry carries:
 
 - `channel_id`: the stable id you pass to every channel method.
 - `name`: the display name.
@@ -21,7 +20,7 @@ carries:
 - `custom`: optional client-defined extensions.
 
 ```ts
-community.channels$.subscribe((channels) => {
+community.channelViews$.subscribe((channels) => {
   for (const c of channels) {
     render(c.name, c.view, c.private ? "private" : "public", c.accessible ? "readable" : "locked");
   }
@@ -104,7 +103,7 @@ What a handle offers:
 - Private-channel actions: `grantAccess(member)`, `rotate({ keep, exclude })` and `leave()`. These reject on a public
   channel.
 
-`community.channelViews$` emits only the metadata records, if you do not need handles.
+Use `community.channels$` to observe the list of handles directly.
 
 Message publication resolves after local admission and the first relay acceptance, so a silent peer does not hold the
 composer open. Remaining relay sends continue in the background and remain part of shutdown drainage.
@@ -406,18 +405,19 @@ Sending files needs an `uploader` in the client options (see [Storage and media]
 uploaded one by one before the message is published; if any upload fails, nothing is sent. Each file's URL is appended
 to the message text on its own line, and its decryption key travels in an `imeta` tag inside the encrypted message.
 
-To show attachments, read them with `parseImeta(rumor.tags)`, then fetch, decrypt and check each one:
+To show an attachment from a `messages$` row, ask the channel for its verified, decrypted file:
 
+```ts
+import { parseImeta } from "@applesauce/concord/helpers";
+
+for (const attachment of parseImeta(message.rumor.tags).values()) {
+  const result = await channel.media.load(attachment);
+  if (result.status === "ready") showFile(result.blob);
+}
 ```
-for attachment in parseImeta(message.tags).values():
-  if attachment.encryptionError: skip            // malformed or unsupported; do not render
-  bytes = await fetch(attachment.url)
-  if attachment.encryption:
-    { key, nonce } = attachment.encryption
-    bytes = AES-GCM decrypt(bytes, key, iv = nonce)  // WebCrypto's crypto.subtle.decrypt
-    check sha256(bytes) == attachment.originalSha256 when set
-  show Blob(bytes, attachment.type)
-```
+
+Configure a [media transport](./storage#reading-encrypted-media) to download files; without one, reads use only cached
+data.
 
 Good to know:
 

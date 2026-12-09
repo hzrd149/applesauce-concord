@@ -13,9 +13,10 @@ export default defineConfig({
   themeConfig: {
     nav: [
       { text: "Guide", link: "/guide/getting-started" },
+      { text: "CLI", link: "/guide/cli" },
       { text: "Reference", link: "/reference/entrypoints" },
       { text: "Agents", link: "/agents" },
-      { text: "JSR", link: "https://jsr.io/@applesauce/concord" },
+      { text: "API (JSR)", link: "https://jsr.io/@applesauce/concord/doc" },
     ],
     sidebar: [
       {
@@ -30,6 +31,7 @@ export default defineConfig({
           { text: "Administration", link: "/guide/admin" },
           { text: "Storage and media", link: "/guide/storage" },
           { text: "Audio and video", link: "/guide/audio-video" },
+          { text: "Crypto backends", link: "/guide/crypto" },
           { text: "Command line", link: "/guide/cli" },
         ],
       },
@@ -39,7 +41,6 @@ export default defineConfig({
           { text: "Entrypoints", link: "/reference/entrypoints" },
           { text: "Event kinds", link: "/reference/kinds" },
           { text: "Casts", link: "/reference/casts" },
-          { text: "Full API (JSR)", link: "https://jsr.io/@applesauce/concord/doc" },
         ],
       },
       { text: "For AI agents", link: "/agents" },

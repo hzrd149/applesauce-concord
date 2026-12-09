@@ -7,11 +7,11 @@ hero:
   tagline: End-to-end encrypted Nostr communities with a reactive client and protocol helpers, built on applesauce.
   actions:
     - theme: brand
-      text: Get started
+      text: Build a chat app
       link: /guide/getting-started
     - theme: alt
-      text: Core concepts
-      link: /guide/concepts
+      text: Use the CLI
+      link: /guide/cli
     - theme: alt
       text: Reference
       link: /reference/entrypoints

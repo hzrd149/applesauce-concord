@@ -1,18 +1,19 @@
 # Getting started
 
 Install `@applesauce/concord`, start a client with an applesauce signer, and send your first end-to-end-encrypted
-community message. [Concepts](./concepts) explains what happens underneath.
+community message. To try Concord from a terminal instead, see the [CLI guide](./cli).
 
 ## Install
 
 The package is published on [JSR](https://jsr.io/@applesauce/concord) as TypeScript source.
 
 ```sh
-# Deno
-deno add jsr:@applesauce/concord
+# Deno: library and dependencies used in the examples below
+deno add jsr:@applesauce/concord npm:applesauce-signers@^7.3.0 npm:rxjs@^7.8.2
 
-# npm / pnpm / yarn (via the JSR CLI)
+# npm
 npx jsr add @applesauce/concord
+npm install applesauce-signers@^7.3.0 rxjs@^7.8.2
 ```
 
 Concord is built on the applesauce v7 packages. Add the ones your app constructs directly:
@@ -39,9 +40,8 @@ import { PrivateKeySigner } from "applesauce-signers";
 import { ConcordClient, KeyValue } from "@applesauce/concord";
 
 const client = new ConcordClient({
-  signer: new PrivateKeySigner(), // any applesauce signer with NIP-44 support
+  signer: new PrivateKeySigner(), // fresh demo identity; use the signed-in user's signer in an app
   storage: KeyValue.memoryStorage(), // use durable storage in a real app
-  relays: ["wss://relay.example.com"], // fallback relays for communities that define none
   autoUnlock: true, // decrypt the user's Community and Invite Lists without an extra step
 });
 
@@ -59,11 +59,11 @@ await client.start();
 const community = await client.createNewCommunity(
   "My community",
   "A place to talk",
-  ["wss://relay.example.com"], // the community's relays; [] falls back to the client's relays
+  [], // use the client's default relays
 );
 ```
 
-This publishes the community with a public `#general` channel, joins you to it and saves your Community List.
+This creates a community with a `general` channel readable by every member and joins you to it.
 
 ## Or join one
 
@@ -74,28 +74,15 @@ const community = await client.joinByLink("https://example.com/invite/naddr1...#
 `joinByLink` checks the invite and refuses expired or revoked links. To accept a Direct Invite, use
 `client.joinByBundle(bundle)`. See [Invites](./invites).
 
-## Find your communities
-
-After `start()`, every saved membership already has a running engine. `client.communities$` emits each community's
-state; look up the handle with `client.getCommunity(communityId)`.
-
-```ts
-client.communities$.subscribe((states) => {
-  for (const state of states) {
-    const community = client.getCommunity(state.material.community_id);
-    console.log(state.metadata?.name, community?.communityId);
-  }
-});
-```
-
 ## Send and read messages
 
-`community.channels$` emits channel objects. Each one exposes its messages and send methods.
+In the community you just created, the first channel is `general`. In an existing community, let the user choose a
+channel. Each channel exposes its messages and reports when it can accept a send.
 
 ```ts
-import { filter, firstValueFrom } from "rxjs";
+import { filter, firstValueFrom, timeout } from "rxjs";
 
-const channels = await firstValueFrom(community.channels$.pipe(filter((list) => list.length > 0)));
+const channels = await firstValueFrom(community.channels$.pipe(filter((list) => list.length > 0), timeout(30_000)));
 const general = channels[0];
 
 // Read: newest first, with edits applied and banned authors hidden
@@ -104,42 +91,19 @@ const sub = general.messages$.subscribe((messages) => {
 });
 
 // Write: sealed, wrapped and published to the channel
+await firstValueFrom(general.writeReadiness$().pipe(filter((state) => state.ready), timeout(30_000)));
 await general.sendMessage({ text: "hello, world" });
 ```
 
 Your own messages appear straight away, before relays acknowledge them. Replies, reactions, edits and private channels
 are covered in [Messaging](./messaging).
 
-## Administer
-
-Admin actions live on `community.admin`. Check permission with `community.can$(PERM.X)` before showing a control.
-
-```ts
-import { PERM } from "@applesauce/concord";
-
-community.can$(PERM.MANAGE_CHANNELS).subscribe((allowed) => toggleNewChannelButton(allowed));
-const channelId = await community.admin.createChannel("announcements");
-```
-
-Ordinary invites let members read and chat but not change community state; staff gain that when promoted. See
-[Administration](./admin).
-
-## Watch status
-
-```ts
-client.status$.subscribe((s) => console.log(`${s.live}/${s.communities} live, connected=${s.connected}`));
-community.status$.subscribe((s) => console.log(s.phase, "epoch", s.epoch, s.error ?? ""));
-```
-
-A community moves `idle → syncing → live`, or ends in `removed`, `error` or `dissolved`. See [The client](./client).
-
 ## Shut down
 
 ```ts
 sub.unsubscribe();
 
-client.stop(); // pause: stops every community; start() brings them back
-client.dispose(); // final: releases everything; the client cannot restart
+client.dispose();
 ```
 
 Call `stop()` when the app goes to the background or the user switches accounts, and `dispose()` when you are done with
