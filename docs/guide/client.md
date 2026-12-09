@@ -57,7 +57,27 @@ The constructor does no network or storage I/O. Only `signer` is required.
 - `giftWrapReceiver` / `giftWrapReceiverOptions` (default: none): share an app-owned gift wrap receiver, or configure
   the client's own. See [Invites](./invites).
 - `pinUpkeep` (default `true`): automatic Pin List upkeep. See [Pins](./pins).
+- `networkPolicy` (default `defaultNetworkPolicy`): which hosts untrusted relay and media URLs may reach. See
+  [Local network addresses](#local-network-addresses).
 - `logger` (default base: `applesauce:concord`): see [Debug logging](#debug-logging).
+
+### Local network addresses
+
+Relays from invite links, invite bundles and community metadata, and media URLs from messages, come from other people.
+By default the client refuses those that point at the local machine or a private network (`localhost`, `.local`,
+`127.x`, `10.x`, `172.16.x`, `192.168.x` and similar), whatever the scheme; `ws://`, `http://` and `.onion` hosts are
+otherwise accepted. Your own `relays` and `extraRelays` are never checked. To let a community on your LAN work, wrap the
+default:
+
+```ts
+import { defaultNetworkPolicy, type NetworkPolicy } from "@applesauce/concord/client";
+
+const networkPolicy: NetworkPolicy = (url, use) => url.hostname === "192.168.1.20" || defaultNetworkPolicy(url, use);
+const client = new ConcordClient({ signer, networkPolicy, mediaTransport });
+```
+
+Pass the same function to `createFetchMediaTransport({ allowedOrigins, networkPolicy })`, which applies the default on
+its own too. A Direct Invite's bundle is checked with the default policy before your app sees it.
 
 ### Unlock the user's lists
 

@@ -28,7 +28,8 @@ export type ConcordMediaResult =
   | { status: "ready"; blob: Blob }
   | { status: "unavailable"; reason: ConcordMediaUnavailableReason };
 
-/** Trusted application transport: enforce destination policy, bounded I/O and cancellation. */
+/** Trusted application transport: enforce destination policy, bounded I/O and cancellation. A client or community
+ *  refuses URLs its `networkPolicy` refuses before calling it. */
 export interface ConcordMediaTransport {
   /** Fetch ciphertext without interpreting its MIME type. */
   (url: string, options: { signal: AbortSignal; maxBytes: number }): Promise<Uint8Array>;

@@ -26,6 +26,13 @@
 - The SQLite envelope database's `tablePrefix` option is removed: give each account and community its own database file,
   whose tables now have plain names such as `envelopes` and `rumors` (files with the default prefix are renamed in place
   on open, and files with a custom prefix are refused with an error naming it).
+- Relays from invite links, invite bundles and community metadata (`isSafeInviteRelayURL`, `decodeFragment`,
+  `parseInviteLink`, `validateInviteBundle`) are refused by default when they point at the local machine or a private
+  network, whatever the scheme: newly refused are `wss://` loopback hosts such as `wss://localhost`, `.local` hosts and
+  private or reserved IP literals for both `ws://` and `wss://`, and trailing-dot loopback spellings; pass a
+  `networkPolicy` to allow your own LAN hosts.
+- `ConcordClient` and `ConcordCommunity` now refuse media URLs on local or private hosts before calling the app's
+  `mediaTransport`, so a custom transport for LAN media also needs a `networkPolicy` that allows those hosts.
 
 ### Changed
 
@@ -59,6 +66,11 @@
   redundant storage reads when complete receipts are available.
 
 ### Added
+
+- `networkPolicy` option on `ConcordClient`, `ConcordCommunity` and `Media.createFetchMediaTransport`, an optional
+  policy argument on `isSafeInviteRelayURL`, `decodeFragment`, `parseInviteLink` and `validateInviteBundle`, and an
+  exported `defaultNetworkPolicy` (with `NetworkPolicy` and `NetworkUse` types) that apps wrap to allow local-network
+  relays and media servers.
 
 - The CLI provides Linux and macOS binaries on tagged GitHub Releases and `concord update` for binary, Deno, npm and Bun
   installs.
@@ -154,8 +166,6 @@
 
 ### Fixed
 
-- `isSafeInviteRelayURL` now also refuses a loopback `ws://` relay written with a trailing dot (`ws://localhost.:7777`)
-  in invite links, bundles and community metadata.
 - `concord daemon restart` now starts a usable replacement even when the previous daemon takes time to shut down.
 - `concord watch` reconnects when the daemon replaces its client in-process (a `config set` reload or a signer change)
   instead of silently watching the disposed one, and never resumes a cursor across signers: `watch` takes a `signer`

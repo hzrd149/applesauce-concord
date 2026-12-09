@@ -9,6 +9,7 @@ import { STOCK_RELAYS } from "../../helpers/invite-bundle.ts";
 import type { JoinMaterial } from "../../types.ts";
 import type { ConcordUploader } from "../media/uploader.ts";
 import type { ConcordMediaTransport } from "../media/types.ts";
+import { defaultNetworkPolicy, type NetworkPolicy } from "../../helpers/network-policy.ts";
 import type { ConcordDraftStore } from "../storage/drafts/types.ts";
 import type { ConcordEnvelopeDatabaseFactory } from "../storage/envelopes/database.ts";
 import { createMemoryEnvelopeDatabaseFactory } from "../storage/envelopes/memory/database.ts";
@@ -42,6 +43,8 @@ export interface CommunityEnvironmentOptions {
   uploader?: ConcordUploader;
   /** Media download boundary. */
   mediaTransport?: ConcordMediaTransport;
+  /** Which hosts untrusted relay and media URLs may reach; defaults to {@link defaultNetworkPolicy}. */
+  networkPolicy?: NetworkPolicy;
   /** Channel composer drafts. */
   draftStore?: ConcordDraftStore;
   /** Automatic pin upkeep; only `false` turns it off. */
@@ -64,8 +67,10 @@ export interface CommunityEnvironment {
   readonly extras: ExtraRelays;
   /** Media uploader. */
   readonly uploader?: ConcordUploader;
-  /** Media download boundary. */
+  /** Media download boundary, refusing URLs the network policy refuses. */
   readonly mediaTransport?: ConcordMediaTransport;
+  /** Which hosts untrusted relay and media URLs may reach. */
+  readonly networkPolicy: NetworkPolicy;
   /** Channel composer drafts. */
   readonly draftStore?: ConcordDraftStore;
   /** Whether automatic pin upkeep runs. */
@@ -80,6 +85,22 @@ export interface OwnedCommunityEnvironment extends CommunityEnvironment {
   dispose(): void;
 }
 
+/** Refuse media URLs the policy refuses before the app's transport sees them, with the transport's own error. */
+function guardMediaTransport(transport: ConcordMediaTransport, policy: NetworkPolicy): ConcordMediaTransport {
+  return (url, options) => {
+    let allowed = false;
+    try {
+      allowed = policy(new URL(url), "media");
+    } catch {
+      allowed = false;
+    }
+    if (allowed) return transport(url, options);
+    const error = new Error("Media download failed");
+    error.name = "ConcordMediaDownloadFailed";
+    return Promise.reject(error);
+  };
+}
+
 /**
  * Apply the library defaults to `options` once. The extras holder subscribes to the app's source on first read of
  * {@link CommunityEnvironment.extras}, so an owner that fails before reading it holds no subscription.
@@ -92,6 +113,7 @@ export function resolveCommunityEnvironment(
   log?: Debugger,
 ): OwnedCommunityEnvironment {
   const history = options.historySync ?? "background";
+  const networkPolicy = options.networkPolicy ?? defaultNetworkPolicy;
   let extras: ExtraRelays | undefined;
   let disposed = false;
   return {
@@ -109,7 +131,8 @@ export function resolveCommunityEnvironment(
       return extras;
     },
     uploader: options.uploader,
-    mediaTransport: options.mediaTransport,
+    mediaTransport: options.mediaTransport && guardMediaTransport(options.mediaTransport, networkPolicy),
+    networkPolicy,
     draftStore: options.draftStore,
     pinUpkeep: options.pinUpkeep !== false,
     historySync: (material) => typeof history === "function" ? history(material) : history,

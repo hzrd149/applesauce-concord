@@ -48,6 +48,7 @@ import {
 import type { CommunityRuntime } from "./runtime/community-runtime.ts";
 import { RekeyDecryptionCache } from "./runtime/rekey-decryption.ts";
 import { metadataRelays } from "./state/metadata-relays.ts";
+import type { NetworkPolicy } from "../helpers/network-policy.ts";
 import { StreamSigners } from "./runtime/auth.ts";
 import { PublicWriterReadSigners } from "./channels/public-writer-read-signers.ts";
 import {
@@ -279,6 +280,8 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   mediaFactory?: ConcordMediaStoreFactory;
   /** Explicit download boundary; omitted means cache-only reads. */
   mediaTransport?: ConcordMediaTransport;
+  /** Which hosts untrusted relay and media URLs may reach; see {@link ConcordClientOptions.networkPolicy}. */
+  networkPolicy?: NetworkPolicy;
   /** Persistence for channel composer drafts; see {@link ConcordClientOptions.draftStore}. */
   draftStore?: ConcordDraftStore;
   /** Fallback relays when the community defines none. */
@@ -1472,7 +1475,7 @@ export class ConcordCommunity {
         filter(([view, hydrated, settled]) =>
           hydrated && settled && view.material === this.material && this.authorityPhase() === "live"
         ),
-        map(([{ state }]) => metadataRelays(state.metadata?.relays)),
+        map(([{ state }]) => metadataRelays(state.metadata?.relays, environment.networkPolicy)),
         filter((relays): relays is string[] => relays !== undefined),
         takeUntil(this.disposed$),
       ).subscribe((relays) => this.currentSync.adoptMetadataRelays(relays));

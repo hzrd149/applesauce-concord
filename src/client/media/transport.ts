@@ -1,4 +1,5 @@
 import type { ConcordMediaTransport } from "./types.ts";
+import { defaultNetworkPolicy, type NetworkPolicy } from "../../helpers/network-policy.ts";
 
 function failure(tooLarge = false): Error {
   const error = new Error(tooLarge ? "Media byte limit exceeded" : "Media download failed");
@@ -6,7 +7,7 @@ function failure(tooLarge = false): Error {
   return error;
 }
 
-function safeURL(value: string): URL {
+function safeURL(value: string, policy: NetworkPolicy): URL {
   let url: URL;
   try {
     url = new URL(value);
@@ -14,35 +15,35 @@ function safeURL(value: string): URL {
     throw failure();
   }
   if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) throw failure();
-  const host = url.hostname.toLowerCase().replace(/\.$/, "");
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) throw failure();
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
-    const [a, b] = host.split(".").map(Number);
-    if (
-      a === 0 || a === 10 || a === 127 || a >= 224 ||
-      (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
-      (a === 198 && (b === 18 || b === 19))
-    ) throw failure();
+  let allowed = false;
+  try {
+    allowed = policy(url, "media");
+  } catch {
+    allowed = false;
   }
-  // Only global-unicast IPv6 literals: also excludes mapped IPv4, local and link-local addresses.
-  if (host.startsWith("[") && !/^\[[23][0-9a-f]{3}:/.test(host)) throw failure();
+  if (!allowed) throw failure();
   return url;
 }
 
 /**
  * Explicit HTTP(S) transport restricted to exact canonical origins, without credentials, referrers or redirects.
- * Plain `http:` origins (such as `.onion` servers behind a Tor-capable fetch) are allowed like `https:` ones. Rejects
- * localhost and private or reserved IP literals, but is not a DNS-rebinding-safe SSRF boundary.
+ * Plain `http:` origins (such as `.onion` servers behind a Tor-capable fetch) are allowed like `https:` ones. Hosts
+ * pass through `networkPolicy`, which defaults to {@link defaultNetworkPolicy} (no local or private address literals);
+ * it is not a DNS-rebinding-safe SSRF boundary.
+ *
+ * @param options `allowedOrigins` to fetch from, and an optional `networkPolicy` to allow LAN hosts.
  */
-export function createFetchMediaTransport(options: { allowedOrigins: readonly string[] }): ConcordMediaTransport {
+export function createFetchMediaTransport(
+  options: { allowedOrigins: readonly string[]; networkPolicy?: NetworkPolicy },
+): ConcordMediaTransport {
+  const policy = options.networkPolicy ?? defaultNetworkPolicy;
   const origins = new Set(options.allowedOrigins.map((origin) => {
-    const url = safeURL(origin);
+    const url = safeURL(origin, policy);
     if (url.pathname !== "/" || url.search || url.hash) throw failure();
     return url.origin;
   }));
   return async (value, { signal, maxBytes }): Promise<Uint8Array> => {
-    const url = safeURL(value);
+    const url = safeURL(value, policy);
     if (!origins.has(url.origin) || !Number.isFinite(maxBytes) || maxBytes <= 0) throw failure();
     if (signal.aborted) throw failure();
     let response: Response;

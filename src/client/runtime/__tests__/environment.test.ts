@@ -97,3 +97,45 @@ describe("resolveCommunityEnvironment", () => {
     expect(extras.count()).toBe(0);
   });
 });
+
+describe("environment network policy", () => {
+  const options = { signal: new AbortController().signal, maxBytes: 10 };
+  const recorder = () => {
+    const urls: string[] = [];
+    const transport = (url: string) => {
+      urls.push(url);
+      return Promise.resolve(new Uint8Array([1]));
+    };
+    return { urls, transport };
+  };
+
+  it("refuses local and private media URLs before the app's transport sees them by default", async () => {
+    const { urls, transport } = recorder();
+    const environment = resolveCommunityEnvironment({ storage: memoryStorage(), mediaTransport: transport });
+    try {
+      for (const url of ["http://localhost/x", "https://192.168.1.20/x", "http://printer.local/x", "https://[::1]/x"]) {
+        await expect(environment.mediaTransport!(url, options)).rejects.toThrow("Media download failed");
+      }
+      expect(await environment.mediaTransport!("http://blossom.example/x", options)).toEqual(new Uint8Array([1]));
+      expect(urls).toEqual(["http://blossom.example/x"]);
+    } finally {
+      environment.dispose();
+    }
+  });
+
+  it("passes media URLs an app policy allows", async () => {
+    const { urls, transport } = recorder();
+    const environment = resolveCommunityEnvironment({
+      storage: memoryStorage(),
+      mediaTransport: transport,
+      networkPolicy: (url) => url.hostname === "192.168.1.20",
+    });
+    try {
+      expect(await environment.mediaTransport!("http://192.168.1.20/x", options)).toEqual(new Uint8Array([1]));
+      await expect(environment.mediaTransport!("https://blossom.example/x", options)).rejects.toThrow();
+      expect(urls).toEqual(["http://192.168.1.20/x"]);
+    } finally {
+      environment.dispose();
+    }
+  });
+});

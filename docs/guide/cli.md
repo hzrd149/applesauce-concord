@@ -194,6 +194,9 @@ concord config                     # show everything
 Changing a setting restarts the client with the new value. `invite-base` is the URL that minted links are built on; it
 defaults to a placeholder, so set it before sharing links with people. Agents can join with the placeholder links.
 
+`ws://` and `.onion` relays work anywhere. Relays you configure here are always used, even on `localhost` or a LAN;
+relays on local or private addresses that arrive in invite links or community metadata are ignored.
+
 ## Communities, channels and messages
 
 Communities, channels and messages accept a full id, a unique id prefix (at least 4 characters) or a name (or a name

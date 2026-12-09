@@ -455,9 +455,10 @@ Unavailable outcomes carry a reason; a later explicit read retries. A changed ic
 
 Without a factory, reads use bounded session-memory ciphertext storage; without a transport they are cache-only. The
 fetch transport accepts only explicitly allowlisted HTTP or HTTPS origins (so `.onion` servers work through a
-Tor-capable fetch) and denies redirects, credentials and obvious private IP literals; it is not a DNS-rebinding-safe
-SSRF filter. It still refuses private and LAN addresses (`.local`, `10.x`, `192.168.x`, loopback), so LAN-hosted media
-needs a custom transport for now. Custom transports own destination policy and bounded, cancelable I/O.
+Tor-capable fetch) and denies redirects and credentials; it is not a DNS-rebinding-safe SSRF filter. The client and the
+fetch transport refuse private and LAN addresses (`.local`, `10.x`, `192.168.x`, loopback) unless a `networkPolicy`
+allows them; see [Local network addresses](./client#local-network-addresses). Custom transports own the rest of their
+destination policy and bounded, cancelable I/O.
 
 Private partitions are erased with private history on access loss; public-channel media shares community storage.
 Public-to-private changes do not erase other channels' shared public history. Rekeys and community refoundings retain

@@ -151,4 +151,21 @@ describe("fetch media transport schemes", () => {
     await expect(https("http://blossom.example/a", options)).rejects.toThrow();
     expect(calls).toBe(0);
   });
+
+  it("refuses .local hosts by default and fetches a LAN host an app policy allows", async () => {
+    const fetched: string[] = [];
+    using _fetch = stub(globalThis, "fetch", (input) => {
+      fetched.push(String(input));
+      return Promise.resolve(new Response(new Uint8Array([3])));
+    });
+    expect(() => createFetchMediaTransport({ allowedOrigins: ["http://blossom.local"] })).toThrow();
+    expect(() => createFetchMediaTransport({ allowedOrigins: ["http://192.168.1.20"] })).toThrow();
+    const transport = createFetchMediaTransport({
+      allowedOrigins: ["http://192.168.1.20"],
+      networkPolicy: (url, use) => use === "media" && url.hostname === "192.168.1.20",
+    });
+    const options = { signal: new AbortController().signal, maxBytes: 100 };
+    expect(await transport("http://192.168.1.20/blob", options)).toEqual(new Uint8Array([3]));
+    expect(fetched).toEqual(["http://192.168.1.20/blob"]);
+  });
 });

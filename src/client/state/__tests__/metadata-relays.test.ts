@@ -21,6 +21,19 @@ describe("metadata relay selection", () => {
       .toEqual(["ws://relay.lan.example:7777", `ws://${onion}`, `wss://${onion}`]);
   });
 
+  it("drops local and private relays of either scheme by default, and keeps them under an app policy", () => {
+    const relays = [
+      "wss://localhost",
+      "ws://192.168.1.20:7777",
+      "wss://192.168.1.20",
+      "wss://relay.local",
+      "wss://a.test",
+    ];
+    expect(metadataRelays(relays)).toEqual(["wss://a.test"]);
+    const lan = (url: URL) => url.hostname === "192.168.1.20" || url.hostname === "a.test";
+    expect(metadataRelays(relays, lan)).toEqual(["ws://192.168.1.20:7777", "wss://192.168.1.20", "wss://a.test"]);
+  });
+
   it("keeps the current set when there are no usable relay entries", () => {
     for (const value of [undefined, null, {}, "wss://one.example", [], [5, null, "file:///tmp/relay"]]) {
       expect(metadataRelays(value)).toBeUndefined();

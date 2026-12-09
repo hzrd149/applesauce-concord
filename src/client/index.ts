@@ -154,6 +154,8 @@ export type { PinDisplayOptions } from "./pins/observe.ts";
  * finished; nothing is published. The same class `/helpers` exports, so one `instanceof` check covers both.
  */
 export { MessageAlreadyExpiredError } from "../helpers/expiration.ts";
+/** The default host policy for untrusted relay and media URLs, which apps wrap to pass as `networkPolicy`. */
+export { defaultNetworkPolicy, type NetworkPolicy, type NetworkUse } from "../helpers/network-policy.ts";
 export * from "./client.ts";
 /** The `pinUpkeep` option that `ConcordClient` and `ConcordCommunity` accept; type only, the maintainer stays internal. */
 export type { ConcordPinUpkeepOptions } from "./pins/pin-maintainer.ts";
