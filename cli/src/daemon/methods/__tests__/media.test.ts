@@ -399,7 +399,7 @@ Deno.test("media.get drops a file when a transition never settles and the call i
     // Let the write land, then cancel the wait for the transition.
     while (!await exists(`${dir}/media/${owner}/${communityId}`)) await Promise.resolve();
     abort.abort();
-    expect((await pending).code).toBe("NOT_FOUND");
+    expect([(await pending).code, (await pending).message]).toEqual(["TIMEOUT", "The download was cancelled"]);
     expect(await exists(`${dir}/media`)).toBe(false);
   } finally {
     await Deno.remove(dir, { recursive: true });

@@ -71,8 +71,12 @@ async function target(
   return info?.isDirectory ? join(output, name) : output;
 }
 
-/** How long a finished download waits for a signer or config transition to settle before it gives up its file. */
-const OWNERSHIP_WAIT = 10_000;
+/**
+ * How long a finished download waits for a signer or config transition to settle before it gives up its file. Longer
+ * than a reload's worst-case shutdown (5 s of media cleanup plus 10 s of community drains in `Session`), so a
+ * `config.set` during a download does not drop a valid file.
+ */
+const OWNERSHIP_WAIT = 20_000;
 
 /** `work`, or `undefined` once `signal` aborts or `ms` pass. */
 async function bounded<T>(work: Promise<T>, ms: number, signal: AbortSignal): Promise<T | undefined> {
@@ -176,6 +180,7 @@ export function mediaHandlers(session: SessionAccess): Handlers {
       if (why) {
         // The cleanup for this community or identity already ran, or cannot be ruled out: drop the file.
         await drop(media, path);
+        if (ctx.signal.aborted) throw new CliError("TIMEOUT", "The download was cancelled");
         throw new CliError("NOT_FOUND", why);
       }
       return { message: rumor.id, index: dto.index, url: dto.url, type: dto.type, size: bytes.byteLength, path };
