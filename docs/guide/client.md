@@ -39,7 +39,8 @@ The constructor does no network or storage I/O. Only `signer` is required.
 - `storage` (default `KeyValue.defaultStorage()`): key/value store for memberships and recovery.
 - `envelopeDatabaseFactory` (default: in memory): verified signed evidence and Chat history scoped to an account and
   community. Use durable key/value storage with a durable envelope database. See [Storage](./storage).
-- `uploader` (default: none): encrypts and uploads files. Needed for attachments and community images.
+- `uploader` (default: none): stores the ciphertext of files the library encrypted. Needed for attachments and community
+  images. See [Storage](./storage#media-uploads).
 - `draftStore` (default: in memory): keeps composer drafts and their attachments across reloads. See
   [Drafts](./messaging#drafts).
 - `relays` (default: built-in relays): fallback relays for communities that define none and for the user's lists.

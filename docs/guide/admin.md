@@ -158,7 +158,7 @@ All of these need `MANAGE_METADATA`:
 
 ```ts
 community.admin.editMetadata({ description: "Weekly book club", custom: { theme: "dark" } });
-community.admin.setCommunityImage("icon", file); // encrypts and uploads via the configured uploader
+community.admin.setCommunityImage("icon", file); // encrypts it, then stores the ciphertext via the uploader
 community.admin.removeCommunityImage("banner"); // drops the pointer; the blob stays on its host
 community.admin.setMediaServers(["https://blossom.example.com"]); // where this community's uploads go; null clears
 ```

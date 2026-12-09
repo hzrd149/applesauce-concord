@@ -8,7 +8,7 @@ const client = new ConcordClient({
   signer,
   storage, // key/value store: membership mirror and recovery records
   envelopeDatabaseFactory, // account- and community-scoped history
-  uploader, // encrypts and uploads attachments and community images
+  uploader, // stores the ciphertext of attachments and community images
 });
 ```
 
@@ -338,17 +338,30 @@ that applesauce-core stores apply their own, more lenient expiration check when 
 
 ## Media uploads
 
-The library has no Blossom or HTTP dependency; your app supplies the uploader:
+The library encrypts every file itself and has no Blossom or HTTP dependency; your app supplies an uploader that only
+stores ciphertext:
 
 ```ts
 uploader = {
-  async upload(file, communityId, options) {
-    // encrypt, upload, and return a media attachment
+  async upload(blob, { sha256, communityId, targets, signal }) {
+    // store the ciphertext blob, return where it lives
+    return { url };
   },
 };
 ```
 
-It is used by `sendMessage` with files and by `setCommunityImage`. Both throw before publishing if no uploader is set.
+It is used by `sendMessage` and `replyToThread` with files, by drafts sent with files, and by `setCommunityImage`. Each
+throws before publishing if no uploader is set. For every file the library:
+
+- encrypts it with AES-256-GCM under a fresh random key and nonce (`encryptMedia` from `@applesauce/concord/helpers`);
+- hands the uploader only the ciphertext, as `application/octet-stream`, with its SHA-256;
+- builds the attachment (`url`, the file's MIME type, ciphertext `size`, `x`, `ox` and the decryption fields) or the
+  icon/banner `BlobPointer` itself, keeping only `url` from the uploader's answer.
+
+The uploader never sees plaintext or keys and cannot choose them. The URL must be http(s), and when its path ends in a
+64-hex SHA-256, as Blossom URLs do (an extension such as `.png` is allowed), that hash must be the ciphertext's, or the
+upload fails and nothing is published. The library does not fetch the blob back: readers check the ciphertext hash and
+the authenticated decryption when they load it, so a wrong blob fails closed.
 
 ### Choosing servers
 
@@ -359,65 +372,36 @@ The library decides where each upload goes and passes it as `options.targets`:
 - otherwise the uploading user's Blossom server list (kind 10063), read through the event store; each upload also asks
   relays for the newest list, so one published from another app reaches the next upload.
 
-```ts
-import type { Media } from "@applesauce/concord/client";
-
-async function uploadToTargets(ciphertext: Blob, options: Media.ConcordUploadOptions) {
-  const { servers, source } = options.targets; // source: "community" | "user" | "none"
-  for (const server of servers) {
-    try {
-      return await uploadTo(server, ciphertext); // your Blossom upload
-    } catch {
-      // try the next one
-    }
-  }
-  throw new Error(source === "none" ? "no media server configured" : "no media server accepted the upload");
-}
-```
-
 When every community server refuses, fail and let the user retry: the admin chose where community media lives. The
 library never uses `targets.fallback` (the user's own servers, filled only from a list already loaded) and apps should
 not either when `source` is `"community"`. With `source: "none"` use your own defaults or ask the user to add a server.
-Show the current choice with `community.uploadTargets$`; if you call your uploader yourself, pass it
-`{ targets: await community.resolveUploadTargets({ signal }) }`.
-
-**Never upload plaintext.** `sendMessage` does not check that your uploader returned `encryption`; if it returns only a
-`url`, the message points at a public plaintext file. Encrypt every file with AES-GCM and a fresh key and nonce.
-`setCommunityImage` also needs the plaintext hash as `originalSha256`.
+Show the current choice with `community.uploadTargets$`, or take a snapshot with `community.resolveUploadTargets()`.
 
 ### Example: a Blossom uploader
 
 ```ts
+import { Actions, createUploadAuth } from "blossom-client-sdk";
+
 const blossomUploader = {
-  async upload(file, communityId, options) {
-    options.onProgress?.("encrypting");
-    const plain = await file.arrayBuffer();
-    const keyBytes = crypto.getRandomValues(new Uint8Array(32));
-    const nonce = crypto.getRandomValues(new Uint8Array(16));
-    const key = await crypto.subtle.importKey("raw", keyBytes, "AES-GCM", false, ["encrypt"]);
-    const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, plain);
-
-    options.onProgress?.("uploading");
-    const blob = await uploadToBlossom(
-      options.targets.servers,
-      new Blob([cipher], { type: "application/octet-stream" }),
-    );
-
-    return {
-      url: blob.url,
-      type: file.type, // the plaintext type, so readers know how to render it
-      sha256: blob.sha256, // hash of the ciphertext
-      originalSha256: await sha256Hex(plain), // hash of the plaintext
-      size: blob.size,
-      encryption: { algorithm: "aes-gcm", key: bytesToHex(keyBytes), nonce: bytesToHex(nonce) },
-    };
+  async upload(blob, { sha256, targets, signal }) {
+    // One BUD-02 upload authorization for this blob covers every server.
+    const auth = await createUploadAuth((draft) => signer.signEvent(draft), sha256);
+    for (const server of targets.servers) {
+      try {
+        const stored = await Actions.uploadBlob(server, blob, { auth, signal });
+        if (stored.sha256 === sha256) return { url: stored.url };
+      } catch {
+        // try the next server
+      }
+    }
+    throw new Error(targets.source === "none" ? "no media server configured" : "no media server accepted the upload");
   },
 };
 ```
 
-`options.targets` says where to upload and `communityId` lets you pick credentials per community. Calling `onProgress`
-lets `sendMessage`'s `onUploadProgress` show whether a file is being encrypted or uploaded. To read attachments back,
-see [Messaging](./messaging).
+`communityId` lets you pick credentials per community. `sendMessage`'s `onUploadProgress` reports `"encrypting"` while
+the library encrypts a file and `"uploading"` while your uploader runs. To read attachments back, see
+[Messaging](./messaging).
 
 ## Reading encrypted media
 

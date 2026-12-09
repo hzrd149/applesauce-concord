@@ -13,9 +13,11 @@
 - `community.admin.editMetadata` now merges `custom` key by key instead of replacing it, so other clients' keys survive
   an edit; set a key to `undefined` to remove it.
 
-- `ConcordUploader.upload(file, communityId, options)` now always receives `options`, with the required
-  `options.targets` saying which servers to upload to; implementations must use it, and code that calls an uploader
-  directly must pass `{ targets: await community.resolveUploadTargets() }`.
+- The library now encrypts every attachment and community image itself, so `ConcordUploader` becomes
+  `upload(blob, { sha256, communityId, targets, signal }) => Promise<{ url }>`: it receives only the ciphertext and must
+  store it (on `targets.servers`, in order) and return its http(s) URL, any other returned field is ignored, a URL whose
+  path ends in a different 64-hex hash is refused, and `onProgress` is gone because the library reports both the
+  `"encrypting"` and `"uploading"` phases.
 
 - Call `channel.unreadMessages$()` and `community.unreadMentions$()` instead of subscribing to the properties directly;
   each returns the newest 100 unread rows by default and accepts `{ limit }` independently of badge counts.
@@ -77,6 +79,9 @@
 
 ### Added
 
+- `encryptMedia(bytesOrBlob)` in `@applesauce/concord/helpers` encrypts one file with AES-256-GCM under a fresh key and
+  nonce and returns the ciphertext, its `sha256`, the plaintext's `originalSha256` and the `encryption` fields that
+  `decryptMedia` and `parseImeta` read.
 - Thread replies can carry encrypted file attachments: pass `files` (and optionally `onUploadProgress`) in the options
   of `channel.replyToThread`, `community.messaging.replyToThread` or `community.reply`, or save them on a thread reply
   draft, and they upload and land in `imeta` tags exactly as on `sendMessage`, readable with `channel.media.load`.
