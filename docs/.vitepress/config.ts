@@ -13,7 +13,6 @@ export default defineConfig({
   themeConfig: {
     nav: [
       { text: "Get started", link: "/guide/getting-started" },
-      { text: "CLI", link: "/guide/cli" },
       { text: "Reference", link: "/reference/entrypoints" },
       { text: "Agents", link: "/agents" },
       { text: "API (JSR)", link: "https://jsr.io/@applesauce/concord/doc" },
@@ -49,7 +48,6 @@ export default defineConfig({
           { text: "Crypto backends", link: "/guide/crypto" },
         ],
       },
-      { text: "Command line", link: "/guide/cli" },
       {
         text: "Reference",
         items: [
@@ -58,7 +56,13 @@ export default defineConfig({
           { text: "Casts", link: "/reference/casts" },
         ],
       },
-      { text: "For AI agents", link: "/agents" },
+      {
+        text: "Agents",
+        items: [
+          { text: "Agent guide", link: "/agents" },
+          { text: "Command line", link: "/guide/cli" },
+        ],
+      },
     ],
     search: { provider: "local" },
   },
