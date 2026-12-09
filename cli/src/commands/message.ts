@@ -140,9 +140,13 @@ export const messageCommand = new Command()
   .option("--subject <title:string>", "Forum post title.")
   .option("--inline", "Allow --reply-to on a thread message (quote it in chat instead of replying in the thread).")
   .option("--no-mentions", "Send the text verbatim instead of resolving @name, @npub and @hex mentions.")
-  .option("--file <path:string>", "Attach a file, encrypted and uploaded to your Blossom servers (repeatable).", {
-    collect: true,
-  })
+  .option(
+    "--file <path:string>",
+    "Attach a file, encrypted and uploaded to the community's media servers, else your own Blossom servers (repeatable).",
+    {
+      collect: true,
+    },
+  )
   .action(async (options, community, channel, text) => {
     const files = filePaths(options.file);
     const body = await textFrom(text, options.stdin, !!files);

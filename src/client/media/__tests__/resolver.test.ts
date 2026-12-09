@@ -92,6 +92,20 @@ describe("media load bounds and in-flight sharing", () => {
 });
 
 describe("media resolver", () => {
+  it("still delivers a load whose onDownload callback throws", async () => {
+    const { ciphertext, plaintext } = await fixture();
+    const resolver = new ConcordMediaResolver({
+      communityId: "community",
+      factory: factory(),
+      transport: () => Promise.resolve(ciphertext),
+    });
+    const onDownload = () => {
+      throw new Error("callback failed");
+    };
+    expect(await bytes(await resolver.load(partition, descriptor, { onDownload }))).toEqual(plaintext);
+    resolver.dispose();
+  });
+
   it("refuses a host the network policy refuses before calling the transport or reporting a download", async () => {
     const { ciphertext, plaintext } = await fixture();
     const fetched: string[] = [];

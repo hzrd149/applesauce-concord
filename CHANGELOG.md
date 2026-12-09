@@ -186,9 +186,6 @@
 
 ### Fixed
 
-- `channel.media.load` and community image reads now check the client's `networkPolicy` before calling a custom
-  `mediaTransport`, so a refused host reports `"refused"` without the transport being asked.
-
 - `concord media get` no longer prints a downloading line for an attachment whose host the network policy refuses, and
   the `message send --reply-to` hint for a thread message now quotes community and channel names that need it.
 

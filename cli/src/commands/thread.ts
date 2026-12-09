@@ -78,9 +78,13 @@ export const threadCommand = new Command()
   )
   .option("--stdin", "Read the reply from stdin.")
   .option("--no-mentions", "Send the text verbatim instead of resolving @ mentions.")
-  .option("--file <path:string>", "Attach a file, encrypted and uploaded to your Blossom servers (repeatable).", {
-    collect: true,
-  })
+  .option(
+    "--file <path:string>",
+    "Attach a file, encrypted and uploaded to the community's media servers, else your own Blossom servers (repeatable).",
+    {
+      collect: true,
+    },
+  )
   .action(async (options, community, channel, target, text) => {
     const files = filePaths(options.file);
     const body = await textFrom(text, options.stdin, !!files);

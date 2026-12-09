@@ -203,7 +203,11 @@ export class ConcordMediaResolver {
         if (!this.#options.transport) return unavailable("transport-unavailable");
         const policy = this.#options.networkPolicy;
         if (policy && !allowsURL(policy, normalized.url, "media")) return unavailable("refused");
-        options.onDownload?.();
+        try {
+          options.onDownload?.();
+        } catch {
+          // A throwing progress callback must not fail the load.
+        }
         let bytes: Uint8Array;
         try {
           const downloaded = await wait(() =>
