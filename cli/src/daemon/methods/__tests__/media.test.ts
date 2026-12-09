@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
-import type { ConcordMediaResult } from "@applesauce/concord/client";
+import type { ConcordMediaResult, ConcordUploadTargets } from "@applesauce/concord/client";
 import { BehaviorSubject, of } from "rxjs";
+import { BlossomUploadRefusedError } from "../../../media/blossom.ts";
 import { NoBlossomServersError } from "../../../media/uploader.ts";
 import { resolvePaths } from "../../../paths.ts";
 import { CliError } from "../../../rpc/errors.ts";
@@ -40,6 +41,7 @@ function world(dataDir: string, options: {
   load?: (attachment: { url?: string }) => ConcordMediaResult;
   send?: () => Promise<string>;
   reply?: () => Promise<unknown>;
+  targets?: ConcordUploadTargets;
 } = {}) {
   const memberships = {
     entries: [{ community_id: communityId }] as { community_id: string }[],
@@ -75,6 +77,8 @@ function world(dataDir: string, options: {
     channelViews$: new BehaviorSubject([{ channel_id: "ch", name: "general" }]),
     getChannel: () => channel,
     findMessage: () => Promise.resolve(undefined),
+    resolveUploadTargets: () =>
+      Promise.resolve(options.targets ?? { servers: ["https://b.example/"], source: "user", fallback: [] }),
     reply: (_id: string, opts: Record<string, unknown>) => {
       seen.reply = opts;
       return options.reply?.() ?? Promise.resolve({ id: "r".repeat(64), channel: "ch" });
@@ -152,9 +156,22 @@ Deno.test("message.send reads attached files, types them by extension and report
       ["photo.png", "image/png", 9],
       ["notes", "application/octet-stream", 5],
     ]);
-    (seen.send!.onUploadProgress as (p: unknown) => void)({ total: 2, done: 1, phase: "uploading" });
-    (seen.send!.onUploadProgress as (p: unknown) => void)({ total: 2, done: 2, phase: "uploading" });
-    expect(progress).toEqual(["uploading file 2/2"]);
+    // The library's sequence for two files: each phase, then each file's completion.
+    const report = seen.send!.onUploadProgress as (p: unknown) => void;
+    for (
+      const [done, phase] of [[0, "encrypting"], [0, "uploading"], [1, "uploading"], [1, "encrypting"], [
+        1,
+        "uploading",
+      ], [2, "uploading"]]
+    ) {
+      report({ total: 2, done, phase });
+    }
+    expect(progress).toEqual([
+      "encrypting file 1/2",
+      "uploading file 1/2",
+      "encrypting file 2/2",
+      "uploading file 2/2",
+    ]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
@@ -189,7 +206,48 @@ Deno.test("message.send turns a missing Blossom server list into a hint", async 
     ).catch((e) => e);
     expect(error).toBeInstanceOf(CliError);
     expect(error.code).toBe("BAD_REQUEST");
-    expect(error.hint).toContain("kind 10063");
+    expect(error.hint).toContain("media-servers");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("message.send with files and no upload server fails before sending, with a hint", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(`${dir}/a.txt`, "a");
+    const { seen, session } = world(dir, { targets: { servers: [], source: "none", fallback: [] } });
+    const error = await Promise.resolve(
+      channelHandlers(session)["message.send"]!(
+        { ...ref, text: "", raw: true, files: [`${dir}/a.txt`] },
+        ctx().context,
+      ),
+    ).catch((e) => e);
+    expect(error.code).toBe("BAD_REQUEST");
+    expect(error.hint).toContain("concord profile blossom set");
+    expect(seen.send).toBeUndefined();
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("every server refusing the files names them in the error", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    await Deno.writeTextFile(`${dir}/a.txt`, "a");
+    const refused = new BlossomUploadRefusedError(["https://b.example"], ["https://b.example: HTTP 400 nope"]);
+    const { session } = world(dir, { send: () => Promise.reject(refused) });
+    const error = await Promise.resolve(
+      channelHandlers(session)["message.send"]!(
+        { ...ref, text: "", raw: true, files: [`${dir}/a.txt`] },
+        ctx().context,
+      ),
+    ).catch((e) => e);
+    expect(error).toBeInstanceOf(CliError);
+    expect(error.code).toBe("TIMEOUT");
+    expect(error.message).toContain("https://b.example");
+    expect(error.hint).toContain("retry");
+    expect(error.data).toEqual(["https://b.example: HTTP 400 nope"]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

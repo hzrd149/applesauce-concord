@@ -57,7 +57,7 @@ export function replyHandlers(session: SessionAccess): Handlers {
       };
       let result;
       const attempt = () =>
-        withUploads(() => send(true)).catch((error: Error) => {
+        withUploads(() => send(true), { files, community, signal: ctx.signal }).catch((error: Error) => {
           if (THREAD_TEXT_ONLY.test(error.message) && files) {
             // Thread replies carry text and emoji only; retrying without roles would still refuse the files.
             throw new CliError(

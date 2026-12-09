@@ -395,8 +395,7 @@ export function channelHandlers(session: SessionAccess): Handlers {
             files,
             onUploadProgress: files && uploadProgress(ctx),
             signal: ctx.signal,
-          }))
-      );
+          })), { files, community, signal: ctx.signal });
       return { id, mentions };
     },
     "message.react": async (params, ctx) => {

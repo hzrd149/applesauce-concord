@@ -259,8 +259,10 @@ export class CommunityMessaging {
       );
       attachments = [];
       for (let i = 0; i < files.length; i++) {
-        let phase: ConcordUploadProgress["phase"] = "encrypting";
+        let phase: ConcordUploadProgress["phase"] | undefined;
+        // Each phase is reported once per file, even when the uploader repeats the one the library announced.
         const emit = (next: ConcordUploadProgress["phase"]) => {
+          if (next === phase) return;
           phase = next;
           options.onUploadProgress?.({ total: files.length, done: i, phase });
         };
@@ -271,7 +273,7 @@ export class CommunityMessaging {
         );
         if (!attachment.url) throw new Error("uploader did not return a url");
         attachments.push(attachment);
-        options.onUploadProgress?.({ total: files.length, done: i + 1, phase });
+        options.onUploadProgress?.({ total: files.length, done: i + 1, phase: phase ?? "uploading" });
         content = content ? `${content}\n${attachment.url}` : attachment.url;
       }
     }

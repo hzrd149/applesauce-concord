@@ -1,6 +1,7 @@
-import type { ConcordUploadProgress } from "@applesauce/concord/client";
+import type { ConcordCommunity, ConcordUploadProgress } from "@applesauce/concord/client";
 import { basename, isAbsolute } from "@std/path";
 import { CliError } from "../../rpc/errors.ts";
+import { BlossomUploadRefusedError } from "../../media/blossom.ts";
 import { mimeFor } from "../../media/mime.ts";
 import { NoBlossomServersError } from "../../media/uploader.ts";
 import type { HandlerContext } from "../server.ts";
@@ -33,24 +34,58 @@ export async function loadFiles(paths: readonly string[] | undefined): Promise<F
   return files;
 }
 
-/** Report attachment upload progress to the caller. */
+/**
+ * Report attachment upload progress to the caller: each file's phases once, in order. The library also reports each
+ * finished file (`done` grows); that is not a new phase, so it prints nothing.
+ */
 export function uploadProgress(ctx: Pick<HandlerContext, "progress">): (progress: ConcordUploadProgress) => void {
-  return ({ total, done, phase }) => {
-    if (done < total) ctx.progress(`${phase} file ${done + 1}/${total}`);
+  let last = "";
+  let done = 0;
+  return (progress) => {
+    const finished = progress.done > done;
+    done = progress.done;
+    if (finished || progress.done >= progress.total) return;
+    const line = `${progress.phase} file ${progress.done + 1}/${progress.total}`;
+    if (line !== last) ctx.progress(line);
+    last = line;
   };
 }
 
-/** Run a send that may upload files, turning a missing or refused server list into a hint. */
-export async function withUploads<T>(send: () => Promise<T>): Promise<T> {
+const noServers = (): CliError =>
+  new CliError(
+    "BAD_REQUEST",
+    "No Blossom server to upload the files to",
+    "Ask an admin to set the community's media servers (`concord community media-servers`), or publish a Blossom " +
+      "server list for this identity (`concord profile blossom set <url…>`).",
+  );
+
+/**
+ * Run a send that may upload files. With files, the community's upload targets are resolved first, so a missing server
+ * list fails before any file is encrypted; a missing list or every server refusing becomes a hint.
+ */
+export async function withUploads<T>(
+  send: () => Promise<T>,
+  uploads?: {
+    files: readonly File[] | undefined;
+    community: Pick<ConcordCommunity, "resolveUploadTargets">;
+    signal?: AbortSignal;
+  },
+): Promise<T> {
   try {
+    if (uploads?.files?.length) {
+      const targets = await uploads.community.resolveUploadTargets({ signal: uploads.signal });
+      if (targets.source === "none" || !targets.servers.length) throw noServers();
+    }
     return await send();
   } catch (error) {
-    if (error instanceof NoBlossomServersError) {
+    if (error instanceof NoBlossomServersError) throw noServers();
+    if (error instanceof BlossomUploadRefusedError) {
       throw new CliError(
-        "BAD_REQUEST",
-        "No Blossom server to upload the files to",
-        "Ask an admin to set the community's media servers, or publish a Blossom server list (kind 10063) for this " +
-          "identity, for example from a Nostr client's media settings.",
+        "TIMEOUT",
+        `Every Blossom server refused the files: ${error.servers.join(", ")}`,
+        "Check that these servers are up and accept uploads from this identity, then retry; or change the list " +
+          "they come from.",
+        error.failures,
       );
     }
     if (error instanceof Error && error.name === "ConcordMediaRefused") {
