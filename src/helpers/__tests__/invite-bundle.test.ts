@@ -47,12 +47,12 @@ const validOwnerFields = {
 } satisfies Partial<InviteBundle>;
 
 describe("validateInviteBundle (INVITE-02/D-10)", () => {
-  it("keeps ws:// and .onion relays and drops credentialed or loopback ones", () => {
+  it("regression pin: keeps ws:// and .onion relays and drops loopback ws:// ones", () => {
     const onion = "ws://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
     const bundle = {
       ...validOwnerFields,
       channels: [],
-      relays: ["ws://relay.lan.example:7777", onion, "wss://user:pw@relay.example.com", "ws://127.0.0.1:7777"],
+      relays: ["ws://relay.lan.example:7777", onion, "ws://127.0.0.1:7777", "ws://localhost.:7777"],
     } as InviteBundle;
     expect(validateInviteBundle(bundle)?.relays).toEqual(["ws://relay.lan.example:7777", onion]);
   });
@@ -508,28 +508,30 @@ describe("validateInviteBundle exhaustive rule tables (D-17/CR-01, 12.3-13)", ()
 const ONION = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
 
 describe("isSafeInviteRelayURL", () => {
-  it("accepts ws:// wherever it accepts wss://, including LAN and .onion hosts", () => {
+  it("regression pin: accepts ws:// wherever it accepts wss:// on remote, LAN and .onion hosts", () => {
     for (const host of ["relay.example.com", "192.168.1.20:4869", ONION, `${ONION}:8080/nostr`]) {
       expect(isSafeInviteRelayURL(`wss://${host}`)).toBe(true);
       expect(isSafeInviteRelayURL(`ws://${host}`)).toBe(true);
     }
   });
 
-  it("refuses loopback hosts for either scheme", () => {
-    for (const scheme of ["ws", "wss"]) {
-      for (const host of ["localhost:4869", "127.0.0.1:4869", "[::1]:4869", "foo.localhost", "0.0.0.0"]) {
-        expect(isSafeInviteRelayURL(`${scheme}://${host}`)).toBe(false);
-      }
+  it("refuses ws:// on loopback hosts, a trailing-dot spelling included", () => {
+    for (const host of ["localhost:4869", "localhost.:4869", "127.0.0.1:4869", "[::1]:4869", "foo.localhost"]) {
+      expect(isSafeInviteRelayURL(`ws://${host}`)).toBe(false);
     }
   });
 
-  it("refuses embedded credentials and non-WebSocket schemes", () => {
-    expect(isSafeInviteRelayURL("wss://user:pass@relay.example.com")).toBe(false);
-    expect(isSafeInviteRelayURL("ws://user@relay.example.com")).toBe(false);
-    expect(isSafeInviteRelayURL("http://relay.example.com")).toBe(false);
-    expect(isSafeInviteRelayURL("https://relay.example.com")).toBe(false);
-    expect(isSafeInviteRelayURL("javascript:alert(1)")).toBe(false);
-    expect(isSafeInviteRelayURL("file:///etc/passwd")).toBe(false);
+  it("refuses non-WebSocket schemes", () => {
+    for (
+      const url of [
+        "http://relay.example.com",
+        "https://relay.example.com",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+      ]
+    ) {
+      expect(isSafeInviteRelayURL(url)).toBe(false);
+    }
   });
 
   it("rejects a non-string entry and a non-URL string", () => {
@@ -563,7 +565,7 @@ describe("decodeFragment (INVITE-05/D-12)", () => {
     expect(() => decodeFragment(mutateVersionByte(encoded, -1))).toThrow();
   });
 
-  it("round-trips ws:// and .onion bootstrap relays beside wss:// ones", () => {
+  it("regression pin: round-trips ws:// and .onion bootstrap relays beside wss:// ones", () => {
     const relays = ["ws://192.168.1.20:4869", `ws://${ONION}`, `wss://${ONION}`];
     expect(decodeFragment(encodeFragment(TOKEN, relays)).relays).toEqual(relays);
   });

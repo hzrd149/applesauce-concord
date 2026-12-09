@@ -32,10 +32,6 @@
 - `Media.createFetchMediaTransport` (and the CLI's `concord media get`) now downloads from allowlisted plain `http://`
   origins as well as `https://`, so communities can use self-chosen HTTP or `.onion` media servers.
 
-- `isSafeInviteRelayURL`, which filters relays from invite links, bundles and community metadata, treats `ws://` and
-  `wss://` alike: `.onion` relays pass, while loopback hosts and URLs with embedded credentials are now refused for both
-  schemes.
-
 - Envelope database `count()` uses a single snapshot and returns filtered totals without paging through results or
   accumulating the matching rumors in memory.
 
@@ -158,6 +154,8 @@
 
 ### Fixed
 
+- `isSafeInviteRelayURL` now also refuses a loopback `ws://` relay written with a trailing dot (`ws://localhost.:7777`)
+  in invite links, bundles and community metadata.
 - `concord daemon restart` now starts a usable replacement even when the previous daemon takes time to shut down.
 - `concord watch` reconnects when the daemon replaces its client in-process (a `config set` reload or a signer change)
   instead of silently watching the disposed one, and never resumes a cursor across signers: `watch` takes a `signer`

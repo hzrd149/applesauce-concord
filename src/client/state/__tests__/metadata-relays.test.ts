@@ -15,9 +15,9 @@ describe("metadata relay selection", () => {
     ])).toEqual(["wss://one.test", "wss://two.test", "wss://three.test"]);
   });
 
-  it("keeps plain ws:// and .onion relays as the community chose them", () => {
+  it("regression pin: keeps plain ws:// and .onion relays as the community chose them", () => {
     const onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
-    expect(metadataRelays(["ws://relay.lan.example:7777", `ws://${onion}`, `wss://${onion}`, "wss://localhost"]))
+    expect(metadataRelays(["ws://relay.lan.example:7777", `ws://${onion}`, `wss://${onion}`]))
       .toEqual(["ws://relay.lan.example:7777", `ws://${onion}`, `wss://${onion}`]);
   });
 

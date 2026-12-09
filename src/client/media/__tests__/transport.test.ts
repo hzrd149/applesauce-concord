@@ -144,9 +144,11 @@ describe("fetch media transport schemes", () => {
       calls++;
       return Promise.resolve(new Response());
     });
-    const transport = createFetchMediaTransport({ allowedOrigins: ["http://blossom.example"] });
-    await expect(transport("https://blossom.example/a", { signal: new AbortController().signal, maxBytes: 100 }))
-      .rejects.toThrow();
+    const options = { signal: new AbortController().signal, maxBytes: 100 };
+    const http = createFetchMediaTransport({ allowedOrigins: ["http://blossom.example"] });
+    await expect(http("https://blossom.example/a", options)).rejects.toThrow();
+    const https = createFetchMediaTransport({ allowedOrigins: ["https://blossom.example"] });
+    await expect(https("http://blossom.example/a", options)).rejects.toThrow();
     expect(calls).toBe(0);
   });
 });

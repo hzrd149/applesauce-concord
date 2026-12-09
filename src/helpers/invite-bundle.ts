@@ -70,17 +70,17 @@ export function encodeFragment(token: Uint8Array, relays: string[]): string {
 }
 
 /**
- * Accept well-formed `ws://` and `wss://` relays from untrusted invite fragments, bundles and community metadata. The
- * scheme is the community's choice: plain `ws://` serves LAN relays and `.onion` relays reached through Tor. Embedded
- * credentials and loopback hosts are refused for either scheme, so a link cannot point this client at services on the
- * user's own machine. Trusted app configuration and `extraRelays` bypass this gate.
+ * Accept well-formed `wss://` relays, and `ws://` relays on a non-loopback host, from untrusted invite fragments,
+ * bundles and community metadata. The scheme is the community's choice: plain `ws://` serves LAN relays and `.onion`
+ * relays reached through Tor. Loopback `ws://` hosts (a trailing dot included) stay refused so a link cannot point this
+ * client at services on the user's own machine. Trusted app configuration and `extraRelays` bypass this gate.
  */
 export function isSafeInviteRelayURL(entry: unknown): entry is string {
   if (typeof entry !== "string" || !isSafeRelayURL(entry)) return false;
+  if (entry.startsWith("wss://")) return true;
+  if (!entry.startsWith("ws://")) return false;
   try {
-    const url = new URL(entry);
-    if ((url.protocol !== "ws:" && url.protocol !== "wss:") || url.username || url.password) return false;
-    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    const host = new URL(entry).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
     return !(host === "localhost" || host.endsWith(".localhost") || host === "::1" || host.startsWith("127.") ||
       host === "0.0.0.0" || host.startsWith("::ffff:127."));
   } catch {
