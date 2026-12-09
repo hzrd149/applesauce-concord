@@ -1,0 +1,5 @@
+.VPHome .VPHero .name {
+  max-width: 100%;
+  font-size: clamp(1rem, 8vw, 3.5rem);
+  line-height: 1.15;
+}
