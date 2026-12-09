@@ -387,14 +387,27 @@ const blossomUploader = {
 
 ## Reading encrypted media
 
+For a channel message rumor, `parseImeta(message.tags)` returns attachments keyed by URL. Pass a map value directly to
+`channel.media.load()` to read the file.
+
 ```ts
+import { ConcordClient, Media } from "@applesauce/concord/client";
+import { parseImeta } from "@applesauce/concord/helpers";
+
 const mediaFactory = Media.createIndexedDBMediaStoreFactory(pubkey);
 const client = new ConcordClient({
   signer,
   mediaFactory,
   mediaTransport: Media.createFetchMediaTransport({ allowedOrigins: ["https://media.example.com"] }),
 });
-const attachment = await channel.media.load(message.attachments[0], { signal });
+const [attachment] = parseImeta(message.tags).values();
+if (attachment) {
+  const result = await channel.media.load(attachment, { signal });
+  if (result.status === "ready") {
+    // Use result.blob as the decrypted file.
+  }
+}
+
 const icon = await community.media.readImage("icon", { signal });
 if (icon.status === "ready") {
   const url = URL.createObjectURL(icon.blob);
