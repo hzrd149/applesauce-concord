@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { resolvePaths } from "../../paths.ts";
-import { generateKey, loadStoredSigner, saveStoredSigner } from "../../signer.ts";
+import { generateKey, loadStoredSigner, pubkeyOf, saveStoredSigner } from "../../signer.ts";
 import { saveConfig } from "../../config.ts";
 import { BehaviorSubject } from "rxjs";
 import { clientWait, Session, STARTED } from "../session.ts";
@@ -125,6 +125,31 @@ Deno.test("a new identity or a logout deletes the saved media of the old one", a
   await save();
   await session.handlers()["signer.logout"]!({ force: true }, ctx());
   expect(await exists(paths.media)).toBe(false);
+  await session.dispose();
+  await Deno.remove(dir, { recursive: true });
+});
+
+Deno.test("a session deletes another identity's saved media at startup, and keeps its own across reloads", async () => {
+  const dir = await Deno.makeTempDir();
+  const paths = resolvePaths(dir);
+  await saveConfig(paths, { relays: ["ws://127.0.0.1:1"] });
+  const key = generateKey();
+  await saveStoredSigner(paths, { type: "key", key });
+  // The daemon last ran as another identity (a changed CONCORD_NSEC, or a key replaced while it was down).
+  const mine = `${paths.media}/${pubkeyOf(key)}`;
+  const theirs = `${paths.media}/${"f".repeat(64)}/${"c".repeat(64)}`;
+  await Deno.mkdir(mine, { recursive: true });
+  await Deno.mkdir(theirs, { recursive: true });
+  await Deno.writeTextFile(`${theirs}/x.png`, "old identity");
+  const session = new Session(paths);
+  session.start();
+  // A config reload shuts the first client down, which waits for its cleanup to finish.
+  await session.handlers()["config.set"]!({ key: "relays", values: ["ws://127.0.0.1:2"] }, ctx());
+  expect(await exists(`${paths.media}/${"f".repeat(64)}`)).toBe(false);
+  expect(await exists(mine)).toBe(true);
+  // Setting the same key again is no identity change.
+  await session.handlers()["signer.setKey"]!({ key }, ctx());
+  expect(await exists(mine)).toBe(true);
   await session.dispose();
   await Deno.remove(dir, { recursive: true });
 });

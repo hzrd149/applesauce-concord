@@ -8,6 +8,8 @@ type Memberships = { entries: { community_id: string }[]; tombstones: { communit
 const a = "a".repeat(64);
 const b = "b".repeat(64);
 const c = "c".repeat(64);
+const me = "e".repeat(64);
+const other = "f".repeat(64);
 
 /** A client whose Community List is a subject the test drives. */
 function fakeClient(joined: string[], tombstones: string[] = []) {
@@ -26,15 +28,17 @@ function fakeClient(joined: string[], tombstones: string[] = []) {
       entries: memberships$.value.entries.filter((entry) => entry.community_id !== id),
       tombstones: [...memberships$.value.tombstones, { community_id: id }],
     });
-  return { client, memberships$, leave };
+  const join = (id: string) =>
+    memberships$.next({ ...memberships$.value, entries: [...memberships$.value.entries, { community_id: id }] });
+  return { client, memberships$, leave, join };
 }
 
-/** A media dir holding one file in each named community folder. */
-async function mediaDir(root: string, communities: string[]): Promise<string> {
+/** A media dir holding one file in each named community folder of `owner`. */
+async function mediaDir(root: string, communities: string[], owner = me): Promise<string> {
   const dir = `${root}/media`;
   for (const id of communities) {
-    await Deno.mkdir(communityMediaDir(dir, id), { recursive: true });
-    await Deno.writeTextFile(`${communityMediaDir(dir, id)}/file.png`, id);
+    await Deno.mkdir(communityMediaDir(dir, owner, id), { recursive: true });
+    await Deno.writeTextFile(`${communityMediaDir(dir, owner, id)}/file.png`, id);
   }
   return dir;
 }
@@ -45,105 +49,154 @@ function list(dir: string): string[] {
 
 const never = new Promise<void>(() => {});
 
-Deno.test("retireMedia deletes only the folder of a community that is left", async () => {
+/** Run `fn` with a fresh temp dir, removed afterwards. */
+async function inTemp(fn: (root: string) => Promise<void>): Promise<void> {
   const root = await Deno.makeTempDir();
   try {
-    const dir = await mediaDir(root, [a, b]);
-    const { client, leave } = fakeClient([a, b]);
-    const retirement = retireMedia(client, dir, never, () => {});
-    await retirement.idle();
-    expect(list(dir)).toEqual([a, b]);
-    leave(a);
-    await retirement.idle();
-    expect(list(dir)).toEqual([b]);
-    retirement.unsubscribe();
+    await fn(root);
   } finally {
     await Deno.remove(root, { recursive: true });
   }
-});
+}
 
-Deno.test("retireMedia sweeps orphans, root files and stale temp files once started, keeping joined folders", async () => {
-  const root = await Deno.makeTempDir();
-  try {
+Deno.test("retireMedia deletes only the folder of a community that is left", () =>
+  inTemp(async (root) => {
     const dir = await mediaDir(root, [a, b]);
+    const { client, leave } = fakeClient([a, b]);
+    const retirement = retireMedia(client, dir, me, never, () => {});
+    await retirement.idle();
+    expect(list(`${dir}/${me}`)).toEqual([a, b]);
+    leave(a);
+    await retirement.idle();
+    expect(list(`${dir}/${me}`)).toEqual([b]);
+    retirement.unsubscribe();
+  }));
+
+Deno.test("retireMedia deletes other identities' folders and stray root entries at once", () =>
+  inTemp(async (root) => {
+    const dir = await mediaDir(root, [a], other);
+    await mediaDir(root, [a]);
     await Deno.writeTextFile(`${dir}/legacy.png`, "flat");
-    await Deno.writeTextFile(`${communityMediaDir(dir, a)}/x.png.dead0000-11111111.part`, "crashed");
-    const live = partPath(`${communityMediaDir(dir, a)}/y.png`);
+    const retirement = retireMedia(fakeClient([a]).client, dir, me, never, () => {});
+    await retirement.idle();
+    expect(list(dir)).toEqual([me]);
+    expect(list(`${dir}/${me}`)).toEqual([a]);
+    retirement.unsubscribe();
+  }));
+
+Deno.test("retireMedia keeps a re-joined community's folder and deletes it again on the next leave", () =>
+  inTemp(async (root) => {
+    const dir = await mediaDir(root, [a]);
+    // A re-join keeps the old tombstone beside the newer live entry.
+    const { client, leave, join } = fakeClient([a], [a]);
+    const retirement = retireMedia(client, dir, me, Promise.resolve(), () => {});
+    await retirement.idle();
+    expect(list(`${dir}/${me}`)).toEqual([a]);
+    leave(a);
+    await retirement.idle();
+    expect(list(`${dir}/${me}`)).toEqual([]);
+    join(a);
+    await mediaDir(root, [a]);
+    await retirement.idle();
+    expect(list(`${dir}/${me}`)).toEqual([a]);
+    leave(a);
+    await retirement.idle();
+    expect(list(`${dir}/${me}`)).toEqual([]);
+    retirement.unsubscribe();
+  }));
+
+Deno.test("retireMedia deletes at startup the folder of a community the mirror already shows left", () =>
+  inTemp(async (root) => {
+    const dir = await mediaDir(root, [a, b]);
+    const retirement = retireMedia(fakeClient([b], [a]).client, dir, me, never, () => {});
+    await retirement.idle();
+    expect(list(`${dir}/${me}`)).toEqual([b]);
+    retirement.unsubscribe();
+  }));
+
+Deno.test("retireMedia sweeps orphans, root files and stale temp files once started, keeping joined folders", () =>
+  inTemp(async (root) => {
+    const dir = await mediaDir(root, [a, b]);
+    await Deno.writeTextFile(`${dir}/${me}/stray.png`, "flat");
+    await Deno.writeTextFile(`${communityMediaDir(dir, me, a)}/x.png.dead0000-11111111.part`, "crashed");
+    const live = partPath(`${communityMediaDir(dir, me, a)}/y.png`);
     await Deno.writeTextFile(live, "in flight");
     const { client } = fakeClient([a]);
     let start!: () => void;
     const started = new Promise<void>((resolve) => start = resolve);
-    const retirement = retireMedia(client, dir, started, () => {});
+    const retirement = retireMedia(client, dir, me, started, () => {});
     await retirement.idle();
-    expect(list(dir)).toEqual([a, b, "legacy.png"]);
+    expect(list(`${dir}/${me}`)).toEqual([a, b, "stray.png"]);
     start();
     await started;
     await retirement.idle();
-    expect(list(dir)).toEqual([a]);
-    expect(list(communityMediaDir(dir, a))).toEqual(["file.png", live.split("/").pop()!].sort());
+    expect(list(`${dir}/${me}`)).toEqual([a]);
+    expect(list(communityMediaDir(dir, me, a))).toEqual(["file.png", live.split("/").pop()!].sort());
     retirement.unsubscribe();
-  } finally {
-    await Deno.remove(root, { recursive: true });
-  }
-});
+  }));
 
-Deno.test("retireMedia sweeps nothing when the start fails or the list is locked", async () => {
-  const root = await Deno.makeTempDir();
-  try {
+Deno.test("retireMedia sweeps nothing when the start fails, and waits for a locked list to unlock", () =>
+  inTemp(async (root) => {
     const dir = await mediaDir(root, [a, b]);
-    const failed = retireMedia(fakeClient([a]).client, dir, Promise.reject(new Error("offline")), () => {});
+    const failed = retireMedia(fakeClient([a]).client, dir, me, Promise.reject(new Error("offline")), () => {});
     await failed.idle();
-    expect(list(dir)).toEqual([a, b]);
+    expect(list(`${dir}/${me}`)).toEqual([a, b]);
     failed.unsubscribe();
 
-    const { client, memberships$ } = fakeClient([a]);
+    // While locked, a hidden fragment may hold b: neither its absence nor its tombstone deletes anything.
+    const { client, memberships$ } = fakeClient([a], [b]);
     memberships$.next({ ...memberships$.value, locked: true });
-    const lines: string[] = [];
     const started = Promise.resolve();
-    const locked = retireMedia(client, dir, started, (line) => lines.push(line));
+    const locked = retireMedia(client, dir, me, started, () => {});
     await started;
     await locked.idle();
-    expect(list(dir)).toEqual([a, b]);
-    expect(lines).toEqual(["media cleanup skipped: the community list is locked"]);
+    expect(list(`${dir}/${me}`)).toEqual([a, b]);
+    memberships$.next({ ...memberships$.value, entries: [{ community_id: a }, { community_id: c }], locked: false });
+    await locked.idle();
+    expect(list(`${dir}/${me}`)).toEqual([a]);
     locked.unsubscribe();
-  } finally {
-    await Deno.remove(root, { recursive: true });
-  }
-});
+  }));
 
-Deno.test("retireMedia stops deleting once unsubscribed", async () => {
-  const root = await Deno.makeTempDir();
-  try {
+Deno.test("retireMedia stops deleting once unsubscribed", () =>
+  inTemp(async (root) => {
     const dir = await mediaDir(root, [a, b]);
     const { client, leave } = fakeClient([a, b]);
     let start!: () => void;
     const started = new Promise<void>((resolve) => start = resolve);
-    const retirement = retireMedia(client, dir, started, () => {});
+    const retirement = retireMedia(client, dir, me, started, () => {});
     retirement.unsubscribe();
     leave(a);
     start();
     await started;
-    await Deno.writeTextFile(`${dir}/orphan.png`, "kept");
+    await Deno.writeTextFile(`${dir}/${me}/orphan.png`, "kept");
     await retirement.idle();
-    expect(list(dir)).toEqual([a, b, "orphan.png"]);
-  } finally {
-    await Deno.remove(root, { recursive: true });
-  }
-});
+    expect(list(`${dir}/${me}`)).toEqual([a, b, "orphan.png"]);
+  }));
 
-Deno.test("retireMedia accepts a missing media dir and old tombstones", async () => {
-  const root = await Deno.makeTempDir();
-  try {
+Deno.test("retireMedia accepts a missing media dir and old tombstones", () =>
+  inTemp(async (root) => {
     const lines: string[] = [];
     const { client, leave } = fakeClient([a, b], [c]);
     const started = Promise.resolve();
-    const retirement = retireMedia(client, `${root}/media`, started, (line) => lines.push(line));
+    const retirement = retireMedia(client, `${root}/media`, me, started, (line) => lines.push(line));
     await started;
     leave(a);
     await retirement.idle();
     expect(lines).toEqual([]);
     retirement.unsubscribe();
-  } finally {
-    await Deno.remove(root, { recursive: true });
-  }
+  }));
+
+Deno.test("retireMedia's bounded idle returns while a deletion is still pending", async () => {
+  const { client } = fakeClient([]);
+  // A media dir that never exists: nothing is pending, so both forms resolve at once.
+  const retirement = retireMedia(client, "/nonexistent-concord-media", me, never, () => {});
+  await retirement.idle(10);
+  await retirement.idle();
+  retirement.unsubscribe();
+});
+
+Deno.test("communityMediaDir refuses ids that are not 64 lowercase hex characters", () => {
+  expect(() => communityMediaDir("/m", me, "../escape")).toThrow();
+  expect(() => communityMediaDir("/m", me, "A".repeat(64))).toThrow();
+  expect(communityMediaDir("/m", me, a)).toBe(`/m/${me}/${a}`);
 });

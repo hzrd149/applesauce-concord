@@ -1,5 +1,5 @@
-import type { ConcordClient, ConcordMediaUnavailableReason } from "@applesauce/concord/client";
-import { isAbsolute, join } from "@std/path";
+import type { ConcordMediaUnavailableReason } from "@applesauce/concord/client";
+import { dirname, isAbsolute, join } from "@std/path";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { CliError, type ErrorCode } from "../../rpc/errors.ts";
 import type { MediaFileDto } from "../../rpc/types.ts";
@@ -49,17 +49,20 @@ async function writeAtomic(path: string, bytes: Uint8Array): Promise<void> {
 
 /**
  * Where to save a download: `output` (a file, or an existing directory, which the CLI never cleans up), else the
- * community's folder under the data directory's `media/`, which is deleted when the community is left.
+ * identity's folder for the community under the data directory's `media/`, which is deleted when the community is
+ * left or the identity changes.
  */
 async function target(
-  session: SessionAccess,
+  media: string,
+  pubkey: string,
   communityId: string,
   output: string | undefined,
   name: string,
 ): Promise<string> {
   if (output === undefined) {
-    await ensurePrivateDir(session.paths.media);
-    const dir = communityMediaDir(session.paths.media, communityId);
+    const dir = communityMediaDir(media, pubkey, communityId);
+    await ensurePrivateDir(media);
+    await ensurePrivateDir(dirname(dir));
     await ensurePrivateDir(dir);
     return join(dir, name);
   }
@@ -68,9 +71,22 @@ async function target(
   return info?.isDirectory ? join(output, name) : output;
 }
 
-/** Whether the user left `communityId`, so its media folder was already cleaned up. */
-function left(client: ConcordClient, communityId: string): boolean {
-  return client.memberships().tombstones.some((tombstone) => tombstone.community_id === communityId);
+/**
+ * Whether a default-saved file still belongs: once any signer or config transition has settled, the same identity
+ * runs and the community is a live membership. Otherwise the cleanup for it already ran, or is about to.
+ */
+async function stillOwned(session: SessionAccess, pubkey: string, communityId: string): Promise<boolean> {
+  const client = await session.client().catch(() => undefined);
+  return client?.pubkey === pubkey &&
+    client.memberships().entries.some((entry) => entry.community_id === communityId);
+}
+
+/** Delete a dropped file, then its folders up to `media/` while they are empty, so no folder name is left behind. */
+async function drop(media: string, path: string): Promise<void> {
+  await Deno.remove(path).catch(() => {});
+  for (let dir = dirname(path); dir.startsWith(media); dir = dirname(dir)) {
+    if (!await Deno.remove(dir).then(() => true, () => false)) return;
+  }
 }
 
 /** `media.get`: read one attachment through the library, which verifies and decrypts it, and save it to disk. */
@@ -78,54 +94,51 @@ export function mediaHandlers(session: SessionAccess): Handlers {
   return {
     "media.get": async (params, ctx): Promise<MediaFileDto> => {
       const client = await session.client();
-      // A signer or config change replaces the client, and a new identity wipes media/, while the download runs.
-      let replaced = false;
-      const watch = session.replaced$?.subscribe(() => replaced = true);
-      try {
-        const community = resolveCommunity(client, params.community);
-        const { channel } = await resolveChannel(community, params.channel);
-        const rumor = await inChannel(
-          community,
-          channel,
-          params.message,
-          () => resolveMessage(channel, params.message, ctx.warn),
+      const pubkey = client.pubkey;
+      const community = resolveCommunity(client, params.community);
+      const { channel } = await resolveChannel(community, params.channel);
+      const rumor = await inChannel(
+        community,
+        channel,
+        params.message,
+        () => resolveMessage(channel, params.message, ctx.warn),
+      );
+      const attachments = messageAttachments(rumor);
+      if (!attachments.length) throw new CliError("NOT_FOUND", `Message ${rumor.id.slice(0, 8)} has no attachments`);
+      const chosen = params.url !== undefined
+        ? attachments.find((a) => a.dto.url === params.url)
+        : attachments[params.index ?? 0];
+      if (!chosen) {
+        throw new CliError(
+          "NOT_FOUND",
+          params.url !== undefined
+            ? `Message ${rumor.id.slice(0, 8)} has no attachment at ${params.url}`
+            : `Message ${
+              rumor.id.slice(0, 8)
+            } has ${attachments.length} attachment(s); there is no index ${params.index}`,
         );
-        const attachments = messageAttachments(rumor);
-        if (!attachments.length) throw new CliError("NOT_FOUND", `Message ${rumor.id.slice(0, 8)} has no attachments`);
-        const chosen = params.url !== undefined
-          ? attachments.find((a) => a.dto.url === params.url)
-          : attachments[params.index ?? 0];
-        if (!chosen) {
-          throw new CliError(
-            "NOT_FOUND",
-            params.url !== undefined
-              ? `Message ${rumor.id.slice(0, 8)} has no attachment at ${params.url}`
-              : `Message ${
-                rumor.id.slice(0, 8)
-              } has ${attachments.length} attachment(s); there is no index ${params.index}`,
-          );
-        }
-        const { dto, attachment } = chosen;
-        ctx.progress(`downloading ${dto.url}`);
-        const result = await channel.media.load(attachment, { signal: ctx.signal, maxBytes: params.maxBytes });
-        if (result.status !== "ready") {
-          if (result.reason === "aborted") throw new CliError("TIMEOUT", "The download was cancelled");
-          const [code, why, hint] = REASONS[result.reason];
-          throw new CliError(code, `Cannot read attachment ${dto.index}: ${why}`, hint, { reason: result.reason });
-        }
-        const bytes = new Uint8Array(await result.blob.arrayBuffer());
-        const hash = dto.sha256 ?? bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
-        const path = await target(session, community.communityId, params.output, `${hash}.${extensionFor(dto.type)}`);
-        await writeAtomic(path, bytes);
-        if (params.output === undefined && (replaced || left(client, community.communityId))) {
-          // The cleanup for this community or identity already ran: drop the file instead of leaving it behind.
-          await Deno.remove(path).catch(() => {});
-          throw new CliError("NOT_FOUND", "The community was left, or the identity changed, while the file downloaded");
-        }
-        return { message: rumor.id, index: dto.index, url: dto.url, type: dto.type, size: bytes.byteLength, path };
-      } finally {
-        watch?.unsubscribe();
       }
+      const { dto, attachment } = chosen;
+      ctx.progress(`downloading ${dto.url}`);
+      const result = await channel.media.load(attachment, { signal: ctx.signal, maxBytes: params.maxBytes });
+      if (result.status !== "ready") {
+        if (result.reason === "aborted") throw new CliError("TIMEOUT", "The download was cancelled");
+        const [code, why, hint] = REASONS[result.reason];
+        throw new CliError(code, `Cannot read attachment ${dto.index}: ${why}`, hint, { reason: result.reason });
+      }
+      const bytes = new Uint8Array(await result.blob.arrayBuffer());
+      // The library checked the bytes against the attachment's hash; hashing them again keeps the name hex.
+      const hash = bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+      const media = session.paths.media;
+      const name = `${hash}.${extensionFor(dto.type)}`;
+      const path = await target(media, pubkey, community.communityId, params.output, name);
+      await writeAtomic(path, bytes);
+      if (params.output === undefined && !await stillOwned(session, pubkey, community.communityId)) {
+        // The cleanup for this community or identity already ran: drop the file instead of leaving it behind.
+        await drop(media, path);
+        throw new CliError("NOT_FOUND", "The community was left, or the identity changed, while the file downloaded");
+      }
+      return { message: rumor.id, index: dto.index, url: dto.url, type: dto.type, size: bytes.byteLength, path };
     },
   };
 }

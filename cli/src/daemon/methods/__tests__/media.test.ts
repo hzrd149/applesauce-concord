@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import type { ConcordMediaResult } from "@applesauce/concord/client";
-import { BehaviorSubject, of, Subject } from "rxjs";
+import { BehaviorSubject, of } from "rxjs";
 import { NoBlossomServersError } from "../../../media/uploader.ts";
 import { resolvePaths } from "../../../paths.ts";
 import { CliError } from "../../../rpc/errors.ts";
@@ -11,7 +11,9 @@ import { mediaHandlers } from "../media.ts";
 import { replyHandlers } from "../reply.ts";
 
 const communityId = "c".repeat(64);
-const plainHash = "2".repeat(64);
+const owner = "a".repeat(64);
+/** SHA-256 of the scripted download's bytes [1, 2, 3]. */
+const plainHash = "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81";
 const message = {
   id: "d".repeat(64),
   kind: 9,
@@ -39,7 +41,10 @@ function world(dataDir: string, options: {
   send?: () => Promise<string>;
   reply?: () => Promise<unknown>;
 } = {}) {
-  const memberships = { entries: [{ community_id: communityId }], tombstones: [] as { community_id: string }[] };
+  const memberships = {
+    entries: [{ community_id: communityId }] as { community_id: string }[],
+    tombstones: [] as { community_id: string }[],
+  };
   const seen: { send?: Record<string, unknown>; reply?: Record<string, unknown>; loads: string[] } = { loads: [] };
   const channel = {
     id: "ch",
@@ -76,20 +81,23 @@ function world(dataDir: string, options: {
     },
   };
   const client = {
+    pubkey: owner,
     communities$: new BehaviorSubject([{ material: { community_id: communityId }, metadata: { name: "Test" } }]),
     getCommunity: () => community,
     memberships: () => memberships,
   };
+  /** What `session.client()` serves; a test swaps it to act out a signer or config transition. */
+  const running: { client: unknown } = { client };
   const session = {
     paths: resolvePaths(dataDir),
-    client: () => Promise.resolve(client),
+    client: () => running.client ? Promise.resolve(running.client) : Promise.reject(new CliError("NO_SIGNER", "none")),
     directory: () =>
       Promise.resolve({
         get: () => ({ members: [], roles: [] }),
         lookup: () => ({ user: () => undefined, role: () => undefined }),
       }),
   } as unknown as SessionAccess;
-  return { seen, session, memberships };
+  return { seen, session, memberships, client, running };
 }
 
 function ctx() {
@@ -196,7 +204,7 @@ Deno.test("message.reply refuses files for a thread target instead of retrying w
   }
 });
 
-Deno.test("media.get saves the decrypted file under media/<community>/, named by content hash", async () => {
+Deno.test("media.get saves the decrypted file under media/<identity>/<community>/, named by content hash", async () => {
   const dir = await Deno.makeTempDir();
   try {
     const { seen, session } = world(dir);
@@ -207,7 +215,7 @@ Deno.test("media.get saves the decrypted file under media/<community>/, named by
       type: string;
       index: number;
     };
-    expect(file.path).toBe(`${dir}/media/${communityId}/${plainHash}.png`);
+    expect(file.path).toBe(`${dir}/media/${owner}/${communityId}/${plainHash}.png`);
     expect(file).toMatchObject({ size: 3, type: "image/png", index: 0 });
     expect(await Deno.readFile(file.path)).toEqual(new Uint8Array([1, 2, 3]));
     expect((await Deno.stat(file.path)).mode! & 0o777).toBe(0o600);
@@ -270,36 +278,80 @@ Deno.test("media.get maps unavailable reads and bad selections to error codes", 
   }
 });
 
-Deno.test("media.get drops a default-saved file when the community is left or the client replaced meanwhile", async () => {
+Deno.test("media.get drops a default-saved file, and its empty folders, when the community is left meanwhile", async () => {
   const dir = await Deno.makeTempDir();
   try {
     const leaving = world(dir, {
       load: () => {
+        leaving.memberships.entries = [];
         leaving.memberships.tombstones.push({ community_id: communityId });
         return { status: "ready", blob: new Blob([new Uint8Array([1])]) };
       },
     });
     const get = mediaHandlers(leaving.session)["media.get"]!;
     expect(await code(Promise.resolve(get({ ...ref, message: message.id }, ctx().context)))).toBe("NOT_FOUND");
-    expect([...Deno.readDirSync(`${dir}/media/${communityId}`)]).toEqual([]);
+    expect(await exists(`${dir}/media`)).toBe(false);
     // A file the user named is theirs to keep.
     const kept = await get({ ...ref, message: message.id, output: `${dir}/kept.png` }, ctx().context);
     expect(await Deno.readFile((kept as { path: string }).path)).toEqual(new Uint8Array([1]));
-
-    const replaced$ = new Subject<undefined>();
-    const swapping = world(dir, {
-      load: () => {
-        replaced$.next(undefined);
-        return { status: "ready", blob: new Blob([new Uint8Array([2])]) };
-      },
-    });
-    const session = { ...swapping.session, paths: swapping.session.paths, replaced$ } as SessionAccess;
-    expect(
-      await code(Promise.resolve(mediaHandlers(session)["media.get"]!({ ...ref, message: message.id }, ctx().context))),
-    )
-      .toBe("NOT_FOUND");
-    expect([...Deno.readDirSync(`${dir}/media/${communityId}`)]).toEqual([]);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("media.get saves into a re-joined community, whose old tombstone stays beside the new entry", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    const { session, memberships } = world(dir);
+    memberships.tombstones.push({ community_id: communityId });
+    const file = await mediaHandlers(session)["media.get"]!({ ...ref, message: message.id }, ctx().context);
+    expect(await Deno.readFile((file as { path: string }).path)).toEqual(new Uint8Array([1, 2, 3]));
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("media.get keeps a file across a config reload or the same key set again", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    // The transition replaces the client with a new one for the same identity, still joined.
+    const reloading = world(dir, {
+      load: () => {
+        reloading.running.client = { ...reloading.client };
+        return { status: "ready", blob: new Blob([new Uint8Array([1, 2, 3])]) };
+      },
+    });
+    const file = await mediaHandlers(reloading.session)["media.get"]!({ ...ref, message: message.id }, ctx().context);
+    expect(await Deno.readFile((file as { path: string }).path)).toEqual(new Uint8Array([1, 2, 3]));
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("media.get drops a file, and media/, when the identity changes or logs out meanwhile", async () => {
+  const dir = await Deno.makeTempDir();
+  try {
+    for (const next of [(client: object) => ({ ...client, pubkey: "b".repeat(64) }), () => undefined]) {
+      const swapping = world(dir, {
+        load: () => {
+          swapping.running.client = next(swapping.client);
+          return { status: "ready", blob: new Blob([new Uint8Array([2])]) };
+        },
+      });
+      expect(
+        await code(
+          Promise.resolve(
+            mediaHandlers(swapping.session)["media.get"]!({ ...ref, message: message.id }, ctx().context),
+          ),
+        ),
+      ).toBe("NOT_FOUND");
+      expect(await exists(`${dir}/media`)).toBe(false);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+function exists(path: string): Promise<boolean> {
+  return Deno.stat(path).then(() => true, () => false);
+}

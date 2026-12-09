@@ -38,6 +38,9 @@ type Signer = PrivateKeySigner | NostrConnectSigner;
 /** How long the member directory waits on relays for one member's profile. */
 const PROFILE_LOAD_WAIT = 15_000;
 
+/** How long a client shutdown waits for media deletions already started. */
+const MEDIA_CLEANUP_WAIT = 5_000;
+
 /** How long an upload waits on relays for the user's Blossom server list. */
 const SERVER_LIST_WAIT = 10_000;
 
@@ -303,7 +306,7 @@ export class Session implements DaemonSession, SessionAccess {
     );
     this.#clientReady.catch(() => {});
     // Decrypted attachments live only as long as their community stays joined.
-    this.#mediaFiles = retireMedia(client, this.paths.media, this.#clientReady, log);
+    this.#mediaFiles = retireMedia(client, this.paths.media, pubkey, this.#clientReady, log);
   }
 
   async #deactivate(): Promise<void> {
@@ -315,6 +318,8 @@ export class Session implements DaemonSession, SessionAccess {
     this.#removals?.unsubscribe();
     this.#removals = undefined;
     this.#mediaFiles?.unsubscribe();
+    // Let started deletions finish before a wipe or the next identity's cleanup, but never hang the shutdown.
+    await this.#mediaFiles?.idle(MEDIA_CLEANUP_WAIT);
     this.#mediaFiles = undefined;
     if (client) {
       const communities = client.communities$.value
@@ -370,7 +375,7 @@ export class Session implements DaemonSession, SessionAccess {
         else await this.#restore();
       } finally {
         // A logout or a new identity takes every decrypted attachment of the old one with it, even when the new one
-        // fails to start. Nothing can save into media/ meanwhile: downloads wait for this transition.
+        // fails to start. A download still finishing on the old client drops its file (`media.get`).
         if (!stored || before !== this.#signerStatus.pubkey) {
           await removeTree(this.paths.media).catch((error) => log(`media cleanup failed: ${error.message}`));
         }
