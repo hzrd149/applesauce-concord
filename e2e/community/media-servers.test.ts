@@ -24,15 +24,11 @@ async function setup(store: EventStore, signer: PrivateKeySigner, networkPolicy?
   const pubkey = await signer.getPublicKey();
   const net = fakeRelayPool();
   const genesis = await createLegacyCommunity({ ownerPubkey: pubkey, name: "Media", relays: ["wss://fake"] });
-  const uploads: (ConcordUploadOptions | undefined)[] = [];
+  const uploads: ConcordUploadOptions[] = [];
   const uploader: ConcordUploader = {
-    upload: async (_file, _communityId, options) => {
+    upload: (_blob, options) => {
       uploads.push(options);
-      return {
-        url: `${options?.targets?.servers[0]}blob`,
-        encryption: { algorithm: "aes-gcm", key: "11".repeat(32), nonce: "22".repeat(16) },
-        originalSha256: "33".repeat(32),
-      };
+      return Promise.resolve({ url: `${options.targets.servers[0]}blob` });
     },
   };
   const community = new ConcordCommunity({

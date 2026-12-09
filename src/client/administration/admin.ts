@@ -69,7 +69,7 @@ import type { BanMembersOptions, BanMembersResult } from "./banlist.ts";
 import { INVITE_REGISTRY_UNREGISTER_STAGE } from "../invites/revocation.ts";
 import type { RefoundingResult } from "./refounding.ts";
 import type { ConcordInviteLink, CreateInviteOptions } from "../invites/invite-manager.ts";
-import type { ConcordUploader } from "../media/uploader.ts";
+import { type ConcordUploader, uploadEncrypted } from "../media/uploader.ts";
 import { ControlEditionWriter, type ControlEditionWriterOptions } from "./edition-writer.ts";
 import type { EditionGuard, EditionHead } from "./edition-writer.ts";
 import { type ConcordWriteOptions, WriteOperation } from "../runtime/write-operation.ts";
@@ -180,7 +180,7 @@ export interface ControlOperationPorts {
     rumor: Awaited<ReturnType<typeof DissolutionFactory.create>>,
     operation?: WriteOperation,
   ) => Promise<void>;
-  /** Media uploader (encrypt + upload). Required to set community images. */
+  /** Stores ciphertext the library encrypted. Required to set community images. */
   uploader?: ConcordUploader;
   /** Where the community's uploads go, abandoning any wait on `signal`; without it, only the community's own servers
    *  are offered to the uploader. */
@@ -245,7 +245,7 @@ export class ControlAdministration {
     await this.editions.publishEdition(VSK.METADATA, material.community_id, JSON.stringify(next), false, {}, operation);
   }
 
-  /** Encrypt an image via the uploader and publish it as the icon or banner. */
+  /** Encrypt an image under a fresh key, store the ciphertext via the uploader, publish it as the icon or banner. */
   async setCommunityImage(which: "icon" | "banner", file: Blob, options?: ConcordWriteOptions): Promise<void> {
     const operation = WriteOperation.from(options);
     operation.check();
@@ -255,10 +255,11 @@ export class ControlAdministration {
       this.opts.uploadTargets?.(operation.signal) ??
         chooseUploadTargets(getCommunityMediaServers(this.editions.state().metadata), []),
     );
-    const att = await operation.wait(uploader.upload(file, this.editions.material.community_id, { targets }));
-    if (!att.encryption || !att.originalSha256 || !att.url) {
-      throw new Error("uploader did not return an encrypted attachment");
-    }
+    const att = await operation.wait(uploadEncrypted(uploader, file, {
+      communityId: this.editions.material.community_id,
+      targets,
+      signal: operation.signal,
+    }));
     const pointer: BlobPointer = {
       url: att.url,
       key: att.encryption.key,
@@ -1139,7 +1140,7 @@ export class ConcordCommunityAdmin {
     return this.#control.editMetadata(patch, options);
   }
 
-  /** Encrypt an image via the uploader and publish it as the icon or banner. */
+  /** Encrypt an image under a fresh key, store the ciphertext via the uploader, publish it as the icon or banner. */
   setCommunityImage(which: "icon" | "banner", file: Blob, options?: ConcordWriteOptions): Promise<void> {
     return this.#control.setCommunityImage(which, file, options);
   }

@@ -3206,13 +3206,7 @@ describe("ConcordCommunity permissions + granular reads", () => {
 
   it("reports attachment upload progress per send, each phase once per file", async () => {
     const uploader: ConcordUploader = {
-      async upload(file, _communityId, options) {
-        // An uploader that also announces encryption, as the library already did: reported once.
-        options?.onProgress?.("encrypting");
-        options?.onProgress?.("uploading");
-        options?.onProgress?.("uploading");
-        return { url: `https://cdn.example/${await file.text()}` };
-      },
+      upload: (_blob, options) => Promise.resolve({ url: `https://cdn.example/${options.sha256}` }),
     };
     const { community, store } = await memberCommunity(uploader);
     const progress: string[] = [];

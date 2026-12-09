@@ -1,9 +1,15 @@
 /**
- * Media upload (`ConcordClientOptions.uploader`): the app encrypts and uploads attachments and community images.
+ * Media upload (`ConcordClientOptions.uploader`): the library encrypts attachments and community images, and the app
+ * stores their ciphertext.
  *
  * @module
  */
-export type { ConcordUploader, ConcordUploadOptions, ConcordUploadProgress } from "../../media/uploader.ts";
+export type {
+  ConcordUploader,
+  ConcordUploadOptions,
+  ConcordUploadProgress,
+  ConcordUploadResult,
+} from "../../media/uploader.ts";
 export type { ConcordUploadTargets, ConcordUploadTargetSource } from "../../../helpers/media-servers.ts";
 export type { ConcordMediaPartition, ConcordMediaStore, ConcordMediaStoreFactory } from "./store.ts";
 export { createMemoryMediaStoreFactory } from "./memory.ts";

@@ -132,7 +132,7 @@ export interface ConcordClientOptions extends ConcordPinUpkeepOptions {
   /** Persistence for the membership/key material mirror + sync cursors. Defaults to `KeyValue.defaultStorage()`,
    *  which keeps community keys in plaintext `localStorage` in a browser; pass an encrypting store to protect them. */
   storage?: ConcordStorage;
-  /** Media uploader, passed through to every community. */
+  /** Stores the ciphertext of attachments and community images the library encrypted; passed to every community. */
   uploader?: ConcordUploader;
   /** App-owned ciphertext cache scoped to this signed-in account; defaults to bounded memory. Never closed by the client. */
   mediaFactory?: ConcordMediaStoreFactory;

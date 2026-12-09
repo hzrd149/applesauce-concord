@@ -9,7 +9,7 @@ import { ensureKTag } from "applesauce-core/helpers/factory";
 import { includeEmojis } from "applesauce-core/operations/content";
 
 import { assertSubject } from "../../helpers/caps.ts";
-import type { AttachmentEncryption, MediaAttachment } from "../../helpers/imeta.ts";
+import type { MediaAttachment } from "../../helpers/imeta.ts";
 import { canActOn, communityChannelPermissions, resolveStanding, vacVerifier } from "../../helpers/permissions.ts";
 import { EditFactory } from "../../factories/edit.ts";
 import {
@@ -20,7 +20,7 @@ import {
   type MediaEncryption,
 } from "../../operations/channel.ts";
 import { type CommunityState, PERM, type Role, type Rumor } from "../../types.ts";
-import type { ConcordUploader, ConcordUploadProgress } from "../media/uploader.ts";
+import { type ConcordUploader, type ConcordUploadProgress, uploadEncrypted } from "../media/uploader.ts";
 import {
   chooseUploadTargets,
   type ConcordUploadTargets,
@@ -278,9 +278,10 @@ export class CommunityMessaging {
     return await this.publishUploaded(channelId, rumor, initial, operation, attachments.length > 0);
   }
 
-  /** Encrypt and upload `files` through the uploader to the community's upload targets, in order, reporting progress
-   *  across the whole send. Resolves to the text with each attachment URL appended on its own line, the attachments
-   *  for NIP-92 `imeta` tags, and the client-encryption fields to decorate them with. */
+  /** Encrypt each of `files` under a fresh key and hand only its ciphertext to the uploader for the community's
+   *  upload targets, in order, reporting progress across the whole send. Resolves to the text with each attachment
+   *  URL appended on its own line, the attachments for NIP-92 `imeta` tags, and the client-encryption fields to
+   *  decorate them with. */
   private async uploadAttachments(
     files: readonly Blob[] | undefined,
     text: string,
@@ -297,29 +298,20 @@ export class CommunityMessaging {
       this.host.uploadTargets?.(operation.signal) ??
         chooseUploadTargets(getCommunityMediaServers(this.host.authority.current.state.metadata), []),
     );
+    const encryption: MediaEncryption[] = [];
     for (let i = 0; i < files.length; i++) {
-      let phase: ConcordUploadProgress["phase"] | undefined;
-      // Each phase is reported once per file, even when the uploader repeats the one the library announced.
-      const emit = (next: ConcordUploadProgress["phase"]) => {
-        if (next === phase) return;
-        phase = next;
-        options.onUploadProgress?.({ total: files.length, done: i, phase });
-      };
-      emit("encrypting");
       operation.check();
-      const attachment = await operation.wait(
-        uploader.upload(files[i], initial.material.community_id, { targets, onProgress: emit }),
-      );
-      if (!attachment.url) throw new Error("uploader did not return a url");
+      const attachment = await operation.wait(uploadEncrypted(uploader, files[i], {
+        communityId: initial.material.community_id,
+        targets,
+        signal: operation.signal,
+        onPhase: (phase) => options.onUploadProgress?.({ total: files.length, done: i, phase }),
+      }));
       attachments.push(attachment);
-      options.onUploadProgress?.({ total: files.length, done: i + 1, phase: phase ?? "uploading" });
+      encryption.push({ url: attachment.url, ...attachment.encryption });
+      options.onUploadProgress?.({ total: files.length, done: i + 1, phase: "uploading" });
       content = content ? `${content}\n${attachment.url}` : attachment.url;
     }
-    const encryption = attachments
-      .filter(
-        (a): a is MediaAttachment & { url: string; encryption: AttachmentEncryption } => !!a.url && !!a.encryption,
-      )
-      .map((a) => ({ url: a.url, ...a.encryption }));
     return { content, attachments, encryption };
   }
 

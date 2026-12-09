@@ -1,10 +1,8 @@
 import { expect } from "@std/expect";
-import { decryptMedia, normalizeMediaAttachment } from "@applesauce/concord/helpers";
 import type { EventTemplate } from "applesauce-core/helpers/event";
 import { Media } from "@applesauce/concord/client";
-import type { ConcordUploadTargets } from "@applesauce/concord/client";
+import type { ConcordUploadOptions, ConcordUploadTargets } from "@applesauce/concord/client";
 import { BlossomUploadRefusedError, createUploadBlob, type UploadBlob, uploadToServers } from "../blossom.ts";
-import { encryptMedia } from "../encrypt.ts";
 import { extensionFor, mimeFor } from "../mime.ts";
 import { publicMediaTransport } from "../transport.ts";
 import { parseHosts } from "../../config.ts";
@@ -26,13 +24,27 @@ async function sha256Hex(bytes: BufferSource): Promise<string> {
     .map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+/** A ciphertext blob as the library hands it over, with the options the library passes beside it. */
+async function ciphertext(
+  uploadTargets: ConcordUploadTargets,
+  signal?: AbortSignal,
+): Promise<{ blob: Blob; bytes: Uint8Array; options: ConcordUploadOptions }> {
+  const bytes = crypto.getRandomValues(new Uint8Array(48));
+  const blob = new Blob([bytes], { type: "application/octet-stream" });
+  return {
+    blob,
+    bytes,
+    options: { sha256: await sha256Hex(bytes), communityId: "c".repeat(64), targets: uploadTargets, signal },
+  };
+}
+
 /** An SDK upload stand-in: each server either stores the blob or throws. */
 function servers(behavior: Record<string, "ok" | "fail" | "wrong-hash">) {
-  const calls: { server: string; auth: unknown; type: string }[] = [];
-  const upload = (async (server: string | URL, blob: Blob, options?: { auth?: unknown }) => {
+  const calls: { server: string; auth: unknown; type: string; bytes: Uint8Array; signal?: AbortSignal }[] = [];
+  const upload = (async (server: string | URL, blob: Blob, options?: { auth?: unknown; signal?: AbortSignal }) => {
     const origin = new URL(server).origin;
-    calls.push({ server: origin, auth: options?.auth, type: blob.type });
     const bytes = new Uint8Array(await blob.arrayBuffer());
+    calls.push({ server: origin, auth: options?.auth, type: blob.type, bytes, signal: options?.signal });
     if (behavior[origin] === "fail") throw new Error("HTTP 500");
     const sha256 = behavior[origin] === "wrong-hash" ? "0".repeat(64) : await sha256Hex(bytes);
     return { url: `${origin}/${sha256}`, sha256, size: bytes.byteLength, uploaded: 0 };
@@ -40,40 +52,20 @@ function servers(behavior: Record<string, "ok" | "fail" | "wrong-hash">) {
   return { calls, upload };
 }
 
-Deno.test("encryptMedia output decrypts with the library's decryptMedia", async () => {
-  const plaintext = new TextEncoder().encode("hello attachment");
-  const encrypted = await encryptMedia(plaintext);
-  expect(encrypted.ciphertext).not.toEqual(plaintext);
-  const decrypted = await decryptMedia(
-    encrypted.ciphertext,
-    normalizeMediaAttachment({
-      url: "https://blossom.example/x",
-      type: "text/plain",
-      sha256: encrypted.sha256,
-      originalSha256: encrypted.originalSha256,
-      encryption: encrypted.encryption,
-    }),
-  );
-  expect(new TextDecoder().decode(decrypted)).toBe("hello attachment");
-});
-
-Deno.test("the uploader stores only ciphertext and returns an encrypted attachment", async () => {
+Deno.test("the uploader stores the library's ciphertext unchanged and returns only its url", async () => {
   const { calls, upload } = servers({ "https://a.example": "ok" });
   const uploader = createBlossomUploader({ sign, upload });
-  const phases: string[] = [];
-  const file = new File([new TextEncoder().encode("secret text")], "note.txt", { type: "text/plain" });
-  const attachment = await uploader.upload(file, "c".repeat(64), {
-    targets: targets(["https://a.example/"]),
-    onProgress: (phase) => phases.push(phase),
-  });
-  expect(phases).toEqual(["encrypting", "uploading"]);
+  const signal = new AbortController().signal;
+  const { blob, bytes, options } = await ciphertext(targets(["https://a.example/"]), signal);
+  const result = await uploader.upload(blob, options);
+  expect(result).toEqual({ url: `https://a.example/${options.sha256}` });
   expect(calls).toHaveLength(1);
+  expect(calls[0].bytes).toEqual(bytes);
   expect(calls[0].type).toBe("application/octet-stream");
-  expect((calls[0].auth as { kind: number }).kind).toBe(24242);
-  expect(attachment.type).toBe("text/plain");
-  expect(attachment.encryption?.algorithm).toBe("aes-gcm");
-  expect(attachment.url).toBe(`https://a.example/${attachment.sha256}`);
-  expect(attachment.originalSha256).toBe(await sha256Hex(new TextEncoder().encode("secret text")));
+  expect(calls[0].signal).toBe(signal);
+  const auth = calls[0].auth as { kind: number; tags: string[][] };
+  expect(auth.kind).toBe(24242);
+  expect(auth.tags).toContainEqual(["x", options.sha256]);
 });
 
 Deno.test("the uploader falls back past failing servers and servers that store a different hash", async () => {
@@ -83,31 +75,32 @@ Deno.test("the uploader falls back past failing servers and servers that store a
     "https://c.example": "ok",
   });
   const uploader = createBlossomUploader({ sign, upload });
-  const attachment = await uploader.upload(new File(["x"], "x.bin"), "c".repeat(64), {
-    targets: targets(["https://a.example/", "https://b.example/", "https://c.example/"]),
-  });
+  const { blob, options } = await ciphertext(
+    targets(["https://a.example/", "https://b.example/", "https://c.example/"]),
+  );
+  const result = await uploader.upload(blob, options);
   expect(calls.map((c) => c.server)).toEqual(["https://a.example", "https://b.example", "https://c.example"]);
-  expect(attachment.url?.startsWith("https://c.example/")).toBe(true);
+  expect(result.url).toBe(`https://c.example/${options.sha256}`);
 });
 
 Deno.test("the uploader reports every server's failure, and a missing server list", async () => {
   const { upload } = servers({ "https://a.example": "fail" });
   const uploader = createBlossomUploader({ sign, upload });
-  await expect(uploader.upload(new File(["x"], "x"), "c", { targets: targets(["https://a.example/"]) })).rejects
-    .toThrow("https://a.example: HTTP 500");
-  await expect(uploader.upload(new File(["x"], "x"), "c", { targets: targets([]) })).rejects
-    .toBeInstanceOf(NoBlossomServersError);
+  const failing = await ciphertext(targets(["https://a.example/"]));
+  await expect(uploader.upload(failing.blob, failing.options)).rejects.toThrow("https://a.example: HTTP 500");
+  const none = await ciphertext(targets([]));
+  await expect(uploader.upload(none.blob, none.options)).rejects.toBeInstanceOf(NoBlossomServersError);
 });
 
 Deno.test("the uploader never falls back from refusing community servers to the identity's own", async () => {
   const { calls, upload } = servers({ "https://community.example": "fail", "https://mine.example": "ok" });
   const uploader = createBlossomUploader({ sign, upload });
-  const community: ConcordUploadTargets = {
+  const { blob, options } = await ciphertext({
     servers: ["https://community.example/"],
     source: "community",
     fallback: ["https://mine.example/"],
-  };
-  await expect(uploader.upload(new File(["x"], "x"), "c", { targets: community })).rejects.toThrow("HTTP 500");
+  });
+  await expect(uploader.upload(blob, options)).rejects.toThrow("HTTP 500");
   expect(calls.map((c) => c.server)).toEqual(["https://community.example"]);
 });
 

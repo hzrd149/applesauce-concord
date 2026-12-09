@@ -274,7 +274,7 @@ export interface ConcordCommunityOptions extends ConcordPinUpkeepOptions {
   /** Wrap-level store for kind-1059 dedup + the NIP-77 negentropy local store.
    *  Defaults to a fresh {@link EventStore}. */
   eventStore?: EventStore;
-  /** Media uploader (encrypt + upload). Required to send files or set images. */
+  /** Stores ciphertext the library encrypted. Required to send files or set images. */
   uploader?: ConcordUploader;
   /** App-owned ciphertext cache; defaults to bounded in-memory storage. Never closed by this engine. */
   mediaFactory?: ConcordMediaStoreFactory;
@@ -428,7 +428,7 @@ export class ConcordCommunity {
   private uploadTargetsStream?: Observable<ConcordUploadTargets>;
   /**
    * The targets one upload should use now — what the library passes its uploader as `options.targets`, for apps that
-   * call their uploader directly. Resolves at once when the community sets servers or the user's list is already
+   * show or preflight them. Resolves at once when the community sets servers or the user's list is already
    * loaded; otherwise waits briefly for the list, then resolves with what is known, possibly `source: "none"`. Each
    * call also asks relays for the user's newest list, so a list published elsewhere reaches the next upload. Rejects
    * with an error named `ConcordMediaRefused` when the network policy refuses every community server, which also

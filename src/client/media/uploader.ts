@@ -1,6 +1,7 @@
-// Media upload seam: the app supplies encryption + Blossom (or other) upload.
+// Media upload seam: the library encrypts every file; the app-supplied uploader only stores ciphertext.
 
-import type { MediaAttachment } from "../../helpers/imeta.ts";
+import { encryptMedia } from "../../helpers/media.ts";
+import type { AttachmentEncryption, MediaAttachment } from "../../helpers/imeta.ts";
 import type { ConcordUploadTargets } from "../../helpers/media-servers.ts";
 
 /** Progress for a batch of attachments sent with a chat message. */
@@ -9,33 +10,102 @@ export interface ConcordUploadProgress {
   total: number;
   /** Files fully uploaded so far, so the file being worked on is `done + 1`. */
   done: number;
-  /** Which half of the current file's trip is in progress. */
+  /** Which half of the current file's trip is in progress: the library's encryption, then the uploader's storage. */
   phase: "encrypting" | "uploading";
 }
 
-/** Per-file options for one {@link ConcordUploader.upload} call. */
+/** What the library tells the uploader about one ciphertext blob. */
 export interface ConcordUploadOptions {
-  /** Where this upload should go, set on every upload the library starts (attachments, community images): the
-   *  community's media servers, else the user's kind 10063 list. Try {@link ConcordUploadTargets.servers} in order.
-   *  When every community server refuses, fail so the user can retry; do not use `fallback` for community targets.
-   *  With `source: "none"`, app defaults are the app's call. A direct caller gets the same value from
-   *  `community.resolveUploadTargets()`. */
+  /** Lowercase hex SHA-256 of the ciphertext blob, for Blossom authorizations and checks. */
+  sha256: string;
+  /** The community the upload is for, so an app can pick credentials per community. */
+  communityId: string;
+  /** Where this upload should go: the community's media servers, else the user's kind 10063 list. Try
+   *  {@link ConcordUploadTargets.servers} in order. When every community server refuses, fail so the user can retry;
+   *  do not use `fallback` for community targets. With `source: "none"`, app defaults are the app's call. */
   targets: ConcordUploadTargets;
-  /** Called as the file changes phase, so a UI can tell local encryption apart
-   *  from the network leg of the same file rather than showing one opaque wait. */
-  onProgress?: (phase: ConcordUploadProgress["phase"]) => void;
+  /** Aborted when the write is cancelled. */
+  signal?: AbortSignal;
+}
+
+/** Where the uploader stored the ciphertext. */
+export interface ConcordUploadResult {
+  /** The blob's http(s) URL. A URL whose path ends in a 64-hex SHA-256 (Blossom) must name the ciphertext's hash. */
+  url: string;
 }
 
 /**
- * Encrypts and uploads chat/community media to the servers the library resolved in
- * {@link ConcordUploadOptions.targets}, returning the NIP-92 attachment
- * (url + per-file `encryption` + `originalSha256`) that rides in the message's
- * imeta tag / a community `BlobPointer`. Injected so the core client carries no
- * Blossom dependency; the app supplies a Blossom-backed implementation.
+ * Stores encrypted chat and community media on the servers the library resolved in
+ * {@link ConcordUploadOptions.targets}. The library encrypts every file with a fresh key before calling it and builds
+ * the attachment itself, so the uploader never sees plaintext or keys and cannot choose them. Injected so the core
+ * client carries no Blossom dependency.
  */
 export interface ConcordUploader {
-  /** Encrypts and uploads one file for `communityId`, resolving the attachment
-   *  descriptor the caller embeds. Implementations must not upload plaintext:
-   *  the returned `encryption` material is what makes the blob readable. */
-  upload(file: Blob, communityId: string, options: ConcordUploadOptions): Promise<MediaAttachment>;
+  /** Stores one ciphertext blob (`application/octet-stream`) and resolves where it lives. Any field other than
+   *  `url` in the result is ignored. */
+  upload(blob: Blob, options: ConcordUploadOptions): Promise<ConcordUploadResult>;
+}
+
+/** An attachment the library encrypted and uploaded: every field below was set by the library. */
+export type ConcordUploadedAttachment = MediaAttachment & {
+  url: string;
+  sha256: string;
+  originalSha256: string;
+  size: number;
+  encryption: AttachmentEncryption;
+};
+
+const BLOSSOM_PATH = /(?:^|\/)([0-9a-f]{64})(?:\.[a-z0-9]+)?$/i;
+
+/** Check an uploader's answer: an http(s) URL that, when its path names a SHA-256 as Blossom's does, names `sha256`. */
+function storedUrl(result: unknown, sha256: string): string {
+  const url = (result as Partial<ConcordUploadResult> | undefined)?.url;
+  if (typeof url !== "string") throw new Error("uploader did not return a url");
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("uploader returned an invalid url");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("uploader returned a non-http url");
+  const named = BLOSSOM_PATH.exec(parsed.pathname)?.[1];
+  if (named !== undefined && named.toLowerCase() !== sha256) {
+    throw new Error("uploader stored a blob whose url names a different hash");
+  }
+  return url;
+}
+
+/**
+ * Encrypt `file` under a fresh key, hand only the ciphertext to `uploader`, and build the attachment from the
+ * library's own encryption result and the uploader's checked URL.
+ */
+export async function uploadEncrypted(
+  uploader: ConcordUploader,
+  file: Blob,
+  options: {
+    communityId: string;
+    targets: ConcordUploadTargets;
+    signal?: AbortSignal;
+    onPhase?: (phase: ConcordUploadProgress["phase"]) => void;
+  },
+): Promise<ConcordUploadedAttachment> {
+  options.onPhase?.("encrypting");
+  const encrypted = await encryptMedia(file);
+  options.signal?.throwIfAborted();
+  options.onPhase?.("uploading");
+  const blob = new Blob([encrypted.ciphertext], { type: "application/octet-stream" });
+  const result = await uploader.upload(blob, {
+    sha256: encrypted.sha256,
+    communityId: options.communityId,
+    targets: options.targets,
+    signal: options.signal,
+  });
+  return {
+    url: storedUrl(result, encrypted.sha256),
+    type: file.type || "application/octet-stream",
+    sha256: encrypted.sha256,
+    originalSha256: encrypted.originalSha256,
+    size: encrypted.ciphertext.byteLength,
+    encryption: { ...encrypted.encryption },
+  };
 }

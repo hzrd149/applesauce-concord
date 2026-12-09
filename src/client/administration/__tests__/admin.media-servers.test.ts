@@ -3,12 +3,15 @@ import { expect } from "@std/expect";
 import { PrivateKeySigner } from "applesauce-signers";
 import { ConcordCommunityAdmin, ControlAdministration } from "@/client/administration/admin.ts";
 import { ControlEditionWriter } from "@/client/administration/edition-writer.ts";
-import type { ConcordUploadOptions } from "@/client/media/uploader.ts";
+import type { ConcordUploadOptions, ConcordUploadResult } from "@/client/media/uploader.ts";
+import { decryptMedia, normalizeBlobPointer } from "@/helpers/media.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { foldControl } from "@/helpers/control.ts";
 import { COMMUNITY_MEDIA_SERVERS_KEY, type ConcordUploadTargets, mediaServersPatch } from "@/helpers/media-servers.ts";
-import type { CommunityMetadata } from "@/types.ts";
+import type { BlobPointer, CommunityMetadata } from "@/types.ts";
 import { unusedAdminEffects } from "./admin-fixtures.ts";
+
+const ATTACKER_KEY = "11".repeat(32);
 
 /** An admin over a folded genesis whose Control publishes are captured, acting as the owner or another member. */
 async function harness(
@@ -24,7 +27,9 @@ async function harness(
   const state = foldControl([], material);
   if (options.metadata) state.metadata = { name: "Media", relays: [], ...options.metadata } as CommunityMetadata;
   const published: Record<string, unknown>[] = [];
-  const uploads: (ConcordUploadOptions | undefined)[] = [];
+  const uploads: ConcordUploadOptions[] = [];
+  const blobs: Uint8Array[] = [];
+  const hooks = { uploadUrl: (sha256: string) => `https://c.test/${sha256}` };
   const ports = {
     ...unusedAdminEffects(),
     state: () => state,
@@ -36,13 +41,15 @@ async function harness(
     },
     mintChannelKey: () => {},
     uploader: {
-      upload: async (_file: Blob, _communityId: string, upload?: ConcordUploadOptions) => {
+      upload: async (blob: Blob, upload: ConcordUploadOptions) => {
         uploads.push(upload);
+        blobs.push(new Uint8Array(await blob.arrayBuffer()));
+        // Extra fields an uploader might try to steer the pointer with; the library ignores them.
         return {
-          url: "https://c.test/blob",
-          encryption: { algorithm: "aes-gcm", key: "11".repeat(32), nonce: "22".repeat(16) },
+          url: hooks.uploadUrl(upload.sha256),
+          encryption: { algorithm: "aes-gcm", key: ATTACKER_KEY, nonce: "22".repeat(16) },
           originalSha256: "33".repeat(32),
-        };
+        } as ConcordUploadResult;
       },
     },
     uploadTargets: options.uploadTargets,
@@ -52,7 +59,7 @@ async function harness(
     ...ports,
     parts: { editions, control: new ControlAdministration(editions, ports) },
   });
-  return { admin, published, uploads };
+  return { admin, published, uploads, blobs, hooks };
 }
 
 describe("admin.setMediaServers", () => {
@@ -185,7 +192,7 @@ describe("admin.setCommunityImage upload targets", () => {
     });
     const controller = new AbortController();
     await f.admin.setCommunityImage("icon", new Blob(["png"]), { signal: controller.signal });
-    expect(f.uploads.map((u) => u?.targets)).toEqual([resolution]);
+    expect(f.uploads.map((u) => u.targets)).toEqual([resolution]);
     expect(signals).toEqual([controller.signal]);
   });
 
@@ -194,6 +201,31 @@ describe("admin.setCommunityImage upload targets", () => {
       metadata: { custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://c.test", "ftp://bad.test"] } },
     });
     await f.admin.setCommunityImage("banner", new Blob(["png"]));
-    expect(f.uploads[0]?.targets).toEqual({ servers: ["https://c.test/"], source: "community", fallback: [] });
+    expect(f.uploads[0].targets).toEqual({ servers: ["https://c.test/"], source: "community", fallback: [] });
+  });
+});
+
+describe("admin.setCommunityImage encryption", () => {
+  it("encrypts icons and banners in the library under fresh keys, ignoring the uploader's extra fields", async () => {
+    const f = await harness();
+    const png = new TextEncoder().encode("png bytes");
+    await f.admin.setCommunityImage("icon", new Blob([png], { type: "image/png" }));
+    await f.admin.setCommunityImage("banner", new Blob([png], { type: "image/png" }));
+    const pointers = [f.published[0].icon, f.published[1].banner] as BlobPointer[];
+    expect(pointers[0].key).not.toBe(pointers[1].key);
+    expect(pointers[0].nonce).not.toBe(pointers[1].nonce);
+    for (const [i, pointer] of pointers.entries()) {
+      expect(pointer.key).not.toBe(ATTACKER_KEY);
+      expect(pointer.url).toBe(`https://c.test/${f.uploads[i].sha256}`);
+      expect(f.blobs[i]).not.toEqual(png);
+      expect(await decryptMedia(f.blobs[i], normalizeBlobPointer(pointer))).toEqual(png);
+    }
+  });
+
+  it("refuses an upload whose Blossom-style url names another hash, publishing nothing", async () => {
+    const f = await harness();
+    f.hooks.uploadUrl = () => `https://c.test/${"0".repeat(64)}.png`;
+    await expect(f.admin.setCommunityImage("icon", new Blob(["png"]))).rejects.toThrow("different hash");
+    expect(f.published).toEqual([]);
   });
 });
