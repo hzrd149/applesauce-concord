@@ -486,9 +486,10 @@ summary has separate counts for messages, mentions and replies in threads you pa
 **99+**. Coverage describes the local query: a partial result can grow and an unavailable result has no usable count
 yet. Relay history can still arrive after a local read finishes.
 
-Open `channel.unreadMessages$` for an unread list or `community.unreadMentions$` for the Mentions inbox. Both are shared
-streams of visible messages, newest first, with no caller-supplied limit. The first local result includes existing
-unread messages. Opening a list leaves every message unread.
+Call `channel.unreadMessages$()` for the newest 100 visible unread messages or `community.unreadMentions$()` for the
+newest 100 mentions across accessible channels. Pass `{ limit: 20 }`, for example, to show a shorter list. Subscriptions
+with the same limit share work. Opening a list acknowledges nothing; use `unread$` for badge counts even when the list
+shows fewer rows.
 
 When a user reads a page, pass its boundary back. A message arriving during the read stays unread, including one with
 the same timestamp. A sidebar can acknowledge the community snapshot it displayed in one operation.

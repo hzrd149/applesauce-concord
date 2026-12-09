@@ -4,6 +4,9 @@
 
 ### Breaking Changes
 
+- Call `channel.unreadMessages$()` and `community.unreadMentions$()` instead of subscribing to the properties directly;
+  each returns the newest 100 unread rows by default and accepts `{ limit }` independently of badge counts.
+
 - The custom envelope storage seam is removed: `Envelopes.createEnvelopeDatabase`, `Backend`, `Transaction`,
   `envelopeTableSchema`, `compareKey` and `ENVELOPE_SCHEMA_VERSION` are gone, so use the built-in memory, IndexedDB or
   SQLite envelope databases.

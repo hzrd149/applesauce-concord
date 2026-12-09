@@ -296,22 +296,30 @@ export class EnvelopeChannelTimeline {
     state: ChannelReadState,
     view: UnreadView,
     context: (author: string) => AttentionContext,
+    limit?: number,
   ): Observable<UnreadResult> {
     return this.observe(
       emptyUnread(state, "unavailable"),
       (ctx) =>
-        scanUnread(state, view, context, async (filters, options) => {
-          const page = await this.window(
-            ctx,
-            filters,
-            options,
-            view === "summary" ? "summary" : "messages",
-            false,
-            options.since === undefined ? undefined : state,
-          );
-          ctx.messages.clear();
-          return { ...page, rows: page.rows.map((row) => this.projectMessage(ctx, row)) };
-        }, ctx.current),
+        scanUnread(
+          state,
+          view,
+          context,
+          async (filters, options) => {
+            const page = await this.window(
+              ctx,
+              filters,
+              options,
+              view === "summary" ? "summary" : "messages",
+              false,
+              options.since === undefined ? undefined : state,
+            );
+            ctx.messages.clear();
+            return { ...page, rows: page.rows.map((row) => this.projectMessage(ctx, row)) };
+          },
+          ctx.current,
+          limit,
+        ),
     );
   }
 

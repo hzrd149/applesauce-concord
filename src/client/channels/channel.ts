@@ -1,4 +1,4 @@
-import { observeUnreadMessages } from "./unread-messages.ts";
+import { type UnreadList, unreadList } from "./unread-messages.ts";
 import { type ChannelUnread, emptyUnread, type UnreadView } from "./unread.ts";
 import type { ReadStore } from "../storage/key-value/read-state.ts";
 import { observedBoundary, type ObservedReadBoundary, openBoundary, sealBoundary } from "./read-boundary.ts";
@@ -123,10 +123,10 @@ export class ConcordChannel {
   readonly media: ConcordChannelMedia;
   /** Capped local counts and their observed read boundary. */
   readonly unread$: Observable<ChannelUnread>;
-  /** All visible unread channel messages and forum roots, newest first. */
-  readonly unreadMessages$: Observable<readonly ConcordChannelMessage[]>;
+  /** Newest visible unread channel messages and forum roots, up to the requested limit (default 100). */
+  readonly unreadMessages$: UnreadList;
   /** @internal Per-channel contribution to the community Mentions inbox. */
-  readonly unreadMentions$: Observable<readonly ConcordChannelMessage[]>;
+  readonly unreadMentions$: UnreadList;
   /** Current metadata and local key accessibility; undefined when the channel is no longer listed. */
   readonly metadata$: Observable<ChannelView | undefined>;
   /** Whether current metadata and locally held keys allow reading new traffic. */
@@ -161,13 +161,13 @@ export class ConcordChannel {
     const scope = { account: context.pubkey, community: context.communityId, channel: id, ids: new Set<string>() };
     const unavailable = emptyUnread(scope, "unavailable");
     const state$ = defer(() => context.readStore.observe(id)).pipe(shareReplay({ bufferSize: 1, refCount: true }));
-    const observe = (view: UnreadView) =>
+    const observe = (view: UnreadView, limit?: number) =>
       this.accessible$.pipe(
         switchMap((accessible) =>
           accessible
             ? combineLatest([state$, context.state$]).pipe(
               switchMap(([state]) =>
-                state ? context.projection(id).unread$(state, view, context.attention) : of(unavailable)
+                state ? context.projection(id).unread$(state, view, context.attention, limit) : of(unavailable)
               ),
               catchError(() => of(unavailable)),
             )
@@ -179,15 +179,15 @@ export class ConcordChannel {
       );
     this.unread$ = observe("summary").pipe(map((result) => result.summary));
     const rows = (view: UnreadView) =>
-      observeUnreadMessages(
-        observe(view).pipe(
+      unreadList((limit) =>
+        observe(view, limit).pipe(
           map((result) =>
             result.summary.messages.coverage === "unavailable" ? undefined : result.rows.map((message) => {
               const collapsed = context.collapseReason(id, message.rumor, message.edit);
               return collapsed ? { ...message, collapsed } : message;
             })
           ),
-        ),
+        )
       );
     this.unreadMessages$ = rows("messages");
     this.unreadMentions$ = rows("mentions");

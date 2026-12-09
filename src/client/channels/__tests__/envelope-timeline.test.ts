@@ -30,6 +30,7 @@ import {
   EnvelopeChannelTimeline,
 } from "@/client/channels/envelope-timeline.ts";
 import type { ConcordChannelMessage } from "@/client/channels/messages.ts";
+import { openBoundary } from "@/client/channels/read-boundary.ts";
 
 const channel = "a".repeat(64);
 const other = "b".repeat(64);
@@ -1191,7 +1192,7 @@ it("seeds thirteen local channel badges from the join baseline without reading o
   }
 });
 
-it("continues local unread lists and mention counts past the 99+ badge cap", async () => {
+it("limits unread lists independently of the 99+ badge and scans far enough for sparse mentions", async () => {
   using _time = new FakeTime(now);
   const f = await fixture();
   try {
@@ -1210,15 +1211,22 @@ it("continues local unread lists and mention counts past the 99+ badge cap", asy
       authorPermissions: 0n,
       authorBanned: false,
     });
-    const read = (view: "summary" | "messages" | "mentions") =>
+    const read = (view: "summary" | "messages" | "mentions", limit?: number) =>
       firstValueFrom(
-        f.projection.unread$(state, view, context).pipe(filter((v) => v.summary.messages.coverage === "ready")),
+        f.projection.unread$(state, view, context, limit).pipe(filter((v) => v.summary.messages.coverage === "ready")),
       );
     const summary = await read("summary");
     expect(summary.summary.messages).toEqual({ count: 100, capped: true, coverage: "ready" });
+    expect(openBoundary(summary.summary.readBoundary).ids.size).toBe(151);
     expect(summary.summary.mentions.count).toBe(1);
     expect((await read("mentions")).rows.map((row) => row.rumor.id)).toEqual([rows[0].rumorId]);
-    expect((await read("messages")).rows.length).toBe(151);
+    const ids = rows.map((r) => r.rumorId).reverse();
+    for (const limit of [undefined, 1, 140]) {
+      const before = f.db.rumorReads.length;
+      const list = await read("messages", limit);
+      expect(list.rows.map((r) => r.rumor.id)).toEqual(ids.slice(0, limit ?? 100));
+      if (limit === 1) expect(f.db.rumorReads.slice(before).reduce((n, r) => n + r.returned, 0)).toBeLessThan(151);
+    }
   } finally {
     await f.dispose();
   }

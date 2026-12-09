@@ -81,6 +81,7 @@ export async function scanUnread(
   context: (author: string) => AttentionContext,
   read: ReadPage,
   current: () => boolean,
+  limit = 100,
 ): Promise<UnreadResult> {
   const result = emptyUnread(state, "ready");
   const ids = new Set<string>();
@@ -113,9 +114,10 @@ export async function scanUnread(
     }
     return undefined;
   };
+  let pageSize = view === "summary" ? 128 : Math.min(limit, 128);
   while (current()) {
     const page = await read([{ kinds: view === "messages" ? [9, 11] : [9, 11, 1111] }], {
-      limit: 128,
+      limit: pageSize,
       before,
       since: Math.floor(state.joinedMs / 1000),
     });
@@ -157,8 +159,12 @@ export async function scanUnread(
       }
       if (mentioned) mentions++;
       if (thread) threads++;
-      if (top || mentioned || thread) ids.add(r.id);
-      if (view === "messages" && top || view === "mentions" && mentioned) result.rows.push(row);
+      if (view === "summary" && (top || mentioned || thread)) ids.add(r.id);
+      if (view === "messages" && top || view === "mentions" && mentioned) {
+        ids.add(r.id);
+        result.rows.push(row);
+        if (result.rows.length === limit) return result;
+      }
     }
     if (page.complete) break;
     if (!page.next || before && (page.next.ms > before.ms || page.next.ms === before.ms && page.next.id <= before.id)) {
@@ -166,6 +172,9 @@ export async function scanUnread(
       break;
     }
     before = page.next;
+    // A small inbox may still need several pages when mentions are sparse.
+    if (view === "mentions") pageSize = Math.min(128, pageSize * 2);
+    if (view === "messages") pageSize = Math.min(128, limit - result.rows.length);
   }
   result.summary = {
     messages: count(messages, coverage),

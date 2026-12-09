@@ -813,7 +813,34 @@ describe("community-owned channel objects", () => {
   });
 });
 
-it("exposes unread badges, complete lists, mentions and explicit observed marks on public handles", async () => {
+it("limits the community mentions inbox across channels without limiting acknowledgements", async () => {
+  const f = await setup(undefined, 0);
+  try {
+    const channel = f.community.getChannel(A)!;
+    const mention = "nostr:" + npubEncode(f.community.pubkey);
+    await f.put(A, rumor(A, mention, 99));
+    const a = await f.put(A, rumor(A, mention, 100));
+    const b = await f.put(B, rumor(B, mention, 100));
+    const expected = [a.rumor.id, b.rumor.id].sort();
+    await firstValueFrom(
+      f.community.unreadMentions$({ limit: 2 }).pipe(
+        filter((rows) => rows.map((r) => r.rumor.id).join() === expected.join()),
+        timeout(3000),
+      ),
+    );
+    const rows = await firstValueFrom(channel.unreadMessages$({ limit: 1 }));
+    expect(rows.map((r) => r.rumor.id)).toEqual([a.rumor.id]);
+    const summary = await firstValueFrom(
+      f.community.unread$.pipe(filter((s) => s.mentions.count === 3), timeout(3000)),
+    );
+    await f.community.markAllRead(summary);
+    expect(await firstValueFrom(f.community.unreadMentions$())).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+it("exposes unread badges, bounded lists, mentions and explicit observed marks on public handles", async () => {
   const f = await setup(undefined, 0);
   try {
     const channel = f.community.getChannel(A)!;
@@ -822,7 +849,7 @@ it("exposes unread badges, complete lists, mentions and explicit observed marks 
     const page = await firstValueFrom(channel.messageWindow$().pipe(filter((v) => v.rows.length === 1), timeout(3000)));
     const second = await f.put(A, rumor(A, "late at the same time", now));
     const inbox = await firstValueFrom(
-      f.community.unreadMentions$.pipe(filter((rows) => rows.length === 1), timeout(3000)),
+      f.community.unreadMentions$().pipe(filter((rows) => rows.length === 1), timeout(3000)),
     );
     expect(inbox[0].rumor.id).toBe(first.rumor.id);
     const summary = await firstValueFrom(
@@ -830,10 +857,10 @@ it("exposes unread badges, complete lists, mentions and explicit observed marks 
     );
     expect(summary.mentions.count).toBe(1);
     await channel.markRead(page.readBoundary);
-    const rows = await firstValueFrom(channel.unreadMessages$.pipe(timeout(3000)));
+    const rows = await firstValueFrom(channel.unreadMessages$().pipe(timeout(3000)));
     expect(rows.map((row) => row.rumor.id)).toEqual([second.rumor.id]);
     await f.community.markAllRead(summary);
-    expect(await firstValueFrom(channel.unreadMessages$.pipe(timeout(3000)))).toEqual([]);
+    expect(await firstValueFrom(channel.unreadMessages$().pipe(timeout(3000)))).toEqual([]);
     const root = await f.put(A, rumor(A, "my thread", now + 1), "public", f.owner);
     const reply = await f.put(
       A,
@@ -852,16 +879,16 @@ it("exposes unread badges, complete lists, mentions and explicit observed marks 
     expect(discussion.messages.count).toBe(0);
     expect(discussion.mentions.count).toBe(1);
     const addressed = await firstValueFrom(
-      f.community.unreadMentions$.pipe(filter((rows) => rows.length === 1), timeout(3000)),
+      f.community.unreadMentions$().pipe(filter((rows) => rows.length === 1), timeout(3000)),
     );
     expect(addressed[0].rumor.id).toBe(reply.rumor.id);
     const visible: (readonly ConcordChannelMessage[])[] = [];
-    const subscription = f.community.unreadMentions$.subscribe((rows) => visible.push(rows));
+    const subscription = f.community.unreadMentions$().subscribe((rows) => visible.push(rows));
     try {
       await waitFor(() => visible.at(-1)?.length === 1);
       await f.updateChannel(A, { private: true });
       await waitFor(() => visible.at(-1)?.length === 0);
-      expect(await firstValueFrom(channel.unreadMessages$)).toEqual([]);
+      expect(await firstValueFrom(channel.unreadMessages$())).toEqual([]);
     } finally {
       subscription.unsubscribe();
     }

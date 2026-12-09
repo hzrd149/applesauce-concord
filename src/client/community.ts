@@ -1,11 +1,10 @@
 // ConcordCommunity wires one community's accepted material, evidence, projections,
 // transport and effects. The scoped owners below manage their own work and lifetime.
 
-import { observeUnreadMessages } from "./channels/unread-messages.ts";
+import { newestMentions, type UnreadList, unreadList } from "./channels/unread-messages.ts";
 import { openBoundary } from "./channels/read-boundary.ts";
 import { ReadStore } from "./storage/key-value/read-state.ts";
-import { type CommunityUnread, newestFirst, totals } from "./channels/unread.ts";
-import type { ConcordChannelMessage } from "./channels/messages.ts";
+import { type CommunityUnread, totals } from "./channels/unread.ts";
 import { standingRoles } from "../helpers/control-write.ts";
 import { historicalCapabilitiesKey } from "./storage/key-value/keys.ts";
 import {
@@ -697,8 +696,8 @@ export class ConcordCommunity {
   private readonly readStore: ReadStore;
   /** Per-channel badges and local community totals. */
   readonly unread$: Observable<CommunityUnread>;
-  /** All locally unread mentions, role mentions and addressed replies across accessible channels. */
-  readonly unreadMentions$: Observable<readonly ConcordChannelMessage[]>;
+  /** Newest locally unread mentions and addressed replies across accessible channels, up to the limit (default 100). */
+  readonly unreadMentions$: UnreadList;
   /** Acknowledge exactly the messages covered by this community snapshot. */
   async markAllRead(snapshot: CommunityUnread): Promise<void> {
     await this.readStore.mark([...snapshot.channels.values()].map((channel) => openBoundary(channel.readBoundary)));
@@ -1469,18 +1468,17 @@ export class ConcordCommunity {
         takeUntil(this.disposed$),
         share({ connector: () => new ReplaySubject<CommunityUnread>(1) }),
       );
-      this.unreadMentions$ = observeUnreadMessages(
+      this.unreadMentions$ = unreadList((limit) =>
         accessible.pipe(
           switchMap((channels) =>
             channels.length
-              ? combineLatest(channels.map((c) => c.unreadMentions$.pipe(startWith(undefined)))).pipe(map((lists) => {
-                const rows = lists.flatMap((list) => list ?? []);
-                return rows.length || lists.every((list) => list !== undefined) ? rows.sort(newestFirst) : undefined;
-              }))
+              ? combineLatest(channels.map((c) => c.unreadMentions$({ limit }).pipe(startWith(undefined)))).pipe(
+                map((lists) => newestMentions(lists, limit)),
+              )
               : this.usable$.pipe(map((usable) => usable ? [] : undefined))
           ),
           takeUntil(this.disposed$),
-        ),
+        )
       );
       this.ownTeardown();
     } catch (err) {
