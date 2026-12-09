@@ -6,7 +6,27 @@ so it is also a quick way to test the library against real relays.
 
 ## Install and run
 
-Use Deno 2.9 or newer on Linux or macOS. To run the latest repository version without cloning or installing it:
+On Linux or macOS (x64 or ARM64), install a standalone `concord` from
+[GitHub Releases](https://github.com/hzrd149/applesauce-concord/releases). Pick one:
+
+```sh
+# Direct binary: verifies SHA-256 and installs into ~/.local/bin (add it to PATH).
+curl -fsSL https://github.com/hzrd149/applesauce-concord/releases/latest/download/install.sh | sh
+
+# Global npm or Bun install of the same native executable; no Deno runtime needed.
+curl -fsSL https://github.com/hzrd149/applesauce-concord/releases/latest/download/install.sh | sh -s -- npm
+curl -fsSL https://github.com/hzrd149/applesauce-concord/releases/latest/download/install.sh | sh -s -- bun
+```
+
+For a pinned installation, use `/releases/download/vX.Y.Z/install.sh` and pass `CONCORD_VERSION=vX.Y.Z` to `sh`.
+Alternatively, download `concord-<os>-<arch>` and its `.sha256` from the tag, verify the checksum, then install the
+executable as `concord` on `PATH`.
+
+Use `concord update` to reinstall the latest stable release through the original install method. Agents can preview the
+choice with `concord update --dry-run --json`; `--method deno|npm|bun|binary` selects it explicitly. After an update,
+run `concord daemon restart` for each active profile so its daemon picks up the new executable.
+
+With Deno 2.9 or newer you can also run the latest repository version without installing it:
 
 ```sh
 deno run -A --no-config --no-lock \

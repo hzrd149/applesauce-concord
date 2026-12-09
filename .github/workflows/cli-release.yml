@@ -1,0 +1,94 @@
+name: CLI binaries
+
+on:
+  pull_request:
+    paths: ["cli/**", "src/**", "deno.json", "deno.lock", ".github/workflows/cli-release.yml"]
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, os: linux, arch: x64 }
+          - { runner: ubuntu-24.04-arm, os: linux, arch: arm64 }
+          - { runner: macos-15-intel, os: darwin, arch: x64 }
+          - { runner: macos-15, os: darwin, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ASSET: concord-${{ matrix.os }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.8
+      - run: deno install --frozen
+      - name: Verify release version
+        if: github.ref_type == 'tag'
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$GITHUB_REF_NAME" = "v$(jq -r .version cli/deno.json)"
+      - run: deno task cli:compile
+      - name: Smoke test standalone command and daemon
+        run: |
+          export CONCORD_HOME="$RUNNER_TEMP/concord-smoke"
+          test ! -e "$CONCORD_HOME"
+          bin=.artifacts/concord
+          "$bin" --version
+          "$bin" update --dry-run --json | jq -e '.method == "binary" and .updated == false'
+          trap '"$bin" daemon stop' EXIT
+          "$bin" daemon start
+          "$bin" daemon status --json | jq -e .running
+      - name: Package executable and global npm/Bun tarball
+        run: |
+          mkdir -p assets package
+          cp .artifacts/concord "assets/$ASSET"
+          cp .artifacts/concord LICENSE package/
+          jq --arg os "${{ matrix.os }}" --arg arch "${{ matrix.arch }}" \
+            '{name,version,license,os:[$os],cpu:[$arch],bin:{concord:"concord"}}' cli/deno.json > package/package.json
+          tar -czf "assets/$ASSET.tgz" package
+          cd assets
+          shasum -a 256 "$ASSET" > "$ASSET.sha256"
+      - uses: oven-sh/setup-bun@v2
+      - name: Verify package manager installs
+        run: |
+          archive="$PWD/assets/$ASSET.tgz"
+          export npm_config_prefix="$RUNNER_TEMP/concord-npm" BUN_INSTALL="$RUNNER_TEMP/concord-bun"
+          export PATH="$BUN_INSTALL/bin:$PATH"
+          mkdir -p "$BUN_INSTALL/bin"
+          npm install --global "$archive"
+          "$npm_config_prefix/bin/concord" update --dry-run --json | jq -e '.method == "npm"'
+          bun add --global "$archive"
+          "$BUN_INSTALL/bin/concord" update --dry-run --json | jq -e '.method == "bun"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: assets/
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Attach binaries to the versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp cli/src/install.sh assets/install.sh
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" assets/* --verify-tag --generate-notes
+          fi

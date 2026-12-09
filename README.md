@@ -65,8 +65,8 @@ The [getting started guide](./docs/guide/getting-started.md) walks through a ful
 
 ## CLI
 
-Use `concord` to create or join communities, send messages and manage invites from a terminal or an agent. With Deno
-installed, run the published CLI directly or install it globally:
+Use `concord` to create or join communities, send messages and manage invites from a terminal or an agent. Install a
+[Linux or macOS binary from GitHub Releases](./docs/guide/cli.md#install-and-run) or use Deno:
 
 ```sh
 deno run -A jsr:@applesauce/concord-cli --help

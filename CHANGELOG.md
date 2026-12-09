@@ -44,6 +44,9 @@
 
 ### Added
 
+- The CLI provides Linux and macOS binaries on tagged GitHub Releases and `concord update` for binary, Deno, npm and Bun
+  installs.
+
 - Envelope database `envelopes()` queries accept `rumorIds` to read the wraps of up to 32 rumors in one page, grouped by
   rumor; channel windows and Control floor restoration now use it instead of one read per message.
 

@@ -26,6 +26,7 @@ import { profileCommand } from "./src/commands/profile.ts";
 import { signerCommand } from "./src/commands/signer.ts";
 import { statusCommand } from "./src/commands/status.ts";
 import { watchCommand } from "./src/commands/watch.ts";
+import { updateCommand } from "./src/commands/update.ts";
 import { cursorCommand } from "./src/commands/cursor.ts";
 import { reportError } from "./src/output.ts";
 import { VERSION } from "./src/version.ts";
@@ -61,6 +62,7 @@ const concord = new Command()
   .command("nickname", nicknameCommand)
   .command("watch", watchCommand)
   .command("cursor", cursorCommand)
+  .command("update", updateCommand)
   .command("signer", signerCommand)
   .command("config", configCommand)
   .command("daemon", daemonCommand);
