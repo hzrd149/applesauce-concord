@@ -12,7 +12,7 @@ export default defineConfig({
   },
   themeConfig: {
     nav: [
-      { text: "Guide", link: "/guide/getting-started" },
+      { text: "Get started", link: "/guide/getting-started" },
       { text: "CLI", link: "/guide/cli" },
       { text: "Reference", link: "/reference/entrypoints" },
       { text: "Agents", link: "/agents" },
@@ -20,21 +20,36 @@ export default defineConfig({
     ],
     sidebar: [
       {
-        text: "Guide",
+        text: "Library essentials",
         items: [
           { text: "Getting started", link: "/guide/getting-started" },
           { text: "Core concepts", link: "/guide/concepts" },
           { text: "The client", link: "/guide/client" },
-          { text: "Channels and messages", link: "/guide/messaging" },
-          { text: "Pins", link: "/guide/pins" },
-          { text: "Invites", link: "/guide/invites" },
-          { text: "Administration", link: "/guide/admin" },
-          { text: "Storage and media", link: "/guide/storage" },
-          { text: "Audio and video", link: "/guide/audio-video" },
-          { text: "Crypto backends", link: "/guide/crypto" },
-          { text: "Command line", link: "/guide/cli" },
         ],
       },
+      {
+        text: "Messaging",
+        items: [
+          { text: "Channels and messages", link: "/guide/messaging" },
+          { text: "Pins", link: "/guide/pins" },
+          { text: "Audio and video", link: "/guide/audio-video" },
+        ],
+      },
+      {
+        text: "Community management",
+        items: [
+          { text: "Invites", link: "/guide/invites" },
+          { text: "Administration", link: "/guide/admin" },
+        ],
+      },
+      {
+        text: "Storage and encryption",
+        items: [
+          { text: "Storage and media", link: "/guide/storage" },
+          { text: "Crypto backends", link: "/guide/crypto" },
+        ],
+      },
+      { text: "Command line", link: "/guide/cli" },
       {
         text: "Reference",
         items: [
