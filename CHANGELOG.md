@@ -4,9 +4,9 @@
 
 ### Breaking Changes
 
-- `ConcordUploader.upload` now receives the upload servers in `options.servers` (always passed by the library), and
-  `CommunityMetadata.blossom_servers` is no longer typed, so read a community's servers with `getCommunityMediaServers`
-  or `community.mediaServers$` and write them with `community.admin.setMediaServers`.
+- `CommunityMetadata.blossom_servers` is no longer typed: read a community's servers with `getCommunityMediaServers` or
+  `community.mediaServers$` (entries that are not http(s) URLs, carry credentials, or come after the first 8 valid ones
+  are ignored) and write them with `community.admin.setMediaServers` or `mediaServersPatch`.
 
 - Call `channel.unreadMessages$()` and `community.unreadMentions$()` instead of subscribing to the properties directly;
   each returns the newest 100 unread rows by default and accepts `{ limit }` independently of badge counts.
@@ -51,9 +51,10 @@
 - The CLI provides Linux and macOS binaries on tagged GitHub Releases and `concord update` for binary, Deno, npm and Bun
   installs.
 
-- Communities can set their own media servers with `community.admin.setMediaServers(urls | null)`, read them with
-  `community.mediaServers$`, and see where uploads will go with `community.uploadServers$` (community servers, else the
-  user's kind 10063 Blossom list), with matching `getCommunityMediaServers` and `resolveMediaServers` helpers.
+- Communities can set their own media servers with `community.admin.setMediaServers(urls | null)` (http and https,
+  `.onion` included) and every upload's `ConcordUploader` call now gets `options.targets`: the community's servers, else
+  the user's kind 10063 Blossom list, also available as `community.uploadTargets$` and
+  `community.resolveUploadTargets()` for apps that call their uploader directly.
 
 - Envelope database `envelopes()` queries accept `rumorIds` to read the wraps of up to 32 rumors in one page, grouped by
   rumor; channel windows and Control floor restoration now use it instead of one read per message.

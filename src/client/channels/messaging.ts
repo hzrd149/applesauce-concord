@@ -21,9 +21,9 @@ import {
 import { type CommunityState, PERM, type Role, type Rumor } from "../../types.ts";
 import type { ConcordUploader, ConcordUploadProgress } from "../media/uploader.ts";
 import {
-  type ConcordMediaServers,
+  chooseUploadTargets,
+  type ConcordUploadTargets,
   getCommunityMediaServers,
-  resolveMediaServers,
 } from "../../helpers/media-servers.ts";
 import type { PlanePublishOptions, Publisher } from "../runtime/publisher.ts";
 import { sameActionCoordinate } from "../runtime/community-runtime.ts";
@@ -83,8 +83,9 @@ interface CommunityMessagingOptions {
   readonly publisher: Pick<Publisher, "publish">;
   readonly editions: Pick<ControlEditionWriter, "pubkey" | "vacFor">;
   readonly uploader?: ConcordUploader;
-  /** Where the community's uploads go; without it, only the community's own servers are offered to the uploader. */
-  uploadServers?(): Promise<ConcordMediaServers>;
+  /** Where the community's uploads go, abandoning any wait on `signal`; without it, only the community's own servers
+   *  are offered to the uploader. */
+  uploadTargets?(signal?: AbortSignal): Promise<ConcordUploadTargets>;
 }
 
 /** Reversible deletion authority shared by dispatch and the target timeline. */
@@ -252,9 +253,9 @@ export class CommunityMessaging {
     if (files?.length) {
       const uploader = this.host.uploader;
       if (!uploader) throw new Error("no uploader configured: cannot send file attachments");
-      const servers = await operation.wait(
-        this.host.uploadServers?.() ??
-          resolveMediaServers(getCommunityMediaServers(this.host.authority.current.state.metadata), []),
+      const targets = await operation.wait(
+        this.host.uploadTargets?.(operation.signal) ??
+          chooseUploadTargets(getCommunityMediaServers(this.host.authority.current.state.metadata), []),
       );
       attachments = [];
       for (let i = 0; i < files.length; i++) {
@@ -266,7 +267,7 @@ export class CommunityMessaging {
         emit("encrypting");
         operation.check();
         const attachment = await operation.wait(
-          uploader.upload(files[i], initial.material.community_id, { servers, onProgress: emit }),
+          uploader.upload(files[i], initial.material.community_id, { targets, onProgress: emit }),
         );
         if (!attachment.url) throw new Error("uploader did not return a url");
         attachments.push(attachment);

@@ -200,8 +200,8 @@ import { PrivateWriteProofIndex } from "./storage/key-value/private-write-proofs
 import { LegacyChannelRecipients } from "./storage/key-value/legacy-channel-recipients.ts";
 import { WriterBackstopAttempts } from "./storage/key-value/writer-backstop-attempts.ts";
 import type { ConcordUploader } from "./media/uploader.ts";
-import { resolveUploadServers, uploadServers$, userMediaServers$ } from "./media/servers.ts";
-import type { ConcordMediaServers } from "../helpers/media-servers.ts";
+import { snapshotUploadTargets, uploadTargets$ } from "./media/servers.ts";
+import type { ConcordUploadTargets } from "../helpers/media-servers.ts";
 import type { ConcordMediaStoreFactory } from "./storage/media/store.ts";
 import { CommunityMediaAccess } from "./media/access.ts";
 import type { ConcordChannelMedia, ConcordCommunityMedia } from "./media/services.ts";
@@ -402,21 +402,35 @@ export class ConcordCommunity {
   get metadata$(): Observable<CommunityMetadata | undefined> {
     return this.projections.metadata$;
   }
-  /** The media servers the community configured for its uploads, normalized (https only, at most 8); empty when it
+  /** The media servers the community configured for its uploads, normalized (http(s), at most 8); empty when it
    *  sets none. Change it with `admin.setMediaServers`. */
   get mediaServers$(): Observable<string[]> {
     return this.projections.mediaServers$;
   }
-  /** Where uploads for this community go: its {@link mediaServers$}, else the user's own kind 10063 server list, with
-   *  the source and the user's remaining servers as a fallback. The same resolution reaches the app's uploader as
-   *  `options.servers`. Observing it reads the user's list through the event store's loader. */
-  get uploadServers$(): Observable<ConcordMediaServers> {
-    return this.uploadServersStream ??= uploadServers$(
-      this.mediaServers$,
-      userMediaServers$(this.eventStore, this.pubkey),
-    ).pipe(takeUntil(this.disposed$));
+  /** Where uploads for this community go, live: its {@link mediaServers$}, else the user's own kind 10063 server list
+   *  (loaded through the event store while observed). Starts at `source: "none"` until a list is known, so take a
+   *  snapshot for an upload with {@link resolveUploadTargets} instead of the first value. */
+  get uploadTargets$(): Observable<ConcordUploadTargets> {
+    return this.uploadTargetsStream ??= uploadTargets$(this.mediaServers$, this.eventStore, this.pubkey)
+      .pipe(takeUntil(this.disposed$));
   }
-  private uploadServersStream?: Observable<ConcordMediaServers>;
+  private uploadTargetsStream?: Observable<ConcordUploadTargets>;
+  /**
+   * The targets one upload should use now — what the library passes its uploader as `options.targets`, for apps that
+   * call their uploader directly. Resolves at once when the community sets servers or the user's list is already
+   * loaded; otherwise waits briefly (once per session per user) for the list, then resolves with what is known,
+   * possibly `source: "none"`.
+   *
+   * @param options `signal` abandons the wait, rejecting with its reason.
+   * @returns The ordered servers with their source and the cached fallback.
+   */
+  resolveUploadTargets(options: { signal?: AbortSignal } = {}): Promise<ConcordUploadTargets> {
+    return snapshotUploadTargets(this.uploadTargets$, {
+      eventStore: this.eventStore,
+      pubkey: this.pubkey,
+      signal: options.signal,
+    });
+  }
   /** The community's live (non-deleted) channels in sidebar order (CORD-03 §2), enriched with the client-local
    *  `accessible` flag (CHAN-06). Reacts to both a control-plane fold AND an
    *  out-of-band key grant/drop, with no simultaneous control-plane fold
@@ -1154,7 +1168,7 @@ export class ConcordCommunity {
           void await this.publishToPlane({ plane: "dissolved" }, rumor, { plaintext: true, operation }),
         prepareControlWrap: (recipient) => this.prepareControlWrap(recipient),
         uploader: this.uploader,
-        uploadServers: () => this.resolveUploadServers(),
+        uploadTargets: (signal) => this.resolveUploadTargets({ signal }),
         mintChannelKey: (channelId, name, operation) =>
           privateChannelHost.mint(channelId, name, {
             assertAuthorityEffect: () => this.assertAuthorityEffect(),
@@ -1195,7 +1209,7 @@ export class ConcordCommunity {
         publisher: this.publisher,
         editions,
         uploader: this.uploader,
-        uploadServers: () => this.resolveUploadServers(),
+        uploadTargets: (signal) => this.resolveUploadTargets({ signal }),
       });
       this.guestbookActions = new GuestbookActions(this.authority, editions, this.publisher);
 
@@ -1509,11 +1523,6 @@ export class ConcordCommunity {
       }
       throw err;
     }
-  }
-
-  /** Snapshot {@link uploadServers$} for one upload, waiting briefly for the user's list only when it can still load. */
-  private resolveUploadServers(): Promise<ConcordMediaServers> {
-    return resolveUploadServers(this.uploadServers$, { canLoad: this.eventStore.eventLoader !== undefined });
   }
 
   /**

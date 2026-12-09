@@ -4,13 +4,8 @@ import { FakeTime } from "@std/testing/time";
 import { EventStore } from "applesauce-core";
 import { PrivateKeySigner } from "applesauce-signers";
 import { BehaviorSubject, concat, NEVER, of, Subject } from "rxjs";
-import {
-  resolveUploadServers,
-  uploadServers$,
-  USER_MEDIA_SERVERS_WAIT_MS,
-  userMediaServers$,
-} from "@/client/media/servers.ts";
-import type { ConcordMediaServers } from "@/helpers/media-servers.ts";
+import { snapshotUploadTargets, uploadTargets$, USER_MEDIA_SERVERS_WAIT_MS } from "@/client/media/servers.ts";
+import type { ConcordUploadTargets } from "@/helpers/media-servers.ts";
 
 async function serverList(signer: PrivateKeySigner, servers: string[], created_at: number) {
   return await signer.signEvent({
@@ -21,25 +16,40 @@ async function serverList(signer: PrivateKeySigner, servers: string[], created_a
   });
 }
 
-describe("uploadServers$", () => {
+/** A store whose loader never answers, so lists only arrive when a test adds them; records each requested kind. */
+function loadingStore() {
+  const store = new EventStore();
+  const requested: number[] = [];
+  store.eventLoader = (pointer) => {
+    requested.push((pointer as { kind: number }).kind);
+    return NEVER;
+  };
+  return { store, requested };
+}
+
+const PUBKEY = "ab".repeat(32);
+const user: ConcordUploadTargets = { servers: ["https://u.test/"], source: "user", fallback: [] };
+const none: ConcordUploadTargets = { servers: [], source: "none", fallback: [] };
+
+describe("uploadTargets$", () => {
   it("follows the community list and the user's kind 10063 list as each changes", async () => {
     const signer = new PrivateKeySigner();
     const pubkey = await signer.getPublicKey();
     const store = new EventStore();
     const community = new BehaviorSubject<string[]>([]);
-    const seen: ConcordMediaServers[] = [];
-    const sub = uploadServers$(community, userMediaServers$(store, pubkey)).subscribe((value) => seen.push(value));
+    const seen: ConcordUploadTargets[] = [];
+    const sub = uploadTargets$(community, store, pubkey).subscribe((value) => seen.push(value));
 
-    expect(seen.at(-1)).toEqual({ servers: [], source: "none", fallback: [] });
-    store.add(await serverList(signer, ["https://u1.test", "https://u2.test"], 1));
-    expect(seen.at(-1)).toEqual({ servers: ["https://u1.test/", "https://u2.test/"], source: "user", fallback: [] });
-    community.next(["https://c.test/", "https://u2.test/"]);
+    expect(seen.at(-1)).toEqual(none);
+    store.add(await serverList(signer, ["https://u1.test", "http://u2.onion"], 1));
+    expect(seen.at(-1)).toEqual({ servers: ["https://u1.test/", "http://u2.onion/"], source: "user", fallback: [] });
+    community.next(["https://c.test/", "http://u2.onion/"]);
     expect(seen.at(-1)).toEqual({
-      servers: ["https://c.test/", "https://u2.test/"],
+      servers: ["https://c.test/", "http://u2.onion/"],
       source: "community",
       fallback: ["https://u1.test/"],
     });
-    community.next(["https://c.test/", "https://u2.test/"]); // same content: no emission
+    community.next(["https://c.test/", "http://u2.onion/"]); // same content: no emission
     store.add(await serverList(signer, ["https://u3.test"], 2));
     expect(seen.at(-1)?.fallback).toEqual(["https://u3.test/"]);
     community.next([]);
@@ -48,48 +58,74 @@ describe("uploadServers$", () => {
     sub.unsubscribe();
     store.dispose();
   });
+
+  it("never asks the loader for the user's list while the community sets servers", () => {
+    const { store, requested } = loadingStore();
+    const sub = uploadTargets$(of(["https://c.test/"]), store, PUBKEY).subscribe();
+    expect(requested).toEqual([]);
+    sub.unsubscribe();
+    store.dispose();
+  });
 });
 
-describe("resolveUploadServers", () => {
-  const user: ConcordMediaServers = { servers: ["https://u.test/"], source: "user", fallback: [] };
-  const none: ConcordMediaServers = { servers: [], source: "none", fallback: [] };
-
+describe("snapshotUploadTargets", () => {
   it("resolves at once when servers are known", async () => {
-    expect(await resolveUploadServers(new BehaviorSubject(user), { canLoad: true })).toEqual(user);
+    const { store } = loadingStore();
+    expect(await snapshotUploadTargets(new BehaviorSubject(user), { eventStore: store, pubkey: PUBKEY })).toEqual(user);
+    store.dispose();
   });
 
-  it("does not wait when the user's list cannot load", async () => {
-    expect(await resolveUploadServers(new BehaviorSubject(none), { canLoad: false })).toEqual(none);
+  it("does not wait when the store cannot load", async () => {
+    const store = new EventStore();
+    expect(await snapshotUploadTargets(new BehaviorSubject(none), { eventStore: store, pubkey: PUBKEY })).toEqual(none);
+    store.dispose();
   });
 
   it("settles on the last synchronously replayed value, not the placeholder before a cached list", async () => {
+    const { store } = loadingStore();
     const withFallback = { servers: ["https://c.test/"], source: "community" as const, fallback: ["https://u.test/"] };
     const placeholder = { ...withFallback, fallback: [] };
-    expect(await resolveUploadServers(of(none, user), { canLoad: false })).toEqual(user);
-    expect(await resolveUploadServers(concat(of(placeholder, withFallback), NEVER), { canLoad: true }))
-      .toEqual(withFallback);
+    const options = { eventStore: store, pubkey: PUBKEY };
+    expect(await snapshotUploadTargets(of(none, user), options)).toEqual(user);
+    expect(await snapshotUploadTargets(concat(of(placeholder, withFallback), NEVER), options)).toEqual(withFallback);
+    store.dispose();
   });
 
-  it("waits for a loading list, then for no longer than the bound", async () => {
+  it("waits for a loading list, stops at the bound, and does not wait again for a missed list", async () => {
     using time = new FakeTime();
+    const { store } = loadingStore();
+    const options = { eventStore: store, pubkey: PUBKEY };
     const source = new BehaviorSubject(none);
-    const arriving = resolveUploadServers(source, { canLoad: true });
+    const arriving = snapshotUploadTargets(source, options);
     await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS - 1);
     source.next(user);
     expect(await arriving).toEqual(user);
 
-    const missing = resolveUploadServers(new BehaviorSubject(none), { canLoad: true, timeoutMs: 100 });
-    await time.tickAsync(100);
+    const missing = snapshotUploadTargets(new BehaviorSubject(none), options);
+    await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
     expect(await missing).toEqual(none);
+
+    // The miss is remembered for this store and user: the next upload resolves without a timer.
+    let settled = false;
+    const next = snapshotUploadTargets(new BehaviorSubject(none), options).then((value) => (settled = true, value));
+    await time.tickAsync(0);
+    expect(settled).toBe(true);
+    expect(await next).toEqual(none);
+    // A list that turns up later is still used.
+    expect(await snapshotUploadTargets(new BehaviorSubject(user), options)).toEqual(user);
+    store.dispose();
   });
 
-  it("rejects with the abort reason and stops listening", async () => {
+  it("rejects with the abort reason, ending the subscription and the timer", async () => {
+    const { store } = loadingStore();
     const controller = new AbortController();
-    const source = new Subject<ConcordMediaServers>();
-    const pending = resolveUploadServers(source, { canLoad: true, signal: controller.signal });
+    const source = new Subject<ConcordUploadTargets>();
+    const options = { eventStore: store, pubkey: PUBKEY, signal: controller.signal };
+    const pending = snapshotUploadTargets(source, options);
     controller.abort(new Error("stop"));
     await expect(pending).rejects.toThrow("stop");
     expect(source.observed).toBe(false);
-    await expect(resolveUploadServers(NEVER, { canLoad: true, signal: controller.signal })).rejects.toThrow("stop");
+    await expect(snapshotUploadTargets(NEVER, options)).rejects.toThrow("stop");
+    store.dispose();
   });
 });

@@ -6,7 +6,7 @@ import type { ChannelOverwrite } from "../../helpers/channel-permissions.ts";
 import { hasChannelKey } from "../../helpers/community.ts";
 import { communityChannelPermissions } from "../../helpers/permissions.ts";
 import { standingRoles } from "../../helpers/control-write.ts";
-import { getCommunityMediaServers } from "../../helpers/media-servers.ts";
+import { getCommunityMediaServers, sameMediaServers } from "../../helpers/media-servers.ts";
 import { sameRelaySet } from "../../helpers/relays.ts";
 import {
   type CommunityMetadata,
@@ -166,7 +166,7 @@ export function buildCommunityProjections<C>(sources: CommunityProjectionSources
     metadata$: slice((s) => s.metadata),
     mediaServers$: state$.pipe(
       map((s) => getCommunityMediaServers(s.metadata)),
-      distinctUntilChanged((a, b) => a.length === b.length && a.every((url, i) => url === b[i])),
+      distinctUntilChanged<string[]>(sameMediaServers),
     ),
     channelViews$,
     channels$: channelViews$.pipe(

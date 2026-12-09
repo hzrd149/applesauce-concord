@@ -160,8 +160,18 @@ community.admin.setMediaServers(["https://blossom.example.com"]); // where this 
 ```
 
 `editMetadata` merges the patch over the current metadata. Put app-specific fields under `custom`; other top-level
-fields are reserved for the protocol. `setMediaServers` takes up to 8 https URLs and rejects anything else; read the
-list back with `community.mediaServers$`. Uploads are covered in [storage](./storage#media-uploads).
+fields are reserved for the protocol.
+
+The community's media servers are the top-level `blossom_servers` field, proposed for CORD-02 §6 but not yet in the
+spec. `setMediaServers` takes up to 8 http(s) URLs without credentials (`.onion` included) and rejects anything else;
+read the list back with `community.mediaServers$`. To change servers and other metadata in one edition, spread
+`mediaServersPatch(urls)` into the patch:
+
+```ts
+community.admin.editMetadata({ relays, ...mediaServersPatch(servers) });
+```
+
+Uploads are covered in [storage](./storage#media-uploads).
 
 `setPause(paused, until?)` (needs `MANAGE_CHANNELS`) publishes a community pause. While `activePause(state, now)`
 returns a pause, hide messages from non-staff members sent after it began.

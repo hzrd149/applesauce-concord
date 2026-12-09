@@ -352,13 +352,13 @@ It is used by `sendMessage` with files and by `setCommunityImage`. Both throw be
 
 ### Choosing servers
 
-The library decides where each upload goes and passes it as `options.servers`:
+The library decides where each upload goes and passes it as `options.targets`:
 
 - the community's own media servers, when an admin has set them (`community.admin.setMediaServers`);
 - otherwise the uploading user's Blossom server list (kind 10063), read through the event store.
 
 ```ts
-const { servers, source, fallback } = options.servers;
+const { servers, source } = options.targets;
 // source: "community" | "user" | "none"
 for (const server of servers) {
   try {
@@ -370,9 +370,11 @@ for (const server of servers) {
 throw new Error("no media server accepted the upload");
 ```
 
-When the community sets servers, `fallback` holds the user's other servers. Recommended: do not use it silently; the
-admin chose where community media lives, so fail and let the user retry or opt in. With `source: "none"` use your own
-defaults or ask the user to add a server. Show the current choice with `community.uploadServers$`.
+When every community server refuses, fail and let the user retry: the admin chose where community media lives. The
+library never uses `targets.fallback` (the user's own servers, filled only from a list already loaded) and apps should
+not either when `source` is `"community"`. With `source: "none"` use your own defaults or ask the user to add a server.
+Show the current choice with `community.uploadTargets$`; if you call your uploader yourself, pass it
+`{ targets: await community.resolveUploadTargets({ signal }) }`.
 
 **Never upload plaintext.** `sendMessage` does not check that your uploader returned `encryption`; if it returns only a
 `url`, the message points at a public plaintext file. Encrypt every file with AES-GCM and a fresh key and nonce.
@@ -392,7 +394,7 @@ const blossomUploader = {
 
     options.onProgress?.("uploading");
     const blob = await uploadToBlossom(
-      options.servers.servers,
+      options.targets.servers,
       new Blob([cipher], { type: "application/octet-stream" }),
     );
 
@@ -408,7 +410,7 @@ const blossomUploader = {
 };
 ```
 
-`options.servers` says where to upload and `communityId` lets you pick credentials per community. Calling `onProgress`
+`options.targets` says where to upload and `communityId` lets you pick credentials per community. Calling `onProgress`
 lets `sendMessage`'s `onUploadProgress` show whether a file is being encrypted or uploaded. To read attachments back,
 see [Messaging](./messaging).
 

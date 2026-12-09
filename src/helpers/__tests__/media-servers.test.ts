@@ -8,14 +8,16 @@ import { computeEditionHash } from "@/helpers/editions.ts";
 import { createCommunity } from "@/helpers/community.ts";
 import { foldControl } from "@/helpers/control.ts";
 import {
+  chooseUploadTargets,
   COMMUNITY_MEDIA_SERVERS_FIELD,
   getCommunityMediaServers,
   MAX_COMMUNITY_MEDIA_SERVERS,
   MEDIA_SERVER_URL_MAX_BYTES,
+  mediaServersPatch,
   normalizeMediaServers,
   parseMediaServerUrl,
-  resolveMediaServers,
   sameMediaServers,
+  sameUploadTargets,
   validateMediaServers,
 } from "@/helpers/media-servers.ts";
 import { decoded } from "./test-utils.ts";
@@ -23,23 +25,27 @@ import { decoded } from "./test-utils.ts";
 const metadata = (servers: unknown): CommunityMetadata =>
   ({ name: "Test", relays: [], [COMMUNITY_MEDIA_SERVERS_FIELD]: servers }) as CommunityMetadata;
 
-/** An https URL of exactly `bytes` UTF-8 bytes. */
+/** A URL of exactly `bytes` UTF-8 bytes. */
 const urlOfBytes = (bytes: number) => {
   const prefix = "https://a.test/";
   return prefix + "x".repeat(bytes - prefix.length);
 };
 
 describe("parseMediaServerUrl", () => {
-  it("accepts https and drops the fragment", () => {
+  it("accepts http and https, including onion hosts, and drops the fragment", () => {
     expect(parseMediaServerUrl("https://blossom.test")).toBe("https://blossom.test/");
+    expect(parseMediaServerUrl("http://blossom.test")).toBe("http://blossom.test/");
+    const onion = "http://exampleonionaddressxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.onion/";
+    expect(parseMediaServerUrl(onion)).toBe(onion);
+    expect(validateMediaServers([onion, "http://plain.test"])).toEqual([onion, "http://plain.test/"]);
     expect(parseMediaServerUrl("https://blossom.test/root#x")).toBe("https://blossom.test/root");
   });
 
   it("rejects other schemes, credentials, garbage and over-cap URLs", () => {
     for (
       const bad of [
-        "http://blossom.test",
         "wss://blossom.test",
+        "ws://blossom.test",
         "ftp://blossom.test",
         "https://user:pass@blossom.test",
         "https://user@blossom.test",
@@ -55,15 +61,24 @@ describe("parseMediaServerUrl", () => {
     expect(parseMediaServerUrl(urlOfBytes(MEDIA_SERVER_URL_MAX_BYTES))).toBeDefined();
   });
 
+  it("measures the cap on the normalized URL, which is what gets published", () => {
+    // 8 + 248 = 256 input bytes, but the root path's "/" makes the normalized URL 257.
+    const host = `https://${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(60)}.test`;
+    expect(host.length).toBe(MEDIA_SERVER_URL_MAX_BYTES);
+    expect(parseMediaServerUrl(host)).toBeUndefined();
+    expect(() => validateMediaServers([host])).toThrow(TypeError);
+    // 100 "é" are 115 input characters but 600 bytes once percent-encoded.
+    const accented = `https://a.test/${"é".repeat(100)}`;
+    expect(parseMediaServerUrl(accented)).toBeUndefined();
+    expect(() => validateMediaServers([accented])).toThrow(TypeError);
+    expect(normalizeMediaServers([host, accented, "https://ok.test"])).toEqual(["https://ok.test/"]);
+  });
+
   it("measures the cap in UTF-8 bytes, not code units", () => {
     const prefix = "https://a.test/";
     const astral = prefix + "😀".repeat(Math.ceil((MEDIA_SERVER_URL_MAX_BYTES - prefix.length + 1) / 4));
     expect(astral.length).toBeLessThanOrEqual(MEDIA_SERVER_URL_MAX_BYTES);
     expect(parseMediaServerUrl(astral)).toBeUndefined();
-  });
-
-  it("allows http only when asked", () => {
-    expect(parseMediaServerUrl("http://localhost:3000", true)).toBe("http://localhost:3000/");
   });
 });
 
@@ -77,7 +92,7 @@ describe("normalizeMediaServers", () => {
   it("skips malformed entries, dedupes and keeps the first 8 that fit", () => {
     const valid = Array.from({ length: 10 }, (_, i) => `https://s${i}.test/`);
     const input = [
-      "http://plain.test",
+      "ftp://plain.test",
       valid[0],
       "https://s0.test", // duplicate after normalization
       17,
@@ -94,7 +109,8 @@ describe("getCommunityMediaServers", () => {
   it("reads the extension field and tolerates absent metadata", () => {
     expect(getCommunityMediaServers(undefined)).toEqual([]);
     expect(getCommunityMediaServers({ name: "x", relays: [] })).toEqual([]);
-    expect(getCommunityMediaServers(metadata(["https://a.test", "javascript:alert(1)"]))).toEqual(["https://a.test/"]);
+    expect(getCommunityMediaServers(metadata(["https://a.test", "javascript:alert(1)", "http://b.onion"])))
+      .toEqual(["https://a.test/", "http://b.onion/"]);
     expect(getCommunityMediaServers(metadata("https://a.test"))).toEqual([]);
   });
 
@@ -115,7 +131,7 @@ describe("getCommunityMediaServers", () => {
       content: JSON.stringify({
         name: "Renamed",
         relays: [],
-        [COMMUNITY_MEDIA_SERVERS_FIELD]: [{ bad: true }, "http://x.test", "https://ok.test", null],
+        [COMMUNITY_MEDIA_SERVERS_FIELD]: [{ bad: true }, "ws://x.test", "https://ok.test", null],
       }),
     });
     events.push(decoded(edition, genesis.material.owner, 2_000));
@@ -132,7 +148,7 @@ describe("validateMediaServers", () => {
   });
 
   it("rejects any unusable entry instead of skipping it", () => {
-    expect(() => validateMediaServers(["https://a.test", "http://b.test"])).toThrow("media server 2");
+    expect(() => validateMediaServers(["https://a.test", "wss://b.test"])).toThrow("media server 2");
     expect(() => validateMediaServers(["https://u:p@a.test"])).toThrow(TypeError);
     expect(() => validateMediaServers([urlOfBytes(MEDIA_SERVER_URL_MAX_BYTES + 1)])).toThrow(TypeError);
   });
@@ -144,28 +160,41 @@ describe("validateMediaServers", () => {
   });
 });
 
-describe("resolveMediaServers", () => {
+describe("chooseUploadTargets", () => {
   it("prefers the community list and offers the user's remaining servers as fallback", () => {
-    const resolved = resolveMediaServers(
+    const resolved = chooseUploadTargets(
       ["https://c.test/"],
       [new URL("https://u.test"), new URL("https://c.test")],
     );
     expect(resolved).toEqual({ servers: ["https://c.test/"], source: "community", fallback: ["https://u.test/"] });
   });
 
-  it("falls back to the user's list, keeping local http and dropping junk", () => {
-    expect(resolveMediaServers([], ["http://localhost:3000", "ftp://x.test", "https://u.test", "https://u.test/"]))
+  it("falls back to the user's list, keeping http and dropping junk", () => {
+    expect(chooseUploadTargets([], ["http://localhost:3000", "ftp://x.test", "https://u.test", "https://u.test/"]))
       .toEqual({ servers: ["http://localhost:3000/", "https://u.test/"], source: "user", fallback: [] });
   });
 
   it("reports none when neither list has a server", () => {
-    expect(resolveMediaServers([], undefined)).toEqual({ servers: [], source: "none", fallback: [] });
-    expect(resolveMediaServers([], [])).toEqual({ servers: [], source: "none", fallback: [] });
+    expect(chooseUploadTargets([], undefined)).toEqual({ servers: [], source: "none", fallback: [] });
+    expect(chooseUploadTargets([], [])).toEqual({ servers: [], source: "none", fallback: [] });
   });
 
-  it("compares resolutions by content", () => {
-    const a = resolveMediaServers(["https://c.test/"], ["https://u.test"]);
-    expect(sameMediaServers(a, resolveMediaServers(["https://c.test/"], ["https://u.test"]))).toBe(true);
-    expect(sameMediaServers(a, resolveMediaServers(["https://c.test/"], []))).toBe(false);
+  it("compares resolutions and lists by content", () => {
+    const a = chooseUploadTargets(["https://c.test/"], ["https://u.test"]);
+    expect(sameUploadTargets(a, chooseUploadTargets(["https://c.test/"], ["https://u.test"]))).toBe(true);
+    expect(sameUploadTargets(a, chooseUploadTargets(["https://c.test/"], []))).toBe(false);
+    expect(sameMediaServers(["https://a.test/"], ["https://a.test/"])).toBe(true);
+    expect(sameMediaServers(["https://a.test/", "https://b.test/"], ["https://b.test/", "https://a.test/"])).toBe(
+      false,
+    );
+  });
+});
+
+describe("mediaServersPatch", () => {
+  it("keys a validated list by the one field constant, or clears it", () => {
+    expect(mediaServersPatch(["https://a.test"])).toEqual({ [COMMUNITY_MEDIA_SERVERS_FIELD]: ["https://a.test/"] });
+    expect(mediaServersPatch(null)).toEqual({ [COMMUNITY_MEDIA_SERVERS_FIELD]: undefined });
+    expect(mediaServersPatch([])).toEqual({ [COMMUNITY_MEDIA_SERVERS_FIELD]: undefined });
+    expect(() => mediaServersPatch(["ftp://a.test"])).toThrow(TypeError);
   });
 });

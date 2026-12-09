@@ -1,12 +1,17 @@
-// Upload server resolution: the community's media servers, else the user's BUD-03 list (kind 10063).
+// Upload target resolution: the community's media servers, else the user's BUD-03 list (kind 10063).
 
 import { castUser } from "applesauce-common/casts";
+import { BLOSSOM_SERVER_LIST_KIND, getBlossomServersFromList } from "applesauce-common/helpers/blossom";
 import type { EventStore } from "applesauce-core";
-import { combineLatest, distinctUntilChanged, map, type Observable, startWith, Subscription } from "rxjs";
-import { type ConcordMediaServers, resolveMediaServers, sameMediaServers } from "../../helpers/media-servers.ts";
+import { combineLatest, distinctUntilChanged, filter, map, merge, Observable, of, Subscription, switchMap } from "rxjs";
+import { chooseUploadTargets, type ConcordUploadTargets, sameUploadTargets } from "../../helpers/media-servers.ts";
 
 /** How long an upload waits for the user's server list when the community sets none and the list is still loading. */
 export const USER_MEDIA_SERVERS_WAIT_MS = 5_000;
+
+/** Users whose list a wait already missed, per store: later uploads this session stop waiting for it. A list that
+ *  arrives later is still used, since every resolution reads the store first. */
+const missedUserLists = new WeakMap<EventStore, Set<string>>();
 
 /**
  * The user's own media servers from their newest kind 10063 list, through the store's loader when it has one.
@@ -14,50 +19,87 @@ export const USER_MEDIA_SERVERS_WAIT_MS = 5_000;
  */
 export function userMediaServers$(eventStore: EventStore, pubkey: string): Observable<URL[] | undefined> {
   const servers: Observable<URL[] | undefined> = castUser(pubkey, eventStore).blossomServers$;
-  return servers.pipe(startWith<URL[] | undefined>(undefined));
+  // Emit a placeholder only when the store has nothing to replay, so switching to this stream never flashes "none"
+  // before a cached list.
+  return new Observable<URL[] | undefined>((subscriber) => {
+    let emitted = false;
+    const subscription = servers.subscribe({
+      next: (value) => {
+        emitted = true;
+        subscriber.next(value);
+      },
+      error: (error) => subscriber.error(error),
+      complete: () => subscriber.complete(),
+    });
+    if (!emitted && !subscriber.closed) subscriber.next(undefined);
+    return subscription;
+  });
 }
 
-/**
- * The live resolution for one community from its normalized servers and the user's list. Cold: the user's list is read
- * only while this is observed (or an upload is resolving), and the store's model cache shares that read.
- */
-export function uploadServers$(
-  community$: Observable<string[]>,
-  user$: Observable<URL[] | undefined>,
-): Observable<ConcordMediaServers> {
-  return combineLatest([community$, user$]).pipe(
-    map(([community, user]) => resolveMediaServers(community, user)),
-    distinctUntilChanged(sameMediaServers),
+/** The user's list as far as the store already holds it, following later arrivals; never asks the loader. */
+export function cachedUserMediaServers$(eventStore: EventStore, pubkey: string): Observable<URL[] | undefined> {
+  return merge(
+    of(undefined),
+    eventStore.insert$.pipe(filter((event) => event.kind === BLOSSOM_SERVER_LIST_KIND && event.pubkey === pubkey)),
+  ).pipe(
+    map(() => {
+      const list = eventStore.getReplaceable(BLOSSOM_SERVER_LIST_KIND, pubkey);
+      return list ? getBlossomServersFromList(list) : undefined;
+    }),
   );
 }
 
-/** Options for {@link resolveUploadServers}. */
-export interface ResolveUploadServersOptions {
-  /** Whether the user's list can still arrive (the store has a loader); without one the first value is final. */
-  canLoad: boolean;
-  /** Bound on waiting for the user's list; defaults to {@link USER_MEDIA_SERVERS_WAIT_MS}. */
-  timeoutMs?: number;
-  /** Abandons the wait with the signal's reason. */
+/**
+ * The live targets for one community. While the community sets servers the user's list is only read from the store
+ * (for `fallback`); otherwise it is loaded through the store's loader while observed.
+ */
+export function uploadTargets$(
+  community$: Observable<string[]>,
+  eventStore: EventStore,
+  pubkey: string,
+): Observable<ConcordUploadTargets> {
+  return community$.pipe(
+    switchMap((community) =>
+      combineLatest([
+        of(community),
+        community.length > 0 ? cachedUserMediaServers$(eventStore, pubkey) : userMediaServers$(eventStore, pubkey),
+      ])
+    ),
+    map(([community, user]) => chooseUploadTargets(community, user)),
+    distinctUntilChanged(sameUploadTargets),
+  );
+}
+
+/** Options for {@link snapshotUploadTargets}. */
+export interface SnapshotUploadTargetsOptions {
+  /** The store the user's list is loaded into; its loader decides whether a wait can help. */
+  eventStore: EventStore;
+  /** The user whose list is awaited. */
+  pubkey: string;
+  /** Abandons the wait with the signal's reason, ending the list subscription and the timer. */
   signal?: AbortSignal;
 }
 
 /**
- * Snapshot the servers one upload should use. Resolves at once when the community sets servers or the user's list is
- * known; otherwise waits up to `timeoutMs` for the list to load, then resolves with whatever is known (possibly
- * `source: "none"`), so a missing list never hangs an upload.
+ * Snapshot the targets one upload should use. Resolves at once when the community sets servers, when the user's list
+ * is already in the store, when the store cannot load, or when an earlier wait this session already missed the list.
+ * Otherwise waits up to {@link USER_MEDIA_SERVERS_WAIT_MS} for the list, then resolves with whatever is known
+ * (possibly `source: "none"`), so a missing list never hangs an upload.
  */
-export function resolveUploadServers(
-  source: Observable<ConcordMediaServers>,
-  options: ResolveUploadServersOptions,
-): Promise<ConcordMediaServers> {
-  const { signal } = options;
+export function snapshotUploadTargets(
+  source: Observable<ConcordUploadTargets>,
+  options: SnapshotUploadTargetsOptions,
+): Promise<ConcordUploadTargets> {
+  const { signal, eventStore, pubkey } = options;
   if (signal?.aborted) return Promise.reject(signal.reason);
-  return new Promise<ConcordMediaServers>((resolve, reject) => {
-    let latest: ConcordMediaServers | undefined;
+  const missed = missedUserLists.get(eventStore)?.has(pubkey) ?? false;
+  const canWait = eventStore.eventLoader !== undefined && !missed;
+  return new Promise<ConcordUploadTargets>((resolve, reject) => {
+    let latest: ConcordUploadTargets | undefined;
     const subscription = new Subscription();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
-    const finish = (value?: ConcordMediaServers, error?: unknown) => {
+    const finish = (value?: ConcordUploadTargets, error?: unknown) => {
       if (done) return;
       done = true;
       if (timer !== undefined) clearTimeout(timer);
@@ -81,7 +123,14 @@ export function resolveUploadServers(
     }));
     replaying = false;
     if (done) return;
-    if ((latest && latest.source !== "none") || !options.canLoad) finish(latest);
-    else timer = setTimeout(() => finish(latest), options.timeoutMs ?? USER_MEDIA_SERVERS_WAIT_MS);
+    if ((latest && latest.source !== "none") || !canWait) finish(latest);
+    else {
+      timer = setTimeout(() => {
+        let users = missedUserLists.get(eventStore);
+        if (!users) missedUserLists.set(eventStore, users = new Set());
+        users.add(pubkey);
+        finish(latest);
+      }, USER_MEDIA_SERVERS_WAIT_MS);
+    }
   });
 }
