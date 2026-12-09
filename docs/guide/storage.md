@@ -454,9 +454,9 @@ never falls back to plaintext. Images accept PNG, JPEG, GIF and WebP signatures,
 Unavailable outcomes carry a reason; a later explicit read retries. A changed icon/banner returns `stale`.
 
 Without a factory, reads use bounded session-memory ciphertext storage; without a transport they are cache-only. The
-fetch transport accepts only explicitly allowlisted HTTPS origins and denies redirects, credentials and obvious private
-IP literals; it is not a DNS-rebinding-safe SSRF filter. Custom transports own destination policy and bounded,
-cancelable I/O.
+fetch transport accepts only explicitly allowlisted HTTP or HTTPS origins (so `.onion` servers work through a
+Tor-capable fetch) and denies redirects, credentials and obvious private IP literals; it is not a DNS-rebinding-safe
+SSRF filter. Custom transports own destination policy and bounded, cancelable I/O.
 
 Private partitions are erased with private history on access loss; public-channel media shares community storage.
 Public-to-private changes do not erase other channels' shared public history. Rekeys and community refoundings retain

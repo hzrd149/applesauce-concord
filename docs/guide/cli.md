@@ -278,9 +278,9 @@ concord media get Team general 049d8fdf -i 1 -o ~/Downloads/
 concord --json media get Team general 049d8fdf | jq -r .path   # then open the file
 ```
 
-Files are named by their content hash, so fetching one twice reuses the same path. Downloads come from any public HTTPS
-server, never from local or private addresses; attachments sent without encryption are refused. Downloads stop at 32 MiB
-unless you pass `--max-bytes`.
+Files are named by their content hash, so fetching one twice reuses the same path. Downloads come from any public HTTP
+or HTTPS server, including `.onion` hosts when the daemon's network reaches Tor, never from local or private addresses;
+attachments sent without encryption are refused. Downloads stop at 32 MiB unless you pass `--max-bytes`.
 
 Files saved to the default location are a local cache of decrypted content, and the daemon deletes them:
 

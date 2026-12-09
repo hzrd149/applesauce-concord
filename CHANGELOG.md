@@ -29,6 +29,13 @@
 
 ### Changed
 
+- `Media.createFetchMediaTransport` (and the CLI's `concord media get`) now downloads from allowlisted plain `http://`
+  origins as well as `https://`, so communities can use self-chosen HTTP or `.onion` media servers.
+
+- `isSafeInviteRelayURL`, which filters relays from invite links, bundles and community metadata, treats `ws://` and
+  `wss://` alike: `.onion` relays pass, while loopback hosts and URLs with embedded credentials are now refused for both
+  schemes.
+
 - Envelope database `count()` uses a single snapshot and returns filtered totals without paging through results or
   accumulating the matching rumors in memory.
 

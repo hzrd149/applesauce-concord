@@ -12,7 +12,11 @@ describe("explicit fetch media transport", () => {
     });
     for (
       const origin of [
-        "http://example.com",
+        "ftp://example.com",
+        "javascript:alert(1)",
+        "http://localhost",
+        "http://10.0.0.1",
+        "http://user:secret@example.com",
         "https://localhost",
         "https://127.1",
         "https://10.0.0.1",
@@ -33,6 +37,7 @@ describe("explicit fetch media transport", () => {
         "https://other.example",
         "https://example.com.evil",
         "http://example.com",
+        "file:///etc/passwd",
         "https://user:secret@example.com",
         "https://example.com:444/file",
       ]
@@ -114,5 +119,34 @@ describe("explicit fetch media transport", () => {
     await expect(pending).rejects.toThrow("Media download failed");
     expect(cancelled).toBe(true);
     expect(stream.locked).toBe(false);
+  });
+});
+
+describe("fetch media transport schemes", () => {
+  const onion = "http://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+
+  it("fetches from allowlisted http:// origins, including .onion hosts", async () => {
+    const fetched: string[] = [];
+    using _fetch = stub(globalThis, "fetch", (input) => {
+      fetched.push(String(input));
+      return Promise.resolve(new Response(new Uint8Array([1, 2])));
+    });
+    const transport = createFetchMediaTransport({ allowedOrigins: ["http://blossom.example", `${onion}/`] });
+    const options = { signal: new AbortController().signal, maxBytes: 100 };
+    expect(await transport("http://blossom.example/a", options)).toEqual(new Uint8Array([1, 2]));
+    expect(await transport(`${onion}/b`, options)).toEqual(new Uint8Array([1, 2]));
+    expect(fetched).toEqual(["http://blossom.example/a", `${onion}/b`]);
+  });
+
+  it("keeps http:// and https:// origins distinct", async () => {
+    let calls = 0;
+    using _fetch = stub(globalThis, "fetch", () => {
+      calls++;
+      return Promise.resolve(new Response());
+    });
+    const transport = createFetchMediaTransport({ allowedOrigins: ["http://blossom.example"] });
+    await expect(transport("https://blossom.example/a", { signal: new AbortController().signal, maxBytes: 100 }))
+      .rejects.toThrow();
+    expect(calls).toBe(0);
   });
 });

@@ -70,17 +70,17 @@ export function encodeFragment(token: Uint8Array, relays: string[]): string {
 }
 
 /**
- * Accept well-formed `wss://` relays, and `ws://` relays on a non-loopback host, from untrusted invite fragments and
- * bundles. Armada lets a community run on a plain `ws://` relay (for example on a LAN) and writes it into its links,
- * so dropping those would leave the joiner with no relays; loopback hosts stay refused so a link cannot point this
- * client at services on the user's own machine. Trusted app configuration and `extraRelays` bypass this gate.
+ * Accept well-formed `ws://` and `wss://` relays from untrusted invite fragments, bundles and community metadata. The
+ * scheme is the community's choice: plain `ws://` serves LAN relays and `.onion` relays reached through Tor. Embedded
+ * credentials and loopback hosts are refused for either scheme, so a link cannot point this client at services on the
+ * user's own machine. Trusted app configuration and `extraRelays` bypass this gate.
  */
 export function isSafeInviteRelayURL(entry: unknown): entry is string {
   if (typeof entry !== "string" || !isSafeRelayURL(entry)) return false;
-  if (entry.startsWith("wss://")) return true;
-  if (!entry.startsWith("ws://")) return false;
   try {
-    const host = new URL(entry).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const url = new URL(entry);
+    if ((url.protocol !== "ws:" && url.protocol !== "wss:") || url.username || url.password) return false;
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
     return !(host === "localhost" || host.endsWith(".localhost") || host === "::1" || host.startsWith("127.") ||
       host === "0.0.0.0" || host.startsWith("::ffff:127."));
   } catch {
@@ -156,8 +156,8 @@ export interface ParsedInvite {
   linkSigner: string;
   /** The 16-byte unlock token the bundle decrypt key derives from. */
   token: Uint8Array;
-  /** Relays to reach for the bundle event, already filtered to safe `wss://`
-   *  URLs by {@link decodeFragment}. */
+  /** Relays to reach for the bundle event, already filtered to safe `ws://` or
+   *  `wss://` URLs by {@link decodeFragment}. */
   bootstrapRelays: string[];
 }
 

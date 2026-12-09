@@ -34,7 +34,8 @@ queued unban. Explicit pending-Refounding discard and writer-epoch minting do no
 
 `community.admin.editMetadata({ relays })` publishes a relay change that members adopt automatically after folding it.
 Connection status and public/private channel subscriptions follow the new set. Readers consider the first five distinct
-entries and discard unsafe URLs; an unusable or empty list leaves the current set intact.
+entries and discard unsafe URLs (malformed, not `ws://` or `wss://`, carrying credentials, or pointing at the local
+machine); plain `ws://` and `.onion` relays are kept. An unusable or empty list leaves the current set intact.
 
 Subscribe to `community.relays$` to display the relays this device currently uses.
 

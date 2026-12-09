@@ -15,6 +15,12 @@ describe("metadata relay selection", () => {
     ])).toEqual(["wss://one.test", "wss://two.test", "wss://three.test"]);
   });
 
+  it("keeps plain ws:// and .onion relays as the community chose them", () => {
+    const onion = "2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+    expect(metadataRelays(["ws://relay.lan.example:7777", `ws://${onion}`, `wss://${onion}`, "wss://localhost"]))
+      .toEqual(["ws://relay.lan.example:7777", `ws://${onion}`, `wss://${onion}`]);
+  });
+
   it("keeps the current set when there are no usable relay entries", () => {
     for (const value of [undefined, null, {}, "wss://one.example", [], [5, null, "file:///tmp/relay"]]) {
       expect(metadataRelays(value)).toBeUndefined();

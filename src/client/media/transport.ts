@@ -13,7 +13,7 @@ function safeURL(value: string): URL {
   } catch {
     throw failure();
   }
-  if (url.protocol !== "https:" || url.username || url.password) throw failure();
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) throw failure();
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
   if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) throw failure();
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
@@ -31,8 +31,9 @@ function safeURL(value: string): URL {
 }
 
 /**
- * Explicit HTTPS transport restricted to exact canonical origins, without credentials, referrers or redirects.
- * Rejects local IP literals, but is not a DNS-rebinding-safe SSRF boundary.
+ * Explicit HTTP(S) transport restricted to exact canonical origins, without credentials, referrers or redirects.
+ * Plain `http:` origins (such as `.onion` servers behind a Tor-capable fetch) are allowed like `https:` ones. Rejects
+ * localhost and private or reserved IP literals, but is not a DNS-rebinding-safe SSRF boundary.
  */
 export function createFetchMediaTransport(options: { allowedOrigins: readonly string[] }): ConcordMediaTransport {
   const origins = new Set(options.allowedOrigins.map((origin) => {

@@ -61,7 +61,7 @@ async function askRelays(interactive: boolean): Promise<string[]> {
     default: [DEFAULT_SIGNER_RELAY],
     hint: "Comma-separated; press Enter for the default.",
     minTags: 1,
-    validate: (value) => /^wss?:\/\/./.test(value.trim()) || "Relays start with wss://",
+    validate: (value) => /^wss?:\/\/./.test(value.trim()) || "Relays start with wss:// or ws://",
   });
 }
 

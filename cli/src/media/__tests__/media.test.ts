@@ -109,14 +109,14 @@ Deno.test("the uploader never falls back from refusing community servers to the 
   expect(calls.map((c) => c.server)).toEqual(["https://community.example"]);
 });
 
-Deno.test("the public transport allows any public HTTPS origin and refuses local and plaintext ones", async () => {
+Deno.test("the public transport allows any public HTTP(S) origin and refuses local and malformed ones", async () => {
   const allowed: string[][] = [];
   const transport = publicMediaTransport((options) => {
     allowed.push([...options.allowedOrigins]);
     return Media.createFetchMediaTransport(options);
   });
   const signal = new AbortController().signal;
-  for (const url of ["http://blossom.example/x", "https://localhost/x", "https://10.0.0.1/x", "not a url"]) {
+  for (const url of ["https://localhost/x", "http://10.0.0.1/x", "ftp://blossom.example/x", "not a url"]) {
     await expect(transport(url, { signal, maxBytes: 10 })).rejects.toThrow("Media download failed");
   }
   // A public origin builds a transport allowing exactly that origin (the fetch itself is not exercised here).
@@ -126,6 +126,11 @@ Deno.test("the public transport allows any public HTTPS origin and refuses local
   });
   expect(await fake("https://blossom.example/abc", { signal, maxBytes: 10 })).toEqual(new Uint8Array([1]));
   expect(allowed.at(-1)).toEqual(["https://blossom.example/"]);
+  const onion = "http://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion";
+  for (const url of ["http://blossom.example/abc", `${onion}/abc`]) {
+    expect(await fake(url, { signal, maxBytes: 10 })).toEqual(new Uint8Array([1]));
+    expect(allowed.at(-1)).toEqual([`${new URL(url).origin}/`]);
+  }
 });
 
 Deno.test("mime types follow file extensions both ways", () => {
