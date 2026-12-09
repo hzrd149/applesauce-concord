@@ -18,11 +18,11 @@ import {
 import { chooseUploadTargets, type ConcordUploadTargets, sameUploadTargets } from "../../helpers/media-servers.ts";
 
 /** How long an upload waits for the user's server list when the community sets none and the list is still loading. */
-export const USER_MEDIA_SERVERS_WAIT_MS = 5_000;
+export const USER_MEDIA_SERVERS_WAIT_MS: number = 5_000;
 /** How long a missed user list stops later uploads from waiting for it again. */
 export const USER_LIST_MISS_TTL_MS: number = 10 * 60_000;
 /** How long a missed list keeps loading in the background, so a slow relay's answer still lands in the store. */
-export const USER_LIST_BACKGROUND_LOAD_MS = 60_000;
+export const USER_LIST_BACKGROUND_LOAD_MS: number = 60_000;
 
 /** Users whose list a wait missed, per store, with when the miss expires. While it holds, uploads read only the store
  *  (no wait, no loader request); a list that arrives meanwhile is still used. */
@@ -167,7 +167,7 @@ export function snapshotUploadTargets(
         latest = value;
         if (detached) {
           // The missed list arrived after all: it is in the store now, so the miss no longer applies.
-          if (value.source !== "none") {
+          if (value.source === "user") {
             missedUserLists.get(eventStore)?.delete(pubkey);
             stop();
           }

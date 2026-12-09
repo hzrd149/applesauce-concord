@@ -153,6 +153,45 @@ describe("snapshotUploadTargets", () => {
     store.dispose();
   });
 
+  it("ends the background load when `until` emits, leaving no subscription or timer", async () => {
+    using time = new FakeTime();
+    const { pubkey } = await user();
+    const { store } = loadingStore();
+    const community = new BehaviorSubject<string[]>([]);
+    const until = new Subject<void>();
+    const missing = snapshotUploadTargets(community, { eventStore: store, pubkey, until });
+    await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
+    expect(await missing).toEqual(NONE);
+    expect(community.observed).toBe(true); // detached background load
+
+    until.next();
+    expect(community.observed).toBe(false);
+    store.dispose(); // releases the store's own keep-warm timers
+    expect(time.next()).toBe(false); // the background bound's timer was cleared too
+  });
+
+  it("does not treat community targets arriving during the background window as the user's list", async () => {
+    using time = new FakeTime();
+    const { pubkey } = await user();
+    const { store } = loadingStore();
+    const community = new BehaviorSubject<string[]>([]);
+    const missing = snapshotUploadTargets(community, { eventStore: store, pubkey });
+    await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
+    await missing;
+
+    community.next(["https://c.test/"]);
+    expect(community.observed).toBe(true); // still loading the user's list
+    // The miss still holds: an upload without community servers does not wait.
+    let settled = false;
+    const next = snapshotUploadTargets(of([]), { eventStore: store, pubkey }).then(() => settled = true);
+    await time.tickAsync(0);
+    expect(settled).toBe(true);
+    await next;
+    await time.tickAsync(USER_LIST_BACKGROUND_LOAD_MS);
+    expect(community.observed).toBe(false);
+    store.dispose();
+  });
+
   it("ends the background load after its bound and waits again once the miss expires", async () => {
     using time = new FakeTime();
     const { pubkey } = await user();
