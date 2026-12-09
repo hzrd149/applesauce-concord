@@ -9,7 +9,6 @@ import {
   snapshotUploadTargets,
   uploadTargets$,
   USER_LIST_BACKGROUND_LOAD_MS,
-  USER_LIST_MISS_TTL_MS,
   USER_MEDIA_SERVERS_WAIT_MS,
 } from "@/client/media/servers.ts";
 import type { ConcordUploadTargets } from "@/helpers/media-servers.ts";
@@ -23,24 +22,36 @@ async function serverList(signer: PrivateKeySigner, servers: string[], created_a
   });
 }
 
-/** A store whose loader never answers, so lists only arrive when a test adds them; counts requests and cancellations. */
+/**
+ * A store whose loader never answers unless a test ends a load with `answer` (each pending load emits the given events,
+ * then completes), so lists otherwise only arrive when a test adds them; counts requests and cancellations.
+ */
 function loadingStore() {
   const store = new EventStore();
   const loads = { requested: [] as number[], active: 0, activeLists: 0, cancelled: 0 };
+  const pending = new Set<(events: NostrEvent[]) => void>();
+  const answer = (...events: NostrEvent[]) => [...pending].forEach((end) => end(events));
   store.eventLoader = (pointer) => {
     const kind = (pointer as { kind: number }).kind;
     loads.requested.push(kind);
-    return new Observable<NostrEvent>(() => {
+    return new Observable<NostrEvent>((subscriber) => {
+      const end = (events: NostrEvent[]) => {
+        pending.delete(end);
+        events.forEach((event) => subscriber.next(event));
+        subscriber.complete();
+      };
+      pending.add(end);
       loads.active++;
       if (kind === 10063) loads.activeLists++;
       return () => {
+        pending.delete(end);
         loads.active--;
         if (kind === 10063) loads.activeLists--;
         loads.cancelled++;
       };
     });
   };
-  return { store, loads };
+  return { store, loads, answer };
 }
 
 async function user() {
@@ -124,96 +135,86 @@ describe("snapshotUploadTargets", () => {
     store.dispose();
   });
 
-  it("after a miss keeps loading in the background, stops waiting, and uses a list that arrives late", async () => {
+  it("resolves as soon as the load ends without a list, before the wait's bound", async () => {
+    using time = new FakeTime();
+    const { pubkey } = await user();
+    const { store, loads, answer } = loadingStore();
+    let settled = false;
+    const missing = snapshotUploadTargets(of([]), { eventStore: store, pubkey }).then((
+      value,
+    ) => (settled = true, value));
+    await time.tickAsync(100);
+    expect(settled).toBe(false);
+    answer();
+    expect(await missing).toEqual(NONE);
+    expect(loads.activeLists).toBe(0);
+    store.dispose();
+  });
+
+  it("refreshes a cached list on every snapshot, so a list published elsewhere reaches the next upload", async () => {
     using time = new FakeTime();
     const { signer, pubkey } = await user();
-    const { store, loads } = loadingStore();
+    const { store, loads, answer } = loadingStore();
+    const options = { eventStore: store, pubkey };
+    store.add(await serverList(signer, ["https://old.test"], 1));
+
+    // The cached list answers at once; the refresh runs in the background.
+    expect(await snapshotUploadTargets(of([]), options)).toEqual({ ...USER, servers: ["https://old.test/"] });
+    expect(loads.activeLists).toBe(1);
+    answer(await serverList(signer, ["https://u.test"], 2));
+    expect(loads.activeLists).toBe(0);
+    expect(await snapshotUploadTargets(of([]), options)).toEqual(USER);
+    expect(loads.requested.filter((kind) => kind === 10063)).toHaveLength(2);
+    await time.tickAsync(USER_LIST_BACKGROUND_LOAD_MS);
+    store.dispose();
+  });
+
+  it("after a miss keeps loading in the background, and the next upload waits for the list again", async () => {
+    using time = new FakeTime();
+    const { signer, pubkey } = await user();
+    const { store, loads, answer } = loadingStore();
     const options = { eventStore: store, pubkey };
 
     const missing = snapshotUploadTargets(of([]), options);
     await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
     expect(await missing).toEqual(NONE);
     // The upload was answered, but the list's load is still running.
-    expect(loads.activeLists).toBeGreaterThan(0);
-    const requests = loads.requested.length;
-    const cancelled = loads.cancelled;
+    expect(loads.activeLists).toBe(1);
 
-    // Later uploads do not wait, and neither start nor cancel loader requests.
-    let settled = false;
-    const next = snapshotUploadTargets(of([]), options).then((value) => (settled = true, value));
-    await time.tickAsync(0);
-    expect(settled).toBe(true);
-    expect(await next).toEqual(NONE);
-    expect(loads.requested.length).toBe(requests);
-    expect(loads.cancelled).toBe(cancelled);
-
-    // A slow relay answers within the background window: the list is in the store and used from then on.
-    store.add(await serverList(signer, ["https://u.test"], 1));
-    expect(await snapshotUploadTargets(of([]), options)).toEqual(USER);
+    // The next upload asks again, and a list published since is found.
+    const next = snapshotUploadTargets(of([]), options);
+    answer(await serverList(signer, ["https://u.test"], 1));
+    expect(await next).toEqual(USER);
+    expect(loads.activeLists).toBe(0);
     store.dispose();
   });
 
   it("ends the background load when `until` emits, leaving no subscription or timer", async () => {
     using time = new FakeTime();
     const { pubkey } = await user();
-    const { store } = loadingStore();
-    const community = new BehaviorSubject<string[]>([]);
+    const { store, loads } = loadingStore();
     const until = new Subject<void>();
-    const missing = snapshotUploadTargets(community, { eventStore: store, pubkey, until });
+    const missing = snapshotUploadTargets(new BehaviorSubject<string[]>([]), { eventStore: store, pubkey, until });
     await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
     expect(await missing).toEqual(NONE);
-    expect(community.observed).toBe(true); // detached background load
+    expect(loads.activeLists).toBe(1); // detached background load
 
     until.next();
-    expect(community.observed).toBe(false);
+    expect(loads.activeLists).toBe(0);
     store.dispose(); // releases the store's own keep-warm timers
     expect(time.next()).toBe(false); // the background bound's timer was cleared too
   });
 
-  it("does not treat community targets arriving during the background window as the user's list", async () => {
-    using time = new FakeTime();
-    const { pubkey } = await user();
-    const { store } = loadingStore();
-    const community = new BehaviorSubject<string[]>([]);
-    const missing = snapshotUploadTargets(community, { eventStore: store, pubkey });
-    await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
-    await missing;
-
-    community.next(["https://c.test/"]);
-    expect(community.observed).toBe(true); // still loading the user's list
-    // The miss still holds: an upload without community servers does not wait.
-    let settled = false;
-    const next = snapshotUploadTargets(of([]), { eventStore: store, pubkey }).then(() => settled = true);
-    await time.tickAsync(0);
-    expect(settled).toBe(true);
-    await next;
-    await time.tickAsync(USER_LIST_BACKGROUND_LOAD_MS);
-    expect(community.observed).toBe(false);
-    store.dispose();
-  });
-
-  it("ends the background load after its bound and waits again once the miss expires", async () => {
+  it("ends the background load after its bound", async () => {
     using time = new FakeTime();
     const { pubkey } = await user();
     const { store, loads } = loadingStore();
-    const options = { eventStore: store, pubkey };
-
-    const missing = snapshotUploadTargets(of([]), options);
+    const missing = snapshotUploadTargets(of([]), { eventStore: store, pubkey });
     await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
     await missing;
-    expect(loads.activeLists).toBeGreaterThan(0);
-    // The background load ends at its bound; the store then releases the idle model after its own keep-warm period.
-    await time.tickAsync(USER_LIST_BACKGROUND_LOAD_MS + store.modelKeepWarm);
-    expect(loads.activeLists).toBe(0);
-
-    await time.tickAsync(USER_LIST_MISS_TTL_MS);
-    let settled = false;
-    const again = snapshotUploadTargets(of([]), options).then(() => settled = true);
-    await time.tickAsync(0);
-    expect(settled).toBe(false); // the miss expired: this upload waits for the list again
-    await time.tickAsync(USER_MEDIA_SERVERS_WAIT_MS);
-    await again;
+    expect(loads.activeLists).toBe(1);
     await time.tickAsync(USER_LIST_BACKGROUND_LOAD_MS);
+    expect(loads.activeLists).toBe(0);
     store.dispose();
   });
 
@@ -233,8 +234,9 @@ describe("snapshotUploadTargets", () => {
     const loading = snapshotUploadTargets(of([]), { eventStore: store, pubkey, signal: waiting.signal });
     expect(loads.activeLists).toBeGreaterThan(0);
     waiting.abort(new Error("later"));
-    // The 5 s timer is cleared (the op sanitizer would flag it otherwise); the store's idle model ends on dispose.
+    // The 5 s timer and the load are ended (the op sanitizer would flag the timers otherwise).
     await expect(loading).rejects.toThrow("later");
+    expect(loads.activeLists).toBe(0);
     store.dispose();
   });
 });

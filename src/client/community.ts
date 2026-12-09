@@ -429,10 +429,10 @@ export class ConcordCommunity {
   /**
    * The targets one upload should use now — what the library passes its uploader as `options.targets`, for apps that
    * call their uploader directly. Resolves at once when the community sets servers or the user's list is already
-   * loaded; otherwise waits briefly for the list, then resolves with what is known, possibly `source: "none"`. After
-   * a miss, later calls stop waiting for a while but still use a list that has arrived since. Rejects with an error
-   * named `ConcordMediaRefused` when the network policy refuses every community server, which also fails
-   * `sendMessage` with files and `admin.setCommunityImage`.
+   * loaded; otherwise waits briefly for the list, then resolves with what is known, possibly `source: "none"`. Each
+   * call also asks relays for the user's newest list, so a list published elsewhere reaches the next upload. Rejects
+   * with an error named `ConcordMediaRefused` when the network policy refuses every community server, which also
+   * fails `sendMessage` with files and `admin.setCommunityImage`.
    *
    * @param options `signal` abandons the wait, rejecting with its reason.
    * @returns The ordered servers with their source and the cached fallback.

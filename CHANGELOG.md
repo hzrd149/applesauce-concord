@@ -172,14 +172,18 @@
 
 ### Fixed
 
-- `onUploadProgress` from `sendMessage` and `community.reply` now reports each file's phase once, even when the
-  uploader also announces the phase the library already reported.
+- Uploads now see a Blossom server list (kind 10063) the user published from another app without a restart:
+  `community.resolveUploadTargets()` and file sends ask relays for the user's newest list each time, use a cached list
+  at once, and stop waiting as soon as relays answer without one.
+
+- `onUploadProgress` from `sendMessage` and `community.reply` now reports each file's phase once, even when the uploader
+  also announces the phase the library already reported.
 - `concord message send --file` and `concord reply --file` report each file's encrypting and uploading once and in
   order, fail at once with a hint when there is no upload server, and report every server refusing the files with a
   `TIMEOUT` error naming them instead of `INTERNAL`.
 
-- `concord message send --file` and `concord reply --file` now upload to Blossom servers that refuse the BUD-06
-  upload check or the unpadded authorization token, such as flower-cache and `nak serve --blossom`.
+- `concord message send --file` and `concord reply --file` now upload to Blossom servers that refuse the BUD-06 upload
+  check or the unpadded authorization token, such as flower-cache and `nak serve --blossom`.
 
 - `concord daemon restart` now starts a usable replacement even when the previous daemon takes time to shut down.
 - `concord watch` reconnects when the daemon replaces its client in-process (a `config set` reload or a signer change)
