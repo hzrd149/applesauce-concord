@@ -15,7 +15,7 @@ import type { ConcordUploader, ConcordUploadOptions } from "@/client/media/uploa
 import { memoryStorage } from "@/client/storage/key-value/memory.ts";
 import { fakeRelayPool } from "@/client/__tests__/test-utils.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
-import { COMMUNITY_MEDIA_SERVERS_FIELD, type ConcordUploadTargets } from "@/helpers/media-servers.ts";
+import { COMMUNITY_MEDIA_SERVERS_KEY, type ConcordUploadTargets } from "@/helpers/media-servers.ts";
 import { signedPlaneFixture } from "../fixtures/envelopes.ts";
 
 /** An owner community over a fake pool whose uploader records every call's options. */
@@ -89,7 +89,7 @@ it("routes uploads to the community's media servers, else the user's own list", 
     expect(resolutions.at(-1)).toEqual(communityTargets);
     expect(await community.resolveUploadTargets()).toEqual(communityTargets);
     const metadata = await firstValueFrom(community.metadata$);
-    expect((metadata as unknown as Record<string, unknown>)[COMMUNITY_MEDIA_SERVERS_FIELD]).toEqual([
+    expect(metadata?.custom?.[COMMUNITY_MEDIA_SERVERS_KEY]).toEqual([
       "https://community.test/",
       "http://media.onion/",
     ]);

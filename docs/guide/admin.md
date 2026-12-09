@@ -162,13 +162,13 @@ community.admin.setMediaServers(["https://blossom.example.com"]); // where this 
 `editMetadata` merges the patch over the current metadata. Put app-specific fields under `custom`; other top-level
 fields are reserved for the protocol.
 
-The community's media servers are the top-level `blossom_servers` field, proposed for CORD-02 §6 but not yet in the
-spec. `setMediaServers` takes up to 8 http(s) URLs without credentials (`.onion` included) and rejects anything else;
-read the list back with `community.mediaServers$`. To change servers and other metadata in one edition, spread
-`mediaServersPatch(urls)` into the patch:
+The community's media servers are stored in `custom.blossom_servers` until the Concord spec defines a field for media
+servers; other clients' `custom` keys are kept. `setMediaServers` takes up to 8 http(s) URLs without credentials
+(`.onion` included) and rejects anything else; read the list back with `community.mediaServers$`. To change servers and
+other metadata in one edition, build the patch from the current metadata:
 
 ```ts
-community.admin.editMetadata({ relays, ...mediaServersPatch(servers) });
+community.admin.editMetadata({ relays, ...mediaServersPatch(metadata, servers) });
 ```
 
 Uploads are covered in [storage](./storage#media-uploads).

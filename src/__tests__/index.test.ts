@@ -257,7 +257,7 @@ describe("concord exports", () => {
       "COMMUNITY_LIST_FRAGMENT_KIND",
       "COMMUNITY_LIST_KIND",
       "COMMUNITY_LIST_MAX_MEMBERSHIPS",
-      "COMMUNITY_MEDIA_SERVERS_FIELD",
+      "COMMUNITY_MEDIA_SERVERS_KEY",
       "CONTROL_KIND",
       "CommunityListSymbol",
       "DEFAULT_EDITION_LINEAGE_DEPTH",

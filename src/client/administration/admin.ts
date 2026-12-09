@@ -18,7 +18,6 @@ import {
 import { MAX_PAUSE_SECONDS, PAUSE_SIGNAL_ID } from "../../helpers/control.ts";
 import {
   chooseUploadTargets,
-  COMMUNITY_MEDIA_SERVERS_FIELD,
   type ConcordUploadTargets,
   getCommunityMediaServers,
   mediaServersPatch,
@@ -254,15 +253,12 @@ export class ControlAdministration {
   /** Set the servers the community's uploads go to, replacing the whole list; `null` or an empty list clears it so
    *  uploads use each member's own server list (clearing an absent list publishes nothing). Every entry must be an http(s)
    *  URL without credentials (at most 8). Requires MANAGE_METADATA. To change other metadata in the same edition, spread
-   *  `mediaServersPatch(urls)` into {@link editMetadata} instead. */
+   *  `mediaServersPatch(metadata, urls)` into {@link editMetadata} instead. Stored in `custom.blossom_servers`, keeping
+   *  every other custom key. */
   async setMediaServers(servers: readonly string[] | null, options?: ConcordWriteOptions): Promise<void> {
-    const patch = mediaServersPatch(servers);
-    const current = this.editions.state().metadata as Record<string, unknown> | undefined;
+    const patch = mediaServersPatch(this.editions.state().metadata, servers);
     // Clearing a list that is not there publishes nothing, after the same permission check a publish would make.
-    if (
-      patch[COMMUNITY_MEDIA_SERVERS_FIELD as keyof CommunityMetadata] === undefined &&
-      current?.[COMMUNITY_MEDIA_SERVERS_FIELD] === undefined
-    ) {
+    if (Object.keys(patch).length === 0) {
       WriteOperation.from(options).check();
       if (!this.editions.canDo(PERM.MANAGE_METADATA)) {
         throw new Error("missing current permission or verified authority");
@@ -1130,7 +1126,8 @@ export class ConcordCommunityAdmin {
   /** Set the servers the community's uploads go to, replacing the whole list; `null` or an empty list clears it so
    *  uploads use each member's own server list (clearing an absent list publishes nothing). Every entry must be an http(s)
    *  URL without credentials (at most 8). Requires MANAGE_METADATA. To change other metadata in the same edition, spread
-   *  `mediaServersPatch(urls)` into {@link editMetadata} instead. */
+   *  `mediaServersPatch(metadata, urls)` into {@link editMetadata} instead. Stored in `custom.blossom_servers`, keeping
+   *  every other custom key. */
   setMediaServers(servers: readonly string[] | null, options?: ConcordWriteOptions): Promise<void> {
     return this.#control.setMediaServers(servers, options);
   }

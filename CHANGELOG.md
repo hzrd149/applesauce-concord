@@ -4,9 +4,11 @@
 
 ### Breaking Changes
 
-- `CommunityMetadata.blossom_servers` is no longer typed: read a community's servers with `getCommunityMediaServers` or
-  `community.mediaServers$` (entries that are not http(s) URLs, carry credentials, or come after the first 8 valid ones
-  are ignored) and write them with `community.admin.setMediaServers` or `mediaServersPatch`.
+- The library no longer reads or writes a top-level `blossom_servers` metadata field: a community's media servers are
+  stored in `custom.blossom_servers` until the Concord spec defines a field for them, read with
+  `getCommunityMediaServers` or `community.mediaServers$` (entries that are not http(s) URLs, carry credentials, or come
+  after the first 8 valid ones are ignored) and written with `community.admin.setMediaServers` or
+  `mediaServersPatch(metadata, urls)`, which keep other `custom` keys.
 
 - `ConcordUploader.upload(file, communityId, options)` now always receives `options`, with the required
   `options.targets` saying which servers to upload to; implementations must use it, and code that calls an uploader

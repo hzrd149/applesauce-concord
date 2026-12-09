@@ -6,11 +6,7 @@ import { ControlEditionWriter } from "@/client/administration/edition-writer.ts"
 import type { ConcordUploadOptions } from "@/client/media/uploader.ts";
 import { createLegacyCommunity } from "@/helpers/__tests__/test-utils.ts";
 import { foldControl } from "@/helpers/control.ts";
-import {
-  COMMUNITY_MEDIA_SERVERS_FIELD,
-  type ConcordUploadTargets,
-  mediaServersPatch,
-} from "@/helpers/media-servers.ts";
+import { COMMUNITY_MEDIA_SERVERS_KEY, type ConcordUploadTargets, mediaServersPatch } from "@/helpers/media-servers.ts";
 import type { CommunityMetadata } from "@/types.ts";
 import { unusedAdminEffects } from "./admin-fixtures.ts";
 
@@ -61,19 +57,28 @@ async function harness(
 
 describe("admin.setMediaServers", () => {
   it("publishes the normalized list under the media server field, keeping other metadata", async () => {
-    const f = await harness({ metadata: { description: "kept" } });
+    const f = await harness({ metadata: { description: "kept", custom: { rules: "Be kind" } } });
     await f.admin.setMediaServers(["https://a.test", "https://a.test/", "https://b.test/x"]);
     expect(f.published).toHaveLength(1);
-    expect(f.published[0][COMMUNITY_MEDIA_SERVERS_FIELD]).toEqual(["https://a.test/", "https://b.test/x"]);
+    expect(f.published[0].custom).toEqual({
+      rules: "Be kind",
+      [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/", "https://b.test/x"],
+    });
     expect(f.published[0].description).toBe("kept");
+    expect("blossom_servers" in f.published[0]).toBe(false);
   });
 
   it("clears the field with null or an empty list", async () => {
-    const f = await harness({ metadata: { [COMMUNITY_MEDIA_SERVERS_FIELD]: ["https://a.test/"] } });
+    const f = await harness({
+      metadata: { custom: { rules: "Be kind", [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] } },
+    });
     await f.admin.setMediaServers(null);
-    await f.admin.setMediaServers([]);
-    expect(f.published.length).toBeGreaterThan(0);
-    for (const body of f.published) expect(COMMUNITY_MEDIA_SERVERS_FIELD in body).toBe(false);
+    expect(f.published).toHaveLength(1);
+    expect(f.published[0].custom).toEqual({ rules: "Be kind" });
+
+    const only = await harness({ metadata: { custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] } } });
+    await only.admin.setMediaServers([]);
+    expect("custom" in only.published[0]).toBe(false);
   });
 
   it("publishes nothing when clearing a list that is not there", async () => {
@@ -101,19 +106,32 @@ describe("admin.setMediaServers", () => {
 });
 
 describe("editMetadata and media servers", () => {
+  it("replaces a malformed custom safely when setting servers", async () => {
+    const f = await harness({ metadata: { custom: ["not", "an", "object"] } });
+    await f.admin.setMediaServers(["https://a.test"]);
+    expect(f.published[0].custom).toEqual({ [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] });
+  });
+
+  it("ignores a top-level blossom_servers", async () => {
+    const f = await harness({ metadata: { blossom_servers: ["https://top.test/"] } });
+    await f.admin.setMediaServers(null); // nothing under custom: no edition
+    expect(f.published).toEqual([]);
+  });
+
   it("keeps an existing server list when editing another field", async () => {
-    const f = await harness({ metadata: { [COMMUNITY_MEDIA_SERVERS_FIELD]: ["https://a.test/"] } });
+    const f = await harness({ metadata: { custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] } } });
     await f.admin.editMetadata({ description: "new" });
-    expect(f.published[0][COMMUNITY_MEDIA_SERVERS_FIELD]).toEqual(["https://a.test/"]);
+    expect(f.published[0].custom).toEqual({ [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] });
     expect(f.published[0].description).toBe("new");
   });
 
   it("sets relays and servers in one edition through mediaServersPatch", async () => {
-    const f = await harness();
-    await f.admin.editMetadata({ relays: ["wss://r.test"], ...mediaServersPatch(["https://a.test"]) });
+    const metadata = { name: "Media", relays: [], custom: { rules: "Be kind" } };
+    const f = await harness({ metadata });
+    await f.admin.editMetadata({ relays: ["wss://r.test"], ...mediaServersPatch(metadata, ["https://a.test"]) });
     expect(f.published).toHaveLength(1);
     expect(f.published[0].relays).toEqual(["wss://r.test"]);
-    expect(f.published[0][COMMUNITY_MEDIA_SERVERS_FIELD]).toEqual(["https://a.test/"]);
+    expect(f.published[0].custom).toEqual({ rules: "Be kind", [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] });
   });
 });
 
@@ -138,7 +156,9 @@ describe("admin.setCommunityImage upload targets", () => {
   });
 
   it("falls back to the folded community list without a resolver port", async () => {
-    const f = await harness({ metadata: { [COMMUNITY_MEDIA_SERVERS_FIELD]: ["https://c.test", "ftp://bad.test"] } });
+    const f = await harness({
+      metadata: { custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://c.test", "ftp://bad.test"] } },
+    });
     await f.admin.setCommunityImage("banner", new Blob(["png"]));
     expect(f.uploads[0]?.targets).toEqual({ servers: ["https://c.test/"], source: "community", fallback: [] });
   });

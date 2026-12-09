@@ -1,9 +1,10 @@
 // Community media (Blossom) servers: where uploads for a community go.
 //
-// The list is the top-level `blossom_servers` field, proposed for CORD-02 §6 but not yet in the spec; the key lives in
-// exactly one place (COMMUNITY_MEDIA_SERVERS_FIELD). A present but empty or invalid value means the community set no
-// servers. It is read with the voice_relays discipline of
-// CORD-02 §6: at most 8 URLs of at most 256 bytes each, a reader taking the first 8 that fit and ignoring the rest.
+// The list is stored at `custom.blossom_servers` in the CORD-02 §6 metadata entity until the Concord spec defines a
+// field for media servers (§6 keeps generically useful custom keys unprefixed). Only getCommunityMediaServers reads it
+// and only mediaServersPatch writes it. An absent, empty or invalid value means the community set no servers. It is
+// read with the voice_relays discipline of CORD-02 §6: at most 8 URLs of at most 256 bytes each, a reader taking the
+// first 8 that fit and ignoring the rest.
 // Both http and https are accepted: which servers to trust is the community's choice, and http is what lets .onion
 // servers work.
 
@@ -11,10 +12,19 @@ import { utf8ByteLength } from "./caps.ts";
 import type { CommunityMetadata } from "../types.ts";
 
 /**
- * The community metadata key that holds the community's media servers: proposed for CORD-02 §6 as `blossom_servers`,
- * not yet in the spec. Every read and write in this package goes through this constant.
+ * The key under the community metadata's `custom` object that holds the community's media servers, until the Concord
+ * spec defines a field for them. Read it with {@link getCommunityMediaServers} and write it with
+ * {@link mediaServersPatch}.
  */
-export const COMMUNITY_MEDIA_SERVERS_FIELD = "blossom_servers";
+export const COMMUNITY_MEDIA_SERVERS_KEY = "blossom_servers";
+
+/** The metadata's `custom` object when it is a plain object; anything else is treated as absent. */
+function customOf(metadata: CommunityMetadata | undefined): Record<string, unknown> | undefined {
+  const custom: unknown = metadata?.custom;
+  return custom !== null && typeof custom === "object" && !Array.isArray(custom)
+    ? custom as Record<string, unknown>
+    : undefined;
+}
 
 /** The most media servers a community list keeps; readers ignore entries past this many valid ones. */
 export const MAX_COMMUNITY_MEDIA_SERVERS = 8;
@@ -89,7 +99,7 @@ export function normalizeMediaServers(value: unknown): string[] {
  * @returns The servers uploads for this community should prefer.
  */
 export function getCommunityMediaServers(metadata: CommunityMetadata | undefined): string[] {
-  return normalizeMediaServers((metadata as Record<string, unknown> | undefined)?.[COMMUNITY_MEDIA_SERVERS_FIELD]);
+  return normalizeMediaServers(customOf(metadata)?.[COMMUNITY_MEDIA_SERVERS_KEY]);
 }
 
 /**
@@ -122,15 +132,29 @@ export function validateMediaServers(servers: readonly string[]): string[] {
 
 /**
  * A metadata patch that sets (or, for `null` or an empty list, clears) the community's media servers, for combining
- * with other fields in one `editMetadata` edition: `admin.editMetadata({ relays, ...mediaServersPatch(urls) })`.
+ * with other fields in one `editMetadata` edition:
+ * `admin.editMetadata({ relays, ...mediaServersPatch(metadata, urls) })`.
  *
+ * The patch carries a whole new `custom` object built from `metadata.custom`, so pass the latest metadata: every other
+ * client's custom key is kept (CORD-02 §6 round-trip rule). Clearing removes only the server list, and drops `custom`
+ * only when that list was its last key. A malformed `custom` (not a plain object) is replaced when setting a list and
+ * left alone when clearing. The list's caps keep it far inside the entity's shared size budget.
+ *
+ * @param metadata The community's current metadata.
  * @param servers The servers to set, validated by {@link validateMediaServers}; `null` or empty clears the list.
- * @returns The patch, keyed by {@link COMMUNITY_MEDIA_SERVERS_FIELD}.
+ * @returns The patch: `{ custom }`, or `{}` when nothing changes.
  * @throws Like {@link validateMediaServers}.
  */
-export function mediaServersPatch(servers: readonly string[] | null): Partial<CommunityMetadata> {
+export function mediaServersPatch(
+  metadata: CommunityMetadata | undefined,
+  servers: readonly string[] | null,
+): Partial<CommunityMetadata> {
   const list = servers === null ? [] : validateMediaServers(servers);
-  return { [COMMUNITY_MEDIA_SERVERS_FIELD]: list.length > 0 ? list : undefined } as Partial<CommunityMetadata>;
+  const custom = customOf(metadata);
+  if (list.length > 0) return { custom: { ...custom, [COMMUNITY_MEDIA_SERVERS_KEY]: list } };
+  if (!custom || !(COMMUNITY_MEDIA_SERVERS_KEY in custom)) return {};
+  const { [COMMUNITY_MEDIA_SERVERS_KEY]: _removed, ...rest } = custom;
+  return { custom: Object.keys(rest).length > 0 ? rest : undefined };
 }
 
 /**

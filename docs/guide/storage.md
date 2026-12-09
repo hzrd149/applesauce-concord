@@ -354,7 +354,8 @@ It is used by `sendMessage` with files and by `setCommunityImage`. Both throw be
 
 The library decides where each upload goes and passes it as `options.targets`:
 
-- the community's own media servers, when an admin has set them (`community.admin.setMediaServers`);
+- the community's own media servers, when an admin has set them (`community.admin.setMediaServers`, stored in the
+  metadata's `custom.blossom_servers`);
 - otherwise the uploading user's Blossom server list (kind 10063), read through the event store.
 
 ```ts

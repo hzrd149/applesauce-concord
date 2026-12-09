@@ -9,7 +9,7 @@ import { createCommunity } from "@/helpers/community.ts";
 import { foldControl } from "@/helpers/control.ts";
 import {
   chooseUploadTargets,
-  COMMUNITY_MEDIA_SERVERS_FIELD,
+  COMMUNITY_MEDIA_SERVERS_KEY,
   getCommunityMediaServers,
   MAX_COMMUNITY_MEDIA_SERVERS,
   MEDIA_SERVER_URL_MAX_BYTES,
@@ -22,8 +22,8 @@ import {
 } from "@/helpers/media-servers.ts";
 import { decoded } from "./test-utils.ts";
 
-const metadata = (servers: unknown): CommunityMetadata =>
-  ({ name: "Test", relays: [], [COMMUNITY_MEDIA_SERVERS_FIELD]: servers }) as CommunityMetadata;
+const metadata = (servers: unknown, custom: Record<string, unknown> = {}): CommunityMetadata =>
+  ({ name: "Test", relays: [], custom: { ...custom, [COMMUNITY_MEDIA_SERVERS_KEY]: servers } }) as CommunityMetadata;
 
 /** A URL of exactly `bytes` UTF-8 bytes. */
 const urlOfBytes = (bytes: number) => {
@@ -114,7 +114,15 @@ describe("getCommunityMediaServers", () => {
     expect(getCommunityMediaServers(metadata("https://a.test"))).toEqual([]);
   });
 
-  it("a malformed server list never aborts the metadata fold", async () => {
+  it("reads only custom.blossom_servers, ignoring a top-level list and a malformed custom", () => {
+    const topLevel = { name: "x", relays: [], blossom_servers: ["https://top.test"] } as CommunityMetadata;
+    expect(getCommunityMediaServers(topLevel)).toEqual([]);
+    for (const custom of [null, "text", 7, ["https://a.test"]]) {
+      expect(getCommunityMediaServers({ name: "x", relays: [], custom } as unknown as CommunityMetadata)).toEqual([]);
+    }
+  });
+
+  it("a malformed server list or custom object never aborts the metadata fold", async () => {
     const genesis = await createCommunity({ ownerPubkey: "ab".repeat(32), name: "Test", description: "d", relays: [] });
     const events = genesis.controlRumors.map((r) => decoded(r, genesis.material.owner));
     const prevHash = computeEditionHash({
@@ -123,21 +131,37 @@ describe("getCommunityMediaServers", () => {
       version: 1,
       content: JSON.stringify({ name: "Test", description: "d", relays: [] }),
     });
-    const edition = await EditionFactory.create({
+    const edition = (version: number, prev: string, content: Record<string, unknown>) =>
+      EditionFactory.create({
+        vsk: VSK.METADATA,
+        eid: genesis.material.community_id,
+        version,
+        prevHash: prev,
+        content: JSON.stringify(content),
+      });
+    const v2Content = {
+      name: "Renamed",
+      relays: [],
+      custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: [{ bad: true }, "ws://x.test", "https://ok.test", null] },
+    };
+    events.push(decoded(await edition(2, prevHash, v2Content), genesis.material.owner, 2_000));
+    let state = foldControl(events, genesis.material);
+    expect(state.metadata?.name).toBe("Renamed");
+    expect(getCommunityMediaServers(state.metadata)).toEqual(["https://ok.test/"]);
+
+    const v2Hash = computeEditionHash({
       vsk: VSK.METADATA,
       eid: genesis.material.community_id,
       version: 2,
       prevHash,
-      content: JSON.stringify({
-        name: "Renamed",
-        relays: [],
-        [COMMUNITY_MEDIA_SERVERS_FIELD]: [{ bad: true }, "ws://x.test", "https://ok.test", null],
-      }),
+      content: JSON.stringify(v2Content),
     });
-    events.push(decoded(edition, genesis.material.owner, 2_000));
-    const state = foldControl(events, genesis.material);
-    expect(state.metadata?.name).toBe("Renamed");
-    expect(getCommunityMediaServers(state.metadata)).toEqual(["https://ok.test/"]);
+    events.push(
+      decoded(await edition(3, v2Hash, { name: "Again", relays: [], custom: ["x"] }), genesis.material.owner, 3_000),
+    );
+    state = foldControl(events, genesis.material);
+    expect(state.metadata?.name).toBe("Again");
+    expect(getCommunityMediaServers(state.metadata)).toEqual([]);
   });
 });
 
@@ -191,10 +215,36 @@ describe("chooseUploadTargets", () => {
 });
 
 describe("mediaServersPatch", () => {
-  it("keys a validated list by the one field constant, or clears it", () => {
-    expect(mediaServersPatch(["https://a.test"])).toEqual({ [COMMUNITY_MEDIA_SERVERS_FIELD]: ["https://a.test/"] });
-    expect(mediaServersPatch(null)).toEqual({ [COMMUNITY_MEDIA_SERVERS_FIELD]: undefined });
-    expect(mediaServersPatch([])).toEqual({ [COMMUNITY_MEDIA_SERVERS_FIELD]: undefined });
-    expect(() => mediaServersPatch(["ftp://a.test"])).toThrow(TypeError);
+  const base = { name: "Test", relays: [] } as CommunityMetadata;
+
+  it("sets the list under custom, keeping other custom keys", () => {
+    const current = { ...base, custom: { rules: "Be kind", "vector/theme": "dark" } };
+    expect(mediaServersPatch(current, ["https://a.test"])).toEqual({
+      custom: { rules: "Be kind", "vector/theme": "dark", [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] },
+    });
+    expect(mediaServersPatch(base, ["https://a.test"])).toEqual({
+      custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] },
+    });
+    expect(() => mediaServersPatch(base, ["ftp://a.test"])).toThrow(TypeError);
+  });
+
+  it("clears only the list, dropping custom when the list was its last key", () => {
+    const shared = metadata(["https://a.test/"], { rules: "Be kind" });
+    expect(mediaServersPatch(shared, null)).toEqual({ custom: { rules: "Be kind" } });
+    expect(mediaServersPatch(shared, [])).toEqual({ custom: { rules: "Be kind" } });
+    expect(mediaServersPatch(metadata(["https://a.test/"]), null)).toEqual({ custom: undefined });
+    // Nothing to clear: no change at all.
+    expect(mediaServersPatch(base, null)).toEqual({});
+    expect(mediaServersPatch({ ...base, custom: { rules: "x" } }, null)).toEqual({});
+  });
+
+  it("replaces a malformed custom when setting and leaves it alone when clearing", () => {
+    for (const custom of [null, "text", ["x"]]) {
+      const current = { ...base, custom } as unknown as CommunityMetadata;
+      expect(mediaServersPatch(current, ["https://a.test"])).toEqual({
+        custom: { [COMMUNITY_MEDIA_SERVERS_KEY]: ["https://a.test/"] },
+      });
+      expect(mediaServersPatch(current, null)).toEqual({});
+    }
   });
 });
